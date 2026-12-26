@@ -10,11 +10,12 @@
 
 A **49.70 GiB** quantization of [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 (NemoChonk, mixture of experts: 95.2B total and 6.7B active parameters) for AMD Ryzen AI Max+ ("Strix Halo") machines with
-128 GiB of unified memory. Text in, text out: chat with reasoning. The model's embedded multi-token-prediction
-block drafts two tokens per step.
+128 GiB of unified memory. Chat with reasoning; [image input](#image-input) needs the projector as well. The model's embedded multi-token-prediction
+block drafts up to two tokens per step.
 
-Every number on this page was measured on this file, with the NemoChonk code that ships in Super Roc 0.26.6 and the
-settings in `superroc-recipe.json`. Nothing is estimated.
+Every number for text on this page was measured on this file, with the NemoChonk code that ships in Super Roc 0.26.6 and
+the settings in `superroc-recipe.json`; those for [images](#image-input) with a later development build. Nothing is
+estimated.
 
 ## 1. Install Super Roc 0.26.6 or later
 
@@ -120,6 +121,59 @@ by the time from the first request to the last completion, prompt processing inc
 capacity: in this version the sessions take turns on the GPU rather than running as one batch. The mixed test covered
 arithmetic, Python, SQL and extraction; all eight answers matched the expected results.
 
+## Memory
+
+Beside the weights (53.4 GB) every session holds its own state and the working memory for its prompt passes: 6.6 GB
+from the start when the machine keeps at least 32 GB of memory free beside it, else 1.8 GB, and 6.6 GB after the first
+prompt that brings more than 4,096 new tokens (that prompt waits a third of a second for it). A session keeps its piece
+until the model is unloaded, and the server logs `event=work_memory held_mib=...` each time the size changes. With
+`-j 8` count it eight times. A context (`-c`) below 16,384 tokens lowers the larger figure.
+
+When the larger piece would leave less than 4 GB of the machine's memory free, long prompts are read in passes of 4,096
+tokens instead; the server logs `action=short_passes` once and the prompt takes longer. `SUPERROC_NEMO_WORK_MIB=2048`
+keeps every session at the smaller size.
+
+## Prompt speed switches
+
+Both are off by default and act on prompt passes of more than eight rows. Replies can change in the last digits, so check
+a model file with them before relying on it.
+
+- `SUPERROC_NEMO_GDP_HALF=1` keeps the gated-delta-product projections of a prompt as 16-bit floats between two kernels.
+- `SUPERROC_NEMO_HC_BF16=1` keeps the three residual streams of a prompt as bfloat16.
+
+## Reply and prompt speed switch
+
+- `SUPERROC_EXPERT_FLOOR=SHARE` counts a routed expert that holds less than this share of its token's routing weight
+  as nothing (off by default; the expert with the largest probability always stays): a reply pass reads fewer weights,
+  a prompt pass keeps the same experts with the weight zeroed. Replies and prompts can change in the last
+  digits, so check a model file with it before relying on it.
+
+## Image input
+
+Super Roc reads images with this model since release 0.27.0. It needs the model's projector GGUF (30-layer image tower,
+3.3 GB), which is not part of this repository yet:
+
+```bash
+bin/superroc serve -p 8080 llm \
+  -m models/nemochonk/NemoChonk-Nano-95B-A7B-Q4_ROCMFP4_FAST-MXFP4-00001-of-00002.gguf \
+  --mmproj models/nemochonk/mmproj-NemoChonk-Nano-95B-A7B-BF16.gguf --recipe auto
+```
+
+Send pictures as PNG, JPEG or WebP in the standard `image_url` parts. `GET /v1/models` lists `image` among the input
+modalities once the projector is loaded. Sizes, `"detail": "low"` and limits are in the
+[server guide](https://github.com/kingjones30/superroc/blob/main/docs/SERVER.md).
+
+Checked on a Ryzen AI Max+ 395 with a development build and this model file: six test pictures with printed text, in
+type sizes down to 18 pixels, transcribed without an error, and ten pictures compared with the publisher's image tower computed
+in 32 bits. A request with one new picture took 0.9 s at 512 x 384, 3.8 s at 1024 x 768 and 11 s for a full page of
+1092 x 1540, against 0.15 s without a picture; a picture of an earlier turn is not encoded again. `"detail": "low"`
+shortens this for photos.
+
+Long documents work, with rare slips in single numbers: from 29 full pages with one printed number each (63,838 tokens,
+326 s for the first answer) the model listed all 29 numbers correctly. Asked for one page at a time it gave 28 of 29; the
+miss left out the last digit. In a dot-matrix font whose zero has a stroke through it, it reads some zeros as nines: 27
+of 29 in the list, 25 of 29 one at a time. Check numbers that matter against the page.
+
 ## Quality and limitations
 
 With these settings the model passed 60 of 60 structured cases across five templates and six of six retrieval and
@@ -131,7 +185,7 @@ ten experts when their combined routing weight is at most 40 % (the last 256 tok
 checking drafted tokens uses each token's six strongest experts; and the vocabulary is screened with the 4-bit output head
 before the full head scores the leaders. Answers can therefore differ from the full
 computation. These checks are small and do not establish general accuracy or equivalence to the upstream model; verify
-consequential answers. Image input was not evaluated.
+consequential answers. The numbers above are for text; image input was not part of these tests.
 
 ## Attribution and license
 

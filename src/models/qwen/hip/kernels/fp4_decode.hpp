@@ -5,18 +5,19 @@
 
 #include <cstdint>
 
+#include "src/core/rocm_fp4/fp4_steps.hpp"
+
 namespace superroc::hip {
 
 // Branchless ROCm-FP4 nibble decode. Same perm-LUT shape as
 // Iq4NlLookup4 (quant_ops.hpp): the low 3 bits index entries 0..7/8..15,
 // bit 3 selects the half. Oracle: RocmFp4Code (quant_ops.hpp) —
-// nibble -> code is [0,1,2,3,4,6,8,10,0,-1,-2,-3,-4,-6,-8,-10],
-// verified entry by entry (mag3<=4 ? mag3 : 2*mag3-4, sign on bit 3).
+// nibble -> the step of the set in use (fp4_steps.hpp).
 __device__ inline std::uint32_t RocmFp4Lookup4(std::uint32_t nibbles) noexcept {
-  constexpr std::uint32_t kTable0 = 0x03020100U;  // codes 0,1,2,3
-  constexpr std::uint32_t kTable1 = 0x0A080604U;  // codes 4,6,8,10
-  constexpr std::uint32_t kTable2 = 0xFDFEFF00U;  // codes 0,-1,-2,-3
-  constexpr std::uint32_t kTable3 = 0xF6F8FAFCU;  // codes -4,-6,-8,-10
+  const std::uint32_t kTable0 = SUPERROC_FP4_STEPS.code[0];
+  const std::uint32_t kTable1 = SUPERROC_FP4_STEPS.code[1];
+  const std::uint32_t kTable2 = SUPERROC_FP4_STEPS.code[2];
+  const std::uint32_t kTable3 = SUPERROC_FP4_STEPS.code[3];
   const std::uint32_t low_index = nibbles & 0x07070707U;
   const std::uint32_t lower =
       __builtin_amdgcn_perm(kTable1, kTable0, low_index);
@@ -34,11 +35,13 @@ __device__ inline std::uint32_t RocmFp4Lookup4(std::uint32_t nibbles) noexcept {
 __device__ inline float RocmFp4Ue4m3Select(std::uint8_t e) noexcept {
   const int exp = (e >> 3) & 0xF;
   const int man = e & 0x7;
-  std::uint32_t normal_u = (static_cast<std::uint32_t>(exp + 119) << 23) |
-                           (static_cast<std::uint32_t>(man) << 20);
+  std::uint32_t normal_u =
+      ((static_cast<std::uint32_t>(exp) + SUPERROC_FP4_STEPS.float_exponent)
+       << 23) |
+      (static_cast<std::uint32_t>(man) << 20);
   float normal;
   __builtin_memcpy(&normal, &normal_u, 4);
-  const float sub = static_cast<float>(man) * (1.0F / 1024.0F);
+  const float sub = static_cast<float>(man) * SUPERROC_FP4_STEPS.low;
   const float v = (exp == 0) ? sub : normal;
   return (e > 0x7e) ? 0.0F : v;
 }

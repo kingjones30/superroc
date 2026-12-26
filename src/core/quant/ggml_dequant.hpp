@@ -70,6 +70,17 @@ struct block_mxfp4 {
   std::uint8_t qs[16];
 };
 
+// NVFP4: four scale bytes (one per group of 16 elements) followed by 32
+// bytes of packed 4-bit E2M1 codes (QK=64, 36 bytes). Group s uses scale
+// byte d[s]; for j in 0..7, qs[s * 8 + j] holds element s * 16 + j in its
+// low nibble and element s * 16 + 8 + j in its high nibble. Codes index
+// kValuesMxfp4 and the scale carries a factor of one half (see
+// Nvfp4ScaleToFloat). This is the K1 NVFP4 layout.
+struct block_nvfp4 {
+  std::uint8_t d[4];
+  std::uint8_t qs[32];
+};
+
 // Q8_0_ROCMFPX: 32 int8 values + UE4M3 exponent scale (QK=32, 33 bytes).
 // Load-time repacked to Q8_0; the scale mapping is exact in fp16.
 struct block_q8_0_rocmfpx {
@@ -101,6 +112,17 @@ struct block_q4_1 {
 // ggml's quantize_row_q5_0_ref writes and dequantize_row_q5_0 reads.
 struct block_q5_0 {
   std::uint16_t d;
+  std::uint8_t qh[4];
+  std::uint8_t qs[16];
+};
+
+// Q5_1: fp16 scale + fp16 minimum + 32 high bits (4 bytes) + 16 bytes of
+// low nibbles (QK=32, 24 bytes). Element i = nibble_i | (qh bit i << 4),
+// value = d * code + m; the qh bit order matches Q5_0. This is ggml's
+// block_q5_1 layout (quantize_row_q5_1_ref / dequantize_row_q5_1).
+struct block_q5_1 {
+  std::uint16_t d;
+  std::uint16_t m;
   std::uint8_t qh[4];
   std::uint8_t qs[16];
 };
@@ -150,11 +172,13 @@ static_assert(sizeof(block_q3_K) == 110, "block_q3_K must be 110 bytes");
 static_assert(sizeof(block_q8_K) == 292, "block_q8_K must be 292 bytes");
 static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must be 34 bytes");
 static_assert(sizeof(block_mxfp4) == 17, "block_mxfp4 must be 17 bytes");
+static_assert(sizeof(block_nvfp4) == 36, "block_nvfp4 must be 36 bytes");
 static_assert(sizeof(block_q8_0_rocmfpx) == 33,
               "block_q8_0_rocmfpx must be 33 bytes");
 static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be 18 bytes");
 static_assert(sizeof(block_q4_1) == 20, "block_q4_1 must be 20 bytes");
 static_assert(sizeof(block_q5_0) == 22, "block_q5_0 must be 22 bytes");
+static_assert(sizeof(block_q5_1) == 24, "block_q5_1 must be 24 bytes");
 static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl must be 18 bytes");
 static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs must be 136 bytes");
 static_assert(sizeof(block_iq3_s) == 110, "block_iq3_s must be 110 bytes");
@@ -183,9 +207,15 @@ inline constexpr std::int8_t kValuesMxfp4[16] = {
     case core::GgmlType::kIQ4_NL:
     case core::GgmlType::kQ4_0_ROCMFP4:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
+    case core::GgmlType::kQ4_0_ROCMFP4_STEPS2:
+    case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS2:
+    case core::GgmlType::kQ4_0_ROCMFP4_STEPS3:
+    case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3:
     case core::GgmlType::kMXFP4:
     case core::GgmlType::kQ8_0_ROCMFPX:
       return 32;
+    case core::GgmlType::kNVFP4:
+      return 64;
     case core::GgmlType::kQ2_K:
     case core::GgmlType::kIQ2_XXS:
     case core::GgmlType::kIQ3_XXS:
@@ -269,6 +299,14 @@ float Mxfp4ScaleToFloat(std::uint8_t e) noexcept;
 // the low nibbles of qs[0..15], elements 16..31 the high nibbles.
 void DequantizeMXFP4(const void* src, float* dst, std::size_t k);
 
+// Group scale of NVFP4: one scale byte per group of 16 elements. 0 and
+// 0x7F decode to zero; otherwise the byte is an unsigned E4M3-like value
+// (4-bit exponent, 3-bit mantissa) at half scale.
+float Nvfp4ScaleToFloat(std::uint8_t x) noexcept;
+
+// Dequantize row of NVFP4 to float (k a multiple of 64).
+void DequantizeNVFP4(const void* src, float* dst, std::size_t k);
+
 // UE4M3 exponent scale used by Q8_0_ROCMFPX (exact in fp16/fp32).
 float Ue4m3ScaleToFloat(std::uint8_t e) noexcept;
 
@@ -287,6 +325,9 @@ void DequantizeQ4_1(const void* src, float* dst, std::size_t k);
 
 // Dequantize row of Q5_0 (d * (5-bit code - 16), ggml's qh mapping) to float
 void DequantizeQ5_0(const void* src, float* dst, std::size_t k);
+
+// Dequantize row of Q5_1 (d * 5-bit code + m, ggml's qh mapping) to float
+void DequantizeQ5_1(const void* src, float* dst, std::size_t k);
 
 // Exact decoded value times the float vector, one accumulation per element,
 // in the form DotProductQ8_0 uses. For the CPU oracle only.

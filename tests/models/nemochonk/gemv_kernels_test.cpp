@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -18,6 +19,10 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/models/nemochonk/kernels/rocm/gemv.hpp"
+#include "tests/testing/or_inf.hpp"
+#include "tests/testing/step_set.hpp"
+
+using superroc::test::OrInf;
 
 namespace rocm = superroc::models::nemochonk::rocm;
 using superroc::core::GgmlType;
@@ -87,8 +92,10 @@ constexpr float kHalfValues[] = {0.0009765625F, 0.001953125F, 0.00341796875F,
 
 // One decoded 4-bit code from a nibble.
 int Fp4Code(std::uint8_t nibble) {
-  const int mag3 = nibble & 7;
-  const int mag = mag3 <= 4 ? mag3 : 2 * mag3 - 4;
+  constexpr int kSets[3][8] = {{0, 1, 2, 3, 4, 6, 8, 10},
+                               {1, 3, 5, 7, 10, 12, 16, 20},
+                               {0, 1, 2, 3, 4, 5, 6, 8}};
+  const int mag = kSets[superroc::core::CurrentFp4Steps() - 1][nibble & 7];
   return (nibble & 8) != 0 ? -mag : mag;
 }
 
@@ -96,16 +103,18 @@ double Fp4Scale(std::uint8_t e) {
   if (e > 0x7e) {
     return 0.0;
   }
+  // A scale byte of the second and the third set is worth a quarter.
+  const double unit = superroc::core::CurrentFp4Steps() == 1 ? 1.0 : 0.25;
   const int exp = (e >> 3) & 0xF;
   const int man = e & 7;
   if (exp == 0) {
-    return static_cast<double>(man) / 1024.0;
+    return unit * static_cast<double>(man) / 1024.0;
   }
   const std::uint32_t bits = (static_cast<std::uint32_t>(exp + 119) << 23) |
                              (static_cast<std::uint32_t>(man) << 20);
   float value = 0.0F;
   std::memcpy(&value, &bits, 4);
-  return static_cast<double>(value);
+  return unit * static_cast<double>(value);
 }
 
 struct HostMatrix {
@@ -208,7 +217,7 @@ void CheckOutput(const std::vector<float>& y, const std::vector<float>& ref,
     const double got = static_cast<double>(y[i]);
     const double want = ref[i];
     const double denom = std::max(1.0, std::abs(want));
-    worst = std::max(worst, std::abs(got - want) / denom);
+    worst = std::max(worst, OrInf(std::abs(got - want) / denom));
   }
   if (!(worst <= kTol)) {
     throw std::runtime_error(label + ": worst relative error " +
@@ -425,11 +434,86 @@ void CheckSupported() {
   std::printf("ok %-34s\n", "supported/can_fuse checks");
 }
 
+// All logits before the existing Q8 refinement, including untouched guards.
+// Use a small matrix in CI and opt into the full vocabulary on a timing ticket.
+void CheckScreen267(unsigned rows) {
+  constexpr unsigned pad = 32, cols = 3072;
+  std::mt19937 random(267);
+  std::vector<std::uint8_t> host(size_t(rows) * (cols / 32) * 17);
+  for (size_t i = 0; i < host.size(); i += 17) {
+    for (int j = 0; j < 16; j += 4) {
+      const std::uint32_t v = random();
+      std::memcpy(host.data() + i + j, &v, 4);
+    }
+    host[i + 16] = random() % 128;
+  }
+  HipBuffer<std::uint8_t> w(host.size());
+  w.Upload(host);
+  std::vector<float> input(3 * cols);
+  for (float& v : input)
+    v = std::uniform_real_distribution<float>(-1.f, 1.f)(random);
+  HipBuffer<float> x(input.size()), a(3 * rows + 2 * pad),
+      b(3 * rows + 2 * pad);
+  x.Upload(input);
+  CheckHip(hipMemset(a.get(), 0xff, a.bytes()), "guard A");
+  CheckHip(hipMemset(b.get(), 0xff, b.bytes()), "guard B");
+  auto launch = [&](bool alt) {
+    if (!rocm::NcScreen267(w.get(), x.get(), (alt ? b : a).get() + pad, rows,
+                           alt))
+      throw std::runtime_error("267 launch");
+  };
+  auto check = [&] {
+    auto ref = a.Download(), got = b.Download();
+    for (size_t i = 0; i < ref.size(); ++i) {
+      std::uint32_t bits;
+      std::memcpy(&bits, &ref[i], 4);
+      const bool guard = i < pad || i >= ref.size() - pad;
+      if ((guard ? bits != 0xffffffffu : !std::isfinite(ref[i])) ||
+          std::memcmp(&ref[i], &got[i], 4)) {
+        std::fprintf(stderr, "267 mismatch index=%zu A=%a B=%a\n", i, ref[i],
+                     got[i]);
+        throw std::runtime_error("267 exactness");
+      }
+    }
+  };
+  launch(false);
+  launch(true);
+  check();
+  if (rows == 262144) {
+    hipEvent_t start, end;
+    CheckHip(hipEventCreate(&start), "event");
+    CheckHip(hipEventCreate(&end), "event");
+    for (int arm : {0, 1, 1, 0, 1, 0, 0, 1}) {
+      launch(arm);
+      CheckHip(hipEventRecord(start), "start");
+      for (int i = 0; i < 8; ++i)
+        launch(arm);
+      CheckHip(hipEventRecord(end), "end");
+      CheckHip(hipEventSynchronize(end), "sync");
+      float ms;
+      CheckHip(hipEventElapsedTime(&ms, start, end), "elapsed");
+      std::printf("HEAD267 arm=%d ms=%.6f\n", arm, ms / 8);
+    }
+    CheckHip(hipEventDestroy(start), "destroy");
+    CheckHip(hipEventDestroy(end), "destroy");
+    check();
+  }
+  std::printf("HEAD267 exact=%u guards=ok\n", 3 * rows);
+}
+
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   try {
     CheckSupported();
+    CheckScreen267(256);
+    if (std::getenv("SUPERROC_NEMO_BENCH267")) {
+      CheckScreen267(262144);
+      return 0;
+    }
     const struct ShapeCase {
       std::uint64_t rows;
       std::uint64_t cols;

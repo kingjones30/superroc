@@ -13,7 +13,11 @@
 //
 // Usage:
 //   raon1_dflash_bench <model.gguf> --draft FILE --prompts FILE --tag TAG
-//                      --out DIR [--max-tokens 256] [--probe 2]
+//                      --out DIR [--max-tokens 256] [--context-pad TOKENS]
+//                      [--probe 2]
+//
+// --context-pad repeats the question up to a context length. That is for the
+// cost of a step or a check at that length, not for the drafter's gain.
 //
 // Needs the GPU: build with ENGINE_ENABLE_HIP and run it on a free GPU.
 
@@ -624,6 +628,10 @@ int main(int argc, char** argv) {
       ids = std::move(padded);
     }
     std::printf("CONTEXT_PAD tokens %u\n", context_pad);
+    std::printf(
+        "WARNING the context repeats the question, which is easy to draft: the "
+        "drafted speed and acceptance of this run do not hold for real "
+        "prompts. Give real documents in --prompts instead.\n");
     std::fflush(stdout);
   }
 

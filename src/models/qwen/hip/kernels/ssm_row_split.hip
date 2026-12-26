@@ -396,7 +396,7 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
     std::size_t qkv_size, std::uint32_t num_key_heads, std::uint32_t num_heads,
     std::uint32_t key_dim, std::uint32_t val_dim, hipStream_t stream,
     QwenRecurrentStateStorage state_storage, void* fp16_out,
-    SsmPassCheckpoint checkpoint) {
+    std::span<const SsmPassCheckpoint> checkpoints) {
   if (!IsDeltaNetRowSplitSupported(key_dim, val_dim)) {
     throw std::invalid_argument(
         "row-split Qwen recurrent state requires 128x128 matrices");
@@ -420,7 +420,7 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
       conv_out, kq_scales, qkv_size, num_key_heads);
   SUPERROC_CHECK_LAUNCH("BatchedDeltaNetPrepKqKernel");
 
-  if (checkpoint.rows != 0) {
+  for (const auto& checkpoint : checkpoints) {
     SsmConvHistoryKernel<<<static_cast<unsigned int>((qkv_size + 255) / 256),
                            256, 0, stream>>>(
         qkv_in, conv_layer_in, checkpoint.conv + conv_layer_offset,
@@ -437,7 +437,6 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
   SUPERROC_CHECK_LAUNCH("BatchedDeltaNetPrepAlphaBetaKernel");
 
   const std::size_t inner_size = static_cast<std::size_t>(num_heads) * val_dim;
-  const auto batch_i = static_cast<int>(batch_size);
   const auto qkv_i = static_cast<int>(qkv_size);
   const auto inner_i = static_cast<int>(inner_size);
   const auto kh_i = static_cast<int>(num_key_heads);
@@ -447,38 +446,41 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
                           bool kDiverge>() {
     const dim3 grid(val_dim / RowSplitRowsPerBlock<32, kRowsPerLane>(),
                     num_heads);
-    const int first_rows =
-        checkpoint.rows != 0 ? static_cast<int>(checkpoint.rows) : batch_i;
-    BatchedDeltaNetRowSplitKernel<StateT, 32, kRowsPerLane, kPrefetch, kDiverge>
-        <<<grid, 256, 0, stream>>>(
-            conv_out, kq_scales, alpha_beta,
-            static_cast<StateT*>(state.recurrent_out), out_buf, layer_idx,
-            first_rows, qkv_i, inner_i, kh_i, h_i,
-            static_cast<const StateT*>(state.recurrent_in));
-    SUPERROC_CHECK_LAUNCH("BatchedDeltaNetRowSplitKernel<StateT, 32, kRowsPerLane, kPrefetch, kDiverge>");
-    if (checkpoint.rows != 0) {
-      // Every per-row buffer advances by its own stride, so the rest of the
-      // pass is the same kernel on the same state from the checkpoint row on.
-      const std::size_t layer_elements = static_cast<std::size_t>(num_heads) *
-                                         kRowSplitDim * kRowSplitDim;
-      const std::size_t rows = checkpoint.rows;
-      const std::size_t layer_offset = layer_idx * layer_elements;
-      if (hipMemcpyAsync(
-              static_cast<StateT*>(checkpoint.recurrent) + layer_offset,
+    const std::size_t layer_elements =
+        static_cast<std::size_t>(num_heads) * kRowSplitDim * kRowSplitDim;
+    const std::size_t layer_offset = layer_idx * layer_elements;
+    // Every per-row buffer advances by its own stride, so behind a checkpoint
+    // the pass goes on as the same kernel on the same state from that row.
+    std::size_t begin = 0;
+    for (std::size_t part = 0; part <= checkpoints.size(); ++part) {
+      const std::size_t end =
+          part < checkpoints.size() ? checkpoints[part].rows : batch_size;
+      const auto run = [&]<bool kPinned>() {
+        BatchedDeltaNetRowSplitKernel<StateT, 32, kRowsPerLane, kPrefetch,
+                                      kPinned>
+            <<<grid, 256, 0, stream>>>(
+                conv_out + (begin * qkv_size),
+                kq_scales + (begin * num_key_heads * 3),
+                alpha_beta + (begin * num_heads * 2),
+                static_cast<StateT*>(state.recurrent_out),
+                out_buf + (begin * inner_size), layer_idx,
+                static_cast<int>(end - begin), qkv_i, inner_i, kh_i, h_i,
+                static_cast<const StateT*>(state.recurrent_in));
+        SUPERROC_CHECK_LAUNCH("BatchedDeltaNetRowSplitKernel<StateT, 32, kRowsPerLane, kPrefetch, kPinned>");
+      };
+      if (kDiverge && part == 0)
+        run.template operator()<true>();
+      else
+        run.template operator()<false>();
+      if (part < checkpoints.size() &&
+          hipMemcpyAsync(
+              static_cast<StateT*>(checkpoints[part].recurrent) + layer_offset,
               static_cast<StateT*>(state.recurrent_out) + layer_offset,
               layer_elements * sizeof(StateT), hipMemcpyDeviceToDevice,
               stream) != hipSuccess) {
         throw std::runtime_error("recurrent state checkpoint copy failed");
       }
-      BatchedDeltaNetRowSplitKernel<StateT, 32, kRowsPerLane, kPrefetch, false>
-          <<<grid, 256, 0, stream>>>(
-              conv_out + (rows * qkv_size),
-              kq_scales + (rows * num_key_heads * 3),
-              alpha_beta + (rows * num_heads * 2),
-              static_cast<StateT*>(state.recurrent_out),
-              out_buf + (rows * inner_size), layer_idx,
-              batch_i - first_rows, qkv_i, inner_i, kh_i, h_i, nullptr);
-      SUPERROC_CHECK_LAUNCH("BatchedDeltaNetRowSplitKernel tail");
+      begin = end;
     }
   };
   const auto launch_diverge =

@@ -145,7 +145,7 @@ __device__ __forceinline__ int2 TableLookup16(int q4) {
 __device__ __forceinline__ int Dot4(int a, int b, int c) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || \
     defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) ||            \
-    defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1200__) || defined(__gfx1201__))
   return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else
   const std::int8_t* pa = reinterpret_cast<const std::int8_t*>(&a);
@@ -254,7 +254,8 @@ __global__ void MoeRouterScoreKernel(const float* __restrict__ sc,
 __global__ void MoeRouterTopKKernel(const float* __restrict__ prob,
                                     const float* __restrict__ score,
                                     std::int32_t* __restrict__ ids,
-                                    float* __restrict__ weights) {
+                                    float* __restrict__ weights, float floor,
+                                    bool leave_out) {
   __shared__ float s_prob[kMoeExperts];
   __shared__ float s_score[kMoeExperts];
   __shared__ std::uint8_t s_used[kMoeExperts];
@@ -329,13 +330,19 @@ __global__ void MoeRouterTopKKernel(const float* __restrict__ prob,
     const float norm = sum > 0.0f ? kMoeWeightsScale / sum : 0.0f;
     std::int32_t* out_ids = ids + static_cast<std::size_t>(t) * kMoeTopK;
     float* out_w = weights + static_cast<std::size_t>(t) * kMoeTopK;
+    // A slot below floor * sum counts as nothing: weight 0, and id -2 when
+    // the caller leaves such slots out. The kept weights keep their scale,
+    // no renormalising.
+    const float limit = floor * sum;
     for (std::uint32_t k = 0; k < kMoeTopK; ++k) {
       // A pick always lands on one of the 512 rows; the guard keeps a
       // hypothetical empty round away from an out-of-range read.
       const std::uint32_t e = static_cast<std::uint32_t>(
           s_ids[k] >= 0 ? s_ids[k] : 0);
-      out_ids[k] = static_cast<std::int32_t>(e);
-      out_w[k] = s_prob[e] * norm;
+      const bool kept = MoeFloorKept(s_prob[e], limit);
+      out_ids[k] =
+          kept || !leave_out ? static_cast<std::int32_t>(e) : -2;
+      out_w[k] = kept ? s_prob[e] * norm : 0.0f;
     }
   }
 }
@@ -373,6 +380,11 @@ __global__ void MoeRoutedKernel(const float* __restrict__ z,
   const std::int32_t* row_ids = ids + static_cast<std::size_t>(t) * kMoeTopK;
   const float* row_w = weights + static_cast<std::size_t>(t) * kMoeTopK;
   for (std::uint32_t slot = 0; slot < kMoeTopK; ++slot) {
+    // A left-out slot reads no weights and adds nothing; its weight is 0.
+    // The test is uniform: every thread of the block reads the same id.
+    if (row_ids[slot] == -2 || row_w[slot] == 0.0f) {
+      continue;
+    }
     const std::uint32_t expert = static_cast<std::uint32_t>(row_ids[slot]);
     const float wgt = row_w[slot];
     const std::uint8_t* up =
@@ -471,8 +483,11 @@ __global__ void MoeRoutedQuantizeZKernel(const float* __restrict__ z,
                                          MoeQ8Block* __restrict__ z8,
                                          const int* ids, unsigned* routes, const float* weights, unsigned keep) {
   if (keep && threadIdx.x < kMoeTopK) {
-    // Only the direct quantized path can consume this compact map.
+    // Only the direct quantized path can consume this compact map. Every entry
+    // is written: one of a left-out slot leads to its id -2, for which no kernel
+    // reads an expert, and the second map marks that slot invalid.
     const unsigned slot=threadIdx.x, base=blockIdx.x*kMoeTopK;
+    const bool empty = ids[base+slot] == -2;
     const float w=weights[base+slot];
     unsigned rank=0;
 #pragma unroll
@@ -483,26 +498,32 @@ __global__ void MoeRoutedQuantizeZKernel(const float* __restrict__ z,
                        : (other>w || (other==w && j<slot));
     }
     if (rank<keep) routes[blockIdx.x*keep+rank]=base+slot;
-    routes[gridDim.x*keep+base+slot]=rank<keep;
+    routes[gridDim.x*keep+base+slot]=rank<keep && !empty;
   } else if (!keep && routes && gridDim.x == 2 && threadIdx.x < 32) {
     const unsigned i = blockIdx.x * kMoeTopK + threadIdx.x;
     const int own = threadIdx.x < kMoeTopK ? ids[i] : -1;
     const int alt = threadIdx.x < kMoeTopK
         ? ids[(1 - blockIdx.x) * kMoeTopK + threadIdx.x] : -2;
-    unsigned pack = i + 1;
+    // A left-out slot shares with nothing, not even another left-out slot.
+    unsigned pack = (threadIdx.x < kMoeTopK && own == -2) ? 0 : i + 1;
 #pragma unroll
     for (unsigned j = 0; j < kMoeTopK; ++j) {
-      if (own == __shfl(alt, j, 32))
+      if (own != -2 && own == __shfl(alt, j, 32))
         pack = blockIdx.x ? 0 : (pack | ((kMoeTopK + j + 1) << 8));
     }
     if (threadIdx.x < kMoeTopK) routes[i] = pack;
   } else if (routes && threadIdx.x < kMoeTopK) {
     const unsigned i = blockIdx.x * kMoeTopK + threadIdx.x;
-    unsigned pack = 0;
-    for (int j = gridDim.x * kMoeTopK - 1; j >= 0; --j) {
-      if (ids[j] == ids[i]) pack = (pack << 8) | (j + 1);
+    // A left-out slot owns no expert row, so it joins no duplicate group.
+    if (ids[i] == -2) {
+      routes[i] = 0;
+    } else {
+      unsigned pack = 0;
+      for (int j = gridDim.x * kMoeTopK - 1; j >= 0; --j) {
+        if (ids[j] == ids[i]) pack = (pack << 8) | (j + 1);
+      }
+      routes[i] = ((pack & 255) == i + 1) ? pack : 0;
     }
-    routes[i] = ((pack & 255) == i + 1) ? pack : 0;
   }
   const std::uint32_t t = blockIdx.x;
   const float* row = z + static_cast<std::size_t>(t) * kMoeLatent;
@@ -523,6 +544,11 @@ __device__ __forceinline__ void MoeRoutedUpTile(const MoeQ8Block* __restrict__ z
                                   float* __restrict__ h) {
   const std::uint32_t t = blockIdx.y / kMoeTopK;
   const std::uint32_t slot = blockIdx.y % kMoeTopK;
+  // A left-out slot writes no hidden row; the combine skips its weight of 0.
+  // The test is uniform: every thread of the block reads the same id.
+  if (ids[static_cast<std::size_t>(t) * kMoeTopK + slot] == -2) {
+    return;
+  }
   const std::uint32_t expert = static_cast<std::uint32_t>(
       ids[static_cast<std::size_t>(t) * kMoeTopK + slot]);
   const MoeMxfp4Block* up = reinterpret_cast<const MoeMxfp4Block*>(
@@ -558,6 +584,11 @@ __global__ __launch_bounds__(256) void VerifyUpQ8(const MoeQ8Block* __restrict__
   const unsigned tile_id = Stripe ? blockIdx.y : blockIdx.x;
   const std::uint32_t t = slot_id / kMoeTopK;
   const std::uint32_t slot = slot_id % kMoeTopK;
+  // A left-out slot writes no activation block; the combine skips its weight
+  // of 0. The map never holds one, this covers the direct launch.
+  if (ids[static_cast<std::size_t>(t) * kMoeTopK + slot] == -2) {
+    return;
+  }
   const std::uint32_t expert = static_cast<std::uint32_t>(
       ids[static_cast<std::size_t>(t) * kMoeTopK + slot]);
   const MoeMxfp4Block* up = reinterpret_cast<const MoeMxfp4Block*>(
@@ -638,6 +669,9 @@ __global__ __launch_bounds__(256) void SharedUpVerify(
     MoeQ8Block* __restrict__ h8) {
   const unsigned pack = routes[blockIdx.y];
   if (!pack) return;
+  // The duplicate search leaves -2 out of every pack; this keeps a stale
+  // pack away from an out-of-range read.
+  if (ids[blockIdx.y] == -2) return;
   const auto* w = reinterpret_cast<const MoeMxfp4Block*>(
       up + static_cast<std::size_t>(ids[blockIdx.y])*kMoeUpExpertBytes);
   __shared__ float scratch[Max*kUpTileRows];
@@ -678,6 +712,11 @@ __device__ __forceinline__ void MoeRoutedDownTile(const MoeQ8Block* __restrict__
   const unsigned tile_id = Stripe ? blockIdx.y : blockIdx.x;
   const std::uint32_t t = slot_id / kMoeTopK;
   const std::uint32_t slot = slot_id % kMoeTopK;
+  // A left-out slot writes no partial row; the combine skips its weight of 0.
+  // The map never holds one, this covers the direct launch.
+  if (ids[static_cast<std::size_t>(t) * kMoeTopK + slot] == -2) {
+    return;
+  }
   const std::uint32_t expert = static_cast<std::uint32_t>(
       ids[static_cast<std::size_t>(t) * kMoeTopK + slot]);
   const MoeMxfp4Block* down = reinterpret_cast<const MoeMxfp4Block*>(
@@ -731,6 +770,10 @@ __global__ void MoeUnionKernel(const MoeQ8Block* __restrict__ input,
                                float* __restrict__ output) {
   const unsigned pack = routes[blockIdx.y];
   if (!pack) return;
+  // The duplicate search leaves -2 out of every pack; this keeps a stale
+  // pack away from an out-of-range read. The single-slot path checks the id
+  // again inside its tile.
+  if (ids[blockIdx.y] == -2) return;
   if (pack <= 255) {
     if constexpr (Up)
       MoeRoutedUpTile(input, ids, weights, output);
@@ -799,6 +842,9 @@ __global__ void MoeRoutedCombineKernel(const float* __restrict__ partial,
   for (std::uint32_t slot = 0; slot < kMoeTopK; ++slot) {
     if (valid && !valid[t*kMoeTopK+slot]) continue;
     const float w = weights[static_cast<std::size_t>(t) * kMoeTopK + slot];
+    // A zero weight adds nothing, and its row may hold old memory: 0 times
+    // infinity is not a number, so the row is not read at all.
+    if (w == 0.0f) continue;
     const float* p = partial +
                      (static_cast<std::size_t>(t) * kMoeTopK + slot) *
                          kMoeLatent;
@@ -884,7 +930,7 @@ RouterTiling RouterTile(std::uint32_t tokens) {
 
 bool MoeRouter(const float* sc, const float* gate_inp, const float* bias,
                std::int32_t* ids, float* weights, std::uint32_t tokens,
-               hipStream_t stream) {
+               hipStream_t stream, float floor, bool leave_out) {
   if (sc == nullptr || gate_inp == nullptr || bias == nullptr ||
       ids == nullptr || weights == nullptr) {
     return false;
@@ -892,6 +938,9 @@ bool MoeRouter(const float* sc, const float* gate_inp, const float* bias,
   if (tokens == 0) {
     return true;
   }
+  // Ten slots share one token, so the largest share is at least a tenth and
+  // the heaviest expert always stays.
+  floor = MoeClampFloor(floor);
   const std::size_t per_token = 2 * static_cast<std::size_t>(kMoeExperts);
   float* scratch = Reserve(g_router_scratch, per_token * tokens);
   if (scratch == nullptr) {
@@ -912,7 +961,7 @@ bool MoeRouter(const float* sc, const float* gate_inp, const float* bias,
     return false;
   }
   hipLaunchKernelGGL(MoeRouterTopKKernel, dim3(tokens), dim3(kThreads), 0,
-                     stream, prob, score, ids, weights);
+                     stream, prob, score, ids, weights, floor, leave_out);
   return Launched(hipGetLastError());
 }
 

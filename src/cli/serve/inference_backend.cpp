@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -25,13 +26,21 @@
 
 #include "src/cli/serve/component_text_cache.hpp"
 #include "src/cli/serve/generated_history.hpp"
+#include "src/cli/serve/generation_metrics.hpp"
+#include "src/cli/serve/glimmer_prompt.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/nanbeige_chat.hpp"
+#include "src/cli/serve/reasoning_tags.hpp"
+#include "src/cli/serve/shared_prefix.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/cli/serve/thought_log.hpp"
+#include "src/core/amd/target.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_identity.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/layer_placement.hpp"
+#include "src/core/hip/local_vram.hpp"
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
 #include "src/core/model_family.hpp"
@@ -75,6 +84,7 @@
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
+#include "src/core/hip/state_memory.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"  // Slot sets.
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"    // codes.
 #include "src/core/speculative/alternating_draft_backend.hpp"
@@ -87,11 +97,14 @@
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
 #include "src/models/qwen/hip/mtp/kat_mtp_pmin.hpp"  // KAT-MTP:
 #include "src/models/qwen/hip/mtp/snapshot_guard.hpp"  // draft/target position check.
 #include "src/models/qwen/moe/dispatch.hpp"            // KAT:
-#include "src/models/qwen/state.hpp"                   // KAT:
+#include "src/models/qwen/moe/qwen_moe_prefill.hpp"
+#include "src/models/qwen/qwen_fp4_f16_gate.hpp"
+#include "src/models/qwen/state.hpp"  // KAT:
 // Raon-1 mini: the engine exists only in the ROCm build, so the runner and its
 // loader are HIP-guarded like the other GPU-only families.
 #include "src/cli/serve/gemma4_text_runner.hpp"
@@ -99,6 +112,7 @@
 #include "src/cli/serve/raon1_text_runner.hpp"
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
 #include "src/models/nemochonk/engine.hpp"
+#include "src/models/nemochonk/vision/encoder.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
@@ -161,6 +175,23 @@ void LogFp4SlotRefusals(const char* phase) {
 
 #if defined(ENGINE_ENABLE_HIP)
 
+/// The Gemma 4 MTP drafter with its shortlist head: a draft step scores the
+/// common vocabulary rows and returns to the whole head while the text keeps
+/// leaving them. Only the speed depends on it, the target verifies every
+/// token. SUPERROC_G4_DRAFT_SHORTLIST=0 always scores the whole head.
+std::unique_ptr<models::gemma4::gpu::MtpGpu> LoadGemma4Drafter(
+    const std::string& path, std::uint32_t max_context, std::string* error) {
+  auto drafter = models::gemma4::gpu::MtpGpu::Load(path, max_context, error);
+  const char* env = core::GetEnv("SUPERROC_G4_DRAFT_SHORTLIST");
+  const bool shortlist = env == nullptr || std::string_view(env) != "0";
+  if (drafter != nullptr && shortlist &&
+      !drafter->SetShortlist(
+          models::gemma4::DraftHeadRows(drafter->config().vocab_size), error)) {
+    return nullptr;
+  }
+  return drafter;
+}
+
 bool ValidNemoDraft(const TextSpeculativeConfig& config, std::string* error) {
   if (config.backend == TextSpeculativeBackend::kDisabled &&
       !config.prompt_lookup)
@@ -198,7 +229,8 @@ bool ValidNemoDraft(const TextSpeculativeConfig& config, std::string* error) {
     std::snprintf(buffer, sizeof(buffer),
                   "mtp depth=%u p_min=%.2f sampled_requests=draft",
                   config.max_draft_tokens,
-                  static_cast<double>(hip::MtpEffectivePMin(moe_block)));
+                  static_cast<double>(config.draft_gate.value_or(
+                      hip::MtpEffectivePMin(moe_block))));
     return buffer;
   }
   if (config.backend == TextSpeculativeBackend::kDFlash)
@@ -276,10 +308,12 @@ tokenization::ChatTemplateOptions QwenChatOptions(
   // The rendered prompt may be as long as the context can hold.
   options.max_output_bytes =
       tokenization::RenderedPromptBoundBytes(max_context);
+  if (request.response_format)
+    options.json_schema_json = request.response_format->schema();
   return options;
 }
 
-std::optional<std::size_t> CountQwenPromptTokens(
+std::size_t CountQwenImagePromptTokens(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
     std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
@@ -288,14 +322,6 @@ std::optional<std::size_t> CountQwenPromptTokens(
       request.tool_choice == ChatRequest::ToolChoice::kNone
           ? std::span<const tokenization::ChatTool>{}
           : std::span<const tokenization::ChatTool>{request.tools};
-  if (std::ranges::none_of(request.messages,
-                           [](const auto& m) { return !m.images.empty(); })) {
-    const auto tokens = tokenization::QwenChatTemplate::RenderAndTokenize(
-        tokenizer, request.messages, tools, options);
-    if (!tokens)
-      return std::nullopt;
-    return tokens->size();
-  }
   // Reuse generation's CPU image preparation, including resize, token
   // expansion and projector validation. Counting does not encode images on
   // the GPU or admit the prompt to an execution context. Keep only the shared
@@ -424,7 +450,7 @@ void PrepareVision(
 }
 
 constexpr std::string_view kDeepSeekStateAbi =
-    "deepseek-v4-flash-gfx1151-state-v4";
+    "deepseek-v4-flash-" SUPERROC_COMPILED_TARGET "-state-v4";
 constexpr std::array<std::uint8_t, 8> kQwenPersistentSnapshotMagic = {
     'G', 'Q', 'W', 'R', 'U', 'N', '0', '1'};
 constexpr std::uint32_t kQwenPersistentPayloadVersion = 3;
@@ -438,19 +464,24 @@ constexpr std::string_view QwenStateAbi(bool speculative,
                                         bool bf16_recurrent_state) noexcept {
   if (bf16_recurrent_state) {
     if (speculative) {
-      return fp16_attention_kv
-                 ? "qwen-gfx1151-dflash-state-v4-fp16-kv-bf16-recurrent"
-                 : "qwen-gfx1151-dflash-state-v4-fp32-kv-bf16-recurrent";
+      return fp16_attention_kv ? "qwen-" SUPERROC_COMPILED_TARGET
+                                 "-dflash-state-v4-fp16-kv-bf16-recurrent"
+                               : "qwen-" SUPERROC_COMPILED_TARGET
+                                 "-dflash-state-v4-fp32-kv-bf16-recurrent";
     }
-    return fp16_attention_kv ? "qwen-gfx1151-state-v3-fp16-kv-bf16-recurrent"
-                             : "qwen-gfx1151-state-v3-fp32-kv-bf16-recurrent";
+    return fp16_attention_kv ? "qwen-" SUPERROC_COMPILED_TARGET
+                               "-state-v3-fp16-kv-bf16-recurrent"
+                             : "qwen-" SUPERROC_COMPILED_TARGET
+                               "-state-v3-fp32-kv-bf16-recurrent";
   }
   if (speculative) {
-    return fp16_attention_kv ? "qwen-gfx1151-dflash-state-v3-fp16-kv"
-                             : "qwen-gfx1151-dflash-state-v3-fp32-kv";
+    return fp16_attention_kv
+               ? "qwen-" SUPERROC_COMPILED_TARGET "-dflash-state-v3-fp16-kv"
+               : "qwen-" SUPERROC_COMPILED_TARGET "-dflash-state-v3-fp32-kv";
   }
-  return fp16_attention_kv ? "qwen-gfx1151-state-v2-fp16-kv"
-                           : "qwen-gfx1151-state-v2-fp32-kv";
+  return fp16_attention_kv
+             ? "qwen-" SUPERROC_COMPILED_TARGET "-state-v2-fp16-kv"
+             : "qwen-" SUPERROC_COMPILED_TARGET "-state-v2-fp32-kv";
 }
 
 // Q8_0-block KV snapshots carry int8 + fp16 scales instead of f16 planes, so
@@ -465,11 +496,14 @@ constexpr std::string_view QwenStateAbi(bool speculative,
                         bf16_recurrent_state);
   }
   if (bf16_recurrent_state) {
-    return speculative ? "qwen-gfx1151-dflash-state-v3-int8-kv-bf16-recurrent"
-                       : "qwen-gfx1151-state-v2-int8-kv-bf16-recurrent";
+    return speculative ? "qwen-" SUPERROC_COMPILED_TARGET
+                         "-dflash-state-v3-int8-kv-bf16-recurrent"
+                       : "qwen-" SUPERROC_COMPILED_TARGET
+                         "-state-v2-int8-kv-bf16-recurrent";
   }
-  return speculative ? "qwen-gfx1151-dflash-state-v3-int8-kv"
-                     : "qwen-gfx1151-state-v2-int8-kv";
+  return speculative ? "qwen-" SUPERROC_COMPILED_TARGET
+                       "-dflash-state-v3-int8-kv"
+                     : "qwen-" SUPERROC_COMPILED_TARGET "-state-v2-int8-kv";
 }
 
 // LFM2: a DSpark session carries draft state a plain session cannot
@@ -477,16 +511,20 @@ constexpr std::string_view QwenStateAbi(bool speculative,
 constexpr std::string_view Lfm2StateAbi(bool speculative,
                                         bool fp16_attention_kv) noexcept {
   if (speculative) {
-    return fp16_attention_kv ? "lfm2-gfx1151-dflash-state-v2-fp16-kv-conv"
-                             : "lfm2-gfx1151-dflash-state-v1-fp32-kv-conv";
+    return fp16_attention_kv ? "lfm2-" SUPERROC_COMPILED_TARGET
+                               "-dflash-state-v2-fp16-kv-conv"
+                             : "lfm2-" SUPERROC_COMPILED_TARGET
+                               "-dflash-state-v1-fp32-kv-conv";
   }
-  return fp16_attention_kv ? "lfm2-gfx1151-state-v2-fp16-kv-conv"
-                           : "lfm2-gfx1151-state-v1-fp32-kv-conv";
+  return fp16_attention_kv
+             ? "lfm2-" SUPERROC_COMPILED_TARGET "-state-v2-fp16-kv-conv"
+             : "lfm2-" SUPERROC_COMPILED_TARGET "-state-v1-fp32-kv-conv";
 }
 
 constexpr std::string_view FlintStateAbi(bool glimmer_fp16_kv) noexcept {
-  return glimmer_fp16_kv ? "flint-gfx1151-state-v1-fp32-kv-f16plane"
-                         : "flint-gfx1151-state-v1-fp32-kv";
+  return glimmer_fp16_kv
+             ? "flint-" SUPERROC_COMPILED_TARGET "-state-v1-fp32-kv-f16plane"
+             : "flint-" SUPERROC_COMPILED_TARGET "-state-v1-fp32-kv";
 }
 
 // Compact ring KV state ABI: a sliding-window ring stores W rows in place,
@@ -499,6 +537,21 @@ constexpr std::string_view RingKvStateAbi(bool speculative) noexcept {
 
 bool DiskCacheEnabled(const TextDiskCacheConfig& config) noexcept {
   return !config.directory.empty();
+}
+
+/// What the runner pool needs of the server's disk settings; nullopt without a
+/// disk tier.
+std::optional<TextRunnerDiskCacheOptions> RunnerDiskCache(
+    TextDiskCacheConfig config) {
+  if (!DiskCacheEnabled(config))
+    return std::nullopt;
+  return TextRunnerDiskCacheOptions{
+      .directory = std::move(config.directory),
+      .capacity_bytes = config.capacity_bytes,
+      .staging_capacity_bytes = config.staging_capacity_bytes,
+      .automatic = config.automatic,
+      .automatic_room_bytes = config.automatic_room_bytes,
+  };
 }
 
 bool IsSha256Hex(std::string_view value) noexcept {
@@ -600,7 +653,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
     const speculative::SpeculativeOptions& speculative_options, bool lfm2,
     bool flint, bool mtp, bool minicpm5 = false, bool north = false,
     bool pair = false, std::string_view second_draft_artifact_fingerprint = {},
-    bool ring_kv = false) {
+    bool ring_kv = false, std::string_view moe_prompt_route = {}) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "Qwen disk cache requires an artifact fingerprint");
@@ -628,57 +681,59 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
               : QwenStateAbi(speculative, execution_policy.kv_cache_storage,
                              execution_policy.UsesBf16RecurrentState());
   std::ostringstream identity;
-  identity
-      << "schema=superroc-text-continuation-v2\n"
-      << "model_kind="
-      << (flint  ? std::string_view("flint")
-          : lfm2 ? superroc::core::ModelFamilyArch(
-                       superroc::core::ModelFamilyId::kLfm2Moe)
-                 : std::string_view("qwen3.8"))
-      << "\n"
-      << "artifact_id=" << core::kGgufIdentityScheme << ':'
-      << artifact_fingerprint << '\n'
-      << "tokenizer=embedded-in-artifact\n"
-      << "chat_template="
-      << (north      ? "north-minicode-v1"
-          : minicpm5 ? "minicpm5-chatml-think-v1"
-          : flint    ? "flint-roles-v1"
-          : lfm2     ? "lfm2-chatml-think-v1"
-                     : "qwen38-reasoning-compiled-v3")
-      << "\n"
-      << "chat_template_reference_sha256="
-      << (north      ? tokenization::kNorthChatTemplateSha256
-          : minicpm5 ? tokenization::kMiniCpm5ChatTemplateSha256
-          : flint    ? tokenization::kFlintChatTemplateSha256
-          : lfm2     ? tokenization::QwenChatTemplate::Lfm2TemplateSha256()
-                     : tokenization::QwenChatTemplate::OfficialTemplateSha256())
-      << '\n'
-      << "state_abi=" << state_abi << '\n'
-      << "payload_layout="
-      << (lfm2 ? "lfm2-gfx1151-live-prefix-v1" : "qwen-gfx1151-live-prefix-v3")
-      << "\n"
-      // Older learned boundaries could keep logits from an earlier
-      // prefix. Their payload has no readiness tag to distinguish them.
-      << "checkpoint_frontier=complete-prefix-v1\n"
-      << "numerics=" << (lfm2 ? "lfm2-fp32-v1" : "qwen-bf16-fp32-prefill-v1")
-      << "\n"
-      << "rmsnorm=fused-square-sum-v1\n"
-      << "prefill_attention=visible-causal-tail-v1\n"
-      << "attention_split_min_context="
-      << hip::detail::kSplitKDecodeAttentionMinContext << '\n'
-      << "attention_split_count="
-      << hip::detail::kSplitKDecodeAttentionMaxSplits << '\n'
-      << "kv_storage="
-      << (execution_policy.UsesInt8AttentionKv()   ? "int8"
-          : execution_policy.UsesFp16AttentionKv() ? "fp16"
-                                                   : "fp32")
-      << '\n'
-      << "recurrent_storage="
-      << (execution_policy.UsesBf16RecurrentState() ? "bf16" : "fp32") << '\n'
-      << "context_tokens=" << max_context << '\n'
-      << "position_policy=absolute-v1\n"
-      << "rope_window_policy=qwen-gguf-config-v1\n"
-      << "adapters=none\n";
+  identity << "schema=superroc-text-continuation-v2\n"
+           << "model_kind="
+           << (flint  ? std::string_view("flint")
+               : lfm2 ? superroc::core::ModelFamilyArch(
+                            superroc::core::ModelFamilyId::kLfm2Moe)
+                      : std::string_view("qwen3.8"))
+           << "\n"
+           << "artifact_id=" << core::kGgufIdentityScheme << ':'
+           << artifact_fingerprint << '\n'
+           << "tokenizer=embedded-in-artifact\n"
+           << "chat_template="
+           << (north      ? "north-minicode-v1"
+               : minicpm5 ? "minicpm5-chatml-think-v1"
+               : flint    ? "flint-roles-v1"
+               : lfm2     ? "lfm2-chatml-think-v1"
+                          : "qwen38-reasoning-compiled-v3")
+           << "\n"
+           << "chat_template_reference_sha256="
+           << (north      ? tokenization::kNorthChatTemplateSha256
+               : minicpm5 ? tokenization::kMiniCpm5ChatTemplateSha256
+               : flint    ? tokenization::kFlintChatTemplateSha256
+               : lfm2
+                   ? tokenization::QwenChatTemplate::Lfm2TemplateSha256()
+                   : tokenization::QwenChatTemplate::OfficialTemplateSha256())
+           << '\n'
+           << "state_abi=" << state_abi << '\n'
+           << "payload_layout="
+           << (lfm2 ? "lfm2-" SUPERROC_COMPILED_TARGET "-live-prefix-v1"
+                    : "qwen-" SUPERROC_COMPILED_TARGET "-live-prefix-v3")
+           << "\n"
+           // Older learned boundaries could keep logits from an earlier
+           // prefix. Their payload has no readiness tag to distinguish them.
+           << "checkpoint_frontier=complete-prefix-v1\n"
+           << "numerics="
+           << (lfm2 ? "lfm2-fp32-v1" : "qwen-bf16-fp32-prefill-v1") << "\n"
+           << "rmsnorm=fused-square-sum-v1\n"
+           << "prefill_attention=visible-causal-tail-v1\n"
+           << "attention_split_min_context="
+           << hip::detail::kSplitKDecodeAttentionMinContext << '\n'
+           << "attention_split_count="
+           << hip::detail::kSplitKDecodeAttentionMaxSplits << '\n'
+           << "kv_storage="
+           << (execution_policy.UsesInt8AttentionKv()   ? "int8"
+               : execution_policy.UsesFp16AttentionKv() ? "fp16"
+                                                        : "fp32")
+           << '\n'
+           << "recurrent_storage="
+           << (execution_policy.UsesBf16RecurrentState() ? "bf16" : "fp32")
+           << '\n'
+           << "context_tokens=" << max_context << '\n'
+           << "position_policy=absolute-v1\n"
+           << "rope_window_policy=qwen-gguf-config-v1\n"
+           << "adapters=none\n";
   if (speculative && pair) {
     // Per-request entries may hold a cold idle child, which per-step
     // cannot restore; the layouts do not mix.
@@ -686,7 +741,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
                                   ? "alternating-pair-v2"
                                   : "alternating-pair-v1";
     identity
-        << "draft_backend=dflash2-mtp-gfx1151-v1\n"
+        << "draft_backend=dflash2-mtp-" SUPERROC_COMPILED_TARGET "-v1\n"
         << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
         << draft_artifact_fingerprint << '\n'
         << "second_draft_artifact_id=" << core::kGgufIdentityScheme << ':'
@@ -713,7 +768,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
         << "draft_target_verification=decode-equivalent-v1\n";
   }
   if (speculative && mtp && !pair) {
-    identity << "draft_backend=mtp-gfx1151-v1\n"
+    identity << "draft_backend=mtp-" SUPERROC_COMPILED_TARGET "-v1\n"
              << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
              << draft_artifact_fingerprint << '\n'
              << "draft_state_layout=mtp-kv-prefix-v1\n"
@@ -728,7 +783,7 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
   }
   if (speculative && !mtp && !pair && !lookup_only) {
     identity
-        << "draft_backend=dflash2-gfx1151-v1\n"
+        << "draft_backend=dflash2-" SUPERROC_COMPILED_TARGET "-v1\n"
         << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
         << draft_artifact_fingerprint << '\n'
         << "draft_state_layout=dflash-window-kv-and-frontier-v4\n"
@@ -752,6 +807,10 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
         << (speculative_options.prompt_lookup ? "true" : "false") << '\n'
         << "draft_target_verification=decode-equivalent-v1\n";
   }
+  // The F16 prompt route leaves another state than the grouped one, so the two
+  // do not continue each other's conversations.
+  if (!moe_prompt_route.empty())
+    identity << "moe_prompt=" << moe_prompt_route << '\n';
   // A cache written with the canonical cache holds other checkpoints, and
   // prompt rows from other kernel routes, than one written without it.
   if (::superroc::core::CanonicalCacheOn())
@@ -807,6 +866,63 @@ struct QwenRunnerStateHooks {
   virtual void ArmTargetLogitsHook(const std::function<void()>* hook) = 0;
 };
 
+struct GpuMemory {
+  std::size_t free_bytes{0};  // now, whatever the limit
+  std::size_t total_bytes{0};
+  std::size_t limit_bytes{0};  // SUPERROC_SESSION_MEMORY_MIB; 0 is none
+
+  /// The limit is what decides, not the memory that is free.
+  [[nodiscard]] bool Limited() const noexcept {
+    return limit_bytes != 0 && limit_bytes < free_bytes;
+  }
+  [[nodiscard]] std::size_t UsableBytes() const noexcept {
+    return Limited() ? limit_bytes : free_bytes;
+  }
+};
+
+/// The GPU memory that is free now, and the most the sessions and their saved
+/// prompt copies may use of it with SUPERROC_SESSION_MEMORY_MIB (a card shared
+/// with other programs). Nothing when it cannot be read.
+std::optional<GpuMemory> SessionGpuMemory() {
+  GpuMemory memory;
+  if (hipMemGetInfo(&memory.free_bytes, &memory.total_bytes) != hipSuccess)
+    return std::nullopt;
+  if (const char* limit = core::GetEnv("SUPERROC_SESSION_MEMORY_MIB");
+      limit != nullptr && *limit != '\0') {
+    const auto mib = std::strtoull(limit, nullptr, 10);
+    memory.limit_bytes = static_cast<std::size_t>(
+        std::min<unsigned long long>(mib, memory.total_bytes >> 20) << 20);
+  }
+  return memory;
+}
+
+/// SUPERROC_PROMPT_BATCH: tokens one prompt pass reads at most (512, 1024, 2048
+/// or 4096, the default). Any other value keeps the default.
+std::uint32_t PromptBatchFromEnvironment() {
+  constexpr auto kWidest = hip::QwenExecutionPolicy::kPromptBatch;
+  const char* value = core::GetEnv("SUPERROC_PROMPT_BATCH");
+  if (value == nullptr || *value == '\0')
+    return kWidest;
+  const auto asked = std::strtoull(value, nullptr, 10);
+  if (asked >= hip::QwenExecutionPolicy::kMinPromptBatch && asked <= kWidest &&
+      std::has_single_bit(asked))
+    return static_cast<std::uint32_t>(asked);
+  Logger::Warn("loader",
+               "event=env_ignored name=SUPERROC_PROMPT_BATCH detail=use 512, "
+               "1024, 2048 or 4096");
+  return kWidest;
+}
+
+std::string LoadMemoryStatus() {
+  auto status = Logger::MemoryStatus();
+  std::size_t free_bytes = 0;
+  std::size_t total_bytes = 0;
+  if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess)
+    status += " gpu_free_mib=" + std::to_string(free_bytes >> 20) +
+              " gpu_total_mib=" + std::to_string(total_bytes >> 20);
+  return status;
+}
+
 class QwenTextRunnerState final : public TextRunnerState,
                                   public QwenRunnerStateHooks {
 public:
@@ -831,8 +947,13 @@ public:
         -> std::unique_ptr<speculative::IDraftBackend> {
       if (!speculative_options.prompt_lookup)
         return inner;
+      // The llama family has another tokenizer and copies plain text only.
+      auto numbered =
+          model_->GetConfig().llama
+              ? nullptr
+              : speculative::MakeNumberedSource(model_->GetTokenizer());
       return std::make_unique<speculative::LookupDraftBackend>(
-          std::move(inner));
+          std::move(inner), std::move(numbered));
     };
     if (dflash_model != nullptr && mtp_model != nullptr &&
         ink_dspark_model == nullptr) {
@@ -990,12 +1111,12 @@ public:
     sequence_.clear();
     position_ = 0;
     frontier_.reset();
-    frontier_logits_.clear();
+    frontier_row_.clear();
     frontier_published_ = false;
     resume_tokens_.clear();
     rollback_position_.reset();
     rollback_tokens_.clear();
-    rollback_logits_.clear();
+    rollback_row_.clear();
   }
 
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
@@ -1052,7 +1173,7 @@ public:
     verifier_->SetTargetLogitsHook([this, hook](tokenization::TokenId first) {
       frontier_ = first;
       const auto logits = verifier_->CopyLastTargetLogits();
-      frontier_logits_.assign(logits.begin(), logits.end());
+      frontier_row_.Assign(logits);
       (*hook)();
     });
   }
@@ -1080,11 +1201,13 @@ public:
     // The pair fixes this request's drafter here, before the runner plans
     // the pass: the in-pass checkpoint reservation reads the pair's
     // snapshot size, which depends on the latch, and it must equal what
-    // the pass itself builds. Each pass re-derives the latch with its own
-    // prefix position before it reads the capture set.
+    // the pass itself builds. So the prefix counts here too: a drafter that
+    // did not follow it cannot take the request. Each pass re-derives the
+    // latch with its own prefix position before it reads the capture set.
     if (pair_backend_ != nullptr) {
-      pair_backend_->SetRequestPromptTokens(static_cast<std::uint32_t>(tokens),
-                                            0U);
+      pair_backend_->SetRequestPromptTokens(
+          static_cast<std::uint32_t>(tokens),
+          static_cast<std::uint32_t>(position_));
     }
   }
 
@@ -1107,15 +1230,31 @@ public:
     const InklingRowsGuard image_rows{*executor_,
                                       ArmInklingPromptRows(prompt.size(), 0)};
     frontier_ = verifier_->Prime(prompt, decode_ready, total_prompt_tokens);
-    frontier_logits_.clear();
+    frontier_row_.clear();
     if (decode_ready) {
       const auto logits = verifier_->CopyLastTargetLogits();
-      frontier_logits_.assign(logits.begin(), logits.end());
+      frontier_row_.Assign(logits);
     }
     sequence_.assign(prompt.begin(), prompt.end());
     position_ = prompt.size();
     frontier_published_ = false;
     rollback_position_.reset();
+  }
+
+  /// Bytes a snapshot of this session takes at `position`; `fresh` when its
+  /// prompt starts from an empty state. Nullopt when the drafter cannot tell.
+  [[nodiscard]] std::optional<std::size_t> SnapshotPayloadBytesAt(
+      std::uint32_t position, bool fresh) const {
+    std::size_t bytes = executor_->SnapshotPayloadBytes(position) +
+                        model_->GetConfig().vocab_size * sizeof(float);
+    if (verifier_ != nullptr) {
+      const auto verifier = verifier_->SnapshotPayloadBytesAt(position, fresh);
+      if (!verifier.has_value()) {
+        return std::nullopt;
+      }
+      bytes += *verifier;
+    }
+    return bytes;
   }
 
   /// Bytes of the snapshot PrefillThroughCheckpoint will build at `boundary`,
@@ -1125,29 +1264,28 @@ public:
     if (!executor_->CanCheckpointPromptInPass()) {
       return std::nullopt;
     }
-    // A state restored without its frontier token (a disk checkpoint), or
-    // whose verifier history was not rebuilt, cannot run the rest of the
-    // prompt as one pass. The caller then stops at the boundary as usual.
-    if (position_ != 0 &&
-        (!frontier_.has_value() ||
-         (verifier_ != nullptr && sequence_.size() != position_))) {
+    // A session with a drafter whose state was restored without its frontier
+    // token (a disk checkpoint), or whose verifier history was not rebuilt,
+    // cannot run the rest of the prompt as one pass. The caller then stops at
+    // the boundary as usual.
+    if (!CanCheckpointInsidePass(
+            position_, verifier_ != nullptr,
+            frontier_.has_value() && sequence_.size() == position_)) {
       return std::nullopt;
     }
-    std::size_t bytes = executor_->SnapshotPayloadBytes(boundary) +
-                        model_->GetConfig().vocab_size * sizeof(float);
-    if (verifier_ != nullptr) {
-      const auto verifier =
-          verifier_->SnapshotPayloadBytesAt(boundary, position_ == 0);
-      if (!verifier.has_value()) {
-        return std::nullopt;
-      }
-      bytes += *verifier;
-    }
-    return bytes;
+    return SnapshotPayloadBytesAt(boundary, position_ == 0);
+  }
+
+  static void WarnPromptCheckpoint(std::size_t boundary,
+                                   std::string_view what) {
+    Logger::Warn("cache", "event=snapshot_capture_error tokens=" +
+                              std::to_string(boundary) +
+                              " what=" + std::string(what));
   }
 
   /// Runs the rest of the prompt as one pass. The first token goes out from
-  /// the hook; the boundary's state is captured after it.
+  /// the hook; the boundary's state is captured after it. A copy that fails
+  /// leaves `target` or `verifier` empty.
   void PrefillThroughCheckpoint(
       std::span<const TextRunnerToken> tokens, std::uint32_t boundary,
       std::uint32_t total_prompt_tokens,
@@ -1157,9 +1295,9 @@ public:
       std::vector<float>* boundary_logits,
       std::unique_ptr<speculative::SpeculativeVerifierSnapshot>* verifier) {
     const auto position = static_cast<std::uint32_t>(position_);
-    if (position != 0 &&
-        (!frontier_.has_value() ||
-         (verifier_ != nullptr && sequence_.size() != position_))) {
+    if (!CanCheckpointInsidePass(
+            position_, verifier_ != nullptr,
+            frontier_.has_value() && sequence_.size() == position_)) {
       throw std::logic_error("Qwen prompt checkpoint has no retained prefix");
     }
     if (pair_backend_ != nullptr) {
@@ -1175,12 +1313,18 @@ public:
       ~Disarm() { executor.DisarmPromptCheckpoint(); }
     } disarm{*executor_};
     // A null `target` keeps nothing: the pass and the armed row are the
-    // same, only the copies are skipped.
+    // same, only the copies are skipped. One that fails is skipped as well:
+    // the first token is out, and the reply does not need the copy.
     const auto save_target = [&]() -> tokenization::TokenId {
       if (target != nullptr) {
-        *target = executor_->SavePromptCheckpoint();
-        *boundary_frontier = executor_->PromptCheckpointFrontier();
-        *boundary_logits = executor_->TakePromptCheckpointLogits();
+        try {
+          *target = executor_->SavePromptCheckpoint();
+          *boundary_frontier = executor_->PromptCheckpointFrontier();
+          *boundary_logits = executor_->TakePromptCheckpointLogits();
+        } catch (const std::exception& error) {
+          target->reset();
+          WarnPromptCheckpoint(boundary, error.what());
+        }
       }
       return executor_->PromptCheckpointFrontier();
     };
@@ -1192,7 +1336,7 @@ public:
           verifier_->PromptThrough(tokens, position, boundary,
                                    total_prompt_tokens, save_target, verifier);
       const auto logits = verifier_->CopyLastTargetLogits();
-      frontier_logits_.assign(logits.begin(), logits.end());
+      frontier_row_.Assign(logits);
       if (position == 0) {
         sequence_.assign(tokens.begin(), tokens.end());
       } else {
@@ -1205,13 +1349,114 @@ public:
                       ? ForwardInklingPrompt(tokens, position, true)
                       : executor_->ForwardPromptBatch(tokens, position, true);
       const auto logits = executor_->CopyLastLogits();
-      frontier_logits_.assign(logits.begin(), logits.end());
+      frontier_row_.Assign(logits);
       if (logits_hook != nullptr && *logits_hook) {
         (*logits_hook)();
       }
       (void)save_target();
     }
     position_ += tokens.size();
+    frontier_published_ = false;
+    rollback_position_.reset();
+  }
+
+  /// Whether a prompt pass from the retained position to `end` can stop at
+  /// `row` on the way (PrefillStandingAt).
+  [[nodiscard]] bool CanStandAt(std::uint32_t row, std::uint32_t end) const {
+    return CanCheckpointInsidePass(
+               position_, verifier_ != nullptr,
+               frontier_.has_value() && sequence_.size() == position_) &&
+           executor_->PromptPassHolds(static_cast<std::uint32_t>(position_),
+                                      end, row);
+  }
+
+  /// Makes room to keep the state as of `rows` through the next pass; false
+  /// when there is no memory for it.
+  [[nodiscard]] bool ArmPromptRows(std::span<const std::uint32_t> rows) {
+    return executor_->ArmPromptRows(rows);
+  }
+
+  /// One prompt pass over `tokens`. When it is done, and its first token out,
+  /// the session goes to each of `rows` in turn, as if the prompt ended there,
+  /// and calls `stand`: Snapshot saves it for that row. Then it stands at the
+  /// end of the pass. No row costs a pass of its own.
+  void PrefillStandingAt(std::span<const TextRunnerToken> tokens,
+                         bool decode_ready, std::uint32_t total_prompt_tokens,
+                         const std::function<void()>* logits_hook,
+                         std::span<const std::uint32_t> rows,
+                         const std::function<void(std::size_t)>& stand) {
+    struct Disarm {
+      hip::QwenGpuExecutor& executor;
+      ~Disarm() { executor.DropPromptRows(); }
+    } disarm{*executor_};
+    const auto position = static_cast<std::uint32_t>(position_);
+    const auto end = position + static_cast<std::uint32_t>(tokens.size());
+    if (!std::ranges::all_of(
+            rows, [&](std::uint32_t row) { return CanStandAt(row, end); })) {
+      throw std::logic_error("this session cannot stop at a row of the pass");
+    }
+    if (pair_backend_ != nullptr) {
+      pair_backend_->SetRequestPromptTokens(
+          static_cast<std::uint32_t>(request_prompt_tokens()), position);
+    }
+    // Any token still pending goes through this pass with the rest. The hook
+    // below may leave the first token of this request pending.
+    resume_tokens_.clear();
+    std::vector<float> end_logits;
+    const auto last_logits = [&] {
+      const auto logits = executor_->CopyLastLogits();
+      return std::vector<float>(logits.begin(), logits.end());
+    };
+    const auto frontier = [&](std::uint32_t row) -> tokenization::TokenId {
+      if (decode_ready && end_logits.empty())
+        end_logits = last_logits();
+      executor_->StandAtPromptRow(position, row);
+      frontier_row_ = {.logits = last_logits(), .head_input = {}};
+      sampling::SamplerState greedy;
+      return greedy.Sample(frontier_row_.logits);
+    };
+    const auto stand_at = [&](std::uint32_t row) {
+      auto pending = std::exchange(resume_tokens_, {});
+      position_ = row;
+      stand(row);
+      resume_tokens_ = std::move(pending);
+    };
+    std::optional<TextRunnerToken> next;
+    if (verifier_ != nullptr) {
+      const TargetLogitsHook armed{*this, decode_ready ? logits_hook : nullptr};
+      next = verifier_->PromptStandingAt(
+          tokens, position, decode_ready, total_prompt_tokens, rows,
+          [&](std::uint32_t row) {
+            frontier_ = frontier(row);
+            return *frontier_;
+          },
+          stand_at);
+    } else {
+      frontier_ = executor_->ForwardPromptBatch(tokens, position, decode_ready);
+      next = frontier_;
+      if (decode_ready) {
+        end_logits = last_logits();
+        frontier_row_.Assign(end_logits);
+        if (logits_hook != nullptr && *logits_hook)
+          (*logits_hook)();
+      }
+      for (const std::uint32_t row : rows) {
+        frontier_ = frontier(row);
+        stand_at(row);
+      }
+    }
+    if (decode_ready && end_logits.empty())
+      end_logits = last_logits();
+    if (!rows.empty())
+      executor_->LeavePromptRows(tokens.size());
+    frontier_ = next;
+    frontier_row_ = {.logits = std::move(end_logits), .head_input = {}};
+    if (verifier_ != nullptr) {
+      if (position == 0)
+        sequence_.clear();
+      sequence_.insert(sequence_.end(), tokens.begin(), tokens.end());
+    }
+    position_ = end;
     frontier_published_ = false;
     rollback_position_.reset();
   }
@@ -1227,9 +1472,9 @@ public:
       // Verification's frontier may be a sampled draw. A new request must
       // select from its distribution again, including when it switches to
       // greedy sampling or omits the previously published pending token.
-      if (!resume_tokens_.empty() && !frontier_logits_.empty()) {
+      if (!resume_tokens_.empty() && !frontier_row_.empty()) {
         sampling::SamplerState greedy;
-        frontier_ = greedy.Sample(frontier_logits_);
+        frontier_ = greedy.Sample(frontier_row_.Logits(*executor_));
       }
     }
     frontier_published_ = false;
@@ -1258,10 +1503,10 @@ public:
     if (verifier_ != nullptr)
       sequence_.push_back(token);
     ++position_;
-    frontier_logits_.clear();
+    frontier_row_.clear();
     if (decode_ready) {
       const auto logits = executor_->CopyLastLogits();
-      frontier_logits_.assign(logits.begin(), logits.end());
+      frontier_row_.Assign(logits);
     }
     return true;
   }
@@ -1290,10 +1535,10 @@ public:
                                 decode_ready, total_prompt_tokens);
     sequence_.insert(sequence_.end(), suffix.begin(), suffix.end());
     position_ += suffix.size();
-    frontier_logits_.clear();
+    frontier_row_.clear();
     if (decode_ready) {
       const auto logits = verifier_->CopyLastTargetLogits();
-      frontier_logits_.assign(logits.begin(), logits.end());
+      frontier_row_.Assign(logits);
     }
     frontier_published_ = false;
   }
@@ -1303,27 +1548,32 @@ public:
     if (!frontier_.has_value()) {
       throw std::logic_error("Qwen state has no next-token frontier");
     }
+    // A draw this row already gave (AdvanceThroughGrammar) is the selection.
+    if (sampler.pending_sample())
+      return sampler.Sample(CopyFrontierLogits());
     // A fired loop guard forces its end sequence even though the config still
     // reports the raw-argmax path; CanSelectArgmax already admits only the
     // forced token, and the cached-logits path below defers to the sampler.
     // A banned frontier diverts the same way: one lookup on the raw argmax,
     // then a masked host selection from this row (no device resample, which
     // would draw the banned token again).
-    if ((sampler.config().can_use_unmodified_argmax() &&
+    if ((sampler.CanUseUnmodifiedArgmax() &&
          !sampler.ForcedToken().has_value() && !sampler.IsBanned(*frontier_)) ||
         (verifier_ == nullptr && sampler.CanSelectArgmax(*frontier_))) {
       return *frontier_;
     }
     if (sampler.IsBanned(*frontier_)) {
-      if (frontier_logits_.empty()) {
+      if (frontier_row_.empty()) {
         return sampler.Sample(executor_->CopyLastLogits());
       }
-      return sampler.Sample(std::span<const float>(frontier_logits_));
+      return sampler.Sample(
+          std::span<const float>(frontier_row_.Logits(*executor_)));
     }
-    if (frontier_logits_.empty()) {
+    if (frontier_row_.empty()) {
       return executor_->SampleLastLogits(sampler);
     }
-    return executor_->SampleCachedLogits(frontier_logits_, sampler);
+    return executor_->SampleCachedLogits(frontier_row_.Logits(*executor_),
+                                         sampler);
   }
 
   [[nodiscard]] bool PrepareSpeculativeDecode(std::size_t max_tokens,
@@ -1338,7 +1588,7 @@ public:
     }
     resume_tokens_.clear();
     if (!frontier_published_) {
-      if (!sampler.config().can_use_unmodified_argmax() ||
+      if (!sampler.CanUseUnmodifiedArgmax() ||
           sampler.ForcedToken().has_value() || sampler.IsBanned(*frontier_))
         frontier_ = SelectFrontier(sampler);
       // The frontier drew from these logits (prefill-final or the verified
@@ -1364,7 +1614,7 @@ public:
   VerificationRequest(std::size_t remaining, sampling::SamplerState& sampler) {
     rollback_position_ = position_;
     rollback_tokens_.assign(1, *frontier_);
-    rollback_logits_ = std::move(frontier_logits_);
+    rollback_row_ = std::exchange(frontier_row_, {});
     // Verification keeps its own EOS handling: the tokenizer stop set already
     // covers EOS, so a sentinel id here would change nothing. An ignore-EOS
     // request instead publishes the stop token in AppendSpeculativeSelection
@@ -1390,9 +1640,7 @@ public:
   void FinishSpeculativeDecode(
       speculative::SpeculativeVerifier::StepResult verification,
       sampling::SamplerState& sampler, TextDecodeStep& result) {
-    result.draft_rounds = verification.draft_count > 0 ? 1 : 0;
-    result.draft_tokens = verification.draft_count;
-    result.draft_accepted_tokens = verification.accepted_count;
+    CountDraftRound(result, verification);
     result.execution_plan = {
         .kind = verification.physical_width > 1
                     ? TextExecutionPlanKind::kBatched
@@ -1416,7 +1664,9 @@ public:
       ++emitted_index;
     }
     frontier_ = verification.next_token;
-    frontier_logits_ = std::move(verification.next_token_logits);
+    frontier_row_ = {
+        .logits = std::move(verification.next_token_logits),
+        .head_input = std::move(verification.next_token_head_input)};
     frontier_published_ = !result.stop;
     set_pending_token(frontier_published_ ? frontier_ : std::nullopt);
     if (verification.draft_count == 0)
@@ -1426,9 +1676,7 @@ public:
   void PrepareCancellation() {
     if (!rollback_position_)
       return;
-    if (rollback_tokens_.empty() ||
-        rollback_tokens_.size() > kQwenMaxResumeTokens ||
-        rollback_logits_.empty())
+    if (rollback_tokens_.empty() || rollback_row_.empty())
       throw std::logic_error(
           "Qwen cancelled verification has no exact frontier");
     // Verification already saved the target state. Its target features are
@@ -1463,14 +1711,20 @@ public:
           static_cast<std::uint32_t>(*rollback_position_));
     }
     executor_->RestoreState();
+    executor_->AbandonVerification(
+        static_cast<std::uint32_t>(*rollback_position_));
     executor_->ClipSnapshotLineage(
         static_cast<std::uint32_t>(*rollback_position_));
     position_ = *rollback_position_;
     sequence_.resize(position_);
-    frontier_logits_ = std::move(rollback_logits_);
+    frontier_row_ = std::exchange(rollback_row_, {});
     sampling::SamplerState greedy;
-    frontier_ = greedy.Sample(frontier_logits_);
+    frontier_ = greedy.Sample(frontier_row_.Logits(*executor_));
     frontier_published_ = false;
+    // A check of sixteen rows publishes more tokens than are worth single
+    // steps. The next request reads the others with its prompt.
+    if (rollback_tokens_.size() > kQwenMaxResumeTokens)
+      rollback_tokens_.resize(kQwenMaxResumeTokens);
     resume_tokens_ = std::move(rollback_tokens_);
     rollback_position_.reset();
   }
@@ -1597,19 +1851,25 @@ public:
   }
   void set_frontier(TextRunnerToken frontier) noexcept {
     frontier_ = frontier;
-    frontier_logits_.clear();
+    frontier_row_.clear();
     frontier_published_ = false;
     resume_tokens_.clear();
   }
+  /// The frontier is this row of a verified chunk, which the next forward
+  /// replaces: keep its logits with it.
+  void KeepVerifiedLogits(std::size_t row) {
+    const auto logits = executor_->CopyVerificationLogits(row);
+    frontier_row_.Assign(logits);
+  }
   [[nodiscard]] std::vector<float> CopyFrontierLogits() const {
-    if (!frontier_logits_.empty()) {
-      return frontier_logits_;
+    if (!frontier_row_.empty()) {
+      return frontier_row_.Logits(*executor_);
     }
     const auto logits = executor_->CopyLastLogits();
     return {logits.begin(), logits.end()};
   }
   void RestoreFrontierLogits(std::vector<float> logits) {
-    frontier_logits_ = std::move(logits);
+    frontier_row_ = {.logits = std::move(logits), .head_input = {}};
   }
   [[nodiscard]] const std::vector<TextRunnerToken>& pending_tokens()
       const noexcept {
@@ -1660,9 +1920,9 @@ public:
       }
       bytes += value;
     };
-    const std::size_t logits_count = frontier_logits_.empty()
+    const std::size_t logits_count = frontier_row_.logits.empty()
                                          ? model_->GetConfig().vocab_size
-                                         : frontier_logits_.size();
+                                         : frontier_row_.logits.size();
     if (logits_count >
         std::numeric_limits<std::size_t>::max() / sizeof(float)) {
       throw std::overflow_error("Qwen snapshot size overflows");
@@ -1752,12 +2012,34 @@ private:
   std::vector<TextRunnerToken> sequence_;
   std::size_t position_{0};
   std::optional<TextRunnerToken> frontier_;
-  std::vector<float> frontier_logits_;
+  /// One target row: its logits or, until somebody reads them, what the
+  /// output head read for it.
+  struct RetainedRow {
+    std::vector<float> logits;
+    std::vector<float> head_input;
+    [[nodiscard]] bool empty() const noexcept {
+      return logits.empty() && head_input.empty();
+    }
+    void clear() noexcept {
+      logits.clear();
+      head_input.clear();
+    }
+    void Assign(std::span<const float> row) {
+      logits.assign(row.begin(), row.end());
+      head_input.clear();
+    }
+    const std::vector<float>& Logits(const hip::QwenGpuExecutor& executor) {
+      if (logits.empty() && !head_input.empty())
+        Assign(executor.LogitsFromHeadInput(head_input));
+      return logits;
+    }
+  };
+  mutable RetainedRow frontier_row_;
   bool frontier_published_{false};
   std::vector<TextRunnerToken> resume_tokens_;
   std::optional<std::size_t> rollback_position_;
   std::vector<TextRunnerToken> rollback_tokens_;
-  std::vector<float> rollback_logits_;
+  RetainedRow rollback_row_;
 };
 
 class QwenTextRunnerSnapshot final : public TextRunnerSnapshot {
@@ -1779,7 +2061,7 @@ public:
         verifier_snapshot(std::move(verifier_snapshot)) {}
 
   /// A state that still holds this snapshot's attention rows restores it
-  /// without copying them (SUPERROC_CACHE_RESTORE_SKIP=1).
+  /// without copying them (on unless SUPERROC_CACHE_RESTORE_SKIP=0).
   [[nodiscard]] bool PrefersState(
       const ContinuationState& state) const noexcept override;
 
@@ -1848,6 +2130,11 @@ public:
   HipTextModelRunner(HipTextModelRunner&&) = delete;
   HipTextModelRunner& operator=(HipTextModelRunner&&) = delete;
 
+  void PrepareNextTurn(bool room,
+                       const std::function<bool()>& stop) const override {
+    ::superroc::core::hip::StateMemory::Shared().Refill(room, stop);
+  }
+
   [[nodiscard]] DeviceProbeStatus PollDevice() const override {
     if (!probe_pending_) {
       // Clear the failed work unit's thread-local error before probing.
@@ -1888,6 +2175,32 @@ private:
   hipStream_t probe_stream_{};
   void* probe_buffer_{};
   mutable bool probe_pending_{false};
+};
+
+/// While this lives, the passes of the sessions added compute only what their
+/// samplers need of a target row (see QwenGpuExecutor::SetHeadSlack).
+class HeadSlackScope {
+public:
+  HeadSlackScope() = default;
+  HeadSlackScope(const HeadSlackScope&) = delete;
+  HeadSlackScope& operator=(const HeadSlackScope&) = delete;
+  ~HeadSlackScope() {
+    for (auto* executor : executors_)
+      executor->SetHeadSlack(std::nullopt);
+  }
+  void Add(hip::QwenGpuExecutor& executor,
+           const sampling::SamplerState& sampler) {
+    if (!executor.HasTwoStageHead())
+      return;
+    executors_.push_back(&executor);
+    // A draw under a word ban reads the whole row.
+    const bool whole =
+        sampler.config().uses_random_sampling() && sampler.ReasoningBanActive();
+    executor.SetHeadSlack(whole ? std::nullopt : sampler.PartialLogitSlack());
+  }
+
+private:
+  std::vector<hip::QwenGpuExecutor*> executors_;
 };
 
 class QwenTextRunner final : public HipTextModelRunner {
@@ -1943,7 +2256,8 @@ public:
       std::shared_ptr<models::inkling2::vision::Encoder> inkling_vision =
           nullptr,
       std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model = nullptr,
-      bool pair_mode = false, std::string second_draft_artifact = {})
+      bool pair_mode = false, std::string second_draft_artifact = {},
+      std::uint32_t prompt_batch = hip::QwenExecutionPolicy::kPromptBatch)
       : model_(std::move(model)),
         dflash_model_(std::move(dflash_model)),
         mtp_model_(std::move(mtp_model)),
@@ -1954,6 +2268,8 @@ public:
         pair_mode_(pair_mode),
         second_draft_artifact_(std::move(second_draft_artifact)),
         inkling_vision_(std::move(inkling_vision)) {
+    execution_policy_.prompt_batch = prompt_batch;
+    execution_policy_.shared_prompt_bytes = SharedMemory(prompt_batch);
     // model_ is declared after glimmer_vision_, so the shared_ptr copy has
     // to wait for the init list: the base's members are up here, model_ is
     // not constructed until every member above ran.
@@ -1981,6 +2297,13 @@ public:
     // token-major KV (SUPERROC_LFM2_KV=fp32 for the reference). The same
     // decision `superroc bench` makes.
     hip::ApplyFamilyExecutionPolicy(model_->GetConfig(), execution_policy_);
+    if (superroc::core::IsLfm2Family(model_->GetConfig().architecture)) {
+      lfm2_variant_ =
+          tokenization::Lfm2TemplateVariantForGguf(model_->GetReader());
+      if (const auto note = hip::Lfm2F16DenseNote(model_->GetWeights());
+          !note.empty())
+        std::cerr << note << "\n";
+    }
     // NANBEIGE CHAT: the GGUF carries its own ChatML-plus-reasoning template.
     // A base llama GGUF has no such template and keeps the plain
     // concatenation path.
@@ -2015,10 +2338,31 @@ public:
               model_->GetConfig().flint, mtp_model_ != nullptr,
               model_->GetConfig().minicpm5, model_->GetConfig().cohere2moe,
               pair_mode_, second_draft_artifact_,
-              model_->GetConfig().attention_only),
+              model_->GetConfig().attention_only,
+              hip::MoeF16PromptRoute(model_->GetWeights())),
           .payload_version = kQwenPersistentPayloadVersion,
       };
     }
+  }
+
+  [[nodiscard]] std::size_t InkRowThreshold() const noexcept {
+    if (!model_->GetConfig().inkling2 || !dflash_model_ || ink_dspark_model_ ||
+        !models::inkling2::Inkling2BatchSessionsEnabled())
+      return 9;
+    for (auto key : {"SUPERROC_INK_ATTN_FUSE", "SUPERROC_INK_DATTN_V2"}) {
+      const char* flag = core::GetEnv(key);
+      if (flag && *flag == '0')
+        return 9;
+    }
+    if (const char* v = core::GetEnv("SUPERROC_INK_ROWS_MULTI"); v && *v) {
+      char* end = nullptr;
+      const long mask = std::strtol(v, &end, 0);
+      if (*end || mask < 0 || mask > 2047 || (mask & 96) != 96)
+        return 9;
+    }
+    static const char* limit = core::GetEnv("SUPERROC_INK_AUTO_ROWS");
+    return limit && *limit >= '2' && *limit <= '8' && !limit[1] ? *limit - '0'
+                                                                : 9;
   }
 
   [[nodiscard]] bool SpeculationEnabled() const noexcept {
@@ -2062,6 +2406,9 @@ public:
                 .incremental_text_is_exact =
                     RunnerIncrementalTextIsExact(model_->GetConfig().llama),
                 .multi_token_decode = speculative_enabled,
+                .drafts_only_from_text = dflash_model_ == nullptr &&
+                                         mtp_model_ == nullptr &&
+                                         ink_dspark_model_ == nullptr,
                 // LFM2 and Inkling 2 verify per session: the batched
                 // verifier kernels assume the Qwen DeltaNet stack (see
                 // ForwardVerificationChunk).
@@ -2069,58 +2416,178 @@ public:
                     speculative_enabled &&
                     !superroc::core::IsLfm2Family(
                         model_->GetConfig().architecture) &&
-                    !model_->GetConfig().inkling2 &&
+                    (!model_->GetConfig().inkling2 || InkRowThreshold() <= 8) &&
                     MaximumDecodeBatchWidth() > 1,
                 .batched_multi_token_decode_max_width =
                     speculative_enabled &&
                             !superroc::core::IsLfm2Family(
                                 model_->GetConfig().architecture) &&
-                            !model_->GetConfig().inkling2
+                            (!model_->GetConfig().inkling2 ||
+                             InkRowThreshold() <= 8)
                         ? MaximumDecodeBatchWidth()
                         : 0,
                 .prefix_reuse = reusable,
                 .in_pass_checkpoint = reusable,
+                // The copy is a whole snapshot of its own, as one between two
+                // passes is. The canonical mode fixes the passes by other
+                // rules (docs/KV-CACHE.md).
+                .in_pass_checkpoint_disk =
+                    reusable && !::superroc::core::CanonicalCacheOn(),
+                .in_pass_grid = reusable && CopiesInsidePasses(),
                 // Each prompt copy is a real device copy (27B, KAT, Ornith
                 // MoE and their MTP / DFlash2 drafters): the host floor
                 // governs this runner. DeepSeek and Flash-Next share
                 // session rows, so they leave the capability false.
                 .snapshot_device_copies = reusable,
+                .snapshot_local_vram = reusable && hip::RequiresLocalVram(),
+                .prompt_min_pass_rows =
+                    hip::MoeF16PromptMinRows(model_->GetWeights()),
             },
         .persistence = persistence_,
     };
   }
 
-  [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
-    auto usage = hip::QwenGpuExecutor::EstimateMemoryUsage(
-        model_->GetConfig(), max_context_, execution_policy_);
-    std::size_t resident_weights = model_->GetResidentBytes();
+  /// What one session allocates at `context` with prompt passes of
+  /// `prompt_batch` tokens, drafter included.
+  [[nodiscard]] hip::QwenGpuMemoryUsage SessionMemory(
+      std::uint32_t context, std::uint32_t prompt_batch) const {
+    auto policy = execution_policy_;
+    policy.prompt_batch = prompt_batch;
+    auto usage = hip::QwenGpuExecutor::EstimateMemoryUsage(model_->GetConfig(),
+                                                           context, policy);
     if (dflash_model_ != nullptr) {
       const auto draft = hip::QwenDFlashGpuExecutor::EstimateMemoryUsage(
-          *dflash_model_, max_context_, MaximumDecodeBatchWidth());
+          *dflash_model_, context, MaximumDecodeBatchWidth());
       usage.request_state_bytes += draft.request_state_bytes;
       usage.temporary_scratch_bytes += draft.temporary_scratch_bytes;
-      resident_weights += dflash_model_->GetPackedWeightBytes();
     }
     if (mtp_model_ != nullptr) {
-      // QwenMtpGpuExecutor has no EstimateMemoryUsage, so mirror the two
-      // allocations that actually scale with the served context: the f32 and
-      // f16 copies of its own full-size KV cache (hip/mtp/executor.cpp:74-102)
-      // plus the per-session vocabulary logits. This is the "MTP allocates its
-      // own KV" cost, and it is why --context must be sized for two caches.
-      const auto& mtp_config = mtp_model_->GetConfig();
-      const std::size_t total_kv =
-          static_cast<std::size_t>(mtp_config.num_key_value_heads) *
-          max_context_ * mtp_config.head_dim;
-      resident_weights += mtp_model_->GetPackedWeightBytes();
-      usage.request_state_bytes +=
-          2 * total_kv * (sizeof(float) + sizeof(std::uint16_t));
-      usage.request_state_bytes += mtp_config.vocab_size * sizeof(float);
+      const auto draft =
+          hip::QwenMtpGpuExecutor::EstimateMemoryUsage(*mtp_model_, context);
+      usage.request_state_bytes += draft.request_state_bytes;
+      usage.temporary_scratch_bytes += draft.temporary_scratch_bytes;
     }
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
+    usage.temporary_scratch_bytes += hip::QwenGpuArena::EstimateLaterBytes(
+        model_->GetConfig(), context, policy,
+        SpeculationEnabled() || sampling::GrammarDraftEnabled(),
+        speculative_options_.dspark_threshold == 0);
+    return usage;
+  }
+
+  /// What all sessions share and the first long prompt allocates: the workspace
+  /// of an Inkling 2 pass, or the scratch of a prompt pass over experts: the
+  /// larger of the grouped route's and, where it can run, the F16 route's with
+  /// the shared expert beside it.
+  [[nodiscard]] std::size_t SharedMemory(std::uint32_t prompt_batch) const {
+    const auto& config = model_->GetConfig();
+    if (config.inkling2) {
+      return models::inkling2::PromptWorkspaceBytes(
+          config, models::inkling2::Inkling2PrefillChunk());
+    }
+    const auto* layer = models::FirstExpertLayer(model_->GetWeights().layers);
+    if (layer == nullptr)
+      return 0;
+    if (!hip::IsRocmFp4(layer->ffn_gate_exps.type)) {
+      // Flint's own pass over stock experts gathers its rows per expert.
+      return config.flint && !config.minicpm5
+                 ? prompt_batch *
+                       (std::size_t{2} * config.hidden_size +
+                        std::size_t{2} * config.expert_used_count) *
+                       sizeof(float)
+                 : 0;
+    }
+    const int tokens = static_cast<int>(prompt_batch);
+    const int used = static_cast<int>(config.expert_used_count);
+    const int experts = static_cast<int>(config.expert_count);
+    const int hidden = static_cast<int>(config.hidden_size);
+    const int ff = static_cast<int>(config.expert_feed_forward_length);
+    const int shared_ff =
+        static_cast<int>(config.expert_shared_feed_forward_length);
+    const std::size_t grouped =
+        KatMoeGroupedScratchBytes(tokens, used, experts, hidden, ff, shared_ff);
+    const bool f16 =
+        config.lfm2 ? hip::Lfm2PromptExpertsOnF16(model_->GetWeights())
+                    : MoeF16ExpertsOn() && models::qwen::QwenMoeExpertsFitF16(
+                                               layer->ffn_gate_exps.type,
+                                               layer->ffn_up_exps.type,
+                                               layer->ffn_down_exps.type);
+    if (!f16)
+      return grouped;
+    return std::max(
+        grouped,
+        QwenMoeRoutedF16ScratchBytes(tokens, used, experts, hidden, ff) +
+            KatMoeGroupedScratchBytes(tokens, 1, 1, hidden, shared_ff,
+                                      shared_ff));
+  }
+
+  /// The largest context `sessions` sessions have GPU memory for now, up to
+  /// this runner's own, and the prompt pass to serve it with; this runner's own
+  /// when the memory cannot be read. Leaves room for what the estimate does not
+  /// name: tile slots, small buffers, and the code and graphs of the warm-up
+  /// (about 95 MiB on the smallest models). A context the user asked for (not
+  /// `automatic`) that fits only without that room is served with the narrowest
+  /// pass.
+  /// `released` is GPU memory that is still in use now and free by then.
+  [[nodiscard]] SessionFit FittingSession(std::size_t sessions, bool automatic,
+                                          std::size_t released = 0) const {
+    auto memory = SessionGpuMemory();
+    const auto widest = execution_policy_.prompt_batch;
+    if (!memory)
+      return {.context = max_context_, .prompt_batch = widest};
+    memory->free_bytes += released;
+    constexpr std::size_t kSpare = 64ULL << 20;
+    const auto largest = [&](std::uint32_t pass, std::size_t spare) {
+      const std::size_t taken = spare + SharedMemory(pass);
+      return LargestFittingContext(
+          max_context_, sessions,
+          memory->UsableBytes() > taken ? memory->UsableBytes() - taken : 0,
+          [&](std::uint32_t context) {
+            const auto usage = SessionMemory(context, pass);
+            return usage.request_state_bytes + usage.temporary_scratch_bytes;
+          });
+    };
+    std::vector<std::uint32_t> passes{widest};
+    // Inkling 2 keeps its own pass, whatever is asked for here.
+    while (!model_->GetConfig().inkling2 &&
+           passes.back() / 2 >= hip::QwenExecutionPolicy::kMinPromptBatch)
+      passes.push_back(passes.back() / 2);
+    const auto roomy = [&](std::uint32_t pass) {
+      return largest(pass, kSpare * (1 + sessions));
+    };
+    const auto tight = [&](std::uint32_t pass) { return largest(pass, 0); };
+    return automatic ? FitSession(max_context_, passes, roomy)
+                     : FitSession(max_context_, passes, roomy, tight);
+  }
+
+  /// How many sessions the server creates, for the limit they share with the
+  /// saved prompt copies.
+  void SetSessionCount(std::size_t sessions) noexcept {
+    session_count_ = sessions;
+  }
+
+  [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
+    const auto usage =
+        SessionMemory(max_context_, execution_policy_.prompt_batch);
+    std::size_t resident_weights = model_->GetResidentBytes();
+    if (dflash_model_ != nullptr)
+      resident_weights += dflash_model_->GetPackedWeightBytes();
+    if (mtp_model_ != nullptr)
+      resident_weights += mtp_model_->GetPackedWeightBytes();
     std::optional<std::size_t> capacity;
-    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
-      capacity = free_bytes;
+    std::optional<std::size_t> copies;  // GPU memory for saved prompt copies
+    if (const auto memory = SessionGpuMemory()) {
+      capacity = memory->UsableBytes();
+      const std::size_t shared = SharedMemory(execution_policy_.prompt_batch);
+      const std::size_t held =
+          KatMoeGroupedScratchHeldBytes() + QwenMoeRoutedF16ScratchHeldBytes();
+      const std::size_t pending = shared > held ? shared - held : 0;
+      copies = PromptCopyBudgetBytes(
+          memory->free_bytes > pending ? memory->free_bytes - pending : 0,
+          memory->limit_bytes,
+          session_count_ *
+                  (usage.request_state_bytes + usage.temporary_scratch_bytes) +
+              shared,
+          hip::RequiresLocalVram());
     }
     // Snapshot buffers are device allocations, but on a unified-memory APU
     // they are carved from the same RAM as every host allocation, and HIP's
@@ -2129,9 +2596,11 @@ public:
     std::size_t snapshot_capacity =
         TextRunnerRamCacheOptions::kAutomaticMaxBytes;
     std::size_t snapshot_ceiling = SystemSnapshotCeilingBytes();
-    if (capacity.has_value()) {
-      snapshot_capacity = std::min(snapshot_capacity, *capacity);
-      snapshot_ceiling = std::min(snapshot_ceiling, *capacity);
+    if (copies.has_value()) {
+      snapshot_capacity = std::min(snapshot_capacity, *copies);
+      snapshot_ceiling = hip::RequiresLocalVram()
+                             ? *copies
+                             : std::min(snapshot_ceiling, *copies);
     }
     return {
         .resident_weights_bytes = resident_weights,
@@ -2174,7 +2643,7 @@ public:
     // inkling2 branch; advertising a batched width there fails every request
     // at its first decode step. Keep that case serial: the per-session
     // speculative path is exact, just not batched.
-    if (inkling2_batch && SpeculationEnabled()) {
+    if (inkling2_batch && SpeculationEnabled() && InkRowThreshold() > 8) {
       static const bool guarded_logged = [] {
         Logger::Info(
             "serve",
@@ -2187,7 +2656,7 @@ public:
       (void)guarded_logged;
     }
     const bool inkling2_batch_advertise =
-        inkling2_batch && !SpeculationEnabled();
+        inkling2_batch && (!SpeculationEnabled() || InkRowThreshold() <= 8);
     // Flint has its own cross-session rows batch (ExecuteFlintDecodeRowsMulti),
     // advertised only when SUPERROC_FLINT_BATCH_SESSIONS=1 is on. As with
     // Inkling 2, a speculative backend or a prompt-lookup drafter means the
@@ -2258,55 +2727,30 @@ public:
     return static_cast<std::uint32_t>(model_->GetTokenizer().GetVocabSize());
   }
 
-  // llama.cpp's Qwen3-Coder format forces "\n</think>" and also ends
-  // reasoning at a tool call. North and MiniCPM5 open their own reasoning
-  // blocks in the generation prompt and close with their own tags, so a
-  // reasoning budget is only counted and forced against the tags the family
-  // actually writes. Nanbeige opens the block with Qwen's <think> but closes
-  // it with "\n</think>\n\n" before content.
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
-    if (model_->GetConfig().cohere2moe) {
-      return {"<|START_THINKING|>",
-              "<|END_THINKING|>",
-              {"<|END_THINKING|>", "<|START_ACTION|>"}};
-    }
-    if (model_->GetConfig().attention_only) {
-      // Muse-Glimmer: the generation prompt opens the to=self channel right
-      // after "assistant"; a spent budget closes it with <|eom|> and opens
-      // the to=user answer header so the answer follows.
-      return {tokenization::kGlimmerReasoningStart,
-              tokenization::kGlimmerReasoningForcedEnd,
-              {tokenization::kGlimmerReasoningEnd}};
-    }
-    if (model_->GetConfig().minicpm5) {
-      return {"<think>", "\n</think>\n\n", {"</think>"}};
-    }
-    if (nanbeige_chat_) {
-      // The template closes reasoning with "\n</think>\n\n" before content.
-      return {"<think>", "\n</think>\n\n", {"</think>"}};
-    }
-    return {"<think>", "\n</think>", {"</think>", "<tool_call>"}};
+    return QwenChassisReasoningTags(model_->GetConfig(), lfm2_variant_,
+                                    nanbeige_chat_);
+  }
+  [[nodiscard]] std::string ReasoningForcedEnd(
+      const ChatRequest& request) const override {
+    return MuseChannelParse() && !request.tools.empty() &&
+                   request.tool_choice != ChatRequest::ToolChoice::kNone
+               ? GlimmerForcedEndWithTools()
+               : TextModelRunner::ReasoningForcedEnd(request);
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override {
-    if (model_->GetConfig().llama) {
-      const auto* tok = model_->GetLlamaTokenizer();
-      if (tok == nullptr) {
-        return {};
-      }
-      models::llama::SpmTokenizer::EncodeOptions options;
-      options.add_special = true;
-      options.parse_special = true;
-      const auto ids = tok->Encode(text, options);
-      std::vector<TextRunnerToken> out;
-      out.reserve(ids.size());
-      for (const std::int32_t id : ids) {
-        out.push_back(static_cast<TextRunnerToken>(id));
-      }
-      return out;
-    }
-    return model_->GetTokenizer().Encode(text);
+    return TokenizeWithFraming(text, true);
+  }
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
+      std::string_view text) const override {
+    return TokenizeWithFraming(text, false, false);
+  }
+  // A tag stands in the middle of a reply: no start-of-text token in front.
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeControl(
+      std::string_view text) const override {
+    return TokenizeWithFraming(text, false);
   }
 
   // LLAMA: SpmTokenizer::Encode(add_special) already prepends the BOS its
@@ -2368,13 +2812,14 @@ public:
                              ? std::span<const tokenization::ChatTool>{}
                              : std::span<const tokenization::ChatTool>(
                                    request.tools.data(), request.tools.size());
-      const tokenization::Lfm2TemplateVariant* lfm2_variant =
-          tokenization::Lfm2TemplateVariantForGguf(model_->GetReader());
-      if (lfm2_variant == nullptr)
+      if (lfm2_variant_ == nullptr)
         return std::nullopt;
-      return tokenization::Lfm2RenderAndTokenize(
-          model_->GetTokenizer(), messages, tools,
-          QwenChatOptions(request, max_context_), nullptr, *lfm2_variant);
+      auto options = QwenChatOptions(request, max_context_);
+      if (!lfm2_variant_->generation_opens_think && !MayThink(request))
+        options.enable_thinking = false;
+      return tokenization::Lfm2RenderAndTokenize(model_->GetTokenizer(),
+                                                 messages, tools, options,
+                                                 nullptr, *lfm2_variant_);
     }
     if (model_->GetConfig().cohere2moe) {
       const auto messages = std::span<const tokenization::ChatMessage>(
@@ -2405,9 +2850,11 @@ public:
                              ? std::span<const tokenization::ChatTool>{}
                              : std::span<const tokenization::ChatTool>(
                                    request.tools.data(), request.tools.size());
-      return tokenization::FlintRenderAndTokenize(
-          model_->GetTokenizer(), messages, tools,
-          QwenChatOptions(request, max_context_));
+      auto options = QwenChatOptions(request, max_context_);
+      options.enable_thinking = MayThink(request);
+      options.open_thinking = AsksToThink(request);
+      return tokenization::FlintRenderAndTokenize(model_->GetTokenizer(),
+                                                  messages, tools, options);
     }
     if (model_->GetConfig().llama) {
       // LLAMA: content plus framing_suffix (structured-output
@@ -2613,6 +3060,13 @@ public:
     return prepared;
   }
 
+  [[nodiscard]] std::optional<TextPreparedPrompt> PrepareToSharedPrefix(
+      const ChatRequest& request) const {
+    return server::PrepareToSharedPrefix(
+        request,
+        [this](const ChatRequest& chat) { return RenderAndTokenize(chat); });
+  }
+
   // Muse-Glimmer: the pinned template lays out the prompt and each image
   // part's marker expands in place to one token per merged vision row.
   // Text-only requests take the same RenderAndTokenize path as before.
@@ -2657,7 +3111,8 @@ public:
           error.empty() ? "glimmer vision prompt render failed" : error);
     }
     if (prompt->images.empty())
-      return TextPreparedPrompt{std::move(prompt->tokens), {}, 0};
+      return GlimmerPreparedPrompt(model_->GetTokenizer(), request,
+                                   std::move(prompt->tokens));
     // Image parts in marker order, as vision::Prepare preprocessed them.
     std::vector<const tokenization::ChatMessage::ImagePart*> ordered;
     for (const tokenization::ChatMessage& message : messages) {
@@ -2708,7 +3163,8 @@ public:
     }
     context->prompt = std::make_shared<const models::glimmer::vision::Prompt>(
         std::move(*prompt));
-    return TextPreparedPrompt{context->prompt->tokens, std::move(context), 0};
+    return GlimmerPreparedPrompt(model_->GetTokenizer(), request,
+                                 context->prompt->tokens, context);
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
@@ -2725,7 +3181,8 @@ public:
       if (!tokens.has_value()) {
         return std::nullopt;
       }
-      return TextPreparedPrompt{std::move(*tokens), {}, 0};
+      return GlimmerPreparedPrompt(model_->GetTokenizer(), request,
+                                   std::move(*tokens));
     }
     // LFM2: snapshot before the generation framing, the Flint / DeepSeek
     // stable-frontier rule. The LFM2.5 generation prompt opens <think> (or
@@ -2734,21 +3191,7 @@ public:
     // the prompt end never matched the next turn and reuse fell back to the
     // last 2048-row grid point (4096 of 4818 tokens).
     if (superroc::core::IsLfm2Family(model_->GetConfig().architecture)) {
-      auto tokens = RenderAndTokenize(request);
-      if (!tokens.has_value()) {
-        return std::nullopt;
-      }
-      TextPreparedPrompt prepared{std::move(*tokens), {}, 0};
-      auto continuation = request;
-      continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
-      if (const auto continued = RenderAndTokenize(continuation)) {
-        prepared.cache_prefix_tokens = static_cast<std::size_t>(
-            std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
-                          continued->begin(), continued->end())
-                .first -
-            prepared.tokens.begin());
-      }
-      return prepared;
+      return PrepareToSharedPrefix(request);
     }
     if (model_->GetConfig().llama) {
       auto tokens = RenderAndTokenize(request);
@@ -2779,7 +3222,7 @@ public:
       // to rendering the continuation. This only gates reuse; capture
       // itself is shared machinery.
       if (const auto frontier = tokenization::Inkling2StableFrontier(
-              model_->GetTokenizer(), prepared.tokens.size())) {
+              model_->GetTokenizer(), prepared.tokens)) {
         prepared.cache_prefix_tokens = *frontier;
       } else {
         auto continuation = request;
@@ -2795,91 +3238,43 @@ public:
       return prepared;
     }
     if (model_->GetConfig().cohere2moe) {
-      auto tokens = RenderAndTokenize(request);
-      if (!tokens.has_value()) {
-        return std::nullopt;
-      }
-      TextPreparedPrompt prepared{std::move(*tokens), {}, 0};
       // The generation suffix (the chatbot turn and its thinking tag) is
-      // outside the stable conversation. An extra user turn starts there.
-      auto continuation = request;
-      continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
-      if (const auto continued = RenderAndTokenize(continuation)) {
-        prepared.cache_prefix_tokens = static_cast<std::size_t>(
-            std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
-                          continued->begin(), continued->end())
-                .first -
-            prepared.tokens.begin());
-      }
-      return prepared;
+      // outside the stable conversation.
+      return PrepareToSharedPrefix(request);
     }
     if (model_->GetConfig().minicpm5) {
-      auto tokens = RenderAndTokenize(request);
-      if (!tokens.has_value()) {
-        return std::nullopt;
-      }
-      TextPreparedPrompt prepared{std::move(*tokens), {}, 0};
       // The generation suffix (<|im_start|>assistant and its think tag) is
-      // outside the stable conversation. An extra user turn starts there.
-      auto continuation = request;
-      continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
-      if (const auto continued = RenderAndTokenize(continuation)) {
-        prepared.cache_prefix_tokens = static_cast<std::size_t>(
-            std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
-                          continued->begin(), continued->end())
-                .first -
-            prepared.tokens.begin());
-      }
-      return prepared;
+      // outside the stable conversation.
+      return PrepareToSharedPrefix(request);
     }
     if (model_->GetConfig().flint) {
-      auto tokens = RenderAndTokenize(request);
-      if (!tokens.has_value()) {
-        return std::nullopt;
-      }
-      TextPreparedPrompt prepared{std::move(*tokens), {}, 0};
       // Flint: snapshot before the generation framing (<|assistant|>), the
       // DeepSeek runner's stable-frontier rule. An agent that resends the
       // assistant turn without its reasoning diverges exactly there.
-      auto continuation = request;
-      continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
-      if (const auto continued = RenderAndTokenize(continuation)) {
-        prepared.cache_prefix_tokens = static_cast<std::size_t>(
-            std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
-                          continued->begin(), continued->end())
-                .first -
-            prepared.tokens.begin());
-      }
-      return prepared;
+      return PrepareToSharedPrefix(request);
     }
     return PrepareQwenPrompt(request, model_->GetTokenizer(),
                              model_->VisionEncoder(), max_context_,
                              image_cache_);
   }
 
-  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+  [[nodiscard]] std::optional<std::size_t> CountImagePromptTokens(
       const ChatRequest& request) const override {
-    if (model_->GetConfig().attention_only &&
-        std::ranges::any_of(request.messages,
-                            [](const auto& m) { return !m.images.empty(); })) {
-      const auto prepared = PrepareGlimmerPrompt(request);
-      if (!prepared.has_value()) {
-        return std::nullopt;
-      }
-      return prepared->tokens.size();
-    }
-    if (model_->GetConfig().cohere2moe || model_->GetConfig().minicpm5 ||
-        model_->GetConfig().flint || model_->GetConfig().llama ||
-        model_->GetConfig().inkling2) {
-      auto tokens = RenderAndTokenize(request);
+    if (model_->GetConfig().inkling2) {
+      // The rendered prompt already holds the places of the pictures, and
+      // PreparePrompt would encode them.
+      const auto tokens = RenderAndTokenize(request);
       if (!tokens.has_value()) {
         return std::nullopt;
       }
       return tokens->size();
     }
-    return CountQwenPromptTokens(request, model_->GetTokenizer(),
-                                 model_->VisionEncoder(), max_context_,
-                                 image_cache_);
+    if (model_->GetConfig().attention_only) {
+      return TextModelRunner::CountImagePromptTokens(request);
+    }
+    return CountQwenImagePromptTokens(request, model_->GetTokenizer(),
+                                      model_->VisionEncoder(), max_context_,
+                                      image_cache_);
   }
 
   void SetPrefillSampling(
@@ -2920,6 +3315,26 @@ public:
                                                        model_->VisionEncoder());
   }
 
+  [[nodiscard]] bool ThinkingTurnedOff(
+      const ChatRequest& request) const override {
+    if (!model_->GetConfig().inkling2)
+      return TextModelRunner::ThinkingTurnedOff(request);
+    // The template's lowest effort still thinks.
+    auto options = QwenChatOptions(request, max_context_);
+    tokenization::Inkling2ApplyReasoning(request.reasoning, &options);
+    return tokenization::Inkling2ThinkingOff(options);
+  }
+
+  [[nodiscard]] std::string SettledOpening(
+      const ChatRequest& request) const override {
+    // With tools the template ends the prompt with a closed thought of its own,
+    // and a grammar decides how a reply begins.
+    if (!model_->GetConfig().inkling2 || !request.tools.empty() ||
+        request.response_format || !ThinkingTurnedOff(request))
+      return {};
+    return std::string(tokenization::kInkling2AnswerOpening);
+  }
+
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
     if (model_->GetConfig().llama) {
@@ -2950,7 +3365,9 @@ public:
                  : TextGenerationBackend::InitialOutputState::kContent;
     }
     if (model_->GetConfig().flint)
-      return TextGenerationBackend::InitialOutputState::kAuto;
+      return AsksToThink(request)
+                 ? TextGenerationBackend::InitialOutputState::kReasoning
+                 : TextGenerationBackend::InitialOutputState::kAuto;
     // Muse-Glimmer: thinking on opens the to=self reasoning channel; thinking
     // off opens the to=user answer header, so output starts as content.
     if (model_->GetConfig().attention_only)
@@ -2965,24 +3382,44 @@ public:
         request.tool_choice == ChatRequest::ToolChoice::kRequired) {
       return TextGenerationBackend::InitialOutputState::kContent;
     }
-    // LFM2 (Super Roc): the 8B-A1B and 1.2B templates do not open <think> in
-    // the generation prompt; those models open it themselves when they think.
-    // Auto starts in content and switches on a leading <think>.
-    if (model_->GetConfig().lfm2 &&
-        QwenChatOptions(request, max_context_).enable_thinking) {
-      const tokenization::Lfm2TemplateVariant* variant =
-          tokenization::Lfm2TemplateVariantForGguf(model_->GetReader());
-      if (variant != nullptr && !variant->generation_opens_think) {
-        return TextGenerationBackend::InitialOutputState::kAuto;
-      }
-    }
+    if (lfm2_variant_ != nullptr)
+      return Lfm2InitialOutputState(
+          *lfm2_variant_,
+          QwenChatOptions(request, max_context_).enable_thinking);
     return QwenChatOptions(request, max_context_).enable_thinking
                ? TextGenerationBackend::InitialOutputState::kReasoning
                : TextGenerationBackend::InitialOutputState::kContent;
   }
 
+  [[nodiscard]] std::vector<std::string> ReasoningEffortLevels()
+      const override {
+    // The same family choice as RenderAndTokenize.
+    const auto& config = model_->GetConfig();
+    if (config.attention_only) {
+      return tokenization::GlimmerReasoningEffortLevels(
+          tokenization::HasGlimmer15Template(model_->GetReader()));
+    }
+    if (config.inkling2) {
+      return tokenization::Inkling2ReasoningEffortLevels();
+    }
+    if (config.llama || config.flint || config.minicpm5 || config.cohere2moe ||
+        superroc::core::IsLfm2Family(config.architecture)) {
+      return {};  // these templates only switch thinking on and off
+    }
+    return tokenization::QwenChatTemplate::ReasoningEffortLevels(
+        model_->GetReader());
+  }
+
   [[nodiscard]] bool MuseChannelParse() const override {
     return model_->GetConfig().attention_only;
+  }
+  [[nodiscard]] bool CommentaryChannel() const override {
+    return MuseChannelParse() &&
+           tokenization::HasGlimmer15Template(model_->GetReader());
+  }
+
+  [[nodiscard]] bool TemplateHoldsSchema() const override {
+    return CommentaryChannel();
   }
 
   // LFM2: LFM2.5 pythonic tool calls
@@ -3048,8 +3485,7 @@ public:
     if (offset >= prompt.size()) {
       throw std::logic_error("Qwen prefill has no remaining input");
     }
-    max_input_tokens = std::min<std::size_t>(
-        max_input_tokens, qwen.executor().GetMaxPromptBatch());
+    max_input_tokens = PassRows(qwen, prompt.size() - offset, max_input_tokens);
     // A pending token that ends the prompt takes its own step. With more prompt
     // behind it, it goes in their chunk: a step of its own would read every
     // weight once more for one token, on each turn of an agent.
@@ -3120,18 +3556,75 @@ public:
     };
   }
 
-  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
-      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t budget,
-      std::size_t boundary) const override {
+  [[nodiscard]] std::size_t PassRows(const QwenTextRunnerState& qwen,
+                                     std::size_t remaining,
+                                     std::size_t budget) const {
+    return PromptPassRows(remaining, budget,
+                          qwen.executor().GetMaxPromptBatch(),
+                          hip::MoeF16PromptMinRows(model_->GetWeights()));
+  }
+
+  /// SUPERROC_INPASS_CHECKPOINT=0 ends a prompt pass at every saved row.
+  [[nodiscard]] static bool CopiesInsidePasses() {
     static const bool enabled = [] {
       const char* e = ::superroc::core::GetEnv("SUPERROC_INPASS_CHECKPOINT");
       return e == nullptr || e[0] != '0';
     }();
+    return enabled;
+  }
+
+  [[nodiscard]] PrefillGridClaim PrefillCheckpointGrid(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget,
+      std::span<const std::size_t> points) const override {
+    const auto& qwen = RequireQwenState(state);
+    if (!CopiesInsidePasses() || offset != qwen.position() ||
+        offset >= prompt.size())
+      return {};
+    PrefillGridClaim claim{.rows =
+                               PassRows(qwen, prompt.size() - offset, budget)};
+    const auto end = static_cast<std::uint32_t>(offset + claim.rows);
+    while (
+        claim.views < points.size() &&
+        qwen.CanStandAt(static_cast<std::uint32_t>(points[claim.views]), end))
+      ++claim.views;
+    return claim;
+  }
+
+  [[nodiscard]] TextPrefillStep PrefillThroughGrid(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget, std::span<const std::size_t> grid,
+      std::size_t boundary_first, std::size_t boundary,
+      const std::function<void(std::size_t)>& capture) const override {
+    auto& qwen = RequireQwenState(state);
+    if (offset != qwen.position() || boundary_first != 0 || boundary != 0)
+      throw std::logic_error("invalid Qwen in-pass checkpoint request");
+    qwen.executor().ClipSnapshotLineage(static_cast<std::uint32_t>(offset));
+    const std::size_t consumed = PassRows(qwen, prompt.size() - offset, budget);
+    const bool decode_ready = offset + consumed == prompt.size();
+    std::vector<std::uint32_t> rows(grid.begin(), grid.end());
+    std::erase_if(rows, [&](auto row) { return row >= offset + consumed; });
+    if (!rows.empty() && !qwen.ArmPromptRows(rows)) {
+      // The pass ends at the first row instead, which is then saved as a cut;
+      // the rows behind it stay planned.
+      QwenTextRunnerState::WarnPromptCheckpoint(
+          rows.front(), "no memory to keep the state inside the pass");
+      return Prefill(state, prompt, offset, rows.front() - offset);
+    }
+    qwen.PrefillStandingAt(prompt.subspan(offset, consumed), decode_ready,
+                           static_cast<std::uint32_t>(prompt.size()),
+                           state.prompt_logits_hook(), rows, capture);
+    return {.consumed_tokens = consumed, .decode_ready = decode_ready};
+  }
+
+  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget,
+      std::size_t boundary) const override {
     const auto& qwen = RequireQwenState(state);
     const std::size_t consumed = std::min<std::size_t>(
         {budget, prompt.size() - offset, qwen.executor().GetMaxPromptBatch()});
-    if (!enabled || offset != qwen.position() ||
+    if (!CopiesInsidePasses() || offset != qwen.position() ||
         offset + consumed != prompt.size() || boundary <= offset ||
         boundary >= prompt.size()) {
       return std::nullopt;
@@ -3152,6 +3645,11 @@ public:
     qwen.executor().ClipSnapshotLineage(static_cast<std::uint32_t>(offset));
     const std::size_t consumed = std::min<std::size_t>(
         {budget, prompt.size() - offset, qwen.executor().GetMaxPromptBatch()});
+    if (!qwen.executor().ReservePromptCheckpoint()) {
+      QwenTextRunnerState::WarnPromptCheckpoint(
+          boundary, "no memory to keep the state inside the pass");
+      return Prefill(state, prompt, offset, budget);
+    }
     std::unique_ptr<hip::QwenGpuSnapshot> target;
     std::optional<TextRunnerToken> frontier;
     std::vector<float> logits;
@@ -3163,7 +3661,13 @@ public:
         static_cast<std::uint32_t>(prompt.size()), state.prompt_logits_hook(),
         checkpoint != nullptr ? &target : nullptr, &frontier, &logits,
         checkpoint != nullptr ? &verifier : nullptr);
-    if (checkpoint != nullptr)
+    if (target != nullptr && qwen.speculative() && verifier == nullptr) {
+      QwenTextRunnerState::WarnPromptCheckpoint(
+          boundary, "the drafter's state could not be copied");
+      target.reset();
+    }
+    // Without its copy the pool gives the room for it back.
+    if (target != nullptr)
       *checkpoint = std::make_unique<QwenTextRunnerSnapshot>(
           model_, std::move(target), boundary, frontier, std::move(logits),
           std::vector<TextRunnerToken>{}, std::move(verifier));
@@ -3190,6 +3694,13 @@ public:
           .piece = {},
       };
     }
+    return Selection(qwen, token, sampler);
+  }
+
+  /// A drawn token as the frontier's selection.
+  [[nodiscard]] TextDecodeSelection Selection(
+      QwenTextRunnerState& qwen, TextRunnerToken token,
+      const sampling::SamplerState& sampler) const {
     // Keep the selected token separate from the argmax frontier: sampled
     // cancellation and prompt snapshot restore must not replace that argmax.
     qwen.set_pending_token(token);
@@ -3237,6 +3748,68 @@ public:
     qwen.set_frontier(frontier);
   }
 
+  [[nodiscard]] TextDecodeStep AdvanceThroughGrammar(
+      TextRunnerState& state, TextRunnerToken token, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    auto& qwen = RequireQwenState(state);
+    auto& executor = qwen.executor();
+    std::vector<TextRunnerToken> ahead;
+    if (!qwen.speculative() && qwen.frontier().has_value() &&
+        executor.VerifiesRowsInOnePass()) {
+      ahead = sampler
+                  .GrammarDraft(
+                      {}, std::min<std::size_t>(
+                              max_tokens, executor.MaxVerificationRows() - 1))
+                  .tokens;
+    }
+    if (ahead.empty()) {
+      return TextModelRunner::AdvanceThroughGrammar(state, token, max_tokens,
+                                                    sampler);
+    }
+    const auto position = static_cast<std::uint32_t>(qwen.position());
+    std::vector<TextRunnerToken> rows{token};
+    rows.insert(rows.end(), ahead.begin(), ahead.end());
+    executor.SaveState(position);
+    const auto predictions = executor.ForwardVerificationChunk(rows, position);
+    if (predictions.size() != rows.size())
+      throw std::runtime_error("Qwen verified an incomplete chunk");
+    TextDecodeStep step;
+    // The pool accepts the returned tokens once, as after a drafted step.
+    sampling::SamplerState working_sampler = sampler;
+    std::size_t kept = 0;
+    for (;; ++kept) {
+      qwen.set_frontier(predictions[kept]);
+      if (kept == ahead.size())
+        break;
+      if (working_sampler.logprobs_enabled() ||
+          !working_sampler.CanSelectArgmax(predictions[kept]))
+        qwen.KeepVerifiedLogits(kept);
+      // Draw from this row as SelectNext would. A draw other than the
+      // expected token is the next selection.
+      const auto drawn = qwen.SelectFrontier(working_sampler);
+      if (drawn != ahead[kept]) {
+        working_sampler.DeferSample(drawn);
+        break;
+      }
+      step.selections.push_back(Selection(qwen, drawn, working_sampler));
+      working_sampler.Accept(drawn);
+    }
+    sampler.CopyDrawStateFrom(working_sampler);
+    qwen.KeepVerifiedLogits(kept);
+    executor.FinishVerification();
+    if (kept < ahead.size()) {
+      executor.RestoreState();
+      executor.CommitVerificationChunk(std::span(rows).first(kept + 1),
+                                       position);
+    }
+    qwen.set_position(position + kept + 1);
+    qwen.set_pending_token(std::nullopt);
+    step.draft_rounds = 1;
+    step.draft_tokens = step.grammar_tokens = ahead.size();
+    step.draft_accepted_tokens = step.grammar_accepted_tokens = kept;
+    return step;
+  }
+
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     return SelectNext(state, sampler);
@@ -3246,6 +3819,8 @@ public:
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
     auto& qwen = RequireQwenState(state);
+    HeadSlackScope slack;
+    slack.Add(qwen.executor(), sampler);
     if (!qwen.speculative()) {
       return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     }
@@ -3254,9 +3829,36 @@ public:
 
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override {
+    HeadSlackScope slack;
+    for (const auto& decode : decodes) {
+      slack.Add(RequireQwenState(decode.state.get()).executor(),
+                decode.sampler.get());
+    }
     if (!SpeculationEnabled() || decodes.size() < 2 ||
         decodes.size() > MaximumDecodeBatchWidth()) {
       return TextModelRunner::DecodeBatch(decodes);
+    }
+    const bool ink = model_->GetConfig().inkling2;
+    const auto raw = [](const auto& s) {
+      return s.config().temperature == 0.0F && !s.logprobs_enabled() &&
+             !s.config().constraint;
+    };
+    if (ink && (decodes.size() < InkRowThreshold() ||
+                !std::ranges::all_of(decodes, [&](const auto& d) {
+                  const auto& state = RequireQwenState(d.state.get());
+                  // The cross-session kernel reads FP16 attention. Return to
+                  // the single-session path before the first potentially
+                  // quantized row.
+                  return !state.HasInklingImages() &&
+                         (!models::inkling2::Inkling2Kv8FullEnabled() ||
+                          state.position() < 1024) &&
+                         raw(d.sampler.get());
+                }))) {
+      std::vector<TextDecodeStep> serial;
+      for (const auto& d : decodes)
+        serial.push_back(
+            DecodeStep(d.state.get(), d.max_tokens, d.sampler.get()));
+      return serial;
     }
     // Glimmer batched serving picks its draft depth per round from the
     // active session count (family profile table): cap the round's
@@ -3291,7 +3893,32 @@ public:
         indices.push_back(index);
       }
     }
-    auto verified = speculative::SpeculativeVerifier::VerifyBatch(requests);
+    std::vector<speculative::SpeculativeVerifier::StepResult> verified;
+    if (ink && requests.size() >= InkRowThreshold() &&
+        std::ranges::all_of(requests,
+                            [&](const auto& r) { return raw(r.sampler); })) {
+      std::vector<hip::QwenGpuBatchItem> items;
+      for (std::size_t i = 0; i < requests.size(); ++i)
+        items.push_back({.executor = &states[indices[i]]->executor(),
+                         .token_id = requests[i].current_token,
+                         .position = requests[i].position});
+      const auto next =
+          hip::QwenGpuExecutor::ForwardInkling2DecodeRowsBatch(items);
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        auto& e = *items[i].executor;
+        auto& r = requests[i];
+        const auto logits = e.CopyLastLogits();
+        auto selected = next.at(i);
+        if (!r.sampler.CanSelectArgmax(selected) ||
+            r.sampler.IsBanned(selected))
+          selected = r.sampler.Sample(logits);
+        verified.push_back(r.verifier.AcceptInklingRow(
+            r.current_token, selected, r.position,
+            e.GetVerificationHiddenStates(), logits, items.size()));
+      }
+    } else {
+      verified = speculative::SpeculativeVerifier::VerifyBatch(requests);
+    }
     for (std::size_t item = 0; item < indices.size(); ++item) {
       const std::size_t index = indices[item];
       states[index]->FinishSpeculativeDecode(std::move(verified[item]),
@@ -3360,6 +3987,14 @@ public:
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override {
     return RequireQwenState(state).SnapshotPayloadBytes();
+  }
+  [[nodiscard]] std::optional<std::size_t> SavedConversationBytes(
+      std::size_t tokens, const TextRunnerState* state) const override {
+    if (state == nullptr) {
+      return std::nullopt;
+    }
+    return RequireQwenState(*state).SnapshotPayloadBytesAt(
+        static_cast<std::uint32_t>(tokens), /*fresh=*/true);
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
@@ -3613,6 +4248,21 @@ public:
   }
 
 private:
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeWithFraming(
+      std::string_view text, bool framing, bool special = true) const {
+    if (!model_->GetConfig().llama)
+      return model_->GetTokenizer().Encode(text,
+                                           {.parse_special_tokens = special});
+    const auto* tok = model_->GetLlamaTokenizer();
+    if (tok == nullptr)
+      return {};
+    models::llama::SpmTokenizer::EncodeOptions options;
+    options.add_special = framing;
+    options.parse_special = special;
+    const auto ids = tok->Encode(text, options);
+    return {ids.begin(), ids.end()};
+  }
+
   [[nodiscard]] std::size_t MaximumDecodeBatchWidth() const noexcept {
     if (model_->GetConfig().llama) {
       return 1;
@@ -3643,6 +4293,9 @@ private:
   std::shared_ptr<const hip::QwenMtpGpuModel> mtp_model_;
   std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model_;
   bool nanbeige_chat_{false};
+  std::size_t session_count_{1};
+  /// The LFM2 chat template of the file; null for every other family.
+  const tokenization::Lfm2TemplateVariant* lfm2_variant_{nullptr};
   std::uint32_t max_context_;
   speculative::SpeculativeOptions speculative_options_;
   hip::QwenExecutionPolicy execution_policy_;
@@ -3786,6 +4439,9 @@ public:
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kDeepSeek;
   }
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return DeepSeekReasoningTags();
+  }
   DeepSeekTextRunner(std::shared_ptr<models::deepseek_v4_flash::Model> model,
                      std::uint32_t max_context, bool use_dspark,
                      std::uint32_t max_draft_tokens,
@@ -3884,6 +4540,10 @@ public:
       std::string_view text) const override {
     return DeepSeekRunnerTokens(model_->Tokenize(text));
   }
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
+      std::string_view text) const override {
+    return DeepSeekRunnerTokens(model_->Tokenize(text));
+  }
   [[nodiscard]] std::vector<TextRunnerToken> TokenizeControl(
       std::string_view text) const override {
     return DeepSeekRunnerTokens(model_->Tokenize(text, true));
@@ -3949,6 +4609,11 @@ public:
       return std::nullopt;
     }
     return tokens;
+  }
+
+  [[nodiscard]] std::vector<std::string> ReasoningEffortLevels()
+      const override {
+    return models::deepseek_v4_flash::ReasoningEffortLevels();
   }
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
@@ -4148,7 +4813,7 @@ public:
     // bridge too, so a banned device proposal is rejected through
     // CanSelectArgmax and redrawn masked; unbanned steps keep the device
     // argmax with one lookup per token and no row download.
-    if (!sampler.config().can_use_unmodified_argmax() ||
+    if (!sampler.CanUseUnmodifiedArgmax() ||
         sampler.ForcedToken().has_value() || sampler.ReasoningBanActive()) {
       bridge.emplace(sampler);
     }
@@ -4243,7 +4908,7 @@ public:
       states[index] = &deepseek;
       stats_before[index] = deepseek.session().DsparkStatistics();
       auto& sampler = decodes[index].sampler.get();
-      if (!sampler.config().can_use_unmodified_argmax() ||
+      if (!sampler.CanUseUnmodifiedArgmax() ||
           sampler.ForcedToken().has_value() || sampler.ReasoningBanActive()) {
         bridges[index].emplace(sampler);
       }
@@ -4484,6 +5149,13 @@ bool FingerprintArtifact(std::string_view label, const core::GgufReader& reader,
           << " tensors) in " << std::fixed << std::setprecision(0) << elapsed_ms
           << " ms";
   Logger::Info("engine", message.str());
+  if (elapsed_ms > 1000 && !core::GgufIdentityIsKept())
+    Logger::Warn(
+        "loader",
+        "event=artifact_identity_not_kept model=" + std::string(label) +
+            " every start reads the whole file again: no private "
+            "folder under $XDG_CACHE_HOME/superroc or "
+            "~/.cache/superroc");
   return true;
 }
 
@@ -4578,12 +5250,16 @@ public:
   [[nodiscard]] cache::Slot& slot() const { return *slot_; }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
+  /// What the sampler of the last selected token asks of the next logit row.
+  void set_slack(std::optional<float> slack) noexcept { slack_ = slack; }
+  [[nodiscard]] std::optional<float> slack() const noexcept { return slack_; }
 
 private:
   QwenFlashNextSession* session_{};
   cache::Adapter* adapter_{};
   cache::Slot* slot_{};
   std::size_t position_{0};
+  std::optional<float> slack_;
 };
 
 QwenFlashNextTextRunnerState& RequireQwenFlashNextState(
@@ -4647,6 +5323,14 @@ public:
   }
 
   [[nodiscard]] bool UsesComponentCache() const override { return true; }
+  [[nodiscard]] std::optional<std::size_t> SavedConversationBytes(
+      std::size_t tokens, const TextRunnerState*) const override {
+    return models::qwen38_flash_next::ContinuationAdapter::CheckpointBytes(
+        *model_,
+        use_mtp_ ? core::SessionMode::kSpeculative
+                 : core::SessionMode::kAutoregressive,
+        max_context_, static_cast<std::uint32_t>(tokens));
+  }
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                 std::size_t ram) const override {
@@ -4683,8 +5367,10 @@ public:
       const auto plan =
           static_cast<models::qwen38_flash_next::ContinuationAdapter*>(adapter)
               ->BackingPlan(budget);
+      if (plan.empty())
+        throw ComponentBackingTooSmall();
       if (plan.size() != 1)
-        throw std::invalid_argument("insufficient component backing budget");
+        throw std::logic_error("unexpected component backing plan");
       const auto& allocation = plan.front();
       // Pages commit as captures need them. A payload cannot span segments,
       // so segments of about 128 MiB bound registration pauses and stranded
@@ -4765,6 +5451,9 @@ public:
     };
     result->can_capture = [backing](auto payloads) {
       return backing->pool->CanFit(payloads);
+    };
+    result->payload_capacity = [backing]() -> std::size_t {
+      return backing->pool ? backing->pool->CapacityBytes() : 0;
     };
     result->owner = backing;
     result->stream = [backing]() -> std::unique_ptr<cache::Stream> {
@@ -4928,15 +5617,17 @@ public:
     return static_cast<std::uint32_t>(model_->tokenizer().GetVocabSize());
   }
 
-  // llama.cpp's Qwen3-Coder format forces "\n</think>" and also ends
-  // reasoning at a tool call.
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
-    return {"<think>", "\n</think>", {"</think>", "<tool_call>"}};
+    return QwenReasoningTags();
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override {
     return model_->tokenizer().Encode(text);
+  }
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
+      std::string_view text) const override {
+    return model_->tokenizer().Encode(text, {.parse_special_tokens = false});
   }
 
   [[nodiscard]] std::optional<TextRunnerToken> RawPromptBos() const override {
@@ -4969,11 +5660,11 @@ public:
     return prepared;
   }
 
-  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+  [[nodiscard]] std::optional<std::size_t> CountImagePromptTokens(
       const ChatRequest& request) const override {
-    return CountQwenPromptTokens(request, model_->tokenizer(),
-                                 model_->VisionEncoder(), max_context_,
-                                 image_cache_);
+    return CountQwenImagePromptTokens(request, model_->tokenizer(),
+                                      model_->VisionEncoder(), max_context_,
+                                      image_cache_);
   }
 
   void SetPromptContext(
@@ -4984,6 +5675,16 @@ public:
     session.ConfigureVision(hint ? nullptr : QwenPrompt(context));
     // Always overwrite the previous lease's preference, also after restore.
     session.SetPreferMtp(hint && hint->worker, hint ? hint->budget : 0);
+  }
+
+  [[nodiscard]] std::vector<std::string> ReasoningEffortLevels()
+      const override {
+    // Loading refused every file without a recognised template.
+    using Template = tokenization::QwenChatTemplate;
+    return Template::ReasoningEffortLevels(
+        model_->tokenizer().UsesQwen4PreTokenizer()
+            ? Template::Profile::kQwen4
+            : Template::Profile::kQwen38Reasoning);
   }
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
@@ -5410,14 +6111,17 @@ public:
     if (qfn.position() >= max_context_) {
       return {.stop = true, .piece = {}};
     }
-    const auto logits = qfn.session().Logits();
-    if (logits.empty()) {
+    // Penalties and grammars may ask more of the next row than this: a row
+    // that does not decide its token is computed again in full.
+    qfn.set_slack(sampler.PartialLogitSlack());
+    std::int32_t token = 0;
+    if (!qfn.session().SampleNext(sampler, &token)) {
       throw std::runtime_error(
           "Qwen3.8-Flash-Next token selection has no logits");
     }
-    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
     std::optional<sampling::CapturedTokenLogprobs> logprobs;
     if (sampler.logprobs_enabled()) {
+      const auto logits = qfn.session().Logits();
       const auto top_n = sampler.logprobs_top_n();
       logprobs = sampler.CaptureLogprobs(
           logits, static_cast<sampling::TokenId>(token), top_n);
@@ -5442,10 +6146,58 @@ public:
     }
     auto& qfn = RequireQwenFlashNextState(state);
     std::string error;
-    if (!qfn.session().Evaluate(static_cast<std::int32_t>(token), &error)) {
+    if (!qfn.session().Evaluate(static_cast<std::int32_t>(token), &error,
+                                qfn.slack())) {
       throw std::runtime_error("Qwen3.8-Flash-Next decode failed: " + error);
     }
     qfn.set_position(qfn.position() + 1);
+  }
+
+  /// A step without drafts can leave the kept tokens of its last row alone,
+  /// and a request that goes on from exactly there starts with a copy of it.
+  void PrepareBackgroundCopy(TextRunnerState& state) const override {
+    if (RequireQwenFlashNextState(state).session().Logits().empty())
+      throw std::runtime_error("Qwen3.8-Flash-Next has no frontier to copy");
+  }
+
+  [[nodiscard]] TextDecodeStep AdvanceThroughGrammar(
+      TextRunnerState& state, TextRunnerToken token, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    if (use_mtp_)
+      return TextModelRunner::AdvanceThroughGrammar(state, token, max_tokens,
+                                                    sampler);
+    auto& qfn = RequireQwenFlashNextState(state);
+    const auto before = qfn.session().Statistics();
+    sampling::SamplerState working_sampler = sampler;
+    QwenFlashNextSession::DecodeResult confirmed;
+    std::string error;
+    if (!qfn.session().EvaluateThroughGrammar(
+            static_cast<std::int32_t>(token), max_tokens, working_sampler,
+            &confirmed, &error, qfn.slack())) {
+      throw std::runtime_error("Qwen3.8-Flash-Next decode failed: " + error);
+    }
+    // The pool accepts the returned tokens once, as after a drafted step.
+    sampler.CopyDrawStateFrom(working_sampler);
+    TextDecodeStep step;
+    ResolveStepTokens(qfn, confirmed, &step);
+    qfn.set_position(qfn.session().Position());
+    AddDraftStatistics(before, qfn.session().Statistics(), &step);
+    return step;
+  }
+
+  static void AddDraftStatistics(
+      const QwenFlashNextSession::SpeculativeStats& before,
+      const QwenFlashNextSession::SpeculativeStats& after,
+      TextDecodeStep* step) {
+    step->draft_rounds = after.cycles - before.cycles;
+    step->draft_tokens = after.drafted - before.drafted;
+    step->draft_accepted_tokens = after.accepted - before.accepted;
+    step->lookup_tokens = after.lookup - before.lookup;
+    step->lookup_accepted_tokens =
+        after.lookup_accepted - before.lookup_accepted;
+    step->grammar_tokens = after.grammar - before.grammar;
+    step->grammar_accepted_tokens =
+        after.grammar_accepted - before.grammar_accepted;
   }
 
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
@@ -5456,13 +6208,15 @@ public:
   [[nodiscard]] TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
-    if (!use_mtp_ || max_tokens == 1) {
+    if (!use_mtp_) {
       return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     }
     if (max_tokens == 0) {
       throw std::invalid_argument(
           "Qwen3.8-Flash-Next MTP decode budget must be at least one token");
     }
+    if (max_tokens == 1)
+      return LastToken(state, sampler);
     auto& qfn = RequireQwenFlashNextState(state);
     if (qfn.position() >= max_context_) {
       return {.selections = {}, .stop = true};
@@ -5475,7 +6229,8 @@ public:
     // The engine stops before committing EOS or work beyond it, and caps a
     // step at the rows its verify serves.
     if (!qfn.session().DecodeStep(max_tokens, working_sampler, &decoded, &error,
-                                  qfn.stop_at_eos())) {
+                                  qfn.stop_at_eos(), 1,
+                                  /*ends_request=*/true)) {
       throw std::runtime_error("Qwen3.8-Flash-Next MTP decode failed: " +
                                error);
     }
@@ -5485,13 +6240,7 @@ public:
     TextDecodeStep step;
     ResolveStepTokens(qfn, decoded, &step);
     qfn.set_position(qfn.session().Position());
-    const auto stats_after = qfn.session().Statistics();
-    step.draft_rounds = stats_after.cycles - stats_before.cycles;
-    step.draft_tokens = stats_after.drafted - stats_before.drafted;
-    step.draft_accepted_tokens = stats_after.accepted - stats_before.accepted;
-    step.lookup_tokens = stats_after.lookup - stats_before.lookup;
-    step.lookup_accepted_tokens =
-        stats_after.lookup_accepted - stats_before.lookup_accepted;
+    AddDraftStatistics(stats_before, qfn.session().Statistics(), &step);
     return step;
   }
 
@@ -5540,31 +6289,49 @@ public:
     std::vector<QwenFlashNextSession::BatchOutcome> outcomes(count);
     std::vector<QwenFlashNextSession::SpeculativeStats> before;
     std::vector<QwenFlashNextSession::DecodeRequest> requests;
+    // A request with one token left needs no pass; the others keep their
+    // place in the engine's batch here.
+    std::vector<std::size_t> slots(count, count);
     samplers.reserve(count);
     before.reserve(count);
     requests.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
+      const bool ends = !decodes[i].capped;
+      if (ends && decodes[i].max_tokens == 1)
+        continue;
       auto& state = RequireQwenFlashNextState(decodes[i].state.get());
       auto& session = state.session();
       auto& sampler = samplers.emplace_back(decodes[i].sampler.get());
       before.push_back(session.Statistics());
+      slots[i] = requests.size();
       requests.push_back({&session, decodes[i].max_tokens, &sampler,
-                          &results[i], state.stop_at_eos(), &outcomes[i]});
+                          &results[i], state.stop_at_eos(), &outcomes[i],
+                          ends});
     }
     std::string error;
-    (void)QwenFlashNextSession::DecodeBatch(requests, &error);
+    if (!requests.empty())
+      (void)QwenFlashNextSession::DecodeBatch(requests, &error);
     const auto active_count = static_cast<std::size_t>(std::count_if(
         results.begin(), results.end(),
         [](const auto& result) { return !result.tokens.empty(); }));
     std::vector<TextDecodeStep> steps(count);
     for (std::size_t i = 0; i < count; ++i) {
+      const auto slot = slots[i];
+      if (slot == count) {
+        try {
+          steps[i] = LastToken(decodes[i].state.get(), decodes[i].sampler);
+        } catch (...) {
+          steps[i].failure = std::current_exception();
+        }
+        continue;
+      }
       if (!outcomes[i].completed) {
         steps[i].failure = std::make_exception_ptr(
             std::runtime_error("Flash-Next MTP failed: " + outcomes[i].error));
         continue;
       }
       auto& state = RequireQwenFlashNextState(decodes[i].state.get());
-      decodes[i].sampler.get().CopyDrawStateFrom(samplers[i]);
+      decodes[i].sampler.get().CopyDrawStateFrom(samplers[slot]);
       state.set_position(state.session().Position());
       auto& step = steps[i];
       ResolveStepTokens(state, results[i], &step);
@@ -5572,15 +6339,9 @@ public:
         step.execution_plan = {.kind = TextExecutionPlanKind::kBatched,
                                .physical_width = active_count};
       }
-      const auto stats = state.session().Statistics();
-      step.draft_rounds = stats.cycles - before[i].cycles;
-      step.draft_tokens = stats.drafted - before[i].drafted;
-      step.draft_accepted_tokens = stats.accepted - before[i].accepted;
       // A request whose peers dropped out runs a single-session step,
       // which can use prompt lookup.
-      step.lookup_tokens = stats.lookup - before[i].lookup;
-      step.lookup_accepted_tokens =
-          stats.lookup_accepted - before[i].lookup_accepted;
+      AddDraftStatistics(before[slot], state.session().Statistics(), &step);
     }
     return steps;
   }
@@ -5599,6 +6360,20 @@ public:
   }
 
 private:
+  /// The step of a request with one token left. The token is not stored: a
+  /// reply without the drafter ends before it advances its last token, and
+  /// the next turn has to find the same prefix either way.
+  [[nodiscard]] TextDecodeStep LastToken(
+      TextRunnerState& state, sampling::SamplerState& sampler) const {
+    TextDecodeStep step;
+    auto selection = SelectNext(state, sampler);
+    if (selection.stop)
+      step.stop = true;
+    else
+      step.selections.push_back(std::move(selection));
+    return step;
+  }
+
   mutable models::qwen::vision::ImageCache image_cache_;
   std::shared_ptr<QwenFlashNextModel> model_;
   std::uint32_t max_context_;
@@ -5609,97 +6384,19 @@ private:
 };
 #endif
 
-// The markers that end the reasoning span a chat reply opens with, for a
-// request that carries stop sequences; empty when the reply starts with the
-// answer. A reply whose start is decided by the model (kAuto) keeps matching
-// stop sequences in all of its text.
-[[maybe_unused]] std::vector<std::string> StopReasoningEnds(
-    const TextModelRunner& runner,
-    const std::vector<std::string>& stop_sequences,
-    TextGenerationBackend::InitialOutputState initial) {
-  std::vector<std::string> ends;
-  if (stop_sequences.empty() ||
-      initial != TextGenerationBackend::InitialOutputState::kReasoning) {
-    return ends;
-  }
-  for (const std::string_view end : runner.ReasoningBudgetTags().ends) {
-    ends.emplace_back(end);
-  }
-  return ends;
-}
-
-// Arms the opt-in reasoning loop guard for a request that starts in its
-// reasoning phase, beside the token budget. Unlike the budget the guard never
-// changes `can_use_unmodified_argmax()`: the request keeps the fast argmax
-// path until the sampler reports a forced token. A request may carry both; a
-// null build (tags the vocabulary cannot tokenize) leaves the guard off.
-void MaybeArmReasoningLoopGuard(const TextModelRunner& runner,
-                                sampling::SamplingConfig* sampling) {
-  if (sampling->reasoning_loop_guard != nullptr)
-    return;
-  const auto periods = SharedReasoningLoopGuardPeriods();
-  if (!periods.has_value())
-    return;
-  sampling->reasoning_loop_guard = runner.BuildReasoningLoopGuard(*periods);
-}
-
-// Arms the opt-in reasoning word ban for a request that starts in its
-// reasoning phase, beside the budget and the loop guard. Like the guard the
-// ban never changes `can_use_unmodified_argmax()`: the request keeps the fast
-// argmax path until a step's raw argmax is itself banned. A null build (no
-// word matches, or tags the vocabulary cannot tokenize) leaves the ban off.
-void MaybeArmReasoningWordBan(const TextModelRunner& runner,
-                              sampling::SamplingConfig* sampling) {
-  if (sampling->reasoning_word_ban != nullptr)
-    return;
-  sampling->reasoning_word_ban = runner.BuildReasoningWordBan();
-}
-
-// Glimmer thinking-off requests with tools render the generation prompt up to
-// "<|start|>assistant to=", so the model chooses the recipient: a tool or the
-// user. An invented recipient (its own imagined tool name) produces a
-// tool-channel body that is dropped wholesale, so the choice is gated by a
-// stateful constraint on the engine's JSON-schema per-step path instead of
-// the static ReasoningWordBan mask (whose one-shot vocabulary could only
-// admit single-token recipient names — G6): every step allows a token only
-// while the recipient text generated so far plus the token's text can still
-// grow into an allowed recipient ("user" + the offered tools' recipients),
-// the recipient end token <|message|> unlocks only after the full recipient
-// text is written, and the grammar releases after it — everything after the
-// header is unconstrained. Tools differ per request, so the grammar builds
-// per request and binds to the runner's shared per-token vocabulary (token
-// texts decoded once per runner, not per request); the mask walk and the
-// speculative verifier's shortlist check both ride the same constraint, so
-// the draft path stays consistent. The header prefix is restored on the
-// returned text so the chat parser reads recipient and tool calls as usual.
-std::shared_ptr<const sampling::TokenConstraint> GlimmerRecipientConstraint(
-    const TextModelRunner& runner, const ChatRequest& request) {
-  const auto tools = std::span<const tokenization::ChatTool>(
-      request.tools.data(), request.tools.size());
-  auto allowed = tokenization::GlimmerAllowedRecipients(tools);
-  if (runner.VocabularySize() == 0 || allowed.empty()) {
-    return nullptr;
-  }
-  return runner.BindConstraint(sampling::JsonConstraint::LiteralChoice(
-      std::move(allowed), tokenization::kGlimmerRecipientEnd));
-}
-
-// Returns the output header prefix for the Glimmer thinking-off tools prompt
-// and arms its stateful recipient allow-list constraint; empty for every
-// other request.
-std::string PrepareGlimmerOffToolsOutput(
+// With thinking off the reply of a Glimmer model is read as the answer from
+// its first byte, unless it starts with a header. With tools the model writes
+// that header, all but the part the prompt ends with: this is what goes back
+// in front of the reply. Empty for every other request.
+std::string GlimmerReplyPrefix(
     const TextModelRunner& runner, const ChatRequest& request,
-    TextGenerationBackend::InitialOutputState initial,
-    sampling::SamplingConfig* sampling) {
+    TextGenerationBackend::InitialOutputState initial) {
   if (initial != TextGenerationBackend::InitialOutputState::kContent ||
       !runner.MuseChannelParse() || request.tools.empty() ||
       request.tool_choice == ChatRequest::ToolChoice::kNone) {
     return {};
   }
-  if (auto constraint = GlimmerRecipientConstraint(runner, request)) {
-    sampling->constraint = std::move(constraint);
-  }
-  return std::string(tokenization::kGlimmerOffToolsGenerationPrompt);
+  return std::string(tokenization::kGlimmerGenerationPrompt);
 }
 
 }  // namespace
@@ -5727,17 +6424,15 @@ struct InferenceBackend::Impl {
     ScheduledGenerationRequest(
         std::shared_ptr<const State> model_state,
         TextGenerationScheduler::Request scheduled_request,
-        InitialOutputState initial = InitialOutputState::kContent,
+        ReplySpans spans = {},
         std::optional<sampling::JsonConstraint::ToolFormat> tool_format = {},
-        std::string text_prefix = {})
+        std::string text_prefix = {}, json::Value thought_controls = {})
         : state_(std::move(model_state)),
           request_(std::move(scheduled_request)),
           text_prefix_(std::move(text_prefix)),
-          tool_format_(tool_format) {
-      if (initial == InitialOutputState::kReasoning)
-        reasoning_end_ =
-            state_->scheduler->runner().TokenizeControl("</think>");
-    }
+          spans_(std::move(spans)),
+          tool_format_(tool_format),
+          thought_controls_(std::move(thought_controls)) {}
 
     Result Wait(const TokenCallback& on_token,
                 const ProgressCallback& on_progress,
@@ -5761,12 +6456,14 @@ struct InferenceBackend::Impl {
       if (!text_prefix_.empty()) {
         result.text.insert(0, text_prefix_);
       }
-      if (!reasoning_end_.empty()) {
-        const auto end =
-            std::search(result.tokens.begin(), result.tokens.end(),
-                        reasoning_end_.begin(), reasoning_end_.end());
-        result.reasoning_tokens =
-            static_cast<std::size_t>(end - result.tokens.begin());
+      if (spans_.may_think()) {
+        const auto& runner = state_->scheduler->runner();
+        result.reasoning_tokens = CountThinkingTokens(
+            spans_, result.tokens, [&](const tokenization::TokenId& token) {
+              return runner.Decode({&token, 1});
+            });
+        if (ThoughtLog::Enabled())
+          LogThought(result);
       }
       return result;
     }
@@ -5783,11 +6480,39 @@ struct InferenceBackend::Impl {
     }
 
   private:
+    void LogThought(const Result& result) const {
+      const auto split = SplitThoughts(spans_, result.text);
+      if (split.thought.empty())
+        return;
+      ThoughtRecord record{
+          .model = state_->model_id,
+          .controls = thought_controls_,
+          .prompt_tokens = result.prompt_tokens,
+          .thought_tokens = result.reasoning_tokens,
+          .reply_tokens = result.completion_tokens,
+          .finish = FinishName(result),
+          .ended_by = result.answer_watch_fired       ? "answer_watch"
+                      : result.loop_guard_fired       ? "loop_guard"
+                      : result.reasoning_budget_fired ? "budget"
+                                                      : "none",
+          .thought_seconds = std::nullopt,
+          .thought = split.thought,
+          .after = split.after};
+      // From the first token to the one behind the thought, or to the last.
+      if (!result.token_ms.empty())
+        record.thought_seconds =
+            result.token_ms[std::min(result.reasoning_tokens,
+                                     result.token_ms.size() - 1)] /
+            1000.0;
+      ThoughtLog::Write(record);
+    }
+
     std::shared_ptr<const State> state_;
     TextGenerationScheduler::Request request_;
     std::string text_prefix_;
-    std::vector<tokenization::TokenId> reasoning_end_;
+    ReplySpans spans_;
     const std::optional<sampling::JsonConstraint::ToolFormat> tool_format_;
+    json::Value thought_controls_;
   };
 
   [[nodiscard]] std::shared_ptr<const State> Snapshot() const {
@@ -5805,8 +6530,8 @@ struct InferenceBackend::Impl {
       std::shared_ptr<const TextPromptContext> context = {},
       bool cache_prompt = true, std::size_t cache_prefix_tokens = 0,
       const std::vector<std::string>& stop_sequences = {},
-      InitialOutputState initial = InitialOutputState::kContent,
-      std::string text_prefix = {}) const {
+      ReplySpans spans = {}, std::string text_prefix = {},
+      json::Value thought_controls = {}) const {
     Result result;
     result.prompt_tokens = prompt_tokens.size();
     result.client_id = client_id.empty() ? "anonymous" : client_id;
@@ -5829,16 +6554,17 @@ struct InferenceBackend::Impl {
             .cache_prompt = cache_prompt,
             .cache_prefix_tokens = cache_prefix_tokens,
             .stop_sequences = stop_sequences,
-            .stop_reasoning_ends = StopReasoningEnds(
-                current->scheduler->runner(), stop_sequences, initial),
+            .reply_spans = spans,
+            .token_times = ThoughtLog::Enabled(),
         });
-    ScheduledGenerationRequest generation(std::move(current),
-                                          std::move(request), initial, {},
-                                          std::move(text_prefix));
+    ScheduledGenerationRequest generation(
+        std::move(current), std::move(request), std::move(spans), {},
+        std::move(text_prefix), std::move(thought_controls));
     return generation.Wait(on_token, {}, {});
   }
 
   mutable std::mutex state_mutex;
+  sampling::FileSampling file_sampling;  // of the model loaded last
   std::shared_ptr<const State> state;
 #endif
 };
@@ -5858,8 +6584,12 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                             TextSchedulerPolicy scheduler_policy,
                             const TextSpeculativeConfig& speculative_config,
                             const TextDiskCacheConfig& disk_cache_config,
-                            const std::string& vision_model_path,
+                            const std::string& vision_option,
                             TextRunnerRamCacheOptions ram_cache_config) {
+  // `--mmproj off`: no image file, also not the one a model finds by itself.
+  const bool vision_off = vision_option == "off";
+  const std::string vision_model_path =
+      vision_off ? std::string{} : vision_option;
   // Ling-3.0-flash (bailingmoe3). Recognised before any architecture-specific
   // loader so a Ling artifact is never handed to the Qwen one, which would
   // reinterpret a ROCmFP4/KDA file as a Qwen file and fail deep in tensor
@@ -5925,12 +6655,29 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
           return false;
         }
       }
+      auto weights = models::ling3::ModelWeights::Bind(*probe, &probe_error);
+      if (!weights.has_value()) {
+        SetError(error, "Unsupported Ling-3.0-flash artifact: " + probe_error);
+        return false;
+      }
       // Ling 3 drafts with the MTP block of its own file. `--speculative mtp`
       // turns that on, like LING3_MTP=1 does, and `-d N` pins the draft
       // length, like LING3_MTP_NMAX=N; without the flag a set LING3_MTP
-      // still decides. Both variables are read once, further down, when the
-      // model and its runner are built. The family has no other drafter.
-      if (speculative_config.backend == TextSpeculativeBackend::kMtp) {
+      // still decides. With neither, a text model stored like the file this
+      // was measured on drafts as well. The variables are read once, further
+      // down, when the model and its runner are built. The family has no
+      // other drafter.
+      auto draft_backend = speculative_config.backend;
+      if (draft_backend == TextSpeculativeBackend::kDisabled &&
+          speculative_config.automatic && vision_model_path.empty() &&
+          std::getenv("LING3_MTP") == nullptr &&
+          models::ling3::DraftsByDefault(*weights)) {
+        draft_backend = TextSpeculativeBackend::kMtp;
+        Logger::Info("loader",
+                     "event=speculative_auto backend=mtp "
+                     "reason=model_file_mtp_block");
+      }
+      if (draft_backend == TextSpeculativeBackend::kMtp) {
         if (!speculative_config.draft_model_path.empty()) {
           SetError(error,
                    "Ling 3 drafts with the MTP block inside the model file; "
@@ -5942,13 +6689,21 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
           return false;
         }
         (void)::setenv("LING3_MTP", "1", 1);
-        if (!speculative_config.default_draft_tokens) {
-          (void)::setenv(
-              "LING3_MTP_NMAX",
-              std::to_string(speculative_config.max_draft_tokens).c_str(), 0);
+        // One drafted token per step is the fastest on every text measured.
+        (void)::setenv("LING3_MTP_NMAX",
+                       std::to_string(speculative_config.default_draft_tokens
+                                          ? 1U
+                                          : speculative_config.max_draft_tokens)
+                           .c_str(),
+                       0);
+        // The check of a drafted token reads every weight once for both rows;
+        // as two plain steps it costs more than the draft wins.
+        for (const char* on :
+             {"LING3_MTP_MULTI", "SUPERROC_LING3_VERIFY_MULTIROW",
+              "SUPERROC_LING3_VERIFY_MT", "SUPERROC_LING3_MTP_SPLITK"}) {
+          (void)::setenv(on, "1", 0);
         }
-      } else if (speculative_config.backend !=
-                 TextSpeculativeBackend::kDisabled) {
+      } else if (draft_backend != TextSpeculativeBackend::kDisabled) {
         SetError(error,
                  "Ling 3 drafts only with its own MTP block: use "
                  "--speculative mtp");
@@ -5975,11 +6730,6 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
           SetError(error, "Ling-VL mmproj rejected: " + vision_error);
           return false;
         }
-      }
-      auto weights = models::ling3::ModelWeights::Bind(*probe, &probe_error);
-      if (!weights.has_value()) {
-        SetError(error, "Unsupported Ling-3.0-flash artifact: " + probe_error);
-        return false;
       }
       auto ling_model = models::ling3::Model::Load(
           model_path,
@@ -6034,7 +6784,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       engine_drafts.backend = TextSpeculativeBackend::kDisabled;
       return load(std::move(ling_model), error, max_context, session_count,
                   prefill_policy, scheduler_policy, engine_drafts,
-                  std::move(ling_disk_cache_config), std::move(vision_tower));
+                  std::move(ling_disk_cache_config), ram_cache_config,
+                  std::move(vision_tower));
     }
   }
 
@@ -6047,7 +6798,22 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     return false;
   }
   const std::shared_ptr<const core::GgufReader> reader(std::move(reader_owner));
-  if (max_context == 0) {
+  {
+    const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    impl_->file_sampling = sampling::ReadFileSampling(*reader);
+  }
+  if (hip::placement::Requested() &&
+      !hip::placement::Supported(
+          reader->GetMetadataString("general.architecture").value_or(""))) {
+    if (!hip::placement::AutomaticOnly()) {
+      SetError(error, "Weight placement requires a supported HIP text loader");
+      return false;
+    }
+    std::cerr << "Automatic weight placement is not available for this "
+                 "architecture. Loading all weights on the device.\n";
+  }
+  const bool native_context = max_context == 0;
+  if (native_context) {
     const auto architecture =
         reader->GetMetadataString("general.architecture").value_or("");
     const auto native =
@@ -6121,11 +6887,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
   if (superroc::core::IsModelFamily(
           reader->GetMetadataString("general.architecture").value_or(""),
           superroc::core::ModelFamilyId::kQwen4Exp)) {
+    const bool qwen4_pair =
+        speculative_config.backend == TextSpeculativeBackend::kDFlash2Mtp;
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kMtp) {
+        speculative_config.backend != TextSpeculativeBackend::kMtp &&
+        !qwen4_pair) {
       SetError(error,
-               "Qwen3.8-Flash-Next HTTP models support only MTP speculative "
-               "decoding (--speculative mtp --mtp-model)");
+               "Qwen3.8-Flash-Next HTTP models support only MTP and "
+               "DFlash2+MTP speculative decoding (--speculative mtp "
+               "--mtp-model, or --speculative dflash2+mtp --dflash-model "
+               "--mtp-model)");
       return false;
     }
     if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
@@ -6134,13 +6905,62 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                "Qwen3.8-Flash-Next MTP HTTP decoding requires --mtp-model");
       return false;
     }
-    if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
+    if (qwen4_pair && (speculative_config.draft_model_path.empty() ||
+                       speculative_config.second_draft_model_path.empty())) {
+      SetError(error,
+               "Qwen3.8-Flash-Next DFlash2+MTP HTTP decoding requires "
+               "--dflash-model and --mtp-model");
+      return false;
+    }
+    if ((speculative_config.backend == TextSpeculativeBackend::kMtp ||
+         qwen4_pair) &&
         (speculative_config.max_draft_tokens == 0 ||
          speculative_config.min_draft_tokens != 1)) {
       SetError(error,
                "Flash-Next MTP requires a positive draft limit and "
                "--min-draft-tokens 1");
       return false;
+    }
+    if (qwen4_pair) {
+      // The published DFlash2+MTP recipe through the environment; user-set
+      // values win (setenv with overwrite 0).
+      (void)::setenv("SUPERROC_FN_DFLASH_MODEL",
+                     speculative_config.draft_model_path.c_str(), 0);
+      (void)::setenv("SUPERROC_FN_DFLASH_TAP", "hc_mixed", 0);
+      (void)::setenv("SUPERROC_FN_DFLASH_KV_ONLY", "1", 0);
+      (void)::setenv("SUPERROC_FN_DFLASH_SHORT", "1", 0);
+      (void)::setenv("SUPERROC_DFLASH_DRAFT_VOCAB", "49152", 0);
+      (void)::setenv("SUPERROC_MTP_POLICY", "adaptive", 0);
+      // Either drafter can propose any round; time per token decides.
+      (void)::setenv("SUPERROC_FN_DFLASH_SWITCH", "1", 0);
+      if (reader->GetMetadataUint64("qwen4exp.embedding_length") == 2048) {
+        // Verify only the drafts whose expected gain pays for their row: the
+        // block drafter always proposes seven, and without this every round
+        // pays for eight rows. Chooses how many are checked, never a token.
+        (void)::setenv("SUPERROC_Q4_DFA70", "2", 0);
+        (void)::setenv("SUPERROC_Q4_PRICE75", "6", 0);
+        (void)::setenv("SUPERROC_Q4_BIAS84", "2", 0);
+      }
+    }
+    // The Qwen4 size (Flash-Next, 2560 wide, shares this loader) on a file
+    // without a recipe, which would have set these as one measured whole.
+    if (reader->GetMetadataUint64("qwen4exp.embedding_length") == 2048 &&
+        (qwen4_pair || superroc::core::GetEnv("SUPERROC_Q4_HC71") == nullptr)) {
+      // The exact fused kernels of the narrow pass, which give the same bits
+      // for every storage type (greedy replies compared with plain decoding
+      // on the stock UD-Q4_K_XL file).
+      static constexpr std::pair<const char*, const char*> kQwen4Narrow[] = {
+          {"SUPERROC_Q4_HEAD68", "3"},      {"SUPERROC_Q4_DECODE88", "1"},
+          {"SUPERROC_Q4_HC71", "m2"},       {"SUPERROC_Q4_MIX62", "2"},
+          {"SUPERROC_Q4_PACK63", "2"},      {"SUPERROC_Q4_PREP92", "4"},
+          {"SUPERROC_Q4_VEC96", "2"},       {"SUPERROC_Q4_SHORT82", "1"},
+          {"SUPERROC_Q4_GDN76", "1"},       {"SUPERROC_Q4_ATTN91", "1"},
+          {"SUPERROC_Q4_REPLAY79", "1"},    {"SUPERROC_Q4_NARROW93", "2"},
+          {"SUPERROC_Q4_NARROW_WIDE", "1"}, {"SUPERROC_MTP_POLICY", "adaptive"},
+      };
+      for (const auto& [name, value] : kQwen4Narrow) {
+        (void)::setenv(name, value, 0);
+      }
     }
     // The compiled Qwen3.8 chat template renders through the artifact's
     // own tokenizer (the same vocabulary and pre-tokenizer as Qwen3.8).
@@ -6151,16 +6971,20 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       return false;
     }
     // The model owns prefill geometry for both bulk and scheduled requests.
+    // A DFlash2+MTP pair loads MTP from the second path; DFlash2 arrives
+    // through SUPERROC_FN_DFLASH_MODEL set above.
+    const std::string qwen4_mtp_path =
+        speculative_config.backend == TextSpeculativeBackend::kMtp
+            ? speculative_config.draft_model_path
+        : qwen4_pair ? speculative_config.second_draft_model_path
+                     : std::string{};
     auto model = models::qwen38_flash_next::Model::Load(
         model_path,
         models::qwen38_flash_next::ModelOptions{
             .max_context = max_context,
-            .mtp_model_path =
-                speculative_config.backend == TextSpeculativeBackend::kMtp
-                    ? speculative_config.draft_model_path
-                    : std::string{},
+            .mtp_model_path = qwen4_mtp_path,
             .max_draft_tokens = speculative_config.max_draft_tokens,
-            .vision_model_path = vision_model_path,
+            .vision_model_path = vision_option,
             .decode_concurrency = static_cast<std::uint32_t>(
                 std::clamp<std::size_t>(session_count, 1, 8)),
         },
@@ -6188,6 +7012,25 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
             &resolved_disk_cache_config.draft_model_artifact_fingerprint,
             error)) {
       return false;
+    }
+    if (DiskCacheEnabled(resolved_disk_cache_config) && qwen4_pair) {
+      if (resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
+          !FingerprintArtifactFile(
+              "Qwen3.8-Flash-Next MTP",
+              speculative_config.second_draft_model_path,
+              &resolved_disk_cache_config.draft_model_artifact_fingerprint,
+              error)) {
+        return false;
+      }
+      if (resolved_disk_cache_config.second_draft_model_artifact_fingerprint
+              .empty() &&
+          !FingerprintArtifactFile(
+              "Qwen3.8-Flash-Next DFlash", speculative_config.draft_model_path,
+              &resolved_disk_cache_config
+                   .second_draft_model_artifact_fingerprint,
+              error)) {
+        return false;
+      }
     }
     return load(std::move(model), error, max_context, session_count,
                 prefill_policy, scheduler_policy, speculative_config,
@@ -6246,10 +7089,6 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
   if (superroc::core::IsModelFamily(
           reader->GetMetadataString("general.architecture").value_or(""),
           superroc::core::ModelFamilyId::kNemoChonk)) {
-    if (!vision_model_path.empty()) {
-      SetError(error, "nemochonk does not support vision");
-      return false;
-    }
     if (!ValidNemoDraft(speculative_config, error))
       return false;
     auto tokenizer =
@@ -6259,11 +7098,25 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       return false;
     }
     auto model = models::nemochonk::Model::Load(
-        model_path, models::nemochonk::ModelOptions{.max_context = max_context},
+        model_path,
+        models::nemochonk::ModelOptions{.max_context = max_context,
+                                        .vision_path = vision_model_path},
         &load_error);
     if (model == nullptr) {
       SetError(error, "Failed to create the nemochonk model: " + load_error);
       return false;
+    }
+    if (const auto& vision = model->vision(); vision != nullptr) {
+      // Hashed here rather than in the first image request.
+      const auto started = Clock::now();
+      (void)vision->identity();
+      using Milliseconds = std::chrono::duration<double, std::milli>;
+      Logger::Info(
+          "loader",
+          "event=vision_prepared resident_bytes=" +
+              std::to_string(vision->ResidentBytes()) + " identity_ms=" +
+              std::to_string(Milliseconds(Clock::now() - started).count()) +
+              " " + Logger::MemoryStatus());
     }
     // The disk tier keys a saved session on the exact file it came from.
     if (DiskCacheEnabled(resolved_disk_cache_config) &&
@@ -6343,8 +7196,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     // loaded with models::gemma4::gpu::MtpGpu) and a DFlash-2 drafter via
     // --speculative dflash2 (--dflash-model, the shared-target load that
     // binds the target's tied head and reads the engine's residual taps).
-    // DSpark has no drafter for this family, and prompt lookup has no
-    // backend here.
+    // DSpark has no drafter for this family.
     if (superroc::core::IsModelFamily(arch,
                                       superroc::core::ModelFamilyId::kGemma4) &&
         speculative_config.backend != TextSpeculativeBackend::kDisabled &&
@@ -6353,13 +7205,6 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, std::string(arch) +
                           " supports only --speculative mtp (--mtp-model) or "
                           "--speculative dflash2 (--dflash-model)");
-      return false;
-    }
-    if (superroc::core::IsModelFamily(arch,
-                                      superroc::core::ModelFamilyId::kGemma4) &&
-        speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.prompt_lookup) {
-      SetError(error, "gemma4 does not support --prompt-lookup yet");
       return false;
     }
     // Prompt lookup on inkling2_loop: copied tokens verify in chunks of at
@@ -6434,8 +7279,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         SetError(error, "gemma4 --speculative mtp needs --mtp-model FILE");
         return false;
       }
-      auto loaded = models::gemma4::gpu::MtpGpu::Load(
-          speculative_config.draft_model_path, max_context, &load_error);
+      auto loaded = LoadGemma4Drafter(speculative_config.draft_model_path,
+                                      max_context, &load_error);
       if (loaded == nullptr) {
         SetError(error, "Failed to create the gemma4 drafter: " + load_error);
         return false;
@@ -6480,7 +7325,20 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                  "Failed to create the gemma4 DFlash model: " + dflash_error);
         return false;
       }
+      const Gemma4BlockDrafts block_drafts = ChooseGemma4BlockDrafts(
+          speculative_config.dflash_policy, speculative_config.max_draft_tokens,
+          dflash_model->GetDFlashConfig().block_size,
+          models::gemma4::gpu::Engine::kStepRows);
+      if (block_drafts.shortened && !speculative_config.default_draft_tokens) {
+        Logger::Warn("loader",
+                     "event=draft_limit_reduced draft_limit=" +
+                         std::to_string(block_drafts.limit) + " asked_for=" +
+                         std::to_string(speculative_config.max_draft_tokens) +
+                         " detail=this drafter drafts at most this many tokens "
+                         "per step");
+      }
       hip::QwenDFlashGpuDraftConfig dflash_config;
+      dflash_config.policy = block_drafts.policy;
       dflash_config.max_context = static_cast<std::uint32_t>(max_context);
       dflash_config.head_softcap =
           reader->GetMetadataFloat32("gemma4.final_logit_softcapping")
@@ -6519,20 +7377,48 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, "Failed to create the gemma4 engine: " + load_error);
       return false;
     }
+    Logger::Info("backend",
+                 "event=gemma4_prompt_route " + engine->PromptRouteReport());
     std::string model_name = std::string(
         reader->GetMetadataString("general.name").value_or("gemma4"));
+    // A draft step costs half a millisecond here and a verified row four on the
+    // 26B: long chains pay as long as the drafter is sure of each token. A
+    // length from the command line keeps the gate of a Qwen MTP block, which
+    // suits a short chain. The DFlash2-to-MTP mode has its own setting: three
+    // tokens, no gate and the whole head.
+    const bool moe = engine->config().expert_count != 0;
+    float draft_p_min = 0.0F;
+    TextSpeculativeConfig draft_config = speculative_config;
+    if (draft_config.backend == TextSpeculativeBackend::kMtp) {
+      draft_p_min = hip::MtpEffectivePMin(moe);
+      if (draft_config.default_draft_tokens) {
+        draft_p_min = hip::MtpEffectivePMinOr(moe ? 0.70F : 0.65F);
+        draft_config.max_draft_tokens =
+            std::max(moe ? 5U : 7U, draft_config.min_draft_tokens);
+      }
+      draft_config.draft_gate = draft_p_min;
+    }
+    // A drafted reply also copies from its conversation where it repeats it.
+    // Without a drafter that is up to --prompt-lookup: a reply that cannot
+    // copy is then a little faster one token at a time.
+    const bool copies =
+        speculative_config.prompt_lookup ||
+        (speculative_config.default_prompt_lookup &&
+         speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+         speculative::CopiesBesideDrafter(
+             superroc::core::ModelFamilyId::kGemma4));
     auto runner = std::make_shared<server::Gemma4TextRunner>(
         std::shared_ptr<models::gemma4::gpu::Engine>(std::move(engine)),
         std::move(drafter),
-        static_cast<std::uint32_t>(speculative_config.max_draft_tokens),
+        static_cast<std::uint32_t>(draft_config.max_draft_tokens),
         std::shared_ptr<const tokenization::QwenTokenizer>(
             std::move(tokenizer)),
         std::move(model_name), max_context,
         resolved_disk_cache_config.model_artifact_fingerprint,
         resolved_disk_cache_config.draft_model_artifact_fingerprint,
-        std::move(dflash));
+        std::move(dflash), draft_p_min, copies);
     return load(std::move(runner), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
+                prefill_policy, scheduler_policy, std::move(draft_config),
                 std::move(resolved_disk_cache_config), ram_cache_config);
   }
   // KAT: qwen35moe binds on the Qwen chassis. Refuse vision, the DeepSeek
@@ -6628,7 +7514,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         throw std::invalid_argument("inkling2 mmproj rejected: " +
                                     vision_error);
       }
-    } else if (reader->GetMetadataUint64("qwen35.embedding_length") == 5120) {
+    } else if (!vision_off &&
+               reader->GetMetadataUint64("qwen35.embedding_length") == 5120) {
       vision = models::qwen::vision::Encoder::Open(model_path,
                                                    vision_model_path, 5120);
     } else if (const auto moe =
@@ -6640,22 +7527,22 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
           model_path, vision_model_path, static_cast<std::uint32_t>(*moe));
     } else if (const auto dense =
                    reader->GetMetadataUint64("qwen35.embedding_length");
-               !vision_model_path.empty() && (dense == 4096 || dense == 2048)) {
-      // Qwen3.5 dense 9B (4096) and the 2048-wide dense sizes: same ViT,
-      // narrower merger.
+               !vision_model_path.empty() && dense == 4096) {
+      // Qwen3.5 dense 9B (4096): same ViT, narrower merger. The smaller dense
+      // sizes have a smaller ViT.
       vision = models::qwen::vision::Encoder::Open(
           model_path, vision_model_path, static_cast<std::uint32_t>(*dense));
     } else if (!vision_model_path.empty()) {
       throw std::invalid_argument(
-          "image input supports Qwen3.8-27B, Flash-Next, the Qwen3.5 dense "
-          "9B/2048 sizes and the Qwen3.5/3.6 MoE family");
+          "image input supports Qwen3.8-27B, Flash-Next, Qwen3.5-9B and the "
+          "Qwen3.5/3.6 MoE family");
     }
   } catch (const std::exception& e) {
     SetError(error, e.what());
     return false;
   }
-  Logger::Info("loader", "event=load_phase phase=target_weights " +
-                             Logger::MemoryStatus());
+  Logger::Info("loader",
+               "event=load_phase phase=target_weights " + LoadMemoryStatus());
   auto model = hip::QwenGpuModel::CreateFromGguf(
       reader, &load_error, std::move(vision), std::move(glimmer_vision));
   if (model == nullptr) {
@@ -6686,10 +7573,10 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
           &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
     return false;
   }
-  return load(std::move(model), error, max_context, session_count,
-              prefill_policy, scheduler_policy, speculative_config,
-              std::move(resolved_disk_cache_config), ram_cache_config,
-              std::move(inkling_vision));
+  return load(std::move(model), error, native_context ? 0 : max_context,
+              session_count, prefill_policy, scheduler_policy,
+              speculative_config, std::move(resolved_disk_cache_config),
+              ram_cache_config, std::move(inkling_vision));
 #else
   (void)model_path;
   (void)max_context;
@@ -6732,7 +7619,8 @@ bool InferenceBackend::load(
     SetError(error, "Qwen GPU model must not be null");
     return false;
   }
-  if (max_context == 0)
+  const bool native_context = max_context == 0;
+  if (native_context)
     max_context = model->GetConfig().context_length;
   if (max_context < 2 || max_context > model->GetConfig().context_length) {
     SetError(error, "HTTP context exceeds the loaded Qwen model context");
@@ -6742,6 +7630,7 @@ bool InferenceBackend::load(
   if (!ValidatePairedDraft(speculative_config, model->GetConfig().architecture,
                            error))
     return false;
+  const TextSpeculativeConfig speculative_config_given = speculative_config;
   const bool ink_serial =
       model->GetConfig().inkling2 && InklingSerialLookup(speculative_config);
   const bool ink_dual =
@@ -6789,6 +7678,40 @@ bool InferenceBackend::load(
     SetError(error, "Inkling DSpark HTTP decoding requires --dspark-model");
     return false;
   }
+  // Set when the server, not the user, chose the drafter below. Such a drafter
+  // gives way where the load would fail or lose context because of it.
+  bool own_choice = false;
+  // A mixture file that carries its own MTP block drafts with it when no
+  // speculative option was given, if the whole block is stored in Q8_0;
+  // with another block it needs --speculative mtp. --speculative off serves
+  // without a drafter.
+  if (!ink_serial && model->GetConfig().is_moe &&
+      speculative_config.draft_model_path.empty() &&
+      speculative_config.backend == TextSpeculativeBackend::kDisabled &&
+      speculative_config.automatic && model->GetWeights().mtp.has_value() &&
+      hip::MoeMtpDraftsByDefault(*model->GetWeights().mtp)) {
+    own_choice = true;
+    speculative_config.backend = TextSpeculativeBackend::kMtp;
+    Logger::Info("loader",
+                 "event=speculative_auto backend=mtp "
+                 "reason=model_file_mtp_block draft_limit=" +
+                     std::to_string(speculative_config.default_draft_tokens
+                                        ? hip::MtpDraftTokensDefault(true)
+                                        : speculative_config.max_draft_tokens));
+  }
+  // The same load without the drafter the server chose.
+  auto load_without_drafter = [&, given = speculative_config_given,
+                               disk = disk_cache_config](
+                                  const std::string& reason) mutable {
+    Logger::Warn("loader",
+                 "event=speculative_auto_dropped backend=mtp detail=" + reason +
+                     "; the model is served without its drafter "
+                     "(--speculative mtp asks for it)");
+    given.automatic = false;
+    return load(model, error, native_context ? 0 : max_context, session_count,
+                prefill_policy, scheduler_policy, given, std::move(disk),
+                ram_cache_config, inkling_vision);
+  };
   // KAT-MTP: a KAT qwen35moe carries its nextn block in the model file, so an
   // empty --mtp-model selects the embedded path instead of being refused.
   const bool embedded_mtp =
@@ -6811,6 +7734,7 @@ bool InferenceBackend::load(
                        .has_value();
     if (own_file_mtp &&
         speculative_config.backend == TextSpeculativeBackend::kDisabled) {
+      own_choice = true;
       speculative_config.backend = TextSpeculativeBackend::kMtp;
       Logger::Info("loader",
                    "event=speculative_auto backend=mtp "
@@ -6853,12 +7777,25 @@ bool InferenceBackend::load(
     return false;
   }
   if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
-      speculative_config.default_draft_tokens && !model->GetConfig().is_moe) {
-    speculative_config.max_draft_tokens = std::max(
-        hip::kMtpDenseDraftTokensDefault, speculative_config.min_draft_tokens);
+      speculative_config.default_draft_tokens) {
+    speculative_config.max_draft_tokens =
+        std::max(hip::MtpDraftTokensDefault(model->GetConfig().is_moe),
+                 speculative_config.min_draft_tokens);
   }
   // A longer draft would not fit one verification, and the request that first
   // drafted to the limit would fail instead of the load.
+  if (own_choice &&
+      speculative_config.max_draft_tokens > hip::kQwenMaxDraftTokens) {
+    Logger::Warn("loader",
+                 "event=draft_limit_reduced draft_limit=" +
+                     std::to_string(hip::kQwenMaxDraftTokens) + " asked_for=" +
+                     std::to_string(speculative_config.max_draft_tokens) +
+                     " detail=the model's own drafter drafts at most this many "
+                     "tokens per step");
+    speculative_config.max_draft_tokens = hip::kQwenMaxDraftTokens;
+    speculative_config.min_draft_tokens =
+        std::min(speculative_config.min_draft_tokens, hip::kQwenMaxDraftTokens);
+  }
   if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
       speculative_config.max_draft_tokens > hip::kQwenMaxDraftTokens) {
     SetError(error, "Qwen MTP drafts at most " +
@@ -6899,7 +7836,22 @@ bool InferenceBackend::load(
     std::shared_ptr<const hip::QwenMtpGpuModel> mtp_model;
     std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model;
     speculative::SpeculativeOptions speculative_options;
-    speculative_options.prompt_lookup = speculative_config.prompt_lookup;
+    if (speculative_config.default_prompt_lookup &&
+        speculative_config.automatic &&
+        speculative_config.backend == TextSpeculativeBackend::kDisabled &&
+        speculative::CopiesAlone(model->GetConfig().architecture)) {
+      Logger::Info("loader",
+                   "event=prompt_lookup action=on reason=no_drafter "
+                   "off=--no-prompt-lookup");
+      speculative_config.prompt_lookup = true;
+    }
+    // A copy costs nothing until the text repeats, and the check pass is the
+    // one a drafted block takes. The Inkling 2 pair keeps its own route.
+    speculative_options.prompt_lookup =
+        speculative_config.prompt_lookup ||
+        (speculative_config.default_prompt_lookup && !ink_dual &&
+         speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+         speculative::CopiesBesideDrafter(model->GetConfig().architecture));
     speculative_options.dspark_threshold = speculative_config.dspark_threshold;
     if (speculative_config.backend == TextSpeculativeBackend::kDFlash ||
         pair_mode || ink_dual) {
@@ -6932,7 +7884,7 @@ bool InferenceBackend::load(
         return false;
       }
       Logger::Info("loader", "event=load_phase phase=draft_weights " +
-                                 Logger::MemoryStatus());
+                                 LoadMemoryStatus());
       dflash_model = hip::QwenDFlashGpuModel::Create(std::move(dflash_reader),
                                                      model, &dflash_error);
       if (dflash_model == nullptr) {
@@ -6992,7 +7944,7 @@ bool InferenceBackend::load(
         return false;
       }
       Logger::Info("loader", "event=load_phase phase=draft_weights " +
-                                 Logger::MemoryStatus());
+                                 LoadMemoryStatus());
       ink_dspark_model = hip::InkDsparkGpuModel::Create(std::move(ink_reader),
                                                         model, &ink_error);
       if (ink_dspark_model == nullptr) {
@@ -7026,7 +7978,7 @@ bool InferenceBackend::load(
           pair_mode ? &disk_cache_config.second_draft_model_artifact_fingerprint
                     : &disk_cache_config.draft_model_artifact_fingerprint;
       Logger::Info("loader", "event=load_phase phase=draft_weights " +
-                                 Logger::MemoryStatus());
+                                 LoadMemoryStatus());
       if (use_embedded_mtp) {
         // KAT-MTP: alias the target's own nextn block. No sidecar reader.
         mtp_model = hip::QwenMtpGpuModel::CreateFromEmbedded(model, &mtp_error);
@@ -7062,6 +8014,8 @@ bool InferenceBackend::load(
                                                        model, &mtp_error);
       }
       if (mtp_model == nullptr) {
+        if (own_choice)
+          return load_without_drafter("the block cannot draft: " + mtp_error);
         SetError(error, "Failed to create Qwen MTP model: " + mtp_error);
         return false;
       }
@@ -7097,14 +8051,13 @@ bool InferenceBackend::load(
       // The pair pins the verifier length like DFlash2 (its block
       // drafter diffuses a fixed width; the adaptive controller would
       // shrink its proposals). The MTP child keeps its own cap instead:
-      // the dense default when --draft-tokens was not given.
+      // the default for its kind when --draft-tokens was not given.
       speculative_options.enable_adaptive_draft_length = false;
       speculative_options.second_max_draft_tokens =
           speculative_config.max_draft_tokens;
-      if (speculative_config.default_draft_tokens &&
-          !model->GetConfig().is_moe) {
+      if (speculative_config.default_draft_tokens) {
         speculative_options.second_max_draft_tokens =
-            std::max(hip::kMtpDenseDraftTokensDefault,
+            std::max(hip::MtpDraftTokensDefault(model->GetConfig().is_moe),
                      speculative_config.min_draft_tokens);
       }
     }
@@ -7135,26 +8088,94 @@ bool InferenceBackend::load(
                                  model->GlimmerVisionEncoder() != nullptr ||
                                  inkling_vision != nullptr;
     new_state->long_prompt_warmup = model->GetConfig().inkling2;
-    auto runner = std::make_shared<QwenTextRunner>(
-        std::move(model), max_context, std::move(dflash_model),
-        std::move(mtp_model), speculative_options,
-        disk_cache_config.model_artifact_fingerprint,
-        disk_cache_config.draft_model_artifact_fingerprint,
-        std::move(inkling_vision), std::move(ink_dspark_model), pair_mode,
-        disk_cache_config.second_draft_model_artifact_fingerprint);
+    const auto make_runner = [&](std::uint32_t context,
+                                 std::uint32_t prompt_batch) {
+      return std::make_shared<QwenTextRunner>(
+          model, context, dflash_model, mtp_model, speculative_options,
+          disk_cache_config.model_artifact_fingerprint,
+          disk_cache_config.draft_model_artifact_fingerprint, inkling_vision,
+          ink_dspark_model, pair_mode,
+          disk_cache_config.second_draft_model_artifact_fingerprint,
+          prompt_batch);
+    };
+    const auto prompt_batch = PromptBatchFromEnvironment();
+    auto runner = make_runner(max_context, prompt_batch);
+    // Without --context a session gets the model's whole context, which a card
+    // with little free memory cannot hold: read prompts in smaller passes, then
+    // serve what fits instead of failing.
+    const auto [fitting, fitting_batch] =
+        runner->FittingSession(session_count, native_context);
+    if (own_choice && fitting < max_context) {
+      // The whole context comes before a drafter nobody asked for.
+      const auto plain = std::make_shared<QwenTextRunner>(
+          model, max_context, nullptr, nullptr,
+          speculative::SpeculativeOptions{},
+          disk_cache_config.model_artifact_fingerprint, std::string(),
+          inkling_vision, nullptr, false, std::string(), prompt_batch);
+      const auto without =
+          plain
+              ->FittingSession(session_count, native_context,
+                               mtp_model->GetPackedWeightBytes())
+              .context;
+      if (without >= max_context || (fitting == 0 && without != 0)) {
+        runner.reset();
+        mtp_model.reset();
+        return load_without_drafter(
+            "with it a context of " + std::to_string(max_context) +
+            " tokens does not fit into the GPU memory, without it " +
+            (without >= max_context ? std::string("it does")
+                                    : std::to_string(without) + " tokens fit"));
+      }
+    }
+    if (fitting != 0 && fitting_batch != prompt_batch) {
+      Logger::Info("loader", "event=prompt_pass_reduced tokens_per_pass=" +
+                                 std::to_string(fitting_batch) +
+                                 " default=" + std::to_string(prompt_batch) +
+                                 " detail=long prompts are read in smaller "
+                                 "steps to leave GPU memory for the context");
+      runner = make_runner(max_context, fitting_batch);
+    }
+    if (fitting < max_context) {
+      const auto memory = SessionGpuMemory().value_or(GpuMemory{});
+      const auto share =
+          memory.Limited()
+              ? "SUPERROC_SESSION_MEMORY_MIB allows " +
+                    std::to_string(memory.limit_bytes >> 20) + " MiB"
+              : MemoryShare(memory.free_bytes, memory.total_bytes);
+      const std::string advice = memory.Limited()
+                                     ? "raise it"
+                                     : "close other programs that use the GPU";
+      const auto wanted =
+          std::to_string(max_context) + " tokens" +
+          (session_count == 1
+               ? std::string()
+               : " x " + std::to_string(session_count) + " sessions");
+      if (fitting == 0 || !native_context) {
+        SetError(error,
+                 "not enough GPU memory for a context of " + wanted + ": " +
+                     share + ". " +
+                     (fitting == 0 ? "Not even 2048 tokens fit; " + advice
+                                   : "--context " + std::to_string(fitting) +
+                                         " fits; " + advice + " for more"));
+        return false;
+      }
+      Logger::Warn(
+          "loader",
+          "event=context_reduced context_tokens=" + std::to_string(fitting) +
+              " model_context_tokens=" + std::to_string(max_context) +
+              " sessions=" + std::to_string(session_count) +
+              " detail=a context of " + wanted +
+              " does not fit into the GPU memory (" + share + "); " + advice +
+              " for more, or set --context");
+      max_context = fitting;
+      runner = make_runner(max_context, fitting_batch);
+    }
+    runner->SetSessionCount(session_count);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
-    if (DiskCacheEnabled(disk_cache_config)) {
-      runner_disk_cache = TextRunnerDiskCacheOptions{
-          .directory = std::move(disk_cache_config.directory),
-          .capacity_bytes = disk_cache_config.capacity_bytes,
-          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
-          .automatic = disk_cache_config.automatic,
-      };
-    }
+    auto runner_disk_cache = RunnerDiskCache(std::move(disk_cache_config));
     Logger::Info("loader",
-                 "event=load_phase phase=sessions " + Logger::MemoryStatus());
+                 "event=load_phase phase=sessions " + LoadMemoryStatus());
     if (!ConfigureFp4SlotSets(session_count, error)) {
       return false;
     }
@@ -7238,15 +8259,7 @@ bool InferenceBackend::load(
         disk_cache_config.draft_model_artifact_fingerprint);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
-    if (DiskCacheEnabled(disk_cache_config)) {
-      runner_disk_cache = TextRunnerDiskCacheOptions{
-          .directory = std::move(disk_cache_config.directory),
-          .capacity_bytes = disk_cache_config.capacity_bytes,
-          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
-          .automatic = disk_cache_config.automatic,
-      };
-    }
+    auto runner_disk_cache = RunnerDiskCache(std::move(disk_cache_config));
     if (!ConfigureFp4SlotSets(session_count, error)) {
       return false;
     }
@@ -7291,14 +8304,18 @@ bool InferenceBackend::load(
         "HTTP context exceeds the loaded Qwen3.8-Flash-Next model context");
     return false;
   }
+  const bool qwen4_pair_runner =
+      speculative_config.backend == TextSpeculativeBackend::kDFlash2Mtp;
   if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-      (speculative_config.backend != TextSpeculativeBackend::kMtp ||
+      ((speculative_config.backend != TextSpeculativeBackend::kMtp &&
+        !qwen4_pair_runner) ||
        !model->HasMtp())) {
     SetError(error,
              "Flash-Next MTP requires a model loaded with its draft sidecar");
     return false;
   }
-  if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
+  if ((speculative_config.backend == TextSpeculativeBackend::kMtp ||
+       qwen4_pair_runner) &&
       (speculative_config.max_draft_tokens == 0 ||
        speculative_config.min_draft_tokens != 1)) {
     SetError(error,
@@ -7308,7 +8325,8 @@ bool InferenceBackend::load(
   }
   if (DiskCacheEnabled(disk_cache_config) &&
       (!IsSha256Hex(disk_cache_config.model_artifact_fingerprint) ||
-       (speculative_config.backend == TextSpeculativeBackend::kMtp &&
+       ((speculative_config.backend == TextSpeculativeBackend::kMtp ||
+         qwen4_pair_runner) &&
         !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) ||
        disk_cache_config.capacity_bytes == 0)) {
     SetError(error,
@@ -7324,21 +8342,14 @@ bool InferenceBackend::load(
     new_state->supports_images = model->VisionEncoder() != nullptr;
     auto runner = std::make_shared<QwenFlashNextTextRunner>(
         std::move(model), max_context,
-        speculative_config.backend == TextSpeculativeBackend::kMtp,
+        speculative_config.backend == TextSpeculativeBackend::kMtp ||
+            qwen4_pair_runner,
         speculative_config.max_draft_tokens,
         disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
-    if (DiskCacheEnabled(disk_cache_config)) {
-      runner_disk_cache = TextRunnerDiskCacheOptions{
-          .directory = std::move(disk_cache_config.directory),
-          .capacity_bytes = disk_cache_config.capacity_bytes,
-          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
-          .automatic = disk_cache_config.automatic,
-      };
-    }
+    auto runner_disk_cache = RunnerDiskCache(std::move(disk_cache_config));
     if (!ConfigureFp4SlotSets(session_count, error)) {
       return false;
     }
@@ -7392,7 +8403,6 @@ bool InferenceBackend::load(
     SetError(error, "raon1 has no speculative decoding yet");
     return false;
   }
-  (void)ram_cache_config;
   try {
     auto new_state = std::make_shared<Impl::State>();
     new_state->sampling_defaults.model = sampling::TextModelPreset::kRaon1;
@@ -7403,17 +8413,10 @@ bool InferenceBackend::load(
         disk ? disk_cache_config.model_artifact_fingerprint : std::string{});
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
-    if (DiskCacheEnabled(disk_cache_config)) {
-      runner_disk_cache = TextRunnerDiskCacheOptions{
-          .directory = std::move(disk_cache_config.directory),
-          .capacity_bytes = disk_cache_config.capacity_bytes,
-          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
-          .automatic = disk_cache_config.automatic,
-      };
-    }
+    auto runner_disk_cache = RunnerDiskCache(std::move(disk_cache_config));
     auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::move(runner_disk_cache));
+        std::move(runner), session_count, std::move(runner_disk_cache),
+        ram_cache_config);
     new_state->scheduler = std::make_shared<TextGenerationScheduler>(
         std::move(runner_pool), prefill_policy, scheduler_policy);
     {
@@ -7457,36 +8460,38 @@ bool InferenceBackend::load(
   }
   if (!ValidNemoDraft(speculative_config, error))
     return false;
-  const auto depth = speculative_config.backend == TextSpeculativeBackend::kMtp
-                         ? (speculative_config.default_draft_tokens
-                                ? 2u
-                                : speculative_config.max_draft_tokens)
-                         : 0u;
-  (void)ram_cache_config;
+  const auto requested_depth =
+      speculative_config.backend == TextSpeculativeBackend::kMtp
+          ? (speculative_config.default_draft_tokens
+                 ? 2u
+                 : speculative_config.max_draft_tokens)
+          : 0u;
+  // A file without a trailing prediction block has drafting off: the loader
+  // already logged the one line, so clamp silently here.
+  const auto depth =
+      model->config().nextn_predict_layers == 0 ? 0u : requested_depth;
   try {
     auto new_state = std::make_shared<Impl::State>();
     const bool disk = DiskCacheEnabled(disk_cache_config);
     auto runner = std::make_shared<NemochonkTextRunner>(
         std::move(model), std::move(tokenizer), max_context,
         disk ? disk_cache_config.model_artifact_fingerprint : std::string{},
-        depth, speculative_config.draft_max_context);
+        depth, speculative_config.draft_max_context,
+        speculative_config.prompt_lookup ||
+            (speculative_config.default_prompt_lookup &&
+             speculative::CopiesBesideDrafter(
+                 superroc::core::ModelFamilyId::kNemoChonk)));
+    new_state->supports_images = runner->model().vision() != nullptr;
     if (depth) {
       new_state->speculative_status =
           "mtp depth=" + std::to_string(depth) + " sampled_requests=plain";
     }
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
-    if (DiskCacheEnabled(disk_cache_config)) {
-      runner_disk_cache = TextRunnerDiskCacheOptions{
-          .directory = std::move(disk_cache_config.directory),
-          .capacity_bytes = disk_cache_config.capacity_bytes,
-          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
-          .automatic = disk_cache_config.automatic,
-      };
-    }
+    auto runner_disk_cache = RunnerDiskCache(std::move(disk_cache_config));
     auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::move(runner_disk_cache));
+        std::move(runner), session_count, std::move(runner_disk_cache),
+        ram_cache_config);
     new_state->scheduler = std::make_shared<TextGenerationScheduler>(
         std::move(runner_pool), prefill_policy, scheduler_policy);
     {
@@ -7562,20 +8567,13 @@ bool InferenceBackend::load(std::shared_ptr<Gemma4TextRunner> runner,
     if (speculative_config.backend == TextSpeculativeBackend::kMtp ||
         speculative_config.backend == TextSpeculativeBackend::kDFlash) {
       new_state->speculative_status =
-          SpeculativeStatus(speculative_config, /*moe_block=*/false);
+          SpeculativeStatus(speculative_config, runner->RoutesExperts());
       new_state->speculative_draft_limit = speculative_config.max_draft_tokens;
     }
     // The disk tier rides the runner's persistence descriptor (set from the
     // artifact fingerprints the path loader resolved): the pool refuses to
     // build a disk store without one.
-    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
-    if (DiskCacheEnabled(disk_cache_config)) {
-      runner_disk_cache = TextRunnerDiskCacheOptions{
-          .directory = std::move(disk_cache_config.directory),
-          .capacity_bytes = disk_cache_config.capacity_bytes,
-          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
-      };
-    }
+    auto runner_disk_cache = RunnerDiskCache(std::move(disk_cache_config));
     auto runner_pool = std::make_shared<TextRunnerPool>(
         std::move(runner), session_count, std::move(runner_disk_cache),
         ram_cache_config);
@@ -7599,6 +8597,7 @@ bool InferenceBackend::load(
     TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
     TextSpeculativeConfig speculative_config,
     TextDiskCacheConfig disk_cache_config,
+    TextRunnerRamCacheOptions ram_cache_config,
     std::shared_ptr<models::ling3::vision::VisionTower> vision_tower) {
   if (model == nullptr) {
     SetError(error, "Ling-3.0-flash model must not be null");
@@ -7664,20 +8663,13 @@ bool InferenceBackend::load(
         disk ? disk_cache_config.vision_artifact_fingerprint : std::string{});
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
-    if (DiskCacheEnabled(disk_cache_config)) {
-      runner_disk_cache = TextRunnerDiskCacheOptions{
-          .directory = std::move(disk_cache_config.directory),
-          .capacity_bytes = disk_cache_config.capacity_bytes,
-          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
-          .automatic = disk_cache_config.automatic,
-      };
-    }
+    auto runner_disk_cache = RunnerDiskCache(std::move(disk_cache_config));
     if (!ConfigureFp4SlotSets(session_count, error)) {
       return false;
     }
     auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::move(runner_disk_cache));
+        std::move(runner), session_count, std::move(runner_disk_cache),
+        ram_cache_config);
     new_state->scheduler = std::make_shared<TextGenerationScheduler>(
         std::move(runner_pool), prefill_policy, scheduler_policy);
     {
@@ -7706,6 +8698,7 @@ bool InferenceBackend::load(
     TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
     TextSpeculativeConfig speculative_config,
     TextDiskCacheConfig disk_cache_config,
+    TextRunnerRamCacheOptions ram_cache_config,
     std::shared_ptr<models::ling3::vision::VisionTower> vision_tower) {
   (void)model;
   (void)vision_tower;
@@ -7715,6 +8708,7 @@ bool InferenceBackend::load(
   (void)scheduler_policy;
   (void)speculative_config;
   (void)disk_cache_config;
+  (void)ram_cache_config;
   SetError(
       error,
       "Ling-3.0-flash (bailingmoe3) needs the HIP backend; this superroc was "
@@ -7813,6 +8807,25 @@ ReasoningOptions InferenceBackend::reasoning_defaults() const {
   return state != nullptr ? state->reasoning_defaults : ReasoningOptions{};
 #else
   return {};
+#endif
+}
+
+std::vector<std::string> InferenceBackend::reasoning_effort_levels() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  return state != nullptr ? state->scheduler->runner().ReasoningEffortLevels()
+                          : std::vector<std::string>{};
+#else
+  return {};
+#endif
+}
+
+bool InferenceBackend::has_thinking_switch() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  return state != nullptr && state->scheduler->runner().HasThinkingSwitch();
+#else
+  return false;
 #endif
 }
 
@@ -7957,6 +8970,7 @@ void InferenceBackend::set_sampling_defaults(
   updated->sampling_defaults.max_tokens = max_tokens;
   updated->sampling_defaults.sampling = sampling_config;
   updated->sampling_defaults.supplied = supplied;
+  updated->sampling_defaults.file = impl_->file_sampling;
   impl_->state = std::move(updated);
 #else
   (void)max_tokens;
@@ -8032,24 +9046,30 @@ InferenceBackend::Result InferenceBackend::chat(
   }
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
-  if (request.reasoning.budget_tokens &&
-      initial == TextGenerationBackend::InitialOutputState::kReasoning)
-    effective_sampling.reasoning_budget =
-        state->scheduler->runner().BuildReasoningBudget(
-            *request.reasoning.budget_tokens, prompt->tokens);
-  if (initial == TextGenerationBackend::InitialOutputState::kReasoning) {
-    MaybeArmReasoningLoopGuard(state->scheduler->runner(), &effective_sampling);
-    MaybeArmReasoningWordBan(state->scheduler->runner(), &effective_sampling);
-  }
-  std::string text_prefix = PrepareGlimmerOffToolsOutput(
-      state->scheduler->runner(), effective_request, initial,
-      &effective_sampling);
+  auto text_prefix = WriteOpeningWords(
+      state->scheduler->runner(), effective_request, initial, &prompt->tokens);
+  auto opening = effective_sampling.constraint
+                     ? std::string()
+                     : WriteSettledOpening(state->scheduler->runner(),
+                                           effective_request, &prompt->tokens);
+  ArmReasoningControls(state->scheduler->runner(), effective_request, initial,
+                       prompt->tokens, &effective_sampling);
+  auto thought_controls = ThoughtLog::Enabled()
+                              ? ThoughtControls(effective_request.reasoning,
+                                                effective_sampling, text_prefix)
+                              : json::Value();
+  if (text_prefix.empty())
+    text_prefix = std::move(opening);
+  if (text_prefix.empty())
+    text_prefix = GlimmerReplyPrefix(state->scheduler->runner(),
+                                     effective_request, initial);
   return impl_->GenerateScheduled(
       state, std::move(prompt->tokens), request_start, max_tokens,
       effective_sampling, is_cancelled, on_token, request.client_id,
       std::move(prompt->context), request.cache_prompt,
-      prompt->cache_prefix_tokens, request.stop_sequences, initial,
-      std::move(text_prefix));
+      prompt->cache_prefix_tokens, request.stop_sequences,
+      ReplySpansFor(state->scheduler->runner(), effective_request, initial),
+      std::move(text_prefix), std::move(thought_controls));
 #else
   (void)request;
   (void)max_tokens;
@@ -8106,11 +9126,9 @@ void InferenceBackend::WarmReasoningCaches() {
   const auto state = impl_->Snapshot();
   if (state == nullptr || state->scheduler == nullptr)
     return;
-  // Builds (and logs) the process-wide word-ban token set and the closing
-  // message tokens once, before serving, so process start carries the
-  // per-word counts. Each builder is a no-op when its option is unset.
+  // Builds (and logs) the process-wide word-ban token set once, before serving,
+  // so process start carries the per-word counts. A no-op when it is unset.
   (void)state->scheduler->runner().BuildReasoningWordBan();
-  (void)state->scheduler->runner().ReasoningCloseMessageTokens();
 #endif
 }
 
@@ -8236,20 +9254,32 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
 
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
-  if (request.reasoning.budget_tokens &&
-      initial == TextGenerationBackend::InitialOutputState::kReasoning)
-    effective_sampling.reasoning_budget =
-        state->scheduler->runner().BuildReasoningBudget(
-            *request.reasoning.budget_tokens, prompt->tokens);
-  if (initial == TextGenerationBackend::InitialOutputState::kReasoning) {
-    MaybeArmReasoningLoopGuard(state->scheduler->runner(), &effective_sampling);
-    MaybeArmReasoningWordBan(state->scheduler->runner(), &effective_sampling);
-  }
-  std::string text_prefix = PrepareGlimmerOffToolsOutput(
-      state->scheduler->runner(), effective_request, initial,
-      &effective_sampling);
+  auto text_prefix = WriteOpeningWords(
+      state->scheduler->runner(), effective_request, initial, &prompt->tokens);
+  auto opening = effective_sampling.constraint
+                     ? std::string()
+                     : WriteSettledOpening(state->scheduler->runner(),
+                                           effective_request, &prompt->tokens);
+  ArmReasoningControls(state->scheduler->runner(), effective_request, initial,
+                       prompt->tokens, &effective_sampling);
+  auto thought_controls = ThoughtLog::Enabled()
+                              ? ThoughtControls(effective_request.reasoning,
+                                                effective_sampling, text_prefix)
+                              : json::Value();
+  if (text_prefix.empty())
+    text_prefix = std::move(opening);
+  if (text_prefix.empty())
+    text_prefix = GlimmerReplyPrefix(state->scheduler->runner(),
+                                     effective_request, initial);
   const std::string client_id =
       request.client_id.empty() ? "anonymous" : request.client_id;
+  auto spans =
+      ReplySpansFor(state->scheduler->runner(), effective_request, initial);
+  auto reply_end = request.reply_end ? request.reply_end(tool_format)
+                                     : ChatRequest::ReplyEnd();
+  // The client reads the part of the reply that the prompt opened, too.
+  if (reply_end && !text_prefix.empty())
+    reply_end(text_prefix);
   auto scheduled_request = state->scheduler->Submit(
       std::move(prompt->tokens), max_tokens, effective_sampling, is_cancelled,
       stream_output,
@@ -8261,13 +9291,14 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
           .cache_prompt = request.cache_prompt,
           .cache_prefix_tokens = prompt->cache_prefix_tokens,
           .stop_sequences = request.stop_sequences,
-          .stop_reasoning_ends = StopReasoningEnds(
-              state->scheduler->runner(), request.stop_sequences, initial),
+          .reply_spans = spans,
+          .reply_end = std::move(reply_end),
           .return_progress = request.return_progress,
+          .token_times = ThoughtLog::Enabled(),
       });
   return std::make_shared<Impl::ScheduledGenerationRequest>(
-      state, std::move(scheduled_request), initial, tool_format,
-      std::move(text_prefix));
+      state, std::move(scheduled_request), std::move(spans), tool_format,
+      std::move(text_prefix), std::move(thought_controls));
 #else
   return TextGenerationBackend::start_chat(request, max_tokens, sampling_config,
                                            is_cancelled, stream_output);
@@ -8309,6 +9340,70 @@ std::optional<std::size_t> InferenceBackend::count_chat_tokens(
       ConstrainChatRequest(request, state->scheduler->runner(), &sampling);
   const auto& effective_request = constrained ? *constrained : request;
   return state->scheduler->runner().CountPromptTokens(effective_request);
+#else
+  (void)request;
+  return std::nullopt;
+#endif
+}
+
+std::optional<std::vector<std::uint32_t>> InferenceBackend::tokenize(
+    std::string_view text, bool add_special) const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state == nullptr) {
+    return std::nullopt;
+  }
+  const auto& runner = state->scheduler->runner();
+  return add_special ? runner.TokenizeRawPrompt(text) : runner.Tokenize(text);
+#else
+  (void)text;
+  (void)add_special;
+  return std::nullopt;
+#endif
+}
+
+std::optional<std::string> InferenceBackend::detokenize(
+    std::span<const std::uint32_t> tokens) const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state == nullptr) {
+    return std::nullopt;
+  }
+  const auto& runner = state->scheduler->runner();
+  // An id the vocabulary does not hold never reaches the tokenizer.
+  const std::uint32_t vocabulary = runner.VocabularySize();
+  if (vocabulary == 0) {
+    return std::nullopt;
+  }
+  for (const std::uint32_t token : tokens) {
+    if (token >= vocabulary) {
+      return std::nullopt;
+    }
+  }
+  return runner.Decode(tokens);
+#else
+  (void)tokens;
+  return std::nullopt;
+#endif
+}
+
+std::optional<std::string> InferenceBackend::render_chat_prompt(
+    const ChatRequest& request) const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state == nullptr) {
+    return std::nullopt;
+  }
+  // The same preparation as chat() and count_chat_tokens().
+  auto sampling = sampling::SamplingConfig{};
+  const auto& runner = state->scheduler->runner();
+  auto constrained = ConstrainChatRequest(request, runner, &sampling);
+  const auto tokens =
+      runner.RenderAndTokenize(constrained ? *constrained : request);
+  if (!tokens) {
+    return std::nullopt;
+  }
+  return runner.Decode(*tokens);
 #else
   (void)request;
   return std::nullopt;

@@ -14,6 +14,9 @@
 #include <vector>
 
 #include "src/models/qwen3_tts/hip/speech_decoder_runtime.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -154,7 +157,7 @@ Comparison Compare(std::span<const float> actual,
     expected_norm += static_cast<double>(expected[index]) * expected[index];
     const float difference = std::abs(actual[index] - expected[index]);
     absolute_error += difference;
-    maximum_error = std::max(maximum_error, difference);
+    maximum_error = std::max(maximum_error, OrInf(difference));
   }
   return {
       .cosine = dot / std::sqrt(actual_norm * expected_norm),

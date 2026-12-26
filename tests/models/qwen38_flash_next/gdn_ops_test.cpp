@@ -15,6 +15,9 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
@@ -110,7 +113,8 @@ double WorstRelative(const std::vector<float>& reference,
         std::max(1e-3, std::abs(static_cast<double>(reference[i])));
     worst = std::max(
         worst,
-        std::abs(static_cast<double>(reference[i] - candidate[i])) / scale);
+        OrInf(std::abs(static_cast<double>(reference[i] - candidate[i])) /
+              scale));
   }
   return worst;
 }
@@ -124,8 +128,8 @@ double WorstOverRms(const std::vector<float>& reference,
   double worst = 0.0;
   for (std::size_t i = 0; i < reference.size(); ++i) {
     ss += static_cast<double>(reference[i]) * reference[i];
-    worst = std::max(
-        worst, std::abs(static_cast<double>(reference[i]) - candidate[i]));
+    worst = std::max(worst, OrInf(std::abs(static_cast<double>(reference[i]) -
+                                           candidate[i])));
   }
   return worst / std::sqrt(ss / static_cast<double>(reference.size()));
 }
@@ -497,9 +501,10 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           const double ref = acc / (1.0 + std::exp(-acc));
           worst_conv = std::max(
               worst_conv,
-              std::abs(ref -
-                       conv_out[static_cast<std::size_t>(t) * kChannels + c]) /
-                  std::max(1e-3, std::abs(ref)));
+              OrInf(std::abs(
+                        ref -
+                        conv_out[static_cast<std::size_t>(t) * kChannels + c]) /
+                    std::max(1e-3, std::abs(ref))));
         }
       }
       std::cout << "GDN conv vs CPU worst relative error " << worst_conv
@@ -907,12 +912,12 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
             for (std::uint32_t v = 0; v < kDim; ++v) {
               const std::size_t idx = (tt * kVHeads + h) * kDim + v;
               ss += static_cast<double>(raw_ref[idx]) * raw_ref[idx];
-              worst =
-                  std::max(worst, std::abs(static_cast<double>(raw_ref[idx]) -
-                                           raws[route][idx]));
+              worst = std::max(
+                  worst, OrInf(std::abs(static_cast<double>(raw_ref[idx]) -
+                                        raws[route][idx])));
             }
-            worst_row[route] = std::max(worst_row[route],
-                                        worst / std::sqrt(ss / kDim + 1e-30));
+            worst_row[route] = std::max(
+                worst_row[route], OrInf(worst / std::sqrt(ss / kDim + 1e-30)));
           }
         }
         for (std::uint32_t h = 0; h < kVHeads; ++h) {
@@ -921,12 +926,13 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           for (std::uint32_t i = 0; i < kDim * kDim; ++i) {
             const std::size_t idx = h * kDim * kDim + i;
             ss += static_cast<double>(state_ref[idx]) * state_ref[idx];
-            worst =
-                std::max(worst, std::abs(static_cast<double>(state_ref[idx]) -
-                                         states[route][idx]));
+            worst = std::max(
+                worst, OrInf(std::abs(static_cast<double>(state_ref[idx]) -
+                                      states[route][idx])));
           }
-          worst_head[route] = std::max(
-              worst_head[route], worst / std::sqrt(ss / (kDim * kDim) + 1e-30));
+          worst_head[route] =
+              std::max(worst_head[route],
+                       OrInf(worst / std::sqrt(ss / (kDim * kDim) + 1e-30)));
         }
       }
       std::cout << "  per row / head over own RMS: raw route0 " << worst_row[0]

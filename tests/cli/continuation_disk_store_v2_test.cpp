@@ -132,6 +132,10 @@ private:
 
 class PatternRunner final : public TextModelRunner {
 public:
+  ReasoningTags ReasoningBudgetTags() const override {
+    return {"<think>", "</think>", {"</think>"}};
+  }
+
   PatternRunner(std::string identity, std::size_t payload_bytes)
       : identity_(identity.begin(), identity.end()),
         payload_bytes_(payload_bytes) {
@@ -165,6 +169,10 @@ public:
       tokens.push_back(static_cast<unsigned char>(value));
     }
     return tokens;
+  }
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
+      std::string_view text) const override {
+    return Tokenize(text);
   }
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest&) const override {

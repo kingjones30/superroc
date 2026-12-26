@@ -64,6 +64,13 @@ struct FlintDecodeRow {
     QwenGpuArena& scratch_arena, const models::QwenModelWeights& weights,
     std::span<const FlintDecodeRow> rows, float* logits_staging);
 
+/// The output head of that pass and its argmaxes. ExecuteFlintDecodeRowsMulti
+/// runs it, unless the arena defers the head: the rows' head inputs then stand
+/// in `normed` and nothing is returned.
+[[nodiscard]] std::vector<tokenization::TokenId> FinishFlintDecodeRows(
+    QwenGpuArena& arena, const models::QwenModelWeights& weights,
+    std::span<const FlintDecodeRow> rows, float* logits_staging);
+
 }  // namespace superroc::hip
 
 #endif  // defined(ENGINE_ENABLE_HIP)

@@ -38,6 +38,8 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/models/ling3/rocm_backend.hpp"
 #include "src/models/ling3/tokenizer.hpp"
+
+#include <hip/hip_runtime.h>
 #include "src/models/ling3/weights.hpp"
 
 namespace {
@@ -144,20 +146,74 @@ int main(int argc, char** argv) {
         }
       }
 
+      // MULTIVERIFY_KEEP=1: the verify also fills the per-row rollback images
+      // (the serving path), and each image must equal the sequential state
+      // after that row: whole conv / ssm arrays and the post-norm hidden.
+      const bool with_keep = std::getenv("MULTIVERIFY_KEEP") != nullptr &&
+                             std::getenv("MULTIVERIFY_KEEP")[0] == '1';
+      const std::size_t cb = a->kda_conv_elems * sizeof(float);
+      const std::size_t sb = a->kda_ssm_elems * sizeof(float);
+      const std::size_t hb = static_cast<std::size_t>(weights->config.hidden_size) * sizeof(float);
+      std::vector<std::vector<unsigned char>> ref_img;
       std::vector<float> logits_a(static_cast<std::size_t>(m) * V, 0.0f);
       for (int t = 0; t < m && ok; ++t) {
         std::span<float> row(logits_a.data() + static_cast<std::size_t>(t) * V, V);
         ok = superroc::models::ling3::rocm::Step(ids[prefix + static_cast<std::size_t>(t)],
                                                  a, row, &err);
         if (!ok) std::fprintf(stderr, "sequential Step row %d: %s\n", t, err.c_str());
+        if (ok && with_keep && t + 1 < m) {
+          std::vector<unsigned char> img(cb + sb + hb);
+          ok = hipDeviceSynchronize() == hipSuccess &&
+               hipMemcpy(img.data(), a->kda_conv_device, cb, hipMemcpyDeviceToHost) == hipSuccess &&
+               hipMemcpy(img.data() + cb, a->kda_ssm_device, sb, hipMemcpyDeviceToHost) == hipSuccess &&
+               hipMemcpy(img.data() + cb + sb, a->t, hb, hipMemcpyDeviceToHost) == hipSuccess;
+          ref_img.push_back(std::move(img));
+        }
+      }
+      superroc::models::ling3::rocm::MultiRowKeep keep;
+      void* kbuf = nullptr;
+      if (ok && with_keep) {
+        const std::size_t rows = static_cast<std::size_t>(m - 1);
+        ok = hipMalloc(&kbuf, rows * (cb + sb + hb)) == hipSuccess &&
+             hipMemset(kbuf, 0, rows * (cb + sb + hb)) == hipSuccess;
+        keep.kda_conv = kbuf;
+        keep.kda_ssm = static_cast<char*>(kbuf) + rows * cb;
+        keep.hidden = reinterpret_cast<float*>(static_cast<char*>(kbuf) + rows * (cb + sb));
+        keep.conv_bytes = cb;
+        keep.ssm_bytes = sb;
+        keep.rows = m - 1;
       }
       std::vector<float> logits_b(static_cast<std::size_t>(m) * V, 0.0f);
       if (ok) {
         ok = superroc::models::ling3::rocm::StepMultiDispatch(
             ids.data() + prefix, m, b, std::span<float>(logits_b.data(), logits_b.size()),
-            &err);
+            &err, with_keep ? &keep : nullptr);
         if (!ok) std::fprintf(stderr, "StepMultiDispatch m=%d: %s\n", m, err.c_str());
       }
+      if (ok && with_keep) {
+        int bad_img = 0;
+        for (int t = 0; t + 1 < m; ++t) {
+          std::vector<unsigned char> got(cb + sb + hb);
+          const std::size_t r = static_cast<std::size_t>(t);
+          ok = hipDeviceSynchronize() == hipSuccess &&
+               hipMemcpy(got.data(), static_cast<char*>(keep.kda_conv) + r * cb, cb,
+                         hipMemcpyDeviceToHost) == hipSuccess &&
+               hipMemcpy(got.data() + cb, static_cast<char*>(keep.kda_ssm) + r * sb, sb,
+                         hipMemcpyDeviceToHost) == hipSuccess &&
+               hipMemcpy(got.data() + cb + sb, keep.hidden + r * (hb / sizeof(float)), hb,
+                         hipMemcpyDeviceToHost) == hipSuccess;
+          if (!ok) break;
+          const std::vector<unsigned char>& want = ref_img[r];
+          const bool c_ok = std::memcmp(got.data(), want.data(), cb) == 0;
+          const bool s_ok = std::memcmp(got.data() + cb, want.data() + cb, sb) == 0;
+          const bool h_ok = std::memcmp(got.data() + cb + sb, want.data() + cb + sb, hb) == 0;
+          if (!(c_ok && s_ok && h_ok)) ++bad_img;
+          std::printf("  m=%d keep image row %d: conv %s ssm %s hidden %s\n", m, t,
+                      c_ok ? "EQUAL" : "DIFF", s_ok ? "EQUAL" : "DIFF", h_ok ? "EQUAL" : "DIFF");
+        }
+        if (bad_img != 0) ++failures;
+      }
+      if (kbuf != nullptr) (void)hipFree(kbuf);
 
       superroc::models::ling3::rocm::DestroyState(a);
       superroc::models::ling3::rocm::DestroyState(b);

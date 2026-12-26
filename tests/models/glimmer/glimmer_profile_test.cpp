@@ -60,8 +60,8 @@ int main() {
   Expect(defaults.kv16, "no env: kv16 on");
   Expect(defaults.fast_prompt, "no env: fast_prompt on");
   Expect(defaults.dense_tile_8_1, "no env: dense_tile_8_1 on");
-  Expect(defaults.f16_min_rows == std::size_t{16},
-         "no env: f16 route from 16 rows");
+  Expect(defaults.f16_min_rows == std::size_t{2},
+         "no env: f16 route from 2 rows");
   Expect(!defaults.batch_sessions, "no env: batch_sessions off");
   Expect(defaults.draft_depth_sessions_2 == std::size_t{4} &&
              defaults.draft_depth_sessions_4 == std::size_t{4} &&
@@ -115,8 +115,8 @@ int main() {
   Expect(gl::ProfileFor(glimmer_arch).f16_min_rows == std::size_t{8},
          "F16_MIN_ROWS=8 wins");
   ::setenv("SUPERROC_GLIMMER_F16_MIN_ROWS", "", 1);  // empty: profile value
-  Expect(gl::ProfileFor(glimmer_arch).f16_min_rows == std::size_t{16},
-         "F16_MIN_ROWS empty: 16 rows");
+  Expect(gl::ProfileFor(glimmer_arch).f16_min_rows == std::size_t{2},
+         "F16_MIN_ROWS empty: 2 rows");
 
   ::setenv("SUPERROC_GLIMMER_DRAFT_DEPTH_2", "2", 1);
   ::setenv("SUPERROC_GLIMMER_DRAFT_DEPTH_4", "1", 1);
@@ -137,7 +137,7 @@ int main() {
                !other.fast_prompt && !other.dense_tile_8_1 &&
                !other.batch_sessions,
            arch);
-    Expect(other.f16_min_rows == std::size_t{16},
+    Expect(other.f16_min_rows == std::size_t{2},
            "non-glimmer: f16_min_rows inert");
     Expect(other.draft_depth_sessions_2 == std::size_t{4} &&
                other.draft_depth_sessions_4 == std::size_t{4} &&

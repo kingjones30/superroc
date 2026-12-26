@@ -2,6 +2,7 @@
 // formula with double accumulation (no model file).
 //
 //   gemma4_attention_test            all checks; exit 0 when every one passes
+//   gemma4_attention_test --decode   the decode and verify checks alone
 //   gemma4_attention_test --bench    decode timings at 4,096, 32,768 and
 //                                    102,400 keys
 //
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,10 +25,15 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/gemma4/hip/gemma4_attention.hpp"
+#include "tests/testing/guarded_alloc.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -45,10 +52,17 @@ constexpr float kFullBase = 1e6F;
 constexpr float kSlidingBase = 1e4F;
 constexpr float kEps = 1e-6F;
 constexpr double kRowTolerance = 1e-5;
+/// Queries, keys and weights rounded to one half each.
+constexpr double kLeanRowTolerance = 2e-3;
+/// Whether the prompt passes below run in that form.
+bool g_lean = false;
 constexpr std::uint16_t kHalfNan = 0x7E00;
 
 int g_failures = 0;
 int g_checks = 0;
+// Running hash of every buffer read back. All inputs have fixed seeds, so two
+// builds of the kernels give the same bits when their hashes are equal.
+std::uint64_t g_output_hash = 1469598103934665603ULL;
 
 void Check(bool ok, const std::string& what) {
   ++g_checks;
@@ -70,15 +84,13 @@ bool HipOk(hipError_t e, const char* what) {
 template<typename T>
 class DeviceBuffer {
 public:
-  explicit DeviceBuffer(std::size_t count) : count_(count) {
-    if (hipMalloc(&ptr_, std::max<std::size_t>(count, 1) * sizeof(T)) !=
-        hipSuccess) {
-      ptr_ = nullptr;
-    }
-  }
+  explicit DeviceBuffer(std::size_t count)
+      : ptr_(superroc::test::GuardedAlloc(std::max<std::size_t>(count, 1) *
+                                          sizeof(T))),
+        count_(count) {}
   ~DeviceBuffer() {
-    if (ptr_ != nullptr) {
-      (void)hipFree(ptr_);
+    if (ptr_ != nullptr && !superroc::test::GuardedFree(ptr_)) {
+      Check(false, "a kernel wrote outside a buffer");
     }
   }
   DeviceBuffer(const DeviceBuffer&) = delete;
@@ -91,9 +103,15 @@ public:
   }
   bool Download(std::vector<T>& h) {
     h.resize(count_);
-    return HipOk(
+    const bool ok = HipOk(
         hipMemcpy(h.data(), ptr_, count_ * sizeof(T), hipMemcpyDeviceToHost),
         "download");
+    for (const T& x : h) {
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, &x, sizeof(T));
+      g_output_hash = (g_output_hash ^ bits) * 1099511628211ULL;
+    }
+    return ok;
   }
 
 private:
@@ -208,15 +226,15 @@ double WorstRowError(const std::vector<float>& a, const std::vector<float>& b,
     for (std::size_t i = 0; i < width; ++i) {
       const double ref = b[r * width + i];
       norm += ref * ref;
-      err =
-          std::max(err, std::abs(static_cast<double>(a[r * width + i]) - ref));
+      err = std::max(
+          err, OrInf(std::abs(static_cast<double>(a[r * width + i]) - ref)));
     }
     norm = std::sqrt(norm);
     const double rel = norm > 0.0 ? err / norm : err;
     if (std::isnan(rel)) {
       return rel;
     }
-    worst = std::max(worst, rel);
+    worst = std::max(worst, OrInf(rel));
   }
   return worst;
 }
@@ -227,6 +245,7 @@ struct FullCase {
   std::uint32_t n_keys;
   float k_norm_scale;
   bool model_factors;
+  bool split{false};  // the matrix-unit form of long conversations
 };
 
 /// CPU attention of the 16 query heads over plane rows 0 .. n_keys - 1.
@@ -328,6 +347,7 @@ void TestFullDecode(const FullCase& c, std::uint64_t seed) {
   rope.base = kFullBase;
   rope.factors = c.model_factors ? dfac.get() : nullptr;
   rope.head_dim = kFullDim;
+  rope.rot_pairs = c.split ? RotatingPairCount(factors) : 0;
   const gpu::Gemma4Status st = gpu::Gemma4AttnFullDecode(
       dq.get(), view, dkn.get(), rope, c.n_keys - 1, kQHeads, dout.get(),
       dscratch.get(), scratch_bytes, nullptr);
@@ -338,17 +358,17 @@ void TestFullDecode(const FullCase& c, std::uint64_t seed) {
   }
   const std::vector<float> want = CpuFullDecode(q, plane, kn, hf, c.n_keys);
   const double err = WorstRowError(got, want, kFullDim);
-  char name[160];
+  const bool ok = st == gpu::Gemma4Status::kOk &&
+                  err <= (c.split ? kLeanRowTolerance : kRowTolerance);
+  char name[176];
   std::snprintf(name, sizeof(name),
-                "full_decode keys=%u k_norm=%.4g factors=%s: status %d, "
+                "full_decode %skeys=%u k_norm=%.4g factors=%s: status %d, "
                 "worst row error %.3e",
-                c.n_keys, static_cast<double>(c.k_norm_scale),
+                c.split ? "split " : "", c.n_keys,
+                static_cast<double>(c.k_norm_scale),
                 c.model_factors ? "model" : "none", static_cast<int>(st), err);
-  std::printf(
-      "%s %s\n",
-      st == gpu::Gemma4Status::kOk && err <= kRowTolerance ? "PASS" : "FAIL",
-      name);
-  Check(st == gpu::Gemma4Status::kOk && err <= kRowTolerance, name);
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  Check(ok, name);
 }
 
 // ----------------------------- sliding decode ------------------------------
@@ -461,8 +481,8 @@ void TestSlidingDecode(std::uint32_t n_ctx, float q_scale, std::uint64_t seed) {
 /// The n_rows rows at positions ctx - n_rows .. ctx - 1, run once per row and
 /// once as a multi-row verify; every row's output must be byte-identical (the
 /// verify reads each K/V row once for all rows, but keeps each row's bits).
-void TestFullVerify(std::uint32_t ctx, std::uint32_t n_rows,
-                    std::uint64_t seed) {
+void TestFullVerify(std::uint32_t ctx, std::uint32_t n_rows, std::uint64_t seed,
+                    bool split = false) {
   const std::uint32_t pos0 = ctx - n_rows;
   const std::vector<float> factors = ModelFactors();
   const std::vector<float> q = Normals(
@@ -498,6 +518,7 @@ void TestFullVerify(std::uint32_t ctx, std::uint32_t n_rows,
   rope.base = kFullBase;
   rope.factors = dfac.get();
   rope.head_dim = kFullDim;
+  rope.rot_pairs = split ? RotatingPairCount(factors) : 0;
   for (std::uint32_t r = 0; r < n_rows; ++r) {
     const gpu::Gemma4Status s = gpu::Gemma4AttnFullDecode(
         dq.get() + static_cast<std::size_t>(r) * kQHeads * kFullDim, view,
@@ -523,9 +544,9 @@ void TestFullVerify(std::uint32_t ctx, std::uint32_t n_rows,
                                 single.size() * sizeof(float)) == 0;
   char name[176];
   std::snprintf(name, sizeof(name),
-                "full_verify ctx=%u rows=%u: status %d, multi-row bits %s "
+                "full_verify %sctx=%u rows=%u: status %d, multi-row bits %s "
                 "single-row",
-                ctx, n_rows, static_cast<int>(st),
+                split ? "split " : "", ctx, n_rows, static_cast<int>(st),
                 same ? "equal to" : "DIFFER from");
   const bool ok = st == gpu::Gemma4Status::kOk && same;
   std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
@@ -624,6 +645,26 @@ std::vector<std::uint32_t> SampleRows(std::uint32_t n_rows) {
   return rows;
 }
 
+/// Runs fn(0) .. fn(n - 1), the reference rows of one case, on up to eight
+/// threads.
+template<typename Fn>
+void ForRows(std::size_t n, const Fn& fn) {
+  std::atomic<std::size_t> next{0};
+  const auto work = [&] {
+    for (std::size_t i = next++; i < n; i = next++) {
+      fn(i);
+    }
+  };
+  std::vector<std::thread> threads;
+  for (std::size_t i = 1; i < std::min<std::size_t>(n, 8); ++i) {
+    threads.emplace_back(work);
+  }
+  work();
+  for (std::thread& t : threads) {
+    t.join();
+  }
+}
+
 /// Full-block K of keys 0 .. n_keys - 1, [key][kv head][512], as the
 /// reference forms it.
 std::vector<float> CpuFullKeys(const std::vector<std::uint16_t>& plane,
@@ -719,7 +760,7 @@ void TestFullPrefill(std::uint32_t pos0, std::uint32_t n_rows,
   DeviceBuffer<std::uint16_t> dscratch(scratch_bytes / sizeof(std::uint16_t));
   const gpu::Gemma4Status st = gpu::Gemma4AttnFullPrefill(
       dq.get(), view, dkn.get(), rope, pos0, n_rows, kQHeads, dout.get(),
-      dscratch.get(), scratch_bytes, rot, nullptr);
+      dscratch.get(), scratch_bytes, rot, nullptr, g_lean);
   std::vector<float> got;
   if (!HipOk(hipDeviceSynchronize(), "full prefill") || !dout.Download(got)) {
     Check(false, "full prefill run");
@@ -728,36 +769,40 @@ void TestFullPrefill(std::uint32_t pos0, std::uint32_t n_rows,
   const std::vector<float> keys =
       CpuFullKeys(plane, kn, factors.data(), n_keys);
   const std::size_t row = static_cast<std::size_t>(kQHeads) * kFullDim;
-  std::vector<float> g;
-  std::vector<float> w;
   const std::vector<std::uint32_t> rows = SampleRows(n_rows);
-  for (const std::uint32_t r : rows) {
-    std::vector<float> o(row);
-    CpuFullRow(q.data() + r * row, keys, plane, pos0 + r + 1, o.data());
-    w.insert(w.end(), o.begin(), o.end());
-    g.insert(g.end(), got.begin() + r * row, got.begin() + (r + 1) * row);
-  }
+  std::vector<float> g(rows.size() * row);
+  std::vector<float> w(rows.size() * row);
+  ForRows(rows.size(), [&](std::size_t at) {
+    const std::size_t r = rows[at];
+    CpuFullRow(q.data() + r * row, keys, plane,
+               pos0 + static_cast<std::uint32_t>(r) + 1, w.data() + at * row);
+    std::copy_n(got.begin() + r * row, row, g.begin() + at * row);
+  });
   const double err = WorstRowError(g, w, kFullDim);
   char name[180];
   std::snprintf(name, sizeof(name),
-                "full_prefill pos0=%u rows=%u (%zu rows checked): status %d, "
+                "%sfull_prefill pos0=%u rows=%u (%zu rows checked): status %d, "
                 "worst row error %.3e",
-                pos0, n_rows, rows.size(), static_cast<int>(st), err);
-  const bool ok = st == gpu::Gemma4Status::kOk && err <= kRowTolerance;
+                g_lean ? "lean " : "", pos0, n_rows, rows.size(),
+                static_cast<int>(st), err);
+  const bool ok = st == gpu::Gemma4Status::kOk &&
+                  err <= (g_lean ? kLeanRowTolerance : kRowTolerance);
   std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
   Check(ok, name);
 }
 
-/// The pre-formed-K pass and the form-on-read pass must produce the same
-/// output rows bit for bit.
+/// The pass over pre-formed keys and the one that forms them on read must give
+/// the same bits. `kv` KV heads: 2 as in the 26B, 4 as in the 31B.
 void TestFullPrefillScratchMatch(std::uint32_t pos0, std::uint32_t n_rows,
-                                 std::uint64_t seed) {
+                                 std::uint32_t kv, std::uint64_t seed) {
+  const std::uint32_t q_heads = kv * 8;
   const std::vector<float> factors = ModelFactors();
   const std::uint32_t n_keys = pos0 + n_rows;
   const std::vector<float> q = Normals(
-      seed, static_cast<std::size_t>(n_rows) * kQHeads * kFullDim, 1.0F);
+      seed, static_cast<std::size_t>(n_rows) * q_heads * kFullDim, 1.0F);
   const std::vector<float> kn = Normals(seed + 1, kFullDim, 0.0125F, 0.125F);
-  const std::vector<std::uint16_t> plane = RandomPlane(seed + 2, n_keys);
+  const std::vector<std::uint16_t> plane =
+      RandomPlane(seed + 2, n_keys * kv / kFullKv);
   DeviceBuffer<float> dq(q.size());
   DeviceBuffer<float> dkn(kn.size());
   DeviceBuffer<float> dfac(factors.size());
@@ -766,7 +811,7 @@ void TestFullPrefillScratchMatch(std::uint32_t pos0, std::uint32_t n_rows,
   DeviceBuffer<float> dref(q.size());
   const std::uint32_t rot = RotatingPairCount(factors);
   const std::size_t scratch_bytes =
-      gpu::Gemma4AttnFullPrefillScratchBytes(n_keys, kFullKv, rot);
+      gpu::Gemma4AttnFullPrefillScratchBytes(n_keys, kv, rot);
   DeviceBuffer<std::uint16_t> dscratch(scratch_bytes / sizeof(std::uint16_t));
   if (!dq.Upload(q) || !dkn.Upload(kn) || !dfac.Upload(factors) ||
       !dplane.Upload(plane)) {
@@ -776,18 +821,18 @@ void TestFullPrefillScratchMatch(std::uint32_t pos0, std::uint32_t n_rows,
   gpu::Gemma4FullPlaneView view;
   view.vhat = dplane.get();
   view.capacity = n_keys;
-  view.kv_heads = kFullKv;
+  view.kv_heads = kv;
   view.head_dim = kFullDim;
   gpu::Gemma4RopeParams rope;
   rope.base = kFullBase;
   rope.factors = dfac.get();
   rope.head_dim = kFullDim;
   const gpu::Gemma4Status fast = gpu::Gemma4AttnFullPrefill(
-      dq.get(), view, dkn.get(), rope, pos0, n_rows, kQHeads, dfast.get(),
-      dscratch.get(), scratch_bytes, rot, nullptr);
-  const gpu::Gemma4Status ref =
-      gpu::Gemma4AttnFullPrefill(dq.get(), view, dkn.get(), rope, pos0, n_rows,
-                                 kQHeads, dref.get(), nullptr, 0, 0, nullptr);
+      dq.get(), view, dkn.get(), rope, pos0, n_rows, q_heads, dfast.get(),
+      dscratch.get(), scratch_bytes, rot, nullptr, g_lean);
+  const gpu::Gemma4Status ref = gpu::Gemma4AttnFullPrefill(
+      dq.get(), view, dkn.get(), rope, pos0, n_rows, q_heads, dref.get(),
+      nullptr, 0, 0, nullptr, g_lean);
   std::vector<float> a;
   std::vector<float> b;
   if (!HipOk(hipDeviceSynchronize(), "full prefill scratch match") ||
@@ -795,26 +840,37 @@ void TestFullPrefillScratchMatch(std::uint32_t pos0, std::uint32_t n_rows,
     Check(false, "full prefill scratch match run");
     return;
   }
-  double max_diff = 0.0;
+  std::size_t differ = 0;
+  std::size_t idle = 0;  // zeros or not finite: such rows would prove nothing
   for (std::size_t i = 0; i < a.size(); ++i) {
-    max_diff = std::max(max_diff, std::fabs(static_cast<double>(a[i]) -
-                                            static_cast<double>(b[i])));
+    differ += std::memcmp(&a[i], &b[i], sizeof(float)) != 0 ? 1 : 0;
+    idle += a[i] == 0.0F || !std::isfinite(a[i]) ? 1 : 0;
   }
   char name[200];
   std::snprintf(name, sizeof(name),
-                "full_prefill scratch match pos0=%u rows=%u: status %d/%d, "
-                "max diff %.3e",
-                pos0, n_rows, static_cast<int>(fast), static_cast<int>(ref),
-                max_diff);
+                "full_prefill scratch match pos0=%u rows=%u kv=%u: status "
+                "%d/%d, %zu of %zu differ, %zu zero or not finite",
+                pos0, n_rows, kv, static_cast<int>(fast), static_cast<int>(ref),
+                differ, a.size(), idle);
   const bool ok = fast == gpu::Gemma4Status::kOk &&
-                  ref == gpu::Gemma4Status::kOk && max_diff == 0.0;
+                  ref == gpu::Gemma4Status::kOk && differ == 0 &&
+                  idle < a.size() / 1000 + 1;
   std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
   Check(ok, name);
 }
 
+/// The first position whose keys and values a sliding prompt pass from `pos0`
+/// loads: the kernel works on blocks of 16 rows and reads from the window start
+/// of a block's first row, whether the pass starts there or not. The engine
+/// keeps those rows; everything below may hold anything.
+std::uint32_t FirstLoaded(std::uint32_t pos0) {
+  const std::uint32_t block = pos0 / 16 * 16;
+  return block + 1 > kWindow ? block + 1 - kWindow : 0;
+}
+
 void TestSlidingPrefill(std::uint32_t pos0, std::uint32_t n_rows,
                         std::uint64_t seed) {
-  const std::uint32_t first = pos0 + 1 > kWindow ? pos0 + 1 - kWindow : 0;
+  const std::uint32_t first = FirstLoaded(pos0);
   const std::uint32_t last = pos0 + n_rows - 1;
   const std::size_t row_elems = kSlidingKv * kSlidingDim;
   std::vector<std::uint16_t> ring_k(kRingRows * row_elems, kHalfNan);
@@ -847,18 +903,19 @@ void TestSlidingPrefill(std::uint32_t pos0, std::uint32_t n_rows,
   ring.head_dim = kSlidingDim;
   ring.window = kWindow;
   const gpu::Gemma4Status st = gpu::Gemma4AttnSlidingPrefill(
-      dq.get(), ring, pos0, n_rows, kQHeads, dout.get(), nullptr);
+      dq.get(), ring, pos0, n_rows, kQHeads, dout.get(), nullptr, g_lean);
   std::vector<float> got;
   if (!HipOk(hipDeviceSynchronize(), "sliding prefill") ||
       !dout.Download(got)) {
     Check(false, "sliding prefill run");
     return;
   }
-  std::vector<float> g;
-  std::vector<float> w;
   const std::vector<std::uint32_t> rows = SampleRows(n_rows);
-  std::vector<double> sc;
-  for (const std::uint32_t r : rows) {
+  std::vector<float> g(rows.size() * qrow);
+  std::vector<float> w(rows.size() * qrow);
+  ForRows(rows.size(), [&](std::size_t at) {
+    const std::uint32_t r = rows[at];
+    std::vector<double> sc;
     const std::uint32_t pos = pos0 + r;
     const std::uint32_t lo = pos + 1 > kWindow ? pos + 1 - kWindow : 0;
     sc.resize(pos + 1 - lo);
@@ -892,16 +949,27 @@ void TestSlidingPrefill(std::uint32_t pos0, std::uint32_t n_rows,
         o[h * kSlidingDim + i] = static_cast<float>(a);
       }
     }
-    w.insert(w.end(), o.begin(), o.end());
-    g.insert(g.end(), got.begin() + r * qrow, got.begin() + (r + 1) * qrow);
-  }
+    std::copy(o.begin(), o.end(), w.begin() + at * qrow);
+    std::copy_n(got.begin() + r * qrow, qrow, g.begin() + at * qrow);
+  });
   const double err = WorstRowError(g, w, kSlidingDim);
+  if (!std::isfinite(err)) {
+    const auto bad = [](const std::vector<float>& x) {
+      return std::find_if(x.begin(), x.end(),
+                          [](float f) { return !std::isfinite(f); }) -
+             x.begin();
+    };
+    std::printf("  first value that is not finite: got %td, want %td of %zu\n",
+                bad(g), bad(w), g.size());
+  }
   char name[180];
   std::snprintf(name, sizeof(name),
-                "sliding_prefill pos0=%u rows=%u (%zu rows checked): status "
+                "%ssliding_prefill pos0=%u rows=%u (%zu rows checked): status "
                 "%d, worst row error %.3e",
-                pos0, n_rows, rows.size(), static_cast<int>(st), err);
-  const bool ok = st == gpu::Gemma4Status::kOk && err <= kRowTolerance;
+                g_lean ? "lean " : "", pos0, n_rows, rows.size(),
+                static_cast<int>(st), err);
+  const bool ok = st == gpu::Gemma4Status::kOk &&
+                  err <= (g_lean ? kLeanRowTolerance : kRowTolerance);
   std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
   Check(ok, name);
 }
@@ -912,7 +980,7 @@ void TestSlidingPrefill(std::uint32_t pos0, std::uint32_t n_rows,
 void TestSlidingPrefillSplit(std::uint32_t pos0, std::uint32_t cut,
                              std::uint32_t n_rows, std::uint64_t seed) {
   const std::uint32_t last = pos0 + n_rows - 1;
-  const std::uint32_t first = pos0 + 1 > kWindow ? pos0 + 1 - kWindow : 0;
+  const std::uint32_t first = FirstLoaded(pos0);
   const std::size_t row_elems = kSlidingKv * kSlidingDim;
   std::vector<std::uint16_t> ring_k(kRingRows * row_elems, kHalfNan);
   std::vector<std::uint16_t> ring_v(kRingRows * row_elems, kHalfNan);
@@ -944,12 +1012,12 @@ void TestSlidingPrefillSplit(std::uint32_t pos0, std::uint32_t cut,
   ring.head_dim = kSlidingDim;
   ring.window = kWindow;
   const gpu::Gemma4Status s1 = gpu::Gemma4AttnSlidingPrefill(
-      dq.get(), ring, pos0, n_rows, kQHeads, done.get(), nullptr);
+      dq.get(), ring, pos0, n_rows, kQHeads, done.get(), nullptr, g_lean);
   const gpu::Gemma4Status s2 = gpu::Gemma4AttnSlidingPrefill(
-      dq.get(), ring, pos0, cut, kQHeads, dhead.get(), nullptr);
+      dq.get(), ring, pos0, cut, kQHeads, dhead.get(), nullptr, g_lean);
   const gpu::Gemma4Status s3 = gpu::Gemma4AttnSlidingPrefill(
       dq.get() + static_cast<std::size_t>(cut) * qrow, ring, pos0 + cut,
-      n_rows - cut, kQHeads, dtail.get(), nullptr);
+      n_rows - cut, kQHeads, dtail.get(), nullptr, g_lean);
   std::vector<float> one;
   std::vector<float> two;
   if (!HipOk(hipDeviceSynchronize(), "sliding split") || !done.Download(one) ||
@@ -966,8 +1034,9 @@ void TestSlidingPrefillSplit(std::uint32_t pos0, std::uint32_t cut,
   if (!same && s1 == gpu::Gemma4Status::kOk && s3 == gpu::Gemma4Status::kOk) {
     const float* a = one.data() + static_cast<std::size_t>(cut) * qrow;
     for (std::size_t i = 0; i < two.size(); ++i) {
-      max_diff = std::max(max_diff, std::fabs(static_cast<double>(a[i]) -
-                                              static_cast<double>(two[i])));
+      max_diff =
+          std::max(max_diff, OrInf(std::fabs(static_cast<double>(a[i]) -
+                                             static_cast<double>(two[i]))));
     }
   }
   char name[200];
@@ -988,7 +1057,7 @@ void TestSlidingPrefillEndShape(std::uint32_t pos0, std::uint32_t n_a,
                                 std::uint32_t n_b, std::uint64_t seed,
                                 bool neg_future = false) {
   const std::uint32_t last = pos0 + n_b - 1;
-  const std::uint32_t first = pos0 + 1 > kWindow ? pos0 + 1 - kWindow : 0;
+  const std::uint32_t first = FirstLoaded(pos0);
   const std::size_t row_elems = kSlidingKv * kSlidingDim;
   std::vector<std::uint16_t> ring_k(kRingRows * row_elems, kHalfNan);
   std::vector<std::uint16_t> ring_v(kRingRows * row_elems, kHalfNan);
@@ -1033,9 +1102,9 @@ void TestSlidingPrefillEndShape(std::uint32_t pos0, std::uint32_t n_a,
   ring.head_dim = kSlidingDim;
   ring.window = kWindow;
   const gpu::Gemma4Status sa = gpu::Gemma4AttnSlidingPrefill(
-      dq.get(), ring, pos0, n_a, kQHeads, da.get(), nullptr);
+      dq.get(), ring, pos0, n_a, kQHeads, da.get(), nullptr, g_lean);
   const gpu::Gemma4Status sb = gpu::Gemma4AttnSlidingPrefill(
-      dq.get(), ring, pos0, n_b, kQHeads, db.get(), nullptr);
+      dq.get(), ring, pos0, n_b, kQHeads, db.get(), nullptr, g_lean);
   std::vector<float> a;
   std::vector<float> b;
   if (!HipOk(hipDeviceSynchronize(), "sliding end-shape") || !da.Download(a) ||
@@ -1138,12 +1207,12 @@ void TestSlidingPrefillBelowWindow(std::uint32_t pos0, std::uint32_t n_rows,
   bool up = dq.Upload(q) && dk.Upload(ring_k) && dv.Upload(ring_v);
   const gpu::Gemma4Status sa =
       up ? gpu::Gemma4AttnSlidingPrefill(dq.get(), ring, pos0, n_rows, kQHeads,
-                                         da.get(), nullptr)
+                                         da.get(), nullptr, g_lean)
          : gpu::Gemma4Status::kBadArgument;
   up = up && dk.Upload(bad_k) && dv.Upload(bad_v);
   const gpu::Gemma4Status sb =
       up ? gpu::Gemma4AttnSlidingPrefill(dq.get(), ring, pos0, n_rows, kQHeads,
-                                         db.get(), nullptr)
+                                         db.get(), nullptr, g_lean)
          : gpu::Gemma4Status::kBadArgument;
   std::vector<float> a;
   std::vector<float> b;
@@ -1235,10 +1304,10 @@ void TestFullPrefillEndShape(std::uint32_t pos0, std::uint32_t n_a,
   DeviceBuffer<std::uint16_t> dscratch(scratch_bytes / sizeof(std::uint16_t));
   const gpu::Gemma4Status sa = gpu::Gemma4AttnFullPrefill(
       dq.get(), view, dkn.get(), rope, pos0, n_a, kQHeads, da.get(),
-      dscratch.get(), scratch_bytes, rot, nullptr);
+      dscratch.get(), scratch_bytes, rot, nullptr, g_lean);
   const gpu::Gemma4Status sb = gpu::Gemma4AttnFullPrefill(
       dq.get(), view, dkn.get(), rope, pos0, n_b, kQHeads, db.get(),
-      dscratch.get(), scratch_bytes, rot, nullptr);
+      dscratch.get(), scratch_bytes, rot, nullptr, g_lean);
   std::vector<float> a;
   std::vector<float> b;
   if (!HipOk(hipDeviceSynchronize(), "full end-shape") || !da.Download(a) ||
@@ -1318,14 +1387,14 @@ void TestFullPrefillSplit(std::uint32_t pos0, std::uint32_t cut,
   const std::size_t qrow = static_cast<std::size_t>(kQHeads) * kFullDim;
   const gpu::Gemma4Status s1 = gpu::Gemma4AttnFullPrefill(
       dq.get(), view, dkn.get(), rope, pos0, n_rows, kQHeads, done.get(),
-      dscratch.get(), scratch_bytes, rot, nullptr);
+      dscratch.get(), scratch_bytes, rot, nullptr, g_lean);
   const gpu::Gemma4Status s2 = gpu::Gemma4AttnFullPrefill(
       dq.get(), view, dkn.get(), rope, pos0, cut, kQHeads, dhead.get(),
-      dscratch.get(), scratch_bytes, rot, nullptr);
+      dscratch.get(), scratch_bytes, rot, nullptr, g_lean);
   const gpu::Gemma4Status s3 = gpu::Gemma4AttnFullPrefill(
       dq.get() + static_cast<std::size_t>(cut) * qrow, view, dkn.get(), rope,
       pos0 + cut, n_rows - cut, kQHeads, dtail.get(), dscratch.get(),
-      scratch_bytes, rot, nullptr);
+      scratch_bytes, rot, nullptr, g_lean);
   std::vector<float> one;
   std::vector<float> two;
   if (!HipOk(hipDeviceSynchronize(), "full split") || !done.Download(one) ||
@@ -1342,8 +1411,9 @@ void TestFullPrefillSplit(std::uint32_t pos0, std::uint32_t cut,
   if (!same && s1 == gpu::Gemma4Status::kOk && s3 == gpu::Gemma4Status::kOk) {
     const float* a = one.data() + static_cast<std::size_t>(cut) * qrow;
     for (std::size_t i = 0; i < two.size(); ++i) {
-      max_diff = std::max(max_diff, std::fabs(static_cast<double>(a[i]) -
-                                              static_cast<double>(two[i])));
+      max_diff =
+          std::max(max_diff, OrInf(std::fabs(static_cast<double>(a[i]) -
+                                             static_cast<double>(two[i]))));
     }
   }
   char name[200];
@@ -1687,11 +1757,16 @@ int Bench() {
   const struct {
     const char* name;
     const float* f;
-  } sets[] = {
-      {"model", dfac.get()}, {"all-1e30", dident.get()}, {"none", nullptr}};
+    std::uint32_t rot_pairs;
+  } sets[] = {{"model", dfac.get(), 0},
+              {"model split", dfac.get(), prefill_rot},
+              {"all-1e30", dident.get(), 0},
+              {"none", nullptr, 0}};
   for (const auto& fs : sets) {
     rope.factors = fs.f;
-    for (std::uint32_t keys : {4096U, 32768U, 102400U}) {
+    rope.rot_pairs = fs.rot_pairs;
+    for (std::uint32_t keys :
+         {260U, 516U, 1028U, 2048U, 4096U, 8192U, 32768U, 102400U}) {
       gpu::Gemma4Status st = gpu::Gemma4Status::kOk;
       const double ms = TimeMs(
           [&] {
@@ -1711,6 +1786,43 @@ int Bench() {
   }
   rope.factors = dfac.get();
 
+  // The rows of one drafted pass in one call.
+  {
+    constexpr std::uint32_t kRows = 8;
+    const std::vector<float> qv =
+        Normals(15, static_cast<std::size_t>(kRows) * kQHeads * kFullDim, 1.0F);
+    DeviceBuffer<float> dqv(qv.size());
+    DeviceBuffer<float> doutv(qv.size());
+    const std::size_t vbytes =
+        gpu::Gemma4AttnVerifyScratchBytes(kMax, kQHeads, kRows);
+    DeviceBuffer<std::uint8_t> dv(vbytes);
+    if (!dqv.Upload(qv)) {
+      return 1;
+    }
+    for (std::uint32_t rows : {4U, 8U, 104U, 108U}) {
+      // 104 and 108: four and eight rows on the matrix units.
+      rope.rot_pairs = rows > 100 ? prefill_rot : 0;
+      const char* form = rows > 100 ? "split " : "";
+      rows %= 100;
+      for (std::uint32_t keys :
+           {260U, 516U, 1028U, 2048U, 4096U, 8192U, 16384U, 32768U}) {
+        gpu::Gemma4Status st = gpu::Gemma4Status::kOk;
+        const double ms = TimeMs(
+            [&] {
+              st = gpu::Gemma4AttnFullVerify(
+                  dqv.get(), view, dkn.get(), rope, keys - rows, rows, kQHeads,
+                  doutv.get(), dv.get(), vbytes, nullptr);
+            },
+            200);
+        std::printf(
+            "BENCH full_verify %srows=%u keys=%u: %.1f us per block "
+            "(status %d)\n",
+            form, rows, keys, ms * 1000.0, static_cast<int>(st));
+      }
+    }
+    rope.rot_pairs = 0;
+  }
+
   // Prompt pass: one 2,048-row chunk at several positions.
   {
     const std::vector<float> qp =
@@ -1727,7 +1839,7 @@ int Bench() {
             st = gpu::Gemma4AttnFullPrefill(
                 dqp.get(), view, dkn.get(), rope, pos0, 2048, kQHeads,
                 doutp.get(), dprefill.get(), prefill_scratch_bytes, prefill_rot,
-                nullptr);
+                nullptr, g_lean);
           },
           5);
       std::printf(
@@ -1775,6 +1887,32 @@ int Bench() {
       ms * 1000.0, bytes / 1e6, bytes / (ms * 1e6), 25.0 * ms,
       static_cast<int>(st));
   {
+    constexpr std::uint32_t kRows = 8;
+    const std::vector<float> qv = Normals(
+        24, static_cast<std::size_t>(kRows) * kQHeads * kSlidingDim, 1.0F);
+    DeviceBuffer<float> dqv(qv.size());
+    DeviceBuffer<float> doutv(qv.size());
+    const std::size_t vbytes =
+        gpu::Gemma4AttnVerifyScratchBytes(5000, kQHeads, kRows);
+    DeviceBuffer<std::uint8_t> dv(vbytes);
+    if (!dqv.Upload(qv)) {
+      return 1;
+    }
+    for (std::uint32_t rows : {4U, 8U}) {
+      const double vms = TimeMs(
+          [&] {
+            st = gpu::Gemma4AttnSlidingVerify(dqv.get(), ring, 5000 - rows,
+                                              rows, kQHeads, doutv.get(),
+                                              dv.get(), vbytes, nullptr);
+          },
+          200);
+      std::printf(
+          "BENCH sliding_verify rows=%u window=1024: %.1f us per "
+          "block (status %d)\n",
+          rows, vms * 1000.0, static_cast<int>(st));
+    }
+  }
+  {
     const std::vector<float> qp = Normals(
         23, static_cast<std::size_t>(2048) * kQHeads * kSlidingDim, 1.0F);
     DeviceBuffer<float> dqp(qp.size());
@@ -1786,7 +1924,8 @@ int Bench() {
       const double pms = TimeMs(
           [&] {
             st = gpu::Gemma4AttnSlidingPrefill(dqp.get(), ring, pos0, 2048,
-                                               kQHeads, doutp.get(), nullptr);
+                                               kQHeads, doutp.get(), nullptr,
+                                               g_lean);
           },
           5);
       std::printf(
@@ -1844,9 +1983,9 @@ int Profile() {
   ring.window = kWindow;
   const int a = static_cast<int>(
       gpu::Gemma4AttnFullPrefill(dq.get(), view, dkn.get(), rope, 4096, 2048,
-                                 kQHeads, dout.get(), nullptr));
+                                 kQHeads, dout.get(), nullptr, g_lean));
   const int b = static_cast<int>(gpu::Gemma4AttnSlidingPrefill(
-      dq.get(), ring, 4096, 2048, kQHeads, dout.get(), nullptr));
+      dq.get(), ring, 4096, 2048, kQHeads, dout.get(), nullptr, g_lean));
   const int c = static_cast<int>(gpu::Gemma4AttnFullDecode(
       dq.get(), view, dkn.get(), rope, kKeys - 1, kQHeads, dout.get(),
       dscratch.get(), scratch_bytes, nullptr));
@@ -1856,65 +1995,10 @@ int Profile() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-  int devices = 0;
-  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
-    std::printf("SKIP no HIP device\n");
-    return 77;
-  }
-  if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
-    return Bench();
-  }
-  if (argc > 1 && std::strcmp(argv[1], "--profile") == 0) {
-    return Profile();
-  }
+namespace {
 
-  TestArgumentChecks();
-
-  // B1: norm + RoPE + cache write.
-  TestNormRopeSliding(0, 1, 101);
-  TestNormRopeSliding(3070, 5, 102);  // ring wrap inside the chunk
-  TestNormRopeSliding(99999, 2048, 103);
-  TestNormRopeFull(0, 1, false, 201);
-  TestNormRopeFull(32768, 7, false, 202);
-  TestNormRopeFull(262143, 2, false, 203);
-  TestNormRopeFull(100000, 3, true, 204);
-
-  // B0 / B2: full decode, layout L1.
-  const FullCase full[] = {
-      {1, 0.0625F, true},     {1023, 0.0625F, true},   {1024, 0.0625F, true},
-      {1025, 0.0625F, true},  {3072, 0.0625F, true},   {8192, 0.0625F, true},
-      {32769, 0.0625F, true}, {100000, 0.0625F, true}, {131073, 0.0625F, true},
-      {1025, 0.5F, true},     {32769, 0.5F, true},     {1025, 0.0625F, false},
-      {4097, 0.25F, false},   {2, 0.0625F, true},      {7, 0.0625F, true},
-      {8, 0.0625F, true},     {9, 0.0625F, true},      {31, 0.0625F, true},
-      {33, 0.0625F, true},    {63, 0.0625F, true},     {65, 0.0625F, true},
-      {129, 0.0625F, true},
-  };
-  std::uint64_t seed = 300;
-  for (const FullCase& c : full) {
-    TestFullDecode(c, seed++);
-  }
-
-  // B2: sliding decode, window edges and ring wrap.
-  for (std::uint32_t ctx :
-       {1U, 1023U, 1024U, 1025U, 3072U, 8192U, 100000U, 131073U}) {
-    TestSlidingDecode(ctx, 1.0F, seed++);
-  }
-  TestSlidingDecode(3073, 4.0F, seed++);
-
-  // B4: multi-row verify, byte-identical to the per-row decode.
-  for (std::uint32_t ctx : {512U, 4097U, 32769U}) {
-    for (std::uint32_t n : {1U, 2U, 3U, 4U, 5U, 8U, 16U}) {
-      TestFullVerify(ctx, n, seed++);
-    }
-  }
-  for (std::uint32_t ctx : {512U, 1025U, 5000U, 100000U}) {
-    for (std::uint32_t n : {1U, 2U, 3U, 4U, 5U, 8U, 16U}) {
-      TestSlidingVerify(ctx, n, seed++);
-    }
-  }
-
+/// The prompt pass, in the form g_lean names.
+void TestPromptPasses(std::uint64_t& seed) {
   // B3: prompt pass (chunks of 1 .. 2048 rows, consecutive chunks, windows
   // across a chunk boundary, ring wrap).
   TestFullPrefill(0, 1, seed++);
@@ -1930,7 +2014,15 @@ int main(int argc, char** argv) {
     TestSlidingPrefill(1500, n, seed++);
   }
   TestFullPrefill(0, 33, seed++);
-  TestFullPrefillScratchMatch(1000, 37, seed++);
+  // Starts and ends on each side of a block (4 rows) and a key tile (16).
+  for (const std::uint32_t pos0 :
+       {0U, 1U, 4U, 15U, 16U, 1000U, 2048U, 30720U}) {
+    for (const std::uint32_t n : {1U, 3U, 4U, 5U, 16U, 17U, 2048U}) {
+      TestFullPrefillScratchMatch(pos0, n, 2, seed++);
+    }
+  }
+  TestFullPrefillScratchMatch(1000, 37, 4, seed++);
+  TestFullPrefillScratchMatch(8192, 2048, 4, seed++);
   TestSlidingPrefill(3070, 2048, seed++);
   TestSlidingPrefill(0, 1, seed++);
   TestSlidingPrefill(0, 2048, seed++);
@@ -1970,7 +2062,121 @@ int main(int argc, char** argv) {
   TestSlidingPrefillBelowWindow(1040, 16, seed++);
   TestSlidingPrefillBelowWindow(3072, 2048, seed++);
   TestSlidingPrefillBelowWindow(5120, 64, seed++);
+}
 
-  std::printf("RESULT %d/%d passed\n", g_checks - g_failures, g_checks);
-  return g_failures == 0 ? 0 : 1;
+}  // namespace
+
+int main(int argc, char** argv) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
+    std::printf("SKIP no HIP device\n");
+    return 77;
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+    return Bench();
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--profile") == 0) {
+    return Profile();
+  }
+  const bool decode_only = argc > 1 && std::strcmp(argv[1], "--decode") == 0;
+  const bool lean_only = argc > 1 && std::strcmp(argv[1], "--lean") == 0;
+  if (argc > 1 && std::strcmp(argv[1], "--sliding") == 0) {
+    for (const bool lean : {false, true}) {
+      g_lean = lean;
+      for (const std::uint32_t pos0 :
+           {0U, 40U, 1496U, 1500U, 3070U, 32768U, 32779U}) {
+        for (const std::uint32_t n : {1U, 2U, 9U, 100U}) {
+          TestSlidingPrefill(pos0, n, 7);
+        }
+      }
+    }
+    std::printf("RESULT %d/%d\n", g_checks - g_failures, g_checks);
+    return g_failures == 0 ? 0 : 1;
+  }
+  const bool prompt_only =
+      lean_only || (argc > 1 && std::strcmp(argv[1], "--prompt") == 0);
+  const auto result = [] {
+    std::printf("RESULT %d/%d passed, output hash %016llx\n",
+                g_checks - g_failures, g_checks,
+                static_cast<unsigned long long>(g_output_hash));
+    return g_failures == 0 ? 0 : 1;
+  };
+
+  std::uint64_t seed = 300;
+  if (prompt_only) {
+    g_lean = lean_only;
+    TestPromptPasses(seed);
+    return result();
+  }
+
+  TestArgumentChecks();
+
+  // B1: norm + RoPE + cache write.
+  TestNormRopeSliding(0, 1, 101);
+  TestNormRopeSliding(3070, 5, 102);  // ring wrap inside the chunk
+  TestNormRopeSliding(99999, 2048, 103);
+  TestNormRopeFull(0, 1, false, 201);
+  TestNormRopeFull(32768, 7, false, 202);
+  TestNormRopeFull(262143, 2, false, 203);
+  TestNormRopeFull(100000, 3, true, 204);
+
+  // B0 / B2: full decode, layout L1.
+  const FullCase full[] = {
+      {1, 0.0625F, true},     {1023, 0.0625F, true},   {1024, 0.0625F, true},
+      {1025, 0.0625F, true},  {3072, 0.0625F, true},   {8192, 0.0625F, true},
+      {32769, 0.0625F, true}, {100000, 0.0625F, true}, {131073, 0.0625F, true},
+      {1025, 0.5F, true},     {32769, 0.5F, true},     {1025, 0.0625F, false},
+      {4097, 0.25F, false},   {2, 0.0625F, true},      {7, 0.0625F, true},
+      {8, 0.0625F, true},     {9, 0.0625F, true},      {31, 0.0625F, true},
+      {33, 0.0625F, true},    {63, 0.0625F, true},     {65, 0.0625F, true},
+      {129, 0.0625F, true},
+  };
+  for (const FullCase& c : full) {
+    TestFullDecode(c, seed++);
+  }
+  // The same rows on the matrix units; below 1,024 keys both are one kernel.
+  for (const std::uint32_t keys : {1023U, 1024U, 1025U, 1040U, 3072U, 8191U,
+                                   8193U, 32769U, 100000U, 131073U}) {
+    TestFullDecode({keys, 0.0625F, true, true}, seed++);
+  }
+  TestFullDecode({1025, 0.5F, true, true}, seed++);
+  TestFullDecode({32769, 0.5F, true, true}, seed++);
+
+  // B2: sliding decode, window edges and ring wrap.
+  for (std::uint32_t ctx :
+       {1U, 1023U, 1024U, 1025U, 3072U, 8192U, 100000U, 131073U}) {
+    TestSlidingDecode(ctx, 1.0F, seed++);
+  }
+  TestSlidingDecode(3073, 4.0F, seed++);
+
+  // B4: multi-row verify, byte-identical to the per-row decode.
+  for (std::uint32_t ctx : {512U, 4097U, 32769U}) {
+    for (std::uint32_t n : {1U, 2U, 3U, 4U, 5U, 8U, 16U}) {
+      TestFullVerify(ctx, n, seed++);
+    }
+  }
+  // 1,026: the rows straddle the first length of the matrix-unit form; 4,099
+  // and 4,114: their own positions lie in two tiles of 16 keys; 8,194: a step
+  // of the split length.
+  for (std::uint32_t ctx : {1026U, 2048U, 4099U, 4114U, 8194U, 32769U}) {
+    for (std::uint32_t n : {1U, 2U, 3U, 4U, 5U, 8U, 16U}) {
+      TestFullVerify(ctx, n, seed++, true);
+    }
+  }
+  for (std::uint32_t ctx : {512U, 1025U, 5000U, 100000U}) {
+    for (std::uint32_t n : {1U, 2U, 3U, 4U, 5U, 8U, 16U}) {
+      TestSlidingVerify(ctx, n, seed++);
+    }
+  }
+
+  if (decode_only) {
+    return result();
+  }
+
+  // Both forms of the prompt pass: with the rounded-off halves and without.
+  TestPromptPasses(seed);
+  g_lean = true;
+  TestPromptPasses(seed);
+
+  return result();
 }

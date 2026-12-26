@@ -12,6 +12,7 @@
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/gemv_dispatcher.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
+#include "src/models/qwen/hip/ops/step_fuse.hpp"
 #include "src/models/qwen/hip/quant_ops.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/core/hip_launch_check.hpp"
@@ -269,7 +270,15 @@ void LaunchFusedSSMInputProjections(
     const void* beta_w, core::GgmlType beta_type, const float* x,
     float* qkv_out, float* gate_out, float* alpha_out, float* beta_out,
     std::size_t hidden_size, std::size_t qkv_size, std::size_t inner_size,
-    std::size_t time_step_rank, hipStream_t stream) {
+    std::size_t time_step_rank, hipStream_t stream, bool prepared) {
+  const GemvPart parts[] = {{qkv_w, qkv_type, qkv_out, qkv_size},
+                            {gate_w, gate_type, gate_out, inner_size},
+                            {alpha_w, alpha_type, alpha_out, time_step_rank},
+                            {beta_w, beta_type, beta_out, time_step_rank}};
+  if (LaunchGemvParts(parts, x, hidden_size, SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
+                      stream, prepared)) {
+    return;
+  }
   if (IsRocmFp4(qkv_type) && IsRocmFp4(gate_type) && IsRocmFp4(alpha_type) &&
       IsRocmFp4(beta_type) && RocmFp4ShapeOk(qkv_size, hidden_size) &&
       RocmFp4ShapeOk(inner_size, hidden_size) &&
@@ -304,6 +313,83 @@ void LaunchFusedSSMInputProjections(
       beta_type, x, qkv_out, gate_out, alpha_out, beta_out, hidden_size,
       qkv_size, inner_size, time_step_rank);
   SUPERROC_CHECK_LAUNCH("FusedSSMInputProjectionsKernel");
+}
+
+namespace {
+
+// One weight row and one input row per wave: alpha rows first, then beta rows,
+// the input row in blockIdx.y. The loop, the four-value sums and the tree over
+// 32 lanes are those of Wave32FusedSSMInputProjectionsKernel_1Row for F32
+// weights; projection_ops_test compares the two bit for bit.
+template<std::uint32_t WavesPerBlock>
+__launch_bounds__(WavesPerBlock * 32, 4) __global__
+    void SsmControlRowsKernel(const float* __restrict__ alpha_w,
+                              const float* __restrict__ beta_w,
+                              const float* __restrict__ x,
+                              float* __restrict__ alpha_out,
+                              float* __restrict__ beta_out,
+                              std::size_t hidden_size,
+                              std::size_t time_step_rank) {
+  const std::size_t lane_id = threadIdx.x & 31u;
+  const std::size_t m = (blockIdx.x * WavesPerBlock) + (threadIdx.x >> 5u);
+  if (m >= 2 * time_step_rank) {
+    return;
+  }
+  const std::size_t input_row = blockIdx.y;
+  const bool is_beta = m >= time_step_rank;
+  const std::size_t row_idx = is_beta ? m - time_step_rank : m;
+  const float* const row =
+      (is_beta ? beta_w : alpha_w) + (row_idx * hidden_size);
+  const float* const x_row = x + (input_row * hidden_size);
+  const auto* row_vec = reinterpret_cast<const float4*>(row);
+  const std::size_t K_vec = hidden_size / 4;
+
+  float dot = 0.0F;
+  for (std::size_t vi = lane_id; vi < K_vec; vi += 32) {
+    const float4 v = row_vec[vi];
+    const float4 xv = *reinterpret_cast<const float4*>(&x_row[vi * 4]);
+    dot += (v.x * xv.x) + (v.y * xv.y) + (v.z * xv.z) + (v.w * xv.w);
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    dot += __shfl_xor(dot, offset);
+  }
+  if (lane_id == 0) {
+    (is_beta ? beta_out : alpha_out)[(input_row * time_step_rank) + row_idx] =
+        dot;
+  }
+}
+
+}  // namespace
+
+void LaunchSsmControlRows(const void* alpha_w, const void* beta_w,
+                          const float* x, float* alpha_out, float* beta_out,
+                          std::size_t rows, std::size_t hidden_size,
+                          std::size_t time_step_rank, hipStream_t stream) {
+  if (rows == 0) {
+    return;
+  }
+  if (hidden_size % 8 == 0) {
+    constexpr std::uint32_t kWavesPerBlock = 4;
+    const dim3 grid(
+        static_cast<unsigned int>(((2 * time_step_rank) + kWavesPerBlock - 1) /
+                                  kWavesPerBlock),
+        static_cast<unsigned int>(rows));
+    SsmControlRowsKernel<kWavesPerBlock>
+        <<<grid, kWavesPerBlock * 32, 0, stream>>>(
+            static_cast<const float*>(alpha_w),
+            static_cast<const float*>(beta_w), x, alpha_out, beta_out,
+            hidden_size, time_step_rank);
+    SUPERROC_CHECK_LAUNCH("SsmControlRowsKernel<kWavesPerBlock>");
+    return;
+  }
+  constexpr auto kType = core::GgmlType::kF32;
+  for (std::size_t row = 0; row < rows; ++row) {
+    LaunchFusedSSMInputProjections(
+        nullptr, kType, nullptr, kType, alpha_w, kType, beta_w, kType,
+        x + (row * hidden_size), nullptr, nullptr,
+        alpha_out + (row * time_step_rank), beta_out + (row * time_step_rank),
+        hidden_size, 0, 0, time_step_rank, stream);
+  }
 }
 
 }  // namespace superroc::hip

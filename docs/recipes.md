@@ -53,16 +53,36 @@ recipe` prints a file's `layout_id` and the family's `checked_layouts`; the
 list grows when `tools/recipe/onboard_like.py` shows on a new file that the
 exact switches return the same replies as none (see below).
 
+The family's tuned switches can change a reply, so they are on by default only
+for a model file that passed with them: prompts of about 3,000 and 11,000 tokens
+read at least 15 % faster, on each of three texts the perplexity of the prompt
+pass is at most 1.005 times the one without the switches, and at least 128
+questions with known answers show no loss beyond chance. Today those are the
+published files of KAT-Coder V2.5 Dev, its abliterated version, Cyber-Tiel
+Coder and Agents-A1 (the last three with 8-bit draft tensors), Nex-N2.5-mini
+(STRIX_LEAN) and MiniCPM-V 4.7 35B (LEAN-Q6K-trunk), whose prompts run with the
+routed experts and the mixers in 16-bit floats, and Ornith 1.5 35B (LEAN-v1),
+with the experts only. Another file of the `qwen35moe` family keeps the pass it
+had.
+
+A file is recognized by its storage layout and by the two names in its header,
+`general.name` and `general.base_model.0.name`. A model that is only stored like
+one of them, or whose header was given another name, keeps the exact switches;
+the log says so, and `--recipe tuned` turns the tuned ones on.
+`default_applies_tuned` in the output of `superroc recipe` says whether a file
+is one of them, `tuned` lists what it gets, and `--recipe family` starts it
+without them.
+
 | `--recipe` | Built-in switches | Recipe file |
 |---|---|---|
-| absent | the family's exact switches, for a file of a checked storage layout | none |
+| absent | the family's exact switches, for a file of a checked storage layout; the tuned ones too, for a model file that passed with them | none |
 | `family` | the family's exact switches | none |
 | `tuned` | exact, plus the family's quality-gated switches and drafting policy | none |
 | `auto` | as with no `--recipe` | `superroc-recipe.json` beside `-m` |
 | a path | as with no `--recipe` | that file |
 | `off` | none | none |
 
-`prompt`, `bench` and `chat` apply the same exact switches, so a speed measured
+`prompt`, `bench` and `chat` apply the same switches, so a speed measured
 with `bench` is the speed `serve` runs at; they print one line saying how many
 switches are on. They take no `--recipe` and read no recipe file. The
 `SUPERROC_RECIPE` environment variable (`off`, `family` or `tuned`) sets the
@@ -115,6 +135,7 @@ superroc recipe /path/to/Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf
  "layout_id": "eecb8f7b4751b64e",
  "checked_layouts": ["eecb8f7b4751b64e"],
  "default_applies_exact": true,
+ "default_applies_tuned": false,
  "exact": {
   "SUPERROC_INK_CTRL_ONEREAD": "1", "SUPERROC_INK_DATTN_COMBINE_WIDE": "1",
   "SUPERROC_INK_DATTN_SWZ": "1", "SUPERROC_INK_DEAD_F32": "1",
@@ -190,9 +211,66 @@ GSM8K-200 0.815 at seven against 0.810 at ten, perplexity within a one-ulp noise
 control at 2K and 8K windows; it acts only on a 512-expert, ten-routed file and
 never overrides `SUPERROC_ROUTED_EXPERTS`) and the draft-length controller
 (`SUPERROC_SPEC_CTRL=1`), which sets each round's draft length from measured
-verify and draft costs. The controller has a cost prior for six, seven and ten
-routed experts; any other count keeps the default draft policy, so on Qwen4
-the controller leaves the draft length as it was.
+verify and draft costs. The price of a length is the middle one of its last nine
+rounds, so one slow round does not change it. A length that was not used for 64
+rounds is tried again, without its old rounds. The controller has a cost prior for six, seven, eight
+(Qwen4) and ten routed experts; any other count keeps the default draft policy.
+
+Several requests at once need no recipe of their own on the 2048-wide models of
+this family. The switches below act while two or more requests decode together,
+and each request keeps the greedy reply it gets alone. For a request alone only
+`SUPERROC_FN_BATCH_ONCE` does something: when its draft head catches up on more
+than two tokens, the weights are read once as well, with the same values. The
+switches are built in at that width and opt-in at every other one; a value in a
+recipe or in the environment wins, and `0` turns a switch off.
+
+| Switch | Built in | What it does |
+|---|---|---|
+| `SUPERROC_FN_BATCH_VERIFY` | `1` | picks the accepted tokens of all requests on the device |
+| `SUPERROC_FN_BATCH_FRONTIER` | `1` | reads back only the rows the next round needs |
+| `SUPERROC_FN_BATCH_ONCE` | `1` | reads every weight once for up to 64 rows |
+| `SUPERROC_Q4_DENSE129`, `SUPERROC_Q4_BATCH_EXPERT128` | `2`, `1` | the same for one step each: the packed projection of the linear layers, the routed experts. `0` turns that step off in the 64-row form too |
+| `SUPERROC_FN_BATCH_REUSE` | `1` | prepares the input of a layer's separate projections once; with `0` each projection prepares its own, and the weights are still read once unless `SUPERROC_FN_BATCH_ONCE=0` |
+| `SUPERROC_Q4_GAIN129` | `3` | pairs the attention projections of up to 16 rows; acts only with `SUPERROC_FN_BATCH_ONCE=0` |
+| `SUPERROC_FN_BATCH_ATTENTION` | `1` | runs the attention of all requests in one launch per step |
+| `SUPERROC_FN_GATE10` | `1` | reads fewer candidates for a draft that has a confidence limit |
+| `SUPERROC_MTP_OFFER128`, `SUPERROC_MTP_PENALTY128` | `1` | act only while eight greedy requests draft one token each: the first keeps less certain drafts, whose rows the pass has anyway, the second counts the presence penalty when it chooses a draft. Without the plan `SUPERROC_FN_BATCH_ONE=2` below they stop at 4,096 tokens of context |
+| `SUPERROC_FN_BATCH_RAGGED` | `1` | lets draft chains of different lengths share a pass, from four requests up; matters only without the plan `SUPERROC_FN_BATCH_ONE=2` below, which always allows it |
+
+`SUPERROC_FN_BATCH_ONE=2` gives every request the drafts that fill whole tiles
+of eight rows: three each for two requests, four for three, three for four, two
+for five and one for six to eight, and never more than `--draft-tokens`. It is
+the default where the experts are read once, which is a ROCmFP4 file served
+with its recipe; other files plan each round from measured costs.
+`SUPERROC_FN_BATCH_ONE=1` keeps the older plan of one draft each from four
+requests up in contexts below 4,096 tokens, and `0` turns both plans off.
+`SUPERROC_FN_BATCH_CONTEXT=N` limits either plan, and those two switches, to
+contexts below N tokens.
+Requests with a temperature and no seed follow the plan of whole tiles too
+(`SUPERROC_FN_BATCH_SAMPLED=0`: they do not; `1`: they follow the older plan as
+well). A request with a seed never does,
+so that its reply does not depend on the requests beside it; while one runs,
+every request beside it chooses its own draft length as well.
+`SUPERROC_OPEN_PAIR` and `SUPERROC_WORKER_OPEN` are not built in: they hold a
+request back to wait for company.
+
+NemoChonk's exact switches cover the check pass of two to four drafted rows, the
+prompt pass and the draft head, and are on by default for the published ROCmFP4
+files. The draft head scores its candidates on a 4-bit copy of the output head
+(0.4 GiB) and settles them on the original; the copy is made from a Q8_0 output
+head only, and a file with another one drafts from the original. With them two
+drafts pay on every kind of text, so every round makes `--draft-tokens`
+(`SUPERROC_NEMO_ADAPT=0`); without them the number follows the measured time of
+a round. Four switches that the recipe file of the published model sets are not
+on by default:
+
+| Switch | Why it is left to the recipe |
+|---|---|
+| `SUPERROC_NEMO_DENSE=1` | same values, but unpacked copies of the attention, dense and shared-expert weights take 6.2 GiB more memory |
+| `SUPERROC_NEMO_VERIFY_KEEP=6` | changes replies: drafted tokens are checked with each token's six strongest experts instead of ten |
+| `SUPERROC_NEMO_SHORT_HEAD=10` | can change replies: in check passes only tokens within 10 of the best 4-bit score get their full score. Acts at temperature 0, or with `min_p` of 0.005 and more; never on a request that asks for log-probabilities |
+| `SUPERROC_NEMO_PREFILL_MASS=8` | changes replies: in prompt passes of 4,096 tokens and more a token skips up to five of its ten experts while they weigh at most 40 % together |
+| `SUPERROC_NEMO_PREFILL_MASS_FROM=2048` | changes replies: with the setting above, prompt passes of 2,048 to 4,095 tokens skip experts too; without it 4,096 is the bound |
 
 Release 0.22.7 adds four Inkling 2 prompt-pass switches to the exact tier:
 `SUPERROC_INK_MOE_DOWN_REG` (the expert down GEMM on 256-row blocks with its
@@ -260,7 +338,10 @@ Schema tag `"superroc-recipe/1"`:
   `-t`/`--temperature`, `--top-k`, `--top-p`, `--min-p`, `--min-keep`,
   `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`,
   `--frequency-penalty`, `-s`/`--seed`. Any other flag refuses to start, and
-  so does an `args` value that is an absolute path.
+  so does an `args` value that is an absolute path. The thinking flags depend
+  on each other, so one that contradicts the command line under another name
+  is left out as well, for example a recipe's `--reasoning-effort low` beside
+  `--think off`. The log names it.
 - `file_args` maps an `llm` model/file flag to a sidecar file relative to the
   recipe's directory (absolute paths and any `..` component refuse to
   start), which must name an existing regular file. Allowed flags are the

@@ -5,7 +5,7 @@
 // kernels directly.
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-#include <rocwmma/rocwmma.hpp>
+#include "src/core/amd/fragment.hpp"
 #endif
 
 #include "ds4_rocm_iq2_gate.hip.hpp"
@@ -2714,17 +2714,17 @@ __global__ static void moe_gate_up_mid_iq2_hotlist_wmma_n2_kernel(
     }
     __syncthreads();
 
-    using frag_a = rocwmma::fragment<rocwmma::matrix_a, BM, BN, BK, __half, rocwmma::row_major>;
-    using frag_b = rocwmma::fragment<rocwmma::matrix_b, BM, BN, BK, __half, rocwmma::col_major>;
-    using frag_c = rocwmma::fragment<rocwmma::accumulator, BM, BN, BK, float>;
+    using frag_a = sr_matrix::fragment<sr_matrix::matrix_a, BM, BN, BK, __half, sr_matrix::row_major>;
+    using frag_b = sr_matrix::fragment<sr_matrix::matrix_b, BM, BN, BK, __half, sr_matrix::col_major>;
+    using frag_c = sr_matrix::fragment<sr_matrix::accumulator, BM, BN, BK, float>;
     frag_a a;
     frag_b bg0, bu0, bg1, bu1;
     frag_c accg0, accu0, accg1, accu1;
     if (wave < MTILES) {
-        rocwmma::fill_fragment(accg0, 0.0f);
-        rocwmma::fill_fragment(accu0, 0.0f);
-        rocwmma::fill_fragment(accg1, 0.0f);
-        rocwmma::fill_fragment(accu1, 0.0f);
+        sr_matrix::fill_fragment(accg0, 0.0f);
+        sr_matrix::fill_fragment(accu0, 0.0f);
+        sr_matrix::fill_fragment(accg1, 0.0f);
+        sr_matrix::fill_fragment(accu1, 0.0f);
     }
 
     const unsigned char *gew = (const unsigned char *)gate_base + (uint64_t)expert * gate_expert_bytes;
@@ -2757,24 +2757,24 @@ __global__ static void moe_gate_up_mid_iq2_hotlist_wmma_n2_kernel(
                 shBg0, shBu0, shBg1, shBu1, gew, uew, gate_row_bytes, n0, k0, expert_mid_dim, tid);
         __syncthreads();
         if (wave < MTILES) {
-            rocwmma::load_matrix_sync(a, shA + wave * BM * BK, BK);
-            rocwmma::load_matrix_sync(bg0, shBg0, BN);
-            rocwmma::load_matrix_sync(bu0, shBu0, BN);
-            rocwmma::load_matrix_sync(bg1, shBg1, BN);
-            rocwmma::load_matrix_sync(bu1, shBu1, BN);
-            rocwmma::mma_sync(accg0, a, bg0, accg0);
-            rocwmma::mma_sync(accu0, a, bu0, accu0);
-            rocwmma::mma_sync(accg1, a, bg1, accg1);
-            rocwmma::mma_sync(accu1, a, bu1, accu1);
+            sr_matrix::load_matrix_sync(a, shA + wave * BM * BK, BK);
+            sr_matrix::load_matrix_sync(bg0, shBg0, BN);
+            sr_matrix::load_matrix_sync(bu0, shBu0, BN);
+            sr_matrix::load_matrix_sync(bg1, shBg1, BN);
+            sr_matrix::load_matrix_sync(bu1, shBu1, BN);
+            sr_matrix::mma_sync(accg0, a, bg0, accg0);
+            sr_matrix::mma_sync(accu0, a, bu0, accu0);
+            sr_matrix::mma_sync(accg1, a, bg1, accg1);
+            sr_matrix::mma_sync(accu1, a, bu1, accu1);
         }
         __syncthreads();
     }
 
     if (wave < MTILES) {
-        rocwmma::store_matrix_sync(shCg0 + wave * BM * BN, accg0, BN, rocwmma::mem_row_major);
-        rocwmma::store_matrix_sync(shCu0 + wave * BM * BN, accu0, BN, rocwmma::mem_row_major);
-        rocwmma::store_matrix_sync(shCg1 + wave * BM * BN, accg1, BN, rocwmma::mem_row_major);
-        rocwmma::store_matrix_sync(shCu1 + wave * BM * BN, accu1, BN, rocwmma::mem_row_major);
+        sr_matrix::store_matrix_sync(shCg0 + wave * BM * BN, accg0, BN, sr_matrix::mem_row_major);
+        sr_matrix::store_matrix_sync(shCu0 + wave * BM * BN, accu0, BN, sr_matrix::mem_row_major);
+        sr_matrix::store_matrix_sync(shCg1 + wave * BM * BN, accg1, BN, sr_matrix::mem_row_major);
+        sr_matrix::store_matrix_sync(shCu1 + wave * BM * BN, accu1, BN, sr_matrix::mem_row_major);
     }
     __syncthreads();
 
@@ -2861,9 +2861,9 @@ __global__ static void moe_gate_up_mid_q2K_hotlist_wmma_n2_kernel(
     }
     __syncthreads();
 
-    using frag_a = rocwmma::fragment<rocwmma::matrix_a, BM, BN, BK, __half, rocwmma::row_major>;
-    using frag_b = rocwmma::fragment<rocwmma::matrix_b, BM, BN, BK, __half, rocwmma::col_major>;
-    using frag_c = rocwmma::fragment<rocwmma::accumulator, BM, BN, BK, float>;
+    using frag_a = sr_matrix::fragment<sr_matrix::matrix_a, BM, BN, BK, __half, sr_matrix::row_major>;
+    using frag_b = sr_matrix::fragment<sr_matrix::matrix_b, BM, BN, BK, __half, sr_matrix::col_major>;
+    using frag_c = sr_matrix::fragment<sr_matrix::accumulator, BM, BN, BK, float>;
     frag_a a;
     frag_b bg0;
     frag_b bu0;
@@ -2874,10 +2874,10 @@ __global__ static void moe_gate_up_mid_q2K_hotlist_wmma_n2_kernel(
     frag_c accg1;
     frag_c accu1;
     if (wave < MTILES) {
-        rocwmma::fill_fragment(accg0, 0.0f);
-        rocwmma::fill_fragment(accu0, 0.0f);
-        rocwmma::fill_fragment(accg1, 0.0f);
-        rocwmma::fill_fragment(accu1, 0.0f);
+        sr_matrix::fill_fragment(accg0, 0.0f);
+        sr_matrix::fill_fragment(accu0, 0.0f);
+        sr_matrix::fill_fragment(accg1, 0.0f);
+        sr_matrix::fill_fragment(accu1, 0.0f);
     }
 
     const unsigned char *gew = (const unsigned char *)gate_base + (uint64_t)expert * gate_expert_bytes;
@@ -2915,24 +2915,24 @@ __global__ static void moe_gate_up_mid_q2K_hotlist_wmma_n2_kernel(
                 shBg0, shBu0, shBg1, shBu1, gew, uew, gate_row_bytes, n0, k0, expert_mid_dim, tid);
         __syncthreads();
         if (wave < MTILES) {
-            rocwmma::load_matrix_sync(a, shA + wave * BM * BK, BK);
-            rocwmma::load_matrix_sync(bg0, shBg0, BN);
-            rocwmma::load_matrix_sync(bu0, shBu0, BN);
-            rocwmma::load_matrix_sync(bg1, shBg1, BN);
-            rocwmma::load_matrix_sync(bu1, shBu1, BN);
-            rocwmma::mma_sync(accg0, a, bg0, accg0);
-            rocwmma::mma_sync(accu0, a, bu0, accu0);
-            rocwmma::mma_sync(accg1, a, bg1, accg1);
-            rocwmma::mma_sync(accu1, a, bu1, accu1);
+            sr_matrix::load_matrix_sync(a, shA + wave * BM * BK, BK);
+            sr_matrix::load_matrix_sync(bg0, shBg0, BN);
+            sr_matrix::load_matrix_sync(bu0, shBu0, BN);
+            sr_matrix::load_matrix_sync(bg1, shBg1, BN);
+            sr_matrix::load_matrix_sync(bu1, shBu1, BN);
+            sr_matrix::mma_sync(accg0, a, bg0, accg0);
+            sr_matrix::mma_sync(accu0, a, bu0, accu0);
+            sr_matrix::mma_sync(accg1, a, bg1, accg1);
+            sr_matrix::mma_sync(accu1, a, bu1, accu1);
         }
         __syncthreads();
     }
 
     if (wave < MTILES) {
-        rocwmma::store_matrix_sync(shCg0 + wave * BM * BN, accg0, BN, rocwmma::mem_row_major);
-        rocwmma::store_matrix_sync(shCu0 + wave * BM * BN, accu0, BN, rocwmma::mem_row_major);
-        rocwmma::store_matrix_sync(shCg1 + wave * BM * BN, accg1, BN, rocwmma::mem_row_major);
-        rocwmma::store_matrix_sync(shCu1 + wave * BM * BN, accu1, BN, rocwmma::mem_row_major);
+        sr_matrix::store_matrix_sync(shCg0 + wave * BM * BN, accg0, BN, sr_matrix::mem_row_major);
+        sr_matrix::store_matrix_sync(shCu0 + wave * BM * BN, accu0, BN, sr_matrix::mem_row_major);
+        sr_matrix::store_matrix_sync(shCg1 + wave * BM * BN, accg1, BN, sr_matrix::mem_row_major);
+        sr_matrix::store_matrix_sync(shCu1 + wave * BM * BN, accu1, BN, sr_matrix::mem_row_major);
     }
     __syncthreads();
 
@@ -3016,17 +3016,17 @@ __global__ static void moe_down_q2K_hotlist_wmma_n2_kernel(
     }
     __syncthreads();
 
-    using frag_a = rocwmma::fragment<rocwmma::matrix_a, BM, BN, BK, __half, rocwmma::row_major>;
-    using frag_b = rocwmma::fragment<rocwmma::matrix_b, BM, BN, BK, __half, rocwmma::col_major>;
-    using frag_c = rocwmma::fragment<rocwmma::accumulator, BM, BN, BK, float>;
+    using frag_a = sr_matrix::fragment<sr_matrix::matrix_a, BM, BN, BK, __half, sr_matrix::row_major>;
+    using frag_b = sr_matrix::fragment<sr_matrix::matrix_b, BM, BN, BK, __half, sr_matrix::col_major>;
+    using frag_c = sr_matrix::fragment<sr_matrix::accumulator, BM, BN, BK, float>;
     frag_a a;
     frag_b b0;
     frag_b b1;
     frag_c acc0;
     frag_c acc1;
     if (wave < MTILES) {
-        rocwmma::fill_fragment(acc0, 0.0f);
-        rocwmma::fill_fragment(acc1, 0.0f);
+        sr_matrix::fill_fragment(acc0, 0.0f);
+        sr_matrix::fill_fragment(acc1, 0.0f);
     }
 
     const unsigned char *dew = (const unsigned char *)down_base + (uint64_t)expert * down_expert_bytes;
@@ -3061,18 +3061,18 @@ __global__ static void moe_down_q2K_hotlist_wmma_n2_kernel(
                 shB0, shB1, dew, down_row_bytes, n0, k0, out_dim, tid);
         __syncthreads();
         if (wave < MTILES) {
-            rocwmma::load_matrix_sync(a, shA + wave * BM * BK, BK);
-            rocwmma::load_matrix_sync(b0, shB0, BN);
-            rocwmma::load_matrix_sync(b1, shB1, BN);
-            rocwmma::mma_sync(acc0, a, b0, acc0);
-            rocwmma::mma_sync(acc1, a, b1, acc1);
+            sr_matrix::load_matrix_sync(a, shA + wave * BM * BK, BK);
+            sr_matrix::load_matrix_sync(b0, shB0, BN);
+            sr_matrix::load_matrix_sync(b1, shB1, BN);
+            sr_matrix::mma_sync(acc0, a, b0, acc0);
+            sr_matrix::mma_sync(acc1, a, b1, acc1);
         }
         __syncthreads();
     }
 
     if (wave < MTILES) {
-        rocwmma::store_matrix_sync(shC0 + wave * BM * BN, acc0, BN, rocwmma::mem_row_major);
-        rocwmma::store_matrix_sync(shC1 + wave * BM * BN, acc1, BN, rocwmma::mem_row_major);
+        sr_matrix::store_matrix_sync(shC0 + wave * BM * BN, acc0, BN, sr_matrix::mem_row_major);
+        sr_matrix::store_matrix_sync(shC1 + wave * BM * BN, acc1, BN, sr_matrix::mem_row_major);
     }
     __syncthreads();
     for (uint32_t j = tid; j < MTILES * BM * BN; j += blockDim.x) {

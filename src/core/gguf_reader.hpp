@@ -44,6 +44,9 @@ enum class GgmlType : std::uint16_t {
   /// MXFP4: E2M1 4-bit codes with one shared E8M0 exponent per block of 32
   /// elements. 17 bytes per 32 elements (4.25 BPW).
   kMXFP4 = 39,
+  /// NVFP4: E2M1 4-bit codes with one UE4M3-like scale byte per group of 16
+  /// elements. 36 bytes per 64 elements (4.5 BPW).
+  kNVFP4 = 40,
   /// ROCmFP4: E2M1-derived 4-bit codes plus dual half-block UE4M3
   /// scales. 18 bytes per 32 elements (4.5 BPW).
   kQ4_0_ROCMFP4 = 100,
@@ -53,6 +56,14 @@ enum class GgmlType : std::uint16_t {
   /// ROCmFPX Q8_0 variant: int8 values with a UE4M3 exponent scale.
   /// 33 bytes per 32 elements; load-time repacked to Q8_0 (lossless).
   kQ8_0_ROCMFPX = 103,
+  /// The two ROCmFP4 types with step set 2 (rocm_fp4/fp4_steps.hpp): the same
+  /// bytes with other step values. Only in files: OpenFile makes them types
+  /// 100 and 101 and selects the set for the process.
+  kQ4_0_ROCMFP4_STEPS2 = 130,
+  kQ4_0_ROCMFP4_FAST_STEPS2 = 131,
+  /// The same with step set 3.
+  kQ4_0_ROCMFP4_STEPS3 = 132,
+  kQ4_0_ROCMFP4_FAST_STEPS3 = 133,
 };
 
 [[nodiscard]] constexpr std::string_view ToString(GgmlType type) noexcept {
@@ -101,12 +112,22 @@ enum class GgmlType : std::uint16_t {
       return "BF16";
     case GgmlType::kMXFP4:
       return "MXFP4";
+    case GgmlType::kNVFP4:
+      return "NVFP4";
     case GgmlType::kQ4_0_ROCMFP4:
       return "Q4_0_ROCMFP4";
     case GgmlType::kQ4_0_ROCMFP4_FAST:
       return "Q4_0_ROCMFP4_FAST";
     case GgmlType::kQ8_0_ROCMFPX:
       return "Q8_0_ROCMFPX";
+    case GgmlType::kQ4_0_ROCMFP4_STEPS2:
+      return "Q4_0_ROCMFP4_STEPS2";
+    case GgmlType::kQ4_0_ROCMFP4_FAST_STEPS2:
+      return "Q4_0_ROCMFP4_FAST_STEPS2";
+    case GgmlType::kQ4_0_ROCMFP4_STEPS3:
+      return "Q4_0_ROCMFP4_STEPS3";
+    case GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3:
+      return "Q4_0_ROCMFP4_FAST_STEPS3";
   }
   return "UNKNOWN";
 }
@@ -190,6 +211,9 @@ public:
   enum class FileRole : std::uint8_t {
     kModel,
     kSidecar,
+    /// The model file for a loader that converts ROCmFPX itself while it
+    /// uploads: like kModel, but those tensors keep their stored type.
+    kModelStored,
     /// Metadata/tensor-table only; no tensor overlay, no ROCmFPX repack;
     /// tensor data pointers may hold unconverted types.
     kMetadata,
@@ -326,11 +350,17 @@ private:
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenSplitFileSet(
       const std::filesystem::path& path, std::unique_ptr<GgufReader> first,
       std::string* error_msg, std::span<const std::filesystem::path> declared);
-  /// SUPERROC_TENSOR_OVERLAY names a GGUF whose tensors are read in place of
-  /// the copies of the same name, so a few sharper tensors need no new model
-  /// file. A tensor the model does not have is ignored; other dimensions are
-  /// an error.
+  /// SUPERROC_TENSOR_OVERLAY names GGUF files whose tensors are read in
+  /// place of the copies of the same name, so a few sharper tensors need no
+  /// new model file. Several files join with ';' and apply in order, so a
+  /// later file wins a tensor two files hold. A tensor the model does not
+  /// have is ignored; other dimensions are an error.
   [[nodiscard]] static std::unique_ptr<GgufReader> ApplyTensorOverlay(
+      std::unique_ptr<GgufReader> base, std::string* error_msg);
+  /// Selects the step set of the file's 4-bit tensors for the process and
+  /// gives those of set 2 the types the kernels know. Null when the file holds
+  /// both sets, or when the process already runs with the other one.
+  [[nodiscard]] static std::unique_ptr<GgufReader> ResolveFp4Steps(
       std::unique_ptr<GgufReader> base, std::string* error_msg);
 
   bool ParseHeaders(std::string* error_msg);

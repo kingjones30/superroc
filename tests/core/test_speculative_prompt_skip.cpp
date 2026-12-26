@@ -75,7 +75,7 @@ public:
                               std::span<const std::uint32_t> target_layer_ids,
                               std::uint32_t first_row) override {
     (void)target_layer_ids;
-    (void)first_row;
+    first_row_ = first_row;
     capture_enabled_ = enabled;
     capture_states_.push_back(enabled);
   }
@@ -94,6 +94,7 @@ public:
   [[nodiscard]] bool CaptureEnabled() const noexcept {
     return capture_enabled_;
   }
+  [[nodiscard]] std::uint32_t FirstRow() const noexcept { return first_row_; }
 
   [[nodiscard]] const std::vector<bool>& CaptureStates() const noexcept {
     return capture_states_;
@@ -113,6 +114,7 @@ private:
   std::vector<float> prompt_hidden_;
   std::vector<bool> capture_states_;
   bool capture_enabled_{false};
+  std::uint32_t first_row_{0};
 };
 
 struct ReceivedContext {
@@ -120,6 +122,7 @@ struct ReceivedContext {
   std::size_t hidden_width{0};
   std::uint32_t skip_tokens{0};
   std::uint32_t position{0};
+  float first_feature{0.0F};
 };
 
 /// Draft backend with a bounded history window that records every primed and
@@ -186,6 +189,8 @@ private:
     received.hidden_width = context.hidden_size;
     received.skip_tokens = context.skip_tokens;
     received.position = position;
+    if (!context.prompt_hidden_states.empty())
+      received.first_feature = context.prompt_hidden_states.front();
     return received;
   }
 
@@ -340,6 +345,83 @@ void TestExtendPromptSkipsPerChunkBoundary() {
          "a chunk with live rows still captures features");
 }
 
+// The copy of the drafter inside a prompt pass is optional. This backend cannot
+// make one: the reply and the drafter's rows are the same without it.
+void TestAFailedCopyLeavesThePromptPassAlone() {
+  PromptCaptureTarget target;
+  auto backend = std::make_unique<WindowedRecordingBackend>(64U);
+  auto* backend_view = backend.get();
+  SpeculativeVerifier verifier(target, std::move(backend));
+  std::unique_ptr<superroc::speculative::SpeculativeVerifierSnapshot> copy;
+  const auto next = verifier.PromptThrough(
+      MakeTokens(100U, 1U), 0U, 96U, 100U, [] { return TokenId{5}; }, &copy);
+  Expect(next == kEosId && copy == nullptr, "the pass ends without the copy");
+  Expect(backend_view->Primed().size() == 1 &&
+             backend_view->Appended().size() == 1 &&
+             backend_view->Appended().front().position == 96 &&
+             backend_view->Appended().front().tokens.size() == 4,
+         "the drafter still reads the rest of the prompt");
+}
+
+// A pass that saves rows on the way feeds the drafter exactly as a prompt cut
+// at these rows does, with one target pass instead of three.
+void TestSavedRowsFeedTheDrafterAsCutsDo() {
+  const auto prompt = MakeTokens(200U, 1U);
+  const std::span<const TokenId> tokens(prompt);
+  using Feeds = std::vector<ReceivedContext>;
+  const auto feeds = [](const WindowedRecordingBackend& backend) {
+    Feeds all = backend.Primed();
+    all.insert(all.end(), backend.Appended().begin(), backend.Appended().end());
+    return all;
+  };
+  PromptCaptureTarget cut_target;
+  auto cut_backend = std::make_unique<WindowedRecordingBackend>(64U);
+  auto* cut_view = cut_backend.get();
+  SpeculativeVerifier cut(cut_target, std::move(cut_backend));
+  (void)cut.Prime(tokens.first(100), true, 100U);
+  (void)cut.ExtendPrompt(tokens.subspan(100, 90), 100U, true, 190U);
+  (void)cut.ExtendPrompt(tokens.subspan(190), 190U, true, 200U);
+
+  PromptCaptureTarget target;
+  auto backend = std::make_unique<WindowedRecordingBackend>(64U);
+  auto* view = backend.get();
+  SpeculativeVerifier verifier(target, std::move(backend));
+  const std::vector<std::uint32_t> rows{100U, 190U};
+  std::vector<std::size_t> fed_at_stand;
+  std::vector<std::uint32_t> asked;
+  const auto next = verifier.PromptStandingAt(
+      tokens, 0U, true, 200U, rows,
+      [&](std::uint32_t row) {
+        asked.push_back(row);
+        return static_cast<TokenId>(row);
+      },
+      [&](std::uint32_t) { fed_at_stand.push_back(feeds(*view).size()); });
+  Expect(next == kEosId && asked == rows, "one frontier for each saved row");
+  Expect(fed_at_stand == std::vector<std::size_t>{1, 2},
+         "at a saved row the drafter has read the prompt up to it, no more");
+  Expect(target.CaptureStates().size() == 1 && target.FirstRow() == 36,
+         "one pass copies the rows from the first window on");
+  const Feeds expected = feeds(*cut_view);
+  const Feeds got = feeds(*view);
+  Expect(expected.size() == 3 && got.size() == 3, "three feeds either way");
+  for (std::size_t i = 0; i < got.size(); ++i)
+    Expect(got[i].tokens == expected[i].tokens &&
+               got[i].skip_tokens == expected[i].skip_tokens &&
+               got[i].hidden_width == expected[i].hidden_width &&
+               got[i].position == expected[i].position &&
+               got[i].first_feature == expected[i].first_feature,
+           "a saved row feeds the drafter as a cut does");
+  bool refused = false;
+  try {
+    (void)verifier.PromptStandingAt(
+        tokens, 0U, true, 200U, std::vector<std::uint32_t>{200U},
+        [](std::uint32_t) { return kEosId; }, [](std::uint32_t) {});
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  Expect(refused, "the end of the pass is no row inside it");
+}
+
 superroc::sampling::SamplingConfig SampledConfig() {
   superroc::sampling::SamplingConfig config;
   config.temperature = 1.0F;
@@ -411,6 +493,32 @@ void TestGreedyRequestPrimesAfterSampled() {
          "the greedy request captures prompt hidden states again");
 }
 
+void TestBudgetedRequestPrimesTheDrafter() {
+  PromptCaptureTarget target;
+  auto backend = std::make_unique<WindowedRecordingBackend>(0U);
+  auto* backend_view = backend.get();
+  SpeculativeVerifier verifier(target, std::move(backend));
+
+  auto budget = std::make_shared<superroc::sampling::ReasoningBudget>();
+  budget->tokens = 8;
+  budget->forced = {3};
+  budget->ends = {3};
+  auto config = GreedyConfig();
+  config.reasoning_budget = budget;
+  verifier.SetRequestSampling(config);
+  Expect(verifier.PrefillDraftUpkeepAllowed(),
+         "a greedy request with a reasoning budget drafts once it is over");
+  const auto prompt = MakeTokens(20U, 1U);
+  (void)verifier.Prime(prompt, false, 20U);
+  Expect(backend_view->Primed().size() == 1,
+         "so its drafter follows it from the prompt on");
+  config = SampledConfig();
+  config.reasoning_budget = budget;
+  verifier.SetRequestSampling(config);
+  Expect(!verifier.PrefillDraftUpkeepAllowed(),
+         "a sampled request with a budget never drafts");
+}
+
 void TestSampledCapableDrafterStillPrimes() {
   PromptCaptureTarget target;
   auto backend =
@@ -437,10 +545,13 @@ int main() {
   TestUnboundedWindowSkipsNothing();
   TestShortPromptSkipsNothing();
   TestExtendPromptSkipsPerChunkBoundary();
+  TestAFailedCopyLeavesThePromptPassAlone();
   TestSampledRequestSkipsDrafterPrime();
   TestSampledRequestSkipsDrafterAppend();
   TestGreedyRequestPrimesAfterSampled();
+  TestBudgetedRequestPrimesTheDrafter();
   TestSampledCapableDrafterStillPrimes();
+  TestSavedRowsFeedTheDrafterAsCutsDo();
   std::cout << "All speculative prompt-skip tests passed.\n";
   return 0;
 }

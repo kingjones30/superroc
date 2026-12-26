@@ -24,16 +24,21 @@ struct ReasoningOptions {
   std::optional<bool> enabled;
   std::optional<ReasoningEffort> effort;
   std::optional<bool> preserve_thinking;
-  /// Jinja `reasoning_strength` (Muse Glimmer). Empty means the model
-  /// formatter's own default. A request value wins over the serve default.
+  /// The template's own level word or number (`reasoning_strength`). Empty
+  /// means the model formatter's own default. It wins over `effort`, and it is
+  /// never set together with `enabled == false`.
   std::optional<std::string> reasoning_strength;
   /// Reasoning tokens before the end of thinking is forced (#266).
   std::optional<std::size_t> budget_tokens;
-  /// Set at the serve merge: the request itself set enabled and/or effort.
+  /// Words in front of an end that is forced, so that a model does not go on
+  /// thinking in its answer. Empty writes none; unset leaves it to the family.
+  std::optional<std::string> close_message;
+  /// Words at the very beginning of the thought. Only the operator sets them.
+  std::optional<std::string> open_message;
+  /// Thinking was asked for by name: the request itself set a switch, a level
+  /// or a limit, or the server was started with --think on. A model without an
+  /// off level reads a low effort that nobody asked for as thinking off.
   bool request_think_or_effort = false;
-  /// Set at the serve merge: the live reasoning_strength came from the serve
-  /// default rather than the request.
-  bool strength_from_serve_default = false;
 };
 
 }  // namespace superroc

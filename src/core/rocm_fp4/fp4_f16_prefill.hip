@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include "src/core/rocm_fp4/q4_down91.hpp"
 #include "src/core/rocm_fp4/q4_ssm86.hpp"
 #include "src/core/rocm_fp4/q4_ssm78.hpp"
@@ -97,7 +98,7 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 using int32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
@@ -105,7 +106,7 @@ using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
 __device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b,
                                             int32x8_t c) {
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, true);
+  return SR_WMMA_I8(true, a, true, b, c, true);
 }
 
 __device__ __forceinline__ float HcScaledSilu(float value) {
@@ -159,19 +160,19 @@ inline unsigned Blocks(std::size_t count) {
 /// W8A8 WMMA GEMM over FP4 FAST weights: the same block/
 /// grid plan, LDS layout, activation side and epilogue as
 /// W8A8BlockedWmmaGEMMKernel, with the weight fetch swapped. One 17-byte
-/// block decodes to 32 int8 codes (exact: |code| <= 10) plus the ue4m3
+/// block decodes to 32 int8 codes (exact: |code| <= 20) plus the ue4m3
 /// block scale as the per-block float scale, so the int8 math matches the
 /// F32 oracle up to the activation quantization, exactly like the Q8_0
 /// route. FAST only: one dw per block cannot express type 100's two
 /// scales (the launcher enforces it). y is [batch][m].
 template<int BM, int BN, int BK, int WM, int WN, bool kFast,
          bool kHcDown = false>
-__launch_bounds__(256) __global__ void Fp4Int8GemmKernel(
+__launch_bounds__((WM * WN * 32)) __global__ void Fp4Int8GemmKernel(
     const void* __restrict__ w, const void* __restrict__ x_blocks,
     std::conditional_t<kHcDown, __half, float>* __restrict__ y,
     std::size_t batch, std::size_t m, std::size_t k,
     std::uint32_t order = 0) {
-  static_assert(WM * WN == 8, "256 threads is 8 waves");
+  static_assert(WM * WN >= BN / 16 && (BM * BK) % (WM * WN * 32) == 0);
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(BN / 16 <= 8,
                 "the activation stage assigns one wave per token subtile");
@@ -181,13 +182,13 @@ __launch_bounds__(256) __global__ void Fp4Int8GemmKernel(
   constexpr int kWaveTokTiles = kTokTiles / WN;
 
   // One LDS plane: codes and scales of both operands; the epilogue reuses
-  // the first 16 KB to transpose 16 x 32 result tiles per wave.
+  // the first 2 KB per wave to transpose 16 x 32 result tiles per wave.
   constexpr int kABytes = BK * kRowTiles * 32 * 16;
   constexpr int kDwBytes = BK * kRowTiles * 16 * 4;
   constexpr int kBBytes = BK * kTokTiles * 32 * 16;
   constexpr int kDxBytes = BK * kTokTiles * 16 * 4;
   constexpr int kLdsBytes = kABytes + kDwBytes + kBBytes + kDxBytes;
-  static_assert(kLdsBytes >= 8 * 512 * 4, "epilogue transposes 16 KB");
+  static_assert(kLdsBytes >= WM * WN * 512 * 4, "epilogue needs one scratch tile per wave");
   static_assert(kWaveRowTiles % 2 == 0, "the epilogue pairs row tiles");
   __shared__ __attribute__((aligned(16))) std::uint8_t lds[kLdsBytes];
   auto* s_a = reinterpret_cast<int32x4_t(*)[kRowTiles][32]>(lds);
@@ -197,8 +198,8 @@ __launch_bounds__(256) __global__ void Fp4Int8GemmKernel(
   auto* s_dx = reinterpret_cast<float (*)[kTokTiles][16]>(lds + kABytes +
                                                           kDwBytes + kBBytes);
 
-  static_assert(kFast, "one dw per block cannot express type 100");
-  constexpr std::size_t kBlockBytes = 17;  // FAST blocks only (see above)
+  // Only FAST and Q8_0 have a single scale per block.
+  constexpr std::size_t kBlockBytes = kFast ? 17 : 34;
   const auto* w_bytes = static_cast<const std::uint8_t*>(w);
   const std::size_t num_blocks = k / 32;
 
@@ -233,8 +234,10 @@ __launch_bounds__(256) __global__ void Fp4Int8GemmKernel(
   // scattered 34-byte block reads overlap the WMMA work.
   // Results stay raw until the commit: arithmetic on a load result here would
   // make the stage wait for every outstanding load before its matrix work.
-  constexpr int kPrefetch = (BM * BK) / 256;
+  constexpr int kBlockThreads = WM * WN * 32;
+  constexpr int kPrefetch = (BM * BK) / kBlockThreads;
   std::uint32_t r_packed[kPrefetch][4];
+  int32x4_t q8_lo[kPrefetch], q8_hi[kPrefetch];
   std::uint32_t r_scale[kPrefetch];
   bool r_live[kPrefetch];
   int32x4_t r_b[BK];
@@ -248,7 +251,7 @@ __launch_bounds__(256) __global__ void Fp4Int8GemmKernel(
   float row_live[kPrefetch];
 #pragma unroll
   for (int p = 0; p < kPrefetch; ++p) {
-    const int r = static_cast<int>(r_block) + (((p * 256) + tid) / BK);
+    const int r = static_cast<int>(r_block) + (((p * kBlockThreads) + tid) / BK);
     const int r_clamped = (r < m_i) ? r : (m_i - 1);
     w_row[p] = w_bytes + (static_cast<std::size_t>(r_clamped) * num_blocks *
                           kBlockBytes);
@@ -262,16 +265,21 @@ __launch_bounds__(256) __global__ void Fp4Int8GemmKernel(
   const auto fetch_stage = [&](int kb0) {
 #pragma unroll
     for (int p = 0; p < kPrefetch; ++p) {
-      const int kb = kb0 + (((p * 256) + tid) % BK);
+      const int kb = kb0 + (((p * kBlockThreads) + tid) % BK);
       const int kb_clamped = (kb < num_kb) ? kb : (num_kb - 1);
       // One 17-byte FAST block -> 32 int8 codes + the float block scale.
       // Dead units read the last block with scale byte 0x00 = +0.
       const bool live = row_live[p] > 0.5F && kb < num_kb;
       const std::uint8_t* blk =
           w_row[p] + static_cast<std::size_t>(kb_clamped) * kBlockBytes;
-      __builtin_memcpy(r_packed[p], blk, 16);
-      // The scale byte is the top of a word that overlaps the codes.
-      __builtin_memcpy(&r_scale[p], blk + 13, 4);
+      if constexpr (kFast) {
+        __builtin_memcpy(r_packed[p], blk, 16);
+        __builtin_memcpy(&r_scale[p], blk + 13, 4);
+      } else {
+        __builtin_memcpy(&q8_lo[p], blk + 2, 16);
+        __builtin_memcpy(&q8_hi[p], blk + 18, 16);
+        __builtin_memcpy(&r_scale[p], blk, 4);
+      }
       r_live[p] = live;
     }
     if (b_live) {
@@ -292,27 +300,29 @@ __launch_bounds__(256) __global__ void Fp4Int8GemmKernel(
   const auto commit_stage = [&]() {
 #pragma unroll
     for (int p = 0; p < kPrefetch; ++p) {
-      const int idx = (p * 256) + tid;
+      const int idx = (p * kBlockThreads) + tid;
       const int rr = idx / BK;
       const int kk = idx % BK;
       const int rs = rr / 16;
       const int rl = rr % 16;
-      std::uint32_t q0[4];
-      std::uint32_t q1[4];
+      std::uint32_t s0[4], s1[4];
+      const int ds = (rl % 2 == 0) ? (rl / 2) : (8 + rl / 2);
+      if constexpr (kFast) {
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        fp4_f16::Fp4NibblesToInt8(r_packed[p][j], q0[j]);
-        fp4_f16::Fp4NibblesToInt8(r_packed[p][j] >> 4, q1[j]);
+        for (int j = 0; j < 4; ++j) {
+          fp4_f16::Fp4NibblesToInt8(r_packed[p][j], s0[j]);
+          fp4_f16::Fp4NibblesToInt8(r_packed[p][j] >> 4, s1[j]);
+        }
+        s_dw[kk][rs][ds] = fp4_f16::Fp4ScaleByteToFloat(
+            r_live[p] ? static_cast<std::uint8_t>(r_scale[p] >> 24) : 0);
+        __builtin_memcpy(&s_a[kk][rs][rl], s0, 16);
+        __builtin_memcpy(&s_a[kk][rs][16 + rl], s1, 16);
+      } else {
+        s_a[kk][rs][rl] = q8_lo[p];
+        s_a[kk][rs][16 + rl] = q8_hi[p];
+        const auto d = __builtin_bit_cast(__half, static_cast<std::uint16_t>(r_scale[p]));
+        s_dw[kk][rs][ds] = r_live[p] ? __half2float(d) : 0.0f;
       }
-      int32x4_t v0;
-      int32x4_t v1;
-      __builtin_memcpy(&v0, q0, 16);
-      __builtin_memcpy(&v1, q1, 16);
-      s_a[kk][rs][rl] = v0;
-      s_a[kk][rs][16 + rl] = v1;
-      s_dw[kk][rs][(rl % 2 == 0) ? (rl / 2) : (8 + (rl / 2))] =
-          fp4_f16::Fp4ScaleByteToFloat(
-              r_live[p] ? static_cast<std::uint8_t>(r_scale[p] >> 24) : 0);
     }
     if (b_live) {
 #pragma unroll
@@ -371,7 +381,10 @@ __launch_bounds__(256) __global__ void Fp4Int8GemmKernel(
           c = WmmaI8(a1[i], b1, c);
 #pragma unroll
           for (int l = 0; l < 8; ++l) {
-            acc[i][j][l] += (dw[i][l] * dx) * static_cast<float>(c[l]);
+            if constexpr (kFast)
+              acc[i][j][l] += (dw[i][l] * dx) * static_cast<float>(c[l]);
+            else
+              acc[i][j][l] = __fmaf_rn(__fmul_rn(dx, float(c[l])), dw[i][l], acc[i][j][l]);
           }
         }
       }
@@ -390,7 +403,7 @@ __launch_bounds__(256) __global__ void Fp4Int8GemmKernel(
   // line (half lines cost a read-modify-write on the fabric).
   __syncthreads();
   constexpr unsigned kOutputStride = kHcDown ? 36 : 32;
-  static_assert(8 * 16 * kOutputStride * sizeof(float) <= sizeof(lds));
+  static_assert(WM * WN * 16 * kOutputStride * sizeof(float) <= sizeof(lds));
   float* tile_scratch =
       reinterpret_cast<float*>(lds) + wave_id * 16 * kOutputStride;
 #pragma unroll
@@ -482,18 +495,17 @@ __device__ __forceinline__ Fp4U32x4 Fp4LoadUnalignedU32x4(
 
 __device__ __forceinline__ Fp4U32x4 Fp4DecodePairToU32x4(std::uint32_t w0,
                                                          std::uint32_t w1,
-                                                         __half2 sc,
-                                                         __half2 zero2) {
+                                                         __half2 sc) {
   std::uint32_t c0 = 0;
   std::uint32_t c1 = 0;
   std::uint32_t c2 = 0;
   std::uint32_t c3 = 0;
   fp4_f16::Fp4NibblesToCodes(w0, c0, c1);
   fp4_f16::Fp4NibblesToCodes(w1, c2, c3);
-  const __half2 h0 = __hfma2(__builtin_bit_cast(__half2, c0), sc, zero2);
-  const __half2 h1 = __hfma2(__builtin_bit_cast(__half2, c1), sc, zero2);
-  const __half2 h2 = __hfma2(__builtin_bit_cast(__half2, c2), sc, zero2);
-  const __half2 h3 = __hfma2(__builtin_bit_cast(__half2, c3), sc, zero2);
+  const __half2 h0 = fp4_f16::Fp4ScaleCodes(c0, sc);
+  const __half2 h1 = fp4_f16::Fp4ScaleCodes(c1, sc);
+  const __half2 h2 = fp4_f16::Fp4ScaleCodes(c2, sc);
+  const __half2 h3 = fp4_f16::Fp4ScaleCodes(c3, sc);
   return Fp4U32x4{__builtin_bit_cast(std::uint32_t, h0),
                   __builtin_bit_cast(std::uint32_t, h1),
                   __builtin_bit_cast(std::uint32_t, h2),
@@ -529,15 +541,14 @@ __device__ __forceinline__ void Fp4CommitAUnit(int idx, int k_a_units,
   const int kk = idx % BK;
   const __half2 sc_lo = fp4_f16::Fp4Scale1(s0);
   const __half2 sc_hi = fp4_f16::Fp4Scale1(s1);
-  const __half2 zero2 = __floats2half2_rn(0.0F, 0.0F);
   s_a[kk][row][Fp4SwizzleChunk(row, 0)] =
-      Fp4DecodePairToU32x4(codes[0], codes[1], sc_lo, zero2);
+      Fp4DecodePairToU32x4(codes[0], codes[1], sc_lo);
   s_a[kk][row][Fp4SwizzleChunk(row, 1)] =
-      Fp4DecodePairToU32x4(codes[2], codes[3], sc_lo, zero2);
+      Fp4DecodePairToU32x4(codes[2], codes[3], sc_lo);
   s_a[kk][row][Fp4SwizzleChunk(row, 2)] =
-      Fp4DecodePairToU32x4(codes[0] >> 4, codes[1] >> 4, sc_hi, zero2);
+      Fp4DecodePairToU32x4(codes[0] >> 4, codes[1] >> 4, sc_hi);
   s_a[kk][row][Fp4SwizzleChunk(row, 3)] =
-      Fp4DecodePairToU32x4(codes[2] >> 4, codes[3] >> 4, sc_hi, zero2);
+      Fp4DecodePairToU32x4(codes[2] >> 4, codes[3] >> 4, sc_hi);
 }
 
 template<int BK>
@@ -596,7 +607,7 @@ template<int BM, int BN, int BK, int WM, int WN, bool kFast>
 __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
-    std::uint32_t order = 0) {
+    std::uint32_t order, std::uint32_t x_stride) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   constexpr int kRowTiles = BM / 16;
@@ -636,8 +647,13 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
   const int lane_id = tid & 31;
   const int sub_lane = lane_id & 15;
   const int half_id = lane_id >> 4;
-  const int wave_row = wave_id / WN;
-  const int wave_tok = wave_id % WN;
+  // Waves with neighbouring numbers go to different SIMDs. Those that hold the
+  // same tokens are neighbours, so that the work of a tile only partly filled
+  // with tokens spreads over all SIMDs. The tile of 64 tokens would need more
+  // registers for it.
+  constexpr bool kSpread = BN == 128;
+  const int wave_row = kSpread ? wave_id % WM : wave_id / WN;
+  const int wave_tok = kSpread ? wave_id / WM : wave_id % WN;
   // Launch order (GridTile), same as DenseF16GEMMKernel: every dot product
   // keeps its K order, so this is numerics-neutral.
   unsigned row_tile = 0;
@@ -667,7 +683,7 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
   const int b_t = t_block + (tid / BK);
   const __half* const b_ptr =
       tid < kBUnits && b_t < static_cast<int>(batch)
-          ? x + (static_cast<std::size_t>(b_t) * k)
+          ? x + (static_cast<std::size_t>(b_t) * x_stride)
           : nullptr;
   Fp4U32x4 a0_codes = {0u, 0u, 0u, 0u};
   std::uint8_t a0_s0 = 0;
@@ -688,6 +704,12 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
       acc[i][j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
     }
   }
+
+  // A wave whose tokens all lie behind the last one stages its share of the
+  // weights and leaves out the matrix work.
+  const bool has_tokens =
+      !kSpread ||
+      t_block + (wave_tok * kWaveTokTiles * 16) < static_cast<int>(batch);
 
   Fp4FetchAUnit<kFast>(a0_ptr, a0_live, a0_idx % BK, num_kb, a0_codes, a0_s0,
                        a0_s1);
@@ -717,6 +739,7 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
     // freely, the compiler sinks them below it and the commit waits on
     // the full memory latency.
     __builtin_amdgcn_sched_barrier(0);
+    if (has_tokens) {
 #pragma unroll
     for (int kb = 0; kb < BK; ++kb) {
       v16h a_lo[kWaveRowTiles];
@@ -754,6 +777,7 @@ __launch_bounds__(256) __global__ void Fp4DenseF16GEMMKernel(
         }
         __builtin_amdgcn_sched_barrier(0);
       }
+    }
     }
     __syncthreads();
   }
@@ -841,7 +865,8 @@ template<int BM, int BN, int BK, int WM, int WN, bool kFast, bool kPlain = false
 __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ q, float* __restrict__ gate, std::size_t batch,
-    std::size_t m, std::size_t k, std::uint32_t order = 0) {
+    std::size_t m, std::size_t k, std::uint32_t order,
+    std::uint32_t x_stride) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   constexpr int kRowTiles = BM / 16;
@@ -907,7 +932,7 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
     const int idx = (p * 256) + tid;
     const int t = t_block + (idx / BK);
     b_ptr[p] = idx < kBUnits && t < static_cast<int>(batch)
-                   ? x + (static_cast<std::size_t>(t) * k)
+                   ? x + (static_cast<std::size_t>(t) * x_stride)
                    : nullptr;
   }
   std::uint32_t a_packed[kAPer][4];
@@ -1125,14 +1150,19 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
   }
 }
 
+
+#include "src/core/rocm_fp4/fp4_short_rows.inc"
+
 /// Register-weight dense FP4 F16 GEMM: the <256,128,2,8,1> tile of
 /// Fp4SplitF16GemmKernel with the weight side held in registers like the
 /// SSM kernel's register mode (each lane decodes its own two rows at its
 /// parity K block; the peer half supplies the other K block through
 /// permlanex16). Activations still stage through LDS. Same K16 product
 /// order and plain [batch][m] store as Fp4DenseF16GEMMKernel, so results
-/// are bit-identical to the LDS-staged kernel.
-template<bool kFast, bool kSwiGLU = false>
+/// are bit-identical to the LDS-staged kernel. kPartial leaves out the columns
+/// of 16 tokens that lie behind the last one; whole tiles are faster without
+/// the question.
+template<bool kFast, bool kSwiGLU = false, bool kPartial = false>
 __launch_bounds__(256) __global__ void Fp4RegWF16GemmKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
@@ -1290,6 +1320,9 @@ __launch_bounds__(256) __global__ void Fp4RegWF16GemmKernel(
       __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
       for (int j = 0; j < kWaveTokTiles; ++j) {
+        if (kPartial && t_block + (j * 16) >= static_cast<int>(batch)) {
+          continue;
+        }
         const int t = (j * 16) + sub_lane;
         uint4 c[4];
 #pragma unroll
@@ -1411,7 +1444,8 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
     const __half* __restrict__ x, float* __restrict__ y, std::size_t batch,
     std::size_t m, std::size_t k, const float* __restrict__ conv_w,
     float* __restrict__ conv_out, std::uint32_t checkpoint_tokens = 0,
-    std::uint32_t checkpoint2_tokens = 0, std::uint32_t order = 0) {
+    std::uint32_t checkpoint2_tokens = 0, std::uint32_t order = 0,
+    std::uint32_t x_stride = 0) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   constexpr int kRowTiles = BM / 16;
@@ -1524,7 +1558,7 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
     const int idx = (p * 256) + tid;
     const int t = t_block + (idx / BK);
     b_ptr[p] = idx < kBUnits && t < static_cast<int>(batch)
-                   ? x + (static_cast<std::size_t>(t) * k)
+                   ? x + (static_cast<std::size_t>(t) * x_stride)
                    : nullptr;
   }
   std::uint32_t a_packed[kAPer][4];
@@ -1818,6 +1852,8 @@ __launch_bounds__(256) __global__ void Fp4SsmF16GemmKernel(
 }
 
 
+#include "src/core/rocm_fp4/fp4_lane_gemm.inc"
+
 // Batches from here on take the fused and row-grouped F16 shapes. Only the
 // launch order and the fusion change, so the text does not.
 constexpr std::size_t kF16WideRows = 128;
@@ -1863,6 +1899,8 @@ bool Fp4Int8Gemm(const void* w, const void* x_tiled, float* out,
   if (m == 0 || k == 0 || batch == 0 || k % 32 != 0 || !fast) {
     return false;  // FAST (type 101) only: one scale per block
   }
+  if (batch <= 95 && TryPackedShortRows(w, x_tiled, out, batch, m, k, true, stream))
+    return true;
   // Launch order: one token tile walks every row tile (GridTile).
   const std::uint32_t tg = order == kTokGroupDefault ? 1u : order;
   // The same tile plan as W8A8Gemm (the activation side is identical).
@@ -1922,17 +1960,18 @@ bool Fp4HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
 template<int BM, int BN, int BK, int WM, int WN>
 bool LaunchFp4DenseF16(const void* w, const __half* x, float* out,
                        std::size_t batch, std::size_t m, std::size_t k,
-                       bool fast, hipStream_t stream, std::uint32_t order) {
+                       bool fast, hipStream_t stream, std::uint32_t order,
+                       std::size_t x_stride) {
   const dim3 grid(static_cast<unsigned int>((batch + BN - 1) / BN),
                   static_cast<unsigned int>((m + BM - 1) / BM));
   if (fast) {
     hipLaunchKernelGGL((Fp4DenseF16GEMMKernel<BM, BN, BK, WM, WN, true>), grid,
                        dim3(kThreads), 0, stream, w, x, out, batch, m, k,
-                       order);
+                       order, static_cast<std::uint32_t>(x_stride));
   } else {
     hipLaunchKernelGGL((Fp4DenseF16GEMMKernel<BM, BN, BK, WM, WN, false>),
                        grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k,
-                       order);
+                       order, static_cast<std::uint32_t>(x_stride));
   }
   return true;
 }
@@ -1959,20 +1998,20 @@ constexpr int kDenseTileCount = 4;
 bool LaunchFp4DenseF16ByIndex(int tile, const void* w, const __half* x,
                               float* out, std::size_t batch, std::size_t m,
                               std::size_t k, bool fast, hipStream_t stream,
-                              std::uint32_t order) {
+                              std::uint32_t order, std::size_t x_stride) {
   switch (tile) {
     case 0:
       return LaunchFp4DenseF16<256, 128, 2, 8, 1>(w, x, out, batch, m, k, fast,
-                                                  stream, order);
+                                                  stream, order, x_stride);
     case 1:
       return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
-                                                  stream, order);
+                                                  stream, order, x_stride);
     case 2:
       return LaunchFp4DenseF16<64, 128, 2, 2, 4>(w, x, out, batch, m, k, fast,
-                                                 stream, order);
+                                                 stream, order, x_stride);
     case 3:
       return LaunchFp4DenseF16<128, 64, 4, 4, 2>(w, x, out, batch, m, k, fast,
-                                                 stream, order);
+                                                 stream, order, x_stride);
     default:
       return false;
   }
@@ -2550,7 +2589,7 @@ std::string HashDeviceOutput(const float* out, std::size_t elements,
 int DecideDenseTile(const void* w, const __half* x, float* out,
                     std::size_t batch, std::size_t m, std::size_t k, bool fast,
                     std::uint32_t order, int default_tile,
-                    hipStream_t stream) {
+                    hipStream_t stream, std::size_t x_stride) {
   DenseTileTuningState& state = DenseTileTuning();
   if (state.mode == DenseTileTuneMode::kOff) return default_tile;
   const std::tuple<std::size_t, std::size_t, int> key(m, k, fast ? 1 : 0);
@@ -2582,7 +2621,7 @@ int DecideDenseTile(const void* w, const __half* x, float* out,
   try {
     // The default tile's output is the bit-for-bit reference on this call.
     if (!LaunchFp4DenseF16ByIndex(default_tile, w, x, out, batch, m, k, fast,
-                                  stream, order)) {
+                                  stream, order, x_stride)) {
       return default_tile;
     }
     const std::string ref_digest =
@@ -2609,8 +2648,7 @@ int DecideDenseTile(const void* w, const __half* x, float* out,
     for (int tile = 0; tile < kDenseTileCount; ++tile) {
       if (tile == default_tile) continue;
       const std::size_t idx = static_cast<std::size_t>(tile);
-      if (!LaunchFp4DenseF16ByIndex(tile, w, x, out, batch, m, k, fast, stream,
-                                    order)) {
+      if (!LaunchFp4DenseF16ByIndex(tile, w, x, out, batch, m, k, fast, stream, order, x_stride)) {
         skipped[idx] = "launch";
         continue;
       }
@@ -2634,7 +2672,7 @@ int DecideDenseTile(const void* w, const __half* x, float* out,
         if (!eligible[idx]) continue;
         // Warm one launch, then time three launches on the caller's stream.
         if (!LaunchFp4DenseF16ByIndex(tile, w, x, out, batch, m, k, fast,
-                                      stream, order)) {
+                                      stream, order, x_stride)) {
           abort_tune = true;
           break;
         }
@@ -2651,7 +2689,7 @@ int DecideDenseTile(const void* w, const __half* x, float* out,
           for (int rep = 0; rep < 3; ++rep) {
             if (hipEventRecord(events[2 * rep], stream) != hipSuccess ||
                 !LaunchFp4DenseF16ByIndex(tile, w, x, out, batch, m, k, fast,
-                                          stream, order) ||
+                                          stream, order, x_stride) ||
                 hipEventRecord(events[2 * rep + 1], stream) != hipSuccess) {
               ok = false;
               break;
@@ -2757,21 +2795,55 @@ int DecideDenseTile(const void* w, const __half* x, float* out,
 }
 
 // Measured launch orders for the dense 6656-hidden shapes on the
-// register tile (every order returns the same bits); 1 elsewhere. The
-// output projection flips at 4096 rows: token-major below, row-major
-// at and above.
+// register tile (every order returns the same bits); 1 elsewhere. They
+// were timed as whole sets inside real prompt passes of 2048 and 4096
+// rows: what one projection leaves in the cache changes the time of the
+// next, so a sweep of a single projection picks other values.
 std::uint32_t RegWOrder(std::size_t batch, std::size_t m, std::size_t k,
                         std::uint32_t order) {
   if (order != kTokGroupDefault) {
     return order;
   }
-  if (m == 6656 && k == 4096) return batch >= 4096 ? 0x101u : 0u;
-  if (m == 19968 && k == 6656) return 8u;
-  if (m == 4096 && k == 6656) return 0x104u;
-  if (m == 6656 && k == 19968) return 0u;
+  if (m == 4096 && k == 6656) return 8u;
+  if (m == 19968 && k == 6656) return batch >= 2048 ? 6u : 8u;
+  if (m == 6656 && k == 19968) return 6u;
   return 1u;
 }
 }  // namespace
+
+// On unless the switch is set to "0". Read once.
+bool Fp4ShortRowsOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FP4_SHORT_ROWS");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+  }();
+  return on;
+}
+
+bool TryPackedShortRows(const void* w, const void* x, float* y, std::size_t n,
+                        std::size_t m, std::size_t k, bool fast, hipStream_t stream) {
+  return TryShortRows(Entry::kPacked, w, static_cast<const __half*>(x), y,
+                      n, m, k, fast, stream, k);
+}
+
+void PackedShortReference(const void* w, const void* x, float* y, std::size_t n,
+                          std::size_t m, std::size_t k, bool fast, hipStream_t stream) {
+  if (!fast) return W8A8ShortReference(w, x, y, n, m, k, stream);
+  const dim3 grid((n + 63) / 64, (m + 127) / 128);
+  hipLaunchKernelGGL((Fp4Int8GemmKernel<128, 64, 4, 4, 2, true>), grid,
+                     dim3(256), 0, stream, w, x, y, n, m, k);
+}
+
+std::vector<ShortRowsRule> Fp4ShortRowsRules() {
+  std::vector<ShortRowsRule> rules;
+  for (const auto& row : kShortRows)
+    rules.push_back(row.rule);
+  return rules;
+}
+
+bool Fp4DenseLaneGemmTakes(std::size_t batch, std::size_t m, std::size_t k) {
+  return batch > Fp4DenseShortTokens() && LaneGemmTakes(batch, m, k);
+}
 
 bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
                     std::size_t batch, std::size_t m, std::size_t k, bool fast,
@@ -2779,15 +2851,22 @@ bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
   if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
     return false;
   }
+  if (TryShortRows(Entry::kRegister, w, x, out, batch, m, k, fast, stream, k))
+    return true;
   const std::uint32_t tg = RegWOrder(batch, m, k, order);
   const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
                   static_cast<unsigned int>((m + 255) / 256));
-  if (fast) {
-    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<true>), grid, dim3(kThreads), 0,
-                       stream, w, x, out, batch, m, k, tg);
+  const auto launch = [&](auto kernel_fn) {
+    hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w, x, out,
+                       batch, m, k, tg, static_cast<const float*>(nullptr),
+                       static_cast<__half*>(nullptr));
+  };
+  if (PartialTokenTile(batch)) {
+    fast ? launch((Fp4RegWF16GemmKernel<true, false, true>))
+         : launch((Fp4RegWF16GemmKernel<false, false, true>));
   } else {
-    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<false>), grid, dim3(kThreads), 0,
-                       stream, w, x, out, batch, m, k, tg);
+    fast ? launch((Fp4RegWF16GemmKernel<true>))
+         : launch((Fp4RegWF16GemmKernel<false>));
   }
   return true;
 }
@@ -2800,17 +2879,23 @@ bool Fp4RegWUpSwiGLUGemm(const void* w, const __half* x, const float* gate,
       out == nullptr) {
     return false;
   }
+  if (TryShortRows(Entry::kSwiGlu, w, x, nullptr, batch, m, k, fast, stream, k,
+                   gate, out)) {
+    return true;
+  }
   const std::uint32_t tg = RegWOrder(batch, m, k, order);
   const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
                   static_cast<unsigned int>((m + 255) / 256));
-  if (fast) {
-    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<true, true>), grid,
-                       dim3(kThreads), 0, stream, w, x, nullptr, batch, m, k,
-                       tg, gate, out);
+  const auto launch = [&](auto kernel_fn) {
+    hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w, x,
+                       nullptr, batch, m, k, tg, gate, out);
+  };
+  if (PartialTokenTile(batch)) {
+    fast ? launch((Fp4RegWF16GemmKernel<true, true, true>))
+         : launch((Fp4RegWF16GemmKernel<false, true, true>));
   } else {
-    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<false, true>), grid,
-                       dim3(kThreads), 0, stream, w, x, nullptr, batch, m, k,
-                       tg, gate, out);
+    fast ? launch((Fp4RegWF16GemmKernel<true, true>))
+         : launch((Fp4RegWF16GemmKernel<false, true>));
   }
   return true;
 }
@@ -2824,28 +2909,45 @@ bool Fp4DenseF16GemmTile(int tile, const void* w, const __half* x, float* out,
   switch (tile) {
     case 0:
       return LaunchFp4DenseF16<256, 128, 2, 8, 1>(w, x, out, batch, m, k, fast,
-                                                  stream,
-                                                  1u);
+                                                  stream, 1u, k);
     case 1:
       return LaunchFp4DenseF16<256, 128, 1, 4, 2>(w, x, out, batch, m, k, fast,
-                                                  stream,
-                                                  1u);
+                                                  stream, 1u, k);
     case 2:
       return LaunchFp4DenseF16<64, 128, 2, 2, 4>(w, x, out, batch, m, k, fast,
-                                                 stream,
-                                                 1u);
+                                                 stream, 1u, k);
     case 3:
       return LaunchFp4DenseF16<128, 64, 4, 4, 2>(w, x, out, batch, m, k, fast,
-                                                 stream,
-                                                 1u);
+                                                 stream, 1u, k);
     default:
       return false;
   }
 }
 
+std::size_t Fp4DenseShortTokens() {
+  static const std::size_t tokens = [] {
+    const char* e = std::getenv("SUPERROC_FP4_DENSE_SHORT");
+    return e == nullptr ? std::size_t{128}
+                        : static_cast<std::size_t>(std::strtoul(e, nullptr, 10));
+  }();
+  return tokens;
+}
+
+// The measured launch order of the dense shapes: 1, where one token tile walks
+// every row tile, except for a hidden size of 5,376. There four token tiles
+// side by side share each weight tile and take 6 % less time from 512 tokens
+// on; two, three, six and the one-way walk are slower or equal. The narrower
+// models show no difference.
+static std::uint32_t DenseOrder(std::size_t batch, std::size_t m, std::size_t k) {
+  return batch >= 384 && (m == 5376 || k == 5376) ? 4U : 1U;
+}
+
 bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
                      std::size_t batch, std::size_t m, std::size_t k, bool fast,
-                     hipStream_t stream, std::uint32_t order) {
+                     hipStream_t stream, std::uint32_t order,
+                     std::size_t x_stride) {
+  if (x_stride == 0)
+    x_stride = k;
   static const bool kNarrowWide = [] {
     const char* e = std::getenv("SUPERROC_Q4_NARROW_WIDE");
     if (e != nullptr && std::strcmp(e, "1") == 0) {
@@ -2855,7 +2957,8 @@ bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
     }
     return false;
   }();
-  if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
+  if (m == 0 || k == 0 || batch == 0 || k % 32 != 0 || x_stride < k ||
+      x_stride % 8 != 0) {
     return false;
   }
   if (order == kTokGroupDefault) {
@@ -2874,39 +2977,71 @@ bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
       std::fflush(stdout);
       return static_cast<std::uint32_t>(v);
     }();
-    order = kEnvOrder != kTokGroupDefault
-                ? kEnvOrder
-                : 1u;  // one token tile walks every row tile (GridTile)
+    order = kEnvOrder != kTokGroupDefault ? kEnvOrder
+                                          : DenseOrder(batch, m, k);
+  }
+  if (batch <= Fp4DenseShortTokens()) {
+    if (TryShortRows(Entry::kDense, w, x, out, batch, m, k, fast, stream,
+                     x_stride))
+      return true;
+    return LaunchFp4DenseF16ByIndex(2, w, x, out, batch, m, k, fast, stream,
+                                    order, x_stride);
+  }
+  if (LaneGemmTakes(batch, m, k)) {
+    LaunchLaneGemm<LaneGemmOut::kDense>(w, x, out, nullptr, batch, m, k, fast,
+                                        stream, order, x_stride);
+    return true;
   }
   const int default_tile = DefaultDenseTile(kNarrowWide, batch, m, k);
   int tile = default_tile;
   if (batch >= 96) {
     tile = DecideDenseTile(w, x, out, batch, m, k, fast, order, default_tile,
-                           stream);
+                           stream, x_stride);
   }
   return LaunchFp4DenseF16ByIndex(tile, w, x, out, batch, m, k, fast, stream,
-                                  order);
+                                  order, x_stride);
 }
 
 
 
+bool Fp4DenseHalfGemm(const void* w, const __half* x, __half* out,
+                      std::size_t batch, std::size_t m, std::size_t k,
+                      bool fast, hipStream_t stream) {
+  if (!LaneGemmTakes(batch, m, k)) {
+    return false;
+  }
+  LaunchLaneGemm<LaneGemmOut::kHalf>(w, x, reinterpret_cast<float*>(out),
+                                     nullptr, batch, m, k, fast, stream, 1u,
+                                     k);
+  return true;
+}
+
 bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
                      std::size_t batch, std::size_t m, std::size_t k,
-                     bool fast, hipStream_t stream, std::uint32_t order) {
-  if (batch < 96 || !((m == 12288 && k == 2560) || (m == 8192 && k == 2048))) {
+                     bool fast, hipStream_t stream, std::uint32_t order,
+                     std::size_t x_stride) {
+  if (x_stride == 0)
+    x_stride = k;
+  if (batch < 96 || x_stride < k || x_stride % 8 != 0 ||
+      !((m == 12288 && k == 2560) || (m == 8192 && k == 2048))) {
     return false;
   }
   const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
                   static_cast<unsigned int>(m / 256));
   const std::uint32_t tg = order == kTokGroupDefault ? 1u : order;
+  if (LaneGemmTakes(batch, m, k)) {
+    LaunchLaneGemm<LaneGemmOut::kSplit>(w, x, q, gate, batch, m, k, fast,
+                                        stream, tg, x_stride);
+    return true;
+  }
   if (fast) {
     hipLaunchKernelGGL((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, true>), grid,
                        dim3(kThreads), 0, stream, w, x, q, gate, batch, m, k,
-                       tg);
+                       tg, static_cast<std::uint32_t>(x_stride));
   } else {
     hipLaunchKernelGGL((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, false>), grid,
                        dim3(kThreads), 0, stream, w, x, q, gate, batch, m, k,
-                       tg);
+                       tg, static_cast<std::uint32_t>(x_stride));
   }
   return true;
 }
@@ -2914,10 +3049,20 @@ bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
 bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
                         std::uint32_t n_tokens, std::uint32_t m,
                         std::uint32_t k, bool fast, hipStream_t stream,
-                        bool plain, std::uint32_t order) {
+                        bool plain, std::uint32_t order,
+                        std::uint32_t x_stride) {
+  if (x_stride == 0)
+    x_stride = k;
+  if (x_stride < k || x_stride % 8 != 0)
+    return false;
   if (out == nullptr || n_tokens == 0u || (n_tokens % 128u) != 0u ||
       (m % 256u) != 0u || (k % 256u) != 0u) {
     return false;
+  }
+  if (plain && LaneGemmTakes(n_tokens, m, k)) {
+    LaunchLaneGemm<LaneGemmOut::kDense>(w, x, out, nullptr, n_tokens, m, k,
+                                        fast, stream, order, x_stride);
+    return true;
   }
   const dim3 grid(n_tokens / 128u, m / 256u);
   // plain=false is the kernel's split q|gate store (the rows of one 512-row
@@ -2931,7 +3076,7 @@ bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
     hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w, x, out,
                        nullptr, static_cast<std::size_t>(n_tokens),
                        static_cast<std::size_t>(m), static_cast<std::size_t>(k),
-                       order);
+                       order, x_stride);
   };
   if (fast) {
     plain ? launch((Fp4SplitF16GemmKernel<256, 128, 2, 8, 1, true, true>))
@@ -2961,7 +3106,12 @@ bool Fp4SsmF16Gemm78(const void* packed78, const void* w0, const void* w1, const
                    std::uint32_t k, std::uint32_t channels,
                    std::uint32_t kernel, hipStream_t stream, bool fast_qkv,
                    bool fast_gate, std::uint32_t checkpoint_tokens,
-                   std::uint32_t checkpoint2_tokens, std::uint32_t order) {
+                   std::uint32_t checkpoint2_tokens, std::uint32_t order,
+                   std::uint32_t x_stride) {
+  if (x_stride == 0)
+    x_stride = k;
+  if (x_stride < k || x_stride % 8 != 0)
+    return false;
   const bool wide2560 = m == 16384 && k == 2560 && channels == 10240;
   const bool wide2048 = m == 12288 && k == 2048 && channels == 8192;
   if (n_tokens < kF16WideRows || (!wide2560 && !wide2048) ||
@@ -2982,7 +3132,13 @@ bool Fp4SsmF16Gemm78(const void* packed78, const void* w0, const void* w1, const
     hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w0, w1, x,
                        qkvz, std::size_t{n_tokens}, std::size_t{m},
                        std::size_t{k}, conv_w, convolved, checkpoint_tokens,
-                       checkpoint2_tokens, order);
+                       checkpoint2_tokens, order, x_stride);
+  };
+  const bool lane = LaneGemmTakes(n_tokens, m, k);
+  const auto launch_lane = [&](auto kernel_fn) {
+    hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w0, w1, x,
+                       qkvz, convolved, conv_w, n_tokens, m, k, channels,
+                       checkpoint_tokens, checkpoint2_tokens, order, x_stride);
   };
   if (wide2048) {
     if (fast_qkv || fast_gate) {
@@ -3079,11 +3235,19 @@ bool Fp4SsmF16Gemm78(const void* packed78, const void* w0, const void* w1, const
       }();
       (void)shown;
       launch(Fp4SsmF16GemmKernel<128, 128, 2, 4, 2, false, false, 8192, 8192>);
+    } else if (lane) {
+      launch_lane(Fp4LaneGemmKernel<LaneGemmOut::kConv, false, false>);
     } else {
       launch(Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 8192, 8192>);
     }
   } else if (!fast_gate) {
     return false;  // the 16384-row geometry keeps its type-101 gate
+  } else if (lane) {
+    if (fast_qkv) {
+      launch_lane(Fp4LaneGemmKernel<LaneGemmOut::kConv, true, true>);
+    } else {
+      launch_lane(Fp4LaneGemmKernel<LaneGemmOut::kConv, false, true>);
+    }
   } else {
     // SUPERROC_FN_SSM_REG=1: hold the weight tiles in registers, the same
     // staging the 12288-row projection uses. Off keeps the shared-memory
@@ -3166,6 +3330,15 @@ int Fp4F16PrefillMinWavesPerSimd(char* report, std::size_t report_bytes) {
       {"ssm-pf94-2", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 8192, 8192, false, true, false, true, 2>},
       {"ssm-pf94-3", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 8192, 8192, false, true, false, true, 3>},
       {"ssm-pf94-4", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 8192, 8192, true, true, false, true, 3>},
+      {"lane-dense-f", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kDense, false, false>},
+      {"lane-dense-t", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kDense, true, true>},
+      {"lane-half-f", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kHalf, false, false>},
+      {"lane-half-t", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kHalf, true, true>},
+      {"lane-split-f", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kSplit, false, false>},
+      {"lane-split-t", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kSplit, true, true>},
+      {"lane-conv-ff", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kConv, false, false>},
+      {"lane-conv-ft", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kConv, false, true>},
+      {"lane-conv-tt", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kConv, true, true>},
       {"ssm-boundary", (const void*)SsmConvBoundaryKernel},
       {"int8<64,128,4,2,4>", (const void*)Fp4Int8GemmKernel<64, 128, 4, 2, 4, true>},
       {"int8<64,128,4,2,4,hc>", (const void*)Fp4Int8GemmKernel<64, 128, 4, 2, 4, true, true>},

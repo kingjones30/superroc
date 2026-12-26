@@ -1,5 +1,6 @@
 #include "src/models/qwen/hip/mtp/kat_mtp_pmin.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -77,12 +78,23 @@ int main() {
          "nan falls back to 0");
   unsetenv("SUPERROC_MTP_PMIN");
 
-  // Unset: a dense block gates at its default, a MoE block does not gate.
+  // A chain drafted in one go is cut at its first unsure token, whatever
+  // follows it; without a gate it stays whole.
+  using superroc::hip::MtpConfidentPrefix;
+  const std::vector<float> chain{0.9F, 0.5F, 0.49F, 0.99F};
+  Expect(MtpConfidentPrefix(chain, 0.5F) == 2, "stops at the first unsure one");
+  Expect(MtpConfidentPrefix(chain, 0.95F) == 0, "an unsure start drafts none");
+  Expect(MtpConfidentPrefix(chain, 0.3F) == 4, "a sure chain stays whole");
+  Expect(MtpConfidentPrefix(chain, 0.0F) == 4, "no gate keeps everything");
+  Expect(MtpConfidentPrefix({}, 0.5F) == 0, "an empty chain");
+
+  // Unset: a dense and a MoE block each gate at their own default.
   using superroc::hip::MtpEffectivePMin;
   Expect(
       Near(MtpEffectivePMin(false), superroc::hip::kMtpDensePMinDefault, 0.0F),
       "dense default");
-  Expect(MtpEffectivePMin(true) == 0.0F, "MoE default is no gate");
+  Expect(Near(MtpEffectivePMin(true), superroc::hip::kMtpMoePMinDefault, 0.0F),
+         "and the MoE default on a MoE block");
   setenv("SUPERROC_MTP_PMIN", "0", 1);
   Expect(MtpEffectivePMin(false) == 0.0F, "0 turns the dense gate off");
   setenv("SUPERROC_MTP_PMIN", "0.7", 1);
@@ -90,6 +102,40 @@ int main() {
              Near(MtpEffectivePMin(true), 0.7F, 1e-6F),
          "a set value applies to both kinds");
   unsetenv("SUPERROC_MTP_PMIN");
+
+  // A mixture's own block drafts without being asked only with every matrix in
+  // Q8_0. One in another type would fail the load of a file that nobody asked
+  // to draft with.
+  using superroc::core::GgmlType;
+  using Block = superroc::models::QwenLayerWeights;
+  using superroc::hip::MoeMtpDraftsByDefault;
+  const float stored = 0.0F;
+  const superroc::models::QwenTensorRef q8{&stored, GgmlType::kQ8_0, 1};
+  Block whole;
+  whole.nextn_eh_proj = q8;
+  whole.attn_q = whole.attn_k = whole.attn_v = whole.attn_output = q8;
+  whole.ffn_gate_exps = whole.ffn_up_exps = whole.ffn_down_exps = q8;
+  Expect(MoeMtpDraftsByDefault(whole), "a block without shared experts");
+  whole.ffn_gate_shexp = whole.ffn_up_shexp = whole.ffn_down_shexp = q8;
+  Expect(MoeMtpDraftsByDefault(whole), "a block in Q8_0 drafts by default");
+  Expect(!MoeMtpDraftsByDefault({}), "an empty block does not");
+  constexpr std::array kMatrices{
+      &Block::nextn_eh_proj, &Block::attn_q,        &Block::attn_k,
+      &Block::attn_v,        &Block::attn_output,   &Block::ffn_gate_exps,
+      &Block::ffn_up_exps,   &Block::ffn_down_exps, &Block::ffn_gate_shexp,
+      &Block::ffn_up_shexp,  &Block::ffn_down_shexp};
+  for (const auto matrix : kMatrices) {
+    for (const auto type :
+         {GgmlType::kQ4_0_ROCMFP4_FAST, GgmlType::kQ4_K, GgmlType::kQ6_K,
+          GgmlType::kIQ4_XS, GgmlType::kBF16}) {
+      Block block = whole;
+      (block.*matrix).type = type;
+      Expect(!MoeMtpDraftsByDefault(block), "one matrix in another type");
+    }
+    Block block = whole;
+    block.*matrix = {};
+    Expect(!MoeMtpDraftsByDefault(block), "one matrix missing");
+  }
 
   if (fails != 0) {
     std::cerr << "KAT_MTP_PMIN FAIL " << fails << "\n";

@@ -23,6 +23,7 @@
 
 #include "src/models/inkling2/hip/inkling2_router_fused.hpp"
 #include "src/models/raon1/raon1_router_batch.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace {
 
@@ -235,12 +236,14 @@ bool Check(std::uint32_t rows, const Shape& s, std::uint32_t seed, bool bf16) {
   double max_abs_today = 0.0;
   for (std::size_t i = 0; i < nscores; ++i) {
     const double d64 = std::fabs(static_cast<double>(h_gemm[i]) - ref64[i]);
-    max_abs64 = std::max(max_abs64, d64);
+    // A NaN difference must fail the gate, not read as zero.
+    max_abs64 = std::max(max_abs64, superroc::test::OrInf(d64));
     const double d = static_cast<double>(h_gemm[i]) - ref64[i];
     num += d * d;
     den += ref64[i] * ref64[i];
-    max_abs_today = std::max(
-        max_abs_today, static_cast<double>(std::fabs(h_gemm[i] - h_today[i])));
+    max_abs_today =
+        std::max(max_abs_today, superroc::test::OrInf(static_cast<double>(
+                                    std::fabs(h_gemm[i] - h_today[i]))));
   }
   const double rel_l2 = std::sqrt(num) / std::sqrt(den);
 
@@ -254,8 +257,10 @@ bool Check(std::uint32_t rows, const Shape& s, std::uint32_t seed, bool bf16) {
     if (i_cpu[i] != i_g[i]) {
       ++id_diff_cpu;
     }
+    // A NaN difference must fail the gate, not read as zero.
     w_max_abs_cpu = std::max(
-        w_max_abs_cpu, static_cast<double>(std::fabs(w_cpu[i] - w_gh[i])));
+        w_max_abs_cpu, superroc::test::OrInf(
+                           static_cast<double>(std::fabs(w_cpu[i] - w_gh[i]))));
   }
 
   // GEMM+top-k vs mode 1: rows whose top-k SET or order changed.

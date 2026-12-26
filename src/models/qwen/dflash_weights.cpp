@@ -1,5 +1,7 @@
 #include "src/models/qwen/dflash_weights.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -8,10 +10,12 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "src/core/env.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
 
 namespace superroc::speculative {
 namespace {
@@ -65,6 +69,131 @@ void SetError(std::string* error_msg, std::string message) {
   // consumer reads tensors through the elementwise Get() conversion.
   return type == core::GgmlType::kF32 || type == core::GgmlType::kBF16 ||
          type == core::GgmlType::kF16;
+}
+
+[[nodiscard]] bool IsConvertibleWordType(core::GgmlType type) noexcept {
+  return type == core::GgmlType::kIQ4_NL || type == core::GgmlType::kIQ4_XS ||
+         type == core::GgmlType::kQ4_0 || type == core::GgmlType::kQ4_1 ||
+         type == core::GgmlType::kQ5_0;
+}
+
+// Decodes one word-table row of a convertible type. Returns false for an
+// unknown type (the caller refuses it as unsupported).
+void DequantizeWordRow(core::GgmlType type, const void* src, float* dst,
+                       std::size_t hidden) {
+  switch (type) {
+    case core::GgmlType::kIQ4_NL:
+      quant::DequantizeIQ4_NL(src, dst, hidden);
+      return;
+    case core::GgmlType::kIQ4_XS:
+      quant::DequantizeIQ4_XS(src, dst, hidden);
+      return;
+    case core::GgmlType::kQ4_0:
+      quant::DequantizeQ4_0(src, dst, hidden);
+      return;
+    case core::GgmlType::kQ4_1:
+      quant::DequantizeQ4_1(src, dst, hidden);
+      return;
+    case core::GgmlType::kQ5_0:
+      quant::DequantizeQ5_0(src, dst, hidden);
+      return;
+    default:
+      return;
+  }
+}
+
+// Converts a shared target word table to Q8_0 in an owned buffer. Drafts
+// only affect speed, so no exact match is needed.
+[[nodiscard]] bool ConvertWordTableToQ8_0(
+    const models::QwenTensorRef& source, std::size_t hidden,
+    std::shared_ptr<std::vector<std::uint8_t>>* storage,
+    models::QwenTensorRef* destination, std::string* error_msg,
+    std::string_view name) {
+  const std::size_t elements = source.num_elements;
+  if (hidden == 0 || elements == 0 || elements % hidden != 0) {
+    SetError(error_msg, "Target tensor '" + std::string(name) +
+                            "' has unsupported type " +
+                            std::string(core::ToString(source.type)));
+    return false;
+  }
+  const std::size_t rows = elements / hidden;
+  const std::size_t block_elements = quant::QuantizedBlockElements(source.type);
+  if (block_elements == 0 || hidden % block_elements != 0) {
+    SetError(error_msg, "Target tensor '" + std::string(name) +
+                            "' has unsupported type " +
+                            std::string(core::ToString(source.type)));
+    return false;
+  }
+  const std::size_t src_row_bytes =
+      quant::QuantizedRowBytes(source.type, hidden);
+  const std::size_t dst_row_bytes =
+      quant::QuantizedRowBytes(core::GgmlType::kQ8_0, hidden);
+  if (src_row_bytes == 0 || dst_row_bytes == 0) {
+    SetError(error_msg, "Target tensor '" + std::string(name) +
+                            "' has unsupported type " +
+                            std::string(core::ToString(source.type)));
+    return false;
+  }
+  auto buffer =
+      std::make_shared<std::vector<std::uint8_t>>(rows * dst_row_bytes);
+  const auto* src_base = static_cast<const std::uint8_t*>(source.data);
+  auto* dst_base = buffer->data();
+  std::size_t worker_count =
+      std::min<std::size_t>(8, std::max<std::size_t>(1, rows));
+  if (const unsigned hardware = std::thread::hardware_concurrency();
+      hardware != 0) {
+    worker_count = std::min(worker_count, static_cast<std::size_t>(hardware));
+  }
+  if (worker_count > 1) {
+    std::atomic<std::size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> threads;
+    threads.reserve(worker_count - 1);
+    const auto worker = [&] {
+      std::vector<float> row(hidden);
+      while (true) {
+        if (failed.load(std::memory_order_relaxed)) {
+          return;
+        }
+        const std::size_t row_idx =
+            next.fetch_add(1, std::memory_order_relaxed);
+        if (row_idx >= rows) {
+          return;
+        }
+        DequantizeWordRow(source.type, src_base + row_idx * src_row_bytes,
+                          row.data(), hidden);
+        quant::QuantizeQ8_0(row.data(), dst_base + row_idx * dst_row_bytes,
+                            hidden);
+      }
+    };
+    for (std::size_t i = 1; i < worker_count; ++i) {
+      threads.emplace_back(worker);
+    }
+    worker();
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    if (failed.load()) {
+      SetError(error_msg, "Target tensor '" + std::string(name) +
+                              "' has unsupported type " +
+                              std::string(core::ToString(source.type)));
+      return false;
+    }
+  } else {
+    std::vector<float> row(hidden);
+    for (std::size_t row_idx = 0; row_idx < rows; ++row_idx) {
+      DequantizeWordRow(source.type, src_base + row_idx * src_row_bytes,
+                        row.data(), hidden);
+      quant::QuantizeQ8_0(row.data(), dst_base + row_idx * dst_row_bytes,
+                          hidden);
+    }
+  }
+  *storage = std::move(buffer);
+  *destination = {.data = (*storage)->data(),
+                  .type = core::GgmlType::kQ8_0,
+                  .num_elements = elements,
+                  .available_bytes = (*storage)->size()};
+  return true;
 }
 
 [[nodiscard]] bool BindRequiredTensor(const core::GgufReader& reader,
@@ -159,7 +288,9 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
     const core::GgufReader& reader, std::string* error_msg,
     bool allow_qwen4_causal) {
   const auto architecture = reader.GetMetadataString("general.architecture");
-  if (!architecture.has_value() || *architecture != "dflash") {
+  const bool is_stock =
+      architecture.has_value() && *architecture == "qwen3_dflash2";
+  if (!architecture.has_value() || (*architecture != "dflash" && !is_stock)) {
     SetError(error_msg, "DFlash-2 GGUF requires general.architecture='dflash'");
     return std::nullopt;
   }
@@ -167,21 +298,26 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   core::ModelConfig config;
   config.architecture = "dflash";
   const std::string prefix = "dflash.";
+  // Stock Qwen4 files carry our tensor names but split keys: the trunk
+  // under qwen3.* and the diffusion topology under dflash2.*.
+  const std::string trunk_prefix = is_stock ? "qwen3." : "dflash.";
+  const std::string topo_prefix = is_stock ? "dflash2." : "dflash.";
 
   const auto hidden_size =
-      RequiredUint32(reader, prefix + "embedding_length", error_msg);
+      RequiredUint32(reader, trunk_prefix + "embedding_length", error_msg);
   const auto intermediate_size =
-      RequiredUint32(reader, prefix + "feed_forward_length", error_msg);
+      RequiredUint32(reader, trunk_prefix + "feed_forward_length", error_msg);
   const auto num_attention_heads =
-      RequiredUint32(reader, prefix + "attention.head_count", error_msg);
-  const auto num_key_value_heads =
-      RequiredUint32(reader, prefix + "attention.head_count_kv", error_msg);
+      RequiredUint32(reader, trunk_prefix + "attention.head_count", error_msg);
+  const auto num_key_value_heads = RequiredUint32(
+      reader, trunk_prefix + "attention.head_count_kv", error_msg);
   const auto head_dim =
-      RequiredUint32(reader, prefix + "attention.key_length", error_msg);
-  auto rotary_dim = reader.GetMetadataUint32(prefix + "rope.dimension_count");
+      RequiredUint32(reader, trunk_prefix + "attention.key_length", error_msg);
+  auto rotary_dim =
+      reader.GetMetadataUint32(trunk_prefix + "rope.dimension_count");
   if (!rotary_dim.has_value()) {
-    const auto sections =
-        GetNonnegativeIntegerArray(reader, prefix + "rope.dimension_sections");
+    const auto sections = GetNonnegativeIntegerArray(
+        reader, trunk_prefix + "rope.dimension_sections");
     if (sections.has_value()) {
       const auto& values = *sections;
       if (values.size() == 4 && values[0] > 0 && values[1] == 0 &&
@@ -196,11 +332,24 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   if (!rotary_dim.has_value() && head_dim.has_value()) {
     rotary_dim = head_dim;
   }
-  const auto context_length =
-      RequiredUint32(reader, prefix + "context_length", error_msg);
+  std::optional<std::uint32_t> context_length;
+  if (is_stock) {
+    context_length = reader.GetMetadataUint32(trunk_prefix + "context_length");
+    if (!context_length.has_value()) {
+      context_length = reader.GetMetadataUint32(prefix + "context_length");
+    }
+    if (!context_length.has_value()) {
+      // Stock files carry no context length; the Agent twin uses 1 Mi tokens.
+      context_length = 1048576;
+    }
+  } else {
+    context_length =
+        RequiredUint32(reader, prefix + "context_length", error_msg);
+  }
   const auto num_layers =
-      RequiredUint32(reader, prefix + "block_count", error_msg);
-  const auto rope_theta = reader.GetMetadataFloat32(prefix + "rope.freq_base");
+      RequiredUint32(reader, trunk_prefix + "block_count", error_msg);
+  const auto rope_theta =
+      reader.GetMetadataFloat32(trunk_prefix + "rope.freq_base");
   if (!hidden_size || !intermediate_size || !num_attention_heads ||
       !num_key_value_heads || !head_dim || !rotary_dim || !context_length ||
       !num_layers || !rope_theta) {
@@ -221,7 +370,7 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   // Qwen file's 1e-6 matches the executor's former hardcoded value, so
   // existing drafters are unchanged). Absent key keeps the 1e-6 default.
   if (const auto eps = reader.GetMetadataFloat32(
-          prefix + "attention.layer_norm_rms_epsilon");
+          trunk_prefix + "attention.layer_norm_rms_epsilon");
       eps.has_value() && *eps > 0.0F) {
     config.norm_eps_pre = *eps;
   }
@@ -252,19 +401,31 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   auto& df_cfg = weights.dflash_config;
 
   const auto block_size =
-      RequiredUint32(reader, prefix + "block_size", error_msg);
+      RequiredUint32(reader, topo_prefix + "block_size", error_msg);
   const auto conv_kernel_size =
-      reader.GetMetadataUint32(prefix + "conv_kernel_size");
+      reader.GetMetadataUint32(topo_prefix + "conv_kernel_size");
   const auto conv_group_size =
-      reader.GetMetadataUint32(prefix + "conv_group_size");
-  const auto selector_rank = reader.GetMetadataUint32(prefix + "selector_rank");
+      reader.GetMetadataUint32(topo_prefix + "conv_group_size");
+  const auto selector_rank =
+      reader.GetMetadataUint32(topo_prefix + "selector_rank");
   const auto selector_top_k =
-      reader.GetMetadataUint32(prefix + "selector_top_k");
+      reader.GetMetadataUint32(topo_prefix + "selector_top_k");
   const auto sliding_window =
-      reader.GetMetadataUint32(prefix + "attention.sliding_window");
-  const auto mask_token_id =
-      RequiredUint32(reader, "tokenizer.ggml.mask_token_id", error_msg);
-  auto is_causal = reader.GetMetadataBool(prefix + "attention.causal");
+      reader.GetMetadataUint32(trunk_prefix + "attention.sliding_window");
+  std::optional<std::uint32_t> mask_token_id;
+  if (is_stock) {
+    mask_token_id =
+        RequiredUint32(reader, topo_prefix + "mask_token_id", error_msg);
+  } else {
+    mask_token_id =
+        RequiredUint32(reader, "tokenizer.ggml.mask_token_id", error_msg);
+  }
+  std::optional<bool> is_causal;
+  if (is_stock) {
+    is_causal = reader.GetMetadataBool(topo_prefix + "is_causal");
+  } else {
+    is_causal = reader.GetMetadataBool(prefix + "attention.causal");
+  }
   // A selector file without the key is a diffusion drafter whose converter
   // wrote no topology flag (the oneiron DFlash-2 files): the non-causal
   // default is the architecture's only shape, and a file that says true
@@ -384,8 +545,16 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   if (df_cfg.has_selector) {
     const auto softcap =
         reader.GetMetadataFloat32(prefix + "final_logit_softcapping");
-    const auto after_correction =
+    auto after_correction =
         reader.GetMetadataBool(prefix + "selector_softcap_after_correction");
+    // The same statement as a word, written by another converter. A word that
+    // is not known counts as a cap in another place: recorded, not applied.
+    if (!after_correction.has_value()) {
+      if (const auto mode =
+              reader.GetMetadataString(prefix + "selector_softcap_mode")) {
+        after_correction = *mode == "after_correction";
+      }
+    }
     if (softcap.has_value() && after_correction.has_value()) {
       if (!std::isfinite(*softcap) || *softcap < 0.0F) {
         SetError(error_msg,
@@ -402,71 +571,96 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   // N - 1 so capture reads that layer's output. A list containing 0 is already
   // capture ids (0 is the embedding row) and is kept as stored. Sidecars
   // without a selector keep the stored ids unless SUPERROC_DSPARK_TAP_MINUS1=1.
+  // Stock qwen3_dflash2 files name no target layers: with five taps the
+  // published taps [19,23,27,31,35] (already zero-based block outputs, as the
+  // Agent twin's stored [20,24,28,32,36] normalizes to) are used.
   const auto encoded_target_layers =
       GetNonnegativeIntegerArray(reader, prefix + "target_layers");
-  if (!encoded_target_layers.has_value()) {
-    SetError(error_msg,
-             "DFlash-2 GGUF is missing required integer array "
-             "'dflash.target_layers'");
-    return std::nullopt;
-  }
-  if (encoded_target_layers->empty()) {
-    SetError(error_msg, "DFlash-2 target layer list must not be empty");
-    return std::nullopt;
-  }
-  df_cfg.target_layer_ids.reserve(encoded_target_layers->size());
-  df_cfg.stored_target_layer_ids.reserve(encoded_target_layers->size());
-  bool keep_capture_ids = false;
-  if (df_cfg.has_selector) {
-    for (const std::uint64_t encoded_layer : *encoded_target_layers) {
-      if (encoded_layer == 0) {
-        keep_capture_ids = true;
-        break;
+  if (!encoded_target_layers.has_value() && is_stock) {
+    const auto* fc_tensor = reader.FindTensor("fc.weight");
+    bool five_taps = false;
+    if (fc_tensor != nullptr && config.hidden_size != 0) {
+      const std::uint64_t elements = fc_tensor->ElementCount();
+      const std::uint64_t hidden = config.hidden_size;
+      if (elements == hidden * hidden * 5ULL) {
+        five_taps = true;
       }
     }
-  }
-  for (const std::uint64_t encoded_layer : *encoded_target_layers) {
-    if (!std::in_range<std::uint32_t>(encoded_layer)) {
-      SetError(error_msg, "DFlash-2 target layer indices are out of range");
+    if (!five_taps) {
+      SetError(error_msg, "drafter file names no target layers");
       return std::nullopt;
     }
-    df_cfg.stored_target_layer_ids.push_back(
-        static_cast<std::uint32_t>(encoded_layer));
-    std::uint32_t normalized = 0;
-    if (df_cfg.has_selector && !keep_capture_ids) {
-      if (encoded_layer == 0 ||
-          !std::in_range<std::uint32_t>(encoded_layer - 1U)) {
-        SetError(error_msg,
-                 "DFlash-2 target layer indices must use positive GGUF "
-                 "layer-input numbering");
-        return std::nullopt;
+    df_cfg.stored_target_layer_ids = {20, 24, 28, 32, 36};
+    df_cfg.target_layer_ids = {19, 23, 27, 31, 35};
+  } else {
+    if (!encoded_target_layers.has_value()) {
+      SetError(error_msg,
+               "DFlash-2 GGUF is missing required integer array "
+               "'dflash.target_layers'");
+      return std::nullopt;
+    }
+    if (encoded_target_layers->empty()) {
+      SetError(error_msg, "DFlash-2 target layer list must not be empty");
+      return std::nullopt;
+    }
+    df_cfg.target_layer_ids.reserve(encoded_target_layers->size());
+    df_cfg.stored_target_layer_ids.reserve(encoded_target_layers->size());
+    bool keep_capture_ids = false;
+    if (df_cfg.has_selector) {
+      for (const std::uint64_t encoded_layer : *encoded_target_layers) {
+        if (encoded_layer == 0) {
+          keep_capture_ids = true;
+          break;
+        }
       }
-      normalized = static_cast<std::uint32_t>(encoded_layer - 1U);
-    } else if (!df_cfg.has_selector &&
-               DsparkEnvOn("SUPERROC_DSPARK_TAP_MINUS1")) {
-      if (encoded_layer == 0 ||
-          !std::in_range<std::uint32_t>(encoded_layer - 1U)) {
-        SetError(error_msg,
-                 "DSpark target layer indices must use positive GGUF "
-                 "layer-input numbering");
-        return std::nullopt;
-      }
-      normalized = static_cast<std::uint32_t>(encoded_layer - 1U);
-    } else {
+    }
+    for (const std::uint64_t encoded_layer : *encoded_target_layers) {
       if (!std::in_range<std::uint32_t>(encoded_layer)) {
         SetError(error_msg, "DFlash-2 target layer indices are out of range");
         return std::nullopt;
       }
-      normalized = static_cast<std::uint32_t>(encoded_layer);
+      df_cfg.stored_target_layer_ids.push_back(
+          static_cast<std::uint32_t>(encoded_layer));
+      std::uint32_t normalized = 0;
+      if (df_cfg.has_selector && !keep_capture_ids) {
+        if (encoded_layer == 0 ||
+            !std::in_range<std::uint32_t>(encoded_layer - 1U)) {
+          SetError(error_msg,
+                   "DFlash-2 target layer indices must use positive GGUF "
+                   "layer-input numbering");
+          return std::nullopt;
+        }
+        normalized = static_cast<std::uint32_t>(encoded_layer - 1U);
+      } else if (!df_cfg.has_selector &&
+                 DsparkEnvOn("SUPERROC_DSPARK_TAP_MINUS1")) {
+        if (encoded_layer == 0 ||
+            !std::in_range<std::uint32_t>(encoded_layer - 1U)) {
+          SetError(error_msg,
+                   "DSpark target layer indices must use positive GGUF "
+                   "layer-input numbering");
+          return std::nullopt;
+        }
+        normalized = static_cast<std::uint32_t>(encoded_layer - 1U);
+      } else {
+        if (!std::in_range<std::uint32_t>(encoded_layer)) {
+          SetError(error_msg, "DFlash-2 target layer indices are out of range");
+          return std::nullopt;
+        }
+        normalized = static_cast<std::uint32_t>(encoded_layer);
+      }
+      if (!df_cfg.target_layer_ids.empty() &&
+          normalized <= df_cfg.target_layer_ids.back()) {
+        SetError(error_msg,
+                 "DFlash-2 target layer indices must be strictly increasing");
+        return std::nullopt;
+      }
+      df_cfg.target_layer_ids.push_back(normalized);
     }
-    if (!df_cfg.target_layer_ids.empty() &&
-        normalized <= df_cfg.target_layer_ids.back()) {
-      SetError(error_msg,
-               "DFlash-2 target layer indices must be strictly increasing");
-      return std::nullopt;
-    }
-    df_cfg.target_layer_ids.push_back(normalized);
   }
+  df_cfg.raw_token_rows =
+      df_cfg.sample_from_anchor ||
+      std::ranges::find(df_cfg.stored_target_layer_ids, 0U) !=
+          df_cfg.stored_target_layer_ids.end();
   if (!df_cfg.has_selector) {
     std::fprintf(stderr, "dspark loader tap_minus1=%d window=%u taps=",
                  static_cast<int>(DsparkEnvOn("SUPERROC_DSPARK_TAP_MINUS1")),
@@ -695,7 +889,8 @@ bool QwenDFlashWeights::BindSharedTargetTensors(const core::GgufReader& target,
   }
   const std::size_t expected = hidden * vocab;
   const auto bind = [&](std::string_view name,
-                        models::QwenTensorRef& destination) {
+                        models::QwenTensorRef& destination,
+                        std::shared_ptr<std::vector<std::uint8_t>>* storage) {
     destination = TensorRef(target, name);
     if (destination.empty()) {
       SetError(error_msg, "Target GGUF is missing required tensor '" +
@@ -713,6 +908,15 @@ bool QwenDFlashWeights::BindSharedTargetTensors(const core::GgufReader& target,
         !(name == "token_embd.weight" &&
           destination.type == core::GgmlType::kQ5_K &&
           target.GetMetadataString("general.architecture") == "qwen4exp")) {
+      if (IsConvertibleWordType(destination.type)) {
+        models::QwenTensorRef converted;
+        if (!ConvertWordTableToQ8_0(destination, hidden, storage, &converted,
+                                    error_msg, name)) {
+          return false;
+        }
+        destination = converted;
+        return true;
+      }
       SetError(error_msg, "Target tensor '" + std::string(name) +
                               "' has unsupported type " +
                               std::string(core::ToString(destination.type)));
@@ -723,11 +927,16 @@ bool QwenDFlashWeights::BindSharedTargetTensors(const core::GgufReader& target,
                               "' exceeds its mapped GGUF storage");
       return false;
     }
+    if (storage != nullptr) {
+      *storage = nullptr;
+    }
     return true;
   };
-  if (!bind("token_embd.weight", token_embedding)) {
+  if (!bind("token_embd.weight", token_embedding, &shared_target_token_q8_0)) {
     token_embedding = {};
     output = {};
+    shared_target_token_q8_0 = nullptr;
+    shared_target_output_q8_0 = nullptr;
     return false;
   }
   if (TensorRef(target, "output.weight").empty()) {
@@ -736,11 +945,14 @@ bool QwenDFlashWeights::BindSharedTargetTensors(const core::GgufReader& target,
     // refs point at it and the shared-target checks above keep holding
     // (same element count, supported type, mapped storage).
     output = token_embedding;
+    shared_target_output_q8_0 = shared_target_token_q8_0;
     return true;
   }
-  if (!bind("output.weight", output)) {
+  if (!bind("output.weight", output, &shared_target_output_q8_0)) {
     token_embedding = {};
     output = {};
+    shared_target_token_q8_0 = nullptr;
+    shared_target_output_q8_0 = nullptr;
     return false;
   }
   return true;
@@ -767,8 +979,6 @@ bool QwenDFlashWeights::BindInklingTarget(const core::ModelConfig& target,
         "an Inkling 2 DFlash-2 drafter must cap its selector after the "
         "correction");
   }
-  // token_embd_norm.weight is optional. Present: every block row is
-  // RMS-normalized with it. Absent: the block uses the raw token table.
   if (config.hidden_size != target.hidden_size ||
       df_cfg.target_hidden_size != target.hidden_size) {
     return fail(
@@ -800,6 +1010,25 @@ bool QwenDFlashWeights::BindInklingTarget(const core::ModelConfig& target,
         "final-norm row");
   }
   df_cfg.target_layer_ids = df_cfg.stored_target_layer_ids;
+  // The target normalizes its token rows, so a drafter trained on them needs
+  // the same norm on every block row. Raw rows make such a drafter propose
+  // nothing useful, and a norm it was not trained with does the same to a
+  // drafter of the raw table.
+  embedding_norm_from_target = embedding_norm.empty() && !df_cfg.raw_token_rows;
+  // The rule for a file without a copy rests on the few files seen so far, so
+  // it can be overruled for one that breaks it.
+  if (const char* rows = ::superroc::core::GetEnv("SUPERROC_DFLASH_TOKEN_ROWS");
+      rows != nullptr && *rows != '\0') {
+    const std::string_view wanted{rows};
+    if (wanted != "raw" && wanted != "target") {
+      return fail(
+          "SUPERROC_DFLASH_TOKEN_ROWS must be raw (the rows of the token "
+          "table) or target (normalized with the target's norm)");
+    }
+    embedding_norm = {};
+    embedding_norm_from_target = wanted == "target";
+    token_rows_by_switch = true;
+  }
   return true;
 }
 

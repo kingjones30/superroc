@@ -67,15 +67,20 @@ bool RouterToFp16(const float* src, __half* dst, std::size_t count,
 ///   bias      [512]             expert bias
 ///   ids       [10]              selected expert ids
 ///   weights   [10]              normalized weights
+/// floor and leave_out work as in MoeRouter: unset or 0 keeps every byte as
+/// today.
 /// Returns false, launching nothing, on an unusable argument or launch error.
 bool MoeRouterDecode(const float* sc, const float* gate_inp,
                      const __half* gate_fp16, const float* bias,
-                     std::int32_t* ids, float* weights, hipStream_t stream);
+                     std::int32_t* ids, float* weights, hipStream_t stream,
+                     float floor = 0.0f, bool leave_out = false);
 
-/// scores has 2 * kMoeExperts floats per input row.
+/// scores has 2 * kMoeExperts floats per input row. floor and leave_out work
+/// as in MoeRouter: unset or 0 keeps every byte as today.
 bool MoeRouterVerify(const float* sc, const float* gate_inp,
                      const __half* gate_fp16, const float* bias,
                      std::int32_t* ids, float* weights, float* scores,
-                     unsigned rows, hipStream_t stream);
+                     unsigned rows, hipStream_t stream, float floor = 0.0f,
+                     bool leave_out = false);
 
 }  // namespace superroc::models::nemochonk::rocm

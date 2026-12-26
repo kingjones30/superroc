@@ -40,11 +40,17 @@ Comparable runs use the same:
 - Model revision, artifact, quantization, and KV representation.
 - Prompt tokens, generated-token count, batch, depth, and concurrency.
 - GPU route and dispatch configuration.
-- Driver, firmware, ROCm, power mode, and memory configuration.
+- Driver, firmware, ROCm, power mode, power profile, and memory configuration.
+  The power profile (`performance`, `balanced`, ...) limits what the processor
+  may draw. `superroc diagnose`, the header of `superroc bench` and the server's
+  start line `event=power_profile` name it, or say `unknown` on a machine without
+  the setting. SuperROC only reads it; on many desktops
+  `powerprofilesctl set performance` changes it.
 - Warmup policy and repetition count.
 - Engine switches: the family's built-in switches and recipe tier
   (`--recipe`, or `SUPERROC_RECIPE` for `bench`, `prompt` and `chat`, which
-  apply the exact switches by default). `GET /props` reports what a running
+  apply the exact switches by default, and the tuned ones to a model file that
+  passed with them). `GET /props` reports what a running
   server applied under `recipe.family`. Use `SUPERROC_RECIPE=off` for the
   baseline of a switch A/B; see [Model recipes](recipes.md).
 
@@ -154,6 +160,23 @@ MODEL=models/<model>/<artifact>.gguf
 Keep current per-model results and matching third-party commands in that
 model's benchmark README.
 
+### Compare two builds
+
+To compare builds or settings, do not run one after the other. The first run
+after a pause is too fast (by about 1.4 % at 8,192 prompt tokens on a Ryzen AI
+Max+ 395), and the machine gets slower while it warms up. This tool runs the
+arms in a mirrored order and takes both effects out:
+
+```sh
+python3 tools/bench/compare_builds.py \
+  --arm "old=./old/superroc" --arm "new=./new/superroc" \
+  --arm "new-x=./new/superroc SUPERROC_X=1" \
+  -- bench -m MODEL.gguf -p 2048,8192 -n 1 -r 3
+```
+
+Differences below 0.4 % for prompts and 1 % for generation do not count. The
+top of the file explains the rule.
+
 ### Canonical serving benchmark
 
 Build and start the release server with enough resident sessions for the
@@ -247,14 +270,28 @@ python3 tools/ci/check-kernel-resources.py result/bin/superroc \
 
 To compare two builds, for example two compilers, use `--compare`. It lists
 each kernel that has more scratch, more spilled VGPRs or less VGPR occupancy
-than in the base build:
+than in the base build, and each new kernel that uses scratch:
 
 ```sh
 python3 tools/ci/check-kernel-resources.py new/bin/superroc --compare old/bin/superroc
 ```
 
-Change the baseline only after you decide that a new allowance is correct.
-Use `--write-baseline` and record the reason with `--note`.
+With `--baseline tools/ci/kernel-resources.json`, `--compare` fails only for
+scratch that neither the base build nor the baseline allows.
+
+Change the baseline only after you decide that a new allowance is correct. A
+spill is acceptable when the kernel was measured with it. Record the reason,
+one group of kernels at a time:
+
+```sh
+python3 tools/ci/check-kernel-resources.py result/bin/superroc \
+  --write-baseline tools/ci/kernel-resources.json \
+  --only MyKernel --note "MyKernel, 4 rows; spill 12; faster than 2 rows with it"
+```
+
+Without `--only`, the tool also drops the kernels that are gone and lowers the
+allowances that are too large. When two compilers or build types are in use,
+give the second build with `--also`: each allowance is then the larger one.
 
 ### HIP allocation diagnostic
 

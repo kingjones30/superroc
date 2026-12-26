@@ -4,11 +4,52 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
+#include "src/core/gguf_reader.hpp"
+#include "src/models/qwen/hip/ops/gemm.hpp"
+
 namespace superroc::hip {
+
+// The dense weights of one block of the prompt pass (a short convolution, an
+// attention or a feed-forward layer) read the same activation rows, and F16
+// and BF16 rows share one buffer. So a block runs on F16 rows only when the
+// F16 kernels can run all of its weights; else all of them read BF16 rows.
+// A block whose weights the F16 kernels cannot run reads 8-bit rows when the
+// kernels for those can run all of its weights.
+struct Lfm2DenseWeight {
+  core::GgmlType type;
+  std::size_t columns;
+};
+// Q8_0 weights stay on BF16 rows: on a published Q8_0 file 8-bit rows raised
+// the perplexity on seven of eight texts, by 0.2 % on average and up to 0.6 %.
+[[nodiscard]] constexpr bool Lfm2TakesQ8Rows(core::GgmlType type) noexcept {
+  return detail::IsNativeWmmaQuant(type);
+}
+struct Lfm2DenseBlock {
+  std::size_t weights{0};
+  std::size_t half{0};  // weights that the F16 kernels can run
+  std::size_t q8{0};    // weights that the kernels for 8-bit rows can run
+
+  Lfm2DenseBlock() = default;
+  Lfm2DenseBlock(std::initializer_list<Lfm2DenseWeight> block)
+      : weights(block.size()) {
+    for (const Lfm2DenseWeight& w : block) {
+      const bool fp4 = w.type == core::GgmlType::kQ4_0_ROCMFP4 ||
+                       w.type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+      half += fp4 && w.columns != 0 && w.columns % 32 == 0 ? 1U : 0U;
+      q8 += Lfm2TakesQ8Rows(w.type) ? 1U : 0U;
+    }
+  }
+  [[nodiscard]] bool OnHalfRows() const {
+    return weights != 0 && half == weights;
+  }
+  [[nodiscard]] bool OnQ8Rows() const { return weights != 0 && q8 == weights; }
+  [[nodiscard]] bool Mixed() const { return half != 0 && half != weights; }
+};
 
 // LFM2: host launch result. `error` is a static string when ok is false.
 struct Lfm2LaunchStatus {
@@ -54,7 +95,8 @@ Lfm2LaunchStatus LaunchLfm2ShortConvCheckpoint(
     hipStream_t stream);
 
 // LFM2: MoE router, one token. gate_inp = F32 [n_expert][k]
-// (row e at gate_inp + e*k), bias = F32 [n_expert].
+// (row e at gate_inp + e*k), bias = F32 [n_expert] or null for unbiased
+// routing (a stock flint file may omit exp_probs_b.bias).
 // logits[e] = dot(gate_inp row e, x); p[e] = 1/(1+exp(-logits[e]));
 // sel[e] = p[e] + bias[e];
 // ids = the n_used experts with the largest sel, in descending sel order
@@ -111,6 +153,12 @@ Lfm2LaunchStatus LaunchLfm2BatchedWriteKvF16(
     std::uint32_t batch, std::uint32_t max_ctx, std::uint32_t kv,
     hipStream_t stream);
 
+// LFM2: silu(gate) * up of `count` elements (a multiple of 4) as F16 rows:
+// the bits of LaunchBatchedSwiGLUActivation followed by a cast to F16.
+Lfm2LaunchStatus LaunchLfm2SwigluHalf(const float* gate, const float* up,
+                                      void* out, std::size_t count,
+                                      hipStream_t stream);
+
 // LFM2: WMMA causal prefill for the 1.2B shape (32 query heads, 8 KV heads,
 // head_dim 64) over the fp16 token-major planes. Same contract as
 // LaunchLfm2PrefillAttentionF16; fp32 accumulation, exact 1/sqrt(64) Q scale.
@@ -118,6 +166,29 @@ Lfm2LaunchStatus LaunchLfm2WmmaAttention64(
     const float* q, const std::uint16_t* k_cache, const std::uint16_t* v_cache,
     float* out, std::uint32_t layer, std::uint32_t start_pos,
     std::uint32_t batch, std::uint32_t max_ctx, hipStream_t stream);
+
+// The same attention for the same shape and contract as
+// LaunchLfm2WmmaAttention64, built for long contexts: one block reads the keys
+// and values of a head once for 64 rows x 4 query heads, and the softmax stays
+// in registers. Weights are rounded to fp16 at 2^15 times their size, so its
+// results differ from the other kernel in the last bits. The bits of a row do
+// not depend on how the prompt is cut into passes.
+Lfm2LaunchStatus LaunchLfm2PromptAttention64(
+    const float* q, const std::uint16_t* k_cache, const std::uint16_t* v_cache,
+    float* out, std::uint32_t layer, std::uint32_t start_pos,
+    std::uint32_t batch, std::uint32_t max_ctx, hipStream_t stream);
+
+// Whether prompts use LaunchLfm2PromptAttention64, from the values of
+// SUPERROC_LFM2_ATTN2 and SUPERROC_LFM2_PF_WMMA (null when unset). The first
+// decides when it is set: "0" is off. Else the kernel is on, unless the second
+// is an explicit "0", which asks for the scalar kernel.
+inline bool Lfm2PromptAttentionChosen(const char* attn2, const char* pf_wmma) {
+  const auto off = [](const char* e) { return e[0] == '0' && e[1] == '\0'; };
+  if (attn2 != nullptr) {
+    return !off(attn2);
+  }
+  return pf_wmma == nullptr || !off(pf_wmma);
+}
 
 // LFM2: MoE router, n_tokens rows: x [n_tokens][k],
 // logits [n_tokens][n_expert], ids/weights [n_tokens][n_used]. Same math per

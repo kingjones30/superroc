@@ -21,11 +21,31 @@ namespace superroc::core {
 namespace {
 
 void ValidateDimensions(std::uint32_t width, std::uint32_t height) {
-  if (width == 0 || height == 0 ||
-      std::uint64_t{width} * height > kMaxImagePixels) {
+  if (width == 0 || height == 0)
+    throw std::invalid_argument("the image has no pixels");
+  if (std::uint64_t{width} * height > kMaxImagePixels) {
     throw std::invalid_argument(
-        "image dimensions exceed the decoded pixel limit");
+        "the image has " + std::to_string(width) + " x " +
+        std::to_string(height) + " pixels, over the decoded pixel limit of " +
+        std::to_string(kMaxImagePixels) + "; send a smaller picture");
   }
+}
+
+// RGBA rows over a white background, with the 8-bit blend (c * a + 255 *
+// (255 - a)) / 255 rounded to nearest. In place: a large picture is not held
+// twice.
+std::vector<std::uint8_t> OverWhite(std::vector<std::uint8_t> pixels) {
+  std::size_t o = 0;
+  for (std::size_t i = 0; i < pixels.size(); i += 4, o += 3) {
+    const unsigned alpha = pixels[i + 3];
+    for (std::size_t c = 0; c < 3; ++c) {
+      const unsigned value =
+          pixels[i + c] * alpha + 255U * (255U - alpha) + 128U;
+      pixels[o + c] = static_cast<std::uint8_t>((value + (value >> 8)) >> 8);
+    }
+  }
+  pixels.resize(o);
+  return pixels;
 }
 
 struct JpegError {
@@ -45,7 +65,9 @@ struct JpegDecoder {
   }
 };
 
-Image DecodeJpeg(std::span<const std::uint8_t> bytes) {
+// With `header_only` just the size is filled in.
+Image DecodeJpeg(std::span<const std::uint8_t> bytes,
+                 bool header_only = false) {
   // Keep every modified C++ object on the heap, outside libjpeg's longjmp.
   auto state = std::make_unique<JpegDecoder>();
   state->decoder.err = jpeg_std_error(&state->error.manager);
@@ -63,6 +85,8 @@ Image DecodeJpeg(std::span<const std::uint8_t> bytes) {
     throw std::invalid_argument("invalid JPEG header");
   }
   ValidateDimensions(state->decoder.image_width, state->decoder.image_height);
+  if (header_only)
+    return {state->decoder.image_width, state->decoder.image_height, {}};
   const bool cmyk = state->decoder.jpeg_color_space == JCS_CMYK ||
                     state->decoder.jpeg_color_space == JCS_YCCK;
   state->decoder.out_color_space = cmyk ? JCS_CMYK : JCS_RGB;
@@ -106,6 +130,7 @@ struct PngDecoder {
   std::size_t offset{0};
   Image image;
   std::vector<std::uint8_t> grayscale16;
+  std::vector<std::uint8_t> rgba;
   std::vector<png_bytep> rows;
   ~PngDecoder() {
     if (png)
@@ -113,7 +138,9 @@ struct PngDecoder {
   }
 };
 
-Image DecodePng(std::span<const std::uint8_t> bytes) {
+// With `header_only` just the size is filled in.
+Image DecodePng(std::span<const std::uint8_t> bytes, AlphaMode alpha,
+                bool header_only = false) {
   auto state = std::make_unique<PngDecoder>();
   state->encoded = bytes;
   state->png = png_create_read_struct(
@@ -140,9 +167,18 @@ Image DecodePng(std::span<const std::uint8_t> bytes) {
   const auto width = png_get_image_width(state->png, state->info);
   const auto height = png_get_image_height(state->png, state->info);
   ValidateDimensions(width, height);
+  if (header_only)
+    return {width, height, {}};
   const int depth = png_get_bit_depth(state->png, state->info);
   const int color = png_get_color_type(state->png, state->info);
   const bool gray16 = color == PNG_COLOR_TYPE_GRAY && depth == 16;
+  // A transparent palette or gray level counts as alpha; the transparent
+  // colour of an RGB file does not (the references ignore it too).
+  const bool blend =
+      alpha == AlphaMode::kWhite && !gray16 &&
+      ((color & PNG_COLOR_MASK_ALPHA) != 0 ||
+       (color != PNG_COLOR_TYPE_RGB &&
+        png_get_valid(state->png, state->info, PNG_INFO_tRNS) != 0));
   // PIL.convert("RGB") ignores gamma/ICC metadata and drops alpha without
   // compositing. The simplified libpng API applies gamma, so use explicit
   // transforms.
@@ -155,19 +191,27 @@ Image DecodePng(std::span<const std::uint8_t> bytes) {
   if ((color == PNG_COLOR_TYPE_GRAY || color == PNG_COLOR_TYPE_GRAY_ALPHA) &&
       !gray16)
     png_set_gray_to_rgb(state->png);
-  png_set_strip_alpha(state->png);
+  if (blend)
+    png_set_tRNS_to_alpha(state->png);
+  else
+    png_set_strip_alpha(state->png);
   (void)png_set_interlace_handling(state->png);
   png_read_update_info(state->png, state->info);
-  const std::size_t row_bytes = std::size_t{width} * (gray16 ? 2 : 3);
+  const std::size_t row_bytes =
+      std::size_t{width} * (gray16 ? 2 : (blend ? 4 : 3));
   if (png_get_rowbytes(state->png, state->info) != row_bytes) {
     throw std::invalid_argument("unsupported PNG pixel layout");
   }
-  state->image = {width, height,
-                  std::vector<std::uint8_t>(std::size_t{width} * height * 3)};
+  state->image = {width, height, {}};
+  if (!blend)
+    state->image.pixels.resize(std::size_t{width} * height * 3);
   if (gray16)
     state->grayscale16.resize(row_bytes * height);
-  auto* pixels =
-      gray16 ? state->grayscale16.data() : state->image.pixels.data();
+  if (blend)
+    state->rgba.resize(row_bytes * height);
+  auto* pixels = gray16  ? state->grayscale16.data()
+                 : blend ? state->rgba.data()
+                         : state->image.pixels.data();
   state->rows.resize(height);
   for (std::size_t y = 0; y < height; ++y)
     state->rows[y] = pixels + y * row_bytes;
@@ -183,10 +227,12 @@ Image DecodePng(std::span<const std::uint8_t> bytes) {
                   static_cast<std::uint8_t>(value));
     }
   }
+  if (blend)
+    state->image.pixels = OverWhite(std::move(state->rgba));
   return std::move(state->image);
 }
 
-// Bounds-checked TIFF orientation; shared by JPEG APP1 and PNG eXIf.
+// Bounds-checked TIFF orientation; shared by JPEG APP1, PNG eXIf and WebP EXIF.
 unsigned TiffOrientation(std::span<const std::uint8_t> data) {
   if (data.size() < 8)
     return 1;
@@ -263,6 +309,26 @@ unsigned PngOrientation(std::span<const std::uint8_t> bytes) {
       return TiffOrientation(bytes.subspan(offset + 8, length));
     }
     offset += length + 12;
+  }
+  return 1;
+}
+
+unsigned WebpOrientation(std::span<const std::uint8_t> bytes) {
+  for (std::size_t offset = 12; offset + 8 <= bytes.size();) {
+    const std::size_t length = bytes[offset + 4] |
+                               (std::uint32_t{bytes[offset + 5]} << 8) |
+                               (std::uint32_t{bytes[offset + 6]} << 16) |
+                               (std::uint32_t{bytes[offset + 7]} << 24);
+    if (length > bytes.size() - offset - 8)
+      break;
+    if (std::memcmp(bytes.data() + offset, "EXIF", 4) == 0) {
+      auto data = bytes.subspan(offset + 8, length);
+      // Some writers keep the marker of the JPEG segment in front.
+      if (data.size() >= 6 && std::memcmp(data.data(), "Exif\0\0", 6) == 0)
+        data = data.subspan(6);
+      return TiffOrientation(data);
+    }
+    offset += 8 + length + (length & 1);
   }
   return 1;
 }
@@ -361,17 +427,36 @@ std::vector<std::uint8_t> DecodeBase64(std::string_view input) {
   return output;
 }
 
-// WebP, lossy or lossless; like PNG, alpha is dropped rather than blended.
-Image DecodeWebp(std::span<const std::uint8_t> bytes) {
+ImageSize WebpSize(std::span<const std::uint8_t> bytes) {
+  // An extended file names its features first; the decoder has no animation.
+  constexpr std::uint8_t kAnimation = 2;
+  if (bytes.size() > 20 && std::memcmp(bytes.data() + 12, "VP8X", 4) == 0 &&
+      (bytes[20] & kAnimation) != 0)
+    throw std::invalid_argument("animated WebP images are not supported");
   int width = 0;
   int height = 0;
   if (WebPGetInfo(bytes.data(), bytes.size(), &width, &height) == 0)
     throw std::invalid_argument("invalid WebP image");
-  ValidateDimensions(static_cast<std::uint32_t>(width),
-                     static_cast<std::uint32_t>(height));
-  Image image{static_cast<std::uint32_t>(width),
-              static_cast<std::uint32_t>(height),
-              {}};
+  const ImageSize size{static_cast<std::uint32_t>(width),
+                       static_cast<std::uint32_t>(height)};
+  ValidateDimensions(size.width, size.height);
+  return size;
+}
+
+// WebP, lossy or lossless; like PNG, alpha is dropped unless the caller asks
+// for the blend over white.
+Image DecodeWebp(std::span<const std::uint8_t> bytes, AlphaMode alpha) {
+  const ImageSize size = WebpSize(bytes);
+  Image image{size.width, size.height, {}};
+  if (alpha == AlphaMode::kWhite) {
+    // An opaque picture decodes to alpha 255, which the blend leaves alone.
+    std::vector<std::uint8_t> rgba(std::size_t{image.width} * image.height * 4);
+    if (WebPDecodeRGBAInto(bytes.data(), bytes.size(), rgba.data(), rgba.size(),
+                           static_cast<int>(image.width) * 4) == nullptr)
+      throw std::invalid_argument("invalid WebP image");
+    image.pixels = OverWhite(std::move(rgba));
+    return image;
+  }
   image.pixels.resize(std::size_t{image.width} * image.height * 3);
   if (WebPDecodeRGBInto(bytes.data(), bytes.size(), image.pixels.data(),
                         image.pixels.size(),
@@ -380,23 +465,84 @@ Image DecodeWebp(std::span<const std::uint8_t> bytes) {
   return image;
 }
 
+enum class Format : std::uint8_t { kPng, kJpeg, kWebp };
+
+Format DetectFormat(std::span<const std::uint8_t> bytes) {
+  if (bytes.empty() || bytes.size() > kMaxEncodedImageBytes)
+    throw std::invalid_argument("image exceeds encoded byte limit or is empty");
+  if (bytes.size() >= 8 && png_sig_cmp(bytes.data(), 0, 8) == 0)
+    return Format::kPng;
+  if (bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8)
+    return Format::kJpeg;
+  if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+      std::memcmp(bytes.data() + 8, "WEBP", 4) == 0)
+    return Format::kWebp;
+  throw std::invalid_argument("image must be PNG, JPEG or WebP");
+}
+
+// The mark every complete file ends with, or the length it states.
+bool IsComplete(std::span<const std::uint8_t> bytes, Format format) {
+  if (format == Format::kPng) {
+    for (std::size_t offset = 8; bytes.size() - offset >= 12;) {
+      const std::size_t length = (std::uint32_t{bytes[offset]} << 24) |
+                                 (std::uint32_t{bytes[offset + 1]} << 16) |
+                                 (std::uint32_t{bytes[offset + 2]} << 8) |
+                                 bytes[offset + 3];
+      if (length > bytes.size() - offset - 12)
+        return false;
+      if (std::memcmp(bytes.data() + offset + 4, "IEND", 4) == 0)
+        return true;
+      offset += length + 12;
+    }
+    return false;
+  }
+  if (format == Format::kJpeg) {
+    for (std::size_t end = bytes.size(); end >= 4; --end) {
+      if (bytes[end - 2] == 0xff && bytes[end - 1] == 0xd9)
+        return true;
+    }
+    return false;
+  }
+  const std::size_t length = bytes[4] | (std::uint32_t{bytes[5]} << 8) |
+                             (std::uint32_t{bytes[6]} << 16) |
+                             (std::uint32_t{bytes[7]} << 24);
+  return length <= bytes.size() - 8;
+}
+
 }  // namespace
 
-Image DecodeImage(std::span<const std::uint8_t> bytes) {
-  if (bytes.empty() || bytes.size() > kMaxEncodedImageBytes) {
-    throw std::invalid_argument("image exceeds encoded byte limit or is empty");
+Image DecodeImage(std::span<const std::uint8_t> bytes, AlphaMode alpha) {
+  switch (DetectFormat(bytes)) {
+    case Format::kPng:
+      return Orient(DecodePng(bytes, alpha), PngOrientation(bytes));
+    case Format::kJpeg:
+      return Orient(DecodeJpeg(bytes), JpegOrientation(bytes));
+    case Format::kWebp:
+      break;
   }
-  if (bytes.size() >= 8 && png_sig_cmp(bytes.data(), 0, 8) == 0) {
-    return Orient(DecodePng(bytes), PngOrientation(bytes));
+  return Orient(DecodeWebp(bytes, alpha), WebpOrientation(bytes));
+}
+
+ImageSize ReadImageSize(std::span<const std::uint8_t> bytes) {
+  const Format format = DetectFormat(bytes);
+  ImageSize size;
+  unsigned orientation = 1;
+  if (format == Format::kWebp) {
+    size = WebpSize(bytes);
+    orientation = WebpOrientation(bytes);
+  } else {
+    const bool png = format == Format::kPng;
+    const Image image = png ? DecodePng(bytes, AlphaMode::kDrop, true)
+                            : DecodeJpeg(bytes, true);
+    size = {image.width, image.height};
+    orientation = png ? PngOrientation(bytes) : JpegOrientation(bytes);
   }
-  if (bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8) {
-    return Orient(DecodeJpeg(bytes), JpegOrientation(bytes));
-  }
-  if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
-      std::memcmp(bytes.data() + 8, "WEBP", 4) == 0) {
-    return DecodeWebp(bytes);
-  }
-  throw std::invalid_argument("image must be PNG, JPEG or WebP");
+  if (!IsComplete(bytes, format))
+    throw std::invalid_argument("the image file is cut off");
+  // Orientations 5 to 8 turn the picture by a quarter.
+  if (orientation >= 5)
+    std::swap(size.width, size.height);
+  return size;
 }
 
 std::vector<std::uint8_t> ReadImageFile(const std::filesystem::path& path) {

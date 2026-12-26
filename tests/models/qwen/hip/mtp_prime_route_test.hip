@@ -11,12 +11,6 @@
 // Weights are random and seeded: ROCmFP4 blocks are packed with the layout and
 // decoders of src/core/rocm_fp4/superroc_fp4_quant.hpp, Q8_0 rows with the
 // block_q8_0 format of src/core/quant. Activations are random floats.
-#include "src/core/gguf_reader.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
-#include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
-#include "src/models/qwen/hip/mtp/prime_route.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
-
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -30,10 +24,19 @@
 #include <string>
 #include <vector>
 
+#include "src/core/gguf_reader.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "src/models/qwen/hip/mtp/prime_route.hpp"
+#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 using superroc::core::GgmlType;
 using superroc::hip::LaunchBatchedQuantGEMM;
-using superroc::hip::LaunchBatchedQuantGEMMPreQuantized;
 using superroc::hip::LaunchBatchedQuantGEMMFp32;
+using superroc::hip::LaunchBatchedQuantGEMMPreQuantized;
 using superroc::hip::LaunchFloatToBfloat16;
 using superroc::hip::LaunchQuantizeActivationQ8_1FromFp32;
 using superroc::hip::MtpPrimeTiledShapeOk;
@@ -48,13 +51,13 @@ void Expect(bool ok, const std::string& msg) {
   }
 }
 
-#define HIP_REQUIRE(expr)                                                      \
-  do {                                                                         \
-    const hipError_t err_ = (expr);                                            \
-    if (err_ != hipSuccess) {                                                  \
-      std::cerr << "FAIL hip " << hipGetErrorString(err_) << "\n";             \
-      std::exit(1);                                                            \
-    }                                                                          \
+#define HIP_REQUIRE(expr)                                          \
+  do {                                                             \
+    const hipError_t err_ = (expr);                                \
+    if (err_ != hipSuccess) {                                      \
+      std::cerr << "FAIL hip " << hipGetErrorString(err_) << "\n"; \
+      std::exit(1);                                                \
+    }                                                              \
   } while (0)
 
 struct DeviceBuf {
@@ -124,8 +127,8 @@ void EncodeRowQ8_0(const float* x, std::size_t k, std::uint8_t* out) {
 // Fork rocmfp4_decode: magnitude m<=4 ? m : 2m-4, sign in bit 3.
 int Rocmfp4CodeValue(std::uint8_t nib) {
   const std::uint32_t mag3 = nib & 7u;
-  const int mag = mag3 <= 4u ? static_cast<int>(mag3)
-                             : static_cast<int>(2u * mag3 - 4u);
+  const int mag =
+      mag3 <= 4u ? static_cast<int>(mag3) : static_cast<int>(2u * mag3 - 4u);
   return (nib & 8u) != 0 ? -mag : mag;
 }
 
@@ -152,7 +155,8 @@ void EncodeRowRocmfp4(GgmlType type, std::size_t k, std::uint32_t& rng,
       std::uint8_t best_scale = 0;
       std::uint8_t best_codes[16] = {};
       for (std::uint32_t e = 0x01u; e <= 0x7eu; ++e) {
-        const float scale_f = superroc_fp4_ue4m3_half(static_cast<std::uint8_t>(e));
+        const float scale_f =
+            superroc_fp4_ue4m3_half(static_cast<std::uint8_t>(e));
         float err = 0.0F;
         std::uint8_t codes[16] = {};
         for (std::size_t j = 0; j < 16; ++j) {
@@ -196,7 +200,7 @@ void EncodeRowRocmfp4(GgmlType type, std::size_t k, std::uint32_t& rng,
   // packed, otherwise both GEMMs below consume a row nobody intended.
   std::vector<float> decoded(k);
   superroc_fp4_dequant_row(static_cast<int>(type), out, decoded.data(),
-                       static_cast<int>(k));
+                           static_cast<int>(k));
   for (std::size_t i = 0; i < k; ++i) {
     Expect(decoded[i] == expected[i], "fp4 row decodes as packed");
   }
@@ -223,7 +227,7 @@ std::vector<std::uint8_t> BuildWeights(GgmlType type, std::size_t m,
         float err = 0.0F;
         float amax = 0.0F;
         for (std::size_t i = 0; i < k; ++i) {
-          err = std::max(err, std::fabs(decoded[i] - x[i]));
+          err = std::max(err, OrInf(std::fabs(decoded[i] - x[i])));
           amax = std::max(amax, std::fabs(x[i]));
         }
         Expect(err <= 1.5F * amax / 127.0F, "q8_0 row decodes as packed");
@@ -243,8 +247,8 @@ void ExpectTailA5(const std::vector<std::uint8_t>& raw, std::size_t body_bytes,
   for (std::size_t i = body_bytes; i < raw.size(); ++i) {
     if (raw[i] != 0xA5) {
       std::cerr << "FAIL " << what << " tail byte " << (i - body_bytes)
-                << " = 0x" << std::hex
-                << static_cast<int>(raw[i]) << std::dec << "\n";
+                << " = 0x" << std::hex << static_cast<int>(raw[i]) << std::dec
+                << "\n";
       std::exit(1);
     }
   }
@@ -282,8 +286,8 @@ double MaxAbsOverRms(const std::vector<std::uint8_t>& out_raw,
   double max_abs = 0.0;
   double sum_sq = 0.0;
   for (std::size_t i = 0; i < elems; ++i) {
-    const double diff = std::fabs(static_cast<double>(out[i]) -
-                                  static_cast<double>(ref[i]));
+    const double diff =
+        std::fabs(static_cast<double>(out[i]) - static_cast<double>(ref[i]));
     max_abs = std::max(max_abs, diff);
     sum_sq += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
   }
@@ -305,7 +309,8 @@ void RunTiledCase(const char* label, GgmlType type, std::size_t batch,
                   std::uint32_t seed) {
   Expect(MtpPrimeTiledShapeOk(type, batch, rows_out, cols_in),
          std::string(label) + " shape gate");
-  const std::vector<std::uint8_t> w = BuildWeights(type, rows_out, cols_in, seed);
+  const std::vector<std::uint8_t> w =
+      BuildWeights(type, rows_out, cols_in, seed);
   std::vector<float> x(batch * cols_in);
   for (std::size_t i = 0; i < x.size(); ++i) {
     x[i] = NextValue(seed);
@@ -406,8 +411,8 @@ void RunBf16EntryCase(std::uint32_t seed) {
   Upload(d_out, out_host.data(), out_host.size());
 
   LaunchFloatToBfloat16(d_x.f32(), d_bf16.p, kBatch * kCols, nullptr);
-  LaunchBatchedQuantGEMM(GgmlType::kQ8_0, d_w.p, d_bf16.p, d_out.f32(),
-                         kBatch, kRows, kCols, nullptr);
+  LaunchBatchedQuantGEMM(GgmlType::kQ8_0, d_w.p, d_bf16.p, d_out.f32(), kBatch,
+                         kRows, kCols, nullptr);
   HIP_REQUIRE(hipStreamSynchronize(nullptr));
 
   std::vector<std::uint8_t> bf16_raw(bf16_host.size());
@@ -444,9 +449,8 @@ void RunBf16EntryCase(std::uint32_t seed) {
   RecordRel("bf16_entry batch=4096 m=1024 k=2048", rel);
 }
 
-void ExpectShapeRejected(const char* label, GgmlType type,
-                         std::size_t batch, std::size_t rows_out,
-                         std::size_t cols_in) {
+void ExpectShapeRejected(const char* label, GgmlType type, std::size_t batch,
+                         std::size_t rows_out, std::size_t cols_in) {
   Expect(!MtpPrimeTiledShapeOk(type, batch, rows_out, cols_in),
          std::string(label) + " must be rejected");
   std::cout << "prime_route shape " << label << " rejected OK\n";
@@ -457,10 +461,8 @@ void ExpectShapeRejected(const char* label, GgmlType type,
 int main() {
   // The shape rule rejects the off-rule shapes first, cheaply.
   ExpectShapeRejected("q8_0 batch=16", GgmlType::kQ8_0, 16, 1024, 2048);
-  ExpectShapeRejected("fp4 batch=95", GgmlType::kQ4_0_ROCMFP4, 95, 1024,
-                      2048);
-  ExpectShapeRejected("fp4 k=2080", GgmlType::kQ4_0_ROCMFP4, 96, 1024,
-                      2080);
+  ExpectShapeRejected("fp4 batch=95", GgmlType::kQ4_0_ROCMFP4, 95, 1024, 2048);
+  ExpectShapeRejected("fp4 k=2080", GgmlType::kQ4_0_ROCMFP4, 96, 1024, 2080);
   ExpectShapeRejected("q4_0", GgmlType::kQ4_0, 4096, 1024, 2048);
   ExpectShapeRejected("bf16", GgmlType::kBF16, 4096, 1024, 2048);
   ExpectShapeRejected("q8_k", GgmlType::kQ8_K, 4096, 1024, 2048);
@@ -471,25 +473,22 @@ int main() {
   RunTiledCase("q8_0", GgmlType::kQ8_0, 1501, 1024, 2048, kBaseSeed + 4u);
   RunTiledCase("q8_0", GgmlType::kQ8_0, 4096, 1024, 2048, kBaseSeed + 5u);
   RunTiledCase("q8_0", GgmlType::kQ8_0, 4096, 2048, 4096, kBaseSeed + 6u);
-  RunTiledCase("q8_0", GgmlType::kQ8_0, 4096, 5120, 10240,
-               kBaseSeed + 7u);
-  RunTiledCase("fp4", GgmlType::kQ4_0_ROCMFP4, 96, 1024, 2048,
-               kBaseSeed + 8u);
+  RunTiledCase("q8_0", GgmlType::kQ8_0, 4096, 5120, 10240, kBaseSeed + 7u);
+  RunTiledCase("fp4", GgmlType::kQ4_0_ROCMFP4, 96, 1024, 2048, kBaseSeed + 8u);
   RunTiledCase("fp4", GgmlType::kQ4_0_ROCMFP4, 1501, 1024, 2048,
                kBaseSeed + 9u);
   RunTiledCase("fp4", GgmlType::kQ4_0_ROCMFP4, 4096, 2048, 4096,
                kBaseSeed + 10u);
   RunTiledCase("fp4_fast", GgmlType::kQ4_0_ROCMFP4_FAST, 96, 1024, 2048,
                kBaseSeed + 11u);
-  RunTiledCase("fp4_fast", GgmlType::kQ4_0_ROCMFP4_FAST, 1501, 1024,
-               2048, kBaseSeed + 12u);
+  RunTiledCase("fp4_fast", GgmlType::kQ4_0_ROCMFP4_FAST, 1501, 1024, 2048,
+               kBaseSeed + 12u);
   RunTiledCase("fp4_fast", GgmlType::kQ4_0_ROCMFP4_FAST, 4096, 2048, 4096,
                kBaseSeed + 13u);
   RunBf16EntryCase(kBaseSeed + 14u);
 
   for (const auto& [name, rel] : g_rels) {
-    Expect(rel <= 0.03, name + " relative difference " +
-                            std::to_string(rel));
+    Expect(rel <= 0.03, name + " relative difference " + std::to_string(rel));
   }
 
   std::cout << "MTP_PRIME_ROUTE PASS\n";

@@ -44,14 +44,40 @@
 //   --token-embedding-type TYPE  fork-compatible: type for token_embd.weight
 //   --manifest out.json write the receipt JSON (inputs/output sha256, rules,
 //                       per-family table, wall time)
+//   --provenance KEY=VALUE  user provenance: stored as string metadata
+//                       superroc.quant.<KEY> (repeatable, command-line order;
+//                       exit 2 on a bad/duplicate/colliding key or value) and
+//                       listed in the manifest under "provenance"
+//   --sampling KEY=NUMBER  what the maker recommends for replies: temp, top_k,
+//                       top_p, min_p, penalty_repeat, penalty_last_n. Stored
+//                       as general.sampling.<KEY>, which the server follows
+//                       when a request sets nothing. A key that the source
+//                       has stays as it is (repeatable; exit 2 on a bad or
+//                       duplicate key or a number out of range)
 //   --dry-run           print sizes without writing (sizes only: no encode,
 //                       no reads past the headers; the table is identical to
 //                       a real run's)
+//   --input-part PART   in.gguf is still being downloaded to PART: read each
+//                       tensor when it is there. Standard input carries one
+//                       line per step with the bytes that are in PART without
+//                       a gap, and "ok" when the file is whole and checked
+//                       (arriving.hpp). Needs --input-sha256 or --no-manifest
 //   --time              print per-stage seconds to stderr (header read, input
 //                       hash, encode wall/cpu/max-tensor, output write)
+//   verify-manifest OUT.gguf [MANIFEST]  recompute the output sha256/size
+//                       and compare with the manifest; check every
+//                       superroc.quant.* key the manifest lists is in the
+//                       header with the same value (exit 0/4, one line per
+//                       mismatch; default MANIFEST is OUT.manifest.json)
+//   --lora FILE         merge a low-rank adapter GGUF into the float rows
+//                       before encoding (the delta is added in f32)
+//   --lora-scale S      adapter merge scale (default 1.0; the per-tensor
+//                       factor is S * adapter.lora_alpha / rank when the
+//                       adapter carries an alpha value, else S)
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -63,10 +89,12 @@
 #include <dirent.h>
 #include <exception>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <sys/file.h>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -78,6 +106,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "arriving.hpp"
 #include "census.hpp"
 #include "g4_encode.hpp"
 #include "gguf.hpp"
@@ -86,6 +115,7 @@
 #include "rocmfp4_encode.hpp"
 #include "rules.hpp"
 #include "sha256.hpp"
+#include "steps2_encode.hpp"
 #include "toml.hpp"
 #include "vendored_quantize.hpp"
 #include "src/core/env.hpp"
@@ -123,6 +153,13 @@ static const std::map<std::string, Recipe>& PureRecipes() {
 inline float Bf16ToF32(std::uint16_t h) {
   std::uint32_t u = (std::uint32_t)h << 16;
   float f; std::memcpy(&f, &u, 4); return f;
+}
+// f32 -> BF16 with round-to-nearest-even on the dropped low bits. Only used
+// to re-encode a merged tensor whose destination type is BF16 itself.
+inline std::uint16_t F32ToBf16(float f) {
+  std::uint32_t u; std::memcpy(&u, &f, 4);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return (std::uint16_t)(u >> 16);
 }
 
 // v0.5: SHA-256 lives in sha256.hpp (one-shot gqt::Sha256Hex, same bytes in ->
@@ -195,11 +232,309 @@ static ImatrixMap LoadImatrix(const std::string& path, std::string* sha_out) {
   return out;
 }
 
+// ---- low-rank adapter merge (--lora) ----
+// An adapter GGUF carries, for each target weight X, a pair of factor tensors
+// X.lora_a and X.lora_b. The merged weight is W + delta, computed in f32 on
+// the dequantized rows just before encoding:
+//   linear (W is (in, out) in GGUF ne order, a is (in, r), b is (r, out)):
+//     delta[o][i] = sum_k b[o][k] * a[k][i]
+//   expert (W is (in, out, n_expert), a is (in, r, n_expert), b is
+//     (r, out, n_expert)): the linear form applied per expert slice e,
+//     delta[e][o][i] = sum_k b[e][o][k] * a[e][k][i]
+//   embedding (W is (n_embd, n_vocab), a is (r, n_vocab), b is (r, n_embd)):
+//     delta[t][d] = sum_k a[t][k] * b[d][k]
+// All forms reduce to one row update with a per-row coefficient matrix
+// (nrows x r) and a basis matrix (r x ne0): row += factor * sum_k C[row][k] *
+// V[k][:]. Linear uses C=b, V=a; embedding uses C=a, V=b transposed. The
+// expert form keeps one basis block per slice (vec holds n_expert blocks of
+// r x ne0, slice_rows = out rows per slice); the other forms share a single
+// block (slice_rows = 0). The per-tensor factor folds in the command-line
+// scale and, when the adapter carries adapter.lora_alpha, alpha / rank.
+struct LoraDelta {
+  std::vector<float> coeff;  // nrows x rank, row-major
+  std::vector<float> vec;    // (slice_rows ? n_slices : 1) blocks of rank x ne0
+  std::uint64_t rank = 0;
+  std::uint64_t slice_rows = 0;  // rows per expert slice; 0 = one shared vec
+  float factor = 0.0f;
+};
+
+static const gqt::KvValue* FindKvValue(const gqt::GgufFile& f,
+                                        const std::string& key) {
+  for (auto& [k, v] : f.kv)
+    if (k == key) return &v;
+  return nullptr;
+}
+static bool KvStringValue(const gqt::GgufFile& f, const std::string& key,
+                          std::string* out) {
+  const gqt::KvValue* v = FindKvValue(f, key);
+  if (!v || v->type != gqt::ValType::kString) return false;
+  *out = v->str;
+  return true;
+}
+static bool KvNumberValue(const gqt::GgufFile& f, const std::string& key,
+                          double* out) {
+  const gqt::KvValue* v = FindKvValue(f, key);
+  if (!v) return false;
+  const std::uint8_t* b = v->scalar_bytes.data();
+  switch (v->type) {
+    case gqt::ValType::kFloat32: {
+      if (v->scalar_bytes.size() < 4) return false;
+      float x; std::memcpy(&x, b, 4); *out = (double)x; return true;
+    }
+    case gqt::ValType::kFloat64: {
+      if (v->scalar_bytes.size() < 8) return false;
+      double x; std::memcpy(&x, b, 8); *out = x; return true;
+    }
+    case gqt::ValType::kUint32: {
+      if (v->scalar_bytes.size() < 4) return false;
+      std::uint32_t x; std::memcpy(&x, b, 4); *out = (double)x; return true;
+    }
+    case gqt::ValType::kInt32: {
+      if (v->scalar_bytes.size() < 4) return false;
+      std::int32_t x; std::memcpy(&x, b, 4); *out = (double)x; return true;
+    }
+    case gqt::ValType::kUint64: {
+      if (v->scalar_bytes.size() < 8) return false;
+      std::uint64_t x; std::memcpy(&x, b, 8); *out = (double)x; return true;
+    }
+    case gqt::ValType::kInt64: {
+      if (v->scalar_bytes.size() < 8) return false;
+      std::int64_t x; std::memcpy(&x, b, 8); *out = (double)x; return true;
+    }
+    default: return false;
+  }
+}
+
+struct LoraFactors {
+  std::vector<float> a, b;
+  std::vector<std::uint64_t> a_dims, b_dims;
+  bool has_a = false, has_b = false;
+};
+struct LoraAdapter {
+  std::map<std::string, LoraFactors> pairs;  // base tensor name -> factors
+  std::string architecture;
+  std::string general_type;
+  double alpha = 0.0;
+  bool has_alpha = false;
+};
+
+// Convert one adapter factor tensor to f32. Only F32 and F16 storage is
+// accepted; anything else is refused so a mislabeled file cannot be merged
+// with silently wrong values.
+static std::vector<float> LoraTensorToF32(const gqt::GgufTensor& t) {
+  std::vector<float> out;
+  if (t.type == (Type)0) {
+    out.resize(t.raw.size() / 4);
+    if (!out.empty()) std::memcpy(out.data(), t.raw.data(), out.size() * 4);
+  } else if (t.type == (Type)1) {
+    out.resize(t.raw.size() / 2);
+    for (size_t i = 0; i < out.size(); ++i) {
+      std::uint16_t h; std::memcpy(&h, &t.raw[i * 2], 2);
+      out[i] = ::GGML_FP16_TO_FP32(h);
+    }
+  } else {
+    throw std::runtime_error("lora: tensor " + t.name + " has type " +
+                             gqt::TypeName(t.type) + ", need F32 or F16");
+  }
+  std::uint64_t nelem = 1;
+  for (auto d : t.dims) nelem *= d;
+  if (t.dims.empty() || nelem != (std::uint64_t)out.size())
+    throw std::runtime_error("lora: shape mismatch for tensor " + t.name);
+  for (float v : out)
+    if (!std::isfinite(v))
+      throw std::runtime_error("lora: non-finite value in tensor " + t.name);
+  return out;
+}
+
+static LoraAdapter LoadLoraAdapter(const std::string& path,
+                                   std::string* sha_out) {
+  gqt::GgufFile f = gqt::LoadGguf(path);
+  if (sha_out) *sha_out = gqt::Sha256Hex(f.whole);
+  LoraAdapter ad;
+  KvStringValue(f, "general.architecture", &ad.architecture);
+  KvStringValue(f, "general.type", &ad.general_type);
+  ad.has_alpha = KvNumberValue(f, "adapter.lora_alpha", &ad.alpha);
+  const std::string suff_a{".lora_a"}, suff_b{".lora_b"};
+  for (auto& t : f.tensors) {
+    bool is_a = t.name.size() > suff_a.size() &&
+                t.name.compare(t.name.size() - suff_a.size(), suff_a.size(),
+                               suff_a) == 0;
+    bool is_b = t.name.size() > suff_b.size() &&
+                t.name.compare(t.name.size() - suff_b.size(), suff_b.size(),
+                               suff_b) == 0;
+    if (!is_a && !is_b) continue;
+    const std::string base =
+        t.name.substr(0, t.name.size() - suff_a.size());
+    LoraFactors& fac = ad.pairs[base];
+    bool& seen = is_a ? fac.has_a : fac.has_b;
+    if (seen)
+      throw std::runtime_error("lora: duplicate factor tensor " + t.name);
+    seen = true;
+    if (is_a) { fac.a = LoraTensorToF32(t); fac.a_dims = t.dims; }
+    else { fac.b = LoraTensorToF32(t); fac.b_dims = t.dims; }
+  }
+  if (ad.pairs.empty())
+    throw std::runtime_error("lora: no factor tensors in " + path);
+  for (auto& [base, fac] : ad.pairs)
+    if (!fac.has_a || !fac.has_b)
+      throw std::runtime_error("lora: unpaired factor tensor for " + base);
+  return ad;
+}
+
+// The two effective dimensions of a 2-D tensor: trailing size-1 dims are
+// dropped (storage may carry them) and a 1-D shape reads as (ne0, 1).
+static std::pair<std::uint64_t, std::uint64_t> Dims2(
+    const std::vector<std::uint64_t>& dims, const std::string& name) {
+  std::size_t n = dims.size();
+  while (n > 1 && dims[n - 1] == 1) --n;
+  if (n == 0 || n > 2 || dims[0] == 0 || (n == 2 && dims[1] == 0))
+    throw std::runtime_error("lora: shape mismatch for '" + name + "'");
+  return {dims[0], n == 2 ? dims[1] : 1};
+}
+static std::string ShapeStr(std::pair<std::uint64_t, std::uint64_t> d) {
+  return "(" + std::to_string(d.first) + "," + std::to_string(d.second) + ")";
+}
+// Effective dimensions with trailing size-1 dims dropped (as in Dims2), but
+// keeping up to three: a 3-D expert weight reads as (in, out, n_expert).
+static std::vector<std::uint64_t> EffDims(
+    const std::vector<std::uint64_t>& dims, const std::string& name) {
+  std::size_t n = dims.size();
+  while (n > 1 && dims[n - 1] == 1) --n;
+  if (n == 0)
+    throw std::runtime_error("lora: shape mismatch for '" + name + "'");
+  std::vector<std::uint64_t> out(dims.begin(), dims.begin() + (std::ptrdiff_t)n);
+  for (auto d : out)
+    if (d == 0)
+      throw std::runtime_error("lora: shape mismatch for '" + name + "'");
+  return out;
+}
+static std::string ShapeStr(const std::vector<std::uint64_t>& dims) {
+  std::string s = "(";
+  for (std::size_t i = 0; i < dims.size(); ++i) {
+    if (i) s += ",";
+    s += std::to_string(dims[i]);
+  }
+  return s + ")";
+}
+
+// Validate the adapter against the model and build one delta per target
+// tensor. Refuses when the adapter is for another architecture, is not an
+// adapter file, names a tensor the model does not have, or a factor shape
+// does not fit its target weight.
+static std::map<std::string, LoraDelta> BuildLoraDeltas(
+    const LoraAdapter& ad, const gqt::GgufFile& model, double scale) {
+  std::string model_arch;
+  KvStringValue(model, "general.architecture", &model_arch);
+  if (ad.architecture != model_arch)
+    throw std::runtime_error("lora: adapter architecture '" + ad.architecture +
+                             "' does not match model architecture '" +
+                             model_arch + "'");
+  if (ad.general_type != "adapter")
+    throw std::runtime_error("lora: general.type is '" + ad.general_type +
+                             "', expected 'adapter'");
+  std::unordered_map<std::string, const gqt::GgufTensor*> by_name;
+  for (auto& t : model.tensors) by_name[t.name] = &t;
+  std::map<std::string, LoraDelta> out;
+  for (auto& [base, fac] : ad.pairs) {
+    auto it = by_name.find(base);
+    if (it == by_name.end())
+      throw std::runtime_error("lora: tensor '" + base +
+                               "' not found in model");
+    const bool embedding = base == "token_embd.weight" ||
+                           base == "per_layer_token_embd.weight";
+    const auto w_eff = EffDims(it->second->dims, base);
+    LoraDelta d;
+    if (!embedding && w_eff.size() == 3) {
+      // Expert weight: W (in, out, n_expert), a (in, r, n_expert),
+      // b (r, out, n_expert) — one rank-r edit per expert slice. In GGUF
+      // storage order the flat b rows already run over the flattened weight
+      // rows (slice-major), and flat a is one (r x in) basis block per slice.
+      const auto a_eff = EffDims(fac.a_dims, base);
+      const auto b_eff = EffDims(fac.b_dims, base);
+      if (a_eff.size() != 3 || b_eff.size() != 3 ||
+          a_eff[0] != w_eff[0] || a_eff[1] != b_eff[0] ||
+          b_eff[1] != w_eff[1] || a_eff[2] != w_eff[2] ||
+          b_eff[2] != w_eff[2])
+        throw std::runtime_error("lora: shape mismatch for '" + base +
+                                 "': weight " + ShapeStr(w_eff) + ", a " +
+                                 ShapeStr(a_eff) + ", b " + ShapeStr(b_eff));
+      d.rank = a_eff[1];
+      d.coeff = fac.b;
+      d.vec = fac.a;
+      d.slice_rows = w_eff[1];
+      if (d.coeff.size() != (std::size_t)(w_eff[2] * w_eff[1] * d.rank) ||
+          d.vec.size() != (std::size_t)(w_eff[2] * d.rank * w_eff[0]))
+        throw std::runtime_error("lora: shape mismatch for '" + base +
+                                 "': weight " + ShapeStr(w_eff) + ", a " +
+                                 ShapeStr(a_eff) + ", b " + ShapeStr(b_eff));
+    } else if (!embedding) {
+      const auto w = Dims2(it->second->dims, base);
+      const auto a = Dims2(fac.a_dims, base);
+      const auto b = Dims2(fac.b_dims, base);
+      // W (in, out), a (in, r), b (r, out).
+      if (a.first != w.first || a.second != b.first || b.second != w.second)
+        throw std::runtime_error("lora: shape mismatch for '" + base +
+                                 "': weight " + ShapeStr(w) + ", a " +
+                                 ShapeStr(a) + ", b " + ShapeStr(b));
+      d.rank = a.second;
+      d.coeff = fac.b;
+      d.vec = fac.a;
+    } else {
+      const auto w = Dims2(it->second->dims, base);
+      const auto a = Dims2(fac.a_dims, base);
+      const auto b = Dims2(fac.b_dims, base);
+      // W (n_embd, n_vocab), a (r, n_vocab), b (r, n_embd).
+      if (a.first != b.first || a.second != w.second || b.second != w.first)
+        throw std::runtime_error("lora: shape mismatch for '" + base +
+                                 "': weight " + ShapeStr(w) + ", a " +
+                                 ShapeStr(a) + ", b " + ShapeStr(b));
+      d.rank = a.first;
+      d.coeff = fac.a;
+      d.vec.resize((size_t)(d.rank * w.first));
+      for (std::uint64_t row = 0; row < w.first; ++row)
+        for (std::uint64_t k = 0; k < d.rank; ++k)
+          d.vec[(size_t)(k * w.first + row)] =
+              fac.b[(size_t)(row * d.rank + k)];
+    }
+    const double factor =
+        ad.has_alpha ? scale * ad.alpha / (double)d.rank : scale;
+    if (!std::isfinite(factor))
+      throw std::runtime_error("lora: non-finite scale factor for '" + base +
+                               "'");
+    d.factor = (float)factor;
+    out[base] = std::move(d);
+  }
+  return out;
+}
+
+// Add one tensor's delta to its dequantized rows [r0, r1) in place. For an
+// expert (3-D) delta, each slice of slice_rows rows uses its own basis block.
+static void ApplyLoraDelta(const LoraDelta& d, float* rows, std::uint64_t ne0,
+                           std::uint64_t r0, std::uint64_t r1) {
+  for (std::uint64_t r = r0; r < r1; ++r) {
+    float* row = rows + (r - r0) * ne0;
+    const float* coeff = d.coeff.data() + r * d.rank;
+    const std::uint64_t slice = d.slice_rows ? r / d.slice_rows : 0;
+    for (std::uint64_t k = 0; k < d.rank; ++k) {
+      const float c = d.factor * coeff[k];
+      if (c == 0.0f) continue;
+      const float* v = d.vec.data() + (slice * d.rank + k) * ne0;
+      for (std::uint64_t i = 0; i < ne0; ++i) row[i] += c * v[i];
+    }
+  }
+}
+
 static void EncodeRow(Type t, const float* x, std::uint8_t* out, std::int64_t k,
                       const float* qw = nullptr, bool post_pass = false) {
   switch (t) {
     case (Type)100: gqt::QuantizeRowRocmFp4Ex(x, (gqt::block_rocmfp4*)out, k, qw, post_pass); break;
     case (Type)101: gqt::QuantizeRowRocmFp4FastEx(x, (gqt::block_rocmfp4_fast*)out, k, qw, post_pass); break;
+    // Steps-2 types share the 100/101 layouts with the other steps. The
+    // post-pass does not know the new steps, so it is skipped here.
+    case (Type)130: gqt::QuantizeRowSteps2(x, out, k, qw, /*two_scales=*/true); break;
+    case (Type)131: gqt::QuantizeRowSteps2(x, out, k, qw, /*two_scales=*/false); break;
+    case (Type)132: gqt::QuantizeRowSteps2(x, out, k, qw, /*two_scales=*/true, /*set=*/3); break;
+    case (Type)133: gqt::QuantizeRowSteps2(x, out, k, qw, /*two_scales=*/false, /*set=*/3); break;
     case (Type)120: gqt::EncodeRowG4Dual(x, out, k); break;
     case (Type)121: gqt::EncodeRowG4Fast(x, out, k); break;
     case (Type)2: ::quantize_row_q4_0_ref(x, (::block_q4_0*)out, k); break;
@@ -233,6 +568,14 @@ static void EncodeRow(Type t, const float* x, std::uint8_t* out, std::int64_t k,
       std::memcpy(out, x, (std::size_t)k * 4);
       break;
     }
+    // BF16 destination: a merged tensor whose chosen type is BF16 itself
+    // re-encodes here after its delta was added in f32. Unmerged same-type
+    // tensors are kept verbatim and never reach the encoder.
+    case (Type)30: {
+      std::uint16_t* o16 = (std::uint16_t*)out;
+      for (std::int64_t i = 0; i < k; ++i) o16[i] = F32ToBf16(x[i]);
+      break;
+    }
     default: throw std::runtime_error("EncodeRow: unsupported type " + std::to_string(t));
   }
 }
@@ -243,6 +586,30 @@ static void EncodeRow(Type t, const float* x, std::uint8_t* out, std::int64_t k,
 /// element is still written exactly once and chunk splits are byte-identical.
 /// The plan pre-pass checks the source type first and throws this same
 /// message for an unsupported source (as the old caller did).
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+__attribute__((target("avx2"))) static void DequantBf16Avx2(
+    const std::uint8_t* raw, std::uint64_t flat0, std::uint64_t n,
+    float* out) noexcept {
+  std::uint64_t i = 0;
+  const std::uint64_t n8 = n & ~7ULL;
+  for (; i < n8; i += 8) {
+    __m128i v16 = _mm_loadu_si128(
+        (const __m128i*)(raw + (flat0 + i) * 2));
+    __m256i v32 = _mm256_cvtepu16_epi32(v16);
+    v32 = _mm256_slli_epi32(v32, 16);
+    _mm256_storeu_ps(out + i, _mm256_castsi256_ps(v32));
+  }
+  for (; i < n; ++i) {
+    std::uint16_t h;
+    std::memcpy(&h, raw + (flat0 + i) * 2, 2);
+    std::uint32_t u = (std::uint32_t)h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    out[i] = f;
+  }
+}
+#endif
 static void DequantizeRowsToF32(const std::uint8_t* raw, Type src,
                                 std::uint64_t ne0, std::uint64_t r0,
                                 std::uint64_t r1, float* out) {
@@ -261,11 +628,29 @@ static void DequantizeRowsToF32(const std::uint8_t* raw, Type src,
         out[k - base] = ::GGML_FP16_TO_FP32(h);
       }
   } else if (src == (Type)30) {
+#if defined(__x86_64__) || defined(__i386__)
+    if (gqt::x86::Path() >= 1) {
+      DequantBf16Avx2(raw, r0 * ne0, (r1 - r0) * ne0, out);
+    } else
+#endif
     for (std::uint64_t r = r0; r < r1; ++r)
       for (std::uint64_t i = 0; i < ne0; ++i) {
         std::uint64_t k = r * ne0 + i;
         std::uint16_t h; std::memcpy(&h, &raw[k * 2], 2);
         out[k - base] = Bf16ToF32(h);
+      }
+  } else if (src == (Type)8) {
+    // Q8_0 (only with --allow-requantize): blocks of 32, a half-precision
+    // scale before 32 signed bytes.
+    const std::uint64_t blocks = ne0 / 32;
+    for (std::uint64_t r = r0; r < r1; ++r)
+      for (std::uint64_t b = 0; b < blocks; ++b) {
+        const std::uint8_t* const block = raw + (r * blocks + b) * 34;
+        std::uint16_t h; std::memcpy(&h, block, 2);
+        const float scale = ::GGML_FP16_TO_FP32(h);
+        float* const o = out + (r - r0) * ne0 + b * 32;
+        for (int i = 0; i < 32; ++i)
+          o[i] = scale * (float)(std::int8_t)block[2 + i];
       }
   } else {
     throw std::runtime_error("source tensor type " + std::to_string((int)src) +
@@ -273,7 +658,24 @@ static void DequantizeRowsToF32(const std::uint8_t* raw, Type src,
   }
 }
 
-static const char* kToolVersion = "superroc-quant 0.9.1";
+// The importance matrix is recorded by file name only: a path names a
+// machine and a user, and the output file is published. Its SHA-256 beside
+// it identifies the file.
+static std::string ImatrixName(const std::string& path) {
+  const std::size_t slash = path.find_last_of("/\\");
+  return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+static const char* kToolVersion = "superroc-quant 0.10";
+// Encoder id (SPEC-FQ1 part 5): changes whenever encoder bytes could change
+// (scale search, code selection, dequant, row encoders). Bump with any such
+// change; reuse requires an exact match.
+static const char* kEncoderId = "sq-enc-0.10";
+static std::string ToolVersionForManifest() {
+  if (const char* v = ::superroc::core::GetEnv("GQT_TOOL_VERSION_FOR_TEST"))
+    if (*v) return std::string(v);
+  return kToolVersion;
+}
 
 // ---- v0.9: publish + one-writer helpers -------------------------
 
@@ -478,6 +880,196 @@ class HashThreadJoiner {
 };
 
 
+// ---- input-hash given/cache helpers (SPEC-FQ1 part 3) ----
+static std::string BaseNameOf(const std::string& p) {
+  size_t q = p.find_last_of("/\\");
+  return q == std::string::npos ? p : p.substr(q + 1);
+}
+static bool IsHex64(const std::string& s) {
+  if (s.size() != 64) return false;
+  for (char c : s)
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+          (c >= 'A' && c <= 'F')))
+      return false;
+  return true;
+}
+static std::string LowerHex(std::string s) {
+  for (char& c : s)
+    if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+  return s;
+}
+// Parse a sha256sum-format file: lines "sha256  basename" (two spaces or
+// "*"). Returns basename -> lowercase sha. Throws on malformed lines.
+static std::map<std::string, std::string> LoadGivenShaFile(
+    const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("cannot open --input-sha256 file: " + path);
+  std::map<std::string, std::string> out;
+  std::string line;
+  int lineno = 0;
+  while (std::getline(f, line)) {
+    ++lineno;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    size_t a = line.find_first_not_of(" \t");
+    if (a == std::string::npos) continue;  // blank
+    if (line[a] == '#') continue;
+    size_t b = line.find_first_of(" \t", a);
+    if (b == std::string::npos)
+      throw std::runtime_error("--input-sha256 " + path + ":" +
+                               std::to_string(lineno) + ": bad line");
+    std::string hash = line.substr(a, b - a);
+    size_t c = line.find_first_not_of(" \t", b);
+    if (c == std::string::npos)
+      throw std::runtime_error("--input-sha256 " + path + ":" +
+                               std::to_string(lineno) + ": bad line");
+    if (line[c] == '*') ++c;
+    std::string name = line.substr(c);
+    // trim trailing whitespace
+    while (!name.empty() && (name.back() == ' ' || name.back() == '\t'))
+      name.pop_back();
+    if (!IsHex64(hash))
+      throw std::runtime_error("--input-sha256 " + path + ":" +
+                               std::to_string(lineno) + ": bad sha256");
+    if (name.empty())
+      throw std::runtime_error("--input-sha256 " + path + ":" +
+                               std::to_string(lineno) + ": bad line");
+    out[BaseNameOf(name)] = LowerHex(hash);
+  }
+  return out;
+}
+struct HashCacheKey {
+  std::uint64_t dev = 0, ino = 0, size = 0, mtime_ns = 0;
+  std::string Str() const {
+    char b[128];
+    std::snprintf(b, sizeof b, "%llu:%llu:%llu:%llu",
+                  (unsigned long long)dev, (unsigned long long)ino,
+                  (unsigned long long)size, (unsigned long long)mtime_ns);
+    return b;
+  }
+};
+static bool StatCacheKey(const std::string& path, HashCacheKey& k,
+                         std::uint64_t& size_out) {
+  struct stat st;
+  if (::stat(path.c_str(), &st) != 0) return false;
+  k.dev = (std::uint64_t)st.st_dev;
+  k.ino = (std::uint64_t)st.st_ino;
+  k.size = (std::uint64_t)st.st_size;
+#if defined(__linux__)
+  k.mtime_ns = (std::uint64_t)st.st_mtim.tv_sec * 1000000000ULL +
+               (std::uint64_t)st.st_mtim.tv_nsec;
+#else
+  k.mtime_ns = (std::uint64_t)st.st_mtime * 1000000000ULL;
+#endif
+  size_out = k.size;
+  return true;
+}
+static std::string HashCachePath() {
+  const char* xdg = ::superroc::core::GetEnv("XDG_CACHE_HOME");
+  std::string base;
+  if (xdg && *xdg)
+    base = xdg;
+  else {
+    const char* home = ::superroc::core::GetEnv("HOME");
+    if (!home || !*home) return "";
+    base = std::string(home) + "/.cache";
+  }
+  return base + "/superroc/quant-hash.json";
+}
+// Our cache JSON: {"version":1,"entries":[{"dev":D,"ino":I,"size":S,
+// "mtime_ns":M,"sha256":"..."}, ...]}. Parser only handles our writer's
+// fixed key order.
+static std::map<std::string, std::string> LoadHashCache(
+    const std::string& path) {
+  std::map<std::string, std::string> out;
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return out;
+  std::string s((std::istreambuf_iterator<char>(f)),
+                std::istreambuf_iterator<char>());
+  size_t p = 0;
+  auto parse_ull = [&](const char* key, std::uint64_t& v, size_t& pos) -> bool {
+    size_t k = s.find(key, pos);
+    if (k == std::string::npos) return false;
+    k = s.find(':', k);
+    if (k == std::string::npos) return false;
+    ++k;
+    while (k < s.size() && (s[k] == ' ' || s[k] == '\t')) ++k;
+    std::uint64_t x = 0;
+    bool any = false;
+    while (k < s.size() && s[k] >= '0' && s[k] <= '9') {
+      x = x * 10 + (std::uint64_t)(s[k] - '0');
+      ++k;
+      any = true;
+    }
+    if (!any) return false;
+    v = x;
+    pos = k;
+    return true;
+  };
+  while (true) {
+    size_t dpos = p;
+    std::uint64_t dev, ino, size, mns;
+    if (!parse_ull("\"dev\"", dev, dpos)) break;
+    if (!parse_ull("\"ino\"", ino, dpos)) break;
+    if (!parse_ull("\"size\"", size, dpos)) break;
+    if (!parse_ull("\"mtime_ns\"", mns, dpos)) break;
+    size_t hk = s.find("\"sha256\"", dpos);
+    if (hk == std::string::npos) break;
+    hk = s.find('"', hk + 8);
+    if (hk == std::string::npos) break;
+    ++hk;
+    size_t he = s.find('"', hk);
+    if (he == std::string::npos) break;
+    std::string sha = s.substr(hk, he - hk);
+    if (!IsHex64(sha)) {
+      p = he + 1;
+      continue;
+    }
+    char kb[128];
+    std::snprintf(kb, sizeof kb, "%llu:%llu:%llu:%llu",
+                  (unsigned long long)dev, (unsigned long long)ino,
+                  (unsigned long long)size, (unsigned long long)mns);
+    out[kb] = LowerHex(sha);
+    p = he + 1;
+  }
+  return out;
+}
+static void SaveHashCache(const std::string& path,
+                          const std::map<std::string, std::string>& m) {
+  if (path.empty() || m.empty()) return;
+  try {
+    size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos) {
+      std::error_code ec;
+      std::filesystem::create_directories(path.substr(0, slash), ec);
+    }
+    std::string tmp = path + ".tmp." + std::to_string((long)::getpid());
+    {
+      std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+      if (!f) return;
+      f << "{\"version\":1,\"entries\":[";
+      bool first = true;
+      for (auto& [k, sha] : m) {
+        // k is "dev:ino:size:mtime_ns"
+        unsigned long long dev = 0, ino = 0, size = 0, mns = 0;
+        std::sscanf(k.c_str(), "%llu:%llu:%llu:%llu", &dev, &ino, &size, &mns);
+        if (!first) f << ",";
+        first = false;
+        f << "{\"dev\":" << dev << ",\"ino\":" << ino << ",\"size\":" << size
+          << ",\"mtime_ns\":" << mns << ",\"sha256\":\"" << sha << "\"}";
+      }
+      f << "]}";
+      f.flush();
+      f.close();
+      if (!f) {
+        ::unlink(tmp.c_str());
+        return;
+      }
+    }
+    ::rename(tmp.c_str(), path.c_str());
+  } catch (...) {
+  }
+}
+
 // `superroc-quant census <file.gguf> [--json]`: header census.
 int CensusMain(const std::vector<std::string>& args) {
   std::string file;
@@ -518,6 +1110,807 @@ int CensusMain(const std::vector<std::string>& args) {
   return 0;
 }
 
+// `superroc-quant types FILE.gguf`: print the .tsv that --like accepts
+// (name<TAB>TYPE per tensor, with "#file_type<TAB>N" first).
+int TypesMain(const std::vector<std::string>& args) {
+  std::string file;
+  for (size_t i = 1; i < args.size(); ++i) {
+    if (!args[i].empty() && args[i][0] == '-') {
+      std::cerr << "unknown types option: " << args[i] << "\n";
+      return 2;
+    } else if (file.empty()) {
+      file = args[i];
+    } else {
+      std::cerr << "types takes one file\n";
+      return 2;
+    }
+  }
+  if (file.empty()) {
+    std::cerr << "usage: superroc-quant types <file.gguf>\n";
+    return 2;
+  }
+  gqt::GgufFile f;
+  try {
+    f = gqt::LoadCensusFile(file);
+  } catch (const std::exception& e) {
+    std::cerr << "superroc-quant types: " << e.what() << "\n";
+    return 2;
+  }
+  std::uint32_t ftype = 0;
+  bool has_ftype = false;
+  for (auto& [k, v] : f.kv) {
+    if (k == "general.file_type" && v.type == gqt::ValType::kUint32 &&
+        v.scalar_bytes.size() >= 4) {
+      std::memcpy(&ftype, v.scalar_bytes.data(), 4);
+      has_ftype = true;
+      break;
+    }
+  }
+  if (has_ftype) std::cout << "#file_type\t" << ftype << "\n";
+  for (auto& t : f.tensors)
+    std::cout << t.name << "\t" << gqt::TypeName(t.type) << "\n";
+  return 0;
+}
+
+// ---- SPEC-FQ3 part 3: verify-manifest helpers ----
+static std::string JsonStringField(const std::string& js, const std::string& key,
+                                   bool& found);
+static std::string JsonNestedSha(const std::string& js, const std::string& outer,
+                                 bool& is_null);
+// Parse one JSON string literal starting at s (s[*p] == '"'); appends the
+// unescaped value to out and advances *p past the closing quote.
+static bool JsonParseString(const std::string& s, size_t* p, std::string* out) {
+  size_t i = *p;
+  if (i >= s.size() || s[i] != '"') return false;
+  ++i;
+  std::string o;
+  while (i < s.size() && s[i] != '"') {
+    if (s[i] == '\\' && i + 1 < s.size()) {
+      ++i;
+      char e = s[i];
+      if (e == 'n') o += '\n';
+      else if (e == 'r') o += '\r';
+      else if (e == 't') o += '\t';
+      else if (e == 'b') o += '\b';
+      else if (e == 'f') o += '\f';
+      else if (e == 'u' && i + 4 < s.size()) {
+        unsigned v = 0;
+        for (int k = 1; k <= 4; ++k) {
+          char h = s[i + k];
+          v <<= 4;
+          if (h >= '0' && h <= '9') v += (unsigned)(h - '0');
+          else if (h >= 'a' && h <= 'f') v += (unsigned)(h - 'a' + 10);
+          else if (h >= 'A' && h <= 'F') v += (unsigned)(h - 'A' + 10);
+          else { o += '?'; v = 0; break; }
+        }
+        o += (char)(v & 0xFF);
+        i += 4;
+      } else o += e;
+      ++i;
+    } else {
+      o += s[i++];
+    }
+  }
+  if (i >= s.size()) return false;
+  *p = i + 1;
+  *out = o;
+  return true;
+}
+// Bounds [lb, rb] of the object value of "key" at or after pos, or false.
+static bool JsonObjectBounds(const std::string& s, const std::string& key,
+                             size_t pos, size_t* lb, size_t* rb) {
+  std::string pat = "\"" + key + "\"";
+  size_t k = s.find(pat, pos);
+  if (k == std::string::npos) return false;
+  k = s.find(':', k + pat.size());
+  if (k == std::string::npos) return false;
+  ++k;
+  while (k < s.size() && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r')) ++k;
+  if (k >= s.size() || s[k] != '{') return false;
+  int depth = 0;
+  bool in_str = false;
+  for (size_t i = k; i < s.size(); ++i) {
+    if (in_str) {
+      if (s[i] == '\\') { ++i; continue; }
+      if (s[i] == '"') in_str = false;
+      continue;
+    }
+    if (s[i] == '"') { in_str = true; continue; }
+    if (s[i] == '{') ++depth;
+    if (s[i] == '}') {
+      if (--depth == 0) { *lb = k; *rb = i; return true; }
+    }
+  }
+  return false;
+}
+// All "name": value pairs inside object bounds [lb, rb]; values are the raw
+// JSON (unescaped strings without quotes, numbers/bare words as written).
+static std::map<std::string, std::string> JsonObjectPairs(const std::string& s,
+                                                          size_t lb, size_t rb) {
+  std::map<std::string, std::string> out;
+  size_t p = lb + 1;
+  while (p < rb) {
+    size_t q = s.find('"', p);
+    if (q == std::string::npos || q >= rb) break;
+    std::string key;
+    size_t qp = q;
+    if (!JsonParseString(s, &qp, &key)) break;
+    size_t c = s.find(':', qp);
+    if (c == std::string::npos || c >= rb) break;
+    size_t v = c + 1;
+    while (v < rb && (s[v] == ' ' || s[v] == '\t' || s[v] == '\n' || s[v] == '\r')) ++v;
+    if (v >= rb) break;
+    if (s[v] == '"') {
+      std::string val;
+      if (!JsonParseString(s, &v, &val)) break;
+      out[key] = val;
+      p = v;
+    } else {
+      size_t e = v;
+      while (e < rb && s[e] != ',' && s[e] != '}') ++e;
+      std::string val = s.substr(v, e - v);
+      while (!val.empty() && (val.back() == ' ' || val.back() == '\t' ||
+                              val.back() == '\n' || val.back() == '\r'))
+        val.pop_back();
+      out[key] = val;
+      p = e + 1;
+    }
+  }
+  return out;
+}
+
+// `superroc-quant verify-manifest OUT.gguf [MANIFEST]`: recompute the output's
+// sha256 and size and compare with the manifest; check every
+// superroc.quant.* key the manifest lists is in the header with the same
+// value. Exit 0 on success, 4 with one line per mismatch, 2 on usage/IO.
+int VerifyManifestMain(const std::vector<std::string>& args) {
+  std::string out, man;
+  for (size_t i = 1; i < args.size(); ++i) {
+    if (!args[i].empty() && args[i][0] == '-' && args[i] != "-") {
+      std::cerr << "unknown verify-manifest option: " << args[i] << "\n";
+      return 2;
+    } else if (out.empty()) {
+      out = args[i];
+    } else if (man.empty()) {
+      man = args[i];
+    } else {
+      std::cerr << "usage: superroc-quant verify-manifest OUT.gguf [MANIFEST]\n";
+      return 2;
+    }
+  }
+  if (out.empty()) {
+    std::cerr << "usage: superroc-quant verify-manifest OUT.gguf [MANIFEST]\n";
+    return 2;
+  }
+  if (man.empty()) man = out + ".manifest.json";
+  std::string js;
+  {
+    std::ifstream f(man, std::ios::binary);
+    if (!f) { std::cerr << "error: cannot open manifest: " << man << "\n"; return 2; }
+    js.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  }
+  gqt::GgufFile f;
+  try {
+    f = gqt::LoadGgufHeaderOnly(out);
+  } catch (const std::exception& e) {
+    std::cerr << "error: cannot open output: " << out << ": " << e.what() << "\n";
+    return 2;
+  }
+  std::vector<std::string> mismatches;
+  // Output sha256 + size.
+  {
+    std::uint64_t actual_bytes = 0;
+    std::string actual_sha;
+    try {
+      actual_sha = gqt::Sha256File(out, &actual_bytes);
+    } catch (const std::exception& e) {
+      std::cerr << "error: cannot hash output: " << out << ": " << e.what() << "\n";
+      return 2;
+    }
+    size_t ok = js.find("\"output\"");
+    bool have_output = false;
+    std::string exp_sha;
+    std::uint64_t exp_bytes = 0;
+    bool exp_have_bytes = false;
+    if (ok != std::string::npos) {
+      size_t c = js.find(':', ok + 8);
+      if (c != std::string::npos) {
+        size_t v = c + 1;
+        while (v < js.size() && (js[v] == ' ' || js[v] == '\t' || js[v] == '\n' || js[v] == '\r')) ++v;
+        if (js.compare(v, 4, "null") != 0 && v < js.size() && js[v] == '{') {
+          size_t lb = 0, rb = 0;
+          if (JsonObjectBounds(js, "output", 0, &lb, &rb)) {
+            auto pairs = JsonObjectPairs(js, lb, rb);
+            auto it = pairs.find("sha256");
+            if (it != pairs.end() && it->second != "null" && !it->second.empty()) {
+              exp_sha = it->second;
+              have_output = true;
+            }
+            auto ib = pairs.find("bytes");
+            if (ib != pairs.end()) {
+              try { exp_bytes = std::stoull(ib->second); exp_have_bytes = true; } catch (...) {}
+            }
+          }
+        }
+      }
+    }
+    if (!have_output) {
+      mismatches.push_back("mismatch output.sha256: manifest has no output sha256");
+    } else if (LowerHex(exp_sha) != LowerHex(actual_sha)) {
+      mismatches.push_back("mismatch output.sha256: manifest " + LowerHex(exp_sha) +
+                           " != file " + LowerHex(actual_sha));
+    }
+    if (!exp_have_bytes) {
+      mismatches.push_back("mismatch output.bytes: manifest has no output bytes");
+    } else if (exp_bytes != actual_bytes) {
+      mismatches.push_back("mismatch output.bytes: manifest " + std::to_string(exp_bytes) +
+                           " != file " + std::to_string(actual_bytes));
+    }
+  }
+  // Expected superroc.quant.* keys from the manifest.
+  std::map<std::string, std::string> expected;
+  {
+    // Legacy top-level fields (old manifests without quant_keys).
+    bool bfound = false;
+    std::string tool = JsonStringField(js, "tool", bfound);
+    if (bfound) expected["superroc.quant.tool"] = tool;
+    std::string recipe = JsonStringField(js, "recipe", bfound);
+    if (bfound) expected["superroc.quant.recipe"] = recipe;
+    bool nfound = false;
+    std::string imsha = JsonNestedSha(js, "imatrix", nfound);
+    bool have_imatrix = (!nfound && !imsha.empty());
+    if (have_imatrix) expected["superroc.quant.imatrix.sha256"] = imsha;
+    // post_pass is only in the header when --imatrix was given (same gate as
+    // the writer above), so only expect it for weighted manifests.
+    if (have_imatrix) {
+      bool pfound = false;
+      std::string pp2 = JsonStringField(js, "post_pass", pfound);
+      if (pfound) expected["superroc.quant.post_pass"] = pp2;
+    }
+    std::string like = JsonNestedSha(js, "like", nfound);
+    if (!nfound && !like.empty()) expected["superroc.quant.like"] = like;
+    size_t hk = js.find("\"head_flags\"");
+    if (hk != std::string::npos) {
+      size_t hb = js.find('{', hk), he = js.find('}', hk);
+      if (hb != std::string::npos && he != std::string::npos && he > hb) {
+        std::string seg = js.substr(hb, he - hb);
+        size_t qk = seg.find("\"output_tensor_type\"");
+        if (qk != std::string::npos) {
+          size_t cc = seg.find(':', qk);
+          if (cc != std::string::npos) {
+            size_t vv = cc + 1;
+            while (vv < seg.size() && (seg[vv] == ' ' || seg[vv] == '\t')) ++vv;
+            if (seg.compare(vv, 4, "null") != 0 && vv < seg.size() && seg[vv] == '"') {
+              ++vv;
+              size_t ee = seg.find('"', vv);
+              if (ee != std::string::npos)
+                expected["superroc.quant.output_tensor_type"] = seg.substr(vv, ee - vv);
+            }
+          }
+        }
+        qk = seg.find("\"token_embedding_type\"");
+        if (qk != std::string::npos) {
+          size_t cc = seg.find(':', qk);
+          if (cc != std::string::npos) {
+            size_t vv = cc + 1;
+            while (vv < seg.size() && (seg[vv] == ' ' || seg[vv] == '\t')) ++vv;
+            if (seg.compare(vv, 4, "null") != 0 && vv < seg.size() && seg[vv] == '"') {
+              ++vv;
+              size_t ee = seg.find('"', vv);
+              if (ee != std::string::npos)
+                expected["superroc.quant.token_embedding_type"] = seg.substr(vv, ee - vv);
+            }
+          }
+        }
+      }
+    }
+    // quant_keys object (new manifests): full superroc.quant.* keys.
+    size_t qlb = 0, qrb = 0;
+    if (JsonObjectBounds(js, "quant_keys", 0, &qlb, &qrb)) {
+      for (auto& kv : JsonObjectPairs(js, qlb, qrb)) expected[kv.first] = kv.second;
+    }
+    // provenance object (new manifests): KEY -> superroc.quant.KEY.
+    size_t plb = 0, prb = 0;
+    if (JsonObjectBounds(js, "provenance", 0, &plb, &prb)) {
+      for (auto& kv : JsonObjectPairs(js, plb, prb)) {
+        if (kv.second == "null") continue;
+        expected["superroc.quant." + kv.first] = kv.second;
+      }
+    }
+  }
+  std::map<std::string, const gqt::KvValue*> header;
+  for (auto& [k, v] : f.kv) header[k] = &v;
+  auto header_string = [&](const gqt::KvValue* v) -> std::string {
+    if (v->type == gqt::ValType::kString) return v->str;
+    if (v->type == gqt::ValType::kUint32 && v->scalar_bytes.size() >= 4) {
+      std::uint32_t x = 0;
+      std::memcpy(&x, v->scalar_bytes.data(), 4);
+      return std::to_string(x);
+    }
+    if (v->type == gqt::ValType::kFloat32 && v->scalar_bytes.size() >= 4) {
+      float x = 0;
+      std::memcpy(&x, v->scalar_bytes.data(), 4);
+      char b[64];
+      std::snprintf(b, sizeof b, "%.6g", (double)x);
+      return std::string(b);
+    }
+    return "";
+  };
+  for (auto& kv : expected) {
+    auto it = header.find(kv.first);
+    if (it == header.end()) {
+      mismatches.push_back("mismatch " + kv.first + ": manifest lists '" +
+                           kv.second + "' but header is missing");
+      continue;
+    }
+    std::string got = header_string(it->second);
+    std::string want = kv.second;
+    bool same = (got == want);
+    if (!same && it->second->type == gqt::ValType::kUint32) {
+      // Numeric compare (manifest numbers vs quoted digits).
+      try {
+        same = (std::stoull(got) == std::stoull(want));
+      } catch (...) {}
+    }
+    if (!same) {
+      mismatches.push_back("mismatch " + kv.first + ": manifest '" + want +
+                           "' != header '" + got + "'");
+    }
+  }
+  for (auto& m : mismatches) std::cout << m << "\n";
+  return mismatches.empty() ? 0 : 4;
+}
+
+// ---- --like helpers (SPEC-FQ1 part 4) ----
+struct LikeTable {
+  std::map<std::string, Type> types;  // tensor name -> type
+  int file_type = -1;                 // from REF gguf or #file_type, -1 if none
+  int format_version = 1;             // REF gguf superroc.quant.format_version
+  std::string sha;                    // sha256 of canonical type table
+};
+static std::string CanonicalLikeString(const std::map<std::string, Type>& m) {
+  std::string s;
+  for (auto& [n, t] : m) {
+    s += n;
+    s += '\t';
+    s += gqt::TypeName(t);
+    s += '\n';
+  }
+  return s;
+}
+static bool EndsWith(const std::string& s, const std::string& suf) {
+  return s.size() >= suf.size() &&
+         s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+static LikeTable LoadLikeRef(const std::string& ref) {
+  LikeTable lt;
+  if (EndsWith(ref, ".gguf")) {
+    gqt::GgufFile f = gqt::LoadCensusFile(ref);  // header only
+    for (auto& t : f.tensors) lt.types[t.name] = t.type;
+    for (auto& [k, v] : f.kv) {
+      if (k == "general.file_type" && v.type == gqt::ValType::kUint32 &&
+          v.scalar_bytes.size() >= 4) {
+        std::uint32_t x = 0;
+        std::memcpy(&x, v.scalar_bytes.data(), 4);
+        lt.file_type = (int)x;
+      } else if (k == "superroc.quant.format_version" &&
+                 v.type == gqt::ValType::kUint32 &&
+                 v.scalar_bytes.size() >= 4) {
+        std::uint32_t x = 0;
+        std::memcpy(&x, v.scalar_bytes.data(), 4);
+        lt.format_version = (int)x;
+      }
+    }
+  } else {
+    std::ifstream fi(ref, std::ios::binary);
+    if (!fi) throw std::runtime_error("cannot open --like file: " + ref);
+    std::string line;
+    int lineno = 0;
+    while (std::getline(fi, line)) {
+      ++lineno;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty()) continue;
+      if (line[0] == '#') {
+        // Only #file_type is meaningful; ignore other # lines.
+        auto tab = line.find('\t');
+        if (tab != std::string::npos && line.substr(0, tab) == "#file_type") {
+          try {
+            lt.file_type = std::stoi(line.substr(tab + 1));
+          } catch (...) {
+            throw std::runtime_error("--like " + ref + ":" +
+                                     std::to_string(lineno) + ": bad file_type");
+          }
+        }
+        continue;
+      }
+      auto tab = line.find('\t');
+      if (tab == std::string::npos)
+        throw std::runtime_error("--like " + ref + ":" +
+                                 std::to_string(lineno) + ": bad line");
+      std::string name = line.substr(0, tab);
+      std::string typ = line.substr(tab + 1);
+      while (!typ.empty() && (typ.back() == ' ' || typ.back() == '\t'))
+        typ.pop_back();
+      auto it = TypeNames().find(typ);
+      if (it == TypeNames().end())
+        throw std::runtime_error("--like " + ref + ":" +
+                                 std::to_string(lineno) + ": unknown type " +
+                                 typ);
+      lt.types[name] = it->second;
+      bool has_g4 = (it->second == (Type)120 || it->second == (Type)121);
+      if (has_g4) lt.format_version = 2;
+    }
+    if (lt.types.empty())
+      throw std::runtime_error("--like " + ref + ": no entries");
+  }
+  if (lt.types.empty())
+    throw std::runtime_error("--like " + ref + ": no entries");
+  {
+    std::string canon = CanonicalLikeString(lt.types);
+    lt.sha = gqt::Sha256Hex(
+        std::vector<std::uint8_t>(canon.begin(), canon.end()));
+  }
+  return lt;
+}
+// Nearest lower blk.N donor for a missing tensor: same name with blk.K for
+// the largest K < N present in the table. Returns "" when none.
+static std::string LikeDonor(const std::string& name,
+                             const std::map<std::string, Type>& m) {
+  auto p = name.find("blk.");
+  if (p == std::string::npos) return "";
+  size_t q = p + 4;
+  long n = 0;
+  bool any = false;
+  size_t r = q;
+  while (r < name.size() && name[r] >= '0' && name[r] <= '9') {
+    n = n * 10 + (name[r] - '0');
+    any = true;
+    ++r;
+  }
+  if (!any) return "";
+  std::string pre = name.substr(0, q), post = name.substr(r);
+  for (long k = n - 1; k >= 0; --k) {
+    std::string cand = pre + std::to_string(k) + post;
+    if (m.find(cand) != m.end()) return cand;
+  }
+  return "";
+}
+static std::string RecipeNameForFtype(int ftype, int fmt) {
+  if (fmt == 2) {
+    if (ftype == 105) return "G4_STRIX";
+    if (ftype == 106) return "G4_STRIX_LEAN";
+  }
+  switch (ftype) {
+    case 100: return "ROCmFP4";
+    case 101: return "LEAN";
+    case 102: return "COHERENT";
+    case 103: return "FAST";
+    case 104: return "FAST_COHERENT";
+    case 105: return "STRIX";
+    case 106: return "STRIX_LEAN";
+    default: return "";
+  }
+}
+
+// ---- --reuse helpers (SPEC-FQ1 part 5, minimal JSON readers) ----
+static std::string JsonStringField(const std::string& js, const std::string& key,
+                                   bool& found) {
+  found = false;
+  std::string pat = "\"" + key + "\"";
+  size_t k = js.find(pat);
+  if (k == std::string::npos) return "";
+  k = js.find(':', k + pat.size());
+  if (k == std::string::npos) return "";
+  ++k;
+  while (k < js.size() && (js[k] == ' ' || js[k] == '\t' || js[k] == '\n' ||
+                           js[k] == '\r'))
+    ++k;
+  if (k < js.size() && js.compare(k, 4, "null") == 0) return "";
+  if (k >= js.size() || js[k] != '"') return "";
+  ++k;
+  std::string out;
+  while (k < js.size() && js[k] != '"') {
+    if (js[k] == '\\' && k + 1 < js.size()) {
+      ++k;
+      out += js[k++];
+    } else {
+      out += js[k++];
+    }
+  }
+  found = true;
+  return out;
+}
+struct JsonTensorEntry {
+  std::vector<std::uint64_t> dims;
+  std::string source, target;
+};
+static bool JsonFieldIsNull(const std::string& js, const std::string& key) {
+  std::string pat = "\"" + key + "\"";
+  size_t k = js.find(pat);
+  if (k == std::string::npos) return false;
+  k = js.find(':', k + pat.size());
+  if (k == std::string::npos) return false;
+  ++k;
+  while (k < js.size() && (js[k] == ' ' || js[k] == '\t')) ++k;
+  return js.compare(k, 4, "null") == 0;
+}
+static std::string JsonNestedSha(const std::string& js, const std::string& outer,
+                                 bool& is_null) {
+  is_null = false;
+  std::string pat = "\"" + outer + "\"";
+  size_t k = js.find(pat);
+  if (k == std::string::npos) return "";
+  k = js.find(':', k + pat.size());
+  if (k == std::string::npos) return "";
+  ++k;
+  while (k < js.size() && (js[k] == ' ' || js[k] == '\t')) ++k;
+  if (js.compare(k, 4, "null") == 0) {
+    is_null = true;
+    return "";
+  }
+  size_t s = js.find("\"sha256\"", k);
+  if (s == std::string::npos) return "";
+  // Bound to outer object: find matching }? Assume first sha256 after outer
+  // key within a few hundred chars belongs to it (our writer emits
+  // {"path":..., "sha256":...}).
+  s = js.find(':', s + 8);
+  if (s == std::string::npos) return "";
+  ++s;
+  while (s < js.size() && (js[s] == ' ' || js[s] == '\t')) ++s;
+  if (js.compare(s, 4, "null") == 0) return "";
+  if (s >= js.size() || js[s] != '"') return "";
+  ++s;
+  size_t e = js.find('"', s);
+  if (e == std::string::npos) return "";
+  return js.substr(s, e - s);
+}
+static double JsonNestedScale(const std::string& js, const std::string& outer,
+                              bool& found) {
+  found = false;
+  std::string pat = "\"" + outer + "\"";
+  size_t k = js.find(pat);
+  if (k == std::string::npos) return 0;
+  size_t s = js.find("\"scale\"", k);
+  if (s == std::string::npos) return 0;
+  // Ensure scale belongs to outer (before next top-level key like "like" or
+  // "prune_layers"): bound search to 500 chars.
+  if (s > k + 500) return 0;
+  s = js.find(':', s + 7);
+  if (s == std::string::npos) return 0;
+  ++s;
+  while (s < js.size() && (js[s] == ' ' || js[s] == '\t')) ++s;
+  size_t e = s;
+  while (e < js.size() && (isdigit((unsigned char)js[e]) || js[e] == '.' ||
+                           js[e] == '-' || js[e] == '+' || js[e] == 'e' ||
+                           js[e] == 'E'))
+    ++e;
+  if (e == s) return 0;
+  try {
+    double v = std::stod(js.substr(s, e - s));
+    found = true;
+    return v;
+  } catch (...) {
+    return 0;
+  }
+}
+static std::map<std::string, JsonTensorEntry> JsonTensorTable(
+    const std::string& js) {
+  std::map<std::string, JsonTensorEntry> out;
+  size_t tk = js.find("\"tensor_table\"");
+  if (tk == std::string::npos) return out;
+  size_t lb = js.find('[', tk);
+  if (lb == std::string::npos) return out;
+  size_t p = lb + 1;
+  while (true) {
+    size_t nk = js.find("\"name\"", p);
+    if (nk == std::string::npos) break;
+    // Stop at closing of tensor_table ("]" before next name? Heuristic:
+    // names only appear inside table; after table comes "}\n". Break when
+    // we've passed the table's closing bracket: find matching ']' by depth.
+    // Simpler: bound by searching for next "\"name\"" – if none, done.
+    nk = js.find(':', nk + 6);
+    if (nk == std::string::npos) break;
+    ++nk;
+    while (nk < js.size() && js[nk] != '"') ++nk;
+    if (nk >= js.size()) break;
+    ++nk;
+    size_t ne = js.find('"', nk);
+    if (ne == std::string::npos) break;
+    std::string name = js.substr(nk, ne - nk);
+    // dims
+    size_t dk = js.find("\"dims\"", ne);
+    if (dk == std::string::npos) break;
+    dk = js.find('[', dk);
+    if (dk == std::string::npos) break;
+    size_t de = js.find(']', dk);
+    if (de == std::string::npos) break;
+    JsonTensorEntry e;
+    {
+      std::string inner = js.substr(dk + 1, de - dk - 1);
+      size_t q = 0;
+      while (q < inner.size()) {
+        while (q < inner.size() && (inner[q] == ' ' || inner[q] == ',' ||
+                                    inner[q] == '\t'))
+          ++q;
+        if (q >= inner.size()) break;
+        size_t r = q;
+        while (r < inner.size() && isdigit((unsigned char)inner[r])) ++r;
+        if (r == q) break;
+        e.dims.push_back(std::stoull(inner.substr(q, r - q)));
+        q = r;
+      }
+    }
+    size_t sk = js.find("\"source\"", de);
+    if (sk == std::string::npos) break;
+    sk = js.find('"', sk + 8);
+    if (sk == std::string::npos) break;
+    ++sk;
+    size_t se = js.find('"', sk);
+    if (se == std::string::npos) break;
+    e.source = js.substr(sk, se - sk);
+    size_t tk2 = js.find("\"target\"", se);
+    if (tk2 == std::string::npos) break;
+    tk2 = js.find('"', tk2 + 8);
+    if (tk2 == std::string::npos) break;
+    ++tk2;
+    size_t te = js.find('"', tk2);
+    if (te == std::string::npos) break;
+    e.target = js.substr(tk2, te - tk2);
+    out[name] = e;
+    p = te + 1;
+    // Stop if we've reached the end of the array: next ']' before next name?
+    size_t next_name = js.find("\"name\"", p);
+    size_t next_close = js.find(']', p);
+    // tensor_table is the last array before final "}"; dims arrays also have
+    // ']' – the heuristic above (next_close before next_name) would stop
+    // early because dims ']' appears... but we've already consumed dims.
+    // Instead, stop when no more names before the final "}\n}\n"? Just
+    // continue; loop ends when no more "\"name\"" (our manifest has no other
+    // "name" keys after tensor_table? tensor infos? No. Good.)
+    if (next_name == std::string::npos) break;
+    (void)next_close;
+  }
+  return out;
+}
+// ---- SPEC-FQ3 part 1: --provenance KEY=VALUE validation ----
+static bool IsProvenanceKey(const std::string& k) {
+  if (k.empty() || k.size() > 48) return false;
+  for (char c : k) {
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.'))
+      return false;
+  }
+  return true;
+}
+static bool IsProvenanceValue(const std::string& v) {
+  if (v.size() > 512) return false;
+  for (unsigned char c : v) {
+    if (c < 0x20 || c > 0x7E) return false;
+  }
+  return true;
+}
+// --sampling KEY=NUMBER as the key of the file, with the types that other
+// converters write; nothing when the key is unknown or the number out of the
+// range that the server follows.
+static std::optional<gqt::ExtraKv> SamplingKv(const std::string& key,
+                                              const std::string& number) {
+  struct Known { const char* key; bool whole; double low, high; };
+  static constexpr Known kKnown[] = {
+      {"temp", false, 0.0, 5.0},          {"top_k", true, 0.0, 1048576.0},
+      {"top_p", false, 0.01, 1.0},        {"min_p", false, 0.0, 0.99},
+      {"penalty_repeat", false, 0.1, 10.0},
+      {"penalty_last_n", true, 0.0, 1048576.0}};
+  for (const Known& known : kKnown) {
+    if (key != known.key) continue;
+    char* end = nullptr;
+    const double x = std::strtod(number.c_str(), &end);
+    if (number.empty() || *end != '\0' || !(x >= known.low && x <= known.high) ||
+        (known.whole && x != static_cast<double>(static_cast<std::int32_t>(x))))
+      return std::nullopt;
+    gqt::ExtraKv e;
+    e.key = "general.sampling." + key;
+    e.v.type = known.whole ? gqt::ValType::kInt32 : gqt::ValType::kFloat32;
+    e.v.scalar_bytes.resize(4);
+    const std::int32_t whole = static_cast<std::int32_t>(x);
+    const float real = static_cast<float>(x);
+    std::memcpy(e.v.scalar_bytes.data(),
+                known.whole ? static_cast<const void*>(&whole) : &real, 4);
+    return e;
+  }
+  return std::nullopt;
+}
+// True when KEY collides with a key the tool writes itself as
+// superroc.quant.<KEY>: the exact tool keys plus the imatrix.* family and
+// the lora* family (any KEY starting with "lora").
+static bool IsProvenanceCollision(const std::string& k) {
+  if (k == "tool" || k == "recipe" || k == "format_version" || k == "like" ||
+      k == "post_pass" || k == "output_tensor_type" ||
+      k == "token_embedding_type" || k == "fp4_steps")
+    return true;
+  if (k == "imatrix" || (k.size() > 8 && k.compare(0, 8, "imatrix.") == 0))
+    return true;
+  if (k.size() >= 4 && k.compare(0, 4, "lora") == 0) return true;
+  return false;
+}
+
+static std::vector<std::string> JsonInputShas(const std::string& js) {
+  std::vector<std::string> out;
+  size_t ik = js.find("\"inputs\"");
+  if (ik == std::string::npos) return out;
+  size_t lb = js.find('[', ik);
+  if (lb == std::string::npos) return out;
+  // Inputs entries contain no arrays, so the first ']' closes the list.
+  size_t rb = js.find(']', lb);
+  if (rb == std::string::npos) return out;
+  size_t p = lb;
+  while (true) {
+    size_t k = js.find("\"sha256\"", p);
+    if (k == std::string::npos || k > rb) break;
+    k = js.find(':', k + 8);
+    if (k == std::string::npos || k > rb) break;
+    ++k;
+    while (k < rb && (js[k] == ' ' || js[k] == '\t')) ++k;
+    if (k + 4 <= rb && js.compare(k, 4, "null") == 0) {
+      out.push_back("");
+      p = k + 4;
+      continue;
+    }
+    if (k >= rb || js[k] != '"') break;
+    ++k;
+    size_t e = js.find('"', k);
+    if (e == std::string::npos || e > rb) break;
+    out.push_back(js.substr(k, e - k));
+    p = e + 1;
+  }
+  return out;
+}
+
+// The header of a file that is still arriving at `part` (and is renamed to
+// `in` when it is complete). Only bytes that are there are read: when the
+// header reaches past them, it is read again as soon as more have come.
+static gqt::GgufFile LoadArrivingGguf(const std::string& part,
+                                      const std::string& in,
+                                      const gqt::ArrivingInput& arriving) {
+  std::uint64_t ready = arriving.WaitForMoreThan(0);
+  int fd = ::open(part.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) fd = ::open(in.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) throw std::runtime_error("cannot open " + part + " or " + in);
+  std::string head;
+  for (std::uint64_t most = 64ull << 20;;) {
+    while (head.size() < std::min(ready, most)) {
+      const std::size_t at = head.size();
+      head.resize(std::min<std::uint64_t>(std::min(ready, most), at + (16u << 20)));
+      const ssize_t n = ::pread(fd, head.data() + at, head.size() - at, (off_t)at);
+      head.resize(at + (n > 0 ? (std::size_t)n : 0));
+      if (n <= 0 && errno != EINTR) throw std::runtime_error("cannot read " + part);
+    }
+    std::istringstream bytes(head);
+    try {
+      gqt::HeaderResult header = gqt::LoadHeaderStream(bytes);
+      gqt::GgufFile f;
+      f.alignment = header.alignment;
+      f.kv = std::move(header.kv);
+      f.tensors = std::move(header.tensors);
+      f.shard_paths.push_back(in);
+      f.shard_databases.push_back(header.data_base);
+      f.open_fd = fd;
+      for (const auto& [key, value] : f.kv) {
+        if (key == "split.count" && value.scalar_bytes != std::vector<std::uint8_t>{1, 0})
+          throw std::runtime_error("a split input cannot be read while it arrives");
+      }
+      return f;
+    } catch (const std::exception&) {
+      if (!bytes.fail()) throw;  // not a matter of missing bytes
+    }
+    if (head.size() == most) {
+      most *= 4;
+      continue;
+    }
+    const std::uint64_t more = arriving.WaitForMoreThan(ready);
+    if (more <= ready) throw std::runtime_error("the input ends inside its header");
+    ready = more;
+  }
+}
+
 int main(int argc, char** argv) {
   // v0.8: an 8 GiB file-size limit (RLIMIT_FSIZE) must
   // arrive as a failed write -- handled, exit 2 -- instead of killing the
@@ -526,11 +1919,15 @@ int main(int argc, char** argv) {
   const auto t_start = std::chrono::steady_clock::now();
   std::vector<std::string> args(argv + 1, argv + argc);
   if (!args.empty() && args[0] == "census") return CensusMain(args);
+  if (!args.empty() && args[0] == "types") return TypesMain(args);
+  if (!args.empty() && args[0] == "verify-manifest") return VerifyManifestMain(args);
   bool allow_requantize = false, pure = false, dry_run = false, leave_output = false;
   bool g4_format2 = false;  // G4 files carry superroc.quant.format_version = 2
   std::vector<std::pair<std::string, Type>> overrides;
   std::string in, out, recipe_name, recipe_file;
   std::string imatrix_file;  // Fork imatrix GGUF (weighted ROC encode)
+  std::string lora_file;     // Low-rank adapter GGUF merged before encoding
+  double lora_scale = 1.0;
   std::string prune_layers;  // Comma/space list of block layers to drop
   // v0.5: --protect files, the fork head flags, trace, manifest.
   std::vector<std::string> protect_files;
@@ -545,7 +1942,21 @@ int main(int argc, char** argv) {
   // (7.71 -> 8.60), while the imatrix weighting alone beats the fork. The flag
   // remains for the user who wants the weighted-MSE-optimal variant.
   bool post_pass = false;
+  // FP4 step set: 1 (types 100/101), 2 (130/131) or 3 (132/133). Default 1.
+  int steps = 1;
+  bool steps_given = false;
   int nthread = 1;
+  bool nthread_given = false;
+  std::string input_sha256_file;
+  std::string input_part;  // --input-part: the input still arrives here
+  bool rehash = false;
+  std::string like_ref;
+  std::string reuse_prev, reuse_manifest;
+  bool no_manifest = false;
+  // SPEC-FQ3 part 1: --provenance KEY=VALUE (repeatable), kept in
+  // command-line order.
+  std::vector<std::pair<std::string, std::string>> provenance;
+  std::vector<gqt::ExtraKv> sampling;
 
   for (size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
@@ -603,19 +2014,152 @@ int main(int argc, char** argv) {
       if (++i >= args.size()) { std::cerr << "missing --prune-layers value\n"; return 2; }
       prune_layers = args[i];
     }
+    else if (a == "--lora") {
+      if (++i >= args.size()) { std::cerr << "missing --lora value\n"; return 2; }
+      lora_file = args[i];
+    }
+    else if (a == "--lora-scale") {
+      if (++i >= args.size()) { std::cerr << "missing --lora-scale value\n"; return 2; }
+      try {
+        size_t used = 0;
+        lora_scale = std::stod(args[i], &used);
+        if (used != args[i].size()) throw std::runtime_error("trailing characters");
+      } catch (...) {
+        std::cerr << "bad --lora-scale value: " << args[i] << "\n"; return 2;
+      }
+      if (!std::isfinite(lora_scale)) {
+        std::cerr << "bad --lora-scale value: " << args[i] << "\n"; return 2;
+      }
+    }
     else if (a == "--post-pass") post_pass = true;
     else if (a == "--no-post-pass") post_pass = false;
+    else if (a == "--steps") {
+      if (++i >= args.size()) { std::cerr << "missing --steps value\n"; return 2; }
+      if (args[i] == "1") { steps = 1; steps_given = true; }
+      else if (args[i] == "2") { steps = 2; steps_given = true; }
+      else if (args[i] == "3") { steps = 3; steps_given = true; }
+      else { std::cerr << "bad --steps value: " << args[i] << " (want 1, 2 or 3)\n"; return 2; }
+    }
+    else if (a == "--input-sha256") {
+      if (++i >= args.size()) { std::cerr << "missing --input-sha256 value\n"; return 2; }
+      input_sha256_file = args[i];
+    }
+    else if (a == "--input-part") {
+      if (++i >= args.size()) { std::cerr << "missing --input-part value\n"; return 2; }
+      input_part = args[i];
+    }
+    else if (a == "--rehash") rehash = true;
+    else if (a == "--like") {
+      if (++i >= args.size()) { std::cerr << "missing --like value\n"; return 2; }
+      like_ref = args[i];
+    }
+    else if (a == "--reuse") {
+      if (++i >= args.size()) { std::cerr << "missing --reuse value\n"; return 2; }
+      reuse_prev = args[i];
+    }
+    else if (a == "--reuse-manifest") {
+      if (++i >= args.size()) { std::cerr << "missing --reuse-manifest value\n"; return 2; }
+      reuse_manifest = args[i];
+    }
+    else if (a == "--no-manifest") no_manifest = true;
+    else if (a == "--provenance") {
+      if (++i >= args.size()) { std::cerr << "missing --provenance value\n"; return 2; }
+      const std::string v = args[i];
+      auto eq = v.find('=');
+      if (eq == std::string::npos) {
+        std::cerr << "bad --provenance " << v << ": want KEY=VALUE\n";
+        return 2;
+      }
+      std::string key = v.substr(0, eq), val = v.substr(eq + 1);
+      if (!IsProvenanceKey(key)) {
+        std::cerr << "bad --provenance " << v << ": bad key '" << key << "'\n";
+        return 2;
+      }
+      if (!IsProvenanceValue(val)) {
+        std::cerr << "bad --provenance " << v << ": bad value for key '" << key << "'\n";
+        return 2;
+      }
+      for (auto& kv : provenance) {
+        if (kv.first == key) {
+          std::cerr << "bad --provenance " << v << ": duplicate key '" << key << "'\n";
+          return 2;
+        }
+      }
+      if (IsProvenanceCollision(key)) {
+        std::cerr << "bad --provenance " << v << ": key '" << key
+                  << "' collides with a tool-written key\n";
+        return 2;
+      }
+      provenance.emplace_back(key, val);
+    }
+    else if (a == "--sampling") {
+      if (++i >= args.size()) { std::cerr << "missing --sampling value\n"; return 2; }
+      const std::string v = args[i];
+      const auto eq = v.find('=');
+      auto kv = eq == std::string::npos
+                    ? std::nullopt
+                    : SamplingKv(v.substr(0, eq), v.substr(eq + 1));
+      if (!kv || std::any_of(sampling.begin(), sampling.end(),
+                             [&](const auto& s) { return s.key == kv->key; })) {
+        std::cerr << "bad --sampling " << v << ": want one of temp, top_k, "
+                  << "top_p, min_p, penalty_repeat, penalty_last_n once, "
+                  << "=NUMBER\n";
+        return 2;
+      }
+      sampling.push_back(std::move(*kv));
+    }
     else if (!a.empty() && a[0] == '-' && a != "-") {
       std::cerr << "unknown option: " << a << "\n"; return 2;
     } else {
       if (in.empty()) in = a;
       else if (out.empty()) out = a;
       else if (recipe_name.empty()) recipe_name = a;
-      else nthread = std::atoi(a.c_str());
+      else { nthread = std::atoi(a.c_str()); nthread_given = true; }
     }
   }
-  if (in.empty() || out.empty() || recipe_name.empty()) {
+  // With --like, RECIPE may be omitted; a lone numeric third positional is threads.
+  if (!like_ref.empty() && !recipe_name.empty() && !nthread_given) {
+    bool numeric = !recipe_name.empty();
+    for (char c : recipe_name) numeric = numeric && (c >= '0' && c <= '9');
+    if (numeric) {
+      nthread = std::atoi(recipe_name.c_str());
+      nthread_given = true;
+      recipe_name.clear();
+    }
+  }
+  if (in.empty() || out.empty() || (recipe_name.empty() && like_ref.empty())) {
     std::cerr << "usage: superroc-quant [opts] in.gguf out.gguf RECIPE [nthreads]\n"; return 2;
+  }
+  if (no_manifest && !manifest_file.empty()) {
+    std::cerr << "error: --no-manifest with --manifest\n";
+    return 2;
+  }
+  if (!input_part.empty() && (dry_run || rehash || !reuse_prev.empty())) {
+    std::cerr << "error: --input-part does not go with --dry-run, --rehash or --reuse\n";
+    return 2;
+  }
+  // Manifest is always written now (SPEC-FQ1 part 5); default OUT.manifest.json.
+  if (!no_manifest && manifest_file.empty()) manifest_file = out + ".manifest.json";
+  LikeTable like;
+  bool has_like = false;
+  if (!like_ref.empty()) {
+    try {
+      like = LoadLikeRef(like_ref);
+    } catch (const std::exception& e) {
+      std::cerr << "error: " << e.what() << "\n";
+      return 2;
+    }
+    has_like = true;
+    if (recipe_name.empty()) {
+      std::string derived = RecipeNameForFtype(like.file_type, like.format_version);
+      if (derived.empty()) {
+        std::cerr << "error: --like " << like_ref
+                  << " has no file_type and no RECIPE was given\n";
+        return 2;
+      }
+      recipe_name = derived;
+      std::cerr << "like: recipe " << recipe_name << " from " << like_ref << "\n";
+    }
   }
   Recipe recipe = Recipe::kRocmFp4;
   // First-class EVEN names force --pure (fork: Q4_0_ROCMFP4_EVEN/FAST_EVEN).
@@ -640,7 +2184,12 @@ int main(int argc, char** argv) {
       recipe = rc->second;
     }
   }
+  if (!nthread_given) {
+    const unsigned hc = std::thread::hardware_concurrency();
+    nthread = hc ? (int)hc : 1;
+  }
   if (nthread < 1) nthread = 1;
+  std::cerr << "threads=" << nthread << "\n";
   if (gqt::IsG4(recipe)) g4_format2 = true;
 
   // Optional TOML recipe file: load the class->type table and verify it matches
@@ -671,6 +2220,21 @@ int main(int argc, char** argv) {
     assign(gqt::Cat::kFfnUp, "ffn_up");
     assign(gqt::Cat::kFfnGate, "ffn_gate");
     assign(gqt::Cat::kOther, "other");
+    // Step set from the recipe file (top-level `steps = 1`, 2 or 3);
+    // an explicit --steps on the command line wins over the file.
+    if (!steps_given) {
+      auto sit = tbl.find("steps");
+      if (sit != tbl.end()) {
+        std::int64_t sv = -1;
+        try { sv = std::stoll(sit->second); } catch (...) { sv = -1; }
+        if (sv < 1 || sv > 3) {
+          std::cerr << "recipe-file has a bad steps value: " << sit->second
+                    << " (want 1, 2 or 3)\n";
+          return 2;
+        }
+        steps = (int)sv;
+      }
+    }
     // For class -> type classes with NO layer-position predicate, the built-in
     // per-tensor result equals the TOML class type. Probe each with an
     // arbitrary representative tensor and compare. (Predicate classes —
@@ -701,13 +2265,28 @@ int main(int argc, char** argv) {
     std::cerr << "recipe-file OK: " << recipe_file << " matches built-in table\n";
   }
 
+  // The post-pass does not know the types of step sets 2 and 3: for them it
+  // is skipped, and an explicit --post-pass with --steps 2 or 3 says so here.
+  if (steps != 1 && post_pass)
+    std::cerr << "post-pass: skipped for steps-" << steps << " types ("
+              << (steps == 2 ? "130/131" : "132/133") << ")\n";
+
   // v0.8 (F1): every failure below -- input errors, plan errors, pipeline
   // errors -- ends in `return 2` with one stderr line. No escaping exception
   // (no exit 134), no joinable thread left behind (the quantize branch joins
   // everything before any throw can propagate past it).
   try {
   // ---- load ----
-  gqt::GgufFile f = gqt::LoadGgufStreaming(in);
+  // --input-part: the header is read as soon as it has arrived, each tensor
+  // when its bytes have, and nothing is published before the sender's "ok".
+  std::unique_ptr<gqt::ArrivingInput> arriving;
+  gqt::GgufFile f;
+  if (input_part.empty()) {
+    f = gqt::LoadGgufStreaming(in);
+  } else {
+    arriving = std::make_unique<gqt::ArrivingInput>(STDIN_FILENO);
+    f = LoadArrivingGguf(input_part, in, *arriving);
+  }
 
   // An explicit --imatrix enables the fork-verbatim weighted ROC encode
   // (types 100/101); the joint post-pass (§2) refines it unless disabled.
@@ -835,6 +2414,19 @@ int main(int argc, char** argv) {
       return a.name < b.name;
     });
 
+  // The adapter is validated against the final (pruned, sorted) tensor list;
+  // each of its targets must be present with a fitting shape.
+  std::map<std::string, LoraDelta> lora_deltas;
+  std::string lora_sha;
+  if (!lora_file.empty()) {
+    LoraAdapter adapter = LoadLoraAdapter(lora_file, &lora_sha);
+    lora_deltas = BuildLoraDeltas(adapter, f, lora_scale);
+    char sbuf[64];
+    std::snprintf(sbuf, sizeof sbuf, "%g", lora_scale);
+    std::cerr << "lora: merged " << lora_deltas.size()
+              << " tensors, scale " << sbuf << "\n";
+  }
+
   bool quantize_output = !leave_output;
   bool tied = true;
   for (auto& t : f.tensors) if (t.name == "output.weight") { tied = false; break; }
@@ -924,6 +2516,27 @@ int main(int argc, char** argv) {
       // tensors the recipe normally leaves alone (router, output, norms...).
       allows[i] = true;
       dst_types[i] = dst;
+    } else if (has_like && !pure) {
+      // --like replaces the recipe ladder (--tensor-type rules above still win).
+      auto lit = like.types.find(name);
+      if (lit != like.types.end()) {
+        allows[i] = true;
+        dst_types[i] = lit->second;
+        via[i] = "via like";
+      } else {
+        std::string donor = LikeDonor(name, like.types);
+        if (donor.empty()) {
+          std::cerr << "error: --like " << like_ref << ": tensor '" << name
+                    << "' not in reference and no lower blk donor\n";
+          return 2;
+        }
+        Type dt = like.types.find(donor)->second;
+        std::cerr << "like: " << name << " missing, using " << donor
+                  << " type " << gqt::TypeName(dt) << "\n";
+        allows[i] = true;
+        dst_types[i] = dt;
+        via[i] = "via like(" + donor + ")";
+      }
     } else {
       allows[i] = allow;
       if (!allow) { dst_types[i] = t.type; via[i] = "via kept"; }
@@ -974,23 +2587,45 @@ int main(int argc, char** argv) {
     std::uint64_t ne0 = 0, nrows = 0, rowb = 0, out_size = 0;
     std::uint64_t ne1 = 1, ne2 = 1;
     const float* irow = nullptr;  // imatrix weights (ne0*ne2), or null
+    const LoraDelta* lora = nullptr;  // adapter delta for this tensor, or null
   };
   std::vector<TensorPlan> plans(f.tensors.size());
+  std::string unreadable;  // a quantized source that cannot be read back
   for (size_t i = 0; i < f.tensors.size(); ++i) {
     auto& t = f.tensors[i];
     TensorPlan p;
     Type dt = dst_types[i];
-    if (dt == t.type || !allows[i]) { p.out_size = t.size_bytes; plans[i] = p; continue; }
+    auto lora_it = lora_deltas.find(t.name);
+    const LoraDelta* lora =
+        lora_it == lora_deltas.end() ? nullptr : &lora_it->second;
+    // A tensor with an adapter delta always encodes, even at its own type:
+    // keeping its raw payload would silently drop the merge.
+    if ((dt == t.type || !allows[i]) && !lora) { p.out_size = t.size_bytes; plans[i] = p; continue; }
     std::uint64_t ne0 = t.dims[0], nrows = 1;
     for (size_t d = 1; d < t.dims.size(); ++d) nrows *= t.dims[d];
     if (nrows == 0) { p.out_size = t.size_bytes; plans[i] = p; continue; }
     if (!(t.type == (Type)0 || t.type == (Type)1 || t.type == (Type)30)) {
+      // A merge needs the float rows; a quantized source cannot supply them.
+      if (lora)
+        throw std::runtime_error("lora: cannot merge into " + t.name +
+                                 ": source tensor type " +
+                                 std::to_string((int)t.type) +
+                                 " not supported (need F32/F16/BF16 source)");
       // Same rethrow the old encode_one catch performed for an unsupported
       // source (e.g. quantized input without --allow-requantize).
+      // With it, Q8_0 rows are read back and encoded again. Any other
+      // quantized source is refused: its bytes cannot stand under a new type.
+      // That refusal waits until the step sets have been compared below, whose
+      // message says more.
       if (!allow_requantize)
         throw std::runtime_error("source tensor type " + std::to_string((int)t.type) +
                                  " not supported (need F32/F16/BF16 source)");
-      p.out_size = t.size_bytes; plans[i] = p; continue;
+      if (t.type != (Type)8 || ne0 % 32 != 0) {
+        if (unreadable.empty())
+          unreadable = "source tensor type " + std::to_string((int)t.type) +
+                       " not supported (need F32/F16/BF16 source or Q8_0)";
+        p.out_size = t.size_bytes; plans[i] = p; continue;
+      }
     }
     // v0.8 (F4): a float-to-float request the tool cannot do exactly is
     // rejected here -- on the dry-run AND the real path (this pre-pass runs
@@ -999,13 +2634,15 @@ int main(int argc, char** argv) {
     // (fork-exact, e.g. ple_conv1d with ne0=4 on real Qwen rosters) still
     // applies; an explicitly requested lossy float conversion (rules, head
     // flags) does not. Same-type keeps continued above; the source is float
-    // (checked just above), so only the destination needs testing.
+    // (checked just above), so only the destination needs testing. A
+    // same-type destination is not a conversion at all: it is a merged tensor
+    // re-encoding at its own type after the delta was added in f32.
     {
       const bool dst_float = (dt == (Type)0 || dt == (Type)1 || dt == (Type)30);
       const bool widening =
           (dt == (Type)0 && (t.type == (Type)1 || t.type == (Type)30));
       const bool recipe_selected = via[i].compare(0, 10, "via recipe") == 0;
-      if (dst_float && !widening && !recipe_selected)
+      if (dst_float && dt != t.type && !widening && !recipe_selected)
         throw std::runtime_error("unsupported float conversion " +
                                  gqt::TypeName(t.type) + " -> " +
                                  gqt::TypeName(dt) + " for " + t.name +
@@ -1013,6 +2650,7 @@ int main(int argc, char** argv) {
                                  "widenings are supported)");
     }
     p.encode = true;
+    p.lora = lora;
     p.ne0 = ne0; p.nrows = nrows;
     p.ne1 = t.dims.size() > 1 ? t.dims[1] : 1;
     p.ne2 = t.dims.size() > 2 ? t.dims[2] : 1;
@@ -1049,6 +2687,39 @@ int main(int argc, char** argv) {
     out_sizes[i] = plans[i].out_size;
     total += out_sizes[i];
   }
+  // Step set 2 or 3, one pass over the final type list: every encoded tensor
+  // at 100 or 101 is written as 130 or 131 (set 3: 132 or 133). Kept payloads
+  // (copied or reused bytes) stay as they are. A file holds one set only:
+  // refuse when two sets would meet in one file.
+  if (steps != 1) {
+    for (size_t i = 0; i < f.tensors.size(); ++i) {
+      if (!plans[i].encode) continue;
+      if (dst_types[i] == (Type)100) dst_types[i] = (Type)(126 + 2 * steps);
+      else if (dst_types[i] == (Type)101) dst_types[i] = (Type)(127 + 2 * steps);
+    }
+  }
+  {
+    bool has[3] = {false, false, false};
+    for (size_t i = 0; i < f.tensors.size(); ++i) {
+      Type disk = plans[i].encode ? dst_types[i] : f.tensors[i].type;
+      if (disk == (Type)100 || disk == (Type)101) has[0] = true;
+      if (disk == (Type)130 || disk == (Type)131) has[1] = true;
+      if (disk == (Type)132 || disk == (Type)133) has[2] = true;
+    }
+    if (has[0] + has[1] + has[2] > 1) {
+      std::cerr << "error: model mixes fp4 step sets"
+                << (has[0] ? " 1 (types 100/101)" : "")
+                << (has[1] ? " 2 (types 130/131)" : "")
+                << (has[2] ? " 3 (types 132/133)" : "")
+                << "; a file holds one set only\n";
+      return 2;
+    }
+    // Types taken from a reference file or a rule may name set 2 or 3
+    // directly: the file's own record says so too.
+    if (has[1]) steps = 2;
+    if (has[2]) steps = 3;
+  }
+  if (!unreadable.empty()) throw std::runtime_error(unreadable);
   const auto t_load_end = Clock::now();
   tlog("header_read", std::chrono::duration<double>(t_load_end - t_start).count());
 
@@ -1077,7 +2748,7 @@ int main(int argc, char** argv) {
   // ---- write ----
   std::vector<gqt::ExtraKv> extra;
   { gqt::ExtraKv e; e.key = "superroc.quant.tool"; e.v.type = gqt::ValType::kString;
-    e.v.str = kToolVersion; extra.push_back(e); }
+    e.v.str = ToolVersionForManifest(); extra.push_back(e); }
   { gqt::ExtraKv e; e.key = "superroc.quant.recipe"; e.v.type = gqt::ValType::kString;
     e.v.str = recipe_name; extra.push_back(e); }
   { gqt::ExtraKv e; e.key = "superroc.quant.format_version"; e.v.type = gqt::ValType::kUint32;
@@ -1086,6 +2757,13 @@ int main(int argc, char** argv) {
     std::uint32_t x = g4_format2 ? 2u : 1u;
     e.v.scalar_bytes.assign((std::uint8_t*)&x, (std::uint8_t*)&x + 4);
     extra.push_back(e); }
+  // Step set 2 only: records which step set the 4-bit types use.
+  if (steps != 1) {
+    gqt::ExtraKv e; e.key = "superroc.quant.fp4_steps"; e.v.type = gqt::ValType::kUint32;
+    std::uint32_t x = (std::uint32_t)steps;
+    e.v.scalar_bytes.assign((std::uint8_t*)&x, (std::uint8_t*)&x + 4);
+    extra.push_back(e);
+  }
   // Imatrix provenance (exact bytes) + encoder settings, so any weighted
   // output is reproducible. Only written when --imatrix was given.
   if (!imatrix_sha.empty()) {
@@ -1095,7 +2773,22 @@ int main(int argc, char** argv) {
       e.v.str = post_pass ? "joint-scale-code" : "off"; extra.push_back(e); }
     { gqt::ExtraKv e; e.key = "superroc.quant.imatrix.source";
       e.v.type = gqt::ValType::kString;
-      e.v.str = imatrix_file; extra.push_back(e); }
+      e.v.str = ImatrixName(imatrix_file); extra.push_back(e); }
+  }
+  // Adapter merge provenance: the adapter file name, its exact bytes, and
+  // the requested scale, so a merged output stays reproducible.
+  if (!lora_file.empty()) {
+    std::string base = lora_file;
+    auto slash = base.find_last_of('/');
+    if (slash != std::string::npos) base = base.substr(slash + 1);
+    { gqt::ExtraKv e; e.key = "superroc.lora.source"; e.v.type = gqt::ValType::kString;
+      e.v.str = base; extra.push_back(e); }
+    { gqt::ExtraKv e; e.key = "superroc.lora.sha256"; e.v.type = gqt::ValType::kString;
+      e.v.str = lora_sha; extra.push_back(e); }
+    { gqt::ExtraKv e; e.key = "superroc.lora.scale"; e.v.type = gqt::ValType::kFloat32;
+      float x = (float)lora_scale;
+      e.v.scalar_bytes.assign((std::uint8_t*)&x, (std::uint8_t*)&x + 4);
+      extra.push_back(e); }
   }
   // v0.5: the fork head flags are recorded so the receipt is reproducible.
   // Only written when the flag was given (like the imatrix keys above).
@@ -1108,6 +2801,27 @@ int main(int argc, char** argv) {
     gqt::ExtraKv e; e.key = "superroc.quant.token_embedding_type";
     e.v.type = gqt::ValType::kString;
     e.v.str = gqt::TypeName(token_embedding_type); extra.push_back(e);
+  }
+  if (has_like) {
+    gqt::ExtraKv e; e.key = "superroc.quant.like";
+    e.v.type = gqt::ValType::kString;
+    e.v.str = like.sha; extra.push_back(e);
+  }
+  // SPEC-FQ3 part 1: user provenance, in command-line order, after every
+  // superroc.quant.* key the tool writes itself. Empty when the flag is
+  // absent, so outputs without the flag are byte-identical to before.
+  for (auto& kv : provenance) {
+    gqt::ExtraKv e;
+    e.key = "superroc.quant." + kv.first;
+    e.v.type = gqt::ValType::kString;
+    e.v.str = kv.second;
+    extra.push_back(e);
+  }
+  // What the source says itself stays.
+  for (auto& kv : sampling) {
+    if (std::none_of(f.kv.begin(), f.kv.end(),
+                     [&](const auto& own) { return own.first == kv.key; }))
+      extra.push_back(kv);
   }
 
   // G4 recipes write file_type = their STRIX base (105/106); the g4 recipe is
@@ -1143,19 +2857,67 @@ int main(int argc, char** argv) {
   // One thread per shard, each a sequential pass over its own shard: the
   // shards hash in parallel with each other and with the encode, instead of
   // v0.5's serial post-pass. Same bytes hashed, same hexes out.
-  struct HashedFile { std::string path, sha; std::uint64_t bytes = 0; };
+  // SPEC-FQ1 part 3: --input-sha256 FILE supplies "sha256  basename" lines
+  // (source "given", no hashing for listed shards); otherwise a cache in
+  // $XDG_CACHE_HOME or ~/.cache/superroc/quant-hash.json keyed by
+  // device/inode/size/mtime-ns supplies "source":"cache"; --rehash ignores
+  // both; otherwise hash as today ("source":"hashed").
+  struct HashedFile {
+    std::string path, sha, source = "none";
+    std::uint64_t bytes = 0;
+  };
   std::vector<HashedFile> inputs(f.shard_paths.size());
   std::vector<double> hash_wall(f.shard_paths.size(), 0.0);
   // v0.9 (F6): the threads live in an RAII joiner so every return path joins
   // them (a bare vector + lambda relied on each branch remembering to join).
   HashThreadJoiner hashes;
   hashes.Errors().resize(f.shard_paths.size());
+  std::map<std::string, std::string> given_map;
+  if (!input_sha256_file.empty() && !rehash && !manifest_file.empty()) {
+    given_map = LoadGivenShaFile(input_sha256_file);
+  }
+  std::string cache_path;
+  std::map<std::string, std::string> cache_map;
+  if (!manifest_file.empty()) {
+    cache_path = HashCachePath();
+    if (!rehash && !cache_path.empty()) cache_map = LoadHashCache(cache_path);
+  }
+  std::map<std::string, std::string> cache_updates;
   // A dry-run is header-only: sizes come from the pre-pass and stat, never
   // from a content read, so no input hashing even with --manifest (the
   // manifest records sizes with sha256 null and says so; see hash_note).
+  // Given/cache values are still usable without any read.
   if (!manifest_file.empty() && !dry_run) {
     for (size_t s = 0; s < f.shard_paths.size(); ++s) {
       inputs[s].path = f.shard_paths[s];
+      std::string bn = BaseNameOf(f.shard_paths[s]);
+      auto git = given_map.find(bn);
+      if (git != given_map.end()) {
+        HashCacheKey k;
+        std::uint64_t sz = 0;
+        if (StatCacheKey(f.shard_paths[s], k, sz)) {
+          inputs[s].bytes = sz;
+          cache_updates[k.Str()] = git->second;
+        }
+        inputs[s].sha = git->second;
+        inputs[s].source = "given";
+        continue;
+      }
+      HashCacheKey k;
+      std::uint64_t sz = 0;
+      if (StatCacheKey(f.shard_paths[s], k, sz)) {
+        auto cit = cache_map.find(k.Str());
+        if (cit != cache_map.end()) {
+          inputs[s].bytes = sz;
+          inputs[s].sha = cit->second;
+          inputs[s].source = "cache";
+          continue;
+        }
+      }
+      if (arriving != nullptr) {
+        throw std::runtime_error("--input-part needs the input's hash: name it with --input-sha256, or use --no-manifest");
+      }
+      inputs[s].source = "hashed";
       hashes.Add(std::thread([&, s]() {
         try {
           auto h0 = Clock::now();
@@ -1167,16 +2929,34 @@ int main(int argc, char** argv) {
       }));
     }
   }
+  // Dry-run is header-only and deterministic: sizes from stat, sha null,
+  // unless --input-sha256 explicitly supplies a value (no read needed).
+  // The cache is not consulted here (a dry run must not depend on cache
+  // state; real runs populate it).
   if (!manifest_file.empty() && dry_run) {
     for (size_t s = 0; s < f.shard_paths.size(); ++s) {
       inputs[s].path = f.shard_paths[s];
       struct stat stb;
       if (!stat(f.shard_paths[s].c_str(), &stb))
         inputs[s].bytes = (std::uint64_t)stb.st_size;
+      std::string bn = BaseNameOf(f.shard_paths[s]);
+      auto git = given_map.find(bn);
+      if (git != given_map.end()) {
+        inputs[s].sha = git->second;
+        inputs[s].source = "given";
+        continue;
+      }
+      inputs[s].source = "none";
     }
   }
   HashedFile outh;
   outh.path = out;
+  // SPEC-FQ3 part 2: fetch/encode/write wall split. The pipeline stages
+  // overlap (fetch thread reads ahead while the pool encodes and this thread
+  // writes), so the parts do not sum to the wall time; each is the wall time
+  // spent in that stage. Set after the pipeline; zero on the dry-run path.
+  std::atomic<std::uint64_t> fetch_ns{0}, write_ns{0};
+  double encode_wall_s = 0.0, output_write_s = 0.0;
 
   // The receipt JSON. Built once per run, before any publish,
   // so the manifest is durable before either final name appears.
@@ -1199,7 +2979,8 @@ int main(int argc, char** argv) {
     if (!dry_run && out_elems) out_bpw = 8.0 * (double)total / (double)out_elems;
     std::ostringstream mf;
     mf << "{\n";
-    mf << "  \"tool\": \"" << kToolVersion << "\",\n";
+    mf << "  \"tool\": \"" << gqt::JsonEscape(ToolVersionForManifest()) << "\",\n";
+    mf << "  \"encoder\": \"" << gqt::JsonEscape(kEncoderId) << "\",\n";
     mf << "  \"recipe\": \"" << gqt::JsonEscape(recipe_name) << "\",\n";
     mf << "  \"recipe_ftype\": " << out_ftype << ",\n";
     mf << "  \"pure\": " << (pure ? "true" : "false") << ",\n";
@@ -1211,6 +2992,16 @@ int main(int argc, char** argv) {
       mf << b;
       std::snprintf(b, sizeof b, "  \"hash_seconds\": %.2f,\n", hash_s);
       mf << b;
+      double fetch_s = (double)fetch_ns.load() / 1e9;
+      double write_s = output_write_s > 0.0
+                           ? output_write_s
+                           : (double)write_ns.load() / 1e9;
+      char sb[160];
+      std::snprintf(sb, sizeof sb,
+                    "  \"seconds\": {\"fetch\": %.2f, \"encode\": %.2f, "
+                    "\"write\": %.2f, \"hash\": %.2f},\n",
+                    fetch_s, encode_wall_s, write_s, hash_s);
+      mf << sb;
     }
     mf << "  \"inputs\": [";
     for (size_t i = 0; i < inputs.size(); ++i) {
@@ -1221,7 +3012,8 @@ int main(int argc, char** argv) {
         mf << "null";
       else
         mf << "\"" << inputs[i].sha << "\"";
-      mf << ", \"bytes\": " << inputs[i].bytes << "}";
+      mf << ", \"bytes\": " << inputs[i].bytes << ", \"source\": \""
+         << gqt::JsonEscape(inputs[i].source) << "\"}";
     }
     mf << (inputs.empty() ? "],\n" : "\n  ],\n");
     if (dry_run)
@@ -1232,6 +3024,20 @@ int main(int argc, char** argv) {
     } else {
       mf << "  \"imatrix\": {\"path\": \"" << gqt::JsonEscape(imatrix_file)
          << "\", \"sha256\": \"" << imatrix_sha << "\"},\n";
+    }
+    if (lora_file.empty()) {
+      mf << "  \"lora\": null,\n";
+    } else {
+      char lb[64];
+      std::snprintf(lb, sizeof lb, "%.6g", lora_scale);
+      mf << "  \"lora\": {\"path\": \"" << gqt::JsonEscape(lora_file)
+         << "\", \"sha256\": \"" << lora_sha << "\", \"scale\": " << lb << "},\n";
+    }
+    if (!has_like) {
+      mf << "  \"like\": null,\n";
+    } else {
+      mf << "  \"like\": {\"path\": \"" << gqt::JsonEscape(like_ref)
+         << "\", \"sha256\": \"" << like.sha << "\"},\n";
     }
     mf << "  \"prune_layers\": [";
     for (size_t i = 0; i < prune_list.size(); ++i) {
@@ -1245,6 +3051,37 @@ int main(int argc, char** argv) {
        << ", \"token_embedding_type\": "
        << (has_token_type ? ("\"" + gqt::TypeName(token_embedding_type) + "\"") : "null")
        << "},\n";
+    // SPEC-FQ3 parts 1-2: user provenance (KEY -> VALUE, command-line order)
+    // and the full superroc.quant.* header inventory verify-manifest checks.
+    mf << "  \"provenance\": {";
+    for (size_t i = 0; i < provenance.size(); ++i) {
+      if (i) mf << ",";
+      mf << "\n    \"" << gqt::JsonEscape(provenance[i].first) << "\": \""
+         << gqt::JsonEscape(provenance[i].second) << "\"";
+    }
+    mf << (provenance.empty() ? "},\n" : "\n  },\n");
+    {
+      std::uint32_t fmtv = g4_format2 ? 2u : 1u;
+      mf << "  \"quant_keys\": {\n";
+      mf << "    \"superroc.quant.tool\": \"" << gqt::JsonEscape(ToolVersionForManifest()) << "\",\n";
+      mf << "    \"superroc.quant.recipe\": \"" << gqt::JsonEscape(recipe_name) << "\",\n";
+      mf << "    \"superroc.quant.format_version\": " << fmtv;
+      if (steps != 1) mf << ",\n    \"superroc.quant.fp4_steps\": " << steps;
+      if (!imatrix_sha.empty()) {
+        mf << ",\n    \"superroc.quant.imatrix.sha256\": \"" << imatrix_sha << "\",";
+        mf << "\n    \"superroc.quant.post_pass\": \"" << (post_pass ? "joint-scale-code" : "off") << "\",";
+        mf << "\n    \"superroc.quant.imatrix.source\": \"" << gqt::JsonEscape(ImatrixName(imatrix_file)) << "\"";
+      }
+      if (has_output_type)
+        mf << ",\n    \"superroc.quant.output_tensor_type\": \"" << gqt::TypeName(output_tensor_type) << "\"";
+      if (has_token_type)
+        mf << ",\n    \"superroc.quant.token_embedding_type\": \"" << gqt::TypeName(token_embedding_type) << "\"";
+      if (has_like) mf << ",\n    \"superroc.quant.like\": \"" << like.sha << "\"";
+      for (auto& kv : provenance)
+        mf << ",\n    \"superroc.quant." << gqt::JsonEscape(kv.first) << "\": \""
+           << gqt::JsonEscape(kv.second) << "\"";
+      mf << "\n  },\n";
+    }
     mf << "  \"rules\": [";
     for (size_t i = 0; i < rules.size(); ++i) {
       if (i) mf << ",";
@@ -1282,7 +3119,20 @@ int main(int argc, char** argv) {
       std::snprintf(b, sizeof b, ", \"bpw\": %.4f},\n", out_bpw);
       mf << b;
     }
-    mf << "  \"tensors\": " << f.tensors.size() << "\n";
+    mf << "  \"tensors\": " << f.tensors.size() << ",\n";
+    mf << "  \"tensor_table\": [";
+    for (size_t i = 0; i < f.tensors.size(); ++i) {
+      if (i) mf << ",";
+      mf << "\n    {\"name\": \"" << gqt::JsonEscape(f.tensors[i].name)
+         << "\", \"dims\": [";
+      for (size_t d = 0; d < f.tensors[i].dims.size(); ++d) {
+        if (d) mf << ", ";
+        mf << f.tensors[i].dims[d];
+      }
+      mf << "], \"source\": \"" << gqt::TypeName(f.tensors[i].type)
+         << "\", \"target\": \"" << gqt::TypeName(dst_types[i]) << "\"}";
+    }
+    mf << (f.tensors.empty() ? "]\n" : "\n  ]\n");
     mf << "}\n";
     return mf.str();
   };
@@ -1325,6 +3175,159 @@ int main(int argc, char** argv) {
       }
     }
   } else {
+    // ---- SPEC-FQ1 part 5: --reuse evaluation (before pipeline) ----
+    std::vector<bool> reuse_flag(f.tensors.size(), false);
+    std::vector<int> reuse_prev_idx(f.tensors.size(), -1);
+    gqt::GgufFile prev_f;
+    if (!reuse_prev.empty()) {
+      // Need input hashes now (they otherwise run concurrently with encode).
+      try {
+        hashes.Join();
+      } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 2;
+      } catch (...) {
+        std::cerr << "error: input hash failed\n";
+        return 2;
+      }
+      std::string rman =
+          reuse_manifest.empty() ? (reuse_prev + ".manifest.json") : reuse_manifest;
+      std::string prev_js;
+      {
+        std::ifstream rf(rman, std::ios::binary);
+        if (rf) prev_js.assign((std::istreambuf_iterator<char>(rf)),
+                               std::istreambuf_iterator<char>());
+      }
+      bool ok = !prev_js.empty();
+      std::string why;
+      std::vector<std::string> prev_shas;
+      std::map<std::string, JsonTensorEntry> prev_tab;
+      if (ok) {
+        bool efound = false;
+        std::string enc = JsonStringField(prev_js, "encoder", efound);
+        if (!efound || enc != kEncoderId) {
+          ok = false;
+          why = "encoder";
+        }
+      }
+      if (ok) {
+        prev_shas = JsonInputShas(prev_js);
+        if (prev_shas.size() != inputs.size()) {
+          ok = false;
+          why = "inputs";
+        } else {
+          for (size_t s = 0; s < inputs.size(); ++s) {
+            if (inputs[s].sha.empty() || prev_shas[s] != inputs[s].sha) {
+              ok = false;
+              why = "inputs";
+              break;
+            }
+          }
+        }
+      }
+      if (ok) {
+        if (prev_js.find("\"imatrix\"") == std::string::npos ||
+            prev_js.find("\"post_pass\"") == std::string::npos ||
+            prev_js.find("\"lora\"") == std::string::npos) {
+          ok = false;
+          why = "provenance";
+        }
+      }
+      if (ok) {
+        bool pnull = false;
+        std::string psha = JsonNestedSha(prev_js, "imatrix", pnull);
+        bool cur_null = imatrix_sha.empty();
+        if (cur_null != pnull || (!cur_null && psha != imatrix_sha)) {
+          ok = false;
+          why = "imatrix";
+        }
+      }
+      if (ok) {
+        bool pfound = false;
+        std::string pp = JsonStringField(prev_js, "post_pass", pfound);
+        std::string cur = post_pass ? "joint-scale-code" : "off";
+        if (!pfound || pp != cur) {
+          ok = false;
+          why = "post_pass";
+        }
+      }
+      if (ok) {
+        bool cur_null = lora_file.empty();
+        bool pnull = JsonFieldIsNull(prev_js, "lora");
+        bool has_lora_key = prev_js.find("\"lora\"") != std::string::npos;
+        if (!has_lora_key) {
+          ok = false;
+          why = "lora";
+        } else if (cur_null != pnull) {
+          ok = false;
+          why = "lora";
+        } else if (!cur_null) {
+          bool pn = false;
+          std::string psha = JsonNestedSha(prev_js, "lora", pn);
+          bool sfound = false;
+          double pscale = JsonNestedScale(prev_js, "lora", sfound);
+          if (psha != lora_sha || !sfound || pscale != lora_scale) {
+            ok = false;
+            why = "lora";
+          }
+        }
+      }
+      if (ok) {
+        prev_tab = JsonTensorTable(prev_js);
+        if (prev_tab.empty()) {
+          ok = false;
+          why = "tensor_table";
+        }
+      }
+      if (ok) {
+        try {
+          prev_f = gqt::LoadGgufStreaming(reuse_prev);
+        } catch (const std::exception& e) {
+          ok = false;
+          why = std::string("prev: ") + e.what();
+        }
+      }
+      if (ok) {
+        std::unordered_map<std::string, size_t> prev_by_name;
+        for (size_t i = 0; i < prev_f.tensors.size(); ++i)
+          prev_by_name[prev_f.tensors[i].name] = i;
+        for (size_t i = 0; i < f.tensors.size(); ++i) {
+          auto it = prev_tab.find(f.tensors[i].name);
+          if (it == prev_tab.end()) continue;
+          const JsonTensorEntry& e = it->second;
+          if (e.dims != f.tensors[i].dims) continue;
+          if (e.source != gqt::TypeName(f.tensors[i].type)) continue;
+          if (e.target != gqt::TypeName(dst_types[i])) continue;
+          auto pi = prev_by_name.find(f.tensors[i].name);
+          if (pi == prev_by_name.end()) continue;
+          size_t pj = pi->second;
+          if (prev_f.tensors[pj].dims != f.tensors[i].dims) continue;
+          if (prev_f.tensors[pj].type != dst_types[i]) continue;
+          if (prev_f.tensors[pj].size_bytes != out_sizes[i]) continue;
+          reuse_flag[i] = true;
+          reuse_prev_idx[i] = (int)pj;
+        }
+      }
+      size_t n_reuse = 0;
+      std::uint64_t reuse_bytes = 0, n_enc = 0;
+      for (size_t i = 0; i < f.tensors.size(); ++i) {
+        if (reuse_flag[i]) {
+          ++n_reuse;
+          reuse_bytes += out_sizes[i];
+        } else if (plans[i].encode) {
+          ++n_enc;
+        }
+      }
+      if (!ok && why.empty()) why = "manifest";
+      if (!ok) {
+        std::cerr << "reuse: no reusable tensors (" << why
+                  << "), encoding all\n";
+      }
+      char gb[64];
+      std::snprintf(gb, sizeof gb, "%.2f", (double)reuse_bytes / 1e9);
+      std::cerr << "reused " << n_reuse << " tensors, " << gb << " GB; encoded "
+                << n_enc << "\n";
+    }
     // ---- streaming pipeline: header first, then fetch/encode/write ----
     // One fetch thread reads tensors in index order under a byte budget; the
     // persistent pool steals fixed chunk tasks across tensor boundaries; this
@@ -1398,6 +3401,27 @@ int main(int argc, char** argv) {
     std::thread fetch_thr([&]() {
       try {
         for (size_t i = 0; i < f.tensors.size(); ++i) {
+          if (!reuse_prev.empty() && reuse_flag[i]) {
+            Job& jb = jobs[i];
+            jb.plan = plans[i];
+            jb.t_enq = Clock::now();
+            jb.t_done = jb.t_enq;
+            {
+              std::lock_guard<std::mutex> lk(mu);
+              jb.done = true;
+            }
+            cv.notify_all();
+            continue;
+          }
+          if (arriving != nullptr) {
+            const std::uint64_t end = f.shard_databases[0] +
+                                      f.tensors[i].offset +
+                                      f.tensors[i].size_bytes;
+            while (!arriving->WaitFor(end, std::chrono::milliseconds(200))) {
+              std::lock_guard<std::mutex> lk(mu);
+              if (pipe_error || pool.error()) return;
+            }
+          }
           const std::uint64_t need =
               f.tensors[i].size_bytes + (plans[i].encode ? plans[i].out_size : 0);
           {
@@ -1411,7 +3435,14 @@ int main(int argc, char** argv) {
             if (pipe_error || pool.error()) return;
             inflight += need;
           }
-          gqt::FetchTensorData(f, i);
+          {
+            const auto f0 = Clock::now();
+            gqt::FetchTensorData(f, i);
+            fetch_ns.fetch_add(
+                (std::uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    Clock::now() - f0).count(),
+                std::memory_order_relaxed);
+          }
           Job& jb = jobs[i];
           jb.plan = plans[i];
           jb.t_enq = Clock::now();
@@ -1443,6 +3474,7 @@ int main(int argc, char** argv) {
               if (tmp.size() < needf) tmp.resize(needf);
               DequantizeRowsToF32(raw, f.tensors[i].type, p.ne0, r0, r1,
                                   tmp.data());
+              if (p.lora) ApplyLoraDelta(*p.lora, tmp.data(), p.ne0, r0, r1);
               Type dt = dst_types[i];
               for (std::uint64_t r = r0; r < r1; ++r) {
                 // Per-row weight pointer (weight vector advances every ne1
@@ -1492,12 +3524,26 @@ int main(int argc, char** argv) {
       // record it, wake the fetch thread, and break to the join below (the
       // partial is unlinked after the join; the final name is never touched).
       try {
-        if (plans[i].encode) {
+        const auto w0 = Clock::now();
+        if (!reuse_prev.empty() && reuse_flag[i]) {
+          int pj = reuse_prev_idx[i];
+          gqt::FetchTensorData(prev_f, (size_t)pj);
+          auto& pt = prev_f.tensors[(size_t)pj];
+          if (pt.size_bytes != out_sizes[i])
+            throw std::runtime_error("reuse size mismatch for " + t.name);
+          writer.WritePayload(pt.raw.empty() ? nullptr : pt.raw.data(),
+                              pt.raw.size());
+          std::vector<std::uint8_t>().swap(pt.raw);
+        } else if (plans[i].encode) {
           writer.WritePayload(payloads[i].empty() ? nullptr : payloads[i].data(),
                               payloads[i].size());
         } else {
           writer.WritePayload(t.raw.empty() ? nullptr : t.raw.data(), t.raw.size());
         }
+        write_ns.fetch_add(
+            (std::uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now() - w0).count(),
+            std::memory_order_relaxed);
       } catch (const std::exception& e) {
         write_err = e.what();
         write_ok = false;
@@ -1511,18 +3557,47 @@ int main(int argc, char** argv) {
         cv.notify_all();
         break;
       }
+      bool accounting_ok = true;
       {
         std::lock_guard<std::mutex> lk(mu);
-        inflight -= t.size_bytes + (plans[i].encode ? payloads[i].size() : 0);
+        // What the fetch thread admitted for this tensor. A reused tensor was
+        // never admitted (its bytes come from the previous file, here in the
+        // writer), so it holds nothing. Subtracting its size took the counter
+        // below zero, and a fetch thread that reached its admission wait
+        // after that slept forever. Seen only when the fetch thread was held
+        // up (3 of 167 runs on a fully loaded machine; none in 40 runs on a
+        // real 1.5 GB model on an idle one).
+        const bool reused = !reuse_prev.empty() && reuse_flag[i];
+        const std::uint64_t held =
+            reused ? 0
+                   : t.size_bytes + (plans[i].encode ? payloads[i].size() : 0);
+        if (held > inflight) {
+          // The fetch thread waits on this counter. Below zero it would wrap
+          // and the fetch thread could wait forever: stop with an error.
+          accounting_ok = false;
+          pipe_error = true;
+        } else {
+          inflight -= held;
+        }
         double ts =
             std::chrono::duration<double>(jobs[i].t_done - jobs[i].t_enq).count();
         if (ts > max_tensor_s) max_tensor_s = ts;
+      }
+      if (!accounting_ok) {
+        write_err = "internal error: in-flight bytes below zero at " + t.name;
+        write_ok = false;
+        cv.notify_all();
+        break;
       }
       t.raw.clear(); t.raw.shrink_to_fit(); t.raw_loaded = false;
       payloads[i].clear(); payloads[i].shrink_to_fit();
       cv.notify_all();
     }
     const auto t_write1 = Clock::now();
+    encode_wall_s =
+        std::chrono::duration<double>(t_write1 - t_enc0).count();
+    output_write_s =
+        std::chrono::duration<double>(t_write1 - t_write0).count();
     fetch_thr.join();
     pool.Shutdown();
     if (!write_ok || pipe_error || pool.error()) {
@@ -1555,9 +3630,36 @@ int main(int argc, char** argv) {
       throw std::runtime_error(msg);
     }
     writer.Close();
+    if (arriving != nullptr) {
+      arriving->WaitForOk();  // the input is whole and is the right file
+      HashCacheKey k;
+      if (!inputs.empty() && StatCacheKey(in, k, inputs[0].bytes) &&
+          !inputs[0].sha.empty()) {
+        cache_updates[k.Str()] = inputs[0].sha;
+      }
+    }
     // v0.9: join the input-hash threads BEFORE anything is
     // published, so a hash failure aborts while only the partials exist.
     hashes.Join();
+    // SPEC-FQ1 part 3: persist freshly hashed (and given) inputs to the cache.
+    if (!manifest_file.empty() && !cache_path.empty()) {
+      std::map<std::string, std::string> fresh = cache_updates;
+      for (size_t s = 0; s < inputs.size(); ++s) {
+        if (inputs[s].source == "hashed" && !inputs[s].sha.empty()) {
+          HashCacheKey k;
+          std::uint64_t sz = 0;
+          if (StatCacheKey(inputs[s].path, k, sz)) {
+            inputs[s].bytes = sz;
+            fresh[k.Str()] = inputs[s].sha;
+          }
+        }
+      }
+      if (!fresh.empty()) {
+        std::map<std::string, std::string> merged = cache_map;
+        for (auto& kv : fresh) merged[kv.first] = kv.second;
+        SaveHashCache(cache_path, merged);
+      }
+    }
 
     // ---- one publish sequence for the model AND its manifest ----
     // model partial -> close (writer.Close above) -> fsync; manifest (when

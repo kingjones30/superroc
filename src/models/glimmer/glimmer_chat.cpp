@@ -5,6 +5,8 @@
 #include <string_view>
 #include <vector>
 
+#include "src/models/closed_thought_history.hpp"
+
 namespace superroc::tokenization {
 namespace {
 
@@ -15,7 +17,7 @@ constexpr std::string_view kImageMarker = "<|patch|>";
 // the API layer: strings raw, every other JSON type as the template's tojson
 // (booleans true/false, null, objects/arrays and numbers as JSON literals).
 void AppendAtemCall(std::string& out, const ChatMessage::ToolCall& call) {
-  out.append("<atem:function_calls>\n<atem:invoke name=\"");
+  out.append(kGlimmerCallStart);
   out.append(call.name);
   out.append("\">\n");
   for (const auto& argument : call.arguments) {
@@ -25,7 +27,8 @@ void AppendAtemCall(std::string& out, const ChatMessage::ToolCall& call) {
     out.append(argument.value);
     out.append("</atem:parameter>\n");
   }
-  out.append("</atem:invoke>\n</atem:function_calls>");
+  out.append(kGlimmerCallEnd);
+  out.append(kGlimmerCallClose);
 }
 
 void AppendJsonString(std::string* out, std::string_view value) {
@@ -164,9 +167,9 @@ void AppendSystemTail(std::string* out, const ChatTemplateOptions& options,
   out->append("\n\n");
   out->append("Reasoning strength: ");
   // The pinned template uses reasoning_strength, else "high". Thinking off
-  // keeps the strength line at the low level.
+  // always has the latter, as in Glimmer 1.5.
   if (!options.enable_thinking) {
-    out->append("low");
+    out->append(ReasoningStrength(QwenReasoningEffort::kDefault));
   } else if (!options.reasoning_strength.empty()) {
     out->append(options.reasoning_strength);
   } else {
@@ -263,30 +266,44 @@ std::optional<std::string> GlimmerRender(  // audit J1
   out.reserve(1024);
   out.append(tokenizer.DecodeToken(bos));
 
-  bool has_system = false;
-  for (const ChatMessage& message : messages) {
-    if (message.role == ChatRole::kSystem ||
-        message.role == ChatRole::kDeveloper) {
-      has_system = true;
-      break;
-    }
-  }
-  if (!has_system) {
+  // The template looks for a system message anywhere, and closes each one with
+  // the strength line and the whole tool list. A reminder that an agent client
+  // sends later would then remove the default system turn from the start of the
+  // prompt and repeat every tool. Only the first message opens the prompt here.
+  const bool has_system =
+      !messages.empty() && (messages.front().role == ChatRole::kSystem ||
+                            messages.front().role == ChatRole::kDeveloper);
+  // A system message of nothing but the server's instructions is not the
+  // client's: they follow the default text.
+  const bool only_instructions = has_system &&
+                                 messages.front().content.empty() &&
+                                 messages.front().images.empty() &&
+                                 !messages.front().framing_suffix.empty();
+  if (!has_system || only_instructions) {
     out.append(
         "<|start|>system<|message|>You are a helpful AI assistant.\n"
         "Knowledge cutoff: 2026-01-04.");
     // The pinned template inserts today's date before the strength line.
     AppendCurrentDate(&out, options);
+    if (only_instructions) {
+      out.append("\n\n");
+      AppendContent(out, content_spans, messages.front().framing_suffix);
+    }
     AppendSystemTail(&out, options, tools);
   }
 
-  for (std::size_t i = 0; i < messages.size(); ++i) {
+  for (std::size_t i = only_instructions ? 1 : 0; i < messages.size(); ++i) {
     const ChatMessage& message = messages[i];
     if (message.role == ChatRole::kSystem ||
         message.role == ChatRole::kDeveloper) {
       out.append("<|start|>system<|message|>");
       AppendContentWithImages(out, content_spans, image_offsets, message);
-      AppendSystemTail(&out, options, tools);
+      AppendContent(out, content_spans, message.framing_suffix);
+      if (i == 0) {
+        AppendSystemTail(&out, options, tools);
+      } else {
+        out.append("<|eot|>");
+      }
       continue;
     }
     if (message.role == ChatRole::kUser) {
@@ -297,9 +314,10 @@ std::optional<std::string> GlimmerRender(  // audit J1
     }
     if (message.role == ChatRole::kTool) {
       // Pinned template: message.name, else the name of the tool_call whose
-      // id matches tool_call_id.
+      // id matches tool_call_id, else that id.
       std::string tool_name = message.name;
       if (tool_name.empty() && !message.tool_call_id.empty()) {
+        tool_name = message.tool_call_id;
         for (const ChatMessage& earlier : messages) {
           for (const auto& call : earlier.tool_calls) {
             if (call.id == message.tool_call_id) {
@@ -318,6 +336,10 @@ std::optional<std::string> GlimmerRender(  // audit J1
       continue;
     }
     if (message.role == ChatRole::kAssistant) {
+      if (!tools.empty() && message.thought.empty() &&
+          !options.enable_thinking && superroc::models::KeepsClosedThought()) {
+        out.append(kGlimmerClosedThought);
+      }
       if (!message.tool_calls.empty()) {
         // Pinned template: optional to=self reasoning, then one turn per
         // call; the last call takes <|eom|> when the next message is also
@@ -361,33 +383,16 @@ std::optional<std::string> GlimmerRender(  // audit J1
   return out;
 }
 
-std::vector<bool> GlimmerSelfRecipientBan(const QwenTokenizer& tokenizer) {
-  std::vector<bool> banned(tokenizer.GetVocabSize(), false);
-  for (std::size_t id = 0; id < banned.size(); ++id) {
-    banned[id] = GlimmerBansSelfRecipient(
-        tokenizer.DecodeToken(static_cast<TokenId>(id)));
-  }
-  return banned;
-}
-
-bool GlimmerRecipientTokenAllowed(std::string_view so_far,
-                                  std::string_view token_text,
-                                  std::span<const std::string> allowed) {
-  std::string combined;
-  if (so_far.empty()) {
-    combined.assign(token_text);
-  } else {
-    combined.append(so_far);
-    combined.append(token_text);
-  }
-  if (!combined.empty() &&
-      (combined.front() == ' ' || combined.front() == '\t' ||
-       combined.front() == '\n' || combined.front() == '\r')) {
-    return false;
-  }
-  return std::ranges::any_of(allowed, [&combined](const std::string& name) {
-    return name.starts_with(combined);
-  });
+std::size_t GlimmerPassingTokens(const QwenTokenizer& tokenizer,
+                                 bool enable_thinking, bool has_tools) {
+  if (enable_thinking || !has_tools)
+    return 0;
+  TokenizerOptions options;
+  options.add_bos = false;
+  options.parse_special_tokens = true;
+  return tokenizer.Encode(GlimmerGenerationPrompt(false, true), options)
+             .size() -
+         tokenizer.Encode("<|start|>", options).size();
 }
 
 std::string GlimmerEscapeHeaderRecipient(std::string_view name) {
@@ -418,10 +423,9 @@ std::string GlimmerEscapeHeaderRecipient(std::string_view name) {
   return out;
 }
 
-std::vector<std::string> GlimmerAllowedRecipients(
+std::vector<std::string> GlimmerCallRecipients(
     std::span<const ChatTool> tools) {
-  std::vector<std::string> allowed;
-  allowed.push_back("user");
+  std::vector<std::string> recipients;
   for (const ChatTool& tool : tools) {
     if (tool.name.empty()) {
       continue;
@@ -431,14 +435,14 @@ std::vector<std::string> GlimmerAllowedRecipients(
         if (member.name.empty()) {
           continue;
         }
-        allowed.push_back(
+        recipients.push_back(
             GlimmerEscapeHeaderRecipient(tool.name + "." + member.name));
       }
       continue;
     }
-    allowed.push_back(GlimmerEscapeHeaderRecipient(tool.name));
+    recipients.push_back(GlimmerEscapeHeaderRecipient(tool.name));
   }
-  return allowed;
+  return recipients;
 }
 
 std::optional<std::vector<TokenId>> GlimmerRenderAndTokenize(

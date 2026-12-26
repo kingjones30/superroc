@@ -1,8 +1,11 @@
 #include "src/models/gemma4/mtp.hpp"
 
+#include <algorithm>
 #include <string>
 #include <unordered_set>
 #include <utility>
+
+#include "src/models/gemma4/hip/gemma4_head_rows.inc"
 
 namespace superroc::models::gemma4 {
 namespace {
@@ -184,6 +187,18 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& gguf,
     }
   }
   return w;
+}
+
+std::vector<std::int32_t> DraftHeadRows(std::uint32_t vocab_size) {
+  constexpr std::uint32_t kVocabulary = 262144;  // the list's own
+  if (vocab_size != kVocabulary) {
+    return {};
+  }
+  // Sorted, so that a tied logit keeps the lower id like the full head.
+  std::vector<std::int32_t> ids(kDraftHeadRows,
+                                kDraftHeadRows + kDraftHeadRowsCount);
+  std::sort(ids.begin(), ids.end());
+  return ids;
 }
 
 }  // namespace superroc::models::gemma4

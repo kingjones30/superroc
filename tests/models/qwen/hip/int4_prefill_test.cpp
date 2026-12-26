@@ -10,6 +10,10 @@
 #include <random>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -319,7 +323,7 @@ void RunCase(std::size_t k, std::size_t m, std::size_t batch, GgmlType type,
       }
       const double err = std::fabs(static_cast<double>(value) - want_half) /
                          (std::fabs(want_half) + 1e-2);
-      worst = std::max(worst, err);
+      worst = std::max(worst, OrInf(err));
       off += err > 2e-2;
     }
   }
@@ -360,10 +364,10 @@ void RunCase(std::size_t k, std::size_t m, std::size_t batch, GgmlType type,
           ag += Nibble(xv, j) * Nibble(gv, j);
       }
       const float want = static_cast<float>(ag) * gate.scale[r] * ts[t];
-      worst_store =
-          std::max(worst_store,
-                   std::fabs(static_cast<double>(stored[t * m + r]) - want) /
-                       (std::fabs(want) + 1e-2));
+      worst_store = std::max(
+          worst_store,
+          OrInf(std::fabs(static_cast<double>(stored[t * m + r]) - want) /
+                (std::fabs(want) + 1e-2)));
     }
   }
   CHECK(worst_store < 1e-5, "store: worst relative %g", worst_store);

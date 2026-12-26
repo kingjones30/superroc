@@ -72,12 +72,20 @@ public:
                                          std::string* error);
   void ConfigureDraftVocab(const std::vector<std::uint32_t>& special_ids);
   void Reset() noexcept;
+  /// Continues at `position` without the earlier rows, for a target restored
+  /// from a snapshot whose features are gone. The drafter then counts from
+  /// here: its rotary attention only sees distances.
+  void StartAt(std::uint32_t position) noexcept;
 
 private:
   DFlashBridge(Weights weights,
                std::unique_ptr<hip::QwenDFlashGpuExecutor> executor);
   Weights weights_;
   std::unique_ptr<hip::QwenDFlashGpuExecutor> executor_;
+  std::uint32_t origin_{0};  ///< target position of the drafter's row 0
+
+  /// The committed length in target positions.
+  [[nodiscard]] std::uint32_t Committed() const noexcept;
 };
 
 }  // namespace superroc::models::qwen38_flash_next

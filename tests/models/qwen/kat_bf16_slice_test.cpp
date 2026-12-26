@@ -14,6 +14,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
@@ -99,6 +100,19 @@ void AddBf16Tensor(std::vector<Tensor>& ts, const std::string& name,
   for (std::size_t i = 0; i < n; ++i) {
     std::memcpy(t.raw.data() + i * 2, &bits, 2);
   }
+  ts.push_back(std::move(t));
+}
+
+// One FP4 expert tensor: type 100 packs 18 bytes per 32 weights, type 101
+// packs 17. Dims must stay multiples of 32 for the row check.
+void AddFp4Tensor(std::vector<Tensor>& ts, const std::string& name,
+                  std::vector<std::uint64_t> dims, std::uint32_t type) {
+  Tensor t;
+  t.name = name;
+  t.dims = std::move(dims);
+  t.type = type;
+  const std::size_t blocks = static_cast<std::size_t>(NElem(t.dims)) / 32;
+  t.raw.assign(blocks * (type == 100 ? 18 : 17), 0);
   ts.push_back(std::move(t));
 }
 
@@ -275,6 +289,56 @@ void AddTrunk(std::vector<Tensor>& ts, bool swap_gate_dims) {
   }
 }
 
+// Same trunk as above at H=32 with 32-wide feed-forward rows, but the experts
+// are ROCmFP4: type 100 in the trunk and 101 in the shared expert, except the
+// two up projections.
+void AddMixedFp4Trunk(std::vector<Tensor>& ts, std::uint32_t up_type,
+                      std::uint32_t up_shared_type) {
+  constexpr std::uint64_t H = 32;
+  constexpr std::uint64_t FF = 32;
+  constexpr std::uint64_t SH = 32;
+  constexpr std::uint64_t E = 2;
+  constexpr std::uint64_t QKV = 384;  // 2*1*128 + 128
+  constexpr std::uint64_t INNER = 128;
+  constexpr std::uint64_t ATTN = 32;  // 2 heads * 16
+  constexpr std::uint64_t KV = 16;
+  AddF32Tensor(ts, "token_embd.weight", {H, 8});
+  AddF32Tensor(ts, "output_norm.weight", {H});
+  AddF32Tensor(ts, "output.weight", {H, 8});
+  for (int layer = 0; layer < 4; ++layer) {
+    const std::string p = "blk." + std::to_string(layer) + ".";
+    AddF32Tensor(ts, p + "attn_norm.weight", {H});
+    AddF32Tensor(ts, p + "post_attention_norm.weight", {H});
+    const bool attn = ((layer + 1) % 4) == 0;
+    if (attn) {
+      AddF32Tensor(ts, p + "attn_q.weight", {H, 2 * ATTN});
+      AddF32Tensor(ts, p + "attn_k.weight", {H, KV});
+      AddF32Tensor(ts, p + "attn_v.weight", {H, KV});
+      AddF32Tensor(ts, p + "attn_output.weight", {ATTN, H});
+      AddF32Tensor(ts, p + "attn_q_norm.weight", {16});
+      AddF32Tensor(ts, p + "attn_k_norm.weight", {16});
+    } else {
+      AddF32Tensor(ts, p + "attn_qkv.weight", {H, QKV});
+      AddF32Tensor(ts, p + "attn_gate.weight", {H, INNER});
+      AddF32Tensor(ts, p + "ssm_a", {1});
+      AddF32Tensor(ts, p + "ssm_conv1d.weight", {QKV * 4});
+      AddF32Tensor(ts, p + "ssm_dt.bias", {1});
+      AddF32Tensor(ts, p + "ssm_alpha.weight", {H, 1});
+      AddF32Tensor(ts, p + "ssm_beta.weight", {H, 1});
+      AddF32Tensor(ts, p + "ssm_norm.weight", {128});
+      AddF32Tensor(ts, p + "ssm_out.weight", {INNER, H});
+    }
+    AddF32Tensor(ts, p + "ffn_gate_inp.weight", {H, E});
+    AddFp4Tensor(ts, p + "ffn_gate_exps.weight", {H, FF, E}, 100);
+    AddFp4Tensor(ts, p + "ffn_up_exps.weight", {H, FF, E}, up_type);
+    AddFp4Tensor(ts, p + "ffn_down_exps.weight", {FF, H, E}, 100);
+    AddF32Tensor(ts, p + "ffn_gate_inp_shexp.weight", {H});
+    AddFp4Tensor(ts, p + "ffn_gate_shexp.weight", {H, SH}, 101);
+    AddFp4Tensor(ts, p + "ffn_up_shexp.weight", {H, SH}, up_shared_type);
+    AddFp4Tensor(ts, p + "ffn_down_shexp.weight", {SH, H}, 101);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -317,6 +381,7 @@ int main() {
   const char* legal_path = "/tmp/lkat-bf16-legal.gguf";
   const char* ok_path = "/tmp/lkat-bf16-ok.gguf";
   const char* swap_path = "/tmp/lkat-bf16-swap.gguf";
+  const char* mixed_path = "/tmp/lkat-bf16-mixed-fp4.gguf";
 
   {
     std::vector<Kv> kv;
@@ -399,13 +464,33 @@ int main() {
            "swapped dims refused: " + err);
   }
 
+  // One reader layout per layer: a trunk or a shared expert that mixes the two
+  // ROCmFP4 types is refused by name; one type each binds.
+  for (const auto& [up, up_shared, part] :
+       {std::tuple<std::uint32_t, std::uint32_t, const char*>{
+            101, 101,
+            "gate=Q4_0_ROCMFP4 up=Q4_0_ROCMFP4_FAST down=Q4_0_ROCMFP4 "},
+        {100, 100, "shexp=Q4_0_ROCMFP4_FAST/Q4_0_ROCMFP4/Q4_0_ROCMFP4_FAST"},
+        {100, 101, ""}}) {
+    std::vector<Kv> kv;
+    std::vector<Tensor> ts;
+    BaseKv(kv, 2, 1, 32, 32);
+    AddMixedFp4Trunk(ts, up, up_shared);
+    const auto err = BindFile(WriteGguf(kv, ts), mixed_path);
+    const bool mix = err.find("qwen35moe experts: unsupported type mix") !=
+                     std::string::npos;
+    Expect(mix == (*part != '\0') && err.find(part) != std::string::npos,
+           "ROCmFP4 types of one layer: " + err);
+  }
+
   unlink(cap_path);
   unlink(used_path);
   unlink(legal_path);
   unlink(ok_path);
   unlink(swap_path);
+  unlink(mixed_path);
   std::cout << "KAT_BF16 PASS stride_f32=128 stride_f16=64 stride_bf16=64 "
                "null_slice=abort cap300=refused used9=refused legal256=allowed "
-               "bf16_experts=refused dims_swapped=refused\n";
+               "bf16_experts=refused dims_swapped=refused mixed_fp4=refused\n";
   return 0;
 }

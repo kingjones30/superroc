@@ -27,16 +27,33 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+#include "tests/testing/order_rounding.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/models/qwen/hip/kernels/q4_0_gemv.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 
 namespace {
+
+std::vector<float> HalvesToFloats(const std::vector<std::uint16_t>& halves) {
+  std::vector<float> out(halves.size());
+  std::transform(halves.begin(), halves.end(), out.begin(),
+                 [](std::uint16_t bits) {
+                   __half h;
+                   std::memcpy(&h, &bits, sizeof(h));
+                   return __half2float(h);
+                 });
+  return out;
+}
 
 constexpr std::size_t kK = 1024;
 
@@ -256,7 +273,8 @@ void TestDecodeGemv(const FormatCase& format) {
     }
     const double scale = std::max(1e-6, magnitude);
     worst = std::max(
-        worst, std::abs(static_cast<double>(gpu[row] - expected)) / scale);
+        worst,
+        OrInf(std::abs(static_cast<double>(gpu[row] - expected)) / scale));
   }
   Report("decode GEMV", format.name, worst, 1e-6);
 
@@ -349,9 +367,9 @@ void TestPrefillGemm(const FormatCase& format, std::size_t batch,
       // much the sum happened to cancel.
       const double scale = std::max(1e-6, magnitude);
       worst = std::max(
-          worst,
-          std::abs(static_cast<double>(gpu[(token * kM) + row]) - expected) /
-              scale);
+          worst, OrInf(std::abs(static_cast<double>(gpu[(token * kM) + row]) -
+                                expected) /
+                       scale));
     }
   }
   Report(batch <= 8 ? "prefill GEMM (small batch)" : "prefill GEMM",
@@ -361,6 +379,94 @@ void TestPrefillGemm(const FormatCase& format, std::size_t batch,
   HIP_CHECK(hipFree(d_x));
   HIP_CHECK(hipFree(d_q8));
   HIP_CHECK(hipFree(d_y));
+}
+
+// Sessions that draft together read a four-bit drafter's head and feed-forward
+// once: every session's row must equal the launch that serves it alone.
+void TestDraftRowsExactness(std::size_t tokens, std::size_t rows,
+                            std::size_t columns) {
+  constexpr std::size_t kBlockBytes = 18;
+  const std::size_t bytes = rows * (columns / 32) * kBlockBytes;
+  std::vector<std::uint8_t> weights(2 * bytes);
+  std::uint32_t state = 0x0F1E2D3CU;
+  for (std::size_t offset = 0; offset < weights.size(); ++offset) {
+    const std::size_t at = offset % kBlockBytes;
+    const auto random = static_cast<std::uint8_t>(NextRandom(state) >> 9U);
+    // Bytes 0-1 are a half-precision scale between 2^-8 and 2^-6.
+    weights[offset] = at == 0   ? random
+                      : at == 1 ? static_cast<std::uint8_t>(0x1CU + random % 8U)
+                                : random;
+  }
+  std::vector<float> x(tokens * columns);
+  for (auto& value : x) {
+    value = static_cast<float>(static_cast<int>(NextRandom(state) & 0xFFFFU) -
+                               32768) /
+            32768.0F;
+  }
+  void* d_w = nullptr;
+  float* d_x = nullptr;
+  float* d_shared = nullptr;
+  float* d_alone = nullptr;
+  constexpr std::size_t kGuard = 64;
+  const std::size_t outputs = tokens * rows;
+  HIP_CHECK(hipMalloc(&d_w, weights.size()));
+  HIP_CHECK(hipMalloc(&d_x, x.size() * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_shared, (outputs + kGuard) * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_alone, outputs * sizeof(float)));
+  HIP_CHECK(
+      hipMemcpy(d_w, weights.data(), weights.size(), hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(d_x, x.data(), x.size() * sizeof(float),
+                      hipMemcpyHostToDevice));
+  const void* const up = static_cast<const std::uint8_t*>(d_w) + bytes;
+  for (const bool swiglu : {false, true}) {
+    HIP_CHECK(hipMemset(d_shared, 0xA5, (outputs + kGuard) * sizeof(float)));
+    const bool launched =
+        swiglu ? superroc::hip::TryLaunchQ4_0RowsSwiglu(
+                     d_w, up, d_x, d_shared, tokens, rows, columns, nullptr)
+               : superroc::hip::TryLaunchQ4_0RowsGemv(
+                     d_w, d_x, d_shared, tokens, rows, columns, nullptr);
+    for (std::size_t token = 0; token < tokens; ++token) {
+      const float* const input = d_x + token * columns;
+      float* const output = d_alone + token * rows;
+      if (swiglu) {
+        superroc::hip::LaunchQ4_0Swiglu(d_w, up, input, output, rows, columns,
+                                        nullptr);
+      } else {
+        superroc::hip::LaunchQ4_0Gemv(d_w, input, output, rows, columns,
+                                      nullptr);
+      }
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> shared(outputs + kGuard);
+    std::vector<float> alone(outputs);
+    HIP_CHECK(hipMemcpy(shared.data(), d_shared, shared.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(alone.data(), d_alone, alone.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    std::size_t mismatches = launched ? 0 : 1;
+    std::size_t nonzero = 0;
+    for (std::size_t index = 0; index < outputs; ++index) {
+      mismatches += !std::isfinite(alone[index]) ||
+                    std::bit_cast<std::uint32_t>(alone[index]) !=
+                        std::bit_cast<std::uint32_t>(shared[index]);
+      nonzero += alone[index] != 0.0F;
+    }
+    for (std::size_t index = outputs; index < shared.size(); ++index) {
+      mismatches += std::bit_cast<std::uint32_t>(shared[index]) != 0xA5A5A5A5U;
+    }
+    const bool ok = mismatches == 0 && nonzero * 2 > outputs;
+    std::cout << (ok ? "[ OK ] " : "[FAIL] ") << "draft rows "
+              << (swiglu ? "feed-forward " : "matrix ") << rows << "x"
+              << columns << " tokens " << tokens << " mismatches " << mismatches
+              << " of " << outputs << "\n";
+    if (!ok) {
+      g_failed = true;
+    }
+  }
+  HIP_CHECK(hipFree(d_w));
+  HIP_CHECK(hipFree(d_x));
+  HIP_CHECK(hipFree(d_shared));
+  HIP_CHECK(hipFree(d_alone));
 }
 
 /// The small-batch draft path must be BIT-EXACT with the single-token decode
@@ -698,7 +804,12 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
       HIP_CHECK(hipMemcpy(fused.data(), d_up_storage.data(),
                           fused.size() * sizeof(std::uint16_t),
                           hipMemcpyDeviceToHost));
-      passed &= fused == d_expected.CopyToHost();
+      // The large tiles of our own 4-bit types start their sums at columns of
+      // their own, the paired launch at others than the two single ones.
+      const auto single = d_expected.CopyToHost();
+      passed &=
+          superroc::test::FirstOutsideOrderRounding(
+              HalvesToFloats(single), HalvesToFloats(fused)) == single.size();
       passed &= std::ranges::all_of(fused, [](std::uint16_t bits) {
         return (bits & 0x7C00U) != 0x7C00U;
       });
@@ -707,6 +818,51 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
   std::cout << (passed ? "[ OK ] " : "[FAIL] ") << "FP16 prefill "
             << format.name << " " << rows << "x" << kK << " batch=" << batch
             << " FP64 RMSE ratio=" << std::sqrt(half_error / a8_error) << '\n';
+  g_failed |= !passed;
+}
+
+/// Rows whose width is no multiple of 64: whole tiles must stop at the end of
+/// a row all the same.
+void TestFp16PrefillWidth(const FormatCase& format, std::size_t rows,
+                          std::size_t batch, std::size_t k) {
+  using superroc::test::DeviceBuffer;
+  const auto weights = MakeWeights(format.type, rows, k, 0x511937U);
+  std::uint32_t state = 0x260117U;
+  std::vector<float> x(batch * k);
+  for (float& item : x)
+    item =
+        std::bit_cast<float>((NextRandom(state) & 0x807FFFFFU) | 0x3C000000U);
+  DeviceBuffer<std::uint8_t> d_weights(weights);
+  DeviceBuffer<float> d_x(x), d_y(batch * rows);
+  DeviceBuffer<std::uint16_t> d_half_x(batch * k);
+  superroc::hip::LaunchFloatToFp16(d_x.data(), d_half_x.data(), x.size(),
+                                   nullptr);
+  superroc::hip::LaunchBatchedQuantGEMMFp16(format.type, d_weights.data(),
+                                            d_half_x.data(), d_y.data(), batch,
+                                            rows, k, nullptr);
+  const auto actual = d_y.CopyToHost();
+  std::vector<float> decoded(k);
+  const std::size_t row_bytes =
+      superroc::quant::QuantizedRowBytes(format.type, k);
+  double worst = 0.0;
+  for (std::size_t sample = 0; sample < 256; ++sample) {
+    const std::size_t row = (sample * 137 + 17) % rows;
+    const std::size_t token = (sample * 61 + 7) % batch;
+    Dequantize(format.type, weights.data() + row * row_bytes, decoded.data(),
+               k);
+    double expected = 0.0, size = 0.0;
+    for (std::size_t j = 0; j < k; ++j) {
+      const double part = static_cast<double>(decoded[j]) * x[token * k + j];
+      expected += part;
+      size += std::abs(part);
+    }
+    const double error = std::abs(actual[token * rows + row] - expected) / size;
+    worst = std::max(worst, superroc::test::OrInf(error));
+  }
+  const bool passed = worst < 1e-3;
+  std::cout << (passed ? "[ OK ] " : "[FAIL] ") << "FP16 prefill "
+            << format.name << " " << rows << "x" << k << " batch=" << batch
+            << " largest error=" << worst << '\n';
   g_failed |= !passed;
 }
 
@@ -868,6 +1024,10 @@ int main() {
     for (const std::size_t batch : {128U, 129U, 255U, 256U, 1024U}) {
       TestPrefillGemm(format, batch);
     }
+    for (const std::size_t batch : {200U, 256U, 1024U}) {
+      TestFp16PrefillWidth(format, 1024, batch, 1024);
+      TestFp16PrefillWidth(format, 1024, batch, 1056);
+    }
   }
   for (const auto& format : kFormats) {
     if (format.type == superroc::core::GgmlType::kQ8_0) {
@@ -881,6 +1041,24 @@ int main() {
   }
   TestSmallBatchExactness({superroc::core::GgmlType::kQ4_K, "Q4_K"}, 8, 1280,
                           5120);
+  // The 2048-wide family, rows of several requests in one read: its output
+  // head.
+  for (const std::size_t batch :
+       {9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 21U, 25U, 32U}) {
+    TestSmallBatchExactness({superroc::core::GgmlType::kQ6_K, "Q6_K head"},
+                            batch, 248320, 2048);
+    // Its recurrence projections, on the path of a mixed-type group.
+    TestSmallBatchExactness(
+        {superroc::core::GgmlType::kQ4_0_ROCMFP4, "ROCMFP4"}, batch, 8192,
+        2048);
+    TestSmallBatchExactness(
+        {superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST, "ROCMFP4_FAST"}, batch,
+        4096, 2048);
+  }
+  for (std::size_t tokens = 2; tokens <= 8; ++tokens) {
+    TestDraftRowsExactness(tokens, 67, 5120);
+    TestDraftRowsExactness(tokens, 1024, 17408);
+  }
   const FormatCase q8{superroc::core::GgmlType::kQ8_0, "Q8_0"};
   TestSmallBatchExactness(q8, 16, 34816, 5120);
   TestSmallBatchExactness(q8, 32, 10240, 5120);

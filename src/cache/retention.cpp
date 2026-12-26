@@ -33,6 +33,23 @@ std::size_t GridLimit(std::size_t ram_bytes, std::size_t private_bytes) {
              ? std::min<std::size_t>(4, ram_bytes / 12 / private_bytes)
              : 4;
 }
+std::optional<Rows> LatePoint(Rows prompt, Rows tail, Rows reused,
+                              Rows stable) {
+  constexpr Rows kStep = 64, kLeast = 512;
+  // The pass that keeps two copies has its first one at most this far back.
+  constexpr Rows kWidest = 255;
+  if (!tail || prompt <= tail)
+    return std::nullopt;
+  const Rows point = (prompt - tail) / kStep * kStep;
+  if (point < reused + kLeast)
+    return std::nullopt;
+  const bool crowded =
+      stable > point && stable < prompt && stable - point < kStep;
+  if (crowded && point >= reused + kLeast + kStep &&
+      prompt - point + kStep <= kWidest)
+    return point - kStep;
+  return point;
+}
 std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
                                            const Slot& slot,
                                            const CapturePlanRequest& r) {
@@ -122,10 +139,9 @@ std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
       if (position > r.reused && allowed(position))
         add(position, CheckpointPurpose::kGrid, false);
     }
-  } else if (r.tail && r.grid_limit && r.prompt > r.tail) {
-    const Rows position = (r.prompt - r.tail) / 64 * 64;
-    if (position > r.reused && position - r.reused >= 512)
-      add(position, CheckpointPurpose::kGrid, false);
+  } else if (r.grid_limit) {
+    if (const auto position = LatePoint(r.prompt, r.tail, r.reused, r.stable))
+      add(*position, CheckpointPurpose::kGrid, false);
   }
   if (!canonical && r.learn && r.common >= r.reused &&
       r.common - r.reused >= 512 && r.prompt - r.common > 64) {

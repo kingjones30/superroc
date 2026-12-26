@@ -2,6 +2,7 @@
 #define SUPERROC_SERVER_GEMMA4_TEXT_RUNNER_HPP_
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -9,7 +10,10 @@
 #include <string_view>
 #include <vector>
 
+#include "src/cli/serve/copy_drafts.hpp"
 #include "src/cli/serve/gemma4_draft_auto.hpp"
+#include "src/cli/serve/gemma4_draft_context.hpp"
+#include "src/cli/serve/reasoning_tags.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
 #include "src/models/gemma4/hip/gemma4_mtp.hpp"
@@ -42,10 +46,12 @@ inline constexpr std::string_view kGemma4StateAbi = "gemma4-gemma4-session-v1";
 class Gemma4RunnerState final : public TextRunnerState {
 public:
   Gemma4RunnerState(std::shared_ptr<models::gemma4::gpu::Engine> engine,
-                    std::vector<float> logits, std::vector<float> verify_logits)
+                    std::vector<float> logits, std::vector<float> verify_logits,
+                    std::unique_ptr<CopyDrafts> copies = nullptr)
       : engine_(std::move(engine)),
         logits_(std::move(logits)),
-        verify_logits_(std::move(verify_logits)) {}
+        verify_logits_(std::move(verify_logits)),
+        copies_(std::move(copies)) {}
 
   [[nodiscard]] models::gemma4::gpu::Engine& engine() noexcept {
     return *engine_;
@@ -56,6 +62,12 @@ public:
   [[nodiscard]] std::span<float> logits() noexcept { return logits_; }
   [[nodiscard]] std::span<const float> logits() const noexcept {
     return logits_;
+  }
+  /// The tokens near the best one of the last plain step, when the two-stage
+  /// head computed it: `logits` then waits for a reader (Engine::StepLogits).
+  [[nodiscard]] sampling::PartialLogitRow& kept() noexcept { return kept_; }
+  [[nodiscard]] const sampling::PartialLogitRow& kept() const noexcept {
+    return kept_;
   }
   /// Per-row verify logits (Engine::kVerifyRows rows of the vocabulary),
   /// valid only while a drafter is loaded.
@@ -99,6 +111,10 @@ public:
     return draft_auto_;
   }
 
+  /// Drafts copied out of the conversation; null when they are off. Request
+  /// state, not snapshot payload: a restored prompt is read in again.
+  [[nodiscard]] CopyDrafts* copies() noexcept { return copies_.get(); }
+
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
       const noexcept override;
 
@@ -107,39 +123,48 @@ public:
   /// nothing to hand back to a pool.
   void Invalidate() noexcept override;
 
+  /// A prompt pass of the 31B takes nine seconds: it looks at the check
+  /// between its layers.
+  void SetCancellationCheck(const CancellationCheck& check) override {
+    engine_->SetCancellationCheck(check);
+  }
+
 private:
   std::shared_ptr<models::gemma4::gpu::Engine> engine_;
   std::vector<float> logits_;
   std::vector<float> verify_logits_;
+  sampling::PartialLogitRow kept_;
   std::uint32_t position_{0};
   PendingFrontier pending_;
   std::optional<std::uint32_t> cycle_start_;
   Gemma4DraftAutoSwitch draft_auto_;
+  std::unique_ptr<CopyDrafts> copies_;
 };
 
-/// Immutable host-side continuation: the engine snapshot bytes at `position`
-/// (K/V ring rows of the sliding blocks, V-hat plane rows of the full blocks,
-/// in the engine's CONTRACT layout) plus the frontier logits. The pool
-/// retains these and restores them into a leased state, which then prefills
-/// only the tokens past the snapshot. The logits matter when the snapshot
-/// covers the whole prompt: the scheduler marks such a request decode-ready
-/// without a prefill step, so the first token samples the restored logits,
-/// like the Qwen sessions' frontier logits.
+/// Immutable continuation: the engine snapshot at `position` (K/V ring rows
+/// of the sliding blocks, V-hat plane rows of the full blocks, in the
+/// engine's CONTRACT layout) plus the frontier logits. The rows stay on the
+/// device. The pool retains these and restores them into a leased state,
+/// which then prefills only the tokens past the snapshot. The logits matter
+/// when the snapshot covers the whole prompt: the scheduler marks such a
+/// request decode-ready without a prefill step, so the first token samples
+/// the restored logits, like the Qwen sessions' frontier logits.
 struct Gemma4RunnerSnapshot final : public TextRunnerSnapshot {
   Gemma4RunnerSnapshot(std::shared_ptr<models::gemma4::gpu::Engine> engine,
-                       std::vector<std::uint8_t> bytes, std::uint32_t position,
+                       models::gemma4::gpu::StateCopy state,
+                       std::uint32_t position,
                        std::vector<float> frontier_logits)
       : engine(std::move(engine)),
-        bytes(std::move(bytes)),
+        state(std::move(state)),
         position(position),
         logits(std::move(frontier_logits)) {}
 
   [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
-    return bytes.size() + logits.size() * sizeof(float);
+    return state.size() + logits.size() * sizeof(float);
   }
 
   std::shared_ptr<models::gemma4::gpu::Engine> engine;
-  std::vector<std::uint8_t> bytes;
+  models::gemma4::gpu::StateCopy state;
   std::uint32_t position{0};
   /// The logits of the row this snapshot ends on. Valid only at the prompt
   /// frontier (the capture there precedes the first decode step); at an
@@ -152,7 +177,7 @@ struct Gemma4RunnerSnapshot final : public TextRunnerSnapshot {
 /// Adapts Gemma 4 to the serve text-runner contract.
 ///
 /// Serial plan only, no batching: the engine's decode step is
-/// token-sequential. Snapshots ride the engine's own host-side state
+/// token-sequential. Snapshots ride the engine's own device-side state
 /// save/restore, so the scheduler keeps an immutable snapshot at the end of
 /// the prompt and a later request restores it and prefills only the new
 /// tokens; prefix reuse rides the scheduler's live-continuation lease the
@@ -178,11 +203,14 @@ public:
   /// `drafter` is the MTP sidecar (--speculative mtp --mtp-model), null for
   /// plain serving. `max_draft_tokens` is the request's --draft-tokens,
   /// capped to Engine::kVerifyRows - 1 (one verify row is the confirmed
-  /// frontier token, the rest are proposals). The fingerprints (GGUF
-  /// identity hex of the target and of the drafter) feed the persistence
-  /// descriptor: an empty target fingerprint leaves persistence unset, which
-  /// refuses the disk tier (ValidateRunner) exactly like the refusals of the
-  /// runners without persistence.
+  /// frontier token, the rest are proposals). An MTP draft stops at the first
+  /// proposal the draft head gives less than `draft_p_min` (0 = no gate).
+  /// `copies` drafts out of the conversation where a reply repeats it, before
+  /// it asks the drafter (which may be null).
+  /// The fingerprints (GGUF identity hex of the target and of the drafter) feed
+  /// the persistence descriptor: an empty target fingerprint leaves
+  /// persistence unset, which refuses the disk tier (ValidateRunner) exactly
+  /// like the refusals of the runners without persistence.
   Gemma4TextRunner(
       std::shared_ptr<models::gemma4::gpu::Engine> engine,
       std::shared_ptr<models::gemma4::gpu::MtpGpu> drafter,
@@ -191,8 +219,12 @@ public:
       std::string model_name, std::uint32_t max_context,
       std::string artifact_fingerprint = {},
       std::string draft_artifact_fingerprint = {},
-      std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash = nullptr);
+      std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash = nullptr,
+      float draft_p_min = 0.0F, bool copies = false);
   ~Gemma4TextRunner() override;
+
+  /// The target has routed experts (the 26B; the 31B is dense).
+  [[nodiscard]] bool RoutesExperts() const noexcept;
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override;
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override;
@@ -200,16 +232,36 @@ public:
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override;
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
+      std::string_view text) const override;
+  void PrepareNextTurn(bool room,
+                       const std::function<bool()>& stop) const override;
   [[nodiscard]] std::optional<TextRunnerToken> RawPromptBos() const override;
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override;
-  /// Gemma 4 has no constraint vocabulary: like Ling-3.0, tools render in
-  /// the model's own template (declarations in the system preamble) and are
-  /// parsed after generation, with no grammar.
+  /// Gemma 4's tool calls render in the model's own template (declarations in
+  /// the system preamble) and are parsed after generation, with no grammar;
+  /// a response_format still needs the vocabulary below.
   [[nodiscard]] bool UnconstrainedNativeTools() const override { return true; }
+  /// The Gemma tokenizer's full vocabulary as constraint pieces: the decoded
+  /// text of each token (word mark as a space, `<0xNN>` as its byte) and
+  /// whether it ends a turn. Control and image tokens carry no text, so a
+  /// grammar can only be satisfied by reply text; the end-of-turn stops stay
+  /// legal ends. See models/gemma4/constraint.hpp.
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override;
   /// The reply's thought channel (`<|channel>thought ... <channel|>`) is not
   /// the Qwen <think> block: the server's gemma4 parse splits it.
   [[nodiscard]] bool Gemma4ChannelParse() const override { return true; }
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return Gemma4ReasoningTags();
+  }
+  [[nodiscard]] bool ThinksByDefault() const override {
+    return kGemma4ThinksByDefault;
+  }
+  [[nodiscard]] std::uint32_t VocabularySize() const override {
+    return static_cast<std::uint32_t>(tokenizer_->GetVocabSize());
+  }
   /// The stable snapshot boundary: the common prefix with the prompt an
   /// appended empty user message would produce, rounded down to a multiple
   /// of the engine's prefill chunk, so a restored state continues with
@@ -219,10 +271,8 @@ public:
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override;
 
-  /// Thinking on opens the reply with `<|channel>thought`; thinking off
-  /// closes an empty thought block in the prompt itself, so the reply starts
-  /// as content. This mirrors what the template actually wrote instead of
-  /// sniffing the output.
+  /// Mirrors what the template wrote into the prompt instead of sniffing the
+  /// output, see Gemma4InitialOutputState.
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override;
 
@@ -231,6 +281,18 @@ public:
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override;
+  /// The stable boundary inside a prompt chunk is saved behind it: the state
+  /// keeps every row it needs, and the prompt is not cut for it.
+  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::size_t boundary) const override;
+  [[nodiscard]] TextPrefillStep PrefillThrough(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens, std::size_t boundary,
+      std::unique_ptr<TextRunnerSnapshot>* checkpoint,
+      const std::function<std::unique_ptr<TextRunnerSnapshot>()>& capture)
+      const override;
   /// Samples the first token without advancing, so the scheduler can publish
   /// it before the next forward. The scheduler passes a sampler copy. With a
   /// drafter this reports the pending frontier when one is held (the token
@@ -258,6 +320,9 @@ public:
   /// per step and never needs this.
   void PrepareCancellation(TextRunnerState& state) const override;
   void Advance(TextRunnerState& state, TextRunnerToken token) const override;
+  /// Advance for a reader that takes a row within `slack` of its best logit.
+  void Step(TextRunnerState& state, TextRunnerToken token,
+            std::optional<float> slack) const;
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override;
@@ -267,10 +332,17 @@ public:
   /// the snapshot's tokens.
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override;
+  [[nodiscard]] std::optional<std::size_t> SavedConversationBytes(
+      std::size_t tokens, const TextRunnerState* state) const override;
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const override;
   void RestoreOrFork(TextRunnerState& state,
                      const TextRunnerSnapshot& snapshot) const override;
+  /// A prompt that comes from the cache as a whole gets no prompt step: the
+  /// copies learn its tokens here.
+  void PreparePrefixReuse(
+      TextRunnerState& state,
+      std::span<const TextRunnerToken> prefix) const override;
 
   /// The disk payload: a versioned header naming the geometry and the
   /// frontier-logits count, then the engine snapshot bytes verbatim, then
@@ -290,6 +362,10 @@ public:
   }
 
 private:
+  /// The runner commits several tokens per decode step.
+  [[nodiscard]] bool Drafts() const noexcept {
+    return drafter_ != nullptr || dflash_ != nullptr || copies_;
+  }
   /// Feeds the committed verify rows' captured taps to the DFlash backend
   /// (rows [from, to) of the last verify pass).
   void FeedDFlashTaps(TextRunnerState& state, std::uint32_t from,
@@ -306,6 +382,8 @@ private:
   std::shared_ptr<models::gemma4::gpu::Engine> engine_;
   std::shared_ptr<models::gemma4::gpu::MtpGpu> drafter_;
   std::uint32_t max_draft_tokens_{0};
+  float draft_p_min_{0.0F};
+  bool copies_{false};
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
   std::string model_name_;
   std::uint32_t max_context_{0};
@@ -314,24 +392,18 @@ private:
   /// SUPERROC_G4_DRAFT_AUTO=1 both are loaded and every request starts on
   /// this one, switching to the MTP drafter for the rest of the request
   /// when the state's draft_auto rule fires. It reads the engine's
-  /// captured residual taps; the capture arms on a fresh prefill and a
-  /// snapshot restore disarms it until the next one (the drafter's history
-  /// is request state, not snapshot payload).
+  /// captured residual taps. Its history is request state, not snapshot
+  /// payload: a restore resets it and the prompt step after it primes it.
   std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash_;
   /// The vocabulary id of the template's `<|tool_response>` marker, resolved
   /// once at load (nullopt when the vocabulary has no single token for it:
   /// IsStop then compares the piece text).
   std::optional<TextRunnerToken> tool_response_token_;
-  /// The request's committed tokens ([0, engine position)), the span the
-  /// DFlash backend reads the draft anchor and its rare-token table from.
-  mutable std::vector<TextRunnerToken> dflash_committed_;
-  /// The prompt taps accumulated over a fresh prefill's chunks
-  /// ([row][tap][hidden] F32), handed to the backend in one prime at the
-  /// frontier.
-  mutable std::vector<float> dflash_prompt_taps_;
-  /// Drafting is armed from a fresh prefill's prime; a snapshot restore
-  /// leaves the backend's history behind the restored engine, so it runs
-  /// undrafted until the next fresh prefill re-primes it.
+  /// The committed tokens the DFlash backend reads its draft anchor from, and
+  /// the prompt's last captured taps ([row][tap][hidden] F32). Set with
+  /// dflash_.
+  mutable std::optional<Gemma4DraftContext> dflash_context_;
+  /// The backend's history matches the engine's state, so it may draft.
   mutable bool dflash_armed_{false};
   /// Set from the artifact fingerprints; nullopt refuses the disk tier
   /// (the pool builds no disk store without it) while the RAM continuation

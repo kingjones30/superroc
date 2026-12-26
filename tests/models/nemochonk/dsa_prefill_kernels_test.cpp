@@ -20,6 +20,9 @@
 
 #include "src/models/nemochonk/kernels/rocm/dsa.hpp"
 #include "src/models/nemochonk/kernels/rocm/dsa_prefill.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace nc = superroc::models::nemochonk::rocm;
 namespace {
@@ -95,7 +98,7 @@ double MaxRelativeError(const std::vector<float>& got,
   for (std::size_t i = 0; i < ref.size(); ++i) {
     const double error =
         std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-    worst = std::max(worst, error / scale);
+    worst = std::max(worst, OrInf(error / scale));
   }
   return worst;
 }
@@ -457,8 +460,8 @@ bool RunWeightsProbe(std::uint32_t tokens, std::uint32_t context,
                     static_cast<double>(__half2float(v_host[j * kDim + d]));
         }
         const double got = out[(t * nc::kDsaHeads + h) * kDim + d];
-        if (std::fabs(got - want_n) > worst) {
-          worst = std::fabs(got - want_n);
+        if (OrInf(std::fabs(got - want_n)) > worst) {
+          worst = OrInf(std::fabs(got - want_n));
           worst_t = t;
           worst_h = h;
           worst_d = d;
@@ -482,7 +485,7 @@ bool RunWeightsProbe(std::uint32_t tokens, std::uint32_t context,
                     static_cast<double>(__half2float(v_host[j * kDim + d]));
         }
         const double got = out[(t * nc::kDsaHeads + h) * kDim + d];
-        wt = std::max(wt, std::fabs(got - want_n));
+        wt = std::max(wt, OrInf(std::fabs(got - want_n)));
       }
     }
     if (t < 20 || wt > 0.01) {
@@ -715,6 +718,37 @@ bool RunSparse(std::uint32_t context, std::uint32_t tokens,
   }
   Stage("causal index order exact");
 
+  // The engine selects in row blocks when the scores of a whole pass do not
+  // fit. Any block size must give the same lists.
+  for (const std::size_t rows : {16U, 48U}) {
+    CheckHip(hipMemset(dscores.get(), 0xff, dscores.bytes()), "poison scores");
+    CheckHip(hipMemset(dids.get(), 0xff, dids.bytes()), "poison index list");
+    CheckHip(hipMemset(dcount.get(), 0xff, dcount.bytes()), "poison counts");
+    const std::size_t room =
+        std::min(dscores.bytes() / sizeof(float), rows * context);
+    if (room < std::size_t{16} * context)
+      break;
+    if (!nc::DsaPrefillIndexerSelect(
+            dq_index.get(), dw.get(),
+            reinterpret_cast<const __half*>(dkey.get()), dscores.get(), room,
+            dids.get(), dcount.get(), tokens, start_pos, context, nullptr,
+            rows == 48))
+      return false;
+    CheckHip(hipMemcpy(causal_ids.data(), dids.get(), dids.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read block ids");
+    CheckHip(hipMemcpy(causal_counts.data(), dcount.get(), dcount.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read block counts");
+    if (counts != causal_counts)
+      return false;
+    for (std::size_t i = 0; i < tokens; ++i)
+      for (int j = 0; j < counts[i]; ++j)
+        if (ids[i * nc::kDsaTopK + j] != causal_ids[i * nc::kDsaTopK + j])
+          return false;
+    Stage("row blocks exact");
+  }
+
   Stage("host top-k compare");
   const std::vector<std::vector<std::int32_t>> cpu_lists =
       CpuTopk(scores, tokens, start_pos, context);
@@ -934,8 +968,8 @@ bool RunIndexerScoresOracle(std::uint32_t tokens, std::uint32_t start_pos,
       }
       scale = std::max(scale, std::fabs(want));
       const double err = std::fabs(static_cast<double>(g) - want);
-      if (err > worst) {
-        worst = err;
+      if (OrInf(err) > worst) {
+        worst = OrInf(err);
         worst_t = t;
         worst_j = j;
       }

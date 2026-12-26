@@ -23,7 +23,7 @@ if a and a[0] == "recipe":
     print(json.dumps({"model": os.path.basename(a[1]), "architecture": arch, "family_known": MODE != "unknown", "name": "Stand-in",
                       "tensor_types": {"F32": {"tensors": 2, "elements": 8, "bytes": 32}, "Q9_NEW": {"tensors": 1, "elements": 4, "bytes": 4}},
                       "tensors": 3, "has_mtp_tensors": MODE in ("mtpfile", "mtpbad"), "has_vision_tensors": False,
-                      "layout_id": "00000000000000ab", "checked_layouts": ["00000000000000cd"], "default_applies_exact": MODE != "newlayout",
+                      "layout_id": "00000000000000ab", "checked_layouts": ["00000000000000cd"], "default_applies_exact": MODE != "newlayout", "default_applies_tuned": MODE == "passedlayout",
                       "exact": {"SUPERROC_INK_LOOP_FUSE": "1"}, "tuned": {"SUPERROC_INK_CTRL_MMA": "1"}}))
     sys.exit(0)
 port = int(a[a.index("-p") + 1]); recipe = a[a.index("--recipe") + 1]; drafter = "--speculative" in a
@@ -142,6 +142,9 @@ def test_pick():
     check(tool.parse_ppl("[1]7.5,\nFinal estimate: PPL = 7.5792 +/- 0.3\nPPL 7.57917 scored_tokens=2047\n") == {"ppl": "7.57917"}, "the PPL line of a tool is read")
     check(tool.parse_ppl("PPL 12.0000\nCHUNK 1 PPL 9.1\nPPL 9.1234\n") == {"ppl": "9.1234"}, "the last PPL line wins")
     check(tool.parse_ppl("DUAL ppl_decode_full=8.11295 ppl_decode_paired=8.2 ppl_prefill=3.30203 scored_tokens=1\n") == {"decode": "8.11295", "decode32": "8.2", "prompt32": "3.30203"}, "the dual line is read")
+    legs = tool.PPL_TOOLS["qwen35moe"][1]
+    check(legs["prompt"]("4096", "8") == ["4096", "prompt", "8"] and "dual" in legs, "qwen35moe: the batched prompt pass is scored, which is what its tuned switches change")
+    check(tool.parse_running("[1]8.1, chunk_ppl=8.1 prompt_s=2.1\n[2]7.9, chunk_ppl=7.7 prompt_s=2.1\n") == [8.1, 7.9], "the running perplexity of qwen35_ppl's prompt mode is read")
     def rec(v, limit=1.02):
         return {"limit": limit, "legs": {"prompt": {"values": {"ppl": v}}}}
     c, ok = tool.ppl_checks({"off": rec("7.5"), "family": rec("7.5"), "tuned": rec("7.6")})
@@ -159,6 +162,7 @@ def test_pick():
     check(ok is False and "worse in 2 of 3 windows" in c[0][2] and "inside the window scatter" in c[0][2], "perplexity checks: the tuned line says how the windows pair up; the verdict stays the ratio")
     c, ok = tool.ppl_checks({"family": recw("16.48", [16.48]), "tuned": recw("17.54", [17.54])})
     check(ok is False and "one window" in c[0][2], "perplexity checks: one window is named as such")
+    check((tool.READY_POLL_S, tool.PORT_POLL_S, tool.AFTER_STOP_S) == (2.0, 1.0, 2.0), "a real run keeps its waits: 2 s between tries, 1 s for the port, 2 s after a stop (this test passes shorter ones)")
     check(tool.degenerate("") and tool.degenerate("the cat sat " * 30) and not tool.degenerate("A short answer."), "degenerate replies are recognised")
 
 
@@ -166,7 +170,7 @@ def run(tmp, mode, name, extra=()):
     out = os.path.join(tmp, name)
     env = dict(os.environ, FAKE_MODE=mode)
     cmd = [sys.executable, TOOL, "run", "--bin", os.path.join(tmp, "superroc"), "--model", os.path.join(tmp, "model.gguf"), "--slug", "stand-in",
-           "--box", "testbox", "--out", out, "--port", str(18940 + len(name)), "--emit", "entry,card,gateway,registry", "--box-api", "127.0.0.1:1", "--settle-s", "0"] + list(extra)
+           "--box", "testbox", "--out", out, "--port", str(18940 + len(name)), "--emit", "entry,card,gateway,registry", "--box-api", "127.0.0.1:1", "--settle-s", "0", "--poll-s", "0.05", "--after-stop-s", "0.05"] + list(extra)
     r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
     return r.returncode, r.stdout + r.stderr, out
 
@@ -260,6 +264,9 @@ def main():
               "the candidate row is a line of numbers.txt and the card draft keeps --recipe family")
         good_card = open(os.path.join(tmp, "good", "proposed", "card-draft.md")).read() if os.path.isfile(os.path.join(tmp, "good", "proposed", "card-draft.md")) else ""
         check("--recipe family" not in good_card, "a checked layout's card draft does not type --recipe family")
+        rc, log, out = run(tmp, "passedlayout", "passedlayout", ["--arms", "off,family"])
+        card = open(os.path.join(out, "proposed", "card-draft.md")).read() if os.path.isfile(os.path.join(out, "proposed", "card-draft.md")) else ""
+        check(rc == 0 and "--recipe family" in card, "where the default would apply the tuned switches, a card for the family arm types --recipe family (rc %d)" % rc)
 
         rc, log, out = run(tmp, "inexact", "inexact")
         gate = json.load(open(os.path.join(out, "gate.json"))) if os.path.isfile(os.path.join(out, "gate.json")) else {}

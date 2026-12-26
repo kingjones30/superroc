@@ -68,6 +68,9 @@ struct ChatMessage {
     /// input order; image-only messages use offset zero.
     std::size_t offset{0};
     std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+    /// The request asked for detail "low". Families with one image size
+    /// ignore it.
+    bool low_detail{false};
   };
   std::vector<ImagePart> images;
 
@@ -85,6 +88,14 @@ struct ChatMessage {
 
   std::vector<ToolCall> tool_calls;
 };
+
+/// The text of a message and the server's instructions behind it, for a
+/// renderer that writes both as plain text. Without the instructions the model
+/// never sees the schema that its answer is held to.
+[[nodiscard]] inline std::string TextWithInstructions(
+    const ChatMessage& message) {
+  return message.content + message.framing_suffix;
+}
 
 struct ChatTool {
   std::string name;
@@ -172,10 +183,19 @@ enum class QwenReasoningEffort : std::uint8_t {
   kXHigh,
 };
 
+/// What a thought says that the prompt closes for a model that opens one itself
+/// (Flint, the small LFM2.5 models). Such a model decides in its thought
+/// whether to call a tool. Behind an empty one it leaves calls out or thinks in
+/// the answer. The words count: with these Flint calls as if it had thought,
+/// with "Simple request. Just answer." it left out every second call.
+inline constexpr std::string_view kClosedThought = "No thinking needed.";
+
 /// Formatting options for rendering a conversation into a text prompt.
 struct ChatTemplateOptions {
   bool add_generation_prompt{true};
   bool enable_thinking{true};
+  /// FLINT: the prompt opens the thought instead of leaving that to the model.
+  bool open_thinking{false};
   QwenReasoningEffort reasoning_effort{QwenReasoningEffort::kDefault};
   /// Pinned Glimmer template's `reasoning_strength`. Empty uses the
   /// effort map (xhigh -> "high", the template's own default).
@@ -216,6 +236,13 @@ inline constexpr std::size_t kMaxRenderedBytesPerToken = 128;
 /// Provider-neutral minimal/high/max map to native low/xhigh/xhigh.
 [[nodiscard]] ChatTemplateOptions ResolveQwenChatOptions(
     const ReasoningOptions& reasoning, bool add_vision_id = false);
+
+/// Put each run of tool results in the order of the calls they answer. Most
+/// templates write a result without its id, so the model matches results to
+/// calls by position, and clients that run tools in parallel send them in the
+/// order they finish. A run with a result that answers none of the calls stays
+/// as it was sent.
+void OrderToolResults(std::vector<ChatMessage>* messages);
 
 /// Deterministic, bounded Qwen ChatML formatter.
 class QwenChatTemplate {
@@ -259,6 +286,19 @@ public:
     return template_sha256_;
   }
   [[nodiscard]] Profile GetProfile() const noexcept { return profile_; }
+
+  /// The formatter for a model file that this class renders.
+  [[nodiscard]] static Profile ProfileFor(const core::GgufReader& reader);
+
+  /// The reasoning_effort levels this profile's template tells apart, weakest
+  /// first; the other levels a request may name are mapped onto these. Empty
+  /// for a template without an effort setting.
+  [[nodiscard]] static std::vector<std::string> ReasoningEffortLevels(
+      Profile profile);
+  /// The same for a model file that RenderAndTokenize serves; empty when the
+  /// file's own template has no effort setting.
+  [[nodiscard]] static std::vector<std::string> ReasoningEffortLevels(
+      const core::GgufReader& reader);
   [[nodiscard]] std::string_view GetTemplateId() const noexcept;
 
   [[nodiscard]] static constexpr std::string_view

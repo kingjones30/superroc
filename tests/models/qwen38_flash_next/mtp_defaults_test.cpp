@@ -19,6 +19,7 @@ static_assert([] {
          !Q4Draft77Shape(4, 9, 2048, 6144, true, false, false) &&
          !Q4Draft77Shape(4, 0, 2048, 6144, true, false, false);
 }());
+#include <algorithm>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -89,9 +90,73 @@ void CheckBoundary() {
               !MtpFirstVerify(true, 1, 0.F, .6F, 0.F) &&
               !MtpFirstVerify(true, 1, .6F, .6F, 0.F),
           "only a valid first miss above the chain floor is verified");
+  Require(qfn::MtpSharedDraftContext(nullptr, "2") == 0xffffffffU &&
+              qfn::MtpSharedDraftContext("", "2") == 0xffffffffU &&
+              qfn::MtpSharedDraftContext("8k", "2") == 0xffffffffU &&
+              qfn::MtpSharedDraftContext("0", "2") == 0 &&
+              qfn::MtpSharedDraftContext("4096", "2") == 4096 &&
+              qfn::MtpSharedDraftContext("99999999999", "1") == 0xffffffffU,
+          "the shared draft plan has a context limit only when one is set");
+  Require(qfn::MtpSharedDraftContext(nullptr, "1") == 4096 &&
+              qfn::MtpSharedDraftContext("8k", "1") == 4096 &&
+              qfn::MtpSharedDraftContext(nullptr, "0") == 4096 &&
+              qfn::MtpSharedDraftContext(nullptr, "") == 4096 &&
+              qfn::MtpSharedDraftContext("9000", "1") == 9000,
+          "without the plan of whole tiles the limit is 4,096 tokens");
+  Require(qfn::MtpSharedDraftPlan(nullptr, true) == "2" &&
+              qfn::MtpSharedDraftPlan(nullptr, false).empty() &&
+              qfn::MtpSharedDraftPlan("0", true) == "0" &&
+              qfn::MtpSharedDraftPlan("1", false) == "1",
+          "the shared draft plan is on where experts are read once");
+  Require(qfn::MtpSmallHeadWithPenalties(nullptr) &&
+              qfn::MtpSmallHeadWithPenalties("") &&
+              qfn::MtpSmallHeadWithPenalties("1") &&
+              !qfn::MtpSmallHeadWithPenalties("0"),
+          "greedy requests with penalties draft over the small head");
+  Require(qfn::MtpPlansSampled(nullptr, "2") &&
+              !qfn::MtpPlansSampled(nullptr, "") &&
+              !qfn::MtpPlansSampled(nullptr, "0") &&
+              !qfn::MtpPlansSampled(nullptr, "1") &&
+              !qfn::MtpPlansSampled("0", "2") && qfn::MtpPlansSampled("1", "1"),
+          "sampled requests share draft lengths where the plan is on");
+  Require(qfn::MtpJoinsSharedPlan(false, 7, false) &&
+              qfn::MtpJoinsSharedPlan(true, -1, true) &&
+              !qfn::MtpJoinsSharedPlan(true, -1, false) &&
+              !qfn::MtpJoinsSharedPlan(true, 0, true) &&
+              !qfn::MtpJoinsSharedPlan(true, 7, true),
+          "a request with a seed keeps its own draft lengths");
+  Require(qfn::MtpDraftsGrammar(false, 7, 8) &&
+              qfn::MtpDraftsGrammar(true, -1, 8) &&
+              qfn::MtpDraftsGrammar(true, 7, 1) &&
+              !qfn::MtpDraftsGrammar(true, 0, 2) &&
+              !qfn::MtpDraftsGrammar(true, 7, 8),
+          "a sampled reply with a seed is the same alone and beside others");
+  for (const char* off : {"", "0", "3", "12"})
+    Require(qfn::MtpSharedDrafts(off, 8, 7) == 0, "no shared draft plan");
+  Require(qfn::MtpSharedDrafts("1", 3, 7) == 0 &&
+              qfn::MtpSharedDrafts("1", 4, 7) == 1 &&
+              qfn::MtpSharedDrafts("1", 8, 7) == 1,
+          "one draft each from four requests up");
+  const std::uint32_t filled[] = {0, 0, 3, 4, 3, 2, 1, 1, 1};
+  for (std::uint32_t n = 0; n <= 8; ++n) {
+    Require(qfn::MtpSharedDrafts("2", n, 7) == filled[n] &&
+                n * (filled[n] + 1) <= 16,
+            "shared drafts fill at most two eight-row tiles");
+    for (std::uint32_t limit = 1; limit <= 7; ++limit)
+      Require(qfn::MtpSharedDrafts("2", n, limit) == std::min(filled[n], limit),
+              "the shared plan drafts past --draft-tokens");
+  }
   Require(!qfn::MtpFlagEnabled(nullptr) && !qfn::MtpFlagEnabled("0") &&
               !qfn::MtpFlagEnabled("10") && qfn::MtpFlagEnabled("1"),
           "boundary flag must be explicitly enabled");
+  // Lengths by the clock: greedy or drawn without a seed, and alone.
+  static_assert(qfn::MtpPricedByClock(false, -1, 1) &&
+                qfn::MtpPricedByClock(false, 7, 1) &&
+                qfn::MtpPricedByClock(true, -1, 1));
+  static_assert(!qfn::MtpPricedByClock(true, 7, 1) &&
+                !qfn::MtpPricedByClock(true, 0, 1) &&
+                !qfn::MtpPricedByClock(false, -1, 2) &&
+                !qfn::MtpPricedByClock(true, -1, 0));
   Require(qfn::MtpSingleGreedy(true, true, 1) &&
               !qfn::MtpSingleGreedy(false, true, 1) &&
               !qfn::MtpSingleGreedy(true, false, 1) &&

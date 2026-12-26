@@ -3,7 +3,7 @@
 
   onboard_like.py run --bin SUPERROC --model FILE.gguf --slug NAME --box BOX --out DIR
         [--mmproj FILE] [--drafter KIND[:FILE[:TOKENS]] | none] [--context N] [--arg ARG ...] [--env K=V ...]
-        [--arms off,family,tuned,draft] [--budget-s N] [--settle-s N] [--port N] [--redo]
+        [--arms off,family,tuned,draft] [--budget-s N] [--settle-s N] [--poll-s S] [--after-stop-s S] [--port N] [--redo]
         [--ppl-corpus TEXT [--ppl-ctx N] [--ppl-chunks N] [--ppl-legs L,..] [--ppl-limit X] [--ppl-dir DIR | --ppl-tool FILE]]
         [--title T] [--base-repo R] [--license L] [--hf-repo R] [--emit entry,card[,gateway,registry]] [--entry-name NAME] [--box-api HOST:PORT]
   onboard_like.py report DIR          rebuild REPORT.md, gate.json and the proposal files from the arms already in DIR
@@ -14,7 +14,8 @@ What `run` does, in order:
               An architecture no family serves is REFUSED here.
   2. arms     one fresh server per arm, each given the same probe set:
                 off     --recipe off                   the engine with no switch (the reference for "exact")
-                family  --recipe family                the built-in exact switches (what `serve -m FILE` alone does)
+                family  --recipe family                the built-in exact switches (what `serve -m FILE` alone does,
+                                                       but for a model file that passed with the tuned ones)
                 tuned   --recipe tuned                 exact + the family's quality-gated switches (skipped when it has none)
                 draft   best of the above + drafter    with --drafter (KIND = dspark | dflash2 | mtp); without it, a file that
                                                        carries MTP tensors gets --speculative mtp (--drafter none: no draft arm)
@@ -395,9 +396,15 @@ def port_open(port):
         s.close()
 
 
+READY_POLL_S = 2.0       # a starting server is asked again after this long
+PORT_POLL_S = 1.0        # a stopped server's port is looked at again after this long, for 10 s at most
+AFTER_STOP_S = 2.0       # rest between a stopped server and the next one
+
+
 class Server:
-    def __init__(self, cmd, env, log_path, port):
+    def __init__(self, cmd, env, log_path, port, poll_s=READY_POLL_S, after_stop_s=AFTER_STOP_S):
         self.cmd, self.log_path, self.port = cmd, log_path, port
+        self.poll_s, self.after_stop_s = poll_s, after_stop_s
         e = dict(os.environ)
         e.setdefault("LD_LIBRARY_PATH", "/opt/rocm/lib")
         for kv in env:
@@ -417,7 +424,7 @@ class Server:
                     return True
             except Exception:
                 pass
-            time.sleep(2)
+            time.sleep(self.poll_s)
         return False
 
     def tail(self, n=25):
@@ -438,11 +445,10 @@ class Server:
         if self.p.poll() is None:
             self.p.kill(); self.p.wait()
         self.log.close()
-        for _ in range(10):
-            if not port_open(self.port):
-                break
-            time.sleep(1)
-        time.sleep(2)
+        t0 = time.time()
+        while port_open(self.port) and time.time() - t0 < 10:
+            time.sleep(min(PORT_POLL_S, self.poll_s))
+        time.sleep(self.after_stop_s)
 
 
 class LoadWatch:
@@ -578,7 +584,7 @@ def run(a):
         waited = wait_quiet(a.settle_s)
         ta = time.time(); watch = LoadWatch()
         say("arm %s%s: %s" % (name, " (waited %.0f s for the host to settle)" % waited if waited > 1 else "", " ".join(shlex.quote(x) for x in (list(a.env or []) + cmd))))
-        srv = Server(cmd, a.env or [], os.path.join(a.out, "server-%s.log" % name), a.port)
+        srv = Server(cmd, a.env or [], os.path.join(a.out, "server-%s.log" % name), a.port, a.poll_s, a.after_stop_s)
         rec = {"arm": name, "recipe": recipe, "based_on": based_on, "command": cmd, "env": list(a.env or []), "utc": utc(),
                "binary_sha256": facts["binary_sha256"]}
         try:
@@ -621,14 +627,16 @@ def run(a):
 
 # The repository's perplexity tools, one per family (not in the default build: `cmake --build BUILD --target NAME`).
 # Per leg, the arguments after MODEL CORPUS given (context, chunks): "prompt" scores the batched prompt pass, "decode" feeds
-# the text token by token, "dual" (qwen35_ppl) does the decode pass and re-scores 32 positions through the prompt pass.
+# the text token by token, "dual" (qwen35_ppl) does the decode pass and re-scores 32 positions through the prompt pass. A setup
+# that only changes the prompt pass (every tuned switch of qwen35moe) shows in "prompt", which scores half of every window;
+# the 32 positions of "dual" are too few for a small limit.
 # A key ending in * matches every architecture that starts with it.
 PPL_TOOLS = {
     "flint": ("flint_ppl", {"prompt": lambda c, n: [c, n, "prefill"], "decode": lambda c, n: [c, n]}),
     "inkling2_loop": ("inkling2_ppl", {"prompt": lambda c, n: [c, n, "prompt"], "decode": lambda c, n: [c, n]}),   # prompt leg: context <= 2048
     "bailingmoe3": ("ling3_ppl", {"prompt": lambda c, n: [n, c], "decode": lambda c, n: [n, c, "--step", n]}),
     "raon1": ("raon1_ppl", {"prompt": lambda c, n: [c, n, "--batched"], "decode": lambda c, n: [c, n]}),
-    "qwen35moe": ("qwen35_ppl", {"dual": lambda c, n: [c, "dual", n, "32"]}),
+    "qwen35moe": ("qwen35_ppl", {"prompt": lambda c, n: [c, "prompt", n], "dual": lambda c, n: [c, "dual", n, "32"]}),
     "qwen*": ("qwen35_ppl", {"dual": lambda c, n: [c, "dual", n, "32"]}),
     "qwen4exp": ("qfn_ppl", {"tool": lambda c, n: [c, n]}),
     "muse-glimmer": ("glimmer_ppl", {"tool": lambda c, n: [c, n]}),
@@ -1010,8 +1018,11 @@ def propose(a, facts, arms, pick, ppl=None):
     for flag in ("-m", "--mmproj", "--dspark-model", "--dflash-model", "--mtp-model"):
         if flag in serve:
             k = serve.index(flag) + 1; serve[k] = "/path/to/" + os.path.basename(serve[k])
-    if "--recipe" in serve and serve[serve.index("--recipe") + 1] == "family" and not facts.get("exact_unchecked"):
-        k = serve.index("--recipe"); del serve[k:k + 2]          # the default for a file of a checked storage layout: not typed on a card
+    if "--recipe" in serve and serve[serve.index("--recipe") + 1] == "family" and not facts.get("exact_unchecked") \
+            and not facts.get("default_applies_tuned"):
+        # The default for a file of a checked storage layout: not typed on a card. A model file that passed with the tuned switches gets
+        # those by default, and this run picked the arm without them.
+        k = serve.index("--recipe"); del serve[k:k + 2]
     code = [x for x in r["probes"]["code"] if x.get("tok_s")]
     acc = sum(x.get("draft_accepted") or 0 for x in code); drafted = sum(x.get("draft") or 0 for x in code)
     types = ", ".join("%s (%d tensors)" % (k, v["tensors"]) for k, v in sorted(facts.get("tensor_types", {}).items(), key=lambda kv: -kv[1]["bytes"]))
@@ -1056,6 +1067,8 @@ def main():
     r.add_argument("--arms"); r.add_argument("--budget-s", type=int, default=0); r.add_argument("--arm-estimate-s", type=int, default=240)
     r.add_argument("--port", type=int, default=18905); r.add_argument("--redo", action="store_true")
     r.add_argument("--settle-s", type=int, default=120, help="longest wait for a busy host (load >= 4) before an arm")
+    r.add_argument("--poll-s", type=float, default=READY_POLL_S, help="how often a starting server is asked whether it is ready")
+    r.add_argument("--after-stop-s", type=float, default=AFTER_STOP_S, help="rest between a stopped server and the next one")
     r.add_argument("--ppl-corpus", help="a text file: score it with the family's perplexity tool for each switch set")
     r.add_argument("--ppl-dir", help="where the perplexity tools are (default: beside --bin)"); r.add_argument("--ppl-tool", help="the perplexity tool to run (default: by family)")
     r.add_argument("--ppl-ctx", type=int, default=4096); r.add_argument("--ppl-chunks", type=int, default=1)

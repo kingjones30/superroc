@@ -47,6 +47,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -93,8 +97,9 @@ void Compare(const char* label, const std::vector<float>& got,
       ++non_finite;
       continue;
     }
-    max_abs = std::fmax(max_abs, std::fabs(static_cast<double>(got[i]) -
-                                           static_cast<double>(want[i])));
+    max_abs =
+        std::fmax(max_abs, OrInf(std::fabs(static_cast<double>(got[i]) -
+                                           static_cast<double>(want[i]))));
     magnitude = std::fmax(magnitude, std::fabs(static_cast<double>(want[i])));
   }
   if (row_stride != 0 && want.size() % row_stride == 0) {
@@ -679,12 +684,19 @@ std::uint64_t CausalPairs(std::uint32_t start, std::size_t batch,
 }
 
 // HIP-event timing of one Glimmer attention layer on production chunk
-// shapes: fp32 vs shared vs WMMA canonical vs WMMA packed. Informational
-// (like the KAT bench); the only abort is a WMMA slower than fp32, which
-// would mean the matrix-core path is not engaged. The wire gate (>= 3x at
-// (0,4096) and >= 10x at (8192,4056) vs fp32, parity vs shared) is evaluated
-// from the printed BENCH lines.
+// shapes: fp32 vs shared vs WMMA canonical vs WMMA packed. It aborts when a
+// launch is rejected, or when WMMA is less than kMinSpeedup times as fast as
+// the shared kernel, which would mean the matrix-core path is not engaged. The
+// wire gate (parity vs shared) is evaluated from the printed BENCH lines.
+//
+// The fp32 and shared kernels take up to 4.5 s per launch. One launch each is
+// enough for these checks: WMMA is 16 to 28 times as fast as the shared kernel.
+// A limit against fp32 is not reliable, because the shared kernel alone is 6 to
+// 10 times as fast as fp32. For numbers to quote, SUPERROC_TEST_TIMING=1 adds a
+// warmup and repetitions.
 void BenchTiming() {
+  constexpr float kMinSpeedup = 4.0F;
+  const bool repeat_slow = std::getenv("SUPERROC_TEST_TIMING") != nullptr;
   const std::pair<std::uint32_t, std::size_t> shapes[] = {
       {0, 1447}, {0, 4096}, {4096, 1777}, {4096, 4096}, {8192, 4056},
   };
@@ -763,7 +775,7 @@ void BenchTiming() {
       HIP_CHECK(hipEventCreate(&t0));
       HIP_CHECK(hipEventCreate(&t1));
       const auto time_it = [&](const char* what, int iters, auto&& fn) {
-        for (int i = 0; i < 1; ++i)
+        if (iters > 1)
           fn();  // warmup
         HIP_CHECK(hipEventRecord(t0));
         for (int i = 0; i < iters; ++i)
@@ -778,7 +790,7 @@ void BenchTiming() {
         return ms / iters;
       };
       const std::uint64_t pairs = CausalPairs(start_pos, batch_size, window);
-      const int fp32_iters = pairs > 20000000ULL ? 1 : 3;
+      const int fp32_iters = !repeat_slow ? 1 : pairs > 20000000ULL ? 2 : 3;
       const float fp32_ms = time_it("fp32", fp32_iters, [&] {
         const auto ref = superroc::hip::LaunchGlimmerPrefillAttention(
             d_q, d_gate, d_cache, v_cache, d_out, 0, start_pos,
@@ -788,7 +800,7 @@ void BenchTiming() {
         if (!ref.ok)
           std::abort();
       });
-      const float shared_ms = time_it("shared", 5, [&] {
+      const float shared_ms = time_it("shared", repeat_slow ? 5 : 1, [&] {
         const auto sh = superroc::hip::LaunchGlimmerSharedAttention(
             d_q, d_gate, d_cache_f16, cache_f16_v, d_out, 0, start_pos,
             static_cast<std::uint32_t>(batch_size), window, kMaxContext,
@@ -826,8 +838,9 @@ void BenchTiming() {
                 << " speedup_fp32=" << (fp32_ms / best_ms)
                 << " speedup_shared=" << (shared_ms / best_ms)
                 << " gbps=" << (bytes / (best_ms * 1.0e-3) / 1.0e9) << "\n";
-      if (best_ms >= fp32_ms) {
-        std::cerr << "WMMA is not faster than fp32 at window=" << window
+      if (best_ms * kMinSpeedup >= shared_ms) {
+        std::cerr << "WMMA is not " << kMinSpeedup
+                  << " times as fast as the shared kernel at window=" << window
                   << " start=" << start_pos << " batch=" << batch_size << "\n";
         std::abort();
       }

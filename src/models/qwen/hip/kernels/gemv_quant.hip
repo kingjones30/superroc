@@ -8,6 +8,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen/hip/kernels/gemv_head_row.hpp"
 #include "src/models/qwen/hip/quant_ops.hpp"
 #include "src/core/hip_launch_check.hpp"
 
@@ -314,6 +315,24 @@ void LaunchQ8KBlockGEMV(const void* A, core::GgmlType type, const float* x,
   Q8KBlockGEMVKernel<kWavesPerBlock>
       <<<grid, kBlockThreads, 0, stream>>>(A, type, x, y, M, K);
   SUPERROC_CHECK_LAUNCH("Q8KBlockGEMVKernel<kWavesPerBlock>");
+}
+
+std::unique_ptr<split_head::Rows> GemvSplitHeadRows(const void* weights,
+                                                    core::GgmlType type,
+                                                    std::size_t rows,
+                                                    std::size_t width) {
+  return GemvHeadRows(
+      weights, type, width, split_head::PlainRow{},
+      [=](const float* x, float* logits, int n, hipStream_t stream) {
+        if (n == 1) {
+          LaunchGEMV(weights, type, x, logits, rows, width, stream);
+        } else {
+          LaunchBatchedQuantGEMMFp32(type, weights, x, logits,
+                                     static_cast<std::size_t>(n), rows, width,
+                                     stream);
+        }
+        return hipGetLastError() == hipSuccess;
+      });
 }
 
 }  // namespace superroc::hip

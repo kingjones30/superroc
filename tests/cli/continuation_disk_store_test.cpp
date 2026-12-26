@@ -155,6 +155,10 @@ const FakeSnapshot& RequireFakeSnapshot(const TextRunnerSnapshot& snapshot) {
 
 class FakeRunner final : public TextModelRunner {
 public:
+  ReasoningTags ReasoningBudgetTags() const override {
+    return {"<think>", "</think>", {"</think>"}};
+  }
+
   explicit FakeRunner(std::string identity, std::string model_id = "fake-model",
                       bool engine_scoped = true)
       : identity_(identity.begin(), identity.end()),
@@ -203,6 +207,10 @@ public:
       tokens.push_back(static_cast<unsigned char>(value));
     }
     return tokens;
+  }
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
+      std::string_view text) const override {
+    return Tokenize(text);
   }
 
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
@@ -807,6 +815,51 @@ void TestStartupRejectsUnsafeAndInvalidFiles() {
       RestoreTokens(restarted, incompatible, *incompatible_state, {4, 4, 9})
           .restored,
       "a valid different compatibility identity remains independently usable");
+}
+
+/// A caller with a shorter prefix in its state asks for a longer one only.
+/// Whatever the disk answers, the state stays usable unless the result says
+/// otherwise.
+void TestHeldPrefixIsKeptUnlessALongerOneArrivesInTime() {
+  TemporaryDirectory directory;
+  const FakeRunner runner("held");
+  ContinuationDiskStore store(StoreOptions(directory.path()));
+  auto snapshot = MakeSnapshot(runner, 77, 3);
+  const auto saved = SaveTokens(store, runner, {1, 2, 3}, *snapshot);
+  const std::vector<TextRunnerToken> prompt{1, 2, 3, 4, 5};
+  auto state = runner.CreateState();
+  RequireFakeState(*state).value = 5;
+  std::size_t asked = 0;
+  double allowed = 0.0;
+  ContinuationDiskStore::HeldPrefix held{
+      .token_count = 3,
+      .seconds = [&](std::size_t tokens, std::size_t file_bytes) {
+        ++asked;
+        Expect(tokens == 3 && file_bytes == saved.file_bytes,
+               "the price is asked for the stored prefix and its file");
+        return allowed;
+      }};
+  const auto restore = [&] {
+    return store.RestoreLongestPrefix(runner, *state, prompt, {}, 0, {}, &held);
+  };
+  auto result = restore();
+  Expect(!result.restored && asked == 0 && RequireFakeState(*state).value == 5,
+         "an equal prefix on disk is not even priced");
+  held.token_count = 2;
+  result = restore();
+  Expect(!result.restored && !result.given_up && !result.state_lost &&
+             asked == 1 && RequireFakeState(*state).value == 5,
+         "a longer prefix that costs too much stays unread");
+  allowed = 1e-9;
+  result = restore();
+  Expect(!result.restored && result.given_up && !result.state_lost &&
+             RequireFakeState(*state).value == 5 && store.entry_count() == 1,
+         "a read that would end too late is given up; state and file remain");
+  allowed = 60.0;
+  result = restore();
+  Expect(result.restored && result.token_count == 3 &&
+             RequireFakeState(*state).value == 77,
+         "a longer prefix in time replaces the held one");
 }
 
 void TestRootSymlinkIsRejected() {
@@ -1425,6 +1478,7 @@ int main() {
   TestAtomicPublicationAndPrivatePermissions();
   TestStartupRejectsUnsafeAndInvalidFiles();
   TestRootSymlinkIsRejected();
+  TestHeldPrefixIsKeptUnlessALongerOneArrivesInTime();
   TestConcurrentCallersRemainBoundedAndExact();
   TestConcurrentStoreInstancesPublishSafely();
   TestStartupPreservesActivePublisher();

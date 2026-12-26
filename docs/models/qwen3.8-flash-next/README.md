@@ -87,20 +87,27 @@ Environment variables, each read once per process (at load or at its first use):
 | Variable | Default | What it does |
 |---|---|---|
 | `SUPERROC_ROUTED_EXPERTS=N` | the file's count, 10 | Routes N experts per token in the main layers; the MTP head keeps the file's count. Fewer experts run faster and cost quality: check perplexity before relying on a value. |
+| `SUPERROC_EXPERT_FLOOR=SHARE` | off | A routed expert below this share of its token's routing weight counts as nothing, and reply passes do not read its weights. Replies change. Measured on this model with ten experts: 0.05 costs nothing measurable, 0.07 costs clearly. |
 | `SUPERROC_FN_TUNED_EXPERTS=1` | tuned tier | Routes seven of the file's ten experts in the main layers. Acts only on a 512-expert, ten-routed file and never overrides `SUPERROC_ROUTED_EXPERTS`. Replies change (quality-checked: GSM8K-200 0.815 at seven, 0.810 at ten). |
-| `SUPERROC_SPEC_CTRL=1` | tuned tier | One greedy request with the MTP drafter: picks each round's draft length from measured verify and draft costs (a cost prior for six, seven and ten routed experts; other counts keep the default policy). Drafts only: the same replies as without it. |
+| `SUPERROC_SPEC_CTRL=1` | tuned tier | A request that decodes alone with the MTP drafter, greedy or sampled without a seed: picks each round's draft length, up to seven, from measured verify and draft costs (a cost prior for six, seven, eight and ten routed experts; other counts keep the default policy). Requests that share a pass, and sampled ones with a seed, keep the default policy and `--draft-tokens`. Drafts only: the same greedy replies, and the same odds for sampled ones. |
 | `SUPERROC_TENSOR_OVERLAY=FILE` | none | Reads the tensors of a small GGUF in place of the model's tensors of the same name and shape. Use an overlay only with the model file it was made for. |
 | `SUPERROC_FN_PLE_RESIDENT` | automatic | Where the n-gram table lives: `1` in host memory, `0` read from the model file for each prompt, unset decides at load (see [Memory](#memory)). Replies are the same either way. |
 | `SUPERROC_FN_PLE_RESIDENT_FLOOR_GB=N` | 24 | The memory floor of the automatic rule, in GiB. |
 | `SUPERROC_FN_XPERT_FUSE=1` | family switch | Batches of 1 to 3 rows (one-token decode and short verify batches) run ROCmFP4 routed experts in two launches instead of three. Same values. |
+| `SUPERROC_FN_NARROW_SELECT=0` | on | Past 2,048 cached rows each attention layer first picks the blocks it reads. By default the index entry of the new rows is one launch, the marks and lists another, and both run beside the layer's other work. `0` keeps the older seven launches; replies are the same. Qwen4 uses the same code. |
 | `SUPERROC_FN_ROUND_OVERLAP=1` | family switch | Starts reading the n-gram rows of the verify rows while the drafts are computed. Same values. |
 | `SUPERROC_FN_FUSE_MOE_COMBINE=1` | family switch | Forms the MoE epilogue's result in the following combine kernel. Same values. |
 | `SUPERROC_FN_FUSE_ATTN_PREP=1` | family switch | Prepares attention from split Q/K/V projections in one launch (also read as `SUPERROC_FN_PREP_ATTN_SPLIT=1`). Same values. |
 | `SUPERROC_FN_PF_SSM_2048=1`, `SUPERROC_FN_PF_QSPLIT_2048=1` | family switch | Qwen4 prompt passes: the linear-attention projection runs fused with its convolution, and one split projection writes the attention query and gate. Same values. No effect on Flash-Next, whose prompt pass always runs both. |
 | `SUPERROC_FN_PF_HCMIX_2048` | on | Qwen4 prompt passes: the hyper-connection mixer projections run on the fused half-precision kernels Flash-Next always uses. Values change slightly against the separate projections (quality-checked); `=0` turns it off. |
 | `LFN_VERIFY_ATTN_SHARED=1` | off | A verify batch of 2 to 8 rows reads each key/value tile once. Same values. |
+| `SUPERROC_FN_SPLIT_HEAD` | on | Decode and verify steps find the top tokens with a small copy of the head and compute only those with the real head. Same replies; `=0` computes the whole vocabulary on every step. See [Two-stage output head](#two-stage-output-head). |
+| `SUPERROC_FN_DRAFT_COARSE_HEAD=1` | off | With the two-stage head, a drafter that reads the model's own head ranks its tokens by the two-bit copy and computes the best 64 exactly. No effect with the compact or the sidecar draft head. Drafts only. |
 | `SUPERROC_FN_KQ_EXPERTS`, `SUPERROC_FN_KQ_DENSE` | on | Stock K-quant files (such as UD-Q4_K_XL): prompt passes run Q4_K and Q6_K experts and dense projections through F16 matrix kernels. Values change slightly against the older route (quality-checked); `=0` turns each off. |
+| `SUPERROC_STOCK_EXPERTS_FORMS` | on | Stock files, IQ4_XS gate and up experts (and the shared expert path of Flint, LFM2.5, NemoChonk and Inkling files): the row lists hold only the routed rows, the kernel follows the rows per expert, and up reuses the lists of gate. Same values; `=0` pads every list to 64 rows on one kernel. |
 | `SUPERROC_FN_KQ_DOWN_REG` | on | Small K-quant down projections in prompt passes run on the register-weight kernel. Same values; `=0` turns it off. |
+| `SUPERROC_FN_KQ_REG_AHEAD` | on | The same kernel loads Q5_K and IQ4_XS weights one superblock ahead. Same values; `=0` keeps the version that loads them as it needs them. |
+| `SUPERROC_FN_Q8_EXPERT_TILES` | on | Prompt passes of 128 rows and more run Q8_0 gate and up experts on 64-row tiles in half precision, so an expert's weights are read once per tile. The down experts may be Q8_0, Q5_1 or a K-quant type. `=0` keeps the integer kernels; the values differ by rounding. |
 | `SUPERROC_FN_HC_Q8` | on | Hyper-connection mixers stored as BF16 are converted to Q8_0 at load. Values change slightly (quality-checked); `=0` keeps BF16. |
 | `SUPERROC_FN_MIX_FP4Q8`, `SUPERROC_FN_GDN_FP4Q8` | on | ROCmFP4 files, decode: the epilogues write the 4-bit projections' input rows (fewer launches); same values. `=0` turns each off. |
 | `SUPERROC_FN_SELECT_BOUND`, `SUPERROC_FN_MTP_REUSE_SELECT` | automatic from 500,000 tokens of context | An exact two-stage block selection for decode and verify steps of 1 to 4 rows, and drafter steps that reuse the previous step's selection (drafts only). `0` never, `1` always. |
@@ -109,10 +116,11 @@ Environment variables, each read once per process (at load or at its first use):
 | `LFN_MTP_P_MIN=P` | unset on Qwen3.8-Flash-Next, 0.5 on Qwen4-35B-A3B | Skips a draft whose top token has a probability below P (0 to 1), computed as a softmax over the draft head's 10 highest logits. |
 | `LFN_MTP_P_CHAIN=P` | unset | With `LFN_MTP_P_MIN`: a draft chain also ends when the product of its drafts' top probabilities falls below P. |
 | `LFN_MTP_SUBSET_PENALTIES=0` | on | Greedy requests with a presence, frequency or repeat penalty draft over the full head again instead of the smaller one. |
-| `SUPERROC_FN_DRAFT_HEAD=sidecar` | the model's head | Drafts read the MTP file's own output head when it has one. The model's head is the faster choice; replies do not change. |
+| `SUPERROC_FN_DRAFT_HEAD` | the smaller head | When the MTP file has its own output head, drafts read whichever of the two has fewer bytes per row; the start log names it. `sidecar` = the MTP file's head, `trunk` = the model's. Replies do not change. |
+| `SUPERROC_FN_DRAFT_RANK=N` | off | Flash-Next only. The drafter ranks its word list on the first N columns of every row (256, 512 or 768; anything else off), then computes the best `SUPERROC_FN_COMPACT_K` rows exactly; the first 4096 rows and the words of the request are always exact. Drafts only, replies do not change. N=512 measured 80.1 against 78.3 tokens a second with the same accepted drafts. |
 | `SUPERROC_FN_COPY_VERIFY_ROWS=N` | 8 rows | N = 16, 32, 64, 96 or 128. One session: a copy from the context may propose up to N − 1 tokens plus the anchor in one verify. |
 | `SUPERROC_FN_COPY_VERIFY_ADAPT=1` | off | With the row switch above: a request starts at 8 rows and widens only after a long accepted copy run. |
-| `SUPERROC_FN_COPY_VERIFY_ADAPT=cost` | off | Experimental. With a row limit above 8, greedy single-session copies choose a length from recent acceptance and estimated verification time. Batches, sampled requests and mixed proposals stay within 8 rows. |
+| `SUPERROC_FN_COPY_VERIFY_ADAPT=cost` | off; on in the Qwen4-35B-A3B recipe | Single-session copies choose a length from recent acceptance and estimated verification time, up to 128 rows unless the row switch above says less. Sampled requests copy behind their neural draft by the same rule; one with a fixed seed does so only on a server for one request at a time. Batches and mixed greedy proposals stay within 8 rows. |
 | `SUPERROC_FN_COPY_WIDE=0` | on | Copies stop at the `--draft-tokens` limit like neural drafts. |
 | `LFN_FP4_PREFILL=w8a8` | F16 matrix kernel | Dense ROCmFP4 prompt projections on the int8 W8A8 route instead. |
 | `LFN_MOE_R=N` | 2 | Row grouping of the ROCmFP4 routed experts, set up at load (1 keeps them row-major). |
@@ -232,6 +240,37 @@ including exact sampled acceptance and residual correction. Sampled text can dif
 change. All-greedy C>1 batches keep their shared planner and may use measured cycle costs. Each request keeps private
 caches, rollback and RNG; snapshots preserve the learned acceptance history. Sessions without a drafter allocate no
 predictor state, even when a shared model has MTP loaded.
+
+## Two-stage output head
+
+The output head multiplies every logit row by the whole vocabulary to find the few tokens near the top. For a Q6_K head
+the server derives a copy with two bits per weight at load. A decode or verify step of one session (1 to 8 rows) first
+reads that copy, which gives every token an estimate and an upper bound, and then computes with the real head only the
+tokens whose bound reaches a floor. The floor is the best token's exact logit less a margin that covers the request's
+temperature, top-k, top-p, min-p and presence penalty, so the kept tokens include every token the sampler can draw, with
+the same values bit for bit. A row they do not decide is computed again with the full head.
+`SUPERROC_FN_SPLIT_HEAD=0` turns it off.
+
+The bound is a probability, not a certainty: the copy is rounded with a random offset per column, and a token that
+belongs above the floor is lost with a probability below 1.3e-14.
+
+| Request | Head |
+|---|---|
+| Greedy; top-k with top-p up to about temperature 1; min-p without top-p | two-stage |
+| The same with a presence penalty above 0, a thinking budget, banned reasoning words or the reasoning loop guard | two-stage |
+| `logprobs`, `top_logprobs` | full |
+| `top_k` 0 without min-p, top-k alone without top-p or min-p | full |
+| Temperature so high that the margin passes 12 logits (top-k 20 and top-p 0.95: above 1.2) | full |
+| Repeat or frequency penalty, a presence penalty below 0 | full |
+| A JSON schema or grammar that rules tokens out, and a tool call from its first token on | full |
+| Steps that serve several sessions together, copies of more than 8 rows | full |
+
+`logit_bias` is refused by the server. The copy and a pass's scratch take 178 MB on Qwen4-35B-A3B and 220 MB on
+Qwen3.8-Flash-Next, made in less than 0.1 s at load and counted with the model's weights when the server plans its
+sessions. A card with memory of its own gets the copy only when one session of the full context still fits beside it;
+otherwise, and when the memory is refused, the server says so and runs the full head. At load it also compares 1,024
+rows of both heads for every pass size and keeps the full head if a value differs. On exit it logs how many passes used
+the copy and how many rows needed the full head.
 
 ## Copies from the context
 

@@ -103,8 +103,9 @@ inline void ops_add_rms_norm(const float* a, const float* b, const float* w,
 //     ops_rms_norm_mb     : as ops_rms_norm for rows == 1
 //     qs == nullptr : no epilogue, the float row only.
 //     Return false WITHOUT launching when the shape is not served (rows != 1,
-//     n != 2560, w == nullptr, no scratch): the caller then runs the one-block
-//     kernel. Bit-identical to the one-block kernels; see ling3_ops.hip.
+//     n != 2560, w == nullptr, y or rsum in the memory of an input): the
+//     caller then runs the one-block kernel. Bit-identical to the one-block
+//     kernels; see ling3_ops.hip.
 // ---------------------------------------------------------------------------
 bool ops_add_rms_norm_mb(const float* a, const float* b, const float* w,
                          float* y, float* rsum, int n, float eps, int8_t* qs,

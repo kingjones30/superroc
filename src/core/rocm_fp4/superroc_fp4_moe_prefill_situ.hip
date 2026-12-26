@@ -229,6 +229,8 @@ int Drain(hipStream_t stream) {
 
 template <typename F>
 int OnNull(hipStream_t stream, F&& body) {
+  // A caller on the null stream is in order with the body already.
+  if (stream == nullptr) return body();
   int rc = Drain(stream);
   if (rc != SUPERROC_FP4_OK) return rc;
   rc = body();
@@ -815,15 +817,20 @@ int PrefillCall(int qtype, const void* gate_up, const void* down,
   }
   int rc = CheckShape(qtype, n_tokens, n_used, n_expert, k, n_ff);
   if (rc != SUPERROC_FP4_OK) return rc;
-  rc = Drain(stream);
-  if (rc != SUPERROC_FP4_OK) return rc;
+  if (stream != nullptr) {
+    rc = Drain(stream);
+    if (rc != SUPERROC_FP4_OK) return rc;
+  }
   rc = Scratch().Ensure(n_tokens, n_used, n_expert, k, n_ff);
   if (rc != SUPERROC_FP4_OK) return rc;
   // One zeroing of the device header per call; batch32k only ever
   // sets STATUS (sticky ERR), so a single D2H after the call sees it.
-  // Synchronous (16 bytes), hence ordered before the default-stream grouper.
-  if (hipMemset(Scratch().hdr.As<int>(), 0,
-                SUPERROC_FP4_LS1_HDR_WORDS * sizeof(int)) != hipSuccess) {
+  // Synchronous (16 bytes), hence ordered before the default-stream grouper;
+  // for a caller on that stream it is one more step of it.
+  const std::size_t hdr_bytes = SUPERROC_FP4_LS1_HDR_WORDS * sizeof(int);
+  if ((stream == nullptr
+           ? hipMemsetAsync(Scratch().hdr.As<int>(), 0, hdr_bytes, nullptr)
+           : hipMemset(Scratch().hdr.As<int>(), 0, hdr_bytes)) != hipSuccess) {
     return SUPERROC_FP4_ERR_HIP;
   }
   rc = RoutedCall(qtype, gate_up, down, x, ids_d, w_d, n_tokens, n_used,

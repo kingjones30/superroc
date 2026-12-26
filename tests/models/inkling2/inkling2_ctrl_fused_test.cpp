@@ -13,6 +13,9 @@
 #include "src/models/inkling2/hip/inkling2_kernels.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -84,7 +87,7 @@ Cmp Compare(const char* name, const std::vector<float>& got,
     const double rel =
         abs / std::max(std::fabs(static_cast<double>(ref[i])), 1.0e-12);
     cmp.max_abs = std::max(cmp.max_abs, abs);
-    cmp.max_rel = std::max(cmp.max_rel, rel);
+    cmp.max_rel = std::max(cmp.max_rel, OrInf(rel));
     if (got[i] != ref[i]) {
       ++cmp.bits;
     }

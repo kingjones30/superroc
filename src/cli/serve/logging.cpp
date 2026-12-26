@@ -16,6 +16,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 
 #include "src/core/canonical.hpp"
 
@@ -162,6 +163,19 @@ void Logger::LogFormatted(LogLevel level, std::string_view component,
                   : std::min<std::size_t>(static_cast<std::size_t>(written),
                                           sizeof(buffer) - 1);
   Log(level, component, std::string_view(buffer, length));
+}
+
+void Logger::WarnOnce(std::string_view component, std::string_view message) {
+  constexpr std::size_t kMaxMessages = 64;
+  {
+    static std::mutex mutex;
+    static std::unordered_set<std::string> written;
+    const std::lock_guard lock(mutex);
+    if (written.size() >= kMaxMessages ||
+        !written.emplace(message.substr(0, 512)).second)
+      return;
+  }
+  Warn(component, message);
 }
 
 std::string Logger::MemoryStatus() {

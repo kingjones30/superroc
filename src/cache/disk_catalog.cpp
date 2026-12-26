@@ -1,5 +1,6 @@
 #include "src/cache/disk_catalog.hpp"
 
+#include <algorithm>
 #include <map>
 #include <stdexcept>
 
@@ -35,6 +36,14 @@ struct DiskCatalog::Impl {
   std::map<std::uint64_t, Record> records;
   std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> lru;
   std::map<Key, Bucket> reverse;
+  static constexpr std::size_t kRecordBytes =
+      sizeof(decltype(records)::value_type) +
+      sizeof(decltype(lru)::value_type) + 128;
+  static constexpr std::size_t kBucketBytes =
+      sizeof(decltype(reverse)::value_type) + 64;
+  static constexpr std::size_t kReferenceBytes =
+      sizeof(decltype(Bucket::checkpoints)::value_type) + 64;
+  std::size_t dependency_bytes{};  // charges of all buckets and references
   std::uint64_t clock{};
   bool loading{true};
   Impl(ResourceLedger& resources, DiskStore& disk, PrefixIndex& prefixes,
@@ -56,8 +65,7 @@ struct DiskCatalog::Impl {
     auto bucket = reverse.find(key);
     if (bucket == reverse.end()) {
       auto admission =
-          ledger->Reserve(ResourceCategory::kMetadata,
-                          sizeof(decltype(reverse)::value_type) + 64);
+          ledger->Reserve(ResourceCategory::kMetadata, kBucketBytes);
       bucket = reverse.emplace(key, Bucket{}).first;
       try {
         bucket->second.metadata = admission.Convert();
@@ -65,13 +73,13 @@ struct DiskCatalog::Impl {
         reverse.erase(bucket);
         throw;
       }
+      dependency_bytes += kBucketBytes;
     }
     auto& references = bucket->second.checkpoints;
     if (references.contains(id))
       return;
     auto admission =
-        ledger->Reserve(ResourceCategory::kMetadata,
-                        sizeof(decltype(Bucket::checkpoints)::value_type) + 64);
+        ledger->Reserve(ResourceCategory::kMetadata, kReferenceBytes);
     auto reference = references.emplace(id, ResourceCharge{}).first;
     try {
       reference->second = admission.Convert();
@@ -79,6 +87,7 @@ struct DiskCatalog::Impl {
       references.erase(reference);
       throw;
     }
+    dependency_bytes += kReferenceBytes;
   }
   void RemoveDependency(Key key, std::uint64_t id) {
     auto bucket = reverse.find(key);
@@ -88,10 +97,12 @@ struct DiskCatalog::Impl {
     if (auto it = references.find(id); it != references.end()) {
       auto charge = std::move(it->second);
       auto node = references.extract(it);
+      dependency_bytes -= kReferenceBytes;
     }
     if (references.empty()) {
       auto charge = std::move(bucket->second.metadata);
       auto node = reverse.extract(bucket);
+      dependency_bytes -= kBucketBytes;
     }
   }
   void Erase(decltype(records)::iterator it) {
@@ -130,10 +141,8 @@ void DiskCatalog::Track(CheckpointId id) {
     impl_->Erase(existing);
   }
   const auto used = impl_->loading ? 0 : impl_->Tick();
-  auto admission = impl_->ledger->Reserve(
-      ResourceCategory::kMetadata,
-      sizeof(decltype(impl_->records)::value_type) +
-          sizeof(decltype(impl_->lru)::value_type) + 128);
+  auto admission =
+      impl_->ledger->Reserve(ResourceCategory::kMetadata, Impl::kRecordBytes);
   auto record =
       impl_->records
           .emplace(id.value,
@@ -187,6 +196,27 @@ bool DiskCatalog::EvictOne() {
       return true;
   }
   return false;
+}
+std::size_t DiskCatalog::EvictableMetadataBytes() const {
+  auto bytes = impl_->dependency_bytes;
+  for (const auto& [id, record] : impl_->records) {
+    (void)id;
+    const auto& description = *record.description;
+    if (const auto own = impl_->store->RetirableMetadataBytes(description)) {
+      bytes += own + Impl::kRecordBytes;
+      continue;
+    }
+    // A pinned entry keeps its references, and the buckets only it uses.
+    Dependencies(description.Manifest(), [&](bool priv, auto file) {
+      const auto bucket = impl_->reverse.find({priv, file});
+      if (bucket != impl_->reverse.end())
+        bytes -= std::min(bytes, Impl::kReferenceBytes +
+                                     (bucket->second.checkpoints.size() == 1
+                                          ? Impl::kBucketBytes
+                                          : 0));
+    });
+  }
+  return bytes;
 }
 void DiskCatalog::Invalidate(bool private_file, DiskFileId file) {
   impl_->store->InvalidateDependency(private_file, file);

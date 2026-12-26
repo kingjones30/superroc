@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/cli/serve/reasoning_tags.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/models/raon1/engine.hpp"
 
@@ -80,9 +81,14 @@ public:
   /// grammar.
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
   BuildConstraintVocabulary() const override;
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return NativeCallReasoningTags("<tool_call>");
+  }
   [[nodiscard]] std::uint32_t VocabularySize() const override;
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
+      std::string_view text) const override;
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
       std::string_view text) const override;
   [[nodiscard]] std::optional<TextRunnerToken> RawPromptBos() const override;
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
@@ -136,6 +142,8 @@ public:
   /// restored state is positioned exactly at the snapshot's tokens.
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override;
+  [[nodiscard]] std::optional<std::size_t> SavedConversationBytes(
+      std::size_t tokens, const TextRunnerState* state) const override;
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const override;
   void RestoreOrFork(TextRunnerState& state,

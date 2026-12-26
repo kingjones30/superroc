@@ -24,6 +24,7 @@
 
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "tests/testing/step_set.hpp"
 
 namespace {
 
@@ -450,6 +451,9 @@ int RunTime(int rows, int routing, double* per_row_ms, double* batch_ms,
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   DeviceBuf tiny(1024);
   UNION_EXPECT(tiny.p != nullptr, "alloc tiny");
   UNION_EXPECT(

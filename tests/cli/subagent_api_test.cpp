@@ -88,6 +88,7 @@ public:
       result.prompt_tokens += message.content.size();
     }
     result.completion_tokens = result.text.size();
+    result.reasoning_tokens = 3;
     result.finish_reason = FinishReason::kStop;
     completed_.fetch_add(1, std::memory_order_relaxed);
     return result;
@@ -149,7 +150,8 @@ const superroc::json::Value& ResultAt(const superroc::json::Value& body,
 
 void TestDisabled() {
   FakeBackend backend;
-  SubagentOptions options;  // Disabled by default.
+  SubagentOptions options;
+  options.enabled = false;  // serve llm --no-orchestrator
   const auto response = HandleSubagents(
       MakeRequest(
           R"({"model":"test-model","tasks":[{"id":"a","prompt":"hi"}]})"),
@@ -157,6 +159,26 @@ void TestDisabled() {
   Expect(response.status == 404, "disabled endpoint answers 404");
   Expect(ErrorCode(response) == "not_found", "disabled code is not_found");
   Expect(backend.Calls().empty(), "disabled endpoint never dispatches");
+}
+
+// Tasks without a limit share what the others leave of the request's total.
+void TestTasksWithoutALimitShareTheTotal() {
+  auto options = EnabledOptions();
+  options.max_tasks = 16;
+  options.max_completion_tokens_per_task = 4096;
+  options.max_total_completion_tokens = 16384;
+  FakeBackend backend;
+  std::string tasks;
+  for (int i = 0; i < 16; ++i)
+    tasks += (i ? "," : "") + std::string(R"({"id":"t)") + std::to_string(i) +
+             R"(","prompt":"x"})";
+  const auto response = HandleSubagents(
+      MakeRequest(R"({"model":"test-model","tasks":[)" + tasks + "]}"), backend,
+      options);
+  Expect(response.status == 200, "sixteen tasks run: " + response.body);
+  Expect(backend.Calls().size() == 16, "all of them");
+  for (const auto& call : backend.Calls())
+    Expect(call.max_tokens == 1024, "a sixteenth of the total each");
 }
 
 void TestMultiTaskIsolationAndOrder() {
@@ -194,6 +216,9 @@ void TestMultiTaskIsolationAndOrder() {
   Expect(usage->member_size("completion_tokens") ==
              std::string("answer:SLOW").size() + std::string("answer:B").size(),
          "aggregate completion tokens");
+  Expect(usage->find("completion_tokens_details")
+                 ->member_size("reasoning_tokens") == 2 * 3,
+         "aggregate thinking tokens");
   Expect(usage->member_size("total_tokens") ==
              usage->member_size("prompt_tokens") +
                  usage->member_size("completion_tokens"),
@@ -466,6 +491,7 @@ void TestNoSharedContextAndStreamFalse() {
 
 int main() {
   TestDisabled();
+  TestTasksWithoutALimitShareTheTotal();
   TestMultiTaskIsolationAndOrder();
   TestSharedContextImmutableAcrossRequests();
   TestMaxTokensResolution();

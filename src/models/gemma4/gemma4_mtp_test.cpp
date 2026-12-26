@@ -49,6 +49,7 @@
 #include "src/models/gemma4/mtp.hpp"
 #include "src/models/gemma4/reference.hpp"
 #include "src/models/gemma4/weights.hpp"
+#include "tests/testing/arguments.hpp"
 
 namespace gemma4 = superroc::models::gemma4;
 
@@ -146,6 +147,9 @@ int BindCheck(const std::string& drafter_path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (!superroc::test::ExpandArguments(argc, argv)) {
+    return 77;
+  }
   if (argc < 3) {
     std::printf("gemma4_mtp_test: needs a target and a drafter file\n");
     return 77;

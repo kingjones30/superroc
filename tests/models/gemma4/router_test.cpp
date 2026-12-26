@@ -34,6 +34,9 @@
 #include "src/models/gemma4/hip/gemma4_kernels.hpp"
 #include "src/models/gemma4/hip/gemma4_router.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -43,6 +46,10 @@ constexpr std::uint32_t kExperts = 128;
 constexpr std::uint32_t kUsed = 8;
 constexpr std::size_t kWidth = 2816;  // one router row
 constexpr double kRelativeTolerance = 1e-5;
+// From 32 rows on the matrix unit scores them, with the factors at half
+// precision.
+constexpr double kHalfFactorTolerance = 1e-3;
+constexpr std::uint32_t kMatrixRows = 32;
 constexpr double kNearTieTolerance = 1e-4;
 
 int g_failures = 0;
@@ -243,16 +250,18 @@ void TestRows(std::uint32_t rows) {
     float difference = 0.0F;
     for (std::uint32_t e = 0; e < kExperts; ++e) {
       magnitude = std::max(magnitude, std::fabs(want[e]));
-      difference = std::max(difference, std::fabs(got[e] - want[e]));
+      difference = std::max(difference, OrInf(std::fabs(got[e] - want[e])));
     }
     const double rel = magnitude > 0.0F
                            ? static_cast<double>(difference / magnitude)
                            : (difference == 0.0F ? 0.0 : 1e9);
-    worst_rel = std::max(worst_rel, rel);
-    G4_CHECK(rel <= kRelativeTolerance,
+    worst_rel = std::max(worst_rel, OrInf(rel));
+    const double tolerance =
+        rows >= kMatrixRows ? kHalfFactorTolerance : kRelativeTolerance;
+    G4_CHECK(rel <= tolerance,
              "T=%u row %u relative error %.3e > %.0e (abs %.3e, max |logit| "
              "%.3e)",
-             rows, r, rel, kRelativeTolerance, static_cast<double>(difference),
+             rows, r, rel, tolerance, static_cast<double>(difference),
              static_cast<double>(magnitude));
 
     const auto want_ranks = RankTop(want);
@@ -260,7 +269,9 @@ void TestRows(std::uint32_t rows) {
     const double eighth = static_cast<double>(want[want_ranks[kUsed - 1]]);
     const double ninth = static_cast<double>(want[want_ranks[kUsed]]);
     const double scale = std::max(std::fabs(eighth), std::fabs(ninth));
-    if (std::fabs(eighth - ninth) <= kNearTieTolerance * scale) {
+    const double near =
+        std::max(kNearTieTolerance * scale, 2.0 * tolerance * magnitude);
+    if (std::fabs(eighth - ninth) <= near) {
       ++near_ties;
       continue;
     }

@@ -16,7 +16,9 @@
 #include <cstdlib>
 #include <cstdint>
 #include <limits>
+#include <memory>
 
+#include "src/core/hip/split_head_rows.hpp"
 #include "src/models/qwen/hip/kernels/fp4_decode.hpp"
 
 namespace superroc::models::nemochonk::rocm {
@@ -1072,6 +1074,66 @@ void LaunchNcGemvVerifyMLanes(bool q8, std::uint32_t lanes,
 }  // namespace
 
 namespace {
+// Three verified rows use the same vocabulary matrix. Decode each packed
+// word before visiting tokens. Keep the per-token dot and wave trees intact.
+__global__ __launch_bounds__(128) void Head267(const unsigned char* w,
+    const float* x, float* y, unsigned rows) {
+  constexpr unsigned nb = 3072 / 32;
+  const unsigned lane = threadIdx.x & 31;
+  const unsigned row = (blockIdx.x * 4 + threadIdx.x / 32) * 2;
+  float sum[2][3] = {};
+#pragma unroll 1
+  for (unsigned b = lane; b < nb; b += 32) {
+#pragma unroll
+    for (unsigned c = 0; c < 2; ++c) {
+      const auto* blk = w + ((row + c) * nb + b) * 17;
+      unsigned code[4];
+      __builtin_memcpy(code, blk, 16);
+      const float scale = superroc::hip::RocmFp4Ue4m3Select(blk[16]);
+      float d0[3]={}, d1[3]={}, d2[3]={}, d3[3]={};
+#pragma unroll
+      for (unsigned i = 0; i < 4; ++i) {
+        const unsigned v = code[i];
+        const auto locodes = superroc::hip::RocmFp4Lookup4(v & 0x0F0F0F0FU);
+        const auto hicodes = superroc::hip::RocmFp4Lookup4((v >> 4) & 0x0F0F0F0FU);
+        const float lo0 = Fp4CodeByte(locodes, 0);
+        const float lo1 = Fp4CodeByte(locodes, 8);
+        const float lo2 = Fp4CodeByte(locodes, 16);
+        const float lo3 = Fp4CodeByte(locodes, 24);
+        const float hi0 = Fp4CodeByte(hicodes, 0);
+        const float hi1 = Fp4CodeByte(hicodes, 8);
+        const float hi2 = Fp4CodeByte(hicodes, 16);
+        const float hi3 = Fp4CodeByte(hicodes, 24);
+#pragma unroll
+        for (unsigned t = 0; t < 3; ++t) {
+          const float* xl = x + t * 3072 + b * 32 + i * 4;
+          const float* xh = xl + 16;
+          if ((i & 1) == 0) {
+            d0[t] += (lo0 * xl[0] + lo1 * xl[1]) + (lo2 * xl[2] + lo3 * xl[3]);
+            d2[t] += (hi0 * xh[0] + hi1 * xh[1]) + (hi2 * xh[2] + hi3 * xh[3]);
+          } else {
+            d1[t] += (lo0 * xl[0] + lo1 * xl[1]) + (lo2 * xl[2] + lo3 * xl[3]);
+            d3[t] += (hi0 * xh[0] + hi1 * xh[1]) + (hi2 * xh[2] + hi3 * xh[3]);
+          }
+        }
+      }
+#pragma unroll
+      for (unsigned t = 0; t < 3; ++t)
+        sum[c][t] += scale * ((d0[t]+d1[t]) + (d2[t]+d3[t]));
+    }
+  }
+#pragma unroll
+  for (unsigned c = 0; c < 2; ++c) {
+#pragma unroll
+    for (unsigned t = 0; t < 3; ++t) {
+      float value = sum[c][t];
+#pragma unroll
+      for (int j = 16; j; j >>= 1) value += __shfl_xor(value, j);
+      if (!lane) y[t * rows + row + c] = value;
+    }
+  }
+}
+
 __global__ void ShortPeak(const float* y, unsigned rows, float* peak) {
   const unsigned t = threadIdx.x;
   y += blockIdx.x * rows;
@@ -1110,6 +1172,17 @@ __global__ void ShortRefine(const Q8Block* w, const float* x, float* y,
 }
 } // namespace
 
+bool NcScreen267(const void* fp4, const float* x, float* y, unsigned rows,
+                 bool alternate) {
+  if (!fp4 || !x || !y || !rows || rows % 128 || rows > 262144) return false;
+  const auto* w = static_cast<const unsigned char*>(fp4);
+  if (alternate)
+    Head267<<<rows / 8, 128>>>(w, x, y, rows);
+  else
+    NcVerifyPair<3><<<rows / 8, 128>>>(w, x, y, rows, 3072);
+  return hipGetLastError() == hipSuccess;
+}
+
 bool NcShortHead(const void* q8, const void* fp4, const float* x, float* y,
                  unsigned rows, unsigned cols, unsigned tokens, float* peak,
                  float margin) {
@@ -1118,8 +1191,13 @@ bool NcShortHead(const void* q8, const void* fp4, const float* x, float* y,
   const auto* w=static_cast<const unsigned char*>(fp4);
   if (tokens==2)
     NcVerifyPair<2><<<rows/8,128>>>(w,x,y,rows,cols);
-  else
-    NcVerifyPair<3><<<rows/8,128>>>(w,x,y,rows,cols);
+  else {
+    static const bool alternate = [] {
+      const char* v = std::getenv("SUPERROC_NEMO_HEAD267");
+      return !(v && v[0] == '0' && !v[1]);
+    }();
+    if (!NcScreen267(fp4, x, y, rows, alternate)) return false;
+  }
   if (hipGetLastError()!=hipSuccess) return false;
   ShortPeak<<<tokens,256>>>(y,rows,peak);
   if (hipGetLastError()!=hipSuccess) return false;
@@ -1253,6 +1331,76 @@ bool NcHeadScreenLaunch(const void* q8_weights, const void* fp4_weights,
                                               work.survivors, work.meta_i,
                                               r32, c32);
   return hipGetLastError() == hipSuccess;
+}
+
+namespace {
+
+/// One head row for the two-stage head: the body of NcGemvVerifyQ8Kernel<32>,
+/// which is NcGemvQ8Kernel<32>'s for every input.
+struct NcHeadRow : superroc::hip::split_head::PlainRow {
+  const Q8Block* weights;
+  const float* x;
+  std::uint32_t cols;
+
+  template <int n>
+  __device__ __forceinline__ void Values(int row, float (&sum)[n]) const {
+    const std::uint32_t lane = threadIdx.x & 31U;
+    const std::uint32_t num_blocks = cols / kQ8BlockElems;
+    const Q8Block* row_ptr =
+        weights + static_cast<std::size_t>(row) * num_blocks;
+    float comp[n];
+#pragma unroll
+    for (int t = 0; t < n; ++t) {
+      sum[t] = 0.0F;
+      comp[t] = 0.0F;
+    }
+    for (std::uint32_t b = lane; b < num_blocks; b += 32) {
+      const Q8Block w = row_ptr[b];
+#pragma unroll
+      for (int t = 0; t < n; ++t) {
+        AddCompensated(&sum[t], &comp[t],
+                       Q8BlockDot(w, x + static_cast<std::size_t>(t) * cols +
+                                         b * kQ8BlockElems));
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < n; ++t) {
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        sum[t] += __shfl_xor(sum[t], off);
+      }
+    }
+  }
+};
+
+}  // namespace
+
+std::unique_ptr<superroc::hip::split_head::Rows> NcSplitHeadRows(
+    const void* weights, core::GgmlType type, std::uint32_t rows,
+    std::uint32_t cols) {
+  if (weights == nullptr || type != kNcGgmlQ8_0 ||
+      !NcGemvSupported(type, rows, cols) || LanesPerRow(cols) != 32) {
+    return nullptr;
+  }
+  return superroc::hip::split_head::MakeFloatRows(
+      static_cast<int>(cols),
+      [=](const float* x) {
+        return NcHeadRow{{}, static_cast<const Q8Block*>(weights), x, cols};
+      },
+      [=](const float* x, float* logits, int n, hipStream_t stream) {
+        if (n > 1) {
+          return NcGemvVerifyM(weights, type, x, logits, rows, cols,
+                               static_cast<std::uint32_t>(n), stream);
+        }
+        NcGemvMatrix head;
+        head.weights = weights;
+        head.type = type;
+        head.rows = rows;
+        head.cols = cols;
+        head.x = x;
+        head.y = logits;
+        return NcGemvLaunch(&head, 1, stream);
+      });
 }
 
 }  // namespace superroc::models::nemochonk::rocm

@@ -227,6 +227,9 @@ public:
     next_position_ = 0;
   }
   void BeginRequest() noexcept override { ++begin_requests_; }
+  [[nodiscard]] bool CanStartInsidePrompt() const noexcept override {
+    return starts_inside_;
+  }
 
   struct Append {
     std::vector<TokenId> tokens;
@@ -242,6 +245,7 @@ public:
   bool primed_{false};
   bool proposal_active_{false};
   bool restored_{false};
+  bool starts_inside_{false};
   std::uint32_t next_position_{0};
   std::uint32_t injected_position_{0};
   std::size_t queued_rows_{0};
@@ -447,6 +451,9 @@ void TestPerRequestChoice() {
   Expect(pair.TargetHistoryCapacity() == 0, "unlatched never skips");
   Expect(pair.ChildActiveThisRequest(0) && pair.ChildActiveThisRequest(1),
          "unlatched runs both children");
+  tap->starts_inside_ = true;
+  Expect(!pair.CanStartInsidePrompt(),
+         "both children have to take a prompt up in the middle");
 
   // Short prompt -> the tap child; capture and window follow it alone.
   pair.SetRequestPromptTokens(99, 0);
@@ -456,6 +463,7 @@ void TestPerRequestChoice() {
   Expect(pair.TargetHistoryCapacity() == 7, "tap child's window applies");
   Expect(pair.ChildActiveThisRequest(0) && !pair.ChildActiveThisRequest(1),
          "short prompt runs the tap child only");
+  Expect(pair.CanStartInsidePrompt(), "then its answer counts");
   const std::vector<TokenId> prompt{1, 2, 3, 4, 5, 6, 7, 8};
   Expect(pair.PrimeTargetContext(
              {.prompt_tokens = prompt,
@@ -513,6 +521,7 @@ void TestPerRequestChoice() {
   Expect(pair.TargetHistoryCapacity() == 0, "final child never skips");
   Expect(!pair.ChildActiveThisRequest(0) && pair.ChildActiveThisRequest(1),
          "long prompt runs the final child only");
+  Expect(!pair.CanStartInsidePrompt(), "and there the final child's");
   tap->prime_rows_ = 0;  // proves the next prime reaches the final child only
   Expect(
       pair.PrimeTargetContext({.prompt_tokens = prompt,

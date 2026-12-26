@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 
 #include "src/models/qwen/tokenizer.hpp"
@@ -79,16 +80,26 @@ InkpfControlSummary InkpfControlSummaryGet();
 void LaunchInkRouterTiledF32(const float* w, const float* x, float* y,
                              std::uint32_t n, hipStream_t stream);
 
-void Inkling2PromptPass(QwenGpuArena& arena,
-                        const models::QwenModelWeights& weights,
-                        const tokenization::TokenId* tokens, std::uint32_t n,
-                        std::uint32_t pos0, bool want_all_logits,
-                        float* logits_all_out_or_null,
-                        const float* image_rows = nullptr,
-                        const std::uint32_t* image_slots = nullptr,
-                        std::uint32_t n_img = 0, float* row_conv_out = nullptr,
-                        float* tap_host_out = nullptr,
-                        std::uint32_t tap_first_row = 0);
+/// The state of one row that a prompt pass keeps on its way, as if it had ended
+/// there: `conv` receives the convolution history after `rows` tokens (all
+/// slots, as in the arena), and `scored` runs while the arena's scratch holds
+/// the logits and the token of that row. It may queue copies on the arena's
+/// stream. The attention rows need no copy: the local rings hold a whole pass
+/// more than their window.
+struct InkPromptKeep {
+  std::uint32_t rows = 0;
+  float* conv = nullptr;
+  std::function<void()> scored;
+};
+
+void Inkling2PromptPass(
+    QwenGpuArena& arena, const models::QwenModelWeights& weights,
+    const tokenization::TokenId* tokens, std::uint32_t n, std::uint32_t pos0,
+    bool want_all_logits, float* logits_all_out_or_null,
+    const float* image_rows = nullptr,
+    const std::uint32_t* image_slots = nullptr, std::uint32_t n_img = 0,
+    float* row_conv_out = nullptr, float* tap_host_out = nullptr,
+    std::uint32_t tap_first_row = 0, const InkPromptKeep* keep = nullptr);
 
 // F16 routed gate/up hook for superroc_fp4_moe_prefill_situ_ex. ctx is an
 // InkMoeF16Ctx; writes gu_pos[p * m2 + c] for every live group position p.

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -108,8 +109,10 @@ void AddBoolArray(std::vector<std::uint8_t>& o, std::string_view key,
 // embedding and caps its selector scores (the Inkling 2 DFlash-2 layout).
 struct DrafterExtras {
   bool embedding_norm{false};
-  // 0: no softcap keys; 1: cap after correction; 2: cap before correction.
+  // 0: no softcap keys; 1: cap after correction; 2: cap before correction;
+  // 3 and 4: the same two written as a word in selector_softcap_mode.
   int softcap_mode{0};
+  bool sample_from_anchor{false};
   // Empty: no sliding_window_pattern key.
   std::vector<bool> window_pattern;
   std::vector<std::uint32_t> target_layers{2};
@@ -231,9 +234,18 @@ std::vector<std::uint8_t> SyntheticDrafter(bool with_target_hidden_key,
   if (extras.softcap_mode != 0) {
     add([&] { AddF32(kv_bytes, "dflash.final_logit_softcapping", 30.0F); });
     add([&] {
-      AddBool(kv_bytes, "dflash.selector_softcap_after_correction",
-              extras.softcap_mode == 1);
+      if (extras.softcap_mode <= 2) {
+        AddBool(kv_bytes, "dflash.selector_softcap_after_correction",
+                extras.softcap_mode == 1);
+      } else {
+        AddStr(kv_bytes, "dflash.selector_softcap_mode",
+               extras.softcap_mode == 3 ? "after_correction"
+                                        : "before_correction");
+      }
     });
+  }
+  if (extras.sample_from_anchor) {
+    add([&] { AddBool(kv_bytes, "dflash.sample_from_anchor", true); });
   }
   if (!extras.window_pattern.empty()) {
     add([&] {
@@ -369,6 +381,19 @@ void TestEmbeddingNormSoftcapAndTaps() {
          "a before-correction cap is recorded, not applied");
   std::cout << "PASS before-correction cap is recorded and not applied\n";
 
+  for (const int mode : {3, 4}) {
+    error.clear();
+    DrafterExtras word = ink;
+    word.softcap_mode = mode;
+    auto named = LoadSynth(SyntheticDrafter(false, 4 * 32, 0, word), error);
+    Expect(named.has_value(), "a cap named by a word loads: " + error);
+    Expect(
+        named->dflash_config.selector_softcap == (mode == 3 ? 30.0F : 0.0F) &&
+            named->dflash_config.softcap_before_correction == (mode == 4),
+        "selector_softcap_mode says the same as the flag");
+  }
+  std::cout << "PASS selector_softcap_mode is read like the flag\n";
+
   error.clear();
   DrafterExtras mixed = ink;
   mixed.window_pattern = {false};
@@ -476,9 +501,45 @@ void TestBindInklingTarget() {
   auto raw_embed = load(no_norm);
   Expect(raw_embed.BindInklingTarget(target, &error),
          "a drafter without token_embd_norm binds: " + error);
-  Expect(raw_embed.embedding_norm.empty(),
-         "a missing token_embd_norm leaves the raw token table");
-  std::cout << "PASS missing token_embd_norm binds\n";
+  Expect(
+      raw_embed.embedding_norm.empty() && raw_embed.embedding_norm_from_target,
+      "without a copy in the file the target's norm is asked for");
+  Expect(!good.embedding_norm.empty() && !good.embedding_norm_from_target,
+         "the file's own copy is kept");
+  std::cout << "PASS missing token_embd_norm takes the target's\n";
+  DrafterExtras anchor = no_norm;
+  anchor.sample_from_anchor = true;
+  DrafterExtras embedding_tap = no_norm;
+  embedding_tap.target_layers = {0, 23, 41, 48};
+  for (const auto& extras : {anchor, embedding_tap}) {
+    error.clear();
+    auto raw_rows = load(extras);
+    Expect(raw_rows.BindInklingTarget(target, &error),
+           "a drafter of the raw token table binds: " + error);
+    Expect(
+        raw_rows.embedding_norm.empty() && !raw_rows.embedding_norm_from_target,
+        "a drafter of the raw token table keeps raw rows");
+  }
+  std::cout << "PASS a drafter of the raw token table stays raw\n";
+  // The switch overrules the file in both directions; a word it does not know
+  // is refused.
+  for (const auto& extras : {ink, no_norm, anchor}) {
+    for (const bool from_target : {true, false}) {
+      (void)::setenv("SUPERROC_DFLASH_TOKEN_ROWS",
+                     from_target ? "target" : "raw", 1);
+      error.clear();
+      auto chosen = load(extras);
+      Expect(chosen.BindInklingTarget(target, &error),
+             "switch binds: " + error);
+      Expect(chosen.embedding_norm.empty() && chosen.token_rows_by_switch &&
+                 chosen.embedding_norm_from_target == from_target,
+             "SUPERROC_DFLASH_TOKEN_ROWS chooses the rows");
+    }
+  }
+  (void)::setenv("SUPERROC_DFLASH_TOKEN_ROWS", "normalised", 1);
+  refused("an unknown SUPERROC_DFLASH_TOKEN_ROWS", load(ink), target);
+  (void)::unsetenv("SUPERROC_DFLASH_TOKEN_ROWS");
+  std::cout << "PASS SUPERROC_DFLASH_TOKEN_ROWS overrules the file\n";
   DrafterExtras before = ink;
   before.softcap_mode = 2;
   refused("a before-correction cap", load(before), target);

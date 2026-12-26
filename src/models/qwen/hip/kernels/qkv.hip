@@ -12,6 +12,7 @@
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/gemv_dispatcher.hpp"
 #include "src/models/qwen/hip/ops.hpp"
+#include "src/models/qwen/hip/ops/step_fuse.hpp"
 #include "src/models/qwen/hip/quant_ops.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/kernels/q4_0_gemv.hpp"
@@ -251,7 +252,14 @@ void LaunchFusedQKVProjections(const void* q_w, core::GgmlType q_type,
                                const float* x, float* q_out, float* k_out,
                                float* v_out, std::size_t q_dim,
                                std::size_t kv_dim, std::size_t hidden_size,
-                               hipStream_t stream) {
+                               hipStream_t stream, bool prepared) {
+  const GemvPart parts[] = {{q_w, q_type, q_out, q_dim},
+                            {k_w, k_type, k_out, kv_dim},
+                            {v_w, v_type, v_out, kv_dim}};
+  if (LaunchGemvParts(parts, x, hidden_size, SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
+                      stream, prepared)) {
+    return;
+  }
   // One activation quant, three GEMVs. Outputs are overwritten by A4
   // if any launch is rejected before it runs.
   if (IsRocmFp4(q_type) && IsRocmFp4(k_type) && IsRocmFp4(v_type) &&

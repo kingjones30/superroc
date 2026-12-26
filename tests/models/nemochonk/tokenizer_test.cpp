@@ -105,6 +105,19 @@ int main(int argc, char** argv) {
           "'" + text + "' decodes back to its text");
   }
 
+  // Each word starts with its own space. Splitting at these boundaries
+  // lets us compare a long memoized span to independent short encodings.
+  std::string joined;
+  std::vector<TokenId> independent;
+  for (int i = 0; i < 600; ++i) {
+    std::string word = i % 3 == 0 ? " café" : " label" + std::to_string(i);
+    joined += word;
+    const auto ids = tokenizer->Encode(word);
+    independent.insert(independent.end(), ids.begin(), ids.end());
+  }
+  Check(tokenizer->Encode(joined) == independent,
+        "repeated pieces changed ids");
+
   Check(checked == cases->size(), "every golden case matched");
   Check(tokenizer->GetVocabSize() == 262144, "vocabulary size 262144");
 

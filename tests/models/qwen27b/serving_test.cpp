@@ -22,6 +22,7 @@
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/mtp_reference.hpp"
 #include "tests/models/qwen27b/sampling_cases.hpp"
 
 namespace {
@@ -470,11 +471,17 @@ int main(int argc, const char* const* argv) {
     const std::uint32_t context = run_full_suite ? 256U : 64U;
     const std::size_t state_count = run_full_suite ? 8U : 1U;
     superroc::server::InferenceBackend backend;
-    Expect(!backend.load(
-               model, &error, context, state_count, {}, {},
-               {.backend = superroc::server::TextSpeculativeBackend::kMtp}) &&
-               error.find("--mtp-model") != std::string::npos,
-           "Qwen27B must refuse MTP without an MTP file, not run AR silently");
+    // A file that carries its own MTP block is its own MTP file.
+    if (!superroc::speculative::QwenMtpWeights::LoadFromGguf(
+             *reader, nullptr, /*require_tied_embeddings=*/false)
+             .has_value()) {
+      Expect(
+          !backend.load(
+              model, &error, context, state_count, {}, {},
+              {.backend = superroc::server::TextSpeculativeBackend::kMtp}) &&
+              error.find("--mtp-model") != std::string::npos,
+          "Qwen27B must refuse MTP without an MTP file, not run AR silently");
+    }
     Expect(!backend.load(
                model, &error, context, state_count, {}, {},
                {.backend = superroc::server::TextSpeculativeBackend::kDFlash,

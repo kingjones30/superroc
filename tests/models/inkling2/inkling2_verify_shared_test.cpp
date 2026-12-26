@@ -8,6 +8,9 @@
 //    (no pair table) and with SUPERROC_INK_MOE_GATE_LEAN=0 (a second CTest
 //    entry), so both forms equal the plan-fed kernel and each other; eight
 //    rows over 64 experts: 64 distinct, 64 pairs on one expert, drawn ids;
+//  - the routed down (superroc_ink_moe_wide_down) against sums on the host,
+//    one to eight pairs on an expert, and every pair against the same pair in
+//    a pass of its own, bit for bit;
 //  - the shared-tile rows attention (S2 and V6 forms) against one
 //    LaunchInkling2DecodeAttentionV2 call per row at pos0 + r: out bytes,
 //    2..8 rows, local (ring) and full-context visits, with and without the
@@ -30,10 +33,18 @@
 #include <vector>
 
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/inkling2/hip/inkling2_decode_attention.hpp"
+#include "tests/testing/or_inf.hpp"
+#include "tests/testing/step_set.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   std::cerr << "FAIL inkling2_verify_shared_test built without HIP\n";
   return 1;
 }
@@ -158,12 +169,16 @@ void GateCase(std::mt19937& rng, const std::string& name, int rows,
   std::int8_t* d_xq = DevAlloc<std::int8_t>(xq.size());
   float* d_xd = DevAlloc<float>(xd.size());
   std::int8_t* d_hq_a = DevAlloc<std::int8_t>(hq_elems);
-  std::int8_t* d_hq_b = DevAlloc<std::int8_t>(hq_elems);
+  // Guard areas behind the outputs of the plan-fed kernel.
+  constexpr std::size_t kGuard = 4096;
+  std::int8_t* d_hq_b = DevAlloc<std::int8_t>(hq_elems + kGuard);
   float* d_hd_a = DevAlloc<float>(hd_elems);
-  float* d_hd_b = DevAlloc<float>(hd_elems);
+  float* d_hd_b = DevAlloc<float>(hd_elems + kGuard);
   bool ok = d_ids && d_plan && d_rc && d_xq && d_xd && d_hq_a && d_hq_b &&
             d_hd_a && d_hd_b && ToDev(ids, d_ids) && ToDev(xq, d_xq) &&
-            ToDev(xd, d_xd);
+            ToDev(xd, d_xd) &&
+            ToDev(std::vector<std::int8_t>(hq_elems + kGuard, 0x5A), d_hq_b) &&
+            ToDev(std::vector<float>(hd_elems + kGuard, -7.5F), d_hd_b);
   int rc_a = -1, rc_p = -1, rc_b = -1;
   if (ok) {
     rc_a = superroc_ink_moe_wide_gate(
@@ -180,6 +195,12 @@ void GateCase(std::mt19937& rng, const std::string& name, int rows,
   if (ok && rc_a == 0 && rc_p == 0 && rc_b == 0) {
     dq = DiffBytes(FromDev(d_hq_a, hq_elems), FromDev(d_hq_b, hq_elems));
     dd = DiffBytes(FromDev(d_hd_a, hd_elems), FromDev(d_hd_b, hd_elems));
+    const std::vector<std::int8_t> hq = FromDev(d_hq_b, hq_elems + kGuard);
+    const std::vector<float> hd = FromDev(d_hd_b, hd_elems + kGuard);
+    for (std::size_t i = 0; i < kGuard; ++i) {
+      dq += hq[hq_elems + i] != 0x5A;
+      dd += hd[hd_elems + i] != -7.5F;
+    }
   }
   Report("gate " + name + " rows=" + std::to_string(rows), dq == 0 && dd == 0,
          "rc=" + std::to_string(rc_a) + "/" + std::to_string(rc_p) + "/" +
@@ -262,6 +283,138 @@ void GateCases(std::mt19937& rng) {
   GateCase(rng, "64-pairs-one-expert", 8, one, d_w64, kWide);
   GateCase(rng, "drawn-with-replacement", 8, drawn, d_w64, kWide);
   (void)hipFree(d_w64);
+}
+
+// ---- routed down --------------------------------------------------------
+
+constexpr std::size_t kDownRowBytes = 648;
+constexpr int kDownExperts = 24;
+
+// One output of the down step on the host: 36 blocks of 32 codes, one
+// activation scale per block and one weight scale per half block.
+float HostDown(const std::uint8_t* row, const std::int8_t* hq,
+               const float* hd) {
+  constexpr int kCodes[superroc::core::kFp4StepSetCount][16] = {
+      {0, 1, 2, 3, 4, 6, 8, 10, 0, -1, -2, -3, -4, -6, -8, -10},
+      {1, 3, 5, 7, 10, 12, 16, 20, -1, -3, -5, -7, -10, -12, -16, -20},
+      {0, 1, 2, 3, 4, 5, 6, 8, 0, -1, -2, -3, -4, -5, -6, -8}};
+  const int set = superroc::core::CurrentFp4Steps();
+  const int* code = kCodes[set - 1];
+  const auto scale = [set](std::uint8_t b) {
+    const int ex = (b >> 3) & 15, m = b & 7;
+    return std::ldexp(static_cast<float>(ex ? 8 | m : m),
+                      (ex ? ex : 1) - (set == 1 ? 11 : 13));
+  };
+  double sum = 0;
+  for (int b = 0; b < kFf / 32; ++b) {
+    const std::uint8_t* w = row + 18 * b;
+    int lo = 0, hi = 0;
+    for (int j = 0; j < 16; ++j) {
+      lo += code[w[j] & 15] * hq[32 * b + j];
+      hi += code[w[j] >> 4] * hq[32 * b + 16 + j];
+    }
+    sum +=
+        static_cast<double>(hd[b]) * (static_cast<double>(scale(w[16])) * lo +
+                                      static_cast<double>(scale(w[17])) * hi);
+  }
+  return static_cast<float>(sum);
+}
+
+// Every pair's output next to the host's, and bit for bit the output the pair
+// gets when it has the pass to itself, however many pairs share its expert.
+void DownCases(std::mt19937& rng) {
+  std::vector<std::uint8_t> w(kDownExperts * std::size_t{kHidden} *
+                              kDownRowBytes);
+  std::uniform_int_distribution<int> code(0, 255), scale(24, 71),
+      act(-127, 127);
+  for (std::size_t i = 0; i < w.size(); ++i)
+    w[i] = static_cast<std::uint8_t>(i % 18 < 16 ? code(rng) : scale(rng));
+  std::uniform_real_distribution<float> step(0.001F, 0.02F);
+  std::vector<std::int8_t> hq(std::size_t{64} * kFf);
+  std::vector<float> hd(std::size_t{64} * (kFf / 32));
+  for (auto& v : hq)
+    v = static_cast<std::int8_t>(act(rng));
+  for (auto& v : hd)
+    v = step(rng);
+  constexpr std::size_t kGuard = 4096;
+  const std::size_t out = std::size_t{64} * kHidden;
+  auto* d_w = DevAlloc<std::uint8_t>(w.size());
+  auto* d_hq = DevAlloc<std::int8_t>(hq.size());
+  auto* d_hd = DevAlloc<float>(hd.size());
+  auto* d_out = DevAlloc<float>(out + kGuard);
+  auto* d_plan = DevAlloc<int>(129 + 64 * 64);
+  const bool ready = d_w && d_hq && d_hd && d_out && d_plan && ToDev(w, d_w) &&
+                     ToDev(hq, d_hq) && ToDev(hd, d_hd);
+  // Runs a pass over `experts` with their pairs and returns the output; what
+  // no pair wrote keeps the fill value.
+  const auto run = [&](const std::vector<int>& experts,
+                       const std::vector<std::vector<int>>& pairs, int grid) {
+    std::vector<int> plan(129 + 64 * 64, 0);
+    plan[0] = static_cast<int>(experts.size());
+    for (std::size_t d = 0; d < experts.size(); ++d) {
+      plan[1 + d] = experts[d];
+      plan[65 + d] = static_cast<int>(pairs[d].size());
+      for (std::size_t c = 0; c < pairs[d].size(); ++c)
+        plan[129 + d * 64 + c] = pairs[d][c];
+    }
+    const std::vector<float> fill(out + kGuard, -7.5F);
+    if (!ToDev(plan, d_plan) || !ToDev(fill, d_out) ||
+        superroc_ink_moe_wide_down(SUPERROC_FP4_Q4_0_ROCMFP4, d_w,
+                                   kDownRowBytes, d_hq, d_hd, d_out, d_plan,
+                                   grid, nullptr) != SUPERROC_FP4_OK ||
+        !HipOk(hipDeviceSynchronize(), "sync down"))
+      return std::vector<float>(out + kGuard, 0.F);
+    return FromDev(d_out, out + kGuard);
+  };
+  // Grids of every kernel form: one row, up to four rows, more.
+  for (const int grid : {8, 32, 64}) {
+    bool host = ready, alone = ready, guard = ready;
+    double worst = 0;
+    std::vector<int> experts;
+    std::vector<std::vector<int>> pairs;
+    int next = 0;
+    // One to eight pairs on an expert (one form takes four at a time).
+    for (int d = 0; ready && d < 8 && next < grid; ++d) {
+      experts.push_back((d * 5 + 3) % kDownExperts);
+      pairs.emplace_back();
+      const int count = grid == 8 ? 1 : std::min(d + 1, grid - next);
+      for (int c = 0; c < count; ++c)
+        pairs.back().push_back(next++);
+    }
+    if (ready) {
+      const std::vector<float> all = run(experts, pairs, grid);
+      for (std::size_t i = std::size_t(next) * kHidden; i < all.size(); ++i)
+        guard = guard && all[i] == -7.5F;
+      for (std::size_t d = 0; d < experts.size(); ++d) {
+        for (const int f : pairs[d]) {
+          const float* got = all.data() + std::size_t(f) * kHidden;
+          const std::vector<float> one = run({experts[d]}, {{f}}, grid);
+          alone =
+              alone && std::memcmp(got, one.data() + std::size_t(f) * kHidden,
+                                   kHidden * sizeof(float)) == 0;
+          const std::uint8_t* rows =
+              w.data() + experts[d] * std::size_t{kHidden} * kDownRowBytes;
+          double err = 0, size = 0;
+          for (int j = 0; j < kHidden; ++j) {
+            const double want = HostDown(
+                rows + j * kDownRowBytes, hq.data() + std::size_t(f) * kFf,
+                hd.data() + std::size_t(f) * (kFf / 32));
+            err = std::max(err, OrInf(std::abs(want - got[j])));
+            size = std::max(size, std::abs(want));
+          }
+          worst = std::max(worst, OrInf(err / size));
+        }
+      }
+      host = worst < 1e-5;
+    }
+    Report("down grid=" + std::to_string(grid), host && alone && guard,
+           "worst=" + std::to_string(worst) + " alone=" +
+               std::to_string(alone) + " guard=" + std::to_string(guard));
+  }
+  for (void* p : {static_cast<void*>(d_w), static_cast<void*>(d_hq),
+                  static_cast<void*>(d_hd), static_cast<void*>(d_out),
+                  static_cast<void*>(d_plan)})
+    (void)hipFree(p);
 }
 
 // ---- shared-tile rows attention -----------------------------------------
@@ -392,7 +545,7 @@ void AttnCase(std::mt19937& rng, const std::string& name, Form form, bool ring,
       // [m, l, o x dim].
       float mx = 0.0F;
       for (std::size_t i = 0; i < oa.size(); ++i) {
-        mx = std::max(mx, std::fabs(oa[i] - ob[i]));
+        mx = std::max(mx, OrInf(std::fabs(oa[i] - ob[i])));
       }
       const std::vector<float> pa = FromDev(d_pa, pw * rows);
       const std::vector<float> pb = FromDev(d_pb, pw * rows);
@@ -410,7 +563,7 @@ void AttnCase(std::mt19937& rng, const std::string& name, Form form, bool ring,
             ++m_diff;
           } else {
             ++o_diff;
-            o_maxabs = std::max(o_maxabs, std::fabs(pa[i] - pb[i]));
+            o_maxabs = std::max(o_maxabs, OrInf(std::fabs(pa[i] - pb[i])));
           }
         }
       }
@@ -468,6 +621,9 @@ void AttnCases(std::mt19937& rng) {
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
     std::cout << "inkling2_verify_shared_test: no HIP device; skipping\n";
@@ -480,6 +636,7 @@ int main() {
   (void)::setenv("SUPERROC_INK_DATTN_COMBINE_WIDE", "1", 0);
   std::mt19937 rng(20261206);
   GateCases(rng);
+  DownCases(rng);
   AttnCases(rng);
   std::cout << (g_fail == 0 ? "PASS" : "FAIL")
             << " inkling2-verify-shared-test\n";

@@ -26,6 +26,9 @@
 
 #include "src/core/image.hpp"
 #include "src/models/inkling2/vision/encoder.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -96,7 +99,7 @@ Diff RelL2(const std::vector<float>& left, const std::vector<float>& right) {
     diff.sum_right += b;
     err2 += d * d;
     ref2 += b * b;
-    diff.max_abs = std::max(diff.max_abs, std::abs(d));
+    diff.max_abs = std::max(diff.max_abs, OrInf(std::abs(d)));
   }
   diff.rel_l2 = std::sqrt(err2) / std::sqrt(ref2);
   return diff;

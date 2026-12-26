@@ -1,6 +1,10 @@
 #include "src/models/ling3/rocmfp4.hpp"
 
+#include <array>
+#include <cstdint>
 #include <cstring>
+
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 namespace superroc::models::ling3::rocmfp4 {
 namespace {
@@ -52,22 +56,37 @@ static_assert(ScaleValue(126) == 224.0F);
 
 // E2M1-derived codebook with the top magnitude retuned 12 -> 10. Index 8 is the
 // zero code, not a sign bit; nibbles 9..15 are the negatives of 1..7.
-constexpr std::int8_t kCodebook[16] = {0, 1,  2,  3,  4,  6,  8,  10,
-                                       0, -1, -2, -3, -4, -6, -8, -10};
+// Step sets 2 and 3 (core/rocm_fp4/fp4_steps.hpp) have other values.
+constexpr std::array<std::array<std::int8_t, 16>, core::kFp4StepSetCount>
+    kCodebooks = [] {
+      std::array<std::array<std::int8_t, 16>, core::kFp4StepSetCount> books{};
+      for (std::size_t set = 0; set < books.size(); ++set) {
+        for (std::uint32_t q = 0; q < 16; ++q) {
+          books[set][q] = static_cast<std::int8_t>(
+              core::Fp4StepOf(core::kFp4StepSets[set], q));
+        }
+      }
+      return books;
+    }();
 
 }  // namespace
 
 const std::int8_t* Codebook() noexcept {
-  return kCodebook;
+  return kCodebooks[static_cast<std::size_t>(core::CurrentFp4Steps() - 1)]
+      .data();
 }
 
 float ScaleFromByte(std::uint8_t e) noexcept {
-  return e <= 0x7e ? ScaleValue(e) : 0.0F;
+  // low is the value of scale byte 1: 2^-10, or a quarter of it in sets 2
+  // and 3.
+  return e <= 0x7e ? ScaleValue(e) * (core::HostFp4Steps().low * 0x1p10F)
+                   : 0.0F;
 }
 
 void DequantizeRow(GgmlType type, const void* src, float* dst, std::size_t k) {
   const std::uint8_t* bytes = static_cast<const std::uint8_t*>(src);
   const std::size_t blocks = k / kBlockElements;
+  const std::int8_t* const codebook = Codebook();
 
   if (type == GgmlType::kQ4_0_ROCMFP4_FAST) {
     for (std::size_t b = 0; b < blocks; ++b) {
@@ -75,8 +94,8 @@ void DequantizeRow(GgmlType type, const void* src, float* dst, std::size_t k) {
       const float d = ScaleFromByte(blk[16]);
       float* y = dst + b * kBlockElements;
       for (std::size_t j = 0; j < 16; ++j) {
-        y[j] = static_cast<float>(kCodebook[blk[j] & 0x0F]) * d;
-        y[j + 16] = static_cast<float>(kCodebook[blk[j] >> 4]) * d;
+        y[j] = static_cast<float>(codebook[blk[j] & 0x0F]) * d;
+        y[j + 16] = static_cast<float>(codebook[blk[j] >> 4]) * d;
       }
     }
     return;
@@ -88,8 +107,8 @@ void DequantizeRow(GgmlType type, const void* src, float* dst, std::size_t k) {
     const float d1 = ScaleFromByte(blk[17]);
     float* y = dst + b * kBlockElements;
     for (std::size_t j = 0; j < 16; ++j) {
-      y[j] = static_cast<float>(kCodebook[blk[j] & 0x0F]) * d0;
-      y[j + 16] = static_cast<float>(kCodebook[blk[j] >> 4]) * d1;
+      y[j] = static_cast<float>(codebook[blk[j] & 0x0F]) * d0;
+      y[j + 16] = static_cast<float>(codebook[blk[j] >> 4]) * d1;
     }
   }
 }

@@ -57,6 +57,7 @@
 #include "src/models/gemma4/chat_template.hpp"
 #include "src/models/gemma4/reasoning.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "tests/testing/arguments.hpp"
 
 namespace chat = superroc::models::gemma4::chat;
 namespace gemma4 = superroc::models::gemma4;
@@ -475,6 +476,9 @@ void CheckParser(bool* ok) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (!superroc::test::ExpandArguments(argc, argv)) {
+    return 77;
+  }
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s <model.gguf> [options]\n", argv[0]);
     return 77;

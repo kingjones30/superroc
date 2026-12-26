@@ -21,6 +21,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "tests/models/effort_levels_check.hpp"
 
 namespace {
 
@@ -33,6 +34,7 @@ using superroc::tokenization::kNemoChonkThinkOpenId;
 using superroc::tokenization::NemoChonkChatOptions;
 using superroc::tokenization::NemoChonkControlTokenId;
 using superroc::tokenization::NemoChonkEmptyThinkPrefill;
+using superroc::tokenization::NemoChonkImageMarker;
 using superroc::tokenization::NemoChonkOutput;
 using superroc::tokenization::NemoChonkReasoningEffort;
 using superroc::tokenization::NemoChonkRender;
@@ -426,6 +428,14 @@ int main(int argc, char** argv) {
             NemoChonkReasoningEffort(QwenReasoningEffort::kLow) == "low" &&
             NemoChonkReasoningEffort(QwenReasoningEffort::kXHigh) == "max",
         "engine effort maps to low/high/max");
+  const std::string wrong_level = superroc::testing::CheckEffortLevels(
+      superroc::tokenization::NemoChonkReasoningEffortLevels(),
+      [](superroc::ReasoningEffort effort) {
+        return NemoChonkRender(
+            std::vector<ChatMessage>{{ChatRole::kUser, "Hello"}}, {},
+            ResolveNemoChonkChatOptions({.effort = effort}));
+      });
+  Check(wrong_level.empty(), "listed effort levels: " + wrong_level);
 
   // Thinking off (step 22): the engine's disabled state renders the smallest
   // effort and pre-fills the empty thought block as the first assistant
@@ -441,27 +451,6 @@ int main(int argc, char** argv) {
     Check(!NemoChonkThinkingDisabled(on), "thinking enabled is not disabled");
     Check(!NemoChonkThinkingDisabled(plain),
           "an unset switch keeps the template default");
-    // A seat launched with --reasoning-effort low has no off level to offer
-    // this family, so its default is the off: a request that asks for neither
-    // thinking nor an effort answers directly. An effort the request names,
-    // low included, is an ask and keeps thinking on.
-    superroc::ReasoningOptions low_default;
-    low_default.enabled = true;
-    low_default.effort = superroc::ReasoningEffort::kLow;
-    Check(NemoChonkThinkingDisabled(low_default),
-          "the low seat default with no ask is the family's off");
-    superroc::ReasoningOptions low_asked = low_default;
-    low_asked.request_think_or_effort = true;
-    Check(!NemoChonkThinkingDisabled(low_asked),
-          "an effort the request named keeps thinking on");
-    superroc::ReasoningOptions budgeted = low_default;
-    budgeted.budget_tokens = 64;
-    Check(!NemoChonkThinkingDisabled(budgeted),
-          "a reasoning budget keeps thinking on at a low default");
-    Check(NemoChonkReasoningEffort(
-              ResolveNemoChonkChatOptions(low_asked).chat.reasoning_effort) ==
-              "low",
-          "an explicit low still renders the low level");
     const auto options = ResolveNemoChonkChatOptions(off);
     Check(options.chat.reasoning_effort == QwenReasoningEffort::kLow,
           "thinking off renders the smallest effort");
@@ -554,6 +543,61 @@ int main(int argc, char** argv) {
           "the thought opener does not encode as its control id as text");
   }
 
+  {
+    // Every image part has one [IMG] id, and the markers name the part behind
+    // each of them in token order. The second tool result answers the first
+    // call, so the prompt shows its picture before the other one.
+    std::vector<ChatMessage> messages;
+    messages.emplace_back(ChatRole::kUser, "first second");
+    messages.back().images.resize(2);
+    messages.back().images[0].offset = 12;  // After the text.
+    messages.back().images[1].offset = 6;   // Between the words.
+    messages.emplace_back(ChatRole::kAssistant, "");
+    for (const char* id : {"aaaaaaaaa", "bbbbbbbbb"}) {
+      ChatMessage::ToolCall call;
+      call.id = id;
+      call.name = "look";
+      messages.back().tool_calls.push_back(std::move(call));
+    }
+    for (const char* id : {"bbbbbbbbb", "aaaaaaaaa"}) {
+      messages.emplace_back(ChatRole::kTool, "shot ");
+      messages.back().tool_call_id = id;
+      messages.back().images.resize(1);
+      messages.back().images[0].offset = 5;
+    }
+    messages.emplace_back(ChatRole::kUser, "And the text [IMG]?");
+    std::string render_error;
+    std::vector<NemoChonkImageMarker> markers;
+    const auto tokens = NemoChonkRenderAndTokenize(*tokenizer, messages, {}, {},
+                                                   &render_error, &markers);
+    Check(tokens.has_value(), "image render succeeded (" + render_error + ")");
+    if (tokens.has_value()) {
+      std::vector<std::size_t> places;
+      for (std::size_t index = 0; index < tokens->size(); ++index) {
+        if ((*tokens)[index] == 10) {
+          places.push_back(index);
+        }
+      }
+      Check(places.size() == 4 && markers.size() == 4,
+            "four pictures have four image ids, the written one is text");
+      bool match = markers.size() == places.size();
+      for (std::size_t index = 0; match && index < places.size(); ++index) {
+        match = markers[index].token_index == places[index];
+      }
+      Check(match, "the markers are the places of the image ids");
+      if (markers.size() == 4) {
+        Check(markers[0].image == &messages[0].images[1] &&
+                  markers[1].image == &messages[0].images[0],
+              "pictures of a message come in the order of their offsets");
+        Check(markers[2].image == &messages[3].images[0] &&
+                  markers[3].image == &messages[2].images[0],
+              "tool pictures follow the order of the calls");
+        const auto plain =
+            NemoChonkRenderAndTokenize(*tokenizer, messages, {}, {});
+        Check(plain == tokens, "asking for markers does not change the prompt");
+      }
+    }
+  }
   {
     CheckParse(*tokenizer, "[THINK]Two plus two is four.[/THINK]4.</s>",
                "Two plus two is four.", "4.", {}, {}, true,

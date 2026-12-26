@@ -1,5 +1,6 @@
 #pragma once
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 #include "src/core/rocm_fp4/q4_ssm78.hpp"
 
 namespace superroc::core::ssm86 {
@@ -24,17 +25,17 @@ inline unsigned Mode() {
   return group;
 }
 
-// Multiply a normal binary16 scale by a signed integer in [-10,10].
+// Multiply a normal binary16 scale by a signed integer in [-20,20].
 // UE4M3 times the codebook needs at most eight significand bits.
-// Normalization shifts only zero bits. REG43 compiles to v_pk_mul_f16
-// under fast math, so preserve the sign of the FP4 code even for zero
-// scales and code 8. A standalone FMA decoder would canonicalize them.
+// Normalization shifts only zero bits. A zero product is +0 whatever the
+// code's sign, as in the device decode (fp4_f16::Fp4ScaleCodes).
 inline std::uint16_t Product(std::uint8_t e, unsigned nib) {
   namespace fp = ::superroc::models::qwen38_flash_next::rocm::fp4_f16;
-  const unsigned s = fp::Fp4ScaleByteToHalf(e);
-  const int code = static_cast<int>(fp::Fp4CodeBiased(nib)) - 16;
+  const unsigned s =
+      fp::Fp4ScaleByteToHalf(e, SUPERROC_FP4_STEPS.half_exponent);
+  const int code = static_cast<int>(fp::Fp4CodeBiased(nib)) - 32;
   if (!s || !code)
-    return (nib & 8u) ? 0x8000u : 0u;
+    return 0;
   unsigned significand = (1024u + (s & 1023u)) * (code < 0 ? -code : code);
   unsigned exponent = s >> 10;
   while (significand >= 2048u) {

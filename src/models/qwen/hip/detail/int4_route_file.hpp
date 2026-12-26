@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -541,5 +542,49 @@ inline const char* ReadInt4RotWeights(std::FILE* file, Int4RotTables& out,
   out = std::move(got);
   return nullptr;
 }
+
+// What the 4-bit prompt route does with one model, counted while it is set up.
+struct Int4RouteUse {
+  std::uint32_t layers = 0;
+  std::uint32_t columns = 0;
+  std::size_t fine_columns = 0;
+  // The weights come from a route file. Otherwise a scale file is given and
+  // the weights are rounded from the model's own.
+  bool weights_file = false;
+  // The model's long prompt passes run on half precision. The route replaces
+  // products of those passes, so without them it has no place.
+  bool half_precision_pass = true;
+  // Products of one long prompt pass that the route takes.
+  std::uint32_t products = 0;
+  // The first weight type that could not be rounded, empty when there was none.
+  std::string refused_type;
+};
+
+// The line the engine prints about it. "on" is said only when a product takes
+// the route: a file that opens is no sign that the model has a tensor for it.
+inline std::string Int4RouteLine(const Int4RouteUse& use) {
+  if (!use.half_precision_pass) {
+    return "prefill int4: off, this model's prompts do not run on the "
+           "half-precision pass that the route speeds up";
+  }
+  if (use.products == 0) {
+    if (use.weights_file) {
+      return "prefill int4: off, SUPERROC_INT4_WEIGHTS holds nothing that a "
+             "prompt pass of this model could take";
+    }
+    return use.refused_type.empty()
+               ? "prefill int4: off, SUPERROC_INT4_SIGMA has nothing for this "
+                 "model"
+               : "prefill int4: off, SUPERROC_INT4_SIGMA rounds ROCmFP4 "
+                 "weights only and this model has " +
+                     use.refused_type;
+  }
+  return "prefill int4: on, " + std::to_string(use.layers) + " layers, " +
+         std::to_string(use.columns) + " columns, " +
+         std::to_string(use.fine_columns) + " fine, " +
+         (use.weights_file ? "" : "scale file, ") +
+         std::to_string(use.products) + " products of every long prompt pass";
+}
+
 }  // namespace superroc::hip::detail
 #endif  // SUPERROC_MODELS_QWEN_HIP_DETAIL_INT4_ROUTE_FILE_HPP_

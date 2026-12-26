@@ -22,9 +22,13 @@
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
 #include "src/models/qwen/hip/detail/kv_q8_store.hpp"
+#include "src/models/qwen/hip/detail/recurrent_log.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
+#include "src/models/qwen/hip/kernels/q4_0_gemv.hpp"
 #include "src/models/qwen/hip/ops.hpp"
+#include "src/models/qwen/hip/ops/next_rows.hpp"
+#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "src/models/qwen/moe/qwen_moe_ffn.hpp"    // KAT-MTP:
 #include "src/models/qwen/moe/qwen_moe_route.hpp"  // KAT-MTP:
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
@@ -35,8 +39,12 @@ namespace {
 constexpr std::size_t kMaxDecodeBatch = 8;
 static_assert(kQwenMaxDraftTokens + 1 == kMaxDecodeBatch,
               "a verification item is the anchor token plus the drafts");
-// Rows one sequence may verify in a call: drafts of up to 15 tokens.
-constexpr std::size_t kMaxVerifyTokens = 16;
+// Rows one sequence may verify in a call: up to 47 copied tokens.
+constexpr std::size_t kMaxVerifyTokens = 48;
+static_assert(kMaxVerifyTokens == kQwenDenseVerifyRows,
+              "one sequence verifies a dense check in one pass");
+static_assert(kMaxVerifyTokens > kQwenVerifyRows,
+              "a dense check is longer than a mixture check");
 
 // GPU spans inside one verification forward.
 struct VerifyProf {
@@ -103,16 +111,31 @@ struct VerifyProf {
   }
 }
 
-// Columns per verify pass. The FP4 verify kernel reads each weight block once
-// for up to 16 columns (two waves per block), so a 16-row pass costs about the
-// same as an 8-row one. SUPERROC_VERIFY_WAVE_ROWS=16 opts in; otherwise 8.
-// Read once per process.
+// Rows of a check that read an FP4 weight together. More than eight come from
+// several requests (or a long copied draft); reading the weights once for all
+// of them is most of what such a pass saves. SUPERROC_VERIFY_WAVE_ROWS=8, 16 or
+// 24 reads them once for every that many rows. Read once per process.
 [[nodiscard]] std::size_t VerifyWaveRows() noexcept {
   static const std::size_t rows = [] {
-    const char* e = std::getenv("SUPERROC_VERIFY_WAVE_ROWS");
-    const bool sixteen =
-        e != nullptr && e[0] == '1' && e[1] == '6' && e[2] == '\0';
-    return sixteen ? std::size_t{16} : std::size_t{8};
+    const char* e = ::superroc::core::GetEnv("SUPERROC_VERIFY_WAVE_ROWS");
+    const std::string_view value = e == nullptr ? "" : e;
+    return value == "8"    ? std::size_t{8}
+           : value == "16" ? std::size_t{16}
+           : value == "24" ? std::size_t{24}
+                           : std::size_t{32};
+  }();
+  return rows;
+}
+
+// Rows whose routed experts share one launch. Several requests checked together
+// bring more than 8 rows; reading each distinct expert once for all of them
+// is most of what a batch saves. SUPERROC_MOE_VERIFY_ROWS=8 keeps wider rounds
+// on the launch that reads every row's experts for that row alone. Read once.
+[[nodiscard]] std::size_t VerifyExpertRows() noexcept {
+  static const std::size_t rows = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_MOE_VERIFY_ROWS");
+    return e != nullptr && e[0] == '8' && e[1] == '\0' ? std::size_t{8}
+                                                       : std::size_t{32};
   }();
   return rows;
 }
@@ -134,11 +157,11 @@ struct VerifyProf {
   return once * batch;
 }
 
-// Chunked-vs-per-row switch for the >VerifyWaveRows()-row integer path.
-// Read per call (only multi-row verify with batch > VerifyWaveRows() reaches
-// it): the test toggles it mid-process to compare both forms bit for bit. One
-// stderr line per process the first time it is seen on (the read stays per
-// call; only the announcement is once).
+// Shared-vs-per-row switch for the integer path of more than eight rows. Read
+// per call (only a pass of more than eight rows reaches it): the test toggles
+// it mid-process to compare both forms bit for bit. One stderr line per
+// process the first time it is seen on (the read stays per call; only the
+// announcement is once).
 [[nodiscard]] bool VerifyNoChunk() {
   const char* env = ::superroc::core::GetEnv("SUPERROC_VERIFY_NO_CHUNK");
   const bool on = env != nullptr && env[0] == '1';
@@ -152,6 +175,12 @@ struct VerifyProf {
     }
   }
   return on;
+}
+
+// Whether one launch reads an FP4 weight for all `rows` rows of a pass.
+[[nodiscard]] bool ReadsOnceForAllRows(std::size_t rows) {
+  return rows >= 2 && rows <= VerifyWaveRows() &&
+         (rows <= 8 || !VerifyNoChunk());
 }
 
 // Batch > VerifyWaveRows() as <= VerifyWaveRows()-row verify_m calls
@@ -183,6 +212,39 @@ bool TryLaunchChunkedVerifyM(core::GgmlType type, const void* weights,
   return true;
 }
 
+struct VerifyGroupMember {
+  const models::QwenTensorRef* weight;
+  float* output;
+  std::size_t output_size;
+};
+
+// A check of more than kQwenVerifyRows rows multiplies as a prompt pass does,
+// in half precision: one read of the weights serves 64 rows. `half_rows` is
+// room for the converted input, null where every row keeps the arithmetic of a
+// single step, as the vocabulary head does.
+[[nodiscard]] bool HalfProducts(std::size_t batch_size,
+                                const void* half_rows) noexcept {
+  return half_rows != nullptr && batch_size > kQwenVerifyRows &&
+         batch_size <= kQwenDenseVerifyRows;
+}
+bool TryLaunchHalfProducts(std::initializer_list<VerifyGroupMember> members,
+                           const float* input, std::size_t batch_size,
+                           std::size_t input_size, void* half_rows,
+                           hipStream_t stream) {
+  if (!HalfProducts(batch_size, half_rows) ||
+      !std::ranges::all_of(members, [](const auto& member) {
+        return HalfVerifyTypeSupported(member.weight->type);
+      }))
+    return false;
+  LaunchFloatToFp16(input, half_rows, batch_size * input_size, stream);
+  for (const auto& member : members) {
+    LaunchBatchedQuantGEMMFp16(member.weight->type, member.weight->data,
+                               half_rows, member.output, batch_size,
+                               member.output_size, input_size, stream);
+  }
+  return true;
+}
+
 // The integer attempt for one FP4 tensor. Precondition:
 // IsRocmFp4(weight.type) && RocmFp4ShapeOk(output_size, input_size). True
 // when the integer launches were accepted; false on any refusal, in which
@@ -191,10 +253,14 @@ bool TryLaunchChunkedVerifyM(core::GgmlType type, const void* weights,
 bool TryLaunchVerifyInteger(const models::QwenTensorRef& weight,
                             const float* input, float* output,
                             std::size_t batch_size, std::size_t output_size,
-                            std::size_t input_size, hipStream_t stream) {
+                            std::size_t input_size, hipStream_t stream,
+                            void* half_rows = nullptr) {
+  if (TryLaunchHalfProducts({{&weight, output, output_size}}, input, batch_size,
+                            input_size, half_rows, stream))
+    return true;
   // Intercept m = 2..VerifyWaveRows() first, including the LM head (n > 8192
   // takes the 2048-wide grid stride).
-  if (batch_size >= 2 && batch_size <= VerifyWaveRows()) {
+  if (ReadsOnceForAllRows(batch_size)) {
     const int rc = superroc_fp4_gemv_verify_m(
         RocmFp4Qtype(weight.type), weight.data, input, output,
         static_cast<int>(input_size), static_cast<int>(output_size),
@@ -239,12 +305,6 @@ bool TryLaunchVerifyInteger(const models::QwenTensorRef& weight,
 // On any refusal the members rerun through TryLaunchVerifyInteger exactly as
 // before (same short-circuit), so the outputs can only be today's.
 // SUPERROC_VERIFY_Q8_REUSE=0 turns the reuse off for A/B runs.
-struct VerifyGroupMember {
-  const models::QwenTensorRef* weight;
-  float* output;
-  std::size_t output_size;
-};
-
 bool VerifyQ8ReuseOn() {
   static const bool on = [] {
     const char* e = ::superroc::core::GetEnv("SUPERROC_VERIFY_Q8_REUSE");
@@ -253,11 +313,16 @@ bool VerifyQ8ReuseOn() {
   return on;
 }
 
+// `coded`: the Q8 rows of `input` are already there, see MapRocmFp4Rows.
 bool TryLaunchVerifyIntegerGroup(
     std::initializer_list<VerifyGroupMember> members, const float* input,
-    std::size_t batch_size, std::size_t input_size, hipStream_t stream) {
-  if (VerifyQ8ReuseOn() && batch_size >= 2 && batch_size <= VerifyWaveRows()) {
-    bool first = true;
+    std::size_t batch_size, std::size_t input_size, hipStream_t stream,
+    bool coded = false, void* half_rows = nullptr) {
+  if (TryLaunchHalfProducts(members, input, batch_size, input_size, half_rows,
+                            stream))
+    return true;
+  if (VerifyQ8ReuseOn() && ReadsOnceForAllRows(batch_size)) {
+    bool first = !coded;
     bool ok = true;
     for (const auto& member : members) {
       const auto launch =
@@ -276,7 +341,7 @@ bool TryLaunchVerifyIntegerGroup(
   for (const auto& member : members) {
     if (!TryLaunchVerifyInteger(*member.weight, input, member.output,
                                 batch_size, member.output_size, input_size,
-                                stream)) {
+                                stream, half_rows)) {
       return false;
     }
   }
@@ -287,7 +352,8 @@ void LaunchVerifyProjection(const models::QwenTensorRef& weight,
                             const float* input, float* output,
                             std::size_t batch_size, std::size_t output_size,
                             std::size_t input_size, hipStream_t stream,
-                            bool integer_path) {
+                            bool integer_path, bool coded = false,
+                            void* half_rows = nullptr) {
   // sq16: decode's fused kernels (LaunchFusedSSMInputProjections,
   // LaunchFusedQKVProjections) take the integer Q8 path only when EVERY
   // tensor in the fused group is FP4; otherwise every tensor in the group
@@ -303,8 +369,15 @@ void LaunchVerifyProjection(const models::QwenTensorRef& weight,
   // true; the group wrappers below keep the group atomic instead.
   if (IsRocmFp4(weight.type)) {
     if (integer_path && RocmFp4ShapeOk(output_size, input_size)) {
+      if (coded &&
+          superroc_fp4_gemv_verify_m_xq(
+              RocmFp4Qtype(weight.type), weight.data, input, output,
+              static_cast<int>(input_size), static_cast<int>(output_size),
+              static_cast<int>(batch_size), stream) == SUPERROC_FP4_OK) {
+        return;
+      }
       if (TryLaunchVerifyInteger(weight, input, output, batch_size, output_size,
-                                 input_size, stream)) {
+                                 input_size, stream, half_rows)) {
         return;
       }
       // Runtime refusal: decode's own per-tensor call, per row. It declines
@@ -333,6 +406,9 @@ void LaunchVerifyProjection(const models::QwenTensorRef& weight,
   }
 
   if (SupportsExactSharedProjection(weight.type)) {
+    if (TryLaunchHalfProducts({{&weight, output, output_size}}, input,
+                              batch_size, input_size, half_rows, stream))
+      return;
     LaunchBatchedQuantGEMMFp32(weight.type, weight.data, input, output,
                                batch_size, output_size, input_size, stream);
     return;
@@ -349,10 +425,15 @@ void LaunchVerifyProjection(const models::QwenTensorRef& weight,
   }
 }
 
+// `coded`: the Q8 rows of the normed input are already there. With
+// `down_coded` the activation may write the Q8 rows its down projection reads,
+// and says so there.
 void LaunchFfnActivation(const models::QwenLayerWeights& layer,
                          const QwenGpuScratchView& scratch,
                          std::size_t batch_size, std::size_t intermediate_size,
-                         std::size_t hidden_size, hipStream_t stream) {
+                         std::size_t hidden_size, hipStream_t stream,
+                         bool coded = false, bool* down_coded = nullptr,
+                         void* half_rows = nullptr) {
   const auto& gate = layer.ffn_gate;
   const auto& up = layer.ffn_up;
   // Decode runs gate/up through the fused SwiGLU GEMV,
@@ -367,7 +448,20 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
         TryLaunchVerifyIntegerGroup(
             {{&gate, scratch.ffn.gate.data(), intermediate_size},
              {&up, scratch.ffn.up.data(), intermediate_size}},
-            scratch.decode.normed.data(), batch_size, hidden_size, stream)) {
+            scratch.decode.normed.data(), batch_size, hidden_size, stream,
+            coded, half_rows)) {
+      if (down_coded != nullptr) {
+        const auto rows = MapRocmFp4Rows(scratch.ffn.activation.data(),
+                                         intermediate_size, batch_size, stream);
+        if (rows.codes != nullptr) {
+          LaunchSwiGLUWithCodes(scratch.ffn.gate.data(), scratch.ffn.up.data(),
+                                scratch.ffn.activation.data(), rows.codes,
+                                rows.scales, batch_size * intermediate_size,
+                                stream);
+          *down_coded = true;
+          return;
+        }
+      }
       LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(),
                                     scratch.ffn.up.data(),
                                     scratch.ffn.activation.data(), nullptr,
@@ -388,8 +482,9 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
                              gate.type == core::GgmlType::kQ6_K ||
                              gate.type == core::GgmlType::kIQ4_XS ||
                              gate.type == core::GgmlType::kQ8_0;
-  if (batch_size >= 2 && intermediate_size == 17408 && hidden_size == 5120 &&
-      packed_format && gate.type == up.type &&
+  if (batch_size >= 2 && !HalfProducts(batch_size, half_rows) &&
+      intermediate_size == 17408 && hidden_size == 5120 && packed_format &&
+      gate.type == up.type &&
       gate.num_elements == intermediate_size * hidden_size &&
       up.num_elements == gate.num_elements) {
     const std::size_t matrix_bytes = gate.EncodedSizeBytes();
@@ -410,7 +505,7 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
             reinterpret_cast<float*>(scratch.decode.weight_bf16.data());
         LaunchVerifyProjection(gate, scratch.decode.normed.data(), packed,
                                batch_size, 2 * intermediate_size, hidden_size,
-                               stream, true);
+                               stream, true, false, half_rows);
         LaunchPackedSwiGLUActivation(packed, scratch.ffn.activation.data(),
                                      batch_size, intermediate_size, stream);
         return;
@@ -422,10 +517,10 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
   // integer (for non-FP4 the flag is a no-op, as before).
   LaunchVerifyProjection(gate, scratch.decode.normed.data(),
                          scratch.ffn.gate.data(), batch_size, intermediate_size,
-                         hidden_size, stream, false);
+                         hidden_size, stream, false, false, half_rows);
   LaunchVerifyProjection(up, scratch.decode.normed.data(),
                          scratch.ffn.up.data(), batch_size, intermediate_size,
-                         hidden_size, stream, false);
+                         hidden_size, stream, false, false, half_rows);
   LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(), scratch.ffn.up.data(),
                                 scratch.ffn.activation.data(), nullptr,
                                 batch_size * intermediate_size, stream);
@@ -447,7 +542,8 @@ void LaunchVerifyFfn(const models::QwenLayerWeights& layer,
                      float* moe_y, float* moe_shexp_y, std::size_t batch_size,
                      std::size_t hidden_size, hipStream_t stream,
                      float* moe_gate_e = nullptr, float* moe_slot_y = nullptr,
-                     float* moe_shexp_h = nullptr) {
+                     float* moe_shexp_h = nullptr,
+                     superroc_fp4_moe_round* round = nullptr) {
   const int moe_expert = static_cast<int>(config.expert_count);
   const int moe_used = static_cast<int>(config.expert_used_count);
   const int moe_ff = static_cast<int>(config.expert_feed_forward_length);
@@ -532,14 +628,15 @@ void LaunchVerifyFfn(const models::QwenLayerWeights& layer,
     const char* e = ::superroc::core::GetEnv("SUPERROC_MOE_VERIFY_ALL");
     return e == nullptr || e[0] != '0';
   }();
-  if (all_on && batch_size >= 2 && batch_size <= 8 && gate_type == shexp_type &&
+  if (all_on && batch_size >= 2 && batch_size <= VerifyExpertRows() &&
+      gate_type == shexp_type &&
       superroc_fp4_expert_ffn_dev_batch_all(
           gate_type, layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
           layer.ffn_down_exps.data, layer.ffn_gate_shexp.data,
           layer.ffn_up_shexp.data, layer.ffn_down_shexp.data, normed, moe_ids,
           moe_weights, moe_sig, static_cast<int>(batch_size), moe_used,
-          moe_expert, moe_hidden, moe_ff, moe_ffs, 0.0F, out,
-          stream) == SUPERROC_FP4_OK) {
+          moe_expert, moe_hidden, moe_ff, moe_ffs, 0.0F, out, stream,
+          round) == SUPERROC_FP4_OK) {
     return;
   }
   // moebatch: every row of this layer in one launch per stage. Bit-identical to
@@ -591,6 +688,41 @@ void LaunchVerifyFfn(const models::QwenLayerWeights& layer,
   }
 }
 
+// Weight bytes one expert stage reads for `ids` (batch * used routed ids):
+// superroc_fp4_expert_ffn_dev_batch_all reads a routed expert once for every
+// four slots that name it and the shared expert once per four rows of its gate
+// and up, once for its down. For the stage profile, which drains the stream.
+[[nodiscard]] std::size_t VerifyExpertBytes(
+    const models::QwenLayerWeights& layer, const core::ModelConfig& config,
+    const int* ids, std::size_t batch, hipStream_t stream) {
+  const std::size_t experts = config.expert_count;
+  std::vector<int> host(batch * config.expert_used_count);
+  HIP_CHECK(hipMemcpyAsync(host.data(), ids, host.size() * sizeof(int),
+                           hipMemcpyDeviceToHost, stream));
+  HIP_CHECK(hipStreamSynchronize(stream));
+  std::vector<std::size_t> uses(experts, 0);
+  for (const int id : host) {
+    if (id >= 0 && static_cast<std::size_t>(id) < experts) {
+      ++uses[static_cast<std::size_t>(id)];
+    }
+  }
+  std::size_t reads = 0;
+  for (const std::size_t count : uses) {
+    reads += (count + 3) / 4;
+  }
+  const auto bytes = [](const models::QwenTensorRef& tensor) {
+    return VerifyWeightBytes(tensor.type, tensor.num_elements);
+  };
+  const std::size_t routed =
+      (bytes(layer.ffn_gate_exps) + bytes(layer.ffn_up_exps) +
+       bytes(layer.ffn_down_exps)) /
+      std::max<std::size_t>(experts, 1);
+  return reads * routed +
+         ((batch + 3) / 4) *
+             (bytes(layer.ffn_gate_shexp) + bytes(layer.ffn_up_shexp)) +
+         bytes(layer.ffn_down_shexp);
+}
+
 struct SsmControls {
   const float* alpha;
   const float* beta;
@@ -602,7 +734,7 @@ SsmControls LaunchSsmControls(const models::QwenLayerWeights& layer,
                               std::size_t batch_size,
                               std::size_t time_step_rank,
                               std::size_t hidden_size, hipStream_t stream,
-                              bool integer_path) {
+                              bool integer_path, void* half_rows = nullptr) {
   const auto& alpha = layer.ssm_alpha;
   const auto& beta = layer.ssm_beta;
   if (time_step_rank == 48 && hidden_size == 5120 &&
@@ -621,16 +753,22 @@ SsmControls LaunchSsmControls(const models::QwenLayerWeights& layer,
           reinterpret_cast<float*>(scratch.decode.weight_bf16.data());
       LaunchVerifyProjection(alpha, scratch.decode.normed.data(), packed,
                              batch_size, row_stride, hidden_size, stream,
-                             integer_path);
+                             integer_path, false, half_rows);
       return {packed, packed + time_step_rank, row_stride};
     }
   }
+  if (alpha.type == core::GgmlType::kF32 && beta.type == alpha.type) {
+    LaunchSsmControlRows(alpha.data, beta.data, scratch.decode.normed.data(),
+                         scratch.ssm.alpha.data(), scratch.ssm.beta.data(),
+                         batch_size, hidden_size, time_step_rank, stream);
+    return {scratch.ssm.alpha.data(), scratch.ssm.beta.data(), time_step_rank};
+  }
   LaunchVerifyProjection(alpha, scratch.decode.normed.data(),
                          scratch.ssm.alpha.data(), batch_size, time_step_rank,
-                         hidden_size, stream, integer_path);
+                         hidden_size, stream, integer_path, false, half_rows);
   LaunchVerifyProjection(beta, scratch.decode.normed.data(),
                          scratch.ssm.beta.data(), batch_size, time_step_rank,
-                         hidden_size, stream, integer_path);
+                         hidden_size, stream, integer_path, false, half_rows);
   return {scratch.ssm.alpha.data(), scratch.ssm.beta.data(), time_step_rank};
 }
 
@@ -677,21 +815,24 @@ void LaunchVerifyQkvGroup(const models::QwenLayerWeights& layer,
                           float* v_out, std::size_t batch_size,
                           std::size_t q_projection_size, std::size_t kv_size,
                           std::size_t hidden_size, hipStream_t stream,
-                          bool integer_path) {
+                          bool integer_path, bool coded = false,
+                          void* half_rows = nullptr) {
   if (integer_path &&
       TryLaunchVerifyIntegerGroup({{&layer.attn_q, q_out, q_projection_size},
                                    {&layer.attn_k, k_out, kv_size},
                                    {&layer.attn_v, v_out, kv_size}},
-                                  input, batch_size, hidden_size, stream)) {
+                                  input, batch_size, hidden_size, stream, coded,
+                                  half_rows)) {
     return;
   }
   if (!integer_path) {
     LaunchVerifyProjection(layer.attn_q, input, q_out, batch_size,
-                           q_projection_size, hidden_size, stream, false);
+                           q_projection_size, hidden_size, stream, false, false,
+                           half_rows);
     LaunchVerifyProjection(layer.attn_k, input, k_out, batch_size, kv_size,
-                           hidden_size, stream, false);
+                           hidden_size, stream, false, false, half_rows);
     LaunchVerifyProjection(layer.attn_v, input, v_out, batch_size, kv_size,
-                           hidden_size, stream, false);
+                           hidden_size, stream, false, false, half_rows);
     return;
   }
   for (std::size_t row = 0; row < batch_size; ++row) {
@@ -711,7 +852,8 @@ SsmControls LaunchVerifySsmGroup(
     const models::QwenLayerWeights& layer, const QwenGpuScratchView& scratch,
     std::size_t batch_size, std::size_t ssm_qkv_size,
     std::size_t ssm_inner_size, std::size_t time_step_rank,
-    std::size_t hidden_size, hipStream_t stream, bool integer_path) {
+    std::size_t hidden_size, hipStream_t stream, bool integer_path,
+    bool coded = false, void* half_rows = nullptr) {
   const float* input = scratch.decode.normed.data();
   if (integer_path &&
       TryLaunchVerifyIntegerGroup(
@@ -719,18 +861,18 @@ SsmControls LaunchVerifySsmGroup(
            {&layer.attn_gate, scratch.ssm.gate.data(), ssm_inner_size},
            {&layer.ssm_alpha, scratch.ssm.alpha.data(), time_step_rank},
            {&layer.ssm_beta, scratch.ssm.beta.data(), time_step_rank}},
-          input, batch_size, hidden_size, stream)) {
+          input, batch_size, hidden_size, stream, coded, half_rows)) {
     return {scratch.ssm.alpha.data(), scratch.ssm.beta.data(), time_step_rank};
   }
   if (!integer_path) {
     LaunchVerifyProjection(layer.attn_qkv, input, scratch.ssm.qkv.data(),
-                           batch_size, ssm_qkv_size, hidden_size, stream,
-                           false);
+                           batch_size, ssm_qkv_size, hidden_size, stream, false,
+                           false, half_rows);
     LaunchVerifyProjection(layer.attn_gate, input, scratch.ssm.gate.data(),
                            batch_size, ssm_inner_size, hidden_size, stream,
-                           false);
+                           false, false, half_rows);
     return LaunchSsmControls(layer, scratch, batch_size, time_step_rank,
-                             hidden_size, stream, false);
+                             hidden_size, stream, false, half_rows);
   }
   for (std::size_t row = 0; row < batch_size; ++row) {
     LaunchFusedSSMInputProjections(
@@ -748,6 +890,20 @@ SsmControls LaunchVerifySsmGroup(
 
 }  // namespace
 
+void LaunchSharedRowsGEMV(const void* A, core::GgmlType a_type, const float* x,
+                          float* y, std::size_t rows, std::size_t M,
+                          std::size_t K, hipStream_t stream) {
+  if (a_type == core::GgmlType::kQ4_0 &&
+      TryLaunchQ4_0RowsGemv(A, x, y, rows, M, K, stream)) {
+    return;
+  }
+  models::QwenTensorRef weight;
+  weight.data = A;
+  weight.type = a_type;
+  weight.num_elements = M * K;
+  LaunchVerifyProjection(weight, x, y, rows, M, K, stream, true);
+}
+
 std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     std::span<const QwenGpuBatchItem> items) {
   for (const auto& item : items)
@@ -762,6 +918,13 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   if (coordinator == nullptr) {
     throw std::invalid_argument(
         "Qwen GPU decode batch contains a null session");
+  }
+  const auto& batch_config = coordinator->weights_.config;
+  if (!batch_config.HasBatchedDecodePath() && !batch_config.attention_only) {
+    // The kernels below would read state these models do not have: a page
+    // fault, which resets the GPU under every other program.
+    throw std::invalid_argument(
+        "this model has no batched step of the Qwen kind");
   }
   if (coordinator->weights_.config.attention_only) {
     // One token per session through the cross-session verification rows
@@ -877,12 +1040,22 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   std::array<std::uint32_t, kMaxDecodeBatch> host_tokens{};
   std::array<std::uint32_t, kMaxDecodeBatch> host_positions{};
   std::array<SsmSequenceState, kMaxDecodeBatch> ssm_sequences{};
+  std::array<RecurrentLogPass, kMaxDecodeBatch> log_passes{};
+  bool logged = true;
+  for (const auto& item : items)
+    logged &= item.executor->LogsRecurrence(1, arena.stream);
   for (std::size_t row = 0; row < batch_size; ++row) {
     host_tokens[row] = items[row].token_id;
     host_positions[row] = items[row].position;
     auto& state_arena = items[row].executor->arena_;
+    if (logged) {
+      log_passes[row] = state_arena.BeginRecurrentLogPass(items[row].position,
+                                                          1, arena.stream);
+      continue;
+    }
     auto replay = state_arena.GetSsmReplayCapture();
     replay.position = scratch.decode.prompt_tokens.data() + row;
+    state_arena.SettleRecurrentState(arena.stream);
     ssm_sequences[row] = {state_arena.BeginRecurrentWrite(), replay,
                           static_cast<std::uint32_t>(row), 1};
   }
@@ -991,19 +1164,33 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
           layer, scratch, batch_size, ssm_qkv_size, ssm_inner_size,
           time_step_rank, hidden_size, arena.stream, ssm_integer);
 
-      LaunchSSMConvRecurrenceBatch(
-          scratch.ssm.qkv.data(),
-          static_cast<const float*>(layer.ssm_conv1d.data),
-          scratch.ssm.conv_out.data(), controls.alpha, controls.beta,
-          static_cast<const float*>(layer.ssm_a.data),
-          static_cast<const float*>(layer.ssm_dt.data),
-          static_cast<const float*>(layer.ssm_norm.data),
-          scratch.ssm.gate.data(), scratch.ssm.out.data(),
-          std::span(ssm_sequences).first(batch_size),
-          config.SsmLayerIndex(layer_index), ssm_qkv_size,
-          config.ssm_group_count, config.ssm_time_step_rank,
-          config.ssm_state_size, config.SsmValueSize(), controls.row_stride,
-          ssm_inner_size, arena.stream, arena.GetRecurrentStateStorage());
+      for (std::size_t row = 0; logged && row < batch_size; ++row) {
+        detail::LaunchLoggedRecurrence(
+            items[row].executor->arena_, log_passes[row], config, layer,
+            layer_index,
+            {.qkv = scratch.ssm.qkv.data() + row * ssm_qkv_size,
+             .alpha = controls.alpha + row * controls.row_stride,
+             .beta = controls.beta + row * controls.row_stride,
+             .gate = scratch.ssm.gate.data() + row * ssm_inner_size,
+             .out = scratch.ssm.out.data() + row * ssm_inner_size,
+             .rows = 1},
+            arena.stream);
+      }
+      if (!logged) {
+        LaunchSSMConvRecurrenceBatch(
+            scratch.ssm.qkv.data(),
+            static_cast<const float*>(layer.ssm_conv1d.data),
+            scratch.ssm.conv_out.data(), controls.alpha, controls.beta,
+            static_cast<const float*>(layer.ssm_a.data),
+            static_cast<const float*>(layer.ssm_dt.data),
+            static_cast<const float*>(layer.ssm_norm.data),
+            scratch.ssm.gate.data(), scratch.ssm.out.data(),
+            std::span(ssm_sequences).first(batch_size),
+            config.SsmLayerIndex(layer_index), ssm_qkv_size,
+            config.ssm_group_count, config.ssm_time_step_rank,
+            config.ssm_state_size, config.SsmValueSize(), controls.row_stride,
+            ssm_inner_size, arena.stream, arena.GetRecurrentStateStorage());
+      }
 
       LaunchVerifyProjection(
           layer.ssm_out, scratch.ssm.out.data(),
@@ -1073,6 +1260,22 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
                        static_cast<const float*>(weights.output_norm.data),
                        scratch.decode.normed.data(), nullptr, batch_size,
                        hidden_size, 1e-6F, arena.stream);
+  std::array<HeadPart, kMaxDecodeBatch> parts{};
+  for (std::size_t row = 0; row < batch_size; ++row) {
+    auto& executor = *items[row].executor;
+    parts[row] = {&executor, 1};
+    executor.last_kept_.Clear();
+    if (row != 0) {
+      HIP_CHECK(hipMemcpyAsync(
+          executor.arena_.d_hidden,
+          scratch.decode.hidden.data() + (row * hidden_size),
+          hidden_size * sizeof(float), hipMemcpyDeviceToDevice, arena.stream));
+    }
+  }
+  std::vector<tokenization::TokenId> frontiers(batch_size);
+  if (RunTwoStageHead(std::span(parts).first(batch_size), false,
+                      scratch.decode.normed.data(), frontiers, arena.stream))
+    return frontiers;
   coordinator->EnsureVerificationLogits(batch_size);
   LaunchVerifyProjection(
       weights.output, scratch.decode.normed.data(),
@@ -1089,12 +1292,6 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
       batch_size * sizeof(std::uint32_t), hipMemcpyDeviceToHost, arena.stream));
   for (std::size_t row = 0; row < batch_size; ++row) {
     auto& state_arena = items[row].executor->arena_;
-    if (&state_arena != &arena || row != 0) {
-      HIP_CHECK(hipMemcpyAsync(
-          state_arena.d_hidden,
-          scratch.decode.hidden.data() + (row * hidden_size),
-          hidden_size * sizeof(float), hipMemcpyDeviceToDevice, arena.stream));
-    }
     HIP_CHECK(hipMemcpyAsync(
         state_arena.d_logits,
         coordinator->d_verification_logits_ + (row * vocab_size),
@@ -1163,16 +1360,54 @@ QwenGpuExecutor::ForwardInkling2DecodeRowsBatch(
   float* staging = coordinator->d_verification_logits_;
 
   std::array<Inkling2DecodeRow, 8> rows{};
+  std::array<HeadPart, 8> parts{};
+  bool two_stage = true;
+  const float* head_rows = nullptr;
   for (std::size_t row = 0; row < batch_size; ++row) {
+    auto& executor = *items[row].executor;
+    executor.last_kept_.Clear();
+    parts[row] = {&executor, 1};
+    two_stage = two_stage && executor.WantsTwoStageHead();
     rows[row].arena = &items[row].executor->arena_;
     rows[row].token = items[row].token_id;
     rows[row].pos = items[row].position;
   }
+  // One tap row per session. Do not share the coordinator's draft history.
+  const auto layers = arena.GetTargetLayerCapture();
+  const auto width = layers.size() * config.hidden_size;
+  std::vector<float> taps(batch_size * width);
+  for (const auto& item : items) {
+    if (!std::ranges::equal(layers,
+                            item.executor->arena_.GetTargetLayerCapture()))
+      throw std::logic_error("Inkling capture layouts differ");
+  }
   ExecuteInkling2DecodeRowsMulti(
       arena, weights,
-      std::span<const Inkling2DecodeRow>(rows.data(), batch_size), staging);
+      std::span<const Inkling2DecodeRow>(rows.data(), batch_size), staging,
+      width ? taps.data() : nullptr, two_stage ? &head_rows : nullptr);
+  std::vector<tokenization::TokenId> decided(batch_size);
+  if (two_stage && !RunTwoStageHead(std::span(parts).first(batch_size), false,
+                                    head_rows, decided, arena.stream)) {
+    two_stage = false;
+    coordinator->two_stage_->Whole(head_rows, staging, arena.stream,
+                                   batch_size);
+    LandInkling2DecodeRows(
+        arena, weights,
+        std::span<const Inkling2DecodeRow>(rows.data(), batch_size), staging);
+  }
   HIP_CHECK(hipStreamSynchronize(arena.stream));
+  if (width) {
+    for (std::size_t i = 0; i < batch_size; ++i) {
+      auto& session = *items[i].executor;
+      session.h_verification_hidden_.assign(taps.begin() + i * width,
+                                            taps.begin() + (i + 1) * width);
+      session.last_verify_hidden_device_ = false;
+      session.last_verify_hidden_width_ = width;
+    }
+  }
 
+  if (two_stage)
+    return decided;
   std::vector<tokenization::TokenId> frontiers;
   frontiers.reserve(batch_size);
   for (std::size_t row = 0; row < batch_size; ++row) {
@@ -1198,6 +1433,7 @@ QwenGpuExecutor::ForwardDecodeEquivalentVerificationChunk(
     h_verification_hidden_.clear();
     h_verification_logits_.clear();
     last_verification_rows_ = 0;
+    verification_kept_.Clear();
     return {};
   }
   const QwenGpuVerificationItem item{this, candidate_tokens, start_pos,
@@ -1262,10 +1498,15 @@ QwenGpuExecutor::ForwardVerificationBatch(
       HIP_CHECK(hipStreamSynchronize(executor.arena_.stream));
     executor.replaying_ssm_state_ = false;
     executor.last_verification_rows_ = item.tokens.size();
+    executor.verification_kept_.Clear();
     executor.h_verification_hidden_.clear();
     executor.h_verification_logits_.clear();
   }
   const auto scratch = arena_.GetScratchView(batch_size);
+  // Several sequences together keep the arithmetic each has alone.
+  void* half_rows = items.size() == 1 && !scratch.decode.verify_half.empty()
+                        ? scratch.decode.verify_half.data()
+                        : nullptr;
   const std::size_t hidden_size = config.hidden_size;
   const std::size_t intermediate_size = config.intermediate_size;
   const std::size_t vocab_size = config.vocab_size;
@@ -1303,14 +1544,27 @@ QwenGpuExecutor::ForwardVerificationBatch(
   std::array<std::uint32_t, kMaxRows> host_tokens{};
   std::array<std::uint32_t, kMaxRows> host_positions{};
   std::array<SsmSequenceState, kMaxDecodeBatch> ssm_sequences{};
+  std::array<RecurrentLogPass, kMaxDecodeBatch> log_passes{};
+  bool logged = true;
+  for (const auto& item : items) {
+    logged &= item.executor->LogsRecurrence(
+        static_cast<std::uint32_t>(item.tokens.size()), arena_.stream);
+  }
   for (std::size_t index = 0; index < items.size(); ++index) {
     const auto& item = items[index];
     auto& state_arena = item.executor->arena_;
-    auto replay = state_arena.GetSsmReplayCapture();
-    replay.position = scratch.decode.prompt_tokens.data() + offsets[index];
-    ssm_sequences[index] = {state_arena.BeginRecurrentWrite(), replay,
-                            static_cast<std::uint32_t>(offsets[index]),
-                            static_cast<std::uint32_t>(item.tokens.size())};
+    if (logged) {
+      log_passes[index] = state_arena.BeginRecurrentLogPass(
+          item.position, static_cast<std::uint32_t>(item.tokens.size()),
+          arena_.stream);
+    } else {
+      auto replay = state_arena.GetSsmReplayCapture();
+      replay.position = scratch.decode.prompt_tokens.data() + offsets[index];
+      state_arena.SettleRecurrentState(arena_.stream);
+      ssm_sequences[index] = {state_arena.BeginRecurrentWrite(), replay,
+                              static_cast<std::uint32_t>(offsets[index]),
+                              static_cast<std::uint32_t>(item.tokens.size())};
+    }
     for (std::size_t row = 0; row < item.tokens.size(); ++row) {
       const auto position = item.position + static_cast<std::uint32_t>(row);
       host_tokens[offsets[index] + row] = item.tokens[row];
@@ -1354,6 +1608,49 @@ QwenGpuExecutor::ForwardVerificationBatch(
   prof.on = prof_on;
   prof.a = prof_a;
   prof.b = prof_b;
+  // hidden += y and the normed rows the next group of matrices reads, as one
+  // launch where the width has a kernel. `integer`: that group reads the Q8
+  // copy of the rows, which the launch then writes as well. `experts` holds the
+  // parts of a mixture layer when their sum is still to be done.
+  const bool next_rows =
+      HasNextRows(batch_size, hidden_size) && !detail::VerifyDebugEnabled();
+  const auto end_part = [&](const float* y,
+                            const superroc_fp4_moe_round* experts,
+                            const models::QwenTensorRef& norm, bool integer) {
+    NextRows next;
+    next.hidden = scratch.decode.hidden.data();
+    next.total = scratch.decode.hidden.data();
+    next.weight = static_cast<const float*>(norm.data);
+    next.normed = scratch.decode.normed.data();
+    next.rows = batch_size;
+    next.dim = hidden_size;
+    if (experts != nullptr && experts->parts != nullptr) {
+      next.parts = experts->parts;
+      next.weights = arena_.d_moe_weights;
+      next.shared = arena_.d_moe_sig;
+      next.used = static_cast<int>(config.expert_used_count);
+    } else {
+      next.y = y;
+    }
+    RocmFp4Rows rows;
+    if (integer) {
+      rows =
+          MapRocmFp4Rows(next.normed, hidden_size, batch_size, arena_.stream);
+      next.codes = rows.codes;
+      next.scales = rows.scales;
+    }
+    LaunchNextRows(next, arena_.stream);
+    return rows;
+  };
+  const auto mixer_integer = [&](const models::QwenLayerWeights& layer) {
+    return layer.is_full_attention
+               ? DecodeQkvIntegerPath(layer, q_projection_size, kv_size,
+                                      hidden_size)
+               : DecodeSsmIntegerPath(layer, ssm_qkv_size, ssm_inner_size,
+                                      time_step_rank, hidden_size);
+  };
+  // What the end of the last part left for the next one.
+  RocmFp4Rows coded;
   for (std::uint32_t layer_index = 0; layer_index < config.num_layers;
        ++layer_index) {
     const auto& layer = weights_.layers[layer_index];
@@ -1361,10 +1658,12 @@ QwenGpuExecutor::ForwardVerificationBatch(
         ResolveQwenLayerRoute(coordinator.policy_, QwenExecutionMode::kDecode,
                               layer.is_full_attention);
 
-    LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
-                         static_cast<const float*>(layer.attn_norm.data),
-                         scratch.decode.normed.data(), nullptr, batch_size,
-                         hidden_size, 1e-6F, arena_.stream);
+    if (!next_rows || layer_index == 0) {
+      LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                           static_cast<const float*>(layer.attn_norm.data),
+                           scratch.decode.normed.data(), nullptr, batch_size,
+                           hidden_size, 1e-6F, arena_.stream);
+    }
     arena_.SnapVerifyStage(
         "attn_norm", layer_index, scratch.decode.normed.data(),
         scratch.decode.normed.size() / batch_size, batch_size);
@@ -1376,7 +1675,8 @@ QwenGpuExecutor::ForwardVerificationBatch(
       LaunchVerifyQkvGroup(
           layer, scratch.decode.normed.data(), scratch.ssm.qkv.data(),
           scratch.attention.k.data(), scratch.attention.v.data(), batch_size,
-          q_projection_size, kv_size, hidden_size, arena_.stream, qkv_integer);
+          q_projection_size, kv_size, hidden_size, arena_.stream, qkv_integer,
+          coded.codes != nullptr, half_rows);
       LaunchBatchedUnpackQG(scratch.ssm.qkv.data(), scratch.attention.q.data(),
                             scratch.ssm.gate.data(), batch_size,
                             config.num_attention_heads, config.head_dim,
@@ -1573,7 +1873,8 @@ QwenGpuExecutor::ForwardVerificationBatch(
           scratch.attention.output.data(), batch_size, hidden_size,
           attention_size, arena_.stream,
           DecodeSingleIntegerPath(layer.attn_output, hidden_size,
-                                  attention_size));
+                                  attention_size),
+          false, half_rows);
       arena_.SnapVerifyStage(
           "mix_proj", layer_index, scratch.attention.output.data(),
           scratch.attention.output.size() / batch_size, batch_size);
@@ -1585,7 +1886,8 @@ QwenGpuExecutor::ForwardVerificationBatch(
           layer, ssm_qkv_size, ssm_inner_size, time_step_rank, hidden_size);
       const auto controls = LaunchVerifySsmGroup(
           layer, scratch, batch_size, ssm_qkv_size, ssm_inner_size,
-          time_step_rank, hidden_size, arena_.stream, ssm_integer);
+          time_step_rank, hidden_size, arena_.stream, ssm_integer,
+          coded.codes != nullptr, half_rows);
       arena_.SnapVerifyStage("qkv", layer_index, scratch.ssm.qkv.data(),
                              scratch.ssm.qkv.size() / batch_size, batch_size);
       arena_.SnapVerifyStage("gate", layer_index, scratch.ssm.gate.data(),
@@ -1603,19 +1905,46 @@ QwenGpuExecutor::ForwardVerificationBatch(
       prof.proj_b += VerifyTrafficBytes(layer.attn_qkv, batch_size) +
                      VerifyTrafficBytes(layer.attn_gate, batch_size);
       prof.Begin(arena_.stream);
-      LaunchSSMConvRecurrenceBatch(
-          scratch.ssm.qkv.data(),
-          static_cast<const float*>(layer.ssm_conv1d.data),
-          scratch.ssm.conv_out.data(), controls.alpha, controls.beta,
-          static_cast<const float*>(layer.ssm_a.data),
-          static_cast<const float*>(layer.ssm_dt.data),
-          static_cast<const float*>(layer.ssm_norm.data),
-          scratch.ssm.gate.data(), scratch.ssm.out.data(),
-          std::span(ssm_sequences).first(items.size()),
-          config.SsmLayerIndex(layer_index), ssm_qkv_size,
-          config.ssm_group_count, config.ssm_time_step_rank,
-          config.ssm_state_size, config.SsmValueSize(), controls.row_stride,
-          ssm_inner_size, arena_.stream, arena_.GetRecurrentStateStorage());
+      const bool out_integer =
+          DecodeSingleIntegerPath(layer.ssm_out, hidden_size, ssm_inner_size);
+      RocmFp4Rows out_coded;
+      if (logged && out_integer) {
+        out_coded = MapRocmFp4Rows(scratch.ssm.out.data(), ssm_inner_size,
+                                   batch_size, arena_.stream);
+      }
+      for (std::size_t index = 0; logged && index < items.size(); ++index) {
+        const std::size_t row = offsets[index];
+        const std::size_t at = row * ssm_inner_size;
+        const bool coded = out_coded.codes != nullptr;
+        detail::LaunchLoggedRecurrence(
+            items[index].executor->arena_, log_passes[index], config, layer,
+            layer_index,
+            {.qkv = scratch.ssm.qkv.data() + row * ssm_qkv_size,
+             .alpha = controls.alpha + row * controls.row_stride,
+             .beta = controls.beta + row * controls.row_stride,
+             .alpha_stride = controls.row_stride,
+             .gate = scratch.ssm.gate.data() + at,
+             .out = scratch.ssm.out.data() + at,
+             .codes = coded ? out_coded.codes + at : nullptr,
+             .scales = coded ? out_coded.scales + at / 32 : nullptr,
+             .rows = static_cast<std::uint32_t>(items[index].tokens.size())},
+            arena_.stream);
+      }
+      if (!logged) {
+        LaunchSSMConvRecurrenceBatch(
+            scratch.ssm.qkv.data(),
+            static_cast<const float*>(layer.ssm_conv1d.data),
+            scratch.ssm.conv_out.data(), controls.alpha, controls.beta,
+            static_cast<const float*>(layer.ssm_a.data),
+            static_cast<const float*>(layer.ssm_dt.data),
+            static_cast<const float*>(layer.ssm_norm.data),
+            scratch.ssm.gate.data(), scratch.ssm.out.data(),
+            std::span(ssm_sequences).first(items.size()),
+            config.SsmLayerIndex(layer_index), ssm_qkv_size,
+            config.ssm_group_count, config.ssm_time_step_rank,
+            config.ssm_state_size, config.SsmValueSize(), controls.row_stride,
+            ssm_inner_size, arena_.stream, arena_.GetRecurrentStateStorage());
+      }
       arena_.SnapVerifyStage(
           "conv_out", layer_index, scratch.ssm.conv_out.data(),
           scratch.ssm.conv_out.size() / batch_size, batch_size);
@@ -1626,11 +1955,11 @@ QwenGpuExecutor::ForwardVerificationBatch(
           core::GgmlType::kF32,
           config.ssm_state_size * ssm_inner_size * batch_size);
       prof.Begin(arena_.stream);
-      LaunchVerifyProjection(
-          layer.ssm_out, scratch.ssm.out.data(),
-          scratch.attention.output.data(), batch_size, hidden_size,
-          ssm_inner_size, arena_.stream,
-          DecodeSingleIntegerPath(layer.ssm_out, hidden_size, ssm_inner_size));
+      LaunchVerifyProjection(layer.ssm_out, scratch.ssm.out.data(),
+                             scratch.attention.output.data(), batch_size,
+                             hidden_size, ssm_inner_size, arena_.stream,
+                             out_integer, out_coded.codes != nullptr,
+                             half_rows);
       arena_.SnapVerifyStage(
           "mix_proj", layer_index, scratch.attention.output.data(),
           scratch.attention.output.size() / batch_size, batch_size);
@@ -1639,48 +1968,86 @@ QwenGpuExecutor::ForwardVerificationBatch(
     }
 
     prof.Begin(arena_.stream);
-    LaunchBatchedResidualAdd(
-        scratch.decode.hidden.data(), scratch.attention.output.data(),
-        scratch.decode.hidden.data(), batch_size, hidden_size, arena_.stream);
-    LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
-                         static_cast<const float*>(layer.ffn_norm.data),
-                         scratch.decode.normed.data(), nullptr, batch_size,
-                         hidden_size, 1e-6F, arena_.stream);
+    if (next_rows) {
+      const bool integer =
+          layer.is_moe
+              ? !layer.moe_kquant && IsRocmFp4(layer.ffn_gate_exps.type)
+              : IsRocmFp4(layer.ffn_gate.type) &&
+                    IsRocmFp4(layer.ffn_up.type) &&
+                    RocmFp4ShapeOk(intermediate_size, hidden_size);
+      coded = end_part(scratch.attention.output.data(), nullptr, layer.ffn_norm,
+                       integer);
+    } else {
+      LaunchBatchedResidualAdd(
+          scratch.decode.hidden.data(), scratch.attention.output.data(),
+          scratch.decode.hidden.data(), batch_size, hidden_size, arena_.stream);
+      LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                           static_cast<const float*>(layer.ffn_norm.data),
+                           scratch.decode.normed.data(), nullptr, batch_size,
+                           hidden_size, 1e-6F, arena_.stream);
+    }
     arena_.SnapVerifyStage(
         "ffn_norm", layer_index, scratch.decode.normed.data(),
         scratch.decode.normed.size() / batch_size, batch_size);
 
+    superroc_fp4_moe_round experts;
     if (layer.is_moe) {
-      LaunchVerifyFfn(
-          layer, config, scratch.decode.normed.data(), scratch.ffn.out.data(),
-          arena_.d_moe_logits, arena_.d_moe_ids, arena_.d_moe_weights,
-          arena_.d_moe_sig, arena_.d_moe_zero_ids, arena_.d_moe_y,
-          arena_.d_moe_shexp_y, batch_size, hidden_size, arena_.stream,
-          arena_.d_moe_gate_e, arena_.d_moe_slot_y, arena_.d_moe_shexp_h);
+      experts.xq = coded.codes;
+      experts.xd = coded.scales;
+      experts.keep_parts =
+          next_rows &&
+          HasNextExperts(hidden_size,
+                         static_cast<int>(config.expert_used_count));
+      LaunchVerifyFfn(layer, config, scratch.decode.normed.data(),
+                      scratch.ffn.out.data(), arena_.d_moe_logits,
+                      arena_.d_moe_ids, arena_.d_moe_weights, arena_.d_moe_sig,
+                      arena_.d_moe_zero_ids, arena_.d_moe_y,
+                      arena_.d_moe_shexp_y, batch_size, hidden_size,
+                      arena_.stream, arena_.d_moe_gate_e, arena_.d_moe_slot_y,
+                      arena_.d_moe_shexp_h, &experts);
     } else {
-      LaunchFfnActivation(layer, scratch, batch_size, intermediate_size,
-                          hidden_size, arena_.stream);
+      bool down_coded = false;
+      LaunchFfnActivation(
+          layer, scratch, batch_size, intermediate_size, hidden_size,
+          arena_.stream, coded.codes != nullptr,
+          next_rows && IsRocmFp4(layer.ffn_down.type) ? &down_coded : nullptr,
+          half_rows);
       LaunchVerifyProjection(
           layer.ffn_down, scratch.ffn.activation.data(), scratch.ffn.out.data(),
           batch_size, hidden_size, intermediate_size, arena_.stream,
           DecodeSingleIntegerPath(layer.ffn_down, hidden_size,
-                                  intermediate_size));
+                                  intermediate_size),
+          down_coded, half_rows);
       arena_.SnapVerifyStage(
           "ffn_act", layer_index, scratch.ffn.activation.data(),
           scratch.ffn.activation.size() / batch_size, batch_size);
     }
     arena_.SnapVerifyStage("ffn_out", layer_index, scratch.ffn.out.data(),
                            scratch.ffn.out.size() / batch_size, batch_size);
-    LaunchBatchedResidualAdd(
-        scratch.decode.hidden.data(), scratch.ffn.out.data(),
-        scratch.decode.hidden.data(), batch_size, hidden_size, arena_.stream);
+    if (next_rows) {
+      const bool last = layer_index + 1 == config.num_layers;
+      coded =
+          end_part(scratch.ffn.out.data(), &experts,
+                   last ? weights_.output_norm
+                        : weights_.layers[layer_index + 1].attn_norm,
+                   !last && mixer_integer(weights_.layers[layer_index + 1]));
+    } else {
+      LaunchBatchedResidualAdd(
+          scratch.decode.hidden.data(), scratch.ffn.out.data(),
+          scratch.decode.hidden.data(), batch_size, hidden_size, arena_.stream);
+    }
     arena_.SnapVerifyStage("hidden", layer_index, scratch.decode.hidden.data(),
                            scratch.decode.hidden.size() / batch_size,
                            batch_size);
     prof.End(arena_.stream, prof.ffn_ms);
-    prof.ffn_b += VerifyTrafficBytes(layer.ffn_gate, batch_size) +
-                  VerifyTrafficBytes(layer.ffn_up, batch_size) +
-                  VerifyTrafficBytes(layer.ffn_down, batch_size);
+    if (prof.on && layer.is_moe) {
+      prof.ffn_b += VerifyExpertBytes(layer, config, arena_.d_moe_ids,
+                                      batch_size, arena_.stream);
+    } else {
+      prof.ffn_b += VerifyTrafficBytes(layer.ffn_gate, batch_size) +
+                    VerifyTrafficBytes(layer.ffn_up, batch_size) +
+                    VerifyTrafficBytes(layer.ffn_down, batch_size);
+    }
     if (capture_prompt_hidden_) {
       if (const auto tap = arena_.GetTargetLayerCaptureIndex(layer_index);
           tap.has_value()) {
@@ -1743,13 +2110,39 @@ QwenGpuExecutor::ForwardVerificationBatch(
     }
   }
   prof.Begin(arena_.stream);
-  LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
-                       static_cast<const float*>(weights_.output_norm.data),
-                       scratch.decode.normed.data(), nullptr, batch_size,
-                       hidden_size, 1e-6F, arena_.stream);
+  if (!next_rows) {
+    LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                         static_cast<const float*>(weights_.output_norm.data),
+                         scratch.decode.normed.data(), nullptr, batch_size,
+                         hidden_size, 1e-6F, arena_.stream);
+  }
   arena_.SnapVerifyStage("final_norm", detail::kVerifyDebugNoLayer,
                          scratch.decode.normed.data(),
                          scratch.decode.normed.size() / batch_size, batch_size);
+  const auto split_predictions =
+      [&](std::span<const tokenization::TokenId> tokens) {
+        std::vector<std::vector<tokenization::TokenId>> predictions;
+        predictions.reserve(items.size());
+        for (std::size_t index = 0; index < items.size(); ++index) {
+          const auto part =
+              tokens.subspan(offsets[index], items[index].tokens.size());
+          predictions.emplace_back(part.begin(), part.end());
+        }
+        return predictions;
+      };
+  std::array<tokenization::TokenId, kMaxRows> host_predictions{};
+  const auto predicted = std::span(host_predictions).first(batch_size);
+  if (std::ranges::none_of(items, &QwenGpuVerificationItem::capture_logits)) {
+    std::array<HeadPart, kMaxDecodeBatch> parts{};
+    for (std::size_t index = 0; index < items.size(); ++index)
+      parts[index] = {items[index].executor, items[index].tokens.size()};
+    if (RunTwoStageHead(std::span(parts).first(items.size()), true,
+                        scratch.decode.normed.data(), predicted, arena_.stream,
+                        half_rows != nullptr
+                            ? std::size_t{kQwenDenseVerifyRows}
+                            : detail::QwenTwoStageHead::kMaxRows))
+      return split_predictions(predicted);
+  }
   LaunchVerifyProjection(
       weights_.output, scratch.decode.normed.data(), logits_buffer, batch_size,
       vocab_size, hidden_size, arena_.stream,
@@ -1762,7 +2155,6 @@ QwenGpuExecutor::ForwardVerificationBatch(
   auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
   LaunchBatchedGPUArgmax(logits_buffer, d_out_tokens, batch_size, vocab_size,
                          scratch.ffn.out, arena_.stream);
-  std::array<tokenization::TokenId, kMaxRows> host_predictions{};
   HIP_CHECK(hipMemcpyAsync(host_predictions.data(), d_out_tokens,
                            batch_size * sizeof(tokenization::TokenId),
                            hipMemcpyDeviceToHost, arena_.stream));
@@ -1805,15 +2197,7 @@ QwenGpuExecutor::ForwardVerificationBatch(
   }
   for (std::size_t row = 0; row < batch_size; ++row)
     (void)CheckedSampleToken(host_predictions[row], vocab_size);
-  std::vector<std::vector<tokenization::TokenId>> predictions;
-  predictions.reserve(items.size());
-  for (std::size_t index = 0; index < items.size(); ++index) {
-    const auto& item = items[index];
-    predictions.emplace_back(
-        host_predictions.begin() + offsets[index],
-        host_predictions.begin() + offsets[index] + item.tokens.size());
-  }
-  return predictions;
+  return split_predictions(predicted);
 }
 
 namespace {
@@ -1916,6 +2300,7 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardLfm2VerificationRows(
     throw std::length_error("lfm2moe verify exceeds the GPU context length");
   }
   last_verification_rows_ = rows;
+  verification_kept_.Clear();
   h_verification_hidden_.clear();
   h_verification_logits_.clear();
   replaying_ssm_state_ = false;
@@ -2132,15 +2517,110 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardLfm2VerificationRows(
             arena_.d_moe_logits + r * n_expert, arena_.d_moe_ids + r * n_used,
             arena_.d_moe_weights + r * n_used, arena_.stream));
       }
-      if (superroc_fp4_expert_ffn_dev_batch(
-              static_cast<int>(layer.ffn_gate_exps.type),
-              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-              layer.ffn_down_exps.data, scratch.decode.normed.data(),
-              arena_.d_moe_ids, arena_.d_moe_weights, static_cast<int>(rows),
-              static_cast<int>(n_used), static_cast<int>(n_expert),
-              static_cast<int>(H), static_cast<int>(expert_ff), 0.0F,
-              scratch.ffn.out.data(), arena_.stream) != SUPERROC_FP4_OK) {
-        // Same per-row launches the decode step runs, on the same refusal.
+      const bool verify_stock = !IsRocmFp4(layer.ffn_gate_exps.type) ||
+                                !IsRocmFp4(layer.ffn_up_exps.type) ||
+                                !IsRocmFp4(layer.ffn_down_exps.type);
+      if (verify_stock) {
+        const bool stock_helper_served =
+            layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
+            quant::StockExpertsTypeServed(layer.ffn_gate_exps.type, expert_ff,
+                                          H) &&
+            quant::StockExpertsTypeServed(layer.ffn_up_exps.type, expert_ff,
+                                          H) &&
+            quant::StockExpertsTypeServed(layer.ffn_down_exps.type, H,
+                                          expert_ff);
+        if (stock_helper_served) {
+          std::string stock_error;
+          if (!quant::StockExpertsEnsure(&arena_.stock_experts,
+                                         arena_.GetMaxBatch(), n_used, n_expert,
+                                         static_cast<std::uint32_t>(H),
+                                         static_cast<std::uint32_t>(expert_ff),
+                                         static_cast<std::uint32_t>(H),
+                                         static_cast<std::uint32_t>(expert_ff),
+                                         quant::StockActivation::kSwiGlu,
+                                         arena_.stream, &stock_error)) {
+            throw std::runtime_error("lfm2moe stock experts failed: " +
+                                     stock_error);
+          }
+          quant::StockExpertsRunArgs stock_args;
+          stock_args.up.data = layer.ffn_up_exps.data;
+          stock_args.up.type = layer.ffn_up_exps.type;
+          stock_args.up.rows = expert_ff;
+          stock_args.up.cols = H;
+          stock_args.gate.data = layer.ffn_gate_exps.data;
+          stock_args.gate.type = layer.ffn_gate_exps.type;
+          stock_args.gate.rows = expert_ff;
+          stock_args.gate.cols = H;
+          stock_args.down.data = layer.ffn_down_exps.data;
+          stock_args.down.type = layer.ffn_down_exps.type;
+          stock_args.down.rows = H;
+          stock_args.down.cols = expert_ff;
+          stock_args.ids_device = arena_.d_moe_ids;
+          stock_args.weights_device = arena_.d_moe_weights;
+          stock_args.rows_device = scratch.decode.normed.data();
+          stock_args.rows = static_cast<std::uint32_t>(rows);
+          stock_args.slots = n_used;
+          stock_args.n_experts = n_expert;
+          stock_args.out_device = scratch.ffn.out.data();
+          stock_args.activation = quant::StockActivation::kSwiGlu;
+          stock_args.stream = arena_.stream;
+          if (!quant::StockExpertsRun(&arena_.stock_experts, stock_args,
+                                      &stock_error)) {
+            throw std::runtime_error("lfm2moe stock experts failed: " +
+                                     stock_error);
+          }
+        } else {
+          if (arena_.d_moe_gate_e == nullptr ||
+              arena_.d_moe_slot_y == nullptr ||
+              arena_.d_moe_shexp_y == nullptr || arena_.d_moe_sig == nullptr) {
+            throw std::runtime_error("lfm2moe verify K-quant scratch missing");
+          }
+          if (rows > 512) {
+            throw std::runtime_error("lfm2moe verify batch exceeds K-quant R");
+          }
+          if (hipMemsetAsync(arena_.d_moe_shexp_y, 0, rows * H * sizeof(float),
+                             arena_.stream) != hipSuccess ||
+              hipMemsetAsync(arena_.d_moe_sig, 0, rows * sizeof(float),
+                             arena_.stream) != hipSuccess) {
+            throw std::runtime_error("lfm2moe verify experts failed");
+          }
+          for (std::size_t r = 0; r < rows; ++r) {
+            if (qfn_mmq_moe_gated_vec(
+                    static_cast<int>(layer.ffn_gate_exps.type),
+                    layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                    scratch.decode.normed.data() + r * H,
+                    arena_.d_moe_ids + r * n_used, arena_.d_moe_gate_e,
+                    static_cast<int>(expert_ff), static_cast<int>(H), 1,
+                    static_cast<int>(n_expert), static_cast<int>(n_used),
+                    arena_.stream) != 0) {
+              throw std::runtime_error("lfm2moe verify experts failed");
+            }
+            if (qfn_mmq_moe_vec(
+                    static_cast<int>(layer.ffn_down_exps.type),
+                    layer.ffn_down_exps.data, arena_.d_moe_gate_e,
+                    arena_.d_moe_ids + r * n_used, arena_.d_moe_slot_y,
+                    static_cast<int>(H), static_cast<int>(expert_ff), n_used,
+                    static_cast<int>(n_expert), 1, arena_.stream) != 0) {
+              throw std::runtime_error("lfm2moe verify experts failed");
+            }
+            if (LaunchQwenMoeCombineSlots(
+                    arena_.d_moe_slot_y, arena_.d_moe_weights + r * n_used,
+                    arena_.d_moe_shexp_y + r * H, arena_.d_moe_sig + r,
+                    static_cast<int>(n_used), static_cast<int>(H), 1,
+                    scratch.ffn.out.data() + r * H, arena_.stream) != 0) {
+              throw std::runtime_error("lfm2moe verify combine failed");
+            }
+          }
+        }
+      } else if (superroc_fp4_expert_ffn_dev_batch(
+                     static_cast<int>(layer.ffn_gate_exps.type),
+                     layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                     layer.ffn_down_exps.data, scratch.decode.normed.data(),
+                     arena_.d_moe_ids, arena_.d_moe_weights,
+                     static_cast<int>(rows), static_cast<int>(n_used),
+                     static_cast<int>(n_expert), static_cast<int>(H),
+                     static_cast<int>(expert_ff), 0.0F, scratch.ffn.out.data(),
+                     arena_.stream) != SUPERROC_FP4_OK) {
         for (std::size_t r = 0; r < rows; ++r) {
           if (superroc_fp4_expert_ffn_dev(
                   static_cast<int>(layer.ffn_gate_exps.type),
@@ -2200,6 +2680,15 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardLfm2VerificationRows(
     }
   }
   // LFM2: normed already holds output_norm(hidden) of every row.
+  if (std::vector<tokenization::TokenId> tokens(rows); !capture_logits) {
+    const HeadPart part{this, rows};
+    if (RunTwoStageHead({&part, 1}, true, scratch.decode.normed.data(), tokens,
+                        arena_.stream)) {
+      last_hidden_offset_ = (rows - 1) * H;
+      lfm2_rows_verified_ = true;
+      return tokens;
+    }
+  }
   LaunchVerifyProjection(
       weights_.output, scratch.decode.normed.data(), logits_buffer, rows,
       vocab_size, H, arena_.stream,
@@ -2260,6 +2749,7 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
     throw std::length_error("flint verify exceeds the GPU context length");
   }
   last_verification_rows_ = rows;
+  verification_kept_.Clear();
   h_verification_hidden_.clear();
   h_verification_logits_.clear();
   replaying_ssm_state_ = false;
@@ -2305,7 +2795,6 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
     h_verification_hidden_.resize(rows * (feature_width ? feature_width : H));
   }
   auto* const feature_buffer = d_verification_logits_;
-  auto* const logits_buffer = d_verification_logits_;
 
   std::vector<std::uint32_t> host_rows(rows);
   for (std::size_t r = 0; r < rows; ++r) {
@@ -2352,6 +2841,33 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
   float* v_cache = arena_.d_kv_cache + plane;
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {
     const auto& layer = weights_.layers[l];
+    const float* next_norm =
+        l + 1U < config.num_layers
+            ? static_cast<const float*>(weights_.layers[l + 1U].attn_norm.data)
+            : static_cast<const float*>(weights_.output_norm.data);
+    // SUPERROC_FLINT_ROWS_FUSED: the launches of the one-token step for two to
+    // four rows of a mixture layer. A refused launch queues nothing and the
+    // separate launches below run in its place.
+    const void* const router_f16 =
+        arena_.d_flint_router_f16 != nullptr
+            ? static_cast<const char*>(arena_.d_flint_router_f16) +
+                  static_cast<std::size_t>(l) * n_expert * H * 2U
+            : nullptr;
+    const bool fused_rows =
+        FlintRowsFusedEnabled() && !config.cohere2moe && layer.is_moe &&
+        rows >= 2 && rows <= 4 && router_f16 != nullptr &&
+        FlintFuseRouterEnabled() && FlintVerifyRowsRouterOn() &&
+        FlintVerifyRowsSharedExpertOn() &&
+        layer.attn_output.type == core::GgmlType::kQ8_0 &&
+        layer.ffn_gate_shexp.type == core::GgmlType::kQ8_0 &&
+        layer.ffn_up_shexp.type == core::GgmlType::kQ8_0 &&
+        layer.ffn_down_shexp.type == core::GgmlType::kQ8_0 &&
+        IsRocmFp4(layer.ffn_gate_exps.type) &&
+        layer.ffn_up_exps.type == layer.ffn_gate_exps.type &&
+        layer.ffn_down_exps.type == layer.ffn_gate_exps.type;
+    bool expert_x_ready = false;  // the experts' Q8_1 input rows are written
+    bool ffn_head_done = false;   // router, shared gate and up
+    bool layer_ended = false;     // hidden and the next norm are written
     // Flint: with ROCmFP4 q/k/v the group quantises normed once and shares
     // that Q8 copy, the same quant and matvec kernels the decode step's slot
     // path runs; any refusal falls back per tensor to the launches LaunchGEMV
@@ -2360,7 +2876,34 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
                             IsRocmFp4(layer.attn_k.type) &&
                             IsRocmFp4(layer.attn_v.type) &&
                             RocmFp4ShapeOk(attn, H) && RocmFp4ShapeOk(kv, H);
-    if (config.cohere2moe) {
+    // SUPERROC_FLINT_QKV_HEADS: q/k/v, the q/k norm, the rope and the cache
+    // writes of all rows in one launch.
+    const void* const qkv_w[3] = {layer.attn_q.data, layer.attn_k.data,
+                                  layer.attn_v.data};
+    const bool qkv_heads =
+        FlintQkvHeadsEnabled() && FlintVrowsGroupEnabled() &&
+        FlintFuseQkRopeEnabled() && !config.cohere2moe && rows >= 2 &&
+        rows <= 4 && layer.attn_q.type == core::GgmlType::kQ8_0 &&
+        layer.attn_k.type == core::GgmlType::kQ8_0 &&
+        layer.attn_v.type == core::GgmlType::kQ8_0 &&
+        LaunchFlintQkvHeads(
+            qkv_w, scratch.decode.normed.data(), H, scratch.attention.q.data(),
+            scratch.attention.k.data(), scratch.attention.v.data(),
+            static_cast<const float*>(layer.attn_q_norm.data),
+            static_cast<const float*>(layer.attn_k_norm.data),
+            arena_.d_kv_cache, v_cache,
+            ((FlintKv16DecodeEnabled() && arena_.d_glimmer_kv_f16 != nullptr) ||
+             (FlintKv8DecodeEnabled() && arena_.d_flint_kv8_values != nullptr &&
+              arena_.d_flint_kv8_scales != nullptr))
+                ? arena_.d_glimmer_kv_f16
+                : nullptr,
+            l, d_pos, static_cast<std::uint32_t>(rows), config.LayerUsesRope(l),
+            max_ctx, heads, kv_heads, head_dim, rotary_dim, rope_theta, eps,
+            plane, arena_.stream)
+            .ok;
+    if (qkv_heads) {
+      // Ran in the launch above.
+    } else if (config.cohere2moe) {
       for (std::size_t r = 0; r < rows; ++r) {
         LaunchGEMV(layer.attn_q.data, layer.attn_q.type,
                    scratch.decode.normed.data() + r * H,
@@ -2424,22 +2967,25 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
     // With the one-token step's fused q/k norm + rope + KV write switched on,
     // all rows take that same kernel body in one launch.
     const bool rows_prep =
-        !config.cohere2moe && FlintFuseQkRopeEnabled() &&
-        LaunchFlintFusedQkRopeRows(
-            scratch.attention.q.data(), scratch.attention.k.data(),
-            scratch.attention.v.data(),
-            static_cast<const float*>(layer.attn_q_norm.data),
-            static_cast<const float*>(layer.attn_k_norm.data),
-            arena_.d_kv_cache, v_cache,
-            ((FlintKv16DecodeEnabled() && arena_.d_glimmer_kv_f16 != nullptr) ||
-             (FlintKv8DecodeEnabled() && arena_.d_flint_kv8_values != nullptr &&
-              arena_.d_flint_kv8_scales != nullptr))
-                ? arena_.d_glimmer_kv_f16
-                : nullptr,
-            l, d_pos, static_cast<std::uint32_t>(rows),
-            config.LayerUsesRope(l) ? 1U : 0U, max_ctx, heads, kv_heads,
-            head_dim, rotary_dim, rope_theta, eps, plane, arena_.stream)
-            .ok;
+        qkv_heads ||
+        (!config.cohere2moe && FlintFuseQkRopeEnabled() &&
+         LaunchFlintFusedQkRopeRows(
+             scratch.attention.q.data(), scratch.attention.k.data(),
+             scratch.attention.v.data(),
+             static_cast<const float*>(layer.attn_q_norm.data),
+             static_cast<const float*>(layer.attn_k_norm.data),
+             arena_.d_kv_cache, v_cache,
+             ((FlintKv16DecodeEnabled() &&
+               arena_.d_glimmer_kv_f16 != nullptr) ||
+              (FlintKv8DecodeEnabled() &&
+               arena_.d_flint_kv8_values != nullptr &&
+               arena_.d_flint_kv8_scales != nullptr))
+                 ? arena_.d_glimmer_kv_f16
+                 : nullptr,
+             l, d_pos, static_cast<std::uint32_t>(rows),
+             config.LayerUsesRope(l) ? 1U : 0U, max_ctx, heads, kv_heads,
+             head_dim, rotary_dim, rope_theta, eps, plane, arena_.stream)
+             .ok);
     for (std::size_t r = 0; r < rows; ++r) {
       float* q = scratch.attention.q.data() + r * attn;
       float* k = scratch.attention.k.data() + r * kv;
@@ -2595,15 +3141,31 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
                    arena_.stream);
       }
     } else {
-      LaunchVerifyProjection(
-          layer.attn_output, scratch.ssm.out.data(),
-          scratch.attention.output.data(), rows, H, attn, arena_.stream,
-          DecodeSingleIntegerPath(layer.attn_output, H, attn));
+      std::int8_t* expert_qs = nullptr;
+      float* expert_ds = nullptr;
+      expert_x_ready =
+          fused_rows &&
+          superroc_fp4_rows_x_map(static_cast<int>(rows), static_cast<int>(H),
+                                  &expert_qs, &expert_ds,
+                                  arena_.stream) == SUPERROC_FP4_OK &&
+          TryLaunchQ8RowsAddNormQ8(
+              layer.attn_output.data, scratch.ssm.out.data(),
+              scratch.attention.output.data(), rows, H, attn,
+              scratch.decode.hidden.data(),
+              static_cast<const float*>(layer.ffn_norm.data),
+              scratch.decode.normed.data(), eps, expert_qs, expert_ds,
+              arena_.stream);
+      if (!expert_x_ready) {
+        LaunchVerifyProjection(
+            layer.attn_output, scratch.ssm.out.data(),
+            scratch.attention.output.data(), rows, H, attn, arena_.stream,
+            DecodeSingleIntegerPath(layer.attn_output, H, attn));
+      }
     }
     // Flint: residual + ffn_norm, all rows in one launch of the same body.
     // North Mini Code: the parallel block has no second norm; the FFN
     // below reads the attention norm output directly.
-    if (!config.cohere2moe) {
+    if (!config.cohere2moe && !expert_x_ready) {
       Require(LaunchLfm2AddRMSNormRows(
           scratch.decode.hidden.data(), scratch.attention.output.data(),
           static_cast<const float*>(layer.ffn_norm.data),
@@ -2742,6 +3304,37 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
       // attention.output holds the attention branch; the shared combine
       // below adds it to the routed output, as the decode step does.
     } else {  // Flint MoE layer
+      if (expert_x_ready) {
+        ffn_head_done =
+            LaunchFlintFfnHeadRows(
+                scratch.decode.normed.data(), router_f16,
+                static_cast<const float*>(layer.exp_probs_b.data),
+                static_cast<std::uint32_t>(H), n_expert, n_used,
+                static_cast<std::uint32_t>(rows), arena_.d_moe_logits,
+                arena_.d_moe_ids, arena_.d_moe_weights,
+                layer.ffn_gate_shexp.data, layer.ffn_up_shexp.data,
+                scratch.ffn.activation.data(), S, arena_.stream)
+                .ok;
+      }
+      if (ffn_head_done) {
+        const superroc_fp4_layer_end end{
+            layer.ffn_down_shexp.data,       scratch.ffn.activation.data(),
+            scratch.attention.output.data(), static_cast<int>(S),
+            scratch.decode.hidden.data(),    next_norm,
+            scratch.decode.normed.data(),    eps};
+        const int rc = superroc_fp4_expert_ffn_rows_end(
+            static_cast<int>(layer.ffn_gate_exps.type),
+            layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+            layer.ffn_down_exps.data, arena_.d_moe_ids, arena_.d_moe_weights,
+            static_cast<int>(rows), static_cast<int>(n_used),
+            static_cast<int>(n_expert), static_cast<int>(H),
+            static_cast<int>(expert_ff), 0.0F, scratch.ffn.out.data(), &end,
+            arena_.stream);
+        if (rc != SUPERROC_FP4_OK && rc != SUPERROC_FP4_ERR_ARG) {
+          throw std::runtime_error("flint expert rows failed");
+        }
+        layer_ended = rc == SUPERROC_FP4_OK;
+      }
       // The ungated shared expert. Q8_0 gate/up/down: one read of each
       // matrix for all rows through the shared projections (the dense FFN
       // rows' form, bitwise each row's fused SwiGLU GEMV and GEMV). Other
@@ -2751,7 +3344,9 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
           layer.ffn_gate_shexp.type == core::GgmlType::kQ8_0 &&
           layer.ffn_up_shexp.type == core::GgmlType::kQ8_0 &&
           layer.ffn_down_shexp.type == core::GgmlType::kQ8_0;
-      if (shexp_rows) {
+      if (layer_ended) {
+        // Ran in the fused launches above.
+      } else if (shexp_rows) {
         // SUPERROC_FLINT_VROWS_GROUP: the shared gate/up Q8_0 projections
         // share one normed activation and the small-batch Q8_0 route the two
         // calls below take; the grouped form writes the same rows in one
@@ -2800,21 +3395,18 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
       // A different router changes the expert pick in rare near ties and
       // the expert weights in the last bits, so a drafted reply would not
       // be the plain reply.
-      const void* gate_f16 =
-          arena_.d_flint_router_f16 != nullptr
-              ? static_cast<const char*>(arena_.d_flint_router_f16) +
-                    static_cast<std::size_t>(l) * n_expert * H * 2U
-              : nullptr;
+      const void* const gate_f16 = router_f16;
       const bool router_rows =
-          gate_f16 != nullptr && FlintFuseRouterEnabled() &&
-          FlintVerifyRowsRouterOn() &&
-          LaunchFlintFusedRouterF16Rows(
-              scratch.decode.normed.data(), gate_f16,
-              static_cast<const float*>(layer.exp_probs_b.data),
-              static_cast<std::uint32_t>(H), n_expert, n_used,
-              static_cast<std::uint32_t>(rows), arena_.d_moe_logits,
-              arena_.d_moe_ids, arena_.d_moe_weights, arena_.stream)
-              .ok;
+          ffn_head_done ||
+          (gate_f16 != nullptr && FlintFuseRouterEnabled() &&
+           FlintVerifyRowsRouterOn() &&
+           LaunchFlintFusedRouterF16Rows(
+               scratch.decode.normed.data(), gate_f16,
+               static_cast<const float*>(layer.exp_probs_b.data),
+               static_cast<std::uint32_t>(H), n_expert, n_used,
+               static_cast<std::uint32_t>(rows), arena_.d_moe_logits,
+               arena_.d_moe_ids, arena_.d_moe_weights, arena_.stream)
+               .ok);
       for (std::size_t r = 0; r < rows && !router_rows; ++r) {
         const float* x = scratch.decode.normed.data() + r * H;
         const float* bias = static_cast<const float*>(layer.exp_probs_b.data);
@@ -2836,15 +3428,122 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
               n_expert, n_used, logits, ids, weights, arena_.stream));
         }
       }
-      if (superroc_fp4_expert_ffn_dev_batch(
-              static_cast<int>(layer.ffn_gate_exps.type),
-              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-              layer.ffn_down_exps.data, scratch.decode.normed.data(),
-              arena_.d_moe_ids, arena_.d_moe_weights, static_cast<int>(rows),
-              static_cast<int>(n_used), static_cast<int>(n_expert),
-              static_cast<int>(H), static_cast<int>(expert_ff), 0.0F,
-              scratch.ffn.out.data(), arena_.stream) != SUPERROC_FP4_OK) {
-        // Same per-row launches the decode step runs, on the same refusal.
+      const bool flint_verify_stock = !IsRocmFp4(layer.ffn_gate_exps.type) ||
+                                      !IsRocmFp4(layer.ffn_up_exps.type) ||
+                                      !IsRocmFp4(layer.ffn_down_exps.type);
+      if (layer_ended) {
+        // Ran in the fused launches above.
+      } else if (flint_verify_stock) {
+        const bool stock_helper_served =
+            layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
+            quant::StockExpertsTypeServed(layer.ffn_gate_exps.type, expert_ff,
+                                          H) &&
+            quant::StockExpertsTypeServed(layer.ffn_up_exps.type, expert_ff,
+                                          H) &&
+            quant::StockExpertsTypeServed(layer.ffn_down_exps.type, H,
+                                          expert_ff);
+        if (stock_helper_served) {
+          std::string stock_error;
+          if (!quant::StockExpertsEnsure(&arena_.stock_experts,
+                                         arena_.GetMaxBatch(), n_used, n_expert,
+                                         static_cast<std::uint32_t>(H),
+                                         static_cast<std::uint32_t>(expert_ff),
+                                         static_cast<std::uint32_t>(H),
+                                         static_cast<std::uint32_t>(expert_ff),
+                                         quant::StockActivation::kSwiGlu,
+                                         arena_.stream, &stock_error)) {
+            throw std::runtime_error("flint stock experts failed: " +
+                                     stock_error);
+          }
+          quant::StockExpertsRunArgs stock_args;
+          stock_args.up.data = layer.ffn_up_exps.data;
+          stock_args.up.type = layer.ffn_up_exps.type;
+          stock_args.up.rows = expert_ff;
+          stock_args.up.cols = H;
+          stock_args.gate.data = layer.ffn_gate_exps.data;
+          stock_args.gate.type = layer.ffn_gate_exps.type;
+          stock_args.gate.rows = expert_ff;
+          stock_args.gate.cols = H;
+          stock_args.down.data = layer.ffn_down_exps.data;
+          stock_args.down.type = layer.ffn_down_exps.type;
+          stock_args.down.rows = H;
+          stock_args.down.cols = expert_ff;
+          stock_args.ids_device = arena_.d_moe_ids;
+          stock_args.weights_device = arena_.d_moe_weights;
+          stock_args.rows_device = scratch.decode.normed.data();
+          stock_args.rows = static_cast<std::uint32_t>(rows);
+          stock_args.slots = n_used;
+          stock_args.n_experts = n_expert;
+          stock_args.out_device = scratch.ffn.out.data();
+          stock_args.activation = quant::StockActivation::kSwiGlu;
+          stock_args.stream = arena_.stream;
+          if (!quant::StockExpertsRun(&arena_.stock_experts, stock_args,
+                                      &stock_error)) {
+            throw std::runtime_error("flint stock experts failed: " +
+                                     stock_error);
+          }
+        } else {
+          std::vector<std::int32_t> v_ids(rows * n_used);
+          std::vector<float> v_wts(rows * n_used);
+          HIP_CHECK(hipMemcpyAsync(v_ids.data(), arena_.d_moe_ids,
+                                   v_ids.size() * sizeof(std::int32_t),
+                                   hipMemcpyDeviceToHost, arena_.stream));
+          HIP_CHECK(hipMemcpyAsync(v_wts.data(), arena_.d_moe_weights,
+                                   v_wts.size() * sizeof(float),
+                                   hipMemcpyDeviceToHost, arena_.stream));
+          HIP_CHECK(hipStreamSynchronize(arena_.stream));
+          HIP_CHECK(hipMemsetAsync(scratch.ffn.out.data(), 0,
+                                   rows * H * sizeof(float), arena_.stream));
+          for (std::size_t r = 0; r < rows; ++r) {
+            for (std::uint32_t j = 0; j < n_used; ++j) {
+              const std::int32_t expert = v_ids[r * n_used + j];
+              if (expert < 0 ||
+                  static_cast<std::uint32_t>(expert) >= n_expert) {
+                throw std::runtime_error("flint router id out of range");
+              }
+              const std::size_t e = static_cast<std::size_t>(expert);
+              const std::size_t gate_bytes = superroc::quant::EncodedSizeBytes(
+                  layer.ffn_gate_exps.type, H * expert_ff);
+              const std::size_t down_bytes = superroc::quant::EncodedSizeBytes(
+                  layer.ffn_down_exps.type,
+                  static_cast<std::size_t>(expert_ff) * H);
+              const void* gate_ptr =
+                  static_cast<const std::uint8_t*>(layer.ffn_gate_exps.data) +
+                  e * gate_bytes;
+              const void* up_ptr =
+                  static_cast<const std::uint8_t*>(layer.ffn_up_exps.data) +
+                  e * gate_bytes;
+              const void* down_ptr =
+                  static_cast<const std::uint8_t*>(layer.ffn_down_exps.data) +
+                  e * down_bytes;
+              LaunchFusedSwiGLUGEMV(
+                  gate_ptr, layer.ffn_gate_exps.type, up_ptr,
+                  layer.ffn_up_exps.type, scratch.decode.normed.data() + r * H,
+                  scratch.ffn.activation.data() + r * expert_ff, expert_ff, H,
+                  arena_.stream);
+              LaunchGEMV(down_ptr, layer.ffn_down_exps.type,
+                         scratch.ffn.activation.data() + r * expert_ff,
+                         scratch.ssm.out.data() + r * attn, H, expert_ff,
+                         arena_.stream);
+              Require(LaunchScaleInPlace(scratch.ssm.out.data() + r * attn,
+                                         v_wts[r * n_used + j], H,
+                                         arena_.stream));
+              LaunchResidualAdd(scratch.ffn.out.data() + r * H,
+                                scratch.ssm.out.data() + r * attn,
+                                scratch.ffn.out.data() + r * H, H,
+                                arena_.stream);
+            }
+          }
+        }
+      } else if (superroc_fp4_expert_ffn_dev_batch(
+                     static_cast<int>(layer.ffn_gate_exps.type),
+                     layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                     layer.ffn_down_exps.data, scratch.decode.normed.data(),
+                     arena_.d_moe_ids, arena_.d_moe_weights,
+                     static_cast<int>(rows), static_cast<int>(n_used),
+                     static_cast<int>(n_expert), static_cast<int>(H),
+                     static_cast<int>(expert_ff), 0.0F, scratch.ffn.out.data(),
+                     arena_.stream) != SUPERROC_FP4_OK) {
         for (std::size_t r = 0; r < rows; ++r) {
           if (superroc_fp4_expert_ffn_dev(
                   static_cast<int>(layer.ffn_gate_exps.type),
@@ -2862,16 +3561,17 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
         }
       }
       // Elementwise: one launch over all rows adds the same pairs.
-      LaunchResidualAdd(scratch.ffn.out.data(), scratch.attention.output.data(),
-                        scratch.ffn.out.data(), rows * H, arena_.stream);
+      if (!layer_ended) {
+        LaunchResidualAdd(scratch.ffn.out.data(),
+                          scratch.attention.output.data(),
+                          scratch.ffn.out.data(), rows * H, arena_.stream);
+      }
     }
     // Flint: residual + the next RMSNorm (next layer's attn_norm, or
     // output_norm after the last layer).
-    const float* next_norm =
-        l + 1U < config.num_layers
-            ? static_cast<const float*>(weights_.layers[l + 1U].attn_norm.data)
-            : static_cast<const float*>(weights_.output_norm.data);
-    if (config.cohere2moe) {
+    if (layer_ended) {
+      // Ran in the fused launches above.
+    } else if (config.cohere2moe) {
       for (std::size_t r = 0; r < rows; ++r) {
         Require(LaunchLfm2Add2RMSNorm(
             scratch.decode.hidden.data() + r * H,
@@ -2915,7 +3615,25 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
           rows * H * sizeof(float), hipMemcpyDeviceToHost, arena_.stream));
     }
   }
+  return FinishFlintRows(rows, capture_logits);
+}
+
+std::vector<tokenization::TokenId> QwenGpuExecutor::FinishFlintRows(
+    std::size_t rows, bool capture_logits) {
   // Flint: normed already holds output_norm(hidden) of every row.
+  const auto& config = weights_.config;
+  const std::size_t H = config.hidden_size;
+  const std::size_t vocab_size = config.vocab_size;
+  const auto scratch = arena_.GetScratchView(rows);
+  auto* const logits_buffer = d_verification_logits_;
+  if (std::vector<tokenization::TokenId> tokens(rows); !capture_logits) {
+    const HeadPart part{this, rows};
+    if (RunTwoStageHead({&part, 1}, true, scratch.decode.normed.data(), tokens,
+                        arena_.stream)) {
+      last_hidden_offset_ = (rows - 1) * H;
+      return tokens;
+    }
+  }
   if (config.cohere2moe) {
     for (std::size_t r = 0; r < rows; ++r) {
       LaunchGEMV(weights_.output.data, weights_.output.type,
@@ -2923,10 +3641,14 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
                  logits_buffer + r * vocab_size, vocab_size, H, arena_.stream);
     }
   } else {
-    LaunchVerifyProjection(
-        weights_.output, scratch.decode.normed.data(), logits_buffer, rows,
-        vocab_size, H, arena_.stream,
-        DecodeSingleIntegerPath(weights_.output, vocab_size, H));
+    for (std::size_t first = 0; first < rows; first += VerifyWaveRows()) {
+      LaunchVerifyProjection(
+          weights_.output, scratch.decode.normed.data() + first * H,
+          logits_buffer + first * vocab_size,
+          std::min(VerifyWaveRows(), rows - first), vocab_size, H,
+          arena_.stream,
+          DecodeSingleIntegerPath(weights_.output, vocab_size, H));
+    }
   }
   auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
   LaunchBatchedGPUArgmax(logits_buffer, d_out_tokens, rows, vocab_size,
@@ -2950,6 +3672,58 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
   }
   last_hidden_offset_ = (rows - 1) * H;
   return predictions;
+}
+
+std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardFlintCopiedRows(
+    std::span<const tokenization::TokenId> tokens, std::uint32_t start_pos,
+    bool capture_logits) {
+  const auto& config = weights_.config;
+  const std::size_t rows = tokens.size();
+  const std::size_t H = config.hidden_size;
+  last_verification_rows_ = rows;
+  verification_kept_.Clear();
+  h_verification_logits_.clear();
+  h_verification_hidden_.clear();
+  replaying_ssm_state_ = false;
+  arena_.DisableSsmReplayCapture();
+  EnsureVerificationLogits(rows);
+  const std::size_t width = arena_.GetTargetLayerCapture().size() * H;
+  {
+    // The prompt pass adds the taps of its rows behind those of the prompt,
+    // from the first one on that the drafter reads. These belong to the check,
+    // all of them.
+    struct PromptTaps {
+      PinnedHostBuffer& hidden;
+      std::uint32_t& first_row;
+      const std::size_t size{hidden.size()};
+      const std::uint32_t first{std::exchange(first_row, 0U)};
+      ~PromptTaps() {
+        hidden.resize(size);
+        first_row = first;
+      }
+    } const prompt{h_prompt_hidden_, prompt_hidden_first_row_};
+    (void)ForwardFlintPromptBatch(tokens, start_pos, false);
+    if (capture_prompt_hidden_ && width != 0) {
+      h_verification_hidden_.assign(h_prompt_hidden_.begin() + prompt.size,
+                                    h_prompt_hidden_.end());
+    }
+  }
+  if (capture_prompt_hidden_ && width != 0) {
+    HIP_CHECK(hipMemcpyAsync(arena_.d_target_layer_features,
+                             h_verification_hidden_.data() + (rows - 1) * width,
+                             width * sizeof(float), hipMemcpyHostToDevice,
+                             arena_.stream));
+  } else if (capture_prompt_hidden_) {
+    h_verification_hidden_.resize(rows * H);
+    HIP_CHECK(hipMemcpyAsync(h_verification_hidden_.data(), arena_.d_hidden,
+                             rows * H * sizeof(float), hipMemcpyDeviceToHost,
+                             arena_.stream));
+  }
+  LaunchBatchedRMSNorm(arena_.d_hidden,
+                       static_cast<const float*>(weights_.output_norm.data),
+                       arena_.GetScratchView(rows).decode.normed.data(),
+                       nullptr, rows, H, config.norm_eps_pre, arena_.stream);
+  return FinishFlintRows(rows, capture_logits);
 }
 
 // Flint (SUPERROC_FLINT_BATCH_SESSIONS=1): K independent sessions' next tokens
@@ -3233,14 +4007,116 @@ std::vector<tokenization::TokenId> ExecuteFlintDecodeRowsMulti(
               arena.d_moe_weights + r * n_used, stream));
         }
       }
-      if (superroc_fp4_expert_ffn_dev_batch(
-              static_cast<int>(layer.ffn_gate_exps.type),
-              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-              layer.ffn_down_exps.data, scratch.decode.normed.data(),
-              arena.d_moe_ids, arena.d_moe_weights, static_cast<int>(n),
-              static_cast<int>(n_used), static_cast<int>(n_expert),
-              static_cast<int>(H), static_cast<int>(expert_ff), 0.0F,
-              scratch.ffn.out.data(), stream) != SUPERROC_FP4_OK) {
+      const bool rows_stock = !IsRocmFp4(layer.ffn_gate_exps.type) ||
+                              !IsRocmFp4(layer.ffn_up_exps.type) ||
+                              !IsRocmFp4(layer.ffn_down_exps.type);
+      if (rows_stock) {
+        const bool stock_helper_served =
+            layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
+            quant::StockExpertsTypeServed(layer.ffn_gate_exps.type, expert_ff,
+                                          H) &&
+            quant::StockExpertsTypeServed(layer.ffn_up_exps.type, expert_ff,
+                                          H) &&
+            quant::StockExpertsTypeServed(layer.ffn_down_exps.type, H,
+                                          expert_ff);
+        if (stock_helper_served) {
+          std::string stock_error;
+          if (!quant::StockExpertsEnsure(
+                  &arena.stock_experts, arena.GetMaxBatch(), n_used, n_expert,
+                  static_cast<std::uint32_t>(H),
+                  static_cast<std::uint32_t>(expert_ff),
+                  static_cast<std::uint32_t>(H),
+                  static_cast<std::uint32_t>(expert_ff),
+                  quant::StockActivation::kSwiGlu, stream, &stock_error)) {
+            throw std::runtime_error("flint stock experts failed: " +
+                                     stock_error);
+          }
+          quant::StockExpertsRunArgs stock_args;
+          stock_args.up.data = layer.ffn_up_exps.data;
+          stock_args.up.type = layer.ffn_up_exps.type;
+          stock_args.up.rows = expert_ff;
+          stock_args.up.cols = H;
+          stock_args.gate.data = layer.ffn_gate_exps.data;
+          stock_args.gate.type = layer.ffn_gate_exps.type;
+          stock_args.gate.rows = expert_ff;
+          stock_args.gate.cols = H;
+          stock_args.down.data = layer.ffn_down_exps.data;
+          stock_args.down.type = layer.ffn_down_exps.type;
+          stock_args.down.rows = H;
+          stock_args.down.cols = expert_ff;
+          stock_args.ids_device = arena.d_moe_ids;
+          stock_args.weights_device = arena.d_moe_weights;
+          stock_args.rows_device = scratch.decode.normed.data();
+          stock_args.rows = static_cast<std::uint32_t>(n);
+          stock_args.slots = n_used;
+          stock_args.n_experts = n_expert;
+          stock_args.out_device = scratch.ffn.out.data();
+          stock_args.activation = quant::StockActivation::kSwiGlu;
+          stock_args.stream = stream;
+          if (!quant::StockExpertsRun(&arena.stock_experts, stock_args,
+                                      &stock_error)) {
+            throw std::runtime_error("flint stock experts failed: " +
+                                     stock_error);
+          }
+        } else {
+          std::vector<std::int32_t> m_ids(n * n_used);
+          std::vector<float> m_wts(n * n_used);
+          HIP_CHECK(hipMemcpyAsync(m_ids.data(), arena.d_moe_ids,
+                                   m_ids.size() * sizeof(std::int32_t),
+                                   hipMemcpyDeviceToHost, stream));
+          HIP_CHECK(hipMemcpyAsync(m_wts.data(), arena.d_moe_weights,
+                                   m_wts.size() * sizeof(float),
+                                   hipMemcpyDeviceToHost, stream));
+          HIP_CHECK(hipStreamSynchronize(stream));
+          HIP_CHECK(hipMemsetAsync(scratch.ffn.out.data(), 0,
+                                   n * H * sizeof(float), stream));
+          for (std::size_t r = 0; r < n; ++r) {
+            for (std::uint32_t j = 0; j < n_used; ++j) {
+              const std::int32_t expert = m_ids[r * n_used + j];
+              if (expert < 0 ||
+                  static_cast<std::uint32_t>(expert) >= n_expert) {
+                throw std::runtime_error("flint router id out of range");
+              }
+              const std::size_t e = static_cast<std::size_t>(expert);
+              const std::size_t gate_bytes = superroc::quant::EncodedSizeBytes(
+                  layer.ffn_gate_exps.type, H * expert_ff);
+              const std::size_t down_bytes = superroc::quant::EncodedSizeBytes(
+                  layer.ffn_down_exps.type,
+                  static_cast<std::size_t>(expert_ff) * H);
+              const void* gate_ptr =
+                  static_cast<const std::uint8_t*>(layer.ffn_gate_exps.data) +
+                  e * gate_bytes;
+              const void* up_ptr =
+                  static_cast<const std::uint8_t*>(layer.ffn_up_exps.data) +
+                  e * gate_bytes;
+              const void* down_ptr =
+                  static_cast<const std::uint8_t*>(layer.ffn_down_exps.data) +
+                  e * down_bytes;
+              LaunchFusedSwiGLUGEMV(
+                  gate_ptr, layer.ffn_gate_exps.type, up_ptr,
+                  layer.ffn_up_exps.type, scratch.decode.normed.data() + r * H,
+                  scratch.ffn.activation.data() + r * expert_ff, expert_ff, H,
+                  stream);
+              LaunchGEMV(down_ptr, layer.ffn_down_exps.type,
+                         scratch.ffn.activation.data() + r * expert_ff,
+                         scratch.ssm.out.data() + r * attn, H, expert_ff,
+                         stream);
+              Require(LaunchScaleInPlace(scratch.ssm.out.data() + r * attn,
+                                         m_wts[r * n_used + j], H, stream));
+              LaunchResidualAdd(scratch.ffn.out.data() + r * H,
+                                scratch.ssm.out.data() + r * attn,
+                                scratch.ffn.out.data() + r * H, H, stream);
+            }
+          }
+        }
+      } else if (superroc_fp4_expert_ffn_dev_batch(
+                     static_cast<int>(layer.ffn_gate_exps.type),
+                     layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                     layer.ffn_down_exps.data, scratch.decode.normed.data(),
+                     arena.d_moe_ids, arena.d_moe_weights, static_cast<int>(n),
+                     static_cast<int>(n_used), static_cast<int>(n_expert),
+                     static_cast<int>(H), static_cast<int>(expert_ff), 0.0F,
+                     scratch.ffn.out.data(), stream) != SUPERROC_FP4_OK) {
         for (std::size_t r = 0; r < n; ++r) {
           if (superroc_fp4_expert_ffn_dev(
                   static_cast<int>(layer.ffn_gate_exps.type),
@@ -3295,6 +4171,19 @@ std::vector<tokenization::TokenId> ExecuteFlintDecodeRowsMulti(
     }
   }
 
+  if (arena.defer_output_head)
+    return {};
+  return FinishFlintDecodeRows(arena, weights, rows_in, logits_staging);
+}
+
+std::vector<tokenization::TokenId> FinishFlintDecodeRows(
+    QwenGpuArena& arena, const models::QwenModelWeights& weights,
+    std::span<const FlintDecodeRow> rows_in, float* logits_staging) {
+  const auto& config = weights.config;
+  const std::size_t n = rows_in.size();
+  const std::size_t H = config.hidden_size;
+  const auto scratch = arena.GetScratchView(n);
+  const auto stream = arena.stream;
   // Hoisted LM head, then one argmax per row.
   const std::size_t vocab_size = config.vocab_size;
   LaunchVerifyProjection(
@@ -3372,15 +4261,34 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardFlintDecodeRowsBatch(
   auto& arena = coordinator->arena_;
   coordinator->EnsureVerificationLogits(items.size());
   std::array<FlintDecodeRow, kMaxDecodeBatch> rows{};
+  std::array<HeadPart, kMaxDecodeBatch> parts{};
+  bool two_stage = true;
   for (std::size_t row = 0; row < items.size(); ++row) {
+    auto& executor = *items[row].executor;
+    executor.last_kept_.Clear();
+    parts[row] = {&executor, 1};
+    two_stage = two_stage && executor.WantsTwoStageHead();
     rows[row].arena = &items[row].executor->arena_;
     rows[row].token = items[row].token_id;
     rows[row].pos = items[row].position;
   }
-  return ExecuteFlintDecodeRowsMulti(
-      arena, coordinator->weights_,
-      std::span<const FlintDecodeRow>(rows.data(), items.size()),
-      coordinator->d_verification_logits_);
+  const auto row_span =
+      std::span<const FlintDecodeRow>(rows.data(), items.size());
+  std::vector<tokenization::TokenId> tokens;
+  {
+    const detail::DeferOutputHead defer(arena, two_stage);
+    tokens = ExecuteFlintDecodeRowsMulti(arena, coordinator->weights_, row_span,
+                                         coordinator->d_verification_logits_);
+  }
+  if (!two_stage)
+    return tokens;
+  tokens.resize(items.size());
+  if (RunTwoStageHead(std::span(parts).first(items.size()), false,
+                      arena.GetScratchView(items.size()).decode.normed.data(),
+                      tokens, arena.stream))
+    return tokens;
+  return FinishFlintDecodeRows(arena, coordinator->weights_, row_span,
+                               coordinator->d_verification_logits_);
 }
 
 }  // namespace superroc::hip

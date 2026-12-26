@@ -28,6 +28,9 @@
 
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace f16 = superroc::models::qwen38_flash_next::rocm;
 namespace fp4 = f16::fp4_f16;
@@ -256,7 +259,7 @@ static void TestDenseOne(const DenseCase& c, hipStream_t stream) {
       acc += double(Fp4WeightAt(w, c.k, c.fast, r, cc)) *
              double(F16ToF32(xh[t * c.k + cc]));
     max_ref = std::max(max_ref, fabs(acc));
-    max_err = std::max(max_err, fabs(double(got[i]) - acc));
+    max_err = std::max(max_err, OrInf(fabs(double(got[i]) - acc)));
   }
   const double tol = max_ref * tol_coef + 1e-5;
   printf("%s: checked=%zu max_ref=%.6g max_err=%.3g tol=%.3g %s\n", name,
@@ -346,7 +349,7 @@ static void TestSplitOne(std::size_t T, bool fast, hipStream_t stream) {
     const std::size_t off = t * width + h * 256 + (j < 256 ? j : j - 256);
     const double got = double((j < 256 ? gotq : gotg)[off]);
     max_ref = std::max(max_ref, fabs(acc));
-    max_err = std::max(max_err, fabs(got - acc));
+    max_err = std::max(max_err, OrInf(fabs(got - acc)));
   }
   const double tol = max_ref * tol_coef + 1e-5;
   printf("%s: max_ref=%.6g max_err=%.3g tol=%.3g %s\n", name, max_ref, max_err,
@@ -435,7 +438,7 @@ static void TestSsm(hipStream_t stream) {
       conv += double(conv_w[r * 4 + j]) * raw[j];
     const double ref = SiluRef(conv);
     max_ref = std::max(max_ref, fabs(ref));
-    max_err = std::max(max_err, fabs(double(gotc[t * ch + r]) - ref));
+    max_err = std::max(max_err, OrInf(fabs(double(gotc[t * ch + r]) - ref)));
   }
   const double tol = max_ref * tol_coef * gain + 1e-4;
   printf("%s: convolved max_ref=%.6g max_err=%.3g tol=%.3g %s\n", name, max_ref,
@@ -451,7 +454,7 @@ static void TestSsm(hipStream_t stream) {
       acc += double(Fp4WeightAt(w1, k, true, r - 10240, c)) *
              double(F16ToF32(xh[t * k + c]));
     max_ref = std::max(max_ref, fabs(acc));
-    max_err = std::max(max_err, fabs(double(gotq[t * m + r]) - acc));
+    max_err = std::max(max_err, OrInf(fabs(double(gotq[t * m + r]) - acc)));
   }
   const double tol2 = max_ref * tol_coef + 1e-5;
   printf("%s: qkvz-gate max_ref=%.6g max_err=%.3g tol=%.3g %s\n", name, max_ref,
@@ -537,7 +540,7 @@ static void TestInt8One(std::size_t T, std::size_t m, std::size_t k,
         acc += double(code) * double(s) * double(TiledQ8At(q.data(), k, t, i));
       }
       max_ref = std::max(max_ref, fabs(acc));
-      max_err = std::max(max_err, fabs(double(got[t * m + r]) - acc));
+      max_err = std::max(max_err, OrInf(fabs(double(got[t * m + r]) - acc)));
     }
   }
   const double tol = max_ref * 2e-6 + 1e-6;
@@ -606,7 +609,7 @@ static void TestCrossQ8(hipStream_t stream) {
   double max_err = 0, max_ref = 1e-30;
   for (std::size_t i = 0; i < g4.size(); ++i) {
     max_ref = std::max(max_ref, fabs(double(g4[i])));
-    max_err = std::max(max_err, fabs(double(g4[i]) - double(g8[i])));
+    max_err = std::max(max_err, OrInf(fabs(double(g4[i]) - double(g8[i]))));
   }
   const double tol = max_ref * 0.02 + 1e-4;
   printf("%s: max_ref=%.6g max_err=%.3g tol=%.3g %s\n", name, max_ref, max_err,

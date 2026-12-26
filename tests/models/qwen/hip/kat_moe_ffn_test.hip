@@ -32,6 +32,10 @@
 #include "src/models/qwen/moe/qwen_moe_ffn.hpp"
 #include "src/models/qwen/moe/qwen_moe_prefill.hpp"
 #include "src/models/qwen/moe/qwen_moe_route.hpp"
+#include "tests/testing/or_inf.hpp"
+#include "tests/testing/step_set.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -159,6 +163,9 @@ void Fp4ExpertRef(const std::vector<std::uint8_t>& gate,
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   // Argument rejection before any launch.
   Expect(
       LaunchQwenMoeShexpSigmoid(nullptr, nullptr, 32, 1, nullptr, nullptr) == 1,
@@ -207,7 +214,8 @@ int main() {
     {
       double worst = 0.0;
       for (std::size_t i = 0; i < ref.size(); ++i)
-        worst = std::max(worst, std::abs(static_cast<double>(out[i]) - ref[i]));
+        worst = std::max(worst,
+                         OrInf(std::abs(static_cast<double>(out[i]) - ref[i])));
       Expect(worst < 1e-5, "combine-slots matches CPU order");
     }
   }
@@ -582,6 +590,10 @@ int main() {
                                    d_xg.f32(), d_sigg.f32(), kTG, hidden, ff_s,
                                    d_grp_s.f32(), nullptr) == 0,
            "grouped shared");
+    Expect(
+        KatMoeGroupedScratchHeldBytes() ==
+            KatMoeGroupedScratchBytes(kTG, n_used, n_expert, hidden, ff, ff_s),
+        "the size a session is planned with is the size allocated");
     HIP_REQUIRE(hipDeviceSynchronize());
     std::vector<float> ref_y(static_cast<std::size_t>(kTG) * hidden);
     std::vector<float> ref_s(ref_y.size());
@@ -607,7 +619,7 @@ int main() {
       for (int i = 0; i < hidden; ++i) {
         rc[i] = ry[i] + rs[i];
         gc[i] = gy[i] + gs[i];
-        max_abs = std::max(max_abs, std::fabs(rc[i] - gc[i]));
+        max_abs = std::max(max_abs, OrInf(std::fabs(rc[i] - gc[i])));
       }
       worst = std::min(worst, Cosine(rc, gc));
       worst_r = std::min(worst_r, Cosine(ry, gy));
@@ -743,8 +755,8 @@ int main() {
         bool finite = true;
         for (std::size_t i = 0; i < nv.size(); ++i) {
           finite = finite && std::isfinite(nv[i]);
-          max_diff = std::max(max_diff,
-                              static_cast<double>(std::fabs(nv[i] - gv2[i])));
+          max_diff = std::max(
+              max_diff, OrInf(static_cast<double>(std::fabs(nv[i] - gv2[i]))));
           max_grp = std::max(max_grp, static_cast<double>(std::fabs(gv2[i])));
         }
         Expect(finite, "F16 route f16 finite");
@@ -780,11 +792,11 @@ int main() {
           for (int i = 0; i < h_s; ++i) {
             const std::size_t o = static_cast<std::size_t>(t) * h_s + i;
             max_new_ref = std::max(
-                max_new_ref, static_cast<double>(std::fabs(
-                                 nv[o] - ref[static_cast<std::size_t>(i)])));
+                max_new_ref, OrInf(static_cast<double>(std::fabs(
+                                 nv[o] - ref[static_cast<std::size_t>(i)]))));
             max_grp_ref = std::max(
-                max_grp_ref, static_cast<double>(std::fabs(
-                                 gv2[o] - ref[static_cast<std::size_t>(i)])));
+                max_grp_ref, OrInf(static_cast<double>(std::fabs(
+                                 gv2[o] - ref[static_cast<std::size_t>(i)]))));
             max_ref = std::max(max_ref, static_cast<double>(std::fabs(
                                             ref[static_cast<std::size_t>(i)])));
           }
@@ -798,7 +810,7 @@ int main() {
                   << " rel_grouped_vs_ref=" << rel_grp_ref << " closer="
                   << (rel_new_ref <= rel_grp_ref ? "f16" : "grouped")
                   << " max_abs=" << max_diff << "\n";
-        moex_worst = std::max(moex_worst, rel);
+        moex_worst = std::max(moex_worst, OrInf(rel));
         Expect(rel <= 3.0e-2, "F16 route relative vs grouped");
       }
     }
@@ -1267,6 +1279,122 @@ int main() {
            "leg I bit-identical");
   }
   std::cout << "moebatch leg I OK\n";
+
+  // --- moebatch leg J: the rows of several requests in one launch. ----------
+  // 9 to 32 rows, bit-identical to the per-row sequence of legs G to I. Every
+  // row is leg C's input, scaled and rotated by its own amount, so no two rows
+  // share a quantised block. The ids are drawn without repeats inside a row
+  // from 40 experts, the last one of the file among them: at 32 rows an expert
+  // has more than four users and takes several records.
+  constexpr int kJR = 32;
+  const int j_pool = std::min(40, n_expert);
+  Expect(j_pool >= n_used, "leg J pool");
+  std::vector<float> xj(static_cast<std::size_t>(kJR) * hidden);
+  std::vector<int> idj(static_cast<std::size_t>(kJR) * n_used);
+  std::vector<float> wj(idj.size());
+  std::vector<float> sigj(static_cast<std::size_t>(kJR));
+  std::uint32_t lcg = 12345U;
+  const auto draw = [&lcg](int bound) {
+    lcg = lcg * 1664525U + 1013904223U;
+    return static_cast<int>((lcg >> 16) % static_cast<std::uint32_t>(bound));
+  };
+  for (int t = 0; t < kJR; ++t) {
+    const float scale = (t % 2 == 0 ? 1.0F : -1.0F) / static_cast<float>(1 + t);
+    for (int h = 0; h < hidden; ++h) {
+      xj[static_cast<std::size_t>(t) * hidden + h] =
+          scale * xm[static_cast<std::size_t>((h + 37 * t) % hidden)];
+    }
+    for (int s = 0; s < n_used; ++s) {
+      const std::size_t slot = static_cast<std::size_t>(t) * n_used + s;
+      bool fresh = false;
+      while (!fresh) {
+        const int d = draw(j_pool);
+        idj[slot] = d == j_pool - 1 ? n_expert - 1 : d;
+        fresh = std::find(idj.begin() + static_cast<std::ptrdiff_t>(t) * n_used,
+                          idj.begin() + static_cast<std::ptrdiff_t>(slot),
+                          idj[slot]) ==
+                idj.begin() + static_cast<std::ptrdiff_t>(slot);
+      }
+      wj[slot] = 1.0F / static_cast<float>(s + 1 + t % 3);
+    }
+    sigj[static_cast<std::size_t>(t)] =
+        0.03F * static_cast<float>(1 + (7 * t) % kJR);
+  }
+  DeviceBuf d_xj(xj.size() * sizeof(float));
+  Upload(d_xj, xj.data(), xj.size() * sizeof(float));
+  DeviceBuf d_idj(idj.size() * sizeof(int));
+  Upload(d_idj, idj.data(), idj.size() * sizeof(int));
+  DeviceBuf d_wj(wj.size() * sizeof(float));
+  Upload(d_wj, wj.data(), wj.size() * sizeof(float));
+  DeviceBuf d_sigj(sigj.size() * sizeof(float));
+  Upload(d_sigj, sigj.data(), sigj.size() * sizeof(float));
+  DeviceBuf d_zj(sizeof(int));
+  HIP_REQUIRE(hipMemset(d_zj.p, 0, sizeof(int)));
+  DeviceBuf d_ref_yj(xj.size() * sizeof(float));
+  DeviceBuf d_ref_sj(xj.size() * sizeof(float));
+  DeviceBuf d_ref_outj(xj.size() * sizeof(float));
+  DeviceBuf d_all_outj(xj.size() * sizeof(float));
+  for (int t = 0; t < kJR; ++t) {
+    const std::size_t xo = static_cast<std::size_t>(t) * hidden;
+    const std::size_t so = static_cast<std::size_t>(t) * n_used;
+    Expect(superroc_fp4_expert_ffn_dev(
+               qtype, d_gate.p, d_up.p, d_down.p, d_xj.f32() + xo,
+               d_idj.i32() + so, d_wj.f32() + so, n_used, n_expert, hidden, ff,
+               0.0F, d_ref_yj.f32() + xo, nullptr) == SUPERROC_FP4_OK,
+           "leg J ref routed");
+    Expect(superroc_fp4_expert_ffn_dev_xq(
+               qtype_sh, d_shgate.p, d_shup.p, d_shdown.p, d_xj.f32() + xo,
+               d_zj.i32(), d_sigj.f32() + t, 1, 1, hidden, ff_s, 0.0F,
+               d_ref_sj.f32() + xo, nullptr) == SUPERROC_FP4_OK,
+           "leg J ref shexp");
+  }
+  Expect(LaunchQwenMoeCombine(d_ref_yj.f32(), d_ref_sj.f32(), hidden, kJR,
+                              d_ref_outj.f32(), nullptr) == 0,
+         "leg J ref combine");
+  std::vector<float> refj(xj.size());
+  Fetch(refj, d_ref_outj);
+  for (int t = 0; t < kJR; ++t) {
+    // A row of zeros or of non-finite values would compare equal to anything.
+    float peak = 0.0F;
+    for (int h = 0; h < hidden; ++h) {
+      const float v = refj[static_cast<std::size_t>(t) * hidden + h];
+      Expect(std::isfinite(v), "leg J reference is finite");
+      peak = std::max(peak, std::fabs(v));
+    }
+    Expect(peak > 0.0F, "leg J reference is not zero");
+  }
+  for (const int rows : {9, 12, 13, 16, 17, 23, 24, 31, kJR}) {
+    HIP_REQUIRE(hipMemset(d_all_outj.p, 0x7f, xj.size() * sizeof(float)));
+    Expect(superroc_fp4_expert_ffn_dev_batch_all(
+               qtype, d_gate.p, d_up.p, d_down.p, d_shgate.p, d_shup.p,
+               d_shdown.p, d_xj.f32(), d_idj.i32(), d_wj.f32(), d_sigj.f32(),
+               rows, n_used, n_expert, hidden, ff, ff_s, 0.0F, d_all_outj.f32(),
+               nullptr) == SUPERROC_FP4_OK,
+           "leg J batch all");
+    HIP_REQUIRE(hipDeviceSynchronize());
+    Expect(superroc_fp4_moe_dev_check() == SUPERROC_FP4_OK, "leg J status");
+    std::vector<float> allj(xj.size());
+    Fetch(allj, d_all_outj);
+    for (int t = 0; t < rows; ++t) {
+      const std::size_t o = static_cast<std::size_t>(t) * hidden;
+      int bad = -1;
+      for (int h = 0; h < hidden; ++h) {
+        if (std::memcmp(refj.data() + o + h, allj.data() + o + h,
+                        sizeof(float)) != 0) {
+          bad = h;
+          break;
+        }
+      }
+      if (bad >= 0) {
+        std::cerr << "moebatch leg J rows=" << rows << " row=" << t
+                  << " first_diff=" << bad
+                  << " ref=" << refj[o + static_cast<std::size_t>(bad)]
+                  << " all=" << allj[o + static_cast<std::size_t>(bad)] << "\n";
+      }
+      Expect(bad < 0, "leg J bit-identical");
+    }
+    std::cout << "moebatch leg J OK rows=" << rows << "\n";
+  }
 
   std::cout << "KAT_FFN PASS\n";
   return 0;

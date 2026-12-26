@@ -69,6 +69,18 @@ void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
     case GgmlType::kIQ4_NL:
       superroc::quant::DequantizeIQ4_NL(src, out, k);
       break;
+    case GgmlType::kIQ4_XS:
+      superroc::quant::DequantizeIQ4_XS(src, out, k);
+      break;
+    case GgmlType::kQ4_0:
+      superroc::quant::DequantizeQ4_0(src, out, k);
+      break;
+    case GgmlType::kQ4_1:
+      superroc::quant::DequantizeQ4_1(src, out, k);
+      break;
+    case GgmlType::kQ5_0:
+      superroc::quant::DequantizeQ5_0(src, out, k);
+      break;
     case GgmlType::kQ4_K:
       superroc::quant::DequantizeQ4_K(src, out, k);
       break;

@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include "src/models/nemochonk/kernels/rocm/moe_prefill.hpp"
 
 #include <hip/hip_fp16.h>
@@ -60,7 +61,7 @@ using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
 __device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b,
                                             int32x8_t c) {
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, true);
+  return SR_WMMA_I8(true, a, true, b, c, true);
 }
 
 __device__ __forceinline__ float Sigmoid(float x) {
@@ -252,7 +253,7 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f WmmaF16(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 /// Rounds gate_inp [512][3072] f32 to f16 once per gate at load time
@@ -519,7 +520,8 @@ __device__ __forceinline__ void ExactRouterDotQuad(const float* scs,
 __launch_bounds__(256) __global__ void MoeTopkRecheckKernel(
     const float* __restrict__ logits, const float* __restrict__ sc,
     const std::uint16_t* __restrict__ gate_f16, const float* __restrict__ bias,
-    std::int32_t* __restrict__ ids, float* __restrict__ weights) {
+    std::int32_t* __restrict__ ids, float* __restrict__ weights,
+    float floor) {
   __shared__ float prob[kMoeExperts];
   __shared__ float score[kMoeExperts];
   __shared__ std::uint8_t used[kMoeExperts];
@@ -748,12 +750,16 @@ __launch_bounds__(256) __global__ void MoeTopkRecheckKernel(
         sum += sel_prob[k];
       }
       const float norm = sum > 0.0f ? kMoeWeightsScale / sum : 0.0f;
+      // A slot below floor * sum counts as nothing: weight 0, the id stays
+      // (prompts sort by id, so every pair still sorts into its expert).
+      const float limit = floor * sum;
       std::int32_t* out_ids = ids + t * kMoeTopK;
       float* out_w = weights + t * kMoeTopK;
 #pragma unroll
       for (int k = 0; k < static_cast<int>(kMoeTopK); ++k) {
         out_ids[k] = sel_id[k];
-        out_w[k] = sel_prob[k] * norm;
+        out_w[k] =
+            MoeFloorKept(sel_prob[k], limit) ? sel_prob[k] * norm : 0.0f;
       }
     }
     return;
@@ -846,13 +852,15 @@ __launch_bounds__(256) __global__ void MoeTopkRecheckKernel(
       sum += prob[static_cast<std::uint32_t>(s_ids[k])];
     }
     const float norm = sum > 0.0f ? kMoeWeightsScale / sum : 0.0f;
+    // As above, with the id staying: the sort below reads every id.
+    const float limit = floor * sum;
     std::int32_t* out_ids = ids + t * kMoeTopK;
     float* out_w = weights + t * kMoeTopK;
 #pragma unroll
     for (int k = 0; k < static_cast<int>(kMoeTopK); ++k) {
       const std::uint32_t e = static_cast<std::uint32_t>(s_ids[k]);
       out_ids[k] = static_cast<std::int32_t>(e);
-      out_w[k] = prob[e] * norm;
+      out_w[k] = MoeFloorKept(prob[e], limit) ? prob[e] * norm : 0.0f;
     }
   }
 }
@@ -1108,6 +1116,76 @@ __global__ void MoeQuantZKernel(const float* __restrict__ z,
   }
 }
 
+struct RowCodes {
+  uint4 codes;
+  float scale;
+};
+
+/// Sixteen of a pair's 32 up outputs (the lane beside holds the others): the
+/// clamped squared relu, then int8 codes with one scale for all 32.
+__device__ __forceinline__ RowCodes UpCodes(float4 v0, float4 v1, float4 v2,
+                                            float4 v3) {
+  const float a0 = ClampedSquaredRelu(v0.x);
+  const float a1 = ClampedSquaredRelu(v0.y);
+  const float a2 = ClampedSquaredRelu(v0.z);
+  const float a3 = ClampedSquaredRelu(v0.w);
+  const float a4 = ClampedSquaredRelu(v1.x);
+  const float a5 = ClampedSquaredRelu(v1.y);
+  const float a6 = ClampedSquaredRelu(v1.z);
+  const float a7 = ClampedSquaredRelu(v1.w);
+  const float a8 = ClampedSquaredRelu(v2.x);
+  const float a9 = ClampedSquaredRelu(v2.y);
+  const float a10 = ClampedSquaredRelu(v2.z);
+  const float a11 = ClampedSquaredRelu(v2.w);
+  const float a12 = ClampedSquaredRelu(v3.x);
+  const float a13 = ClampedSquaredRelu(v3.y);
+  const float a14 = ClampedSquaredRelu(v3.z);
+  const float a15 = ClampedSquaredRelu(v3.w);
+  float amax = fmaxf(fmaxf(fmaxf(a0, a1), fmaxf(a2, a3)),
+                     fmaxf(fmaxf(a4, a5), fmaxf(a6, a7)));
+  amax = fmaxf(amax, fmaxf(fmaxf(fmaxf(a8, a9), fmaxf(a10, a11)),
+                           fmaxf(fmaxf(a12, a13), fmaxf(a14, a15))));
+  // The pair's 32 values are split over lanes 2p and 2p+1.
+  amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+  const float d = amax / 127.0f;
+  const float id = d != 0.0f ? 1.0f / d : 0.0f;
+  const uint4 codes = make_uint4(
+      PackInt8x4(a0 * id, a1 * id, a2 * id, a3 * id),
+      PackInt8x4(a4 * id, a5 * id, a6 * id, a7 * id),
+      PackInt8x4(a8 * id, a9 * id, a10 * id, a11 * id),
+      PackInt8x4(a12 * id, a13 * id, a14 * id, a15 * id));
+  return {codes, d};
+}
+
+/// The same for the down outputs, whose codes are signed.
+__device__ __forceinline__ RowCodes DownCodes(float4 v0, float4 v1, float4 v2,
+                                              float4 v3) {
+  // Down output is stored as int8 with one f16 scale per 32-row
+  // block: the pair's 768-row vector is contiguous, then its 24
+  // scales; combine reads half the bytes of f16 output. The two lanes
+  // of pair tl hold rows 0..15 and 16..31 of the block.
+  float amax = fmaxf(
+      fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)),
+            fmaxf(fabsf(v0.z), fabsf(v0.w))),
+      fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)),
+            fmaxf(fabsf(v1.z), fabsf(v1.w))));
+  amax = fmaxf(
+      amax,
+      fmaxf(fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)),
+                  fmaxf(fabsf(v2.z), fabsf(v2.w))),
+            fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)),
+                  fmaxf(fabsf(v3.z), fabsf(v3.w)))));
+  amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+  const float d = amax / 127.0f;
+  const float id = d != 0.0f ? 1.0f / d : 0.0f;
+  const uint4 codes = make_uint4(
+      PackInt8x4(v0.x * id, v0.y * id, v0.z * id, v0.w * id),
+      PackInt8x4(v1.x * id, v1.y * id, v1.z * id, v1.w * id),
+      PackInt8x4(v2.x * id, v2.y * id, v2.z * id, v2.w * id),
+      PackInt8x4(v3.x * id, v3.y * id, v3.z * id, v3.w * id));
+  return {codes, d};
+}
+
 // ---------------------------------------------------------------------------
 // Grouped W8A8 WMMA GEMM
 // ---------------------------------------------------------------------------
@@ -1167,6 +1245,13 @@ __launch_bounds__(256) __global__ void MoeGroupGemmKernel(
   constexpr int kSubsets = kWaves / kRowPairs;
   static_assert(kTokTiles % kSubsets == 0, "subtiles divide the wave subsets");
   constexpr int kSubPerWave = kTokTiles / kSubsets;
+  // How dead subtiles are skipped. LLVM 23 merges all 64 accumulator registers
+  // after every skip that it takes for divergent (304 register moves a stage,
+  // over 192 registers: one block per compute unit instead of two). A count
+  // that is the same in every lane and leaving the loop at the first dead
+  // subtile cure both. LLVM 22 makes neither mistake and its down product is 1
+  // to 5 % slower in that form.
+  constexpr bool kUniformSkips = __clang_major__ >= 23;
   static_assert(kSubPerWave >= 1, "at least one subtile per wave");
 
   static_assert(BK == 2, "two K blocks per stage");
@@ -1235,6 +1320,10 @@ __launch_bounds__(256) __global__ void MoeGroupGemmKernel(
     uint4 rb3;
     uint4 rraw0;
     uint4 rraw1;
+    // Values for every lane, live or not: LLVM 23 keeps the unset lanes of a
+    // conditional fetch in scratch memory and writes them there every stage.
+    if constexpr (kUniformSkips)
+      rb0 = rb1 = rb2 = rb3 = rraw0 = rraw1 = make_uint4(0u, 0u, 0u, 0u);
     float rscale = 0.0f;
     const int b_tile = wave_id;  // one wave per 16-pair subtile
 
@@ -1402,6 +1491,23 @@ __launch_bounds__(256) __global__ void MoeGroupGemmKernel(
       }
     };
 
+    // The live subtiles of this wave are the first ones of its subset.
+    int live_subtiles = 0;
+    if constexpr (kUniformSkips) {
+      const int wave_pairs = n_e - local_group * kPairsPerGroup -
+                             wave_sub_base * static_cast<int>(kActTileTokens);
+      live_subtiles = __builtin_amdgcn_readfirstlane(
+          (max(wave_pairs, 0) + static_cast<int>(kActTileTokens) - 1) /
+          static_cast<int>(kActTileTokens));
+    }
+    const auto dead = [&](int j) {
+      if constexpr (kUniformSkips)
+        return j >= live_subtiles;
+      return local_group * kPairsPerGroup +
+                 (wave_sub_base + j) * static_cast<int>(kActTileTokens) >=
+             static_cast<int>(n_e);
+    };
+
     fetch_stage(0);
     for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
       commit_stage();
@@ -1412,10 +1518,8 @@ __launch_bounds__(256) __global__ void MoeGroupGemmKernel(
 
       // Subtiles past the expert's live pairs have no work: skip their
       // operand loads and WMMAs (the loop's block barriers stay outside).
-      if (local_group * kPairsPerGroup +
-              wave_sub_base * static_cast<int>(kActTileTokens) <
-          static_cast<int>(n_e)) {
-  #pragma unroll
+      if (!dead(0)) {
+#pragma unroll
         for (int kb = 0; kb < BK; ++kb) {
           const int row0 = wave_rowpair * 32 + sub_lane;
           const int row1 = row0 + 16;
@@ -1437,9 +1541,9 @@ __launch_bounds__(256) __global__ void MoeGroupGemmKernel(
   #pragma unroll
           for (int j = 0; j < kSubPerWave; ++j) {
             const int ts = wave_sub_base + j;
-            if (local_group * kPairsPerGroup +
-                    ts * static_cast<int>(kActTileTokens) >=
-                static_cast<int>(n_e)) {
+            if (dead(j)) {
+              if constexpr (kUniformSkips)
+                break;
               continue;
             }
             const int rowb = ts * 16 + sub_lane;
@@ -1516,35 +1620,7 @@ __launch_bounds__(256) __global__ void MoeGroupGemmKernel(
                       (m / 32) +
                   kb) *
                      kActTileBytes;
-        const float a0 = ClampedSquaredRelu(v0.x);
-        const float a1 = ClampedSquaredRelu(v0.y);
-        const float a2 = ClampedSquaredRelu(v0.z);
-        const float a3 = ClampedSquaredRelu(v0.w);
-        const float a4 = ClampedSquaredRelu(v1.x);
-        const float a5 = ClampedSquaredRelu(v1.y);
-        const float a6 = ClampedSquaredRelu(v1.z);
-        const float a7 = ClampedSquaredRelu(v1.w);
-        const float a8 = ClampedSquaredRelu(v2.x);
-        const float a9 = ClampedSquaredRelu(v2.y);
-        const float a10 = ClampedSquaredRelu(v2.z);
-        const float a11 = ClampedSquaredRelu(v2.w);
-        const float a12 = ClampedSquaredRelu(v3.x);
-        const float a13 = ClampedSquaredRelu(v3.y);
-        const float a14 = ClampedSquaredRelu(v3.z);
-        const float a15 = ClampedSquaredRelu(v3.w);
-        float amax = fmaxf(fmaxf(fmaxf(a0, a1), fmaxf(a2, a3)),
-                           fmaxf(fmaxf(a4, a5), fmaxf(a6, a7)));
-        amax = fmaxf(amax, fmaxf(fmaxf(fmaxf(a8, a9), fmaxf(a10, a11)),
-                                 fmaxf(fmaxf(a12, a13), fmaxf(a14, a15))));
-        // The pair's 32 values are split over lanes 2p and 2p+1.
-        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
-        const float d = amax / 127.0f;
-        const float id = d != 0.0f ? 1.0f / d : 0.0f;
-        const uint4 codes = make_uint4(
-            PackInt8x4(a0 * id, a1 * id, a2 * id, a3 * id),
-            PackInt8x4(a4 * id, a5 * id, a6 * id, a7 * id),
-            PackInt8x4(a8 * id, a9 * id, a10 * id, a11 * id),
-            PackInt8x4(a12 * id, a13 * id, a14 * id, a15 * id));
+        const auto [codes, d] = UpCodes(v0, v1, v2, v3);
         // Codes 0..15 (even lane) and 16..31 (odd lane) of pair p at
         // p * 16 and 256 + p * 16; the scale at 512 + p * 4. Dead pairs are
         // never stored; the down GEMM stages exact zeros for them.
@@ -1563,29 +1639,7 @@ __launch_bounds__(256) __global__ void MoeGroupGemmKernel(
         const std::size_t pair_pos = static_cast<std::size_t>(
             off[expert] + local_group * kPairsPerGroup +
             ts * static_cast<int>(kActTileTokens) + tl);
-        // Down output is stored as int8 with one f16 scale per 32-row
-        // block: the pair's 768-row vector is contiguous, then its 24
-        // scales; combine reads half the bytes of f16 output. The two lanes
-        // of pair tl hold rows 0..15 and 16..31 of the block.
-        float amax = fmaxf(
-            fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)),
-                  fmaxf(fabsf(v0.z), fabsf(v0.w))),
-            fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)),
-                  fmaxf(fabsf(v1.z), fabsf(v1.w))));
-        amax = fmaxf(
-            amax,
-            fmaxf(fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)),
-                        fmaxf(fabsf(v2.z), fabsf(v2.w))),
-                  fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)),
-                        fmaxf(fabsf(v3.z), fabsf(v3.w)))));
-        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
-        const float d = amax / 127.0f;
-        const float id = d != 0.0f ? 1.0f / d : 0.0f;
-        const uint4 codes = make_uint4(
-            PackInt8x4(v0.x * id, v0.y * id, v0.z * id, v0.w * id),
-            PackInt8x4(v1.x * id, v1.y * id, v1.z * id, v1.w * id),
-            PackInt8x4(v2.x * id, v2.y * id, v2.z * id, v2.w * id),
-            PackInt8x4(v3.x * id, v3.y * id, v3.z * id, v3.w * id));
+        const auto [codes, d] = DownCodes(v0, v1, v2, v3);
         std::uint8_t* pair_row = y + pair_pos * kDownPairBytes;
         *reinterpret_cast<uint4*>(pair_row + r0 +
                                   static_cast<std::size_t>(row_half)) = codes;
@@ -1600,6 +1654,322 @@ __launch_bounds__(256) __global__ void MoeGroupGemmKernel(
     // The epilogue reused LDS as scratch: barrier before the next row
     // block re-stages its operands.
     __syncthreads();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Expert products with the weights in registers
+// ---------------------------------------------------------------------------
+
+constexpr int kRowsBlock = 256;  // weight rows a work group: 8 waves of 32
+constexpr int kRowsChunk = 64;   // K values a stage: two weight blocks
+// Eight halves of padding move each activation row four LDS banks on.
+constexpr int kRowsStride = kRowsChunk + 8;
+constexpr int kRowsBuffer = kPairsPerGroup * kRowsStride;
+// Fully routed prompt rows from which the forms with the weights in registers
+// are faster:
+// with fewer pairs an expert its weights are what a launch waits for, and the
+// other form reads those better.
+constexpr std::uint32_t kRowsUpFrom = 1536;
+constexpr std::uint32_t kRowsDownFrom = 3072;
+constexpr int kRowsFragments = kSubtilesPerGroup;
+// Exponents whose sixteen code values are all normal halves, or all zero.
+constexpr unsigned kRowsNormalFrom = 114;
+constexpr unsigned kRowsNormalTo = 139;
+constexpr unsigned kRowsZeroBelow = 104;
+
+using v16h_lds = v16h __attribute__((aligned(16)));
+// Plain vectors: the compiler keeps copies of uint4 in scratch memory here.
+using words4 = std::uint32_t __attribute__((ext_vector_type(4)));
+
+/// High bytes of the halves {0, 1, 2, 3} and {4, 6, 8, 12} times the block's
+/// scale (their low bytes are zero).
+struct ScaledCodes {
+  std::uint32_t low, high;
+};
+
+__device__ __forceinline__ bool PlainScale(std::uint32_t exponent) {
+  return exponent - kRowsNormalFrom <= kRowsNormalTo - kRowsNormalFrom ||
+         exponent < kRowsZeroBelow;
+}
+
+__device__ __forceinline__ ScaledCodes ScaleCodes(std::uint32_t exponent) {
+  std::uint32_t add = (exponent - kRowsNormalFrom) << 2;
+  add |= add << 8;
+  add |= add << 16;
+  const bool zero = exponent < kRowsZeroBelow;
+  return {zero ? 0U : 0x0A080400U + (add & 0xFFFFFF00U),
+          zero ? 0U : 0x12100E0CU + add};
+}
+
+/// A block's first (Upper = false) or last sixteen weights as halves.
+template <bool Upper>
+__device__ __forceinline__ v16h DecodeScaled(uint4 codes, ScaledCodes table) {
+  union {
+    std::uint32_t w[8];
+    v16h h;
+  } out;
+  const std::uint32_t in[4] = {codes.x, codes.y, codes.z, codes.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::uint32_t index = (Upper ? in[i] >> 4 : in[i]) & 0x07070707U;
+    const std::uint32_t sign = Upper ? in[i] : in[i] << 4;
+    const std::uint32_t bytes =
+        (sign & 0x80808080U) |
+        __builtin_amdgcn_perm(table.high, table.low, index);
+    out.w[2 * i] = __builtin_amdgcn_perm(bytes, bytes, 0x010C000CU);
+    out.w[2 * i + 1] = __builtin_amdgcn_perm(bytes, bytes, 0x030C020CU);
+  }
+  return out.h;
+}
+
+/// The same by multiplication, for scales that make subnormal halves: a WMMA
+/// rounds those otherwise than equal normal numbers, so they are not rescaled.
+template <bool Upper>
+__device__ __forceinline__ v16h DecodeProducts(uint4 codes,
+                                               std::uint32_t exponent) {
+  const __half2 hs = __float2half2_rn(
+      E8m0ToFloat(static_cast<std::uint8_t>(exponent)) * 0.5f);
+  const std::uint32_t in[4] = {codes.x, codes.y, codes.z, codes.w};
+  union {
+    uint2 w[4];
+    v16h h;
+  } out;
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    out.w[i] =
+        ScalePair(E2m1NibblesToHalf2(Upper ? in[i] >> 4 : in[i]), hs);
+  return out.h;
+}
+
+/// Every lane's value of the lane sixteen further.
+__device__ __forceinline__ v16h OtherHalf(v16h v) {
+  union {
+    v16h h;
+    std::uint32_t w[8];
+  } u;
+  u.h = v;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wuninitialized"
+    std::uint32_t unset;  // every lane is written
+    u.w[i] = __builtin_amdgcn_permlanex16(unset, u.w[i], 0x76543210U,
+                                          0xFEDCBA98U, false, false);
+#pragma clang diagnostic pop
+  }
+  return u.h;
+}
+
+/// The product of MoeGroupGemmKernel, value for value, with another division
+/// of labour. A WMMA computes the even token rows in lanes 0 to 15 and the odd
+/// ones in lanes 16 to 31, each half from its own copy of the weights. Here
+/// the halves hold different weight rows: a lane decodes one row, straight
+/// from memory into registers, and after an exchange between the halves the
+/// same decoded weights and the same activation load serve a second WMMA. All
+/// eight waves have work however few pairs an expert has; only the
+/// activations go through LDS, two stages of 64 values in turn.
+template <bool Up>
+__global__ __launch_bounds__(kRowsBlock)
+    __attribute__((amdgpu_waves_per_eu(6))) void
+    MoeRowsKernel(const std::uint8_t* __restrict__ w,
+                  const std::uint8_t* __restrict__ x,
+                  std::uint8_t* __restrict__ y,
+                  const std::int32_t* __restrict__ tiles,
+                  const std::int32_t* __restrict__ off,
+                  const std::int32_t* __restrict__ counts) {
+  constexpr int kBlocks =
+      static_cast<int>(Up ? kMoeLatent : kMoeExpertHidden) / 32;
+  constexpr int kOut = static_cast<int>(Up ? kMoeExpertHidden : kMoeLatent);
+  constexpr int kChunks = kBlocks / 2;
+  constexpr int kRowBytes = kBlocks * static_cast<int>(kMxfp4BlockBytes);
+  constexpr int kTileBytes =
+      Up ? kActF16TileBytes : static_cast<int>(kActTileBytes);
+  __shared__ __attribute__((aligned(16))) _Float16
+      lds[2][kRowsBuffer];
+
+  const auto uniform = [](int v) {
+    return __builtin_amdgcn_readfirstlane(v);
+  };
+  const int group = static_cast<int>(blockIdx.y);
+  if (group >= tiles[kMoeExperts])
+    return;
+  const int expert = uniform(GroupExpert(tiles, group));
+  const int first_pair = (group - uniform(tiles[expert])) * kPairsPerGroup;
+  const int pairs = uniform(min(counts[expert] - first_pair, kPairsPerGroup));
+  const int fragments = (pairs + 15) / 16;
+  const int row0 = static_cast<int>(blockIdx.x) * kRowsBlock;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = uniform(tid >> 5);
+  const int lane = tid & 31, in16 = lane & 15, half = lane >> 4;
+
+  // Weights: one row a lane, a block's scale byte before its sixteen code
+  // bytes, fetched one stage ahead.
+  const std::uint8_t* const w0 =
+      w + (static_cast<std::size_t>(expert) * kOut + row0) * kRowBytes;
+  const std::uint32_t row_at = static_cast<std::uint32_t>(tid) * kRowBytes;
+  uint4 codes[2];
+  std::uint32_t exponent[2];
+  const auto load_weights = [&](int chunk, int b) {
+    const std::uint8_t* from =
+        w0 + static_cast<std::size_t>(2 * chunk + b) * kMxfp4BlockBytes;
+    exponent[b] = from[row_at];
+    __builtin_memcpy(&codes[b], from + 1 + row_at, 16);
+  };
+
+  // Activations: a stage is 2 * fragments tiles of 16 pairs by 32 values; a
+  // wave brings one or two of them.
+  const std::uint8_t* const x0 =
+      x + static_cast<std::size_t>(kSubtilesPerGroup) * group * kBlocks *
+              kTileBytes;
+  words4 act[2] = {}, act_high[2] = {};
+  float act_scale[2] = {};
+  const auto load_tile = [&](int p, int chunk) {
+    const int t = wave + 8 * p;
+    if (t >= 2 * fragments)
+      return;
+    const std::uint8_t* tile =
+        x0 + static_cast<std::size_t>((t / 2) * kBlocks + 2 * chunk + t % 2) *
+                 kTileBytes;
+    if constexpr (Up) {
+      const auto* from = reinterpret_cast<const words4*>(
+          tile + static_cast<std::uint32_t>(in16 * 64 + half * 32));
+      act[p] = from[0];
+      act_high[p] = from[1];
+    } else {
+      act[p] = *reinterpret_cast<const words4*>(
+          tile + static_cast<std::uint32_t>(half * 256 + in16 * 16));
+      act_scale[p] = *reinterpret_cast<const float*>(
+          tile + kActScaleOffset + static_cast<std::uint32_t>(in16 * 4));
+    }
+  };
+  const auto store_tile = [&](int p, int buffer) {
+    const int t = wave + 8 * p;
+    if (t >= 2 * fragments)
+      return;
+    auto* to = reinterpret_cast<words4*>(
+        &lds[buffer][((t / 2) * 16 + in16) * kRowsStride + (t % 2) * 32 +
+                     half * 16]);
+    if constexpr (Up) {
+      to[0] = act[p];
+      to[1] = act_high[p];
+    } else {
+      const __half2 hs = __float2half2_rn(act_scale[p]);
+      const uint2 d0 = DecodeInt8x4<true>(act[p].x, hs);
+      const uint2 d1 = DecodeInt8x4<true>(act[p].y, hs);
+      const uint2 d2 = DecodeInt8x4<true>(act[p].z, hs);
+      const uint2 d3 = DecodeInt8x4<true>(act[p].w, hs);
+      to[0] = words4{d0.x, d0.y, d1.x, d1.y};
+      to[1] = words4{d2.x, d2.y, d3.x, d3.y};
+    }
+  };
+  const auto load_acts = [&](int chunk) {
+    load_tile(0, chunk);
+    load_tile(1, chunk);
+  };
+  const auto store_acts = [&](int buffer) {
+    store_tile(0, buffer);
+    store_tile(1, buffer);
+  };
+
+  // [0]: sums of the lane's own row, [1]: of the row sixteen lanes away; value
+  // e belongs to pair 2 e + half of the fragment.
+  v8f acc[kRowsFragments][2] = {};
+  const auto multiply = [&](int buffer, int at, v16h own) {
+#pragma unroll
+    for (int m = 0; m < kRowsFragments; ++m)
+      // Keeps a step's decoding and loads behind the products before it.
+      asm volatile("" : "+v"(acc[m][0]), "+v"(acc[m][1]));
+    const v16h other = OtherHalf(own);
+#pragma unroll
+    for (int m = 0; m < kRowsFragments; ++m) {
+      if (m >= fragments)
+        break;
+      const v16h a = *reinterpret_cast<const v16h_lds*>(
+          &lds[buffer][at + m * 16 * kRowsStride]);
+      acc[m][0] = WmmaF16(a, own, acc[m][0]);
+      acc[m][1] = WmmaF16(a, other, acc[m][1]);
+      // Both products stay here: LLVM 22 moves one of them behind the loop
+      // otherwise and keeps the pairs of every fragment in registers.
+      asm volatile("" : "+v"(acc[m][0]), "+v"(acc[m][1]));
+    }
+  };
+
+  load_acts(0);
+  load_weights(0, 0);
+  load_weights(0, 1);
+  store_acts(0);
+  __syncthreads();
+  for (int chunk = 0; chunk < kChunks; ++chunk) {
+    const bool more = chunk + 1 < kChunks;
+    if (more)
+      load_acts(chunk + 1);
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+      const uint4 q = codes[b];
+      const std::uint32_t scale = exponent[b];
+      if (more)
+        load_weights(chunk + 1, b);
+      // One branch for the wave: about one block in seventy has such a scale.
+      const bool plain = __builtin_amdgcn_ballot_w32(!PlainScale(scale)) == 0;
+      const ScaledCodes table = ScaleCodes(scale);
+      const int at = in16 * kRowsStride + b * 32;
+      multiply(chunk & 1, at, plain ? DecodeScaled<false>(q, table)
+                            : DecodeProducts<false>(q, scale));
+      multiply(chunk & 1, at + 16, plain ? DecodeScaled<true>(q, table)
+                                 : DecodeProducts<true>(q, scale));
+    }
+    if (more)
+      store_acts((chunk + 1) & 1);
+    __syncthreads();
+  }
+
+  // As in MoeGroupGemmKernel: each wave turns its 32 rows by 16 pairs through
+  // LDS so that two lanes hold a pair's 32 values.
+  constexpr int kTurn = 16 * 32;
+  static_assert(8 * kTurn * sizeof(float) <= sizeof(lds));
+  float* const turn = reinterpret_cast<float*>(&lds[0][0]) + wave * kTurn;
+  const int out_block = (row0 + wave * 32) / 32;
+#pragma unroll
+  for (int m = 0; m < kRowsFragments; ++m) {
+    if (m >= fragments)
+      break;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      turn[(2 * e + half) * 32 + lane] = acc[m][0][e];
+      turn[(2 * e + half) * 32 + (lane ^ 16)] = acc[m][1][e];
+    }
+    __builtin_amdgcn_wave_barrier();
+    const int pair = lane >> 1, upper = lane & 1;
+    const auto* v =
+        reinterpret_cast<const float4*>(turn + pair * 32 + upper * 16);
+    const float4 v0 = v[0], v1 = v[1], v2 = v[2], v3 = v[3];
+    const RowCodes out =
+        Up ? UpCodes(v0, v1, v2, v3) : DownCodes(v0, v1, v2, v3);
+    if (m * 16 + pair < pairs) {
+      if constexpr (Up) {
+        std::uint8_t* tile =
+            y + (static_cast<std::size_t>(kSubtilesPerGroup * group + m) *
+                     (kOut / 32) +
+                 out_block) *
+                    kActTileBytes;
+        *reinterpret_cast<uint4*>(tile + upper * 256 + pair * 16) = out.codes;
+        if (upper == 0)
+          *reinterpret_cast<float*>(tile + kActScaleOffset + pair * 4) =
+              out.scale;
+      } else {
+        std::uint8_t* row = y + static_cast<std::size_t>(off[expert] +
+                                                         first_pair + m * 16 +
+                                                         pair) *
+                                    kDownPairBytes;
+        *reinterpret_cast<uint4*>(row + out_block * 32 + upper * 16) =
+            out.codes;
+        if (upper == 0)
+          *reinterpret_cast<__half*>(row + kMoeLatent + out_block * 2) =
+              __float2half_rn(out.scale);
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
   }
 }
 
@@ -1720,7 +2090,7 @@ MoePrefillWork MoePrefillMakeWork(void* buffer, std::uint32_t tokens) {
 bool MoePrefillRouter(const float* sc, const std::uint16_t* gate_f16,
                       const float* bias, float* logits, std::int32_t* ids,
                       float* weights, std::uint32_t tokens,
-                      hipStream_t stream) {
+                      hipStream_t stream, float floor) {
   if (sc == nullptr || gate_f16 == nullptr || bias == nullptr ||
       logits == nullptr || ids == nullptr || weights == nullptr) {
     return false;
@@ -1732,7 +2102,7 @@ bool MoePrefillRouter(const float* sc, const std::uint16_t* gate_f16,
     return false;
   }
   return MoePrefillTopk(sc, gate_f16, bias, logits, ids, weights, tokens,
-                        stream);
+                        stream, floor);
 }
 
 bool MoePrefillRouterGemm(const float* sc, const std::uint16_t* gate_f16,
@@ -1755,7 +2125,7 @@ bool MoePrefillRouterGemm(const float* sc, const std::uint16_t* gate_f16,
 bool MoePrefillTopk(const float* sc, const std::uint16_t* gate_f16,
                     const float* bias, const float* logits,
                     std::int32_t* ids, float* weights, std::uint32_t tokens,
-                    hipStream_t stream) {
+                    hipStream_t stream, float floor) {
   if (sc == nullptr || gate_f16 == nullptr || bias == nullptr ||
       logits == nullptr || ids == nullptr || weights == nullptr) {
     return false;
@@ -1763,8 +2133,9 @@ bool MoePrefillTopk(const float* sc, const std::uint16_t* gate_f16,
   if (tokens == 0) {
     return true;
   }
+  floor = MoeClampFloor(floor);
   hipLaunchKernelGGL(MoeTopkRecheckKernel, dim3(tokens), dim3(kThreads), 0,
-                     stream, logits, sc, gate_f16, bias, ids, weights);
+                     stream, logits, sc, gate_f16, bias, ids, weights, floor);
   return Launched(hipGetLastError());
 }
 
@@ -1895,7 +2266,8 @@ bool PackExpertPanels(const void* src, void* dst, unsigned rows, unsigned cols,
 }
 
 bool MoePrefillExpertsUp(const void* up_exps, const MoePrefillWork& work,
-                         std::uint32_t tokens, hipStream_t stream, bool panel) {
+                         std::uint32_t tokens, hipStream_t stream, bool panel,
+                         bool rows) {
   if (up_exps == nullptr || work.qz == nullptr || work.qh == nullptr ||
       work.tiles == nullptr || work.off == nullptr || work.counts == nullptr) {
     return false;
@@ -1909,8 +2281,14 @@ bool MoePrefillExpertsUp(const void* up_exps, const MoePrefillWork& work,
                     kMoeLatent % kRowsPerBlock == 0,
                 "full row blocks");
   const dim3 grid(kMoeExpertHidden / kRowsPerBlock,
-                  static_cast<std::uint32_t>(pairs / kMoePrefillPairTile +
-                                             kMoeExperts));
+                  MoePrefillGridY(pairs));
+  if (rows && !panel) {
+    const dim3 whole(kMoeExpertHidden / kRowsBlock, grid.y);
+    MoeRowsKernel<true><<<whole, kRowsBlock, 0, stream>>>(
+        static_cast<const std::uint8_t*>(up_exps), work.qz, work.qh, work.tiles,
+        work.off, work.counts);
+    return Launched(hipGetLastError());
+  }
   if (panel) {
     hipLaunchKernelGGL((MoeGroupGemmKernel<128, 128, 2, 1, true, true>), grid,
                        dim3(kThreads), 0, stream,
@@ -1928,7 +2306,8 @@ bool MoePrefillExpertsUp(const void* up_exps, const MoePrefillWork& work,
 }
 
 bool MoePrefillExpertsDown(const void* down_exps, const MoePrefillWork& work,
-                           std::uint32_t tokens, hipStream_t stream, bool panel) {
+                           std::uint32_t tokens, hipStream_t stream, bool panel,
+                           bool rows) {
   if (down_exps == nullptr || work.qh == nullptr ||
       work.down_out == nullptr || work.tiles == nullptr ||
       work.off == nullptr || work.counts == nullptr) {
@@ -1940,8 +2319,15 @@ bool MoePrefillExpertsDown(const void* down_exps, const MoePrefillWork& work,
   const std::size_t pairs = static_cast<std::size_t>(tokens) * kMoeTopK;
   constexpr std::uint32_t kRowsPerBlock = kMoePrefillRowTile;
   const dim3 grid(kMoeLatent / kRowsPerBlock,
-                  static_cast<std::uint32_t>(pairs / kMoePrefillPairTile +
-                                             kMoeExperts));
+                  MoePrefillGridY(pairs));
+  if (rows && !panel) {
+    const dim3 whole(kMoeLatent / kRowsBlock, grid.y);
+    MoeRowsKernel<false><<<whole, kRowsBlock, 0, stream>>>(
+        static_cast<const std::uint8_t*>(down_exps), work.qh,
+        reinterpret_cast<std::uint8_t*>(work.down_out), work.tiles, work.off,
+        work.counts);
+    return Launched(hipGetLastError());
+  }
   static const bool packed = [] {
     const char* e = std::getenv("SUPERROC_NEMO_PACKED_ACT");
     return e && e[0] == '1' && !e[1];
@@ -1988,17 +2374,30 @@ bool MoePrefillCombine(const MoePrefillWork& work, const float* routed_norm,
   return Launched(hipGetLastError());
 }
 
+std::uint32_t MoePrefillSkipFrom(const char* text) {
+  if (text == nullptr)
+    return 4096;
+  char* end = nullptr;
+  const unsigned long from = std::strtoul(text, &end, 10);
+  return end != text && *end == '\0' && from >= 512 && from <= 65536
+             ? static_cast<std::uint32_t>(from)
+             : 4096;
+}
+
 bool MoePrefill(const float* sc, const std::uint16_t* gate_f16,
                 const float* bias, const float* z, const void* up_exps,
                 const void* down_exps, const float* routed_norm, float* out,
                 std::uint32_t tokens, float eps, void* work,
-                std::size_t work_bytes, hipStream_t stream, bool panel) {
+                std::size_t work_bytes, hipStream_t stream, bool panel,
+                bool scored, float floor) {
   if (work == nullptr || work_bytes < MoePrefillWorkBytes(tokens)) {
     return false;
   }
   const MoePrefillWork w = MoePrefillMakeWork(work, tokens);
-  if (!MoePrefillRouter(sc, gate_f16, bias, w.logits, w.ids, w.weights,
-                        tokens, stream)) {
+  if (!(scored ? MoePrefillTopk(sc, gate_f16, bias, w.logits, w.ids, w.weights,
+                                tokens, stream, floor)
+               : MoePrefillRouter(sc, gate_f16, bias, w.logits, w.ids,
+                                  w.weights, tokens, stream, floor))) {
     return false;
   }
   static const unsigned mass = [] {
@@ -2006,8 +2405,15 @@ bool MoePrefill(const float* sc, const std::uint16_t* gate_f16,
     return v && v[0] >= '1' && v[0] <= '8' && !v[1] ?
         static_cast<unsigned>(v[0] - '0') : 0u;
   }();
+  // Counted as fully routed rows: the bound below leaves a row at least half of
+  // its routes.
+  std::uint32_t routed = tokens;
+  // Passes of fewer rows route in full; a recipe may set another bound.
+  static const std::uint32_t mass_from =
+      MoePrefillSkipFrom(std::getenv("SUPERROC_NEMO_PREFILL_MASS_FROM"));
   // Keep the last 256 tokens of every large prefill call fully routed.
-  if (mass && tokens >= 4096) {
+  if (mass && tokens >= mass_from) {
+    routed = tokens / 2;
     constexpr unsigned waves = kThreads / kLanes;
     const unsigned eligible = tokens - 256;
     hipLaunchKernelGGL(MoeBoundMassKernel, dim3((eligible + waves - 1) / waves),
@@ -2021,10 +2427,12 @@ bool MoePrefill(const float* sc, const std::uint16_t* gate_f16,
   if (!MoePrefillQuant(z, w, tokens, stream)) {
     return false;
   }
-  if (!MoePrefillExpertsUp(up_exps, w, tokens, stream, panel)) {
+  if (!MoePrefillExpertsUp(up_exps, w, tokens, stream, panel,
+                           !panel && routed >= kRowsUpFrom)) {
     return false;
   }
-  if (!MoePrefillExpertsDown(down_exps, w, tokens, stream, panel)) {
+  if (!MoePrefillExpertsDown(down_exps, w, tokens, stream, panel,
+                             !panel && routed >= kRowsDownFrom)) {
     return false;
   }
   return MoePrefillCombine(w, routed_norm, out, tokens, eps, stream);

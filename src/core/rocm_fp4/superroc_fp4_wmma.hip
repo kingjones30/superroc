@@ -36,6 +36,7 @@
 //   * dense: <128, 64, 2, 4, 1, 64> for the KDA/MLA-out/shared/dense
 //     projections.
 
+#include "src/core/amd/wmma.hpp"
 #include "superroc_fp4_wmma.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_moe_group.hpp"
 
@@ -43,6 +44,7 @@
 #include <stdio.h>
 #include <cstdlib>
 #include "src/core/env.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 namespace superroc_fp4_ks {
 
 namespace ls3w {
@@ -75,10 +77,10 @@ __device__ __forceinline__ void fp4_sub16(int fast, const uint8_t * __restrict__
     uint32_t packed[4];
     __builtin_memcpy(packed, blk, 16);
 
-    constexpr uint32_t values0 = 0x03020100u;
-    constexpr uint32_t values1 = 0x0a080604u;
-    constexpr uint32_t values2 = 0xfdfeff00u;
-    constexpr uint32_t values3 = 0xf6f8fafcu;
+    const uint32_t values0 = SUPERROC_FP4_STEPS.code[0];
+    const uint32_t values1 = SUPERROC_FP4_STEPS.code[1];
+    const uint32_t values2 = SUPERROC_FP4_STEPS.code[2];
+    const uint32_t values3 = SUPERROC_FP4_STEPS.code[3];
 
     uint32_t w[4];
 #pragma unroll
@@ -114,7 +116,7 @@ __device__ __forceinline__ void q8_sub16(const uint8_t * __restrict__ row,
 }
 
 __device__ __forceinline__ int32x4_t wmma_w64(int32x4_t a, int32x4_t b, int32x4_t c) {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64(true, a, true, b, c, true);
+    return SR_WMMA_I8_64(true, a, true, b, c, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +172,10 @@ __global__ __launch_bounds__(256) void superroc_fp4_k_q8_quant(
 // ---------------------------------------------------------------------------
 // the GEMM kernel
 // ---------------------------------------------------------------------------
-template <int BM, int BN, int BK, int WM, int WN, int WaveSize>
+// FixedK x FixedN: a build for one weight matrix (Q4_0 slices, tight rows);
+// the sizes passed at launch are ignored.
+template <int BM, int BN, int BK, int WM, int WN, int WaveSize, int FixedK = 0,
+          int FixedN = 0>
 __global__ __launch_bounds__(WM * WN * WaveSize, 1) void superroc_fp4_k_wmma_grp(
         // weight format: 0 = type 100, 1 = FAST, 2 = Q8_0 (q8_sub16 path)
         int fast, const uint8_t * __restrict__ W, size_t row_bytes,
@@ -195,6 +200,13 @@ __global__ __launch_bounds__(WM * WN * WaveSize, 1) void superroc_fp4_k_wmma_grp
     constexpr int kPrefetch = (kFetchUnits + kThreads - 1) / kThreads;
     constexpr bool kPartialFetch = (kPrefetch * kThreads) != kFetchUnits;
 
+    if constexpr (FixedK != 0) {
+        static_assert(FixedK % (32 * BK) == 0 && FixedN % BM == 0);
+        fast = 0;
+        k = FixedK;
+        n = FixedN;
+        row_bytes = (FixedK / 32) * 18;
+    }
     const int num_kb = k / 32;
 
     // Device-sized launches pass hdr_dev (the 4 header words the 32k
@@ -800,9 +812,26 @@ extern "C" int superroc_fp4_wmma_gemm_grp64_dev(int qtype, const void * W, size_
     if (rb == 0) {
         return SUPERROC_FP4_ERR_TYPE;
     }
+    const int fast = qtype == SUPERROC_FP4_Q8_0 ? 2 : (qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0);
+    // The two expert matrices of Gemma 4 26B: 128 output rows per block and 64
+    // values of the summed axis at a time, which divide both sizes. The sums
+    // run in the same order as in the general form: same bits.
+    const auto fixed = [&](auto kernel) {
+        const dim3 blocks((unsigned) (n / 128), (unsigned) max_tiles);
+        hipLaunchKernelGGL(kernel, blocks, dim3(256), 0, nullptr,
+            fast, (const uint8_t *) W, rb,
+            expert_stride, grp_expert, grp_off, grp_cnt, grp_zp, grp_zb,
+            /*n_groups=*/0, hdr_dev, /*m=*/0, (const int8_t *) q8_x, y, y_scale, k, n);
+        return ls3w_chk("gemm_grp64_dev fixed");
+    };
+    if (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 && k == 2816 && n == 1408) {
+        return fixed(ls3w::superroc_fp4_k_wmma_grp<128, 64, 2, 4, 1, 64, 2816, 1408>);
+    }
+    if (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 && k == 704 && n == 2816) {
+        return fixed(ls3w::superroc_fp4_k_wmma_grp<128, 64, 2, 4, 1, 64, 704, 2816>);
+    }
     const int row_tiles = (n + 63) / 64;
     const dim3 grid((unsigned) row_tiles, (unsigned) max_tiles);
-    const int fast = qtype == SUPERROC_FP4_Q8_0 ? 2 : (qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ? 1 : 0);
     ls3w::superroc_fp4_k_wmma_grp<64, 64, 4, 4, 1, 64><<<grid, 256>>>(
         fast, (const uint8_t *) W, rb,
         expert_stride, grp_expert, grp_off, grp_cnt, grp_zp, grp_zb,

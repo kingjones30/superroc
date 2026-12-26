@@ -41,4 +41,5 @@ Perplexity 9.2579 ± 0.208 on wikitext-2 test (20 chunks, 2048 context), with ll
 
 - The file carries an MTP head grafted from the text model; the measured setup is the serve command above, with no speculative flags.
 - Images need the projector file alongside the selected tier.
+- `--context` goes up to 131,072 tokens, the length in the file. The model's authors reach 262,144 with a position scaling that Super Roc does not have; a longer `--context` is refused.
 - Thinking is on by default; with a small output limit the whole budget can stay inside the reasoning and leave the answer empty, so allow room or switch thinking off.

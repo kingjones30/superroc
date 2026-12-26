@@ -19,6 +19,9 @@
 #include <vector>
 
 #include "src/models/nemochonk/kernels/rocm/dsa.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace nc = superroc::models::nemochonk::rocm;
 namespace {
@@ -133,7 +136,7 @@ double MaxRelativeError(const std::vector<float>& got,
   for (std::size_t i = 0; i < ref.size(); ++i) {
     const double error =
         std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-    worst = std::max(worst, error / scale);
+    worst = std::max(worst, OrInf(error / scale));
   }
   return worst;
 }

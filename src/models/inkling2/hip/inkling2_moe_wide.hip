@@ -22,6 +22,7 @@
 
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 namespace {
 
@@ -139,8 +140,8 @@ __device__ __forceinline__ void cut8(const uint4* q, int i, uint32_t& a,
 
 // FP4 nibble bytes to int8 codes (same codebook as the seated kernels).
 __device__ __forceinline__ int2 cb16(uint32_t q4) {
-  constexpr uint32_t v0 = 0x03020100u, v1 = 0x0a080604u, v2 = 0xfdfeff00u,
-                     v3 = 0xf6f8fafcu;
+  const uint32_t v0 = SUPERROC_FP4_STEPS.code[0], v1 = SUPERROC_FP4_STEPS.code[1], v2 = SUPERROC_FP4_STEPS.code[2],
+                 v3 = SUPERROC_FP4_STEPS.code[3];
   uint32_t e = q4, o = q4 >> 4;
   uint32_t el = __builtin_amdgcn_perm(v1, v0, e & 0x07070707u),
            ol = __builtin_amdgcn_perm(v1, v0, o & 0x07070707u),
@@ -166,7 +167,7 @@ __device__ __forceinline__ float wide_situ(float g, float u, float beta,
 __device__ __forceinline__ float sc_half(uint8_t b) {
   const int ex = (b >> 3) & 15, m = b & 7;
   const int mant = ex ? (8 | m) : m;
-  const float f = __builtin_amdgcn_ldexpf((float)mant, (ex ? ex : 1) - 11);
+  const float f = __builtin_amdgcn_ldexpf((float)mant, (ex ? ex : 1) + (int)SUPERROC_FP4_STEPS.float_exponent - 130);
   return b > 0x7e ? 0.f : f;
 }
 
@@ -410,14 +411,16 @@ __global__ void InkMoeWideGate(const uint8_t* gate_up, size_t rb_k,
 // row pair (81 quads): lanes 0-3 hold blocks 0-31 of the first row, lane 4
 // holds its blocks 32-35 and blocks 0-3 of the second row, lanes 5-8 the rest
 // of the second. Each lane keeps one sum per row of the pair; the split is a
-// select, so every register index is constant.
-template <int C, bool DLC>
+// select, so every register index is constant. W waves take UN steps each.
+// Four words lie between the shares of the lanes in shared memory (one share
+// is four blocks, 32 words): without them the nine lanes read the same banks
+// at the same time and wait for each other.
+template <int C, bool DLC, int W, int UN>
 __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
                                          const int8_t* hq, const float* hd,
                                          float* partial, const int* plan,
                                          int di, int c0, int j0) {
-  constexpr int W = 8, UN = 4;
-  __shared__ int sx[C][288];
+  __shared__ int sx[C][324];
   __shared__ float sd[C][36];
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, t = lane / 9,
             g = lane - 9 * t;
@@ -430,7 +433,7 @@ __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
   for (int p = 0; p < C; ++p) {
     const int* sw = (const int*)(hq + (size_t)fl[p] * 1152u);
     for (int i = tid; i < 288; i += 32 * W) {
-      sx[p][i] = sw[i];
+      sx[p][i + 4 * (i >> 5)] = sw[i];
     }
     const float* sf = hd + (size_t)fl[p] * 36u;
     for (int i = tid; i < 36; i += 32 * W) {
@@ -477,7 +480,7 @@ __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
         const int qb = second ? bw - 36 : bw;
 #pragma unroll
         for (int p = 0; p < C; ++p) {
-          const int* x = &sx[p][qb * 8];
+          const int* x = &sx[p][qb * 8 + 4 * (qb >> 2)];
           int s0 = 0, s1 = 0;
           s0 = __builtin_amdgcn_sudot4(true, v0.x, true, x[0], s0, false);
           s0 = __builtin_amdgcn_sudot4(true, v1.x, true, x[1], s0, false);
@@ -512,14 +515,16 @@ __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
   }
 }
 
-// Down. 8 waves x 4 steps x 3 row pairs = 192 outputs per block, 12 blocks per
-// distinct expert. The plan holds each expert's pairs; they run two at a time
-// behind a barrier.
-template <bool DLC>
-__global__ void InkMoeWideDown(const uint8_t* dn, const int8_t* hq,
+// Down. W waves x 4 steps x 3 row pairs per block: 12 blocks per distinct
+// expert with eight waves, 24 with four. The plan holds each expert's pairs;
+// up to four of them share one read of the weights, the groups run behind a
+// barrier. The sums of a pair do not depend on its group.
+template <bool DLC, int W>
+__global__ void __launch_bounds__(32 * W)
+    InkMoeWideDown(const uint8_t* dn, const int8_t* hq,
                                const float* hd, float* partial,
                                const int* plan) {
-  constexpr int kOut = 192, kBlocks = 2304 / kOut;
+  constexpr int UN = 4, kOut = W * UN * 6, kBlocks = 2304 / kOut;
   const int di = (int)blockIdx.x / kBlocks;
   const int cb = (int)blockIdx.x - di * kBlocks;
   if (di >= plan[0]) {
@@ -529,17 +534,18 @@ __global__ void InkMoeWideDown(const uint8_t* dn, const int8_t* hq,
   const int pairs = plan[65 + di];
   const size_t eb = (size_t)e * 2304u * 648u;
   const int j0 = cb * kOut;
-  if (pairs == 1) {
-    DownBody<1, DLC>(dn, eb, hq, hd, partial, plan, di, 0, j0);
-    return;
-  }
   int c0 = 0;
-  for (; c0 + 2 <= pairs; c0 += 2) {
-    DownBody<2, DLC>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+  for (; c0 + 4 <= pairs; c0 += 4) {
+    DownBody<4, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
     __syncthreads();
   }
-  if (c0 < pairs) {
-    DownBody<1, DLC>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+  const int left = pairs - c0;
+  if (left == 3) {
+    DownBody<3, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+  } else if (left == 2) {
+    DownBody<2, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+  } else if (left == 1) {
+    DownBody<1, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
   }
 }
 
@@ -547,11 +553,15 @@ __global__ void InkMoeWideDown(const uint8_t* dn, const int8_t* hq,
 // the union plan, built before the launch, so no block builds it, and every
 // lane issues its first weight loads before the activations are staged. The
 // arithmetic of every output is the one of InkMoeWideGate, in the same order.
+// Four words lie between the shares of the nine lanes in shared memory (one
+// share is eight blocks, 256 bytes), so that the lanes read different banks.
+constexpr int kGateRowBytes = 2304 + 9 * 16;
 template <int R>
 __device__ __forceinline__ void GateStep(const uint4 (&qa)[9],
                                          const uint4 (&qu)[9], int g,
                                          int used_mask, bool masked,
-                                         int8_t (*sx)[2304], float (*sd)[72],
+                                         int8_t (*sx)[kGateRowBytes],
+                                         float (*sd)[72],
                                          float (&da)[R], float (&db)[R]) {
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -564,7 +574,7 @@ __device__ __forceinline__ void GateStep(const uint4 (&qa)[9],
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       if (!masked || (used_mask & (1 << r))) {
-        dotb_row(v0, v1, v2, v3, glo, ghi, sx[r], sd[r], qb, da[r]);
+        dotb_row(v0, v1, v2, v3, glo, ghi, sx[r] + 16 * g, sd[r], qb, da[r]);
       }
     }
     uint32_t e2, f2, g2, h2, s2;
@@ -575,7 +585,7 @@ __device__ __forceinline__ void GateStep(const uint4 (&qa)[9],
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       if (!masked || (used_mask & (1 << r))) {
-        dotb_row(w0, w1, w2, w3, ulo, uhi, sx[r], sd[r], qb, db[r]);
+        dotb_row(w0, w1, w2, w3, ulo, uhi, sx[r] + 16 * g, sd[r], qb, db[r]);
       }
     }
   }
@@ -602,7 +612,7 @@ __global__ void __launch_bounds__(32 * W)
   // the list below is sized for the format and P is held to it.
   const int P = min(plan[65 + e_idx], 64);
   const int j_base = jb * OUT;
-  __shared__ int8_t sx[R][2304];
+  __shared__ int8_t sx[R][kGateRowBytes];
   __shared__ float sd[R][72];
   __shared__ float sh[R][OUT];
   __shared__ int s_f[64];
@@ -643,8 +653,11 @@ __global__ void __launch_bounds__(32 * W)
   for (int i = tid; i < P; i += 32 * W) {
     s_f[i] = plan[129 + e_idx * 64 + i];
   }
-  for (int i = tid; i < R * 576; i += 32 * W) {
-    ((int*)sx)[i] = ((const int*)xq)[i];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    for (int i = tid; i < 576; i += 32 * W) {
+      ((int*)sx[r])[i + 4 * (i >> 6)] = ((const int*)xq)[r * 576 + i];
+    }
   }
   for (int i = tid; i < R * 72; i += 32 * W) {
     ((float*)sd)[i] = xd[i];
@@ -854,10 +867,15 @@ int superroc_ink_moe_wide_down(int qtype, const void* down, size_t rb_ff,
     if (dlc58 && max_distinct > 32) {
       ink_wide_dlc_note();
     }
-    InkMoeWideDown<true><<<max_distinct * 12, 256, 0, stream>>>(
-        (const uint8_t*)down, hq, hd, partial, plan_d);
+    if (max_distinct <= 8) {
+      InkMoeWideDown<true, 8><<<max_distinct * 12, 256, 0, stream>>>(
+          (const uint8_t*)down, hq, hd, partial, plan_d);
+    } else {
+      InkMoeWideDown<true, 4><<<max_distinct * 24, 128, 0, stream>>>(
+          (const uint8_t*)down, hq, hd, partial, plan_d);
+    }
   } else {
-    InkMoeWideDown<false><<<max_distinct * 12, 256, 0, stream>>>(
+    InkMoeWideDown<false, 4><<<max_distinct * 24, 128, 0, stream>>>(
         (const uint8_t*)down, hq, hd, partial, plan_d);
   }
   return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK
@@ -878,13 +896,14 @@ int superroc_ink_moe_wide_gate_plan(const void* gate_up, size_t rb_k,
       n_used <= 0 || n_used > 8) {
     return SUPERROC_FP4_ERR_ARG;
   }
-  constexpr int W = 4, UN = 16, BPE = 1152 / (W * UN * 3);
-  const int grid = rows * n_used * BPE;
+  constexpr int W = 4;
   // The no-allocate loads are kept only up to four rows by default (see the
   // note at ink_wide_rsrc); SUPERROC_INK_DLC extends them to rows 5-8.
   const bool dlc58 = ink_wide_dlc_rows58();
 #define INK_WIDE_GATE_PLAN(RR)                                             \
-  case RR:                                                                 \
+  case RR: {                                                               \
+    constexpr int UN = RR >= 4 ? 8 : 16;                                   \
+    const int grid = rows * n_used * (1152 / (W * UN * 3));                \
     if (rows <= 4 || dlc58) {                                              \
       if (dlc58 && rows > 4) {                                             \
         ink_wide_dlc_note();                                               \
@@ -899,7 +918,8 @@ int superroc_ink_moe_wide_gate_plan(const void* gate_up, size_t rb_k,
               (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,      \
               n_ff, n_used, beta, lb);                                    \
     }                                                                     \
-    break
+    break;                                                                \
+  }
   switch (rows) {
     INK_WIDE_GATE_PLAN(1);
     INK_WIDE_GATE_PLAN(2);

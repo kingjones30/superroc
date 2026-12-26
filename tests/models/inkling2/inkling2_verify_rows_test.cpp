@@ -15,9 +15,12 @@
 // argmax or splits at a reference near-tie (gap < 1.0 logit), the post-commit
 // prediction equals the reference argmax at that position (must); per-row
 // rel_l2 is reported only.
-// Usage: inkling2_verify_rows_test <gguf> <ppl-text>
+// Usage: inkling2_verify_rows_test <gguf> <ppl-text> [prompt-tokens...]
+// With prompt lengths: the strict gate after a prompt of each length (k = 1
+// and n), and the perplexity of 128 single steps from there on.
 // Exit 0 pass, 1 fail, 77 skipped.
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +38,10 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "tests/testing/arguments.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -51,8 +58,8 @@ using superroc::tokenization::TokenId;
 namespace {
 
 constexpr int kSkipped = 77;
-constexpr std::size_t kPrefill = 300;
-constexpr std::uint32_t kContext = 2048;
+std::size_t g_prompt = 300;  // tokens before the rows
+bool g_every_commit = true;  // k = every prefix, or 1 and n
 
 void Expect(bool condition, const std::string& message) {
   if (!condition) {
@@ -97,11 +104,51 @@ double MaxAbsDiff(std::span<const float> a, std::span<const float> b) {
   for (std::size_t i = 0; i < a.size(); ++i) {
     const double d =
         std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
-    if (d > worst) {
-      worst = d;
+    if (OrInf(d) > worst) {
+      worst = OrInf(d);
     }
   }
   return worst;
+}
+
+void Prompt(superroc::hip::QwenGpuExecutor& model,
+            const std::vector<TokenId>& prompt) {
+  model.Reset();
+  const std::size_t most = model.GetMaxPromptBatch();
+  for (std::size_t at = 0; at < prompt.size(); at += most) {
+    const std::size_t n = std::min(most, prompt.size() - at);
+    (void)model.ForwardPromptBatch(
+        std::vector<TokenId>(prompt.begin() + at, prompt.begin() + at + n),
+        static_cast<std::uint32_t>(at), at + n == prompt.size());
+  }
+}
+
+/// Mean surprise of the text after the prompt, one token at a time.
+void Perplexity(superroc::hip::QwenGpuExecutor& model,
+                const std::vector<TokenId>& all_tokens,
+                const std::vector<TokenId>& prompt) {
+  Prompt(model, prompt);
+  constexpr std::size_t kSteps = 128;
+  double nll = 0.0;
+  std::size_t steps = 0;
+  std::size_t hits = 0;
+  for (std::size_t i = prompt.size();
+       steps < kSteps && i + 1 < all_tokens.size(); ++i, ++steps) {
+    const TokenId top =
+        model.ForwardToken(all_tokens[i], static_cast<std::uint32_t>(i), true);
+    const std::vector<float> x = model.CopyInkling2Logits();
+    const double most = *std::max_element(x.begin(), x.end());
+    double sum = 0.0;
+    for (const float v : x) {
+      sum += std::exp(static_cast<double>(v) - most);
+    }
+    const std::size_t next = static_cast<std::size_t>(all_tokens[i + 1]);
+    nll += most + std::log(sum) - static_cast<double>(x[next]);
+    hits += top == all_tokens[i + 1] ? 1U : 0U;
+  }
+  std::cout << "PPL after " << prompt.size()
+            << " tokens: " << std::exp(nll / static_cast<double>(steps))
+            << " over " << steps << " steps, " << hits << " hits\n";
 }
 
 struct ModelPair {
@@ -134,14 +181,13 @@ bool RunStrict(ModelPair& models, const std::vector<TokenId>& all_tokens,
       static_cast<std::uint32_t>(config.vocab_size);
   // Reference: prefill once, then 9 token-by-token steps (rows 0..7 plus the
   // post-commit token at every k = 1..8).
-  reference->Reset();
-  (void)reference->ForwardPromptBatch(prompt, 0, true);
+  Prompt(*reference, prompt);
   std::vector<TokenId> ref_pred;
   std::vector<std::vector<float>> ref_logits;
   for (std::size_t i = 0; i <= 8; ++i) {
-    const TokenId tok = all_tokens[kPrefill + i];
+    const TokenId tok = all_tokens[g_prompt + i];
     ref_pred.push_back(reference->ForwardToken(
-        tok, static_cast<std::uint32_t>(kPrefill + i), true));
+        tok, static_cast<std::uint32_t>(g_prompt + i), true));
     ref_logits.push_back(reference->CopyInkling2Logits());
     Expect(ref_logits.back().size() == vocab, "reference logits width");
   }
@@ -153,22 +199,21 @@ bool RunStrict(ModelPair& models, const std::vector<TokenId>& all_tokens,
 
   bool ok = true;
   for (int n = 1; n <= 8; ++n) {
-    for (int k = 1; k <= n; ++k) {
-      verify->Reset();
-      (void)verify->ForwardPromptBatch(prompt, 0, true);
-      const std::vector<TokenId> cands(all_tokens.begin() + kPrefill,
-                                       all_tokens.begin() + kPrefill + n);
+    for (int k = 1; k <= n; k += g_every_commit || k == n ? 1 : n - 1) {
+      Prompt(*verify, prompt);
+      const std::vector<TokenId> cands(all_tokens.begin() + g_prompt,
+                                       all_tokens.begin() + g_prompt + n);
       const auto t0 = std::chrono::steady_clock::now();
       const std::vector<TokenId> preds = verify->ForwardVerificationChunk(
-          cands, static_cast<std::uint32_t>(kPrefill), true);
+          cands, static_cast<std::uint32_t>(g_prompt), true);
       const std::span<const float> got_span = verify->GetVerificationLogits();
       const std::vector<float> got_logits(got_span.begin(), got_span.end());
       const std::vector<TokenId> committed(cands.begin(), cands.begin() + k);
       verify->CommitVerificationChunk(committed,
-                                      static_cast<std::uint32_t>(kPrefill));
+                                      static_cast<std::uint32_t>(g_prompt));
       const TokenId post =
-          verify->ForwardToken(all_tokens[kPrefill + k],
-                               static_cast<std::uint32_t>(kPrefill + k), true);
+          verify->ForwardToken(all_tokens[g_prompt + k],
+                               static_cast<std::uint32_t>(g_prompt + k), true);
       const auto t1 = std::chrono::steady_clock::now();
       Expect(preds.size() == static_cast<std::size_t>(n), "prediction count");
       Expect(got_logits.size() == static_cast<std::size_t>(n) * vocab_full,
@@ -184,8 +229,8 @@ bool RunStrict(ModelPair& models, const std::vector<TokenId>& all_tokens,
             std::memcmp(vrow.data(), ref_logits[i].data(),
                         static_cast<std::size_t>(vocab) * sizeof(float));
         const double worst = MaxAbsDiff(vrow, ref_logits[i]);
-        if (worst > case_maxdiff) {
-          case_maxdiff = worst;
+        if (OrInf(worst) > case_maxdiff) {
+          case_maxdiff = OrInf(worst);
         }
         if (!pred_ok || cmp != 0) {
           case_ok = false;
@@ -234,14 +279,13 @@ bool RunLegacy(ModelPair& models, const std::vector<TokenId>& all_tokens,
           : static_cast<std::uint32_t>(config.vocab_size);
   // Reference: prefill once, then token by token over the 17 positions
   // every case reads.
-  reference->Reset();
-  (void)reference->ForwardPromptBatch(prompt, 0, true);
+  Prompt(*reference, prompt);
   std::vector<TokenId> ref_pred;
   std::vector<std::vector<float>> ref_logits;
   for (std::size_t i = 0; i <= 16; ++i) {
-    const TokenId tok = all_tokens[kPrefill + i];
+    const TokenId tok = all_tokens[g_prompt + i];
     ref_pred.push_back(reference->ForwardToken(
-        tok, static_cast<std::uint32_t>(kPrefill + i), true));
+        tok, static_cast<std::uint32_t>(g_prompt + i), true));
     ref_logits.push_back(reference->CopyInkling2Logits());
     Expect(ref_logits.back().size() == vocab, "reference logits width");
   }
@@ -260,21 +304,20 @@ bool RunLegacy(ModelPair& models, const std::vector<TokenId>& all_tokens,
         continue;
       }
       prev_k = k;
-      verify->Reset();
-      (void)verify->ForwardPromptBatch(prompt, 0, true);
-      const std::vector<TokenId> cands(all_tokens.begin() + kPrefill,
-                                       all_tokens.begin() + kPrefill + n);
+      Prompt(*verify, prompt);
+      const std::vector<TokenId> cands(all_tokens.begin() + g_prompt,
+                                       all_tokens.begin() + g_prompt + n);
       const auto t0 = std::chrono::steady_clock::now();
       const std::vector<TokenId> preds = verify->ForwardVerificationChunk(
-          cands, static_cast<std::uint32_t>(kPrefill), true);
+          cands, static_cast<std::uint32_t>(g_prompt), true);
       const std::span<const float> got_span = verify->GetVerificationLogits();
       const std::vector<float> got_logits(got_span.begin(), got_span.end());
       const std::vector<TokenId> committed(cands.begin(), cands.begin() + k);
       verify->CommitVerificationChunk(committed,
-                                      static_cast<std::uint32_t>(kPrefill));
+                                      static_cast<std::uint32_t>(g_prompt));
       const TokenId post =
-          verify->ForwardToken(all_tokens[kPrefill + k],
-                               static_cast<std::uint32_t>(kPrefill + k), true);
+          verify->ForwardToken(all_tokens[g_prompt + k],
+                               static_cast<std::uint32_t>(g_prompt + k), true);
       const std::vector<float> post_logits = verify->CopyInkling2Logits();
       const auto t1 = std::chrono::steady_clock::now();
       Expect(preds.size() == static_cast<std::size_t>(n), "prediction count");
@@ -302,16 +345,16 @@ bool RunLegacy(ModelPair& models, const std::vector<TokenId>& all_tokens,
               static_cast<double>(rr[static_cast<std::size_t>(ref_pred[i])]) -
               static_cast<double>(rr[static_cast<std::size_t>(
                   preds[static_cast<std::size_t>(i)])]);
-          if (gap > worst_gap) {
-            worst_gap = gap;
+          if (OrInf(gap) > worst_gap) {
+            worst_gap = OrInf(gap);
           }
         }
         const std::span<const float> vrow(
             got_logits.data() + static_cast<std::size_t>(i) * config.vocab_size,
             vocab);
         const double rel = RelL2(vrow, ref_logits[i]);
-        if (rel > max_rel) {
-          max_rel = rel;
+        if (OrInf(rel) > max_rel) {
+          max_rel = OrInf(rel);
         }
       }
       const double post_rel = RelL2(post_logits, ref_logits[k]);
@@ -341,7 +384,9 @@ bool RunLegacy(ModelPair& models, const std::vector<TokenId>& all_tokens,
 
 }  // namespace
 
-int main(int argc, const char* const* argv) {
+int main(int argc, char** argv) {
+  if (!superroc::test::ExpandArguments(argc, argv))
+    return kSkipped;
   if (argc < 3) {
     std::cerr << "usage: inkling2_verify_rows_test <gguf> <ppl-text>\n";
     std::cout << "SKIP: inkling2_verify_rows_test needs <gguf> <ppl-text>\n";
@@ -367,11 +412,21 @@ int main(int argc, const char* const* argv) {
     Expect(shared != nullptr, error);
     auto policy = superroc::hip::QwenExecutionPolicy::Production();
     policy.kv_cache_storage = superroc::hip::QwenKvCacheStorage::kFp32;
-    auto verify = superroc::hip::QwenGpuExecutor::Create(shared, &error,
-                                                         kContext, policy);
+    std::vector<std::size_t> depths;
+    for (int i = 3; i < argc; ++i) {
+      depths.push_back(std::strtoul(argv[i], nullptr, 10));
+      Expect(depths.back() > 0, "a prompt length is a number of tokens");
+    }
+    const std::uint32_t context =
+        static_cast<std::uint32_t>(std::max<std::size_t>(
+            2048, depths.empty()
+                      ? 0
+                      : *std::max_element(depths.begin(), depths.end()) + 256));
+    auto verify =
+        superroc::hip::QwenGpuExecutor::Create(shared, &error, context, policy);
     Expect(verify != nullptr, error);
-    auto reference = superroc::hip::QwenGpuExecutor::Create(shared, &error,
-                                                            kContext, policy);
+    auto reference =
+        superroc::hip::QwenGpuExecutor::Create(shared, &error, context, policy);
     Expect(reference != nullptr, error);
     const auto& config = reference->GetConfig();
     Expect(config.inkling2, "model is not inkling2_loop");
@@ -384,22 +439,34 @@ int main(int argc, const char* const* argv) {
               << " vocab=" << config.vocab_size << " unpadded=" << vocab
               << " max_prompt_batch=" << reference->GetMaxPromptBatch()
               << " max_context=" << reference->GetMaxContext() << "\n";
-    Expect(kPrefill <= reference->GetMaxPromptBatch(),
-           "prefill does not fit in one prompt chunk");
-
     const auto all_tokens =
         Tokenize(reference->GetTokenizer(), ReadFile(ppl_path));
-    constexpr std::size_t kNeed = kPrefill + 16 + 1;
+    const std::size_t kNeed =
+        (depths.empty() ? g_prompt
+                        : *std::max_element(depths.begin(), depths.end())) +
+        16 + 1;
     Expect(all_tokens.size() >= kNeed,
            "ppl text yields only " + std::to_string(all_tokens.size()) +
                " tokens, need " + std::to_string(kNeed));
+    ModelPair models{std::move(verify), std::move(reference)};
+    if (!depths.empty()) {
+      bool ok = true;
+      g_every_commit = false;
+      for (const std::size_t depth : depths) {
+        g_prompt = depth;
+        const std::vector<TokenId> text(all_tokens.begin(),
+                                        all_tokens.begin() + depth);
+        Perplexity(*models.reference, all_tokens, text);
+        ok = RunStrict(models, all_tokens, text, 0) && ok;
+      }
+      return ok ? 0 : 1;
+    }
     const std::vector<TokenId> prompt(all_tokens.begin(),
-                                      all_tokens.begin() + kPrefill);
+                                      all_tokens.begin() + g_prompt);
     std::cout << "prefill tokens=" << prompt.size()
               << " first=" << prompt.front() << " last=" << prompt.back()
               << "\n";
 
-    ModelPair models{std::move(verify), std::move(reference)};
     if (!strict) {
       return RunLegacy(models, all_tokens, prompt) ? 0 : 1;
     }

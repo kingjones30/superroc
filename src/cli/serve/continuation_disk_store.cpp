@@ -114,6 +114,8 @@ constexpr std::size_t kChecksumOffset = 32;
 constexpr std::size_t kHeaderBytes = kChecksumOffset + kChecksumBytes;
 constexpr std::size_t kMaxIdentityBytes = std::size_t{64} * 1024U;
 constexpr std::size_t kMaxTokenCount = std::size_t{16} * 1024U * 1024U;
+/// How long a lookup waits for the writer or another restore.
+constexpr std::chrono::milliseconds kLookupWait{20};
 // Version 2 splits the payload into fixed-size chunks, each with its own
 // SHA-256 in a header table; the payload byte range is covered exactly once.
 constexpr std::size_t kChunkBytes = std::size_t{4} * 1024U * 1024U;
@@ -208,6 +210,9 @@ public:
       acquired_ = gate_.try_acquire();
     }
   }
+  ScopedOperationPermit(std::binary_semaphore& gate,
+                        std::chrono::milliseconds longest_wait)
+      : gate_(gate), acquired_(gate.try_acquire_for(longest_wait)) {}
   ~ScopedOperationPermit() {
     if (acquired_)
       gate_.release();
@@ -548,6 +553,28 @@ enum class ParseFailure : std::uint8_t {
   /// A well-formed image of a format version this reader does not understand
   /// (version 1). Never parsed; the caller must treat it as a clean miss.
   kLegacy,
+  /// The image would be read after the time its caller allows.
+  kLate,
+};
+
+/// The time one restore may take. Zero seconds: as long as it needs.
+struct ReadLimit {
+  std::chrono::steady_clock::time_point started;
+  double seconds{0.0};
+
+  /// True when a read that began `begun` of its `total` parts so far will end
+  /// too late. An eighth of the time passes before anything is judged: that,
+  /// and the parts then in flight, is what a slow disk can cost.
+  [[nodiscard]] bool Late(std::size_t begun, std::size_t total) const {
+    if (seconds <= 0.0)
+      return false;
+    const double elapsed = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - started)
+                               .count();
+    return elapsed > seconds / 8 &&
+           elapsed * static_cast<double>(total) >
+               seconds * static_cast<double>(std::min(begun, total));
+  }
 };
 
 struct ParsedImage {
@@ -678,23 +705,29 @@ ParseFailure VerifyMetadataRegion(std::span<const std::uint8_t> image,
 
 /// Verifies each payload chunk's SHA-256 against the header table. The verdict
 /// depends only on the bytes: any mismatch fails regardless of thread count or
-/// completion order, and a clean table always passes.
-bool VerifyChunkTable(std::span<const std::uint8_t> payload,
-                      std::span<const std::uint8_t> table,
-                      std::size_t threads) {
+/// completion order, and a clean table read in time always passes.
+ParseFailure VerifyChunkTable(std::span<const std::uint8_t> payload,
+                              std::span<const std::uint8_t> table,
+                              std::size_t threads, const ReadLimit& limit) {
   const std::size_t count = ChunkCount(payload.size());
   if (table.size() != count * kChecksumBytes) {
-    return false;
+    return ParseFailure::kChecksum;
   }
   if (count == 0) {
-    return true;
+    return ParseFailure::kNone;
   }
   std::atomic<std::size_t> next{0};
   std::atomic<bool> ok{true};
+  std::atomic<bool> late{false};
   const auto worker = [&] {
     std::size_t index = 0;
     while (ok.load(std::memory_order_relaxed) &&
+           !late.load(std::memory_order_relaxed) &&
            (index = next.fetch_add(1, std::memory_order_relaxed)) < count) {
+      if (limit.Late(index + 1, count)) {
+        late.store(true, std::memory_order_relaxed);
+        return;
+      }
       const std::size_t begin = index * kChunkBytes;
       const std::size_t length = std::min(kChunkBytes, payload.size() - begin);
       const std::string digest =
@@ -721,14 +754,18 @@ bool VerifyChunkTable(std::span<const std::uint8_t> payload,
       thread.join();
     }
   }
-  return ok.load(std::memory_order_relaxed);
+  if (!ok.load(std::memory_order_relaxed))
+    return ParseFailure::kChecksum;
+  return late.load(std::memory_order_relaxed) ? ParseFailure::kLate
+                                              : ParseFailure::kNone;
 }
 
 /// Parses and fully verifies one version-2 image mapped in memory. `stats` is
 /// optional and only fills timing counters.
 ParseFailure ParseAndVerifyImage(std::span<const std::uint8_t> image,
                                  ParsedImage* parsed,
-                                 VerifyStats* stats = nullptr) {
+                                 VerifyStats* stats = nullptr,
+                                 const ReadLimit& limit = {}) {
   ImageFields fields;
   const ParseFailure header_failure =
       DecodeHeader(image.first(std::min(image.size(), kHeaderBytes)), &fields);
@@ -748,16 +785,16 @@ ParseFailure ParseAndVerifyImage(std::span<const std::uint8_t> image,
     return metadata_failure;
   }
   const auto chunk_start = std::chrono::steady_clock::now();
-  const bool chunks_ok = VerifyChunkTable(
+  const ParseFailure chunk_failure = VerifyChunkTable(
       image.subspan(parsed->payload_offset, parsed->payload_bytes),
-      image.subspan(parsed->table_offset, parsed->table_bytes),
-      VerifyThreads());
+      image.subspan(parsed->table_offset, parsed->table_bytes), VerifyThreads(),
+      limit);
   if (stats != nullptr) {
     stats->chunks_ms = MillisSince(chunk_start);
     stats->chunk_count = ChunkCount(parsed->payload_bytes);
     stats->threads = VerifyThreads();
   }
-  return chunks_ok ? ParseFailure::kNone : ParseFailure::kChecksum;
+  return chunk_failure;
 }
 
 /// What a startup index read decided about one directory entry.
@@ -1953,7 +1990,8 @@ struct ContinuationDiskStore::Impl {
       std::span<const TextRunnerToken> prompt,
       std::span<const std::uint8_t> input_identity,
       std::size_t stable_prefix_tokens,
-      std::span<const ContinuationInputPrefix> input_prefixes) {
+      std::span<const ContinuationInputPrefix> input_prefixes,
+      const HeldPrefix* held) {
     const auto descriptor = DescriptorForInput(runner, input_identity);
     if (!descriptor.persistence.has_value()) {
       Emit(ContinuationDiskEventAction::kMiss,
@@ -1978,8 +2016,22 @@ struct ContinuationDiskStore::Impl {
              ContinuationDiskEventReason::kNotFound, 0, 0, 0);
         return {};
       }
+      ReadLimit limit;
+      if (held != nullptr) {
+        if (candidate->tokens.size() <= held->token_count)
+          return {};
+        limit.seconds =
+            held->seconds(candidate->tokens.size(), candidate->file_bytes);
+        if (limit.seconds <= 0.0) {
+          Emit(ContinuationDiskEventAction::kMiss,
+               ContinuationDiskEventReason::kSlower, candidate->file_bytes,
+               candidate->payload_bytes, candidate->tokens.size());
+          return {};
+        }
+      }
 
       const auto restore_started = std::chrono::steady_clock::now();
+      limit.started = restore_started;
       StagedImage image;
       ContinuationDiskEventReason failure_reason =
           ContinuationDiskEventReason::kCorrupt;
@@ -1998,7 +2050,14 @@ struct ContinuationDiskStore::Impl {
       ParsedImage parsed;
       VerifyStats verify;
       const ParseFailure parse_failure =
-          ParseAndVerifyImage(image.bytes, &parsed, &verify);
+          ParseAndVerifyImage(image.bytes, &parsed, &verify, limit);
+      if (parse_failure == ParseFailure::kLate) {
+        Emit(ContinuationDiskEventAction::kMiss,
+             ContinuationDiskEventReason::kSlower, candidate->file_bytes,
+             candidate->payload_bytes, candidate->tokens.size(),
+             MillisSince(restore_started));
+        return {.given_up = true};
+      }
       if (parse_failure == ParseFailure::kLegacy) {
         // Unreachable through the index, which never exposes a version-1
         // file. Report a clean miss and leave the file in place.
@@ -2041,7 +2100,7 @@ struct ContinuationDiskStore::Impl {
         Emit(ContinuationDiskEventAction::kMiss,
              ContinuationDiskEventReason::kRestoreFailure, file_bytes,
              payload_bytes, token_count);
-        return {};
+        return {.state_lost = true};
       }
       const double runner_ms = MillisSince(runner_started);
 
@@ -2319,17 +2378,22 @@ ContinuationDiskStore::RestoreLongestPrefix(
     std::span<const TextRunnerToken> prompt,
     std::span<const std::uint8_t> input_identity,
     std::size_t stable_prefix_tokens,
-    std::span<const ContinuationInputPrefix> input_prefixes) {
+    std::span<const ContinuationInputPrefix> input_prefixes,
+    const HeldPrefix* held) {
   if (stable_prefix_tokens > prompt.size())
     throw std::invalid_argument("stable cache prefix exceeds prompt length");
-  const ScopedOperationPermit permit(impl_->operation_gate, false);
+  // The writer holds the gate for moments, to update the index between two
+  // files. A lookup that gave up at once would cost the whole prompt. Only
+  // another restore holds it longer.
+  const ScopedOperationPermit permit(impl_->operation_gate, kLookupWait);
   if (!permit) {
     impl_->Emit(ContinuationDiskEventAction::kMiss,
                 ContinuationDiskEventReason::kBusy, 0, 0, prompt.size());
     return {};
   }
   return impl_->RestoreLongestPrefix(runner, state, prompt, input_identity,
-                                     stable_prefix_tokens, input_prefixes);
+                                     stable_prefix_tokens, input_prefixes,
+                                     held);
 }
 
 std::vector<std::size_t> ContinuationDiskStore::SharedPrefixBoundaries(

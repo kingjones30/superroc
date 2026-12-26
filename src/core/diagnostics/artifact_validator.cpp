@@ -5,6 +5,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "src/core/amd/target.hpp"
 #include "src/core/diagnostics/fingerprint.h"
 #include "src/core/json.hpp"
 
@@ -89,7 +90,7 @@ ValidationResult ValidateArtifactContent(std::string_view content) {
     const auto check_architecture = [&](const json::Value& object) {
       if (object.contains("gpuArchitecture")) {
         const auto arch = String(object, "gpuArchitecture");
-        if (!arch.empty() && arch != "gfx1151")
+        if (!arch.empty() && !amd::Matches(arch))
           fail("Incompatible GPU architecture: " + arch);
       }
     };

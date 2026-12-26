@@ -233,13 +233,14 @@ template<std::uint32_t WavesPerBlock, std::size_t Batch,
          std::size_t RowsPerWave, bool NarrowIndex = false,
          bool XorStage = false, std::uint32_t HardwareWaveSize = 32,
          std::size_t TokenGroups = 1, std::size_t TokensPerStep = Batch,
-         bool DistributedOutput = false, bool Ragged = false>
+         bool DistributedOutput = false, bool Ragged = false,
+         bool ApplySiluGate = false>
 __launch_bounds__(WavesPerBlock * 32, 1) __global__
     void SmallBatchQ8_0ExactFp32VecGEMMKernel(
         const void* __restrict__ w, const float* __restrict__ x,
         float* __restrict__ y, std::size_t wide_m, std::size_t wide_k,
         std::size_t valid_rows = 0, std::size_t x_stride = 0,
-        std::size_t y_stride = 0) {
+        std::size_t y_stride = 0, const float* silu_gate = nullptr) {
   static_assert(HardwareWaveSize == 32 || HardwareWaveSize == 64);
   static_assert(TokenGroups > 0 && TokensPerStep > 0 &&
                 Batch % TokensPerStep == 0);
@@ -421,61 +422,38 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
         }
 #pragma unroll
         for (Index token = 0; token < Batch; ++token) {
-          if (!Ragged || token_group * Batch + token < valid_rows)
-            y[(token * ys) + row] = sums[r][token];
+          if (!Ragged || token_group * Batch + token < valid_rows) {
+            float value = sums[r][token];
+            if constexpr (ApplySiluGate) {
+              // Same expression and order as the standalone SiLU-multiply
+              // launch this epilogue replaces: silu(gate) * up.
+              const float gate_value = silu_gate[(token * ys) + row];
+              value = (gate_value / (1.0F + expf(-gate_value))) * value;
+            }
+            y[(token * ys) + row] = value;
+          }
         }
       }
     }
   }
 }
 
-// One launch for two or three Q8_0 projections that share one activation
-// (the drafted-verification q/k/v and the shared gate/up). The grid is the
-// workgroups of every matrix joined: each workgroup reads its matrix and
-// output-row base from its block index, then runs the same body as
-// SmallBatchQ8_0ExactFp32VecGEMMKernel instantiated at RowsPerWave = 2,
+// The rows of one Q8_0 matrix that a workgroup of
+// SmallBatchQ8_0ExactFp32VecGEMMGroupKernel owns, for `Batch` activations: the
+// body of SmallBatchQ8_0ExactFp32VecGEMMKernel instantiated at RowsPerWave = 2,
 // TokenGroups = 1, TokensPerStep = Batch, NarrowIndex = false, XorStage =
 // false, Ragged = false, DistributedOutput = false, HardwareWaveSize = 32 --
 // the same staging, the same block order and the same in-wave reduction, so
-// every output row is bit-identical to its separate launch. m2 == 0 means
-// two matrices (no third segment).
+// every output row is bit-identical to its separate launch.
 template<std::uint32_t WavesPerBlock, std::size_t Batch>
-__launch_bounds__(WavesPerBlock * 32, 1) __global__
-    void SmallBatchQ8_0ExactFp32VecGEMMGroupKernel(
-        const void* __restrict__ w0, float* __restrict__ y0, std::size_t m0,
-        const void* __restrict__ w1, float* __restrict__ y1, std::size_t m1,
-        const void* __restrict__ w2, float* __restrict__ y2, std::size_t m2,
-        const float* __restrict__ x, std::size_t k) {
+__device__ __forceinline__ void SmallBatchQ8_0RowsBody(
+    const void* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ y, std::size_t m, std::size_t k,
+    std::size_t matrix_block) {
   constexpr std::size_t RowsPerWave = 2;
   using Index = std::size_t;
-  const Index rows_per_block = static_cast<Index>(WavesPerBlock) * RowsPerWave;
-  const Index blocks0 = (m0 + rows_per_block - 1) / rows_per_block;
-  const Index blocks1 = (m1 + rows_per_block - 1) / rows_per_block;
-  const Index blocks2 =
-      m2 == 0 ? 0 : (m2 + rows_per_block - 1) / rows_per_block;
-  Index matrix_block = blockIdx.x;
-  const void* __restrict__ w = w0;
-  float* __restrict__ y = y0;
-  Index m = m0;
-  if (matrix_block < blocks0) {
-    // First matrix.
-  } else if (matrix_block < blocks0 + blocks1) {
-    matrix_block -= blocks0;
-    w = w1;
-    y = y1;
-    m = m1;
-  } else {
-    matrix_block -= blocks0 + blocks1;
-    w = w2;
-    y = y2;
-    m = m2;
-  }
   const Index xs = k;
   const Index ys = m;
-  // TokenGroups = 1 with a 1-D grid: blockIdx.y == 0, blockIdx.x % 1 == 0.
-  const Index token_group = static_cast<Index>(blockIdx.y);
-  x += token_group * Batch * xs;
-  y += token_group * Batch * ys;
   constexpr Index kBlocksPerTile = 32;
   constexpr Index kVectorsPerBlock = kQ8_0BlockSize / 4;
   constexpr Index kStride = kQ8_0BlockSize + 4;
@@ -594,6 +572,45 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
       }
     }
   }
+}
+
+// One launch for two or three Q8_0 projections that share one activation
+// (the drafted-verification q/k/v and the shared gate/up). The grid is the
+// workgroups of every matrix joined: each workgroup reads its matrix and
+// output-row base from its block index, then runs SmallBatchQ8_0RowsBody.
+// m2 == 0 means two matrices (no third segment).
+template<std::uint32_t WavesPerBlock, std::size_t Batch>
+__launch_bounds__(WavesPerBlock * 32, 1) __global__
+    void SmallBatchQ8_0ExactFp32VecGEMMGroupKernel(
+        const void* __restrict__ w0, float* __restrict__ y0, std::size_t m0,
+        const void* __restrict__ w1, float* __restrict__ y1, std::size_t m1,
+        const void* __restrict__ w2, float* __restrict__ y2, std::size_t m2,
+        const float* __restrict__ x, std::size_t k) {
+  constexpr std::size_t RowsPerWave = 2;
+  using Index = std::size_t;
+  const Index rows_per_block = static_cast<Index>(WavesPerBlock) * RowsPerWave;
+  const Index blocks0 = (m0 + rows_per_block - 1) / rows_per_block;
+  const Index blocks1 = (m1 + rows_per_block - 1) / rows_per_block;
+  const Index blocks2 =
+      m2 == 0 ? 0 : (m2 + rows_per_block - 1) / rows_per_block;
+  Index matrix_block = blockIdx.x;
+  const void* __restrict__ w = w0;
+  float* __restrict__ y = y0;
+  Index m = m0;
+  if (matrix_block < blocks0) {
+    // First matrix.
+  } else if (matrix_block < blocks0 + blocks1) {
+    matrix_block -= blocks0;
+    w = w1;
+    y = y1;
+    m = m1;
+  } else {
+    matrix_block -= blocks0 + blocks1;
+    w = w2;
+    y = y2;
+    m = m2;
+  }
+  SmallBatchQ8_0RowsBody<WavesPerBlock, Batch>(w, x, y, m, k, matrix_block);
 }
 
 template<std::uint32_t WavesPerBlock, std::size_t Batch,

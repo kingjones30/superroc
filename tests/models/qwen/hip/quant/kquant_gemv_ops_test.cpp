@@ -10,6 +10,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
@@ -119,7 +123,7 @@ void TestQ5KBlockGEMVEquivalence() {
     }
     const float rel =
         std::abs(y_gpu[m] - y_ref[m]) / std::max(1e-6F, std::abs(y_ref[m]));
-    max_rel = std::max(max_rel, rel);
+    max_rel = std::max(max_rel, OrInf(rel));
   }
 
   std::cout << "Q5_K GEMV (dequant-dot vs GPU): max_rel=" << max_rel << "\n";
@@ -218,7 +222,7 @@ void TestQ6KBlockGEMVEquivalence() {
     }
     const float rel =
         std::abs(y_gpu[m] - y_ref[m]) / std::max(1e-6F, std::abs(y_ref[m]));
-    max_rel = std::max(max_rel, rel);
+    max_rel = std::max(max_rel, OrInf(rel));
   }
 
   std::cout << "Q6_K GEMV (dequant-dot vs GPU): max_rel=" << max_rel << "\n";
@@ -372,7 +376,7 @@ void TestFusedSSMInputProjectionMatchesGemv(superroc::core::GgmlType type,
         finite && std::isfinite(fused[index]) && std::isfinite(split[index]);
     if (fused[index] != split[index]) {
       ++mismatches;
-      worst = std::max(worst, std::abs(fused[index] - split[index]));
+      worst = std::max(worst, OrInf(std::abs(fused[index] - split[index])));
     }
   }
   std::cout << "[ " << (mismatches == 0 ? "OK" : "FAIL")

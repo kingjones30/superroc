@@ -66,6 +66,10 @@
 #include <thread>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -76,6 +80,7 @@
 #include "src/models/qwen/moe/qwen_moe_prefill.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/testing/step_set.hpp"
 
 namespace {
 
@@ -229,8 +234,8 @@ std::size_t Report(const char* mode, int launch, const std::vector<T>& ref,
     max_abs = std::max(max_abs, d);
     const double scale = std::max(std::fabs(a), std::fabs(b));
     if (scale > 0)
-      max_rel = std::max(max_rel, d / scale);
-    max_ulp = std::max(max_ulp, ulp);
+      max_rel = std::max(max_rel, OrInf(d / scale));
+    max_ulp = std::max(max_ulp, OrInf(ulp));
     rows.insert(i / cols);
     if (locate != nullptr)
       ++where[locate(i / cols, i % cols, ctx)];
@@ -1147,7 +1152,7 @@ int RunOrder(int tokens, int orders, int& printed) {
         std::memcpy(&h, &got[slot * kFf + r], 2);
         const double a = ref[slot * kFf + r];
         const double b = __half2float(h);
-        err = std::max(err, std::isfinite(b) ? std::fabs(a - b) : 1e9);
+        err = std::max(err, OrInf(std::isfinite(b) ? std::fabs(a - b) : 1e9));
         mag = std::max(mag, std::fabs(a));
       }
       const bool bad = err > 0.05 * mag + 1e-6;
@@ -1641,6 +1646,9 @@ int RunGather(int launches, int& printed) {
 }
 
 int main(int argc, char** argv) {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
 #if defined(ENGINE_ENABLE_HIP)
   // The serving recipe's shift for these experts; read once per process.
   setenv("SUPERROC_MOE_F16_SHIFT", "4", 0);

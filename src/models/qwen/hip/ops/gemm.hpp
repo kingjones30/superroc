@@ -14,6 +14,8 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 
+#include "src/core/hip/split_head.hpp"
+
 namespace superroc::hip {
 
 struct HipblasLtDispatchInfo {
@@ -95,6 +97,14 @@ void LaunchGEMV(
     const void* A, core::GgmlType a_type, const float* x, float* y,
     std::size_t M, std::size_t K, hipStream_t stream = nullptr,
     models::qwen::QwenGemmMode mode = models::qwen::QwenGemmMode::kHipDecode);
+
+/// y[r] = A * x[r] for `rows` packed rows with the kernels of a verify pass,
+/// which read A once for several rows where its type has such a kernel. For
+/// the packed FP4 types every row equals LaunchGEMV of that row bit for bit;
+/// the other types agree within rounding.
+void LaunchSharedRowsGEMV(const void* A, core::GgmlType a_type, const float* x,
+                          float* y, std::size_t rows, std::size_t M,
+                          std::size_t K, hipStream_t stream);
 
 /// opt-c1xx-q8k-gemv: computes y = A * x where A is stored as block_q8_K
 /// ({ float d; int8_t qs[256]; int16_t bsums[16]; }, QK_K=256). The dot runs
@@ -211,6 +221,25 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
                                 std::size_t batch, std::size_t m, std::size_t k,
                                 hipStream_t stream = nullptr);
 
+/// An output head's rows for the two-stage head (split_head.hpp), when the
+/// head is LaunchGEMV for one input, LaunchBatchedQuantGEMMFp32 for more, and
+/// nothing follows it. Null for a format without row code.
+std::unique_ptr<split_head::Rows> GemvSplitHeadRows(const void* weights,
+                                                    core::GgmlType type,
+                                                    std::size_t rows,
+                                                    std::size_t width);
+
+/// Q8_0 up projection with the SiLU multiply folded into its epilogue:
+/// y[b, m] = silu(gate[b, m]) * (X[b, K] * W[M, K]^T), gate holding the
+/// gate projection's output (y may alias gate). Uses the generic
+/// small-batch geometry of LaunchBatchedQuantGEMMFp32, so each product
+/// is bit-identical to the separate up launch; the caller keeps shapes
+/// that take a specialized geometry in that launcher on the old route.
+void LaunchBatchedQ8UpSiluFp32(const void* w, const float* fp32_x,
+                               const float* gate, float* y, std::size_t batch,
+                               std::size_t m, std::size_t k,
+                               hipStream_t stream = nullptr);
+
 /// One launch for two or three Q8_0 projections that share one FP32
 /// activation: Y0[B, M0] = X[B, K] * W0^T, Y1[B, M1] = X * W1^T and, when
 /// m2 != 0, Y2[B, M2] = X * W2^T. Same per-row arithmetic as the Q8_0
@@ -222,6 +251,17 @@ bool TryLaunchFlintVerifyQ8Group(const void* w0, float* y0, std::size_t m0,
                                  const void* w2, float* y2, std::size_t m2,
                                  const float* x, std::size_t batch,
                                  std::size_t k, hipStream_t stream);
+
+/// The Q8_0 projection Y[rows, m] = X[rows, k] * W^T of a reply step's rows and
+/// what follows it in one launch: hidden += Y, normed = rmsnorm(hidden) *
+/// norm_weight and the Q8_1 copy (qs, ds) of normed, for every row. Bit-equal
+/// to the separate launches. Returns false (nothing launched) unless rows is
+/// 2..4, m and k are multiples of 32 and at most 4096.
+bool TryLaunchQ8RowsAddNormQ8(const void* w, const float* x, float* y,
+                              std::size_t rows, std::size_t m, std::size_t k,
+                              float* hidden, const float* norm_weight,
+                              float* normed, float eps, std::int8_t* qs,
+                              float* ds, hipStream_t stream = nullptr);
 
 // Strided Q8_0 batch GEMV, no staging launch.
 void LaunchBatchedQuantGEMMFp32Strided(const void* w, const float* x,

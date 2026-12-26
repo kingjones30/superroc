@@ -241,6 +241,18 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
     descriptors_.push_back(component.descriptor);
 }
 ContinuationAdapter::~ContinuationAdapter() = default;
+std::size_t ContinuationAdapter::CheckpointBytes(const Model& model,
+                                                 core::SessionMode mode,
+                                                 std::uint32_t context,
+                                                 std::uint32_t tokens) {
+  const bool mtp = mode == core::SessionMode::kSpeculative;
+  const auto ratio = model.config().compress_ratio;
+  const ContinuationLayout layout(model.config(), mtp, context,
+                                  model.executor_->max_speculative());
+  const std::uint32_t draft = mtp && tokens != 0 ? tokens - 1 : 0;
+  return layout.PrivateBytes() +
+         layout.RowBytes(tokens, draft, tokens / ratio, draft / ratio);
+}
 ContinuationAdapter::State& ContinuationAdapter::As(cache::Slot& slot) const {
   auto& state = dynamic_cast<State&>(slot);
   if (&state.adapter != this)
@@ -580,6 +592,7 @@ void ContinuationAdapter::BeginRestore(
   state.session->tokens_.resize(target);
   state.session->frontier_token_ = -1;
   state.session->ForgetDraftVocab();
+  state.session->logits_partial_ = false;
   state.session->logits_.resize(model_->VocabSize());
 }
 
@@ -709,8 +722,13 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
   // The last greedy step may have left its frontier row copy and the
   // recurrent, convolution and PLE rollback queued on the model stream;
   // this capture reads them on another stream.
-  if (!state.Checkpoint() && !state.session->WaitLogits())
-    throw std::runtime_error("frontier logits download failed");
+  if (std::string error;
+      !state.Checkpoint() &&
+      (!state.session->WaitLogitsForCopy(&error) ||
+       !model_->executor_->SettleRecurrence(
+           *state.session->session_, &error,
+           dynamic_cast<superroc::hip::TransferStream&>(stream).Native())))
+    throw std::runtime_error(error);
   std::array<std::byte, kContinuationMetadataBytes> host_metadata{};
   if (component.part == ContinuationPart::kMetadata) {
     auto& session = *state.session;
@@ -982,6 +1000,7 @@ bool ContinuationAdapter::Validate(
     return refuse();
   }
   native.position_ = metadata.target;
+  native.behind_.reset();
   native.blocks_ = metadata.blocks;
   native.mtp_.position = metadata.draft;
   native.mtp_.blocks = metadata.draft_blocks;

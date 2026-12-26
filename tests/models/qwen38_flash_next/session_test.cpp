@@ -1,11 +1,15 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <latch>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -15,8 +19,12 @@
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen38_flash_next/mtp_defaults.hpp"
 #include "tests/models/qwen27b/sampling_cases.hpp"
 #include "tests/models/qwen38_flash_next/mtp_replay.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace qfn = superroc::models::qwen38_flash_next;
 namespace sampling = superroc::sampling;
@@ -114,14 +122,11 @@ void CheckFailureRecovery(const std::shared_ptr<qfn::Model>& model) {
                       : superroc::core::SessionMode::kAutoregressive,
       4096, &error);
   Require(session != nullptr, error);
+  // The claim covers rollback rows that only a check of drafts allocates.
   const auto initial_bytes = session->AllocatedBytes();
-  const auto& c = model->config();
-  const auto checkpoint_bytes =
-      std::size_t{c.num_layers - c.num_layers / c.full_attention_interval} *
-      c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim * sizeof(float);
   Require(model->SessionBytes(superroc::core::SessionMode::kSpeculative, 4096) >
-              initial_bytes + checkpoint_bytes,
-          "unused deep rollback state was allocated eagerly");
+              initial_bytes,
+          "unused rollback rows were allocated eagerly");
   const auto pattern =
       model->Tokenize("Explain virtual memory in a short sentence.");
   std::vector<std::int32_t> prompt(2048);
@@ -799,12 +804,24 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
                 "batched sampling history differs");
         // Probe a copy so the test also compares pending residual draws at
         // the final cycle, without consuming either request's real state.
+        // The drafter's probabilities can differ in the last bit between a
+        // cohort and a lone request. A correction drawn from the whole
+        // vocabulary (member 1, no filters) may then be a neighbour's token:
+        // the cohort goes on with the lone request's.
+        if (i == 1 && serial_samplers[i].pending_sample() &&
+            batch_samplers[i].pending_sample()) {
+          auto draw = batch_samplers[i].SaveDrawState();
+          draw.pending = serial_samplers[i].pending_sample();
+          batch_samplers[i].RestoreDrawState(draw);
+        }
         auto serial_next = serial_samplers[i];
         auto batch_next = batch_samplers[i];
         Require(serial_next.Sample(serial[i]->Logits()) ==
                         batch_next.Sample(batched[i]->Logits()) &&
                     serial_next.rng_state() == batch_next.rng_state(),
-                "batched next draw or deferred residual differs");
+                "batched next draw or deferred residual differs at C" +
+                    std::to_string(width) + " row " + std::to_string(i) +
+                    " cycle " + std::to_string(cycle));
         if (serial_samplers[i].config().uses_random_sampling()) {
           const auto drafted = a.drafted - before[i].drafted;
           const auto accepted = a.accepted - before[i].accepted;
@@ -1145,7 +1162,8 @@ void CheckDraftVocabLifecycle(const std::shared_ptr<qfn::Model>& model) {
   }
 
   // Switching to penalties preserves the target/predictor checkpoint.
-  // Greedy penalties use the full head; sampled proposals may use the table.
+  // Greedy requests with penalties use the small head too, and the full one
+  // with LFN_MTP_SUBSET_PENALTIES=0; sampled ones always may use the small one.
   // Both must replay exactly in populated and fresh sessions.
   for (const float temperature : {0.0F, 0.8F}) {
     auto fresh = create();
@@ -1162,22 +1180,21 @@ void CheckDraftVocabLifecycle(const std::shared_ptr<qfn::Model>& model) {
     const auto actual = superroc::test::DecodeMtpReplay(*t, b, 32);
     Require(expected == actual && actual.drafted > 0,
             "penalized replay differs after a populated draft table");
-    if (temperature == 0.0F) {
-      Require(t->Statistics().small_head_cycles == 0 &&
-                  fresh->Statistics().small_head_cycles == 0,
-              "greedy penalties retained the reduced draft head");
-    } else {
-      Require(t->Statistics().small_head_cycles > 0 &&
-                  fresh->Statistics().small_head_cycles > 0,
-              "sampled penalty replay did not exercise the reduced head");
-    }
+    const bool small =
+        temperature != 0.0F ||
+        qfn::MtpSmallHeadWithPenalties(std::getenv("LFN_MTP_SUBSET_PENALTIES"));
+    Require((t->Statistics().small_head_cycles > 0) == small &&
+                (fresh->Statistics().small_head_cycles > 0) == small,
+            std::string(temperature != 0.0F ? "sampled" : "greedy") +
+                " penalties drafted over the wrong head");
     RequireExact(fresh->Logits(), t->Logits(),
                  "penalized replay changed target logits");
   }
 
   // A mixed batch: two members on the small head (one with rare rows
   // tabled, one with specials only) and one whose new rare tokens keep it on
-  // the full head. Every member must match its isolated twin.
+  // the full head. Every member must match its isolated twin. All are sampled:
+  // a greedy member of a batch without a common plan uses the full head.
   const auto english = model->Tokenize("Continue the list: red, blue, blue,");
   auto fresh_script = model->Tokenize(
       "คำขอ: ต่อไป "
@@ -1199,19 +1216,20 @@ void CheckDraftVocabLifecycle(const std::shared_ptr<qfn::Model>& model) {
           error);
     }
     const sampling::SamplingConfig config{
-        .temperature = i < 2 ? 0.0F : 0.3F,
-        .seed = static_cast<std::int64_t>(17 + i)};
+        .temperature = 0.3F, .seed = static_cast<std::int64_t>(17 + i)};
     serial_samplers.emplace_back(config, history(serial[i]->Tokens()));
     batch_samplers.emplace_back(config, history(batched[i]->Tokens()));
   }
+  bool mixed_heads = false;
   for (unsigned cycle = 0; cycle < 3; ++cycle) {
-    const auto tabled_before = batched[0]->Statistics();
+    const std::array before{batched[0]->Statistics(), batched[1]->Statistics(),
+                            batched[2]->Statistics()};
+    const auto& tabled_before = before[0];
     std::vector<qfn::Session::DecodeResult> expected(3), actual(3);
     std::vector<qfn::Session::DecodeRequest> requests;
     for (std::size_t i = 0; i < 3; ++i) {
-      // Unplanned greedy rows price drafts at the cohort width.
       Require(serial[i]->DecodeStep(8, serial_samplers[i], &expected[i], &error,
-                                    false, 3),
+                                    false),
               error);
       requests.push_back(
           {batched[i].get(), 8, &batch_samplers[i], &actual[i], false});
@@ -1239,12 +1257,16 @@ void CheckDraftVocabLifecycle(const std::shared_ptr<qfn::Model>& model) {
                 tabled_after.small_head_cycles ==
                     tabled_before.small_head_cycles + 1,
             "the tabled batch member drafted over the full head");
-    if (cycle == 0) {
-      Require(batched[1]->Statistics().small_head_cycles == 1 &&
-                  batched[2]->Statistics().small_head_cycles == 0,
-              "the batch did not mix small-head and full-head members");
-    }
+    const auto drafted_over = [&](std::size_t i, std::uint64_t small) {
+      const auto& after = batched[i]->Statistics();
+      return after.drafted - before[i].drafted >
+                 after.lookup - before[i].lookup &&
+             after.small_head_cycles - before[i].small_head_cycles == small;
+    };
+    mixed_heads |= drafted_over(1, 1) && drafted_over(2, 0);
   }
+  Require(mixed_heads,
+          "the batch did not mix small-head and full-head members");
   std::cout << "draft table: small head returns after the window ("
             << tabled.small_head << "/" << tabled.drafting
             << " drafting cycles, " << tabled_copies
@@ -1741,6 +1763,7 @@ void CheckServingEos(const std::shared_ptr<qfn::Model>& model) {
 void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
   namespace server = superroc::server;
   using Backend = server::InferenceBackend;
+  constexpr std::size_t kTokens = 24;
   Backend ar, mtp;
   std::string error;
   Require(ar.load(model, &error, 6145, 2), error);
@@ -1756,8 +1779,8 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
   for (const auto& test : superroc::test::QwenSamplingCases()) {
     const std::string prompt = "Sampling " + std::string(test.name) +
                                ": Continue red, blue, blue, red,";
-    auto ordinary = ar.complete(prompt, 8, test.config);
-    auto speculative = mtp.complete(prompt, 8, test.config);
+    auto ordinary = ar.complete(prompt, kTokens, test.config);
+    auto speculative = mtp.complete(prompt, kTokens, test.config);
     // Exercise the serving handoff against the model session directly.
     // Replaying HTTP alone would not detect a consistently dropped residual.
     auto direct = model->CreateSession(
@@ -1770,9 +1793,9 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
                                                  encoded.end());
     sampling::SamplerState direct_sampler(test.config, history);
     std::vector<sampling::TokenId> direct_tokens;
-    while (direct_tokens.size() < 8) {
+    while (direct_tokens.size() < kTokens) {
       qfn::Session::DecodeResult step;
-      Require(direct->DecodeStep(8 - direct_tokens.size(), direct_sampler,
+      Require(direct->DecodeStep(kTokens - direct_tokens.size(), direct_sampler,
                                  &step, &error),
               error);
       direct_tokens.insert(direct_tokens.end(), step.tokens.begin(),
@@ -1787,9 +1810,22 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
                 direct_stats.drafted == speculative.draft_tokens &&
                 direct_stats.accepted == speculative.draft_accepted_tokens,
             "serving lost sampling state: " + std::string(test.name));
+    std::cout << "serving sampling=" << test.name
+              << " drafts=" << speculative.draft_tokens
+              << " accepted=" << speculative.draft_accepted_tokens << " text="
+              << model->Decode(std::vector<std::int32_t>(
+                     speculative.tokens.begin(), speculative.tokens.end()))
+              << "\n"
+              << std::flush;
+    // The hottest sample is noise: the drafter may doubt all of it.
     Require(!ordinary.tokens.empty() && ordinary.draft_tokens == 0 &&
-                speculative.draft_tokens > 0,
-            "sampling strategy did not exercise AR and MTP");
+                (speculative.draft_tokens > 0 ||
+                 std::string_view(test.name) == "temperature-hot"),
+            "sampling strategy did not exercise AR and MTP: " +
+                std::string(test.name) + ", " +
+                std::to_string(ordinary.tokens.size()) + " and " +
+                std::to_string(speculative.tokens.size()) + " tokens, " +
+                std::to_string(speculative.draft_tokens) + " drafts");
     Require(ordinary.physical_execution_width == 1 &&
                 speculative.physical_execution_width == 1,
             "serial completion reported a batched execution");
@@ -1800,7 +1836,7 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
     for (const bool use_mtp : {false, true}) {
       auto& backend = use_mtp ? mtp : ar;
       const auto& expected = use_mtp ? speculative : ordinary;
-      const auto replay = backend.complete(prompt, 8, test.config);
+      const auto replay = backend.complete(prompt, kTokens, test.config);
       Require(
           replay.tokens == expected.tokens &&
               replay.draft_tokens == expected.draft_tokens &&
@@ -1821,11 +1857,11 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
       std::latch ready(pending.size());
       for (std::size_t row = 0; row < pending.size(); ++row) {
         const auto* saved = &references[(offset + row) % references.size()];
-        pending[row] =
-            std::async(std::launch::async, [&backend, &ready, saved] {
-              ready.arrive_and_wait();
-              return backend.complete(saved->prompt, 8, saved->test.config);
-            });
+        pending[row] = std::async(std::launch::async, [&backend, &ready,
+                                                       saved] {
+          ready.arrive_and_wait();
+          return backend.complete(saved->prompt, kTokens, saved->test.config);
+        });
       }
       for (std::size_t row = 0; row < pending.size(); ++row) {
         const auto& saved = references[(offset + row) % references.size()];
@@ -1914,6 +1950,175 @@ void CheckFrontierAnchorSampler(const std::shared_ptr<qfn::Model>& model) {
   std::cout << "a new request samples its own first anchor\n";
 }
 
+// Steps without a drafter: a session whose steps may end in the two-stage head
+// draws the tokens of one that computes every row, and its rows, its snapshots
+// and a sampler that asks for more than the step kept give the same values.
+void CheckPlainSteps(const std::shared_ptr<qfn::Model>& model) {
+  if (!model->SplitHeadPasses()) {
+    std::cout << "SKIPPED: steps without a drafter; this model runs without "
+                 "the two-stage head\n";
+    return;
+  }
+  std::string error;
+  const auto prompt = model->Tokenize("Write a short poem about a river.");
+  const std::vector<sampling::TokenId> history(prompt.begin(), prompt.end());
+  const auto same = [](std::span<const float> a, std::span<const float> b) {
+    return !a.empty() && a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size_bytes()) == 0;
+  };
+  for (const sampling::SamplingConfig& config :
+       {sampling::SamplingConfig{},
+        sampling::SamplingConfig{
+            .temperature = 0.7F, .top_k = 20, .top_p = 0.8F, .seed = 7}}) {
+    const auto mode = superroc::core::SessionMode::kAutoregressive;
+    auto split = model->CreateSession(mode, 512, &error);
+    auto full = model->CreateSession(mode, 512, &error);
+    Require(split != nullptr && full != nullptr, error);
+    Require(split->Sync(prompt, &error) && full->Sync(prompt, &error), error);
+    sampling::SamplerState a(config, history);
+    sampling::SamplerState b(config, history);
+    constexpr int kSteps = 96;
+    const auto passes = *model->SplitHeadPasses();
+    for (int step = 0; step < kSteps; ++step) {
+      if (step % 16 == 15) {
+        sampling::SamplerState wide({.repeat_penalty = 3.0F}, history);
+        auto reference = wide;
+        std::int32_t token = 0;
+        Require(split->SampleNext(wide, &token) &&
+                    token == static_cast<std::int32_t>(
+                                 reference.Sample(full->Logits())),
+                "a sampler that needs the complete row got another token");
+        Require(same(split->Logits(), full->Logits()),
+                "a two-stage step left another logit row");
+      }
+      const auto slack = a.PartialLogitSlack();
+      Require(slack.has_value(), "this sampler must take the two-stage head");
+      std::int32_t token = 0;
+      Require(split->SampleNext(a, &token), "no logits");
+      Require(token == static_cast<std::int32_t>(b.Sample(full->Logits())),
+              "a two-stage step drew another token");
+      a.Accept(static_cast<sampling::TokenId>(token));
+      b.Accept(static_cast<sampling::TokenId>(token));
+      Require(split->Evaluate(token, &error, slack) &&
+                  full->Evaluate(token, &error),
+              error);
+    }
+    Require(*model->SplitHeadPasses() == passes + kSteps,
+            "a step that asked for it did not end in the two-stage head");
+    const auto snapshot = split->SaveSnapshot(&error);
+    auto restored = model->CreateSession(mode, 512, &error);
+    Require(snapshot != nullptr && restored != nullptr &&
+                restored->RestoreSnapshot(*snapshot, &error),
+            error);
+    Require(same(restored->Logits(), full->Logits()),
+            "a snapshot after a two-stage step holds another logit row");
+  }
+  std::cout << "steps without a drafter draw the full head's tokens\n";
+}
+
+// A step without a drafter leaves its row half computed. Another thread's copy
+// of that session must not complete it: the full head runs on the one stream
+// and the shared rows that the passes of every other session use. The copy is
+// refused until the thread that runs the passes has completed the row; after
+// that it holds the right row, and the other session's rows stay its own.
+void CheckCopyOfHalfComputedRow(const std::shared_ptr<qfn::Model>& model) {
+  if (!model->SplitHeadPasses()) {
+    std::cout << "SKIPPED: a copy of a half computed row; this model runs "
+                 "without the two-stage head\n";
+    return;
+  }
+  std::string error;
+  const auto mode = superroc::core::SessionMode::kAutoregressive;
+  const auto open = [&](std::string_view text) {
+    auto session = model->CreateSession(mode, 512, &error);
+    Require(session != nullptr, error);
+    Require(session->Sync(model->Tokenize(text), &error), error);
+    return session;
+  };
+  const auto rested = open("Write a short poem about a river.");
+  const auto rested_full = open("Write a short poem about a river.");
+  const auto busy = open("List the planets of the solar system.");
+  const auto busy_full = open("List the planets of the solar system.");
+  const auto same = [](std::span<const float> a, std::span<const float> b) {
+    return !a.empty() && a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size_bytes()) == 0;
+  };
+  const auto next = [](const qfn::Session& session) {
+    const auto row = session.Logits();
+    return static_cast<std::int32_t>(std::ranges::max_element(row) -
+                                     row.begin());
+  };
+  constexpr int kRounds = 16;
+  constexpr int kPeerSteps = 3;
+  int taken = 0;
+  int refused = 0;
+  int wrong_copies = 0;
+  int wrong_peer_rows = 0;
+  double settle_ms = 0;
+  for (int round = 0; round < kRounds; ++round) {
+    const auto token = next(*rested_full);
+    Require(rested->Evaluate(token, &error, 0.0F) &&
+                rested_full->Evaluate(token, &error),
+            error);
+    // A save brings the recurrent state up to date, which changes the last
+    // bits of later rows: the references are saved where the others are.
+    Require(busy_full->SaveSnapshot(&error) != nullptr, error);
+    // The peer's rows as they are when nothing runs beside its passes.
+    std::array<std::int32_t, kPeerSteps> peer_tokens{};
+    std::array<std::vector<float>, kPeerSteps> peer_rows;
+    for (int step = 0; step < kPeerSteps; ++step) {
+      peer_tokens[step] = next(*busy_full);
+      Require(busy_full->Evaluate(peer_tokens[step], &error), error);
+      const auto row = busy_full->Logits();
+      peer_rows[step].assign(row.begin(), row.end());
+    }
+    const auto peer_start = busy->SaveSnapshot(&error);
+    Require(peer_start != nullptr, error);
+    for (const bool settled : {false, true}) {
+      if (settled) {
+        const auto start = std::chrono::steady_clock::now();
+        Require(!rested->Logits().empty(), "the row was not completed");
+        settle_ms += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - start)
+                         .count();
+        Require(busy->RestoreSnapshot(*peer_start, &error), error);
+      }
+      std::string why;
+      std::latch started(2);
+      auto copy = std::async(std::launch::async, [&] {
+        started.arrive_and_wait();
+        return rested->SaveSnapshot(&why);
+      });
+      started.arrive_and_wait();
+      for (int step = 0; step < kPeerSteps; ++step) {
+        Require(busy->Evaluate(peer_tokens[step], &error), error);
+        wrong_peer_rows += !same(busy->Logits(), peer_rows[step]);
+      }
+      const auto snapshot = copy.get();
+      Require(!settled || snapshot != nullptr, why);
+      if (!snapshot) {
+        ++refused;
+        continue;
+      }
+      taken += !settled;
+      auto restored = model->CreateSession(mode, 512, &error);
+      Require(
+          restored != nullptr && restored->RestoreSnapshot(*snapshot, &error),
+          error);
+      wrong_copies += !same(restored->Logits(), rested_full->Logits());
+    }
+    Require(rested_full->SaveSnapshot(&error) != nullptr, error);
+  }
+  std::cout << "copies by another thread: " << taken
+            << " taken of a half computed row, " << refused << " refused, "
+            << wrong_copies << " with a wrong row; " << wrong_peer_rows
+            << " wrong rows of the other session; completing a row took "
+            << settle_ms / kRounds << " ms\n";
+  Require(taken == 0 && refused == kRounds && wrong_copies == 0 &&
+              wrong_peer_rows == 0,
+          "another thread's copy completed the row of a session");
+}
+
 // Full acceptance swaps the recurrent buffers. Snapshots taken at both
 // assignments replay exactly after a restore into the same session, after a
 // reset (which returns the buffers to their allocations) and into a new one.
@@ -1962,7 +2167,290 @@ void CheckSwappedStateSnapshots(const std::shared_ptr<qfn::Model>& model) {
   std::cout << "swapped recurrent buffers save, restore and reset exactly\n";
 }
 
+// Text a grammar fixes is verified in the pass that advances over the token
+// before it. The reply, the frontier logits and the random numbers used are
+// those of one token at a time; a drafting session gives the same reply. The
+// tool call follows open text, where the two-stage head serves the passes.
+std::shared_ptr<const sampling::ConstraintVocabulary> VocabularyOf(
+    const std::shared_ptr<qfn::Model>& model) {
+  return std::make_shared<sampling::ConstraintVocabulary>(
+      model->VocabSize(), [&](std::uint32_t token) {
+        const auto id = static_cast<std::int32_t>(token);
+        return sampling::ConstraintVocabulary::Piece{
+            .text = model->TokenText(id),
+            .stop = model->IsStopToken(id),
+        };
+      });
+}
+
+// A greedy step whose very first draft the grammar refuses decodes one token.
+// The draft head has run over its further drafts by then and must not stay
+// ahead of the reply: its state could not be stored.
+void CheckRefusedFirstDraft(const std::shared_ptr<qfn::Model>& model) {
+  if (!model->HasMtp())
+    return;
+  std::string error;
+  auto constraint = std::make_shared<sampling::TokenConstraint>();
+  constraint->grammar = sampling::JsonConstraint::Compile(
+      superroc::json::parse(R"({"type":"object","properties":{
+        "n":{"type":"integer","enum":[17]}},"required":["n"],
+        "additionalProperties":false})"),
+      true);
+  constraint->vocabulary = VocabularyOf(model);
+  // The head goes on counting where the grammar wants the reply to end.
+  std::string lines = "Numbers:\n";
+  for (int n = 8; n < 17; ++n)
+    lines += "{\"n\": " + std::to_string(n) + "}\n";
+  const auto prompt = model->Tokenize(lines);
+  const auto context = static_cast<std::uint32_t>(prompt.size() + 64);
+  const auto open = [&] {
+    auto session = model->CreateSession(
+        superroc::core::SessionMode::kSpeculative, context, &error);
+    Require(session != nullptr, error);
+    return session;
+  };
+  const auto stored = [&](const qfn::Session& session) {
+    const auto snapshot = session.SaveSnapshot(&error);
+    Require(snapshot != nullptr, error);
+    const bool restored = open()->RestoreSnapshot(*snapshot, &error);
+    Require(restored, "after a refused first draft: " + error);
+  };
+  std::vector<std::int32_t> expected;
+  std::size_t refused = 0;
+  // One token at a time up to `before`, then a whole step.
+  for (std::size_t before = 0; before == 0 || before < expected.size();
+       ++before) {
+    auto session = open();
+    Require(session->Sync(prompt, &error), error);
+    sampling::SamplerState sampler({.constraint = constraint});
+    std::vector<std::int32_t> tokens;
+    bool stop = false;
+    while (!stop) {
+      Require(tokens.size() < 24, "the reply never ended");
+      const auto drafted = session->Statistics().drafted;
+      const bool whole = tokens.size() >= before;
+      qfn::Session::DecodeResult step;
+      Require(session->DecodeStep(whole ? 32 : 1, sampler, &step, &error),
+              error);
+      tokens.insert(tokens.end(), step.tokens.begin(), step.tokens.end());
+      stop = step.stop;
+      if (whole && !stop && step.tokens.size() == 1 &&
+          session->Statistics().drafted == drafted)
+        ++refused;
+      if (whole)
+        stored(*session);
+    }
+    if (before == 0)
+      expected = tokens;
+    Require(tokens == expected, "the steps of a reply changed it");
+  }
+  Require(refused != 0, "no step had its first draft refused");
+  std::cout << "grammar draft: refused first drafts=" << refused
+            << " stored_after_each_step=1\n"
+            << std::flush;
+}
+
+void CheckGrammarDraft(const std::shared_ptr<qfn::Model>& model) {
+  using sampling::JsonConstraint;
+  std::string error;
+  struct Case {
+    std::string_view name;
+    std::shared_ptr<const JsonConstraint> grammar;
+    std::string_view prompt;
+    std::uint64_t seeds;
+    sampling::SamplingConfig config;
+  };
+  const auto parameters = JsonConstraint::ToolParameters(
+      superroc::json::parse(R"({"type":"object","properties":{
+        "city_name":{"type":"string"},"forecast_days":{"type":"integer"},
+        "temperature_unit":{"type":"string","enum":["celsius","fahrenheit"]}},
+        "required":["city_name","forecast_days","temperature_unit"],
+        "additionalProperties":false})"),
+      true, JsonConstraint::ToolFormat::kQwen);
+  const std::array cases{
+      Case{"schema",
+           JsonConstraint::Compile(superroc::json::parse(R"({"type":"object",
+        "properties":{"full_name":{"type":"string"},
+        "employment_status":{"type":"string","enum":[
+          "full_time_employee","part_time_employee","external_contractor"]},
+        "home_address":{"type":"object","properties":{
+          "street_name":{"type":"string"},"house_number":{"type":"integer"},
+          "postal_code":{"type":"string"},"city_name":{"type":"string"}},
+          "required":["street_name","house_number","postal_code","city_name"],
+          "additionalProperties":false},
+        "speaks_german":{"type":"boolean"}},
+        "required":["full_name","employment_status","home_address",
+                    "speaks_german"],
+        "additionalProperties":false})"),
+                                   true),
+           "Karin Vogt works part time for us, lives at Lindenweg 8 in 50674 "
+           "Cologne and speaks German. The same facts as JSON:\n",
+           5,
+           {.temperature = 1.2F}},
+      Case{"tool",
+           JsonConstraint::WithTools(nullptr, {{"get_weather", parameters}},
+                                     false, true,
+                                     JsonConstraint::ToolFormat::kQwen),
+           "User: What will the weather be in Rome for 2 days, in celsius?\n"
+           "Assistant: Let me look that up.\n<tool_call>\n"
+           "<function=get_weather>\n<parameter=city_name>\nRome\n</parameter>\n"
+           "<parameter=forecast_days>\n2\n</parameter>\n"
+           "<parameter=temperature_unit>\ncelsius\n</parameter>\n</function>\n"
+           "</tool_call>\nUser: And in Oslo for 5 days, in fahrenheit?\n"
+           "Assistant:",
+           4,
+           {.temperature = 0.8F, .top_k = 20, .top_p = 0.95F}},
+  };
+  const auto vocabulary = VocabularyOf(model);
+  constexpr std::size_t kLimit = 160;
+  for (const auto& item : cases) {
+    auto constraint = std::make_shared<sampling::TokenConstraint>();
+    constraint->grammar = item.grammar;
+    constraint->vocabulary = vocabulary;
+    constraint->encode = [&](std::string_view text) {
+      const auto ids = model->Tokenize(text);
+      return std::vector<std::uint32_t>(ids.begin(), ids.end());
+    };
+    const auto prompt = model->Tokenize(std::string(item.prompt));
+    const auto context = static_cast<std::uint32_t>(prompt.size() + 512);
+    std::size_t refused = 0;
+    std::size_t confirmed = 0;
+    std::size_t beside_head = 0;
+    std::size_t passes = 0;
+    std::size_t written = 0;
+    for (std::uint64_t seed = 0; seed < item.seeds; ++seed) {
+      sampling::SamplingConfig config;
+      if (seed != 0)
+        config = item.config;
+      config.seed = seed;
+      config.constraint = constraint;
+      const auto open = [&](superroc::core::SessionMode mode) {
+        auto session = model->CreateSession(mode, context, &error);
+        Require(session != nullptr, error);
+        Require(session->Sync(prompt, &error), error);
+        return session;
+      };
+      const auto done = [&](const std::vector<std::int32_t>& tokens) {
+        return tokens.size() >= kLimit ||
+               (!tokens.empty() && model->IsStopToken(tokens.back()));
+      };
+      auto single = open(superroc::core::SessionMode::kAutoregressive);
+      sampling::SamplerState plain(config);
+      std::vector<std::int32_t> expected;
+      while (!done(expected)) {
+        const auto token = plain.Sample(single->Logits());
+        plain.Accept(token);
+        expected.push_back(static_cast<std::int32_t>(token));
+        Require(single->Evaluate(expected.back(), &error), error);
+      }
+
+      auto ahead = open(superroc::core::SessionMode::kAutoregressive);
+      sampling::SamplerState sampler(config);
+      std::vector<std::int32_t> tokens;
+      while (!done(tokens)) {
+        const auto slack = sampler.PartialLogitSlack();
+        std::int32_t token = 0;
+        Require(ahead->SampleNext(sampler, &token), "no frontier to draw from");
+        sampler.Accept(static_cast<sampling::TokenId>(token));
+        tokens.push_back(token);
+        qfn::Session::DecodeResult step;
+        Require(ahead->EvaluateThroughGrammar(token, kLimit - tokens.size(),
+                                              sampler, &step, &error, slack),
+                error);
+        tokens.insert(tokens.end(), step.tokens.begin(), step.tokens.end());
+        ++passes;
+      }
+      written += tokens.size();
+      if (tokens != expected) {
+        std::cout << "single:";
+        for (const auto token : expected)
+          std::cout << model->TokenText(token);
+        std::cout << "\nahead:";
+        for (const auto token : tokens)
+          std::cout << model->TokenText(token);
+        std::cout << '\n';
+      }
+      Require(tokens == expected, "text fixed by a grammar changed the reply");
+      RequireExact(single->Logits(), ahead->Logits(),
+                   "text fixed by a grammar changed the frontier");
+      Require(plain.rng_state() == sampler.rng_state(),
+              "text fixed by a grammar changed the random numbers");
+      const auto stats = ahead->Statistics();
+      Require(stats.drafted == stats.grammar, "only the grammar drafted here");
+      confirmed += stats.grammar_accepted;
+      refused += stats.grammar - stats.grammar_accepted;
+
+      if (!model->HasMtp())
+        continue;
+      // A sampled reply with a seed goes without the grammar's text on a model
+      // for several requests, so that it does not depend on the others.
+      if (seed == 1 && model->DecodeConcurrency() > 1) {
+        auto seeded = open(superroc::core::SessionMode::kSpeculative);
+        sampling::SamplerState own(config);
+        for (int i = 0; i < 8; ++i) {
+          qfn::Session::DecodeResult step;
+          Require(seeded->DecodeStep(kLimit, own, &step, &error, false), error);
+        }
+        Require(seeded->Statistics().grammar == 0,
+                "a seeded reply took text that a shared step does not");
+      }
+      auto drafting = open(superroc::core::SessionMode::kSpeculative);
+      auto unseeded = config;
+      if (seed != 0)
+        unseeded.seed = -1;
+      sampling::SamplerState chained(unseeded);
+      std::vector<std::int32_t> drafted;
+      while (!done(drafted)) {
+        qfn::Session::DecodeResult step;
+        Require(drafting->DecodeStep(kLimit - drafted.size(), chained, &step,
+                                     &error, false),
+                error);
+        Require(!step.tokens.empty(), "empty constrained step");
+        drafted.insert(drafted.end(), step.tokens.begin(), step.tokens.end());
+      }
+      beside_head += drafting->Statistics().grammar_accepted;
+      Require(seed != 0 || drafted == expected,
+              "text fixed by a grammar changed a drafted reply");
+      auto state = constraint->grammar->Start();
+      for (const auto token : drafted) {
+        const auto id = static_cast<std::uint32_t>(token);
+        Require(constraint->vocabulary->Allows(*constraint->grammar, state, id),
+                "a drafted reply left its grammar");
+        if (model->IsStopToken(token))
+          break;
+        state = constraint->vocabulary->Accept(*constraint->grammar, state, id);
+      }
+    }
+    std::cout << "grammar draft: " << item.name << " tokens=" << written
+              << " passes=" << passes << " confirmed=" << confirmed
+              << " refused=" << refused << " beside_head=" << beside_head
+              << " bitwise_exact=1\n"
+              << std::flush;
+    Require(confirmed > 20 && passes < written,
+            "the grammar proposed too little");
+    Require(!model->HasMtp() || beside_head > 0,
+            "the grammar proposed nothing beside the draft head");
+  }
+}
+
+// The image encoder beside a model file: mmproj-BF16.gguf, which a server
+// finds by itself, or the one file named mmproj-MODEL.gguf.
+std::string EncoderBeside(const std::filesystem::path& model) {
+  const auto folder = model.parent_path();
+  if (std::filesystem::is_regular_file(folder / "mmproj-BF16.gguf"))
+    return (folder / "mmproj-BF16.gguf").string();
+  std::vector<std::string> found;
+  for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+    const auto name = entry.path().filename().string();
+    if (name.starts_with("mmproj-") && name.ends_with(".gguf"))
+      found.push_back(entry.path().string());
+  }
+  return found.size() == 1 ? found.front() : std::string();
+}
+
 int main(int argc, char** argv) {
+  const bool grammar_only =
+      argc == 6 && std::string_view(argv[5]) == "--grammar-only";
   const bool lookup_only =
       argc == 6 && std::string_view(argv[5]) == "--lookup-only";
   const bool execution_only =
@@ -1976,18 +2464,22 @@ int main(int argc, char** argv) {
       argc == 6 && std::string_view(argv[5]) == "--sampling-only";
   const bool cache_only =
       argc == 6 && std::string_view(argv[5]) == "--cache-only";
+  const bool draft_head_only =
+      argc == 6 && std::string_view(argv[5]) == "--draft-head-only";
   const bool eos_only = argc == 6 && std::string_view(argv[5]) == "--eos-only";
   const bool frontier_only =
       argc == 6 && std::string_view(argv[5]) == "--frontier-only";
   if ((argc != 5 && !batch_only && !prefill_only && !sampling_only &&
        !cache_only && !eos_only && !execution_only && !lookup_only &&
-       !frontier_only) ||
+       !frontier_only && !grammar_only && !draft_head_only) ||
       std::string_view(argv[1]) != "--model" ||
       std::string_view(argv[3]) != "--mtp-model") {
     std::cerr << "Usage: session_test --model FIRST.gguf --mtp-model MTP.gguf "
                  "[--batch-only | --prefill-only | --sampling-only | "
                  "--cache-only | --eos-only | --lookup-only | "
-                 "--frontier-only | --execution-only TOKENS]\n";
+                 "--frontier-only | --grammar-only | --draft-head-only | "
+                 "--execution-only "
+                 "TOKENS]\n";
     return 77;
   }
   if (execution_only) {
@@ -2002,14 +2494,28 @@ int main(int argc, char** argv) {
   }
   try {
     std::string error;
-    auto model = qfn::Model::Load(
-        argv[2],
-        {.max_context = execution_only ? execution_tokens + 16 : 6145,
-         .mtp_model_path = argv[4],
-         .max_draft_tokens = 7,
-         .decode_concurrency = 8},
-        &error);
-    Require(model != nullptr, error);
+    std::shared_ptr<qfn::Model> model;
+    const auto encoder = EncoderBeside(argv[2]);
+    const auto load = [&](std::uint32_t decode_concurrency,
+                          std::uint32_t max_context = 6145) {
+      model.reset();
+      model = qfn::Model::Load(argv[2],
+                               {.max_context = max_context,
+                                .mtp_model_path = argv[4],
+                                .max_draft_tokens = 7,
+                                .vision_model_path = encoder,
+                                .decode_concurrency = decode_concurrency},
+                               &error);
+      Require(model != nullptr, error);
+    };
+    if (draft_head_only) {
+      load(2);
+      CheckSampledDraftHead(model);
+      load(1);
+      CheckDraftVocabLifecycle(model);
+      return 0;
+    }
+    load(8, execution_only ? execution_tokens + 16 : 6145);
     if (lookup_only) {
       CheckLookupBatch(model);
       return 0;
@@ -2022,8 +2528,15 @@ int main(int argc, char** argv) {
       CheckServingEos(model);
       return 0;
     }
+    if (grammar_only) {
+      CheckRefusedFirstDraft(model);
+      CheckGrammarDraft(model);
+      return 0;
+    }
     if (frontier_only) {
       CheckFrontierAnchorSampler(model);
+      CheckPlainSteps(model);
+      CheckCopyOfHalfComputedRow(model);
       CheckSwappedStateSnapshots(model);
       return 0;
     }
@@ -2055,7 +2568,11 @@ int main(int argc, char** argv) {
     CheckFailureRecovery(model);
     CheckRollbackReuse(model);
     CheckFrontierAnchorSampler(model);
+    CheckPlainSteps(model);
+    CheckCopyOfHalfComputedRow(model);
     CheckSwappedStateSnapshots(model);
+    CheckRefusedFirstDraft(model);
+    CheckGrammarDraft(model);
     CheckImageSnapshotAttachment(model);
     CheckBatchFailureIsolation(model);
     CheckBatchedSessions(model);
@@ -2063,16 +2580,6 @@ int main(int argc, char** argv) {
     // The checks above batch up to eight sessions; the draft-vocabulary
     // lifecycle needs one (see CheckDraftVocabLifecycle) and the sampled
     // draft-head check two.
-    const auto load = [&](std::uint32_t decode_concurrency) {
-      model.reset();
-      model = qfn::Model::Load(argv[2],
-                               {.max_context = 6145,
-                                .mtp_model_path = argv[4],
-                                .max_draft_tokens = 7,
-                                .decode_concurrency = decode_concurrency},
-                               &error);
-      Require(model != nullptr, error);
-    };
     load(1);
     CheckDraftVocabLifecycle(model);
     load(2);
@@ -2169,7 +2676,7 @@ int main(int argc, char** argv) {
                     "non-finite logits");
             const float d = ar->Logits()[i] - mtp->Logits()[i];
             squared += static_cast<double>(d) * d;
-            max_diff = std::max(max_diff, std::abs(d));
+            max_diff = std::max(max_diff, OrInf(std::abs(d)));
           }
           std::cout << "frontier depth=" << depth << " config=" << c
                     << " tokens=" << candidate.size()

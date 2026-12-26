@@ -50,6 +50,37 @@ What is still the distribution's job:
 system: it names the exact missing library rather than the usual
 "cannot open shared object file" line.
 
+## The Linux kernel and CVE-2026-143645
+
+Linux 5.14 and later have a fault in the AMD GPU driver
+([CVE-2026-143645](https://www.cve.org/CVERecord?id=CVE-2026-143645)). When
+memory is short, the kernel moves pages or writes them to swap. If it takes
+pages away from two registered memory ranges of one program at the same
+moment, the driver waits for the GPU only once, and a copy that is still
+running writes to, or reads from, a page that has a new owner. The result is
+wrong data without any error message.
+
+It is fixed in 6.1.195, 6.6.165, 6.12.121, 6.18.67, 7.3.8 and 7.4. Kernels of a
+distribution have numbers of their own; the fix is in if this prints a line
+(Ubuntu and Debian):
+
+```bash
+zgrep -h "wait for the queue quiesce in concurrent SVM evictions" \
+  /usr/share/doc/linux-image-$(uname -r)/changelog.Debian.gz
+```
+
+Super Roc works around it on every kernel. Since 0.20.0 it starts the GPU
+runtime with `GPU_PINNED_MIN_XFER_SIZE=1048576` and
+`HSA_USERPTR_FOR_PAGED_MEM=0`, so copies go through buffers that the kernel
+cannot move. A value you set yourself is kept, and setting either of them gives
+the protection up.
+
+Two kinds of memory are left that the kernel can still move: the part of a model
+and its conversations that does not fit the memory the GPU driver may use, and
+the weights of models that the GPU reads from ordinary memory.
+What you can do today: use a kernel with the fix, or keep enough memory free,
+so that the kernel has no reason to move pages.
+
 ## The container
 
 The image holds the release archive plus the ROCm 7.2 runtime packages the

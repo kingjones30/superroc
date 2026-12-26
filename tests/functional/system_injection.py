@@ -1,9 +1,9 @@
 """Mid-conversation system/developer messages: acceptance, effect and reuse.
 
-Qwen3.8's template accepts one leading system turn, so Qwen hoists later
-system/developer messages into it and the injection turn is prefilled again;
-DeepSeek renders them in place. Injection-turn reuse is therefore recorded, not
-required. The message then stays put, so the following turn must reuse it all.
+Every message stays where the client sent it, so the prompt before it does not
+change: the request that adds one must reuse the whole earlier prompt, and so
+must the turn after it. A message inserted into an already-served request must
+reuse the turns before the insertion.
 """
 
 from copy import deepcopy
@@ -12,7 +12,7 @@ import sys
 
 def history(label):
     # A long conversation body after a short system prompt, as in agent
-    # sessions, so the evidence shows the cost of rewriting the prompt head.
+    # sessions, so a rewritten prompt head shows up as a large prefill.
     return [
         {"role": "system", "content": label + "\nYou are a terse assistant."},
         {"role": "user", "content": "Background notes:\n" +
@@ -77,7 +77,7 @@ def check_system_injection(client, model, checks, chat_result):
             {"role": "user", "content": QUESTION},
         ]
         warm = record(label + "_injected", chat_result(client, injected))
-        evidence(label + "_injected", first_total, chat_work(warm), required=False)
+        evidence(label + "_injected", first_total, chat_work(warm), required=True)
         control_request = deepcopy(injected)
         control_request["extra_body"]["cache_prompt"] = False
         control = record(label + "_cold_control", chat_result(client, control_request))
@@ -94,16 +94,19 @@ def check_system_injection(client, model, checks, chat_result):
         assert later["text"].strip() == "BETA", later
 
     # The exact #339 shape: a reminder inserted before the latest user turn of
-    # an already-served request.
+    # an already-served request. The request that opened the conversation is the
+    # point up to which the history is unchanged.
     label = "system_injection_chat_before_last_user"
     request = dict(model=model, messages=history(label), temperature=0, seed=37,
                    max_completion_tokens=16, extra_body={
                        "chat_template_kwargs": {"enable_thinking": False}})
-    first_total = chat_work(record(label + "_first", chat_result(client, request)))[0]
+    opening = {**request, "messages": request["messages"][:2]}
+    opening_total = chat_work(record(label + "_opening", chat_result(client, opening)))[0]
+    record(label + "_first", chat_result(client, request))
     request["messages"][-1:-1] = [{"role": "system", "content": REMINDER}]
     request["messages"][-1]["content"] = QUESTION
     before_last = record(label + "_injected", chat_result(client, request))
-    evidence(label + "_injected", first_total, chat_work(before_last), required=False)
+    evidence(label + "_injected", opening_total, chat_work(before_last), required=True)
     assert before_last["text"].strip() == "BETA", before_last
 
     # Responses: Codex records developer items before later user turns.
@@ -123,7 +126,7 @@ def check_system_injection(client, model, checks, chat_result):
     warm = client.responses.create(**injected)
     record(label + "_injected", warm.to_dict())
     evidence(label + "_injected", response_work(first)[0], response_work(warm),
-             required=False)
+             required=True)
     assert warm.status == "completed" and warm.output_text.strip() == "BETA", warm
     followup = {**injected, "input": [*injected["input"], *warm.output,
                                       {"role": "user", "content": QUESTION}]}

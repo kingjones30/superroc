@@ -54,7 +54,9 @@ These are a different model version and file, so they are a reference, not a mat
 - `general.architecture` is `muse-glimmer`. [Super ROC](https://github.com/kingjones30/superroc) serves it from release
   **0.26.5** on: OpenAI-compatible HTTP server, the Muse Glimmer 1.5 chat template (pinned and rendered natively),
   reasoning, thinking off, native tool calls, the conversation cache in RAM and on disk, and DFlash2 drafting with exact
-  verification (every drafted token is checked against the model's own next token before it is kept).
+  verification (every drafted token is checked against the model's own next token before it is kept). Greedy replies
+  with the drafter are not always word for word those without it: checking several tokens at once rounds slightly
+  differently.
 
 ## Files
 
@@ -90,6 +92,7 @@ superroc serve llm -m Muse-Glimmer-1.5-30B-Q4_0-ROCmFP4-FAST.gguf \
   {"enable_thinking": false}`. Give `max_tokens` room for the reasoning as well as the answer.
 - `--draft-tokens 4` is the setup measured on this page.
 - Checked on this build: thinking at every strength and thinking off, each with and without a tool offered (50 of 50 cases answered correctly); tool calls with thinking off name only the user or an offered tool (30 of 30); two-call tool turns and the follow-up; 48 of 48 repeated requests identical; 3 of 3 image questions.
+- `SUPERROC_QWEN_SPLIT_HEAD=1` reads the output head in two stages: a short copy names the few rows that can hold the best tokens, and only those are computed in full. The replies are the same.
 
 ## Quality
 

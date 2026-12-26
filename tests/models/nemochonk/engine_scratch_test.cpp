@@ -54,6 +54,51 @@ int main() {
     ++failures;
   }
 
+  // Prompts that grow a little each turn must not grow the memory each turn.
+  using superroc::models::nemochonk::WorkRoomRows;
+  const auto same = [](const char* what, std::uint32_t got,
+                       std::uint32_t want) {
+    std::printf("%-44s %6u %s %6u\n", what, got, got == want ? "==" : "FAILS",
+                want);
+    failures += got != want;
+  };
+  same("one row", WorkRoomRows(1, 65536), 1);
+  same("a draft check", WorkRoomRows(8, 65536), 8);
+  same("a short turn", WorkRoomRows(9, 65536), 256);
+  same("a turn", WorkRoomRows(257, 65536), 4096);
+  same("a longer turn", WorkRoomRows(3378, 65536), 4096);
+  same("a page", WorkRoomRows(4097, 65536), 16384);
+  same("a long page", WorkRoomRows(9000, 65536), 16384);
+  same("a chunk above the default", WorkRoomRows(16385, 65536), 32768);
+  same("the widest pass", WorkRoomRows(16384, 16384), 16384);
+  same("never above the widest pass", WorkRoomRows(9000, 10000), 10000);
+  same("a small context", WorkRoomRows(300, 1024), 1024);
+  same("a tiny context", WorkRoomRows(20, 100), 100);
+
+  // A long prompt goes on in short passes when the memory for wide ones is
+  // not there.
+  using superroc::models::nemochonk::PassRowsInMemory;
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+  constexpr std::uint64_t kNeed = 6 * kGiB, kHeld = 2 * kGiB;
+  same("room for a wide pass",
+       PassRowsInMemory(16384, kNeed, kHeld, 8 * kGiB, 0), 16384);
+  same("less than 4 GiB would stay free",
+       PassRowsInMemory(16384, kNeed, kHeld, 8 * kGiB - 1, 0), 4096);
+  same("held already", PassRowsInMemory(16384, kNeed, kNeed, 0, 1), 16384);
+  same("above the limit",
+       PassRowsInMemory(5000, kNeed, kHeld, 90 * kGiB, 5 * kGiB), 4096);
+  same("at the limit",
+       PassRowsInMemory(5000, kNeed, kHeld, 90 * kGiB, 6 * kGiB), 5000);
+  same("a short pass is never cut", PassRowsInMemory(4096, kNeed, 0, 0, 1),
+       4096);
+
+  using superroc::models::nemochonk::WideWorkAtStart;
+  same("wide from the start", WideWorkAtStart(kNeed, 38 * kGiB, 0), 1);
+  same("less than 32 GiB would stay free",
+       WideWorkAtStart(kNeed, 38 * kGiB - 1, 0), 0);
+  same("wide is above the limit",
+       WideWorkAtStart(kNeed, 90 * kGiB, 6 * kGiB - 1), 0);
+
   if (failures != 0) {
     std::printf("engine_scratch_test: FAIL (%d checks)\n", failures);
     return 1;

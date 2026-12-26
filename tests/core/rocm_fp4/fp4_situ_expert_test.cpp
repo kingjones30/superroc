@@ -35,6 +35,7 @@
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_moe_prefill_situ.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "tests/testing/step_set.hpp"
 
 namespace {
 
@@ -786,6 +787,9 @@ int RunPrefill(const std::string& path, int want_qtype, int layer, int tokens,
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   // Argument rejection before any file is needed.
   DeviceBuf tiny(1024);
   SITU_EXPECT(tiny.p != nullptr, "alloc tiny");

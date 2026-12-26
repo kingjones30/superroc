@@ -19,6 +19,9 @@
 
 #include "src/models/inkling2/hip/inkling2_decode_attention.hpp"
 #include "src/models/inkling2/hip/inkling2_prefill_attention.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -196,8 +199,8 @@ std::vector<float> RunCase(std::mt19937& rng, const std::string& name,
   for (std::size_t i = 0; i < scores_elems; ++i) {
     const double d = std::fabs(static_cast<double>(got_scores[i]) -
                                static_cast<double>(ref_scores[i]));
-    if (d > s_diff) {
-      s_diff = d;
+    if (OrInf(d) > s_diff) {
+      s_diff = OrInf(d);
     }
     const double a = std::fabs(static_cast<double>(ref_scores[i]));
     if (a > s_ref) {

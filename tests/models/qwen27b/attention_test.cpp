@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -10,6 +11,10 @@
 #include <numeric>
 #include <span>
 #include <vector>
+
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -42,7 +47,7 @@ float Sample(std::size_t index, std::size_t salt) {
   return std::sin(static_cast<float>((index * 7U) + (salt * 13U) + 1U)) * 0.5F;
 }
 
-enum class Route { kScalar, kWave, kTiled, kSplit };
+enum class Route { kScalar, kWave, kTiled, kSplit, kMatrix, kMatrixAnywhere };
 
 // Independent equations from z-lab/dflash model_mlx.py, pinned in eval/README.
 // Keep these small operator checks with the ring/attention checks.
@@ -536,6 +541,8 @@ void TestBatchedSelectorSoftcap() {
 /// product in a different order -- the reference walks head_dim in one thread,
 /// the candidates reduce across a wave -- so the comparison is a float
 /// tolerance, not bit equality.
+constexpr float kMatrixTolerance = 5e-4F;  // its operands are halves
+
 float MaxRouteDifference(Route route, std::uint32_t current_pos,
                          std::uint32_t history_length,
                          std::uint32_t block_count,
@@ -634,6 +641,26 @@ float MaxRouteDifference(Route route, std::uint32_t current_pos,
         split_keys);
     HIP_CHECK(hipDeviceSynchronize());
   }
+  if (route == Route::kMatrix || route == Route::kMatrixAnywhere) {
+    const std::size_t scratch_elements =
+        superroc::hip::kernels::DFlashAttentionSplitScratchElements(
+            block_count, kNumQueryHeads, kHeadDim);
+    // What an earlier launch left behind must not show.
+    superroc::test::DeviceBuffer<float> d_scratch(
+        std::vector<float>(scratch_elements, NAN));
+    superroc::test::DeviceBuffer<std::uint32_t> d_pos(
+        std::vector<std::uint32_t>{current_pos});
+    const bool anywhere = route == Route::kMatrixAnywhere;
+    superroc::test::Expect(
+        superroc::hip::kernels::LaunchDFlashNonCausalAttentionMatrix(
+            d_q, d_ring_k, d_ring_v, d_block_k, d_block_v, d_wave_out,
+            anywhere ? 0U : current_pos, anywhere ? 0U : history_length,
+            block_count, window, kNumQueryHeads, kNumKvHeads, kHeadDim, scale,
+            nullptr, window, d_scratch.data(), scratch_elements, false,
+            anywhere ? d_pos.data() : nullptr),
+        "the matrix route refused a drafter's shape");
+    HIP_CHECK(hipDeviceSynchronize());
+  }
   HIP_CHECK(hipDeviceSynchronize());
 
   std::vector<float> scalar_out(q_elements);
@@ -658,8 +685,8 @@ float MaxRouteDifference(Route route, std::uint32_t current_pos,
     superroc::test::Expect(std::isfinite(wave_out[index]),
                            "DFlash candidate attention produced a non-finite "
                            "output");
-    max_difference =
-        std::max(max_difference, std::abs(scalar_out[index] - wave_out[index]));
+    max_difference = std::max(
+        max_difference, OrInf(std::abs(scalar_out[index] - wave_out[index])));
   }
   // Independent double-precision softmax for the first/last query and GQA
   // group. All proposal keys are visible; only historical keys are windowed.
@@ -698,7 +725,10 @@ float MaxRouteDifference(Route route, std::uint32_t current_pos,
               scores[key] * values[row * kv_dim + kv_head * kHeadDim + d];
         }
         superroc::test::Expect(
-            std::abs(wave_out[q_offset + d] - reference / denominator) < 1e-5,
+            std::abs(wave_out[q_offset + d] - reference / denominator) <
+                (route == Route::kMatrix || route == Route::kMatrixAnywhere
+                     ? kMatrixTolerance
+                     : 1e-5F),
             "DFlash attention differs from the windowed softmax equation");
       }
     }
@@ -725,6 +755,14 @@ void TestRouteEquivalence(std::uint32_t current_pos,
             << ": max |scalar - tiled| = " << tiled << "\n";
   superroc::test::Expect(tiled < 1e-5F,
                          "DFlash tiled attention diverges from the reference");
+  for (const auto route : {Route::kMatrix, Route::kMatrixAnywhere}) {
+    const float matrix =
+        MaxRouteDifference(route, current_pos, history_length, block_count);
+    std::cout << "DFlash non-causal attention " << label
+              << ": max |scalar - matrix| = " << matrix << "\n";
+    superroc::test::Expect(matrix < kMatrixTolerance,
+                           "DFlash matrix attention diverges");
+  }
   // Forced short ranges, then the production range length.
   for (const auto split_keys : {kTestSplitKeys, 0U}) {
     const float split =
@@ -846,7 +884,8 @@ void TestLongHistory(std::uint32_t history_length, std::uint32_t block_count,
               scores[key] * values[row * kv_dim + kv_head * kLongHeadDim + d];
         }
         max_error = std::max(
-            max_error, std::abs(out[q_offset + d] - reference / denominator));
+            max_error,
+            OrInf(std::abs(out[q_offset + d] - reference / denominator)));
       }
     }
   }
@@ -903,6 +942,122 @@ void TestRouterShortHistoryUnchanged(std::uint32_t history_length,
       std::memcmp(plain.data(), with_scratch.data(),
                   plain.size() * sizeof(float)) == 0,
       "DFlash attention below the split threshold must be bit-identical");
+}
+
+/// A causal block on the matrix route against the wave form, zero to a full
+/// window of history.
+void TestCausalMatrix() {
+  constexpr std::uint32_t heads = 32, kv = 8, dim = 128, window = 2048;
+  constexpr std::size_t q_dim = heads * dim, kv_dim = kv * dim;
+  std::vector<float> history(window * kv_dim), q(16 * q_dim),
+      block(16 * kv_dim);
+  for (std::size_t i = 0; i < history.size(); ++i)
+    history[i] = Sample(i, 51);
+  for (std::size_t i = 0; i < q.size(); ++i)
+    q[i] = Sample(i, 52);
+  for (std::size_t i = 0; i < block.size(); ++i)
+    block[i] = Sample(i, 53);
+  superroc::test::DeviceBuffer<float> d_history(history), d_q(q),
+      d_block(block), d_wave(q.size()), d_matrix(q.size());
+  const std::size_t scratch_elements =
+      superroc::hip::kernels::DFlashAttentionSplitScratchElements(16, heads,
+                                                                  dim);
+  superroc::test::DeviceBuffer<float> d_scratch(scratch_elements);
+  for (const std::uint32_t pos : {0U, 5U, 127U, 1000U, 2047U, 3001U}) {
+    for (const std::uint32_t rows : {1U, 4U, 5U, 8U, 9U, 16U}) {
+      // Without scratch the entry point takes the wave form.
+      superroc::hip::kernels::LaunchDFlashNonCausalAttention(
+          d_q.data(), d_history.data(), d_history.data(), d_block.data(),
+          d_block.data(), d_wave.data(), pos, pos, rows, window, heads, kv, dim,
+          0.0883883476F, nullptr, window, nullptr, 0, true);
+      superroc::test::Expect(
+          superroc::hip::kernels::LaunchDFlashNonCausalAttentionMatrix(
+              d_q.data(), d_history.data(), d_history.data(), d_block.data(),
+              d_block.data(), d_matrix.data(), pos, pos, rows, window, heads,
+              kv, dim, 0.0883883476F, nullptr, window, d_scratch.data(),
+              scratch_elements, true),
+          "the matrix route refused a causal block");
+      HIP_CHECK(hipDeviceSynchronize());
+      const auto a = d_wave.CopyToHost(), b = d_matrix.CopyToHost();
+      float worst = 0.0F;
+      for (std::size_t i = 0; i < rows * q_dim; ++i)
+        worst = std::max(worst, OrInf(std::abs(a[i] - b[i])));
+      superroc::test::Expect(worst < kMatrixTolerance,
+                             "a causal block differs on the matrix route");
+    }
+  }
+  std::cout << "PASS causal blocks on the matrix route\n";
+}
+
+/// Opt-in (SUPERROC_DFLASH_ATTN_BENCH=1) timing of a DFlash2 drafter's shape:
+/// 32 query heads on 8 KV heads of 128 values, a window of 2048 keys.
+void BenchWindow() {
+  constexpr std::uint32_t heads = 32, kv = 8, dim = 128, window = 2048;
+  constexpr std::size_t q_dim = heads * dim, kv_dim = kv * dim;
+  // Eight layers' planes in turn, so that no launch finds its keys in the
+  // caches: 134 MB.
+  constexpr std::size_t kLayers = 8;
+  std::vector<float> history(kLayers * window * kv_dim), q(16 * q_dim),
+      block(16 * kv_dim);
+  for (std::size_t i = 0; i < history.size(); ++i)
+    history[i] = Sample(i % 100003, 61);
+  for (std::size_t i = 0; i < q.size(); ++i)
+    q[i] = Sample(i, 62);
+  for (std::size_t i = 0; i < block.size(); ++i)
+    block[i] = Sample(i, 63);
+  superroc::test::DeviceBuffer<float> d_k(history), d_v(history), d_q(q),
+      d_block(block), d_out(q.size());
+  const std::size_t scratch_elements =
+      superroc::hip::kernels::DFlashAttentionSplitScratchElements(16, heads,
+                                                                  dim);
+  superroc::test::DeviceBuffer<float> d_scratch(scratch_elements);
+  for (const std::uint32_t pos : {64U, 512U, 2047U}) {
+    for (const std::uint32_t rows : {1U, 3U, 4U, 5U, 8U, 16U}) {
+      std::cout << "BENCH window history=" << pos << " rows=" << rows;
+      for (const char* route : {"wave", "rows", "matrix"}) {
+        if (route[0] == 'r' && rows > 8)
+          continue;
+        const auto launch = [&](std::size_t layer) {
+          const std::size_t at = layer % kLayers * window * kv_dim;
+          if (route[0] == 'w') {
+            superroc::hip::kernels::LaunchDFlashNonCausalAttentionWave(
+                d_q.data(), d_k.data() + at, d_v.data() + at, d_block.data(),
+                d_block.data(), d_out.data(), pos, pos, rows, window, heads, kv,
+                dim, 0.0883883476F, nullptr, window);
+          } else if (route[0] == 'r') {
+            superroc::hip::kernels::LaunchDFlashNonCausalAttentionSplitRows(
+                d_q.data(), d_k.data() + at, d_v.data() + at, d_block.data(),
+                d_block.data(), d_out.data(), pos, pos, rows, window, heads, kv,
+                dim, 0.0883883476F, nullptr, window, d_scratch.data(),
+                scratch_elements, 0);
+          } else {
+            superroc::test::Expect(
+                superroc::hip::kernels::LaunchDFlashNonCausalAttentionMatrix(
+                    d_q.data(), d_k.data() + at, d_v.data() + at,
+                    d_block.data(), d_block.data(), d_out.data(), pos, pos,
+                    rows, window, heads, kv, dim, 0.0883883476F, nullptr,
+                    window, d_scratch.data(), scratch_elements, false),
+                "the matrix route refused the bench shape");
+          }
+        };
+        for (std::size_t i = 0; i < kLayers; ++i)
+          launch(i);
+        HIP_CHECK(hipDeviceSynchronize());
+        constexpr std::size_t kTimes = 200;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < kTimes; ++i)
+          launch(i);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::cout << " | " << route << " "
+                  << std::chrono::duration<double, std::micro>(
+                         std::chrono::steady_clock::now() - t0)
+                             .count() /
+                         kTimes
+                  << " us";
+      }
+      std::cout << "\n";
+    }
+  }
 }
 
 /// Opt-in (SUPERROC_DFLASH_ATTN_BENCH=1) timing of the DSpark drafter
@@ -1008,6 +1163,7 @@ int main() {
       }
     }
   }
+  TestCausalMatrix();
   TestDynamicConvolution();
   TestSelectorZeroUniform();
   TestSelector(2065);
@@ -1072,7 +1228,9 @@ int main() {
   if (const char* bench =
           ::superroc::core::GetEnv("SUPERROC_DFLASH_ATTN_BENCH");
       bench != nullptr && bench[0] == '1') {
-    BenchLongHistory();
+    BenchWindow();
+    if (bench[1] != '\0')
+      BenchLongHistory();
   }
   std::cout << "Qwen DFlash non-causal attention ops test passed on gfx1151.\n";
   return 0;

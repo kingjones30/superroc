@@ -28,6 +28,9 @@
 #include "src/models/nemochonk/kernels/rocm/moe.hpp"
 #include "src/models/nemochonk/kernels/rocm/moe_prefill.hpp"
 #include "tests/models/nemochonk/moe_prefill_decode_ref.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace nc = superroc::models::nemochonk::rocm;
 namespace ref = superroc::models::nemochonk::rocm::moe_prefill_test;
@@ -269,7 +272,8 @@ int main(int argc, char** argv) {
                                         nc::kMoeTopK * sizeof(float)),
            "malloc ref weights");
 
-  for (const std::uint32_t tokens : {512U, 2048U, 4096U}) {
+  std::size_t unequal = 0;
+  for (const std::uint32_t tokens : {512U, 1024U, 1536U, 2048U, 3072U, 4096U}) {
     const nc::MoePrefillWork w = nc::MoePrefillMakeWork(dwork, tokens);
     std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens) *
                                   nc::kMoeTopK);
@@ -365,7 +369,7 @@ int main(int argc, char** argv) {
           }
           const double a = static_cast<double>(weights[at]);
           const double b = static_cast<double>(ref_weights[at]);
-          weight_rel = std::max(weight_rel, std::fabs(a - b));
+          weight_rel = std::max(weight_rel, OrInf(std::fabs(a - b)));
         }
         if (same) {
           ++identical;
@@ -406,18 +410,76 @@ int main(int argc, char** argv) {
         [&] { (void)nc::MoePrefillSort(w.ids, tokens, w, nullptr); }, 10);
     const double quant_us =
         TimeUs([&] { (void)nc::MoePrefillQuant(dz, w, tokens, nullptr); }, 10);
-    const double up_us = TimeUs(
-        [&] {
-          const int l = spin++ % 3;
-          (void)nc::MoePrefillExpertsUp(dup[l], w, tokens, nullptr);
-        },
-        10);
-    const double down_us = TimeUs(
-        [&] {
-          const int l = spin++ % 3;
-          (void)nc::MoePrefillExpertsDown(ddown[l], w, tokens, nullptr);
-        },
-        10);
+    double up_us = 0.0, down_us = 0.0;
+    const auto time_up = [&](bool rows) {
+      return TimeUs(
+          [&] {
+            const int l = spin++ % 3;
+            (void)nc::MoePrefillExpertsUp(dup[l], w, tokens, nullptr, false,
+                                          rows);
+          },
+          10);
+    };
+    const auto time_down = [&](bool rows) {
+      return TimeUs(
+          [&] {
+            const int l = spin++ % 3;
+            (void)nc::MoePrefillExpertsDown(ddown[l], w, tokens, nullptr, false,
+                                            rows);
+          },
+          10);
+    };
+    // Both forms of the two products: times in the order old new new old, and
+    // the bytes of one layer (dead pairs are never written, so both start from
+    // the same filling).
+    double times[2][2] = {};
+    for (const int form : {0, 1, 1, 0}) {
+      times[form][0] += time_up(form != 0) / 2;
+      times[form][1] += time_down(form != 0) / 2;
+    }
+    up_us = times[0][0];
+    down_us = times[0][1];
+    std::printf(
+        "moe_prefill weights in registers T=%u: up %.1f -> %.1f us, down %.1f"
+        " -> %.1f us\n",
+        tokens, times[0][0], times[1][0], times[0][1], times[1][1]);
+    {
+      const std::size_t qh_bytes = static_cast<std::size_t>(
+          reinterpret_cast<const std::uint8_t*>(w.down_out) - w.qh);
+      const std::size_t down_bytes = static_cast<std::size_t>(tokens) *
+                                     nc::kMoeTopK *
+                                     (nc::kMoeLatent + nc::kMoeLatent / 32 * 2);
+      std::vector<std::uint8_t> got[2][2];
+      for (int form = 0; form < 2; ++form) {
+        CheckHip(hipMemset(w.qh, 0x5A, qh_bytes), "fill up outputs");
+        CheckHip(hipMemset(w.down_out, 0x5A, down_bytes), "fill down outputs");
+        (void)nc::MoePrefillExpertsUp(dup[0], w, tokens, nullptr, false,
+                                      form != 0);
+        (void)nc::MoePrefillExpertsDown(ddown[0], w, tokens, nullptr, false,
+                                        form != 0);
+        got[form][0].resize(qh_bytes);
+        got[form][1].resize(down_bytes);
+        CheckHip(hipMemcpy(got[form][0].data(), w.qh, qh_bytes,
+                           hipMemcpyDeviceToHost),
+                 "read up outputs");
+        CheckHip(hipMemcpy(got[form][1].data(), w.down_out, down_bytes,
+                           hipMemcpyDeviceToHost),
+                 "read down outputs");
+      }
+      for (int part = 0; part < 2; ++part) {
+        std::size_t differ = 0, written = 0;
+        for (std::size_t i = 0; i < got[0][part].size(); ++i) {
+          differ += got[0][part][i] != got[1][part][i];
+          written += got[0][part][i] != 0x5A;
+        }
+        std::printf(
+            "moe_prefill weights in registers T=%u %s: %zu of %zu bytes"
+            " written, %zu differ\n",
+            tokens, part == 0 ? "up" : "down", written, got[0][part].size(),
+            differ);
+        unequal += differ;
+      }
+    }
     const double combine_us = TimeUs(
         [&] {
           (void)nc::MoePrefillCombine(w, dnorm, dout, tokens, kRmsEps, nullptr);
@@ -451,5 +513,6 @@ int main(int argc, char** argv) {
   (void)hipFree(dnorm);
   (void)hipFree(dout);
   (void)hipFree(dwork);
-  return 0;
+  // The two forms must write the same bytes.
+  return unequal == 0 ? 0 : 1;
 }

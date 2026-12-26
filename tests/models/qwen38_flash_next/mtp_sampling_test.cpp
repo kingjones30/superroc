@@ -249,6 +249,43 @@ void CheckCalibratedCosts() {
   }
 }
 
+// One stalled cycle of a width must not shut that width out of a batch.
+void CheckBatchStall() {
+  constexpr float kMs[] = {50.F, 54.F, 58.F, 62.F, 67.F, 72.F, 77.F, 82.F};
+  const auto run = [&](int stall_width, int nth, int slow_until = 0) {
+    qfn::MtpLengthController a(7), b(7);
+    for (unsigned i = 0; i < 12; ++i) {
+      a.Observe(7, 7);
+      b.Observe(7, 7);
+    }
+    std::array<qfn::MtpBatchController::Row, 2> rows{{{&a, 7}, {&b, 7}}};
+    qfn::MtpBatchController policy;
+    int seen = 0;
+    int widest = 0;
+    for (int cycle = 0; cycle < 400; ++cycle) {
+      const auto width = policy.Choose(rows, 0);
+      const bool stalls =
+          static_cast<int>(width) == stall_width && ++seen == nth;
+      const bool slow = stalls || cycle < slow_until;
+      policy.Observe(2, 0, width, kMs[width] * (slow ? 10.F : 1.F));
+      widest += cycle >= 200 && width == 7 ? 1 : 0;
+    }
+    return widest;
+  };
+  const int calm = run(-1, 0);
+  Require(calm > 150, "perfect drafts did not reach the full width");
+  for (int width = 0; width <= 7; ++width) {
+    for (int nth : {1, 2, 3, 100}) {
+      Require(run(width, nth) > calm - 10,
+              "one stalled cycle shut a width out of the batch");
+    }
+  }
+  for (int until : {60, 100, 150}) {
+    Require(run(-1, 0, until) > calm - 40,
+            "a slow minute shut the wide drafts out of the batch");
+  }
+}
+
 void CheckBatchProfitability() {
   qfn::MtpLengthController a(7), b(7);
   for (unsigned i = 0; i < 12; ++i) {
@@ -431,14 +468,123 @@ void CheckVerificationBoundaries() {
   }
 }
 
+// Verification from the upper part of a target row: the decision, the token
+// and the random state of the complete row, or no decision and no draw.
+/// A failed wait or a failed full-head pass is reported to every reader until
+/// one of them succeeds; a row nobody can use any more needs no pass.
+void CheckFrontierSettles() {
+  using superroc::models::qwen38_flash_next::SettleFrontier;
+  bool pending = true;
+  bool partial = true;
+  bool wait_ok = false;
+  bool pass_ok = false;
+  int waits = 0;
+  int passes = 0;
+  const auto settle = [&](bool current) {
+    return SettleFrontier(
+        pending, partial, current,
+        [&] {
+          ++waits;
+          return wait_ok;
+        },
+        [&] {
+          ++passes;
+          return pass_ok;
+        });
+  };
+  Require(!settle(true) && !settle(true) && pending && partial && waits == 2 &&
+              passes == 0,
+          "a failed wait must stay visible");
+  wait_ok = true;
+  Require(!settle(true) && !settle(true) && !pending && partial && passes == 2,
+          "a failed full-head pass must stay visible");
+  pass_ok = true;
+  Require(settle(true) && !pending && !partial && passes == 3,
+          "the pass that succeeds settles the row");
+  Require(settle(true) && waits == 5 && passes == 3,
+          "a settled row needs nothing");
+  partial = true;
+  Require(settle(false) && !partial && passes == 3,
+          "a row behind the frontier needs no pass");
+}
+
+void CheckPartialRows() {
+  sampling::SamplingConfig config;
+  config.seed = 9;
+  config.temperature = 0.7F;
+  config.top_k = 20;
+  config.top_p = 0.8F;
+  config.presence_penalty = 1.5F;
+  std::uint64_t random = 41;
+  int decided = 0, accepted = 0;
+  constexpr int kRows = 400;
+  for (int trial = 0; trial < kRows; ++trial) {
+    std::vector<float> logits(4096);
+    for (auto& value : logits)
+      value = static_cast<float>(
+          -2.0 * std::log(sampling::Uniform(&random) + 1e-9) - 15.0);
+    sampling::SamplerState sampler(config);
+    qfn::MtpCandidateLogits candidates;
+    candidates.size = 64;
+    for (std::size_t i = 0; i < candidates.size; ++i) {
+      candidates.ids[i] = static_cast<sampling::TokenId>(61 * i + 5);
+      logits[candidates.ids[i]] += static_cast<float>(trial % 12);
+      candidates.logits[i] =
+          logits[candidates.ids[i]] +
+          static_cast<float>(sampling::Uniform(&random) - 0.5);
+    }
+    sampler.Accept(static_cast<sampling::TokenId>(trial));
+    const auto proposal = qfn::SampleMtpProposal(candidates, sampler, &random);
+    const auto slack = sampler.PartialLogitSlack();
+    Require(slack.has_value(), "partial rows serve these settings");
+    const float floor =
+        *std::ranges::max_element(logits) - (trial % 5 == 0 ? 0.5F : *slack);
+    sampling::PartialLogitRow row{.floor = floor, .vocab = logits.size()};
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      if (logits[i] >= floor) {
+        row.ids.push_back(static_cast<sampling::TokenId>(i));
+        row.logits.push_back(logits[i]);
+      }
+    }
+    auto full = sampler, part = sampler;
+    const auto expected = qfn::VerifyMtpProposal(logits, proposal, full);
+    if (const auto actual =
+            qfn::VerifyMtpProposal(row.View(), proposal, part)) {
+      Require(actual->token == expected.token &&
+                  actual->accepted == expected.accepted &&
+                  full.rng_state() == part.rng_state(),
+              "a partial row changed a proposal's verification");
+      ++decided;
+      accepted += actual->accepted;
+    } else {
+      Require(part.rng_state() == sampler.rng_state(),
+              "an undecided verification consumed randomness");
+    }
+    full = sampler, part = sampler;
+    const auto draft = static_cast<std::int32_t>(proposal.token);
+    const auto never = [](auto) { return false; };
+    const auto reference = qfn::VerifyDraft(logits, draft, full, never);
+    const auto decision = qfn::VerifyDraft(row.View(), draft, part, never);
+    Require(!decision || (*decision == reference &&
+                          full.rng_state() == part.rng_state() &&
+                          std::ranges::equal(full.history(), part.history())),
+            "a partial row changed a draft's verification");
+  }
+  Require(decided > kRows / 2 && accepted > kRows / 8 && accepted < decided,
+          "partial rows cover both decisions");
+}
+
 int main() {
   try {
     CheckVerificationBoundaries();
+    CheckFrontierSettles();
+    CheckPartialRows();
     CheckLengthController();
     CheckCycleObservation();
     CheckOccupancyOverride();
     CheckCalibratedCosts();
     CheckBatchProfitability();
+    CheckBatchStall();
     CheckCompactProposals();
     CheckSampledOutputFrequencies();
     CheckPointMassFrequencies();

@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -2203,9 +2205,9 @@ __global__ void SampleFinalizeKernel(
   *d_prev = real;
 }
 
-}  // namespace
-
-struct InkDsparkGpuSession::Device {
+/// Everything a session reads and never writes: the drafter's weights, the
+/// folded head built from them, and the target's vocabulary matrices.
+struct InkDsparkTables {
   struct Layer {
     float* attn_norm = nullptr;
     void* attn_q = nullptr;
@@ -2228,23 +2230,6 @@ struct InkDsparkGpuSession::Device {
     float* cache_v = nullptr;
     int local = 0;
   };
-
-  bool exact = false;
-  float rms_eps = 0;
-  float head_eps = 0;
-  float softcap = 0;
-  float scale = 0;
-  std::uint32_t window = 0;
-  std::uint32_t vocab = 0;
-  std::uint32_t vocab_padded = 0;
-  // Rows of markov_w1 (and markov_w2): every previous token is below this.
-  std::uint32_t markov_rows = 0;
-  // Markov-context sidecar: the head tables come from markov_w2 (+ bias)
-  // instead of dspark_hidden_out, and the mix rows are stored softmaxed.
-  bool markov_context = false;
-  std::uint32_t n_pos = 0;
-  std::vector<std::uint32_t> tags;
-  std::vector<void*> owned;
   Layer layers[3]{};
 
   float* mix_w = nullptr;
@@ -2261,9 +2246,9 @@ struct InkDsparkGpuSession::Device {
   void* markov = nullptr;
   float* mask = nullptr;
   float* output_norm = nullptr;
-  void* token_embd = nullptr;
+  const void* token_embd = nullptr;
   float* token_norm = nullptr;
-  void* output = nullptr;
+  const void* output = nullptr;
   // Shortlist head (SUPERROC_INK_DSPARK_SHORTLIST=1): the gathered Q8 rows
   // of the shortlisted tokens, the ascending shortlist itself on host and
   // device (short index -> real token id), and its width.
@@ -2272,6 +2257,92 @@ struct InkDsparkGpuSession::Device {
   std::vector<std::uint32_t> short_host_;
   std::uint32_t* d_short_ids_ = nullptr;
   void* output_short_ = nullptr;
+
+  // The folded head: Out(column j) for the kRank columns, in the one precision
+  // the links read, and Out(bias).
+  float* basis = nullptr;
+  float* bias_logit = nullptr;
+  std::uint16_t* basis_bf = nullptr;
+  InkQ8Block* basis_q8 = nullptr;
+  std::int8_t* basis_i8 = nullptr;
+  float* basis_row_scale = nullptr;
+  int row_stride = 0;
+  int q8_blocks = 0;
+  double basis_seconds = 0;
+};
+
+/// One set of tables for all sessions of a drafter. The first session builds
+/// it, the last one frees it.
+struct SharedInkDsparkTables {
+  SharedInkDsparkTables() = default;
+  SharedInkDsparkTables(const SharedInkDsparkTables&) = delete;
+  SharedInkDsparkTables& operator=(const SharedInkDsparkTables&) = delete;
+  ~SharedInkDsparkTables() {
+    for (void* p : owned)
+      (void)hipFree(p);
+  }
+
+  InkDsparkTables tables;
+  std::vector<void*> owned;
+};
+
+/// The files and the settings the tables depend on. The files stay mapped as
+/// long as a session of theirs lives, so their addresses name them.
+struct InkDsparkTablesKey {
+  const void* drafter = nullptr;
+  const void* target = nullptr;
+  const void* target_on_gpu = nullptr;
+  bool fold = false;
+  bool exact = false;
+  int basis_kind = 0;
+  int gemm_mode = 0;
+
+  bool operator==(const InkDsparkTablesKey&) const = default;
+};
+
+struct InkDsparkTablesRegistry {
+  std::mutex mutex;
+  std::vector<
+      std::pair<InkDsparkTablesKey, std::weak_ptr<SharedInkDsparkTables>>>
+      known;
+
+  /// The live tables for `key`, or null. Forgets the freed ones.
+  std::shared_ptr<SharedInkDsparkTables> Find(const InkDsparkTablesKey& key) {
+    std::erase_if(known,
+                  [](const auto& entry) { return entry.second.expired(); });
+    for (const auto& [name, tables] : known)
+      if (name == key)
+        return tables.lock();
+    return nullptr;
+  }
+};
+
+InkDsparkTablesRegistry& TablesRegistry() {
+  static InkDsparkTablesRegistry registry;
+  return registry;
+}
+
+}  // namespace
+
+struct InkDsparkGpuSession::Device : InkDsparkTables {
+  bool exact = false;
+  float rms_eps = 0;
+  float head_eps = 0;
+  float softcap = 0;
+  float scale = 0;
+  std::uint32_t window = 0;
+  std::uint32_t vocab = 0;
+  std::uint32_t vocab_padded = 0;
+  // Rows of markov_w1 (and markov_w2): every previous token is below this.
+  std::uint32_t markov_rows = 0;
+  // Markov-context sidecar: the head tables come from markov_w2 (+ bias)
+  // instead of dspark_hidden_out, and the mix rows are stored softmaxed.
+  bool markov_context = false;
+  std::uint32_t n_pos = 0;
+  std::vector<std::uint32_t> tags;
+  std::vector<void*> owned;
+  std::shared_ptr<SharedInkDsparkTables> shared;
+  bool building_tables = false;  // Keep() hands allocations to `shared`
 
   [[nodiscard]] std::uint32_t HeadVocab() const {
     return shortlist ? short_n : vocab;
@@ -2323,8 +2394,6 @@ struct InkDsparkGpuSession::Device {
   float* raw_h = nullptr;
   float* raw_c = nullptr;
   float* logits = nullptr;
-  float* basis = nullptr;
-  float* bias_logit = nullptr;
   float* d_q0 = nullptr;
   float* d_h1 = nullptr;
   float* d_win = nullptr;
@@ -2356,17 +2425,10 @@ struct InkDsparkGpuSession::Device {
   int gemm_mode = 0;
   bool announced = false;
   int fused_grid = 0;
-  int q8_blocks = 0;
   InjLayerDev* d_inj = nullptr;
-  std::uint16_t* basis_bf = nullptr;
-  InkQ8Block* basis_q8 = nullptr;
-  std::int8_t* basis_i8 = nullptr;
-  float* basis_row_scale = nullptr;
-  int row_stride = 0;
   void* act_q8 = nullptr;
   std::size_t act_q8_cap = 0;
   void* act_bf = nullptr;
-  double basis_seconds = 0;
   // Per-link sampled path: link 0 prepares the block (the same prefix the
   // full block uses), later links continue it in order. Any Inject,
   // SkipTo, Reset, or Draft drops the prepared block.
@@ -2508,8 +2570,14 @@ struct InkDsparkGpuSession::Device {
   }
 
   void* Keep(void* p) {
-    owned.push_back(p);
+    (building_tables ? shared->owned : owned).push_back(p);
     return p;
+  }
+
+  /// Frees an allocation of the tables before their build ends.
+  void Drop(void* p) {
+    std::erase(shared->owned, p);
+    HIP_CHECK(hipFree(p));
   }
 
   void* Upload(const void* src, std::size_t bytes) {
@@ -2628,6 +2696,19 @@ struct InkDsparkGpuSession::Device {
     tags.assign(static_cast<std::size_t>(kBlock) + 1U,
                 std::numeric_limits<std::uint32_t>::max());
 
+    // Sessions are built one at a time: the first one makes the tables.
+    auto& registry = TablesRegistry();
+    const std::lock_guard<std::mutex> lock(registry.mutex);
+    const InkDsparkTablesKey tables_key{.drafter = draft.markov_w1.data,
+                                        .target = head.output.data,
+                                        .target_on_gpu = head.gpu_output,
+                                        .fold = fold,
+                                        .exact = exact,
+                                        .basis_kind = basis_kind,
+                                        .gemm_mode = gemm_mode};
+    shared = registry.Find(tables_key);
+    const bool first = shared == nullptr;
+
     HIP_CHECK(hipStreamCreate(&stream));
     HIP_CHECK(hipEventCreate(&ev0));
     HIP_CHECK(hipEventCreate(&ev1));
@@ -2640,67 +2721,17 @@ struct InkDsparkGpuSession::Device {
       HIP_CHECK(hipEventCreate(&gev[i]));
     }
 
-    float host_w[16];
-    for (int row = 0; row < 4; ++row) {
-      const float* src = static_cast<const float*>(draft.mix_row[row].data);
-      if (markov_context) {
-        // The variant stores each mix row already softmaxed.
-        for (int i = 0; i < 4; ++i) {
-          host_w[row * 4 + i] = src[i];
-        }
-      } else {
-        Softmax4Host(src, host_w + row * 4);
-      }
-    }
-    mix_w = static_cast<float*>(Upload(host_w, sizeof(host_w)));
-    float host_inv[kPairs];
-    for (int pair = 0; pair < kPairs; ++pair) {
-      const float exponent =
-          static_cast<float>(2 * pair) / static_cast<float>(kDim);
-      host_inv[pair] = 1.0F / std::pow(cfg.rope_theta, exponent);
-    }
-    inv_freq = static_cast<float*>(Upload(host_inv, sizeof(host_inv)));
-
-    dspark_norm = UploadF(draft.dspark_norm);
-    if (markov_context) {
-      markov_w2 = UploadRef(draft.markov_w2);
-      markov_w2_bias = UploadF(draft.markov_w2_bias);
+    if (first) {
+      shared = std::make_shared<SharedInkDsparkTables>();
+      building_tables = true;
+      BuildTables(draft, head);
+      building_tables = false;
     } else {
-      hidden_out = UploadRef(draft.hidden_out);
-      hidden_out_bias = UploadF(draft.hidden_out_bias);
+      static_cast<InkDsparkTables&>(*this) = shared->tables;
     }
-    joint = UploadRef(draft.joint_proj);
-    joint_bias = UploadF(draft.joint_proj_bias);
-    markov = UploadRef(draft.markov_w1);
-    mask = UploadF(draft.mask_embd);
-    output_norm = UploadF(draft.output_norm);
-    token_embd = UploadRef(head.token_embd);
-    token_norm = UploadF(head.token_embd_norm);
-    output = UploadRef(head.output);
-    if (ShortlistEnabled()) {
-      BuildShortlist(draft, head);
-    }
-
-    for (int i = 0; i < 3; ++i) {
-      const InkDsparkLayer& src = draft.layers[i];
-      Layer& dst = layers[i];
-      dst.local = cfg.local_layer[i] != 0 ? 1 : 0;
-      dst.attn_norm = UploadF(src.attn_norm);
-      // Q, K, V are separate rows of one [5120, 2304] matrix. Gate and up
-      // are the two halves of one [18432, 2304] matrix. One GEMM each.
-      dst.qkv = ConcatUpload(src.attn_q, src.attn_k, &src.attn_v);
-      dst.attn_output = UploadRef(src.attn_output);
-      dst.attn_q_norm = UploadF(src.attn_q_norm);
-      dst.attn_k_norm = UploadF(src.attn_k_norm);
-      dst.ffn_norm = UploadF(src.ffn_norm);
-      dst.gate_up = ConcatUpload(src.ffn_gate, src.ffn_up, nullptr);
-      dst.ffn_down = UploadRef(src.ffn_down);
-      dst.attn_k_ctx = UploadRef(src.attn_k_ctx);
-      dst.attn_v_ctx = UploadRef(src.attn_v_ctx);
-      dst.attn_k_ctx_norm = UploadF(src.attn_k_ctx_norm);
-      dst.dflare_norm = UploadF(src.dflare_norm);
-      dst.cache_k = AllocF(static_cast<std::size_t>(kMaxPos) * kKvDim);
-      dst.cache_v = AllocF(static_cast<std::size_t>(kMaxPos) * kKvDim);
+    for (Layer& layer : layers) {
+      layer.cache_k = AllocF(static_cast<std::size_t>(kMaxPos) * kKvDim);
+      layer.cache_v = AllocF(static_cast<std::size_t>(kMaxPos) * kKvDim);
     }
 
     taps = AllocF(4U * kHidden);
@@ -2809,8 +2840,84 @@ struct InkDsparkGpuSession::Device {
       Keep(b);
       act_bf = b;
     }
-    if (fold) {
-      BuildBasis();
+    if (first) {
+      if (fold) {
+        building_tables = true;
+        BuildBasis();
+        building_tables = false;
+      }
+      shared->tables = *this;
+      for (Layer& layer : shared->tables.layers)
+        layer.cache_k = layer.cache_v = nullptr;
+      registry.known.emplace_back(tables_key, shared);
+    }
+  }
+
+  /// Uploads what no session writes. `shared` owns it.
+  void BuildTables(const InkDsparkWeights& draft,
+                   const InkDsparkTargetHead& head) {
+    const InkDsparkConfig& cfg = draft.config;
+    float host_w[16];
+    for (int row = 0; row < 4; ++row) {
+      const float* src = static_cast<const float*>(draft.mix_row[row].data);
+      if (markov_context) {
+        // The variant stores each mix row already softmaxed.
+        for (int i = 0; i < 4; ++i) {
+          host_w[row * 4 + i] = src[i];
+        }
+      } else {
+        Softmax4Host(src, host_w + row * 4);
+      }
+    }
+    mix_w = static_cast<float*>(Upload(host_w, sizeof(host_w)));
+    float host_inv[kPairs];
+    for (int pair = 0; pair < kPairs; ++pair) {
+      const float exponent =
+          static_cast<float>(2 * pair) / static_cast<float>(kDim);
+      host_inv[pair] = 1.0F / std::pow(cfg.rope_theta, exponent);
+    }
+    inv_freq = static_cast<float*>(Upload(host_inv, sizeof(host_inv)));
+
+    dspark_norm = UploadF(draft.dspark_norm);
+    if (markov_context) {
+      markov_w2 = UploadRef(draft.markov_w2);
+      markov_w2_bias = UploadF(draft.markov_w2_bias);
+    } else {
+      hidden_out = UploadRef(draft.hidden_out);
+      hidden_out_bias = UploadF(draft.hidden_out_bias);
+    }
+    joint = UploadRef(draft.joint_proj);
+    joint_bias = UploadF(draft.joint_proj_bias);
+    markov = UploadRef(draft.markov_w1);
+    mask = UploadF(draft.mask_embd);
+    output_norm = UploadF(draft.output_norm);
+    token_embd = head.gpu_token_embd != nullptr ? head.gpu_token_embd
+                                                : UploadRef(head.token_embd);
+    token_norm = UploadF(head.token_embd_norm);
+    output = head.gpu_output != nullptr ? head.gpu_output
+                                        : UploadRef(head.output);
+    if (ShortlistEnabled()) {
+      BuildShortlist(draft, head);
+    }
+
+    for (int i = 0; i < 3; ++i) {
+      const InkDsparkLayer& src = draft.layers[i];
+      Layer& dst = layers[i];
+      dst.local = cfg.local_layer[i] != 0 ? 1 : 0;
+      dst.attn_norm = UploadF(src.attn_norm);
+      // Q, K, V are separate rows of one [5120, 2304] matrix. Gate and up
+      // are the two halves of one [18432, 2304] matrix. One GEMM each.
+      dst.qkv = ConcatUpload(src.attn_q, src.attn_k, &src.attn_v);
+      dst.attn_output = UploadRef(src.attn_output);
+      dst.attn_q_norm = UploadF(src.attn_q_norm);
+      dst.attn_k_norm = UploadF(src.attn_k_norm);
+      dst.ffn_norm = UploadF(src.ffn_norm);
+      dst.gate_up = ConcatUpload(src.ffn_gate, src.ffn_up, nullptr);
+      dst.ffn_down = UploadRef(src.ffn_down);
+      dst.attn_k_ctx = UploadRef(src.attn_k_ctx);
+      dst.attn_v_ctx = UploadRef(src.attn_v_ctx);
+      dst.attn_k_ctx_norm = UploadF(src.attn_k_ctx_norm);
+      dst.dflare_norm = UploadF(src.dflare_norm);
     }
   }
 
@@ -2974,6 +3081,11 @@ struct InkDsparkGpuSession::Device {
     basis_seconds = static_cast<double>(ms) / 1000.0;
     if (staging != nullptr) {
       HIP_CHECK(hipFree(staging));
+    }
+    if (basis_kind != 0) {
+      // The links read the packed copy only.
+      Drop(basis);
+      basis = nullptr;
     }
   }
 

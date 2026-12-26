@@ -8,7 +8,9 @@
 #include <utility>
 
 #include "src/models/ling3/mtp_gpu.hpp"
+#include "src/models/ling3/prompt_pass.hpp"
 #include "src/models/ling3/reference.hpp"
+#include "src/models/ling3/snapshot_size.hpp"
 #include "src/models/ling3/vision_prompt.hpp"
 
 #if defined(LING3_WITH_ROCM)
@@ -34,8 +36,7 @@ int PrimeBudget() {
 }  // namespace
 
 // The batched-prefill knobs. Read once; the same env vars size the ROCm
-// backend's chunk scratch (rocm_backend.cpp reads LING3_PREFILL_CHUNK itself
-// so buffer sizing and chunking cannot drift apart).
+// backend's chunk scratch (rocm_backend.cpp BatchChunkCap).
 bool PrefillBatchEnabled() {
   static const bool on = [] {
     const char* e = std::getenv("LING3_PREFILL_BATCH");
@@ -45,34 +46,14 @@ bool PrefillBatchEnabled() {
 }
 
 std::uint32_t PrefillChunkMax() {
-  static const std::uint32_t cap = [] {
-    const char* e = std::getenv("SUPERROC_LING3_CHUNK_MAX");
-    long v = e != nullptr ? std::strtol(e, nullptr, 10)
-                          : static_cast<long>(Session::kPrefillChunk);
-    // 8192 = the largest context the prompt pass is measured at; the chunk
-    // scratch grows linearly with the cap (the all-position logits buffer of
-    // LING3_BATCH_ALL_LOGITS alone is 5 GB there).
-    constexpr long kMaxMax = 8192;
-    if (v < 1)
-      v = 1;
-    if (v > kMaxMax)
-      v = kMaxMax;
-    return static_cast<std::uint32_t>(v);
-  }();
+  static const std::uint32_t cap =
+      PromptPassMax(std::getenv("SUPERROC_LING3_CHUNK_MAX"));
   return cap;
 }
 
 std::uint32_t PrefillBatchChunk() {
-  static const std::uint32_t chunk = [] {
-    const char* e = std::getenv("LING3_PREFILL_CHUNK");
-    long v = e != nullptr ? std::strtol(e, nullptr, 10) : 512;
-    if (v < 1)
-      v = 1;
-    if (v > static_cast<long>(PrefillChunkMax())) {
-      v = static_cast<long>(PrefillChunkMax());
-    }
-    return static_cast<std::uint32_t>(v);
-  }();
+  static const std::uint32_t chunk =
+      PromptPassTokens(std::getenv("LING3_PREFILL_CHUNK"), PrefillChunkMax());
   return chunk;
 }
 
@@ -276,11 +257,8 @@ std::size_t Model::SessionSnapshotBytesAt(
     std::uint32_t position) const noexcept {
 #if defined(LING3_WITH_ROCM)
   if (options_.backend == BackendKind::kRocm) {
-    return rocm::SnapshotBytesAt(position) +
-           static_cast<std::size_t>(position) * sizeof(std::int32_t) +
-           static_cast<std::size_t>(weights_->config.vocab_size) *
-               sizeof(float) +
-           64;
+    return ling3::SessionSnapshotBytesAt(rocm::SnapshotBytesAt(position),
+                                         weights_->config.vocab_size, position);
   }
 #endif
   (void)position;
@@ -855,15 +833,11 @@ bool Session::EvaluateBatch(std::span<const std::int32_t> tokens,
     }
     return false;
   }
-  // SUPERROC_LING3_HEAD_LAST=1: an interior chunk of a prompt pass asks
-  // ForwardBatch for no logits (an empty span) -- nothing reads them before
-  // the next chunk overwrites them, and the LM head is ~2 % of a 2K pass --
-  // and leaves logits_ empty. The frontier chunk computes them as always;
-  // with the switch off the flag changes nothing.
-  bool want_logits = true;
-#if defined(LING3_WITH_ROCM)
-  want_logits = last_chunk || !rocm::HeadLast();
-#endif
+  // An interior chunk of a prompt pass asks ForwardBatch for no logits (an
+  // empty span) and leaves logits_ empty: nothing reads them before the next
+  // chunk overwrites them, and the LM head is 2 to 4 % of a 2K prompt.
+  const bool want_logits =
+      last_chunk || model_->options_.backend != BackendKind::kRocm;
   if (want_logits) {
     logits_.resize(model_->config().vocab_size);
   } else {

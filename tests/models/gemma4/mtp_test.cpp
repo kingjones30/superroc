@@ -70,6 +70,9 @@
 #include "src/models/gemma4/weights.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace core = superroc::core;
 namespace gpu = superroc::models::gemma4::gpu;
@@ -286,12 +289,13 @@ void TestQNormRope() {
           const std::size_t at = static_cast<std::size_t>(h) * dim + i;
           const double w = want[at];
           norm += w * w;
-          diff = std::max(diff, std::abs(static_cast<double>(got[at]) - w));
+          diff =
+              std::max(diff, OrInf(std::abs(static_cast<double>(got[at]) - w)));
         }
         norm = std::sqrt(norm);
         const double ratio = diff / norm;
-        if (ratio > worst_ratio) {
-          worst_ratio = ratio;
+        if (OrInf(ratio) > worst_ratio) {
+          worst_ratio = OrInf(ratio);
           worst_diff = diff;
           worst_norm = norm;
         }
@@ -1394,8 +1398,8 @@ void RunAcceptance(const Options& o, const gemma4::MtpConfig& mc,
       double worst = 0.0;
       const float* kref = model.KHistory(full_block);
       for (std::size_t i = 0; i < k_full.size(); ++i) {
-        worst =
-            std::max(worst, std::abs(static_cast<double>(k_full[i]) - kref[i]));
+        worst = std::max(
+            worst, OrInf(std::abs(static_cast<double>(k_full[i]) - kref[i])));
       }
       std::printf(
           "%s: full K, drafter RoPE vs the target's own, max abs "
@@ -1474,7 +1478,7 @@ void RunAcceptance(const Options& o, const gemma4::MtpConfig& mc,
         }
         const double l2 = RelativeL2(gpu_logits.data(), rows.logits);
         l2_sum += l2;
-        l2_worst = std::max(l2_worst, l2);
+        l2_worst = std::max(l2_worst, OrInf(l2));
         ++top1_total;
         if (Argmax(gpu_logits) == Argmax(rows.logits)) {
           ++top1_equal;
@@ -1565,8 +1569,8 @@ double PrintStageRow(const char* name, const float* gpu, std::size_t n,
   }
   double max_abs = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
-    max_abs = std::max(max_abs,
-                       std::abs(static_cast<double>(got[i]) - (*rows[0])[i]));
+    max_abs = std::max(
+        max_abs, OrInf(std::abs(static_cast<double>(got[i]) - (*rows[0])[i])));
   }
   std::printf("%-14s %.3e  %.3e  %.3e  %.3e\n", name, rel[0],
               modes > 1 ? rel[1] : 0.0, modes > 2 ? rel[2] : 0.0, max_abs);
@@ -1921,59 +1925,63 @@ int TestDraftMode() {
     return a.count == b.count && a.mode == b.mode &&
            std::memcmp(a.window, b.window, gpu::kDraftMissWindow) == 0;
   };
+  constexpr std::uint32_t kLimit = gpu::kDraftMissLimit;
+  constexpr std::uint32_t kReturn = gpu::kDraftMissReturn;
+  constexpr std::uint32_t kWindow = gpu::kDraftMissWindow;
+  static_assert(kReturn < kLimit && kLimit < kWindow);
   gpu::DraftModeState state{};
-  std::vector<std::uint8_t> prefix(61, 0);
-  prefix.insert(prefix.end(), 3, 1);
+  std::vector<std::uint8_t> prefix(kWindow - kLimit + 1, 0);
+  prefix.insert(prefix.end(), kLimit - 1, 1);
   state = run(prefix, state);
-  const bool three =
-      state.mode == gpu::kDraftModeList && gpu::DraftModeMisses(state) == 3;
-  std::printf("DRAFT-MODE 3 misses in 64: %s\n", three ? "list" : "FULL");
+  const bool below = state.mode == gpu::kDraftModeList &&
+                     gpu::DraftModeMisses(state) == kLimit - 1;
+  std::printf("DRAFT-MODE %u misses in 64: %s\n", kLimit - 1,
+              below ? "list" : "FULL");
   const std::uint8_t miss = 1;
   gpu::DraftModeObserve(&state, &miss, 1);
-  const bool fourth =
-      state.mode == gpu::kDraftModeFull && gpu::DraftModeMisses(state) == 4;
-  std::printf("DRAFT-MODE 4th miss: %s\n", fourth ? "full" : "LIST");
+  const bool reached = state.mode == gpu::kDraftModeFull &&
+                       gpu::DraftModeMisses(state) == kLimit;
+  std::printf("DRAFT-MODE one more: %s\n", reached ? "full" : "LIST");
+  // The misses are the window's last tokens; they leave it one by one once it
+  // is full of hits, and the list returns with kReturn of them left.
   const gpu::DraftModeState saved = state;
-  std::vector<std::uint8_t> clean(63, 0);
-  state = run(clean, state);
-  const bool still = state.mode == gpu::kDraftModeFull;
-  std::printf("DRAFT-MODE 63 clean: %s\n", still ? "full" : "LIST");
+  const std::vector<std::uint8_t> hits(kWindow - kReturn - 1, 0);
+  state = run(hits, state);
+  const bool still = state.mode == gpu::kDraftModeFull &&
+                     gpu::DraftModeMisses(state) == kReturn + 1;
+  std::printf("DRAFT-MODE %u left: %s\n", kReturn + 1, still ? "full" : "LIST");
   const std::uint8_t hit = 0;
   gpu::DraftModeObserve(&state, &hit, 1);
-  const bool back =
-      state.mode == gpu::kDraftModeList && gpu::DraftModeMisses(state) == 0;
-  std::printf("DRAFT-MODE 64th clean: %s\n", back ? "list" : "FULL");
+  const bool back = state.mode == gpu::kDraftModeList &&
+                    gpu::DraftModeMisses(state) == kReturn;
+  std::printf("DRAFT-MODE %u left: %s\n", kReturn, back ? "list" : "FULL");
   gpu::DraftModeState restored = saved;
-  restored = run(clean, restored);
+  restored = run(hits, restored);
   const bool mid = restored.mode == gpu::kDraftModeFull;
   gpu::DraftModeObserve(&restored, &hit, 1);
   const bool round = mid && same(restored, state);
   std::printf("DRAFT-MODE save/restore: %s\n", round ? "same" : "DIFFER");
-  // Three misses that age out of the window never reach the full head, and
-  // three new ones still do not.
+  // Misses that age out of the window never reach the full head, and as many
+  // new ones still do not.
   gpu::DraftModeState aged{};
-  std::vector<std::uint8_t> early(3, 1);
-  early.insert(early.end(), 64, 0);
-  early.insert(early.end(), 3, 1);
+  std::vector<std::uint8_t> early(kLimit - 1, 1);
+  early.insert(early.end(), kWindow, 0);
+  early.insert(early.end(), kLimit - 1, 1);
   aged = run(early, aged);
-  const bool stayed =
-      aged.mode == gpu::kDraftModeList && gpu::DraftModeMisses(aged) == 3;
+  const bool stayed = aged.mode == gpu::kDraftModeList &&
+                      gpu::DraftModeMisses(aged) == kLimit - 1;
   std::printf("DRAFT-MODE aged misses: %s\n", stayed ? "list" : "FULL");
-  // A miss breaks the clean run: 63, then 63 more, stay on the full head.
-  gpu::DraftModeState streak{};
-  streak = run(std::vector<std::uint8_t>(4, 1), streak);
-  streak = run(std::vector<std::uint8_t>(63, 0), streak);
-  gpu::DraftModeObserve(&streak, &miss, 1);
-  streak = run(std::vector<std::uint8_t>(63, 0), streak);
-  const bool broken = streak.mode == gpu::kDraftModeFull;
-  gpu::DraftModeObserve(&streak, &hit, 1);
-  const bool resumed = broken && streak.mode == gpu::kDraftModeList;
-  std::printf("DRAFT-MODE broken run: %s\n", resumed ? "list" : "FULL");
+  // Before the window is full a few hits do not bring the list back.
+  gpu::DraftModeState young{};
+  young = run(std::vector<std::uint8_t>(kLimit, 1), young);
+  young = run(std::vector<std::uint8_t>(kWindow - kLimit - 1, 0), young);
+  const bool waits = young.mode == gpu::kDraftModeFull;
+  std::printf("DRAFT-MODE young window: %s\n", waits ? "full" : "LIST");
   gpu::DraftModeReset(&aged);
   const bool cleared = aged.mode == gpu::kDraftModeList && aged.count == 0 &&
                        gpu::DraftModeMisses(aged) == 0;
   const bool ok =
-      three && fourth && still && back && round && stayed && resumed && cleared;
+      below && reached && still && back && round && stayed && waits && cleared;
   std::printf("DRAFT-MODE %s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

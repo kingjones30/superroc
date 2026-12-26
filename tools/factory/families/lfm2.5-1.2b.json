@@ -1,0 +1,72 @@
+{
+  "schema": "superroc-family/1",
+  "name": "lfm2.5-1.2b",
+  "arch": "lfm2",
+  "match": {
+    "arch": "lfm2",
+    "hparams": {
+      "block_count": 16,
+      "embedding_length": 2048,
+      "feed_forward_length": 8192,
+      "head_count": 32,
+      "vocab_size": 65536
+    },
+    "config": {
+      "model_type": "lfm2",
+      "sig": "dcc5e196936083c5",
+      "keys": {
+        "block_dim": 2048,
+        "block_ff_dim": 12288,
+        "block_multiple_of": 256,
+        "conv_L_cache": 3,
+        "conv_dim": 2048,
+        "hidden_size": 2048,
+        "intermediate_size": 12288,
+        "max_position_embeddings": 128000,
+        "num_attention_heads": 32,
+        "num_heads": 32,
+        "num_hidden_layers": 16,
+        "num_key_value_heads": 8,
+        "vocab_size": 65536
+      }
+    }
+  },
+  "types": "lfm2.5-1.2b.types.tsv",
+  "reference": {
+    "repo": "kingjones777/LFM2.5-1.2B-Instruct-ROCmFP4-GGUF",
+    "rev": "11f8035268e00720b70cb3b0fe3bed79499bc3de",
+    "file": "LFM2.5-1.2B-Instruct-Q4_0_ROCMFP4_LEAN.gguf",
+    "sha256": "1d4aac3acc20feb13de153322bc1e9774106b6f493ab5d9d5858c50d899b03e0",
+    "tensors": 148,
+    "size": 695755456
+  },
+  "source": {
+    "repo": "LiquidAI/LFM2.5-1.2B-Instruct",
+    "file_type": "safetensors",
+    "file": null,
+    "outtype": "f16"
+  },
+  "imatrix": {
+    "policy": "none",
+    "repo": null,
+    "rev": null,
+    "file": null,
+    "sha256": null
+  },
+  "mtp": {
+    "policy": "none"
+  },
+  "drafter": {
+    "ship": false
+  },
+  "mmproj": {
+    "ship": false
+  },
+  "file_pattern": "{title}-Q4_0_ROCMFP4_LEAN.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "source pinned: original weights converted to F16 reproduce the published file in all 148 tensors; BF16 and F32 conversions do not (measured 2026-12-23)"
+}

@@ -8,10 +8,10 @@
 
 /// ROCmFP4 (GGML type 100 / 101) host decoding.
 ///
-/// Both formats pack 32 four-bit codes per block. The codebook is E2M1-derived
-/// with the largest magnitude retuned from 12 to 10; nibble 8 is the zero code,
-/// not a sign bit. Scales are unsigned E4M3 bytes indexed through a 127-entry
-/// table, with anything above 0x7e decoding to zero.
+/// Both formats pack 32 four-bit codes per block. The codes stand for the steps
+/// of the set in use (core/rocm_fp4/fp4_steps.hpp), bit 3 is the sign. Scales
+/// are unsigned E4M3 bytes indexed through a 127-entry table, with anything
+/// above 0x7e decoding to zero.
 ///
 ///   type 100  Q4_0_ROCMFP4       18 bytes/block: qs[16] then e[0], e[1].
 ///                                 e[0] scales elements 0..15, e[1]

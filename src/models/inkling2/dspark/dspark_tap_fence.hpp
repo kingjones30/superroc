@@ -11,11 +11,17 @@
 
 namespace superroc::hip {
 
-// Process-wide fence for the single verification tap buffer. One server runs
-// one rows pass and one drafter, so one event covers every round.
+// Process-wide fence for the verification tap buffers. Each session has its
+// own buffer and draft stream; a record waits for the one before it when that
+// came from another stream, so the one event covers the reads of all.
 inline hipEvent_t& DsparkTapFenceEvent() {
   static hipEvent_t event = nullptr;
   return event;
+}
+
+inline hipStream_t& DsparkTapFenceStream() {
+  static hipStream_t stream = nullptr;
+  return stream;
 }
 
 inline bool& DsparkTapFenceArmed() {
@@ -34,9 +40,14 @@ inline bool& DsparkTapFenceArmed() {
       return false;
     }
   }
+  if (DsparkTapFenceArmed() && DsparkTapFenceStream() != draft_stream &&
+      ::hipStreamWaitEvent(draft_stream, event, 0) != ::hipSuccess) {
+    return false;
+  }
   if (::hipEventRecord(event, draft_stream) != ::hipSuccess) {
     return false;
   }
+  DsparkTapFenceStream() = draft_stream;
   DsparkTapFenceArmed() = true;
   return true;
 }

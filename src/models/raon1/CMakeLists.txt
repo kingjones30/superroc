@@ -99,7 +99,8 @@ if(ENGINE_ENABLE_HIP)
   add_executable(raon1_mla_wide_test EXCLUDE_FROM_ALL raon1_mla_wide_test.cpp)
   set_source_files_properties(raon1_mla_wide_test.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
-  target_link_libraries(raon1_mla_wide_test PRIVATE superroc_raon1_gpu)
+  target_link_libraries(raon1_mla_wide_test PRIVATE superroc_raon1_gpu
+    superroc_ling3_reference)
 
   # The quality gates on the engine. raon1_ppl is the perplexity scored like
   # llama-perplexity (decode step or batched prompt pass); raon1_chat runs
@@ -125,7 +126,7 @@ if(ENGINE_ENABLE_HIP)
   set_source_files_properties(raon1_mla_splitk_test.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
   target_link_libraries(raon1_mla_splitk_test PRIVATE superroc_ling3
-    hip::host)
+    superroc_ling3_reference hip::host)
 
   # The MLA absorb matvecs (q absorption, latent reduce, output de-absorption)
   # against the split-K path at 2K / 8K: a unit gate for the BF16 load
@@ -134,7 +135,8 @@ if(ENGINE_ENABLE_HIP)
     raon1_mla_absorb_test.cpp)
   set_source_files_properties(raon1_mla_absorb_test.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
-  target_link_libraries(raon1_mla_absorb_test PRIVATE superroc_raon1_gpu)
+  target_link_libraries(raon1_mla_absorb_test PRIVATE superroc_raon1_gpu
+    superroc_ling3_reference)
 
   # Unit gate for the grouped Q4_K and Q5_0 GEMMs against a CPU reference
   # using the same tiled Q8_1 activations. Synthetic tensors only.
@@ -182,4 +184,28 @@ if(ENGINE_ENABLE_HIP)
     PROPERTIES COMPILE_OPTIONS "-O2")
   target_link_libraries(raon1_dense_prequant_test PRIVATE superroc_raon1_gpu
     superroc_ling3_reference)
+
+  # The unit gates above need a GPU, but no model file: part of a test build.
+  if (BUILD_TESTING)
+    foreach(gate raon1_mla_wide_test raon1_mla_splitk_test
+        raon1_mla_absorb_test raon1_moe_grp_test raon1_router_batch_test
+        raon1_router_gemm_test raon1_dense_prequant_test)
+      set_target_properties(${gate} PROPERTIES EXCLUDE_FROM_ALL OFF)
+    endforeach()
+  endif()
 endif()
+
+# The seven gates are listed with ctest by the root list file's BUILD_TESTING
+# block (superroc_raon1_register_tests, after its include(CTest): testing is
+# still off when this directory is read, so ctest would never list them here).
+function(superroc_raon1_register_tests)
+  foreach(gate raon1_mla_wide_test raon1_mla_splitk_test
+      raon1_mla_absorb_test raon1_moe_grp_test raon1_router_batch_test
+      raon1_router_gemm_test raon1_dense_prequant_test)
+    if(TARGET ${gate})
+      add_test(NAME ${gate} COMMAND ${gate})
+      set_tests_properties(${gate} PROPERTIES LABELS
+        "gpu;hip;gfx1151;kernels;raon1")
+    endif()
+  endforeach()
+endfunction()

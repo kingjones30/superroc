@@ -62,6 +62,13 @@ namespace superroc::models::nemochonk::rocm {
 inline constexpr std::uint32_t kMoePrefillSubTile = 16;
 inline constexpr std::uint32_t kMoePrefillPairTile = 128;
 
+// Each live group consumes at least one pair. Each expert can also
+// contribute at most one partial group beyond its complete groups.
+inline constexpr std::uint32_t MoePrefillGridY(std::size_t pairs) {
+  const auto limit = kMoeExperts + pairs / kMoePrefillPairTile;
+  return static_cast<std::uint32_t>(pairs < limit ? pairs : limit);
+}
+
 /// Device scratch for one MoePrefill call. Carved from one buffer by
 /// MoePrefillMakeWork; the caller owns the buffer for the duration of the
 /// calls (all launches are stream-ordered, the buffer must simply outlive
@@ -92,10 +99,13 @@ MoePrefillWork MoePrefillMakeWork(void* buffer, std::uint32_t tokens);
 /// Router: logits GEMM (f16 operands over `gate_f16`, the engine's f16 copy
 /// of the router gate, f32 accumulation) then top-10 selection with the
 /// decode router's f16 math. `logits` must have room for tokens * 512 floats
-/// and is left valid for inspection.
+/// and is left valid for inspection. `floor` zeroes a slot below that share
+/// of its token's routing weight; ids never change. Unset or 0 keeps every
+/// byte as today.
 bool MoePrefillRouter(const float* sc, const std::uint16_t* gate_f16,
                       const float* bias, float* logits, std::int32_t* ids,
-                      float* weights, std::uint32_t tokens, hipStream_t stream);
+                      float* weights, std::uint32_t tokens, hipStream_t stream,
+                      float floor = 0.0f);
 
 /// Router logits stage alone: the f16 WMMA GEMM ([tokens x 3072] x
 /// [3072 x 512], f32 accumulation) that ranks the experts. The top-10
@@ -107,10 +117,13 @@ bool MoePrefillRouterGemm(const float* sc, const std::uint16_t* gate_f16,
 
 /// Top-10 selection with the decode router's f16 math over `logits` (the
 /// ranking produced by MoePrefillRouterGemm): ids [tokens][10],
-/// weights [tokens][10].
+/// weights [tokens][10]. `floor` zeroes a slot below that share of its
+/// token's routing weight; ids never change. Unset or 0 keeps every byte as
+/// today.
 bool MoePrefillTopk(const float* sc, const std::uint16_t* gate_f16,
                     const float* bias, const float* logits, std::int32_t* ids,
-                    float* weights, std::uint32_t tokens, hipStream_t stream);
+                    float* weights, std::uint32_t tokens, hipStream_t stream,
+                    float floor = 0.0f);
 
 /// Resets the router fallback counter (tokens whose approximate margin was
 /// inconclusive and forced the all-512 exact recheck). Diagnostic for the
@@ -135,32 +148,44 @@ bool MoePrefillSort(const std::int32_t* ids, std::uint32_t tokens,
 bool MoePrefillQuant(const float* z, const MoePrefillWork& work,
                      std::uint32_t tokens, hipStream_t stream);
 
-/// Grouped up GEMM: clamped squared relu as int8 tiles into work.qh.
 bool PackExpertPanels(const void* src, void* dst, unsigned rows, unsigned cols,
                       hipStream_t stream);
 
+/// Grouped up GEMM: clamped squared relu as int8 tiles into work.qh. With
+/// `rows` the weights stay in registers (MoeRowsKernel): the same bytes.
 bool MoePrefillExpertsUp(const void* up_exps, const MoePrefillWork& work,
                          std::uint32_t tokens, hipStream_t stream,
-                         bool panel = false);
+                         bool panel = false, bool rows = false);
 
 /// Grouped down GEMM into work.down_out (per sorted pair, f16).
 bool MoePrefillExpertsDown(const void* down_exps, const MoePrefillWork& work,
                            std::uint32_t tokens, hipStream_t stream,
-                           bool panel = false);
+                           bool panel = false, bool rows = false);
 
 /// Weighted combine + rmsnorm * routed_norm into out[t][768].
 bool MoePrefillCombine(const MoePrefillWork& work, const float* routed_norm,
                        float* out, std::uint32_t tokens, float eps,
                        hipStream_t stream);
 
+/// The fewest rows a pass must have for SUPERROC_NEMO_PREFILL_MASS to skip
+/// experts: `text` (SUPERROC_NEMO_PREFILL_MASS_FROM) where it is a number from
+/// 512 to 65536, else 4096.
+std::uint32_t MoePrefillSkipFrom(const char* text);
+
 /// The whole layer: router, sort, quantise, up, down, combine. `gate_f16` is
 /// the engine's f16 copy of the router gate (MoePrefillGateToF16 at load);
 /// `work` must hold MoePrefillWorkBytes(tokens) bytes of device memory.
+/// `scored`: the caller has put the ranking of MoePrefillRouterGemm into the
+/// work record's logits. Any ranking of that precision gives the same experts
+/// and weights, because MoePrefillTopk decides from exact scores. `floor`
+/// zeroes a slot below that share of its token's routing weight; ids never
+/// change. Unset or 0 keeps every byte as today.
 bool MoePrefill(const float* sc, const std::uint16_t* gate_f16,
                 const float* bias, const float* z, const void* up_exps,
                 const void* down_exps, const float* routed_norm, float* out,
                 std::uint32_t tokens, float eps, void* work,
-                std::size_t work_bytes, hipStream_t stream, bool panel = false);
+                std::size_t work_bytes, hipStream_t stream, bool panel = false,
+                bool scored = false, float floor = 0.0f);
 
 }  // namespace superroc::models::nemochonk::rocm
 

@@ -18,6 +18,7 @@
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "tests/models/effort_levels_check.hpp"
 
 namespace {
 
@@ -270,7 +271,7 @@ void TestGgufPinAndValidation() {
     Expect(!QwenChatTemplate::ValidateGgufTemplate(*reader, &err),
            "qwen4 missing template fails closed");
   }
-  // Modified/unpinned template on qwen4 fails closed.
+  // An unknown template text on qwen4 is served; strict mode refuses it.
   {
     GgufTemplateBuilder b;
     b.AddMetadataString("general.architecture", "qwen4exp");
@@ -282,8 +283,12 @@ void TestGgufPinAndValidation() {
     auto reader =
         superroc::core::GgufReader::OpenMemory(bin.data(), bin.size(), &err);
     Expect(reader != nullptr, err);
+    Expect(QwenChatTemplate::ValidateGgufTemplate(*reader, &err),
+           "qwen4 unknown template is served by the family renderer");
+    ::setenv("SUPERROC_STRICT_TEMPLATE", "1", 1);
     Expect(!QwenChatTemplate::ValidateGgufTemplate(*reader, &err),
-           "qwen4 unpinned template fails closed");
+           "qwen4 unknown template is refused in strict mode");
+    ::unsetenv("SUPERROC_STRICT_TEMPLATE");
     Expect(err.find("not the pinned template") != std::string::npos,
            "error mentions unpinned template");
   }
@@ -324,6 +329,17 @@ void TestOptionsAndAntiInjection() {
                                 QwenChatTemplate::Profile::kQwen4)
                  .reasoning_effort == QwenReasoningEffort::kLow,
          "Qwen4 low resolves to low");
+  const std::string wrong_level = superroc::testing::CheckEffortLevels(
+      QwenChatTemplate::ReasoningEffortLevels(
+          QwenChatTemplate::Profile::kQwen4),
+      [](ReasoningEffort effort) {
+        return QwenChatTemplate::RenderForProfile(
+            QwenChatTemplate::Profile::kQwen4,
+            std::vector<ChatMessage>{{ChatRole::kUser, "Hello"}}, {},
+            ResolveQwenChatOptions({.effort = effort}, false,
+                                   QwenChatTemplate::Profile::kQwen4));
+      });
+  Expect(wrong_level.empty(), "Qwen4 effort levels: " + wrong_level);
   Expect(superroc::tokenization::GenerationPrompt(
              true, QwenChatTemplate::Profile::kQwen4) ==
              "<|im_start|>assistant\n<think>",

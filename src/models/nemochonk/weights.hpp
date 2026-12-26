@@ -43,6 +43,17 @@ struct TensorRef {
   }
 };
 
+/// The kernels a layer's routed experts run on. This family's own expert
+/// kernels read MXFP4 blocks and nothing else; the expert path that the
+/// families share serves the other formats. ROCmFP4 experts have no kernels.
+enum class ExpertPath { kRefused, kOwnKernels, kShared };
+[[nodiscard]] ExpertPath ExpertPathFor(core::GgmlType up,
+                                       core::GgmlType down) noexcept;
+/// The formats behind kOwnKernels and kShared, for the texts of a refusal.
+inline constexpr const char kExpertTypesText[] =
+    "experts run as MXFP4, NVFP4, Q8_0, Q4_K, Q5_K, Q6_K, Q4_0, Q4_1, Q5_0, "
+    "Q5_1, IQ4_NL or IQ4_XS, not as ROCmFP4";
+
 /// A 1-D F32 parameter: norm gains, the router bias, the decay vector.
 struct VectorRef {
   TensorRef tensor;

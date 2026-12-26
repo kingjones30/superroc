@@ -18,6 +18,9 @@
 #include <vector>
 
 #include "src/models/inkling2/hip/inkling2_kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -228,8 +231,8 @@ void RunCase(std::mt19937& rng, const std::string& name, std::uint32_t T,
   for (std::size_t i = 0; i < q_elems; ++i) {
     const double d =
         std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-    if (d > max_diff) {
-      max_diff = d;
+    if (OrInf(d) > max_diff) {
+      max_diff = OrInf(d);
     }
     const double a = std::fabs(static_cast<double>(ref[i]));
     if (a > max_ref) {
@@ -434,8 +437,8 @@ void RunCaseF16(std::mt19937& rng, const std::string& name, std::uint32_t T,
   for (std::size_t i = 0; i < q_elems; ++i) {
     const double d =
         std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-    if (d > max_diff) {
-      max_diff = d;
+    if (OrInf(d) > max_diff) {
+      max_diff = OrInf(d);
     }
     const double a = std::fabs(static_cast<double>(ref[i]));
     if (a > max_ref) {
@@ -450,8 +453,8 @@ void RunCaseF16(std::mt19937& rng, const std::string& name, std::uint32_t T,
   for (std::size_t i = 0; i < q_elems; ++i) {
     const double d = std::fabs(static_cast<double>(dec[i]) -
                                static_cast<double>(dec_ref[i]));
-    if (d > max_diff) {
-      max_diff = d;
+    if (OrInf(d) > max_diff) {
+      max_diff = OrInf(d);
     }
     const double a = std::fabs(static_cast<double>(dec_ref[i]));
     if (a > max_ref) {

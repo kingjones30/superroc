@@ -1,0 +1,62 @@
+{
+  "schema": "superroc-family/1",
+  "name": "cyber-tiel-coder-35b-a3b",
+  "arch": "qwen35moe",
+  "match": {
+    "arch": "qwen35moe",
+    "hparams": {
+      "block_count": 41,
+      "embedding_length": 2048,
+      "expert_count": 256,
+      "expert_used_count": 8,
+      "head_count": 16
+    }
+  },
+  "types": "cyber-tiel-coder-35b-a3b.types.tsv",
+  "reference": {
+    "repo": "kingjones777/Cyber-Tiel-Coder-35B-A3B-MTP-ROCmFP4-STRIX_LEAN-GGUF",
+    "rev": "8af0c48b43bab070479efc61314c086b18f43bb2",
+    "file": "Cyber-Tiel-Coder-35B-A3B-MTP-Q4_0_ROCMFP4_STRIX_LEAN.gguf",
+    "sha256": "edbf14d8d105742c6fb05691b22876a7b386ae8a31798aa9a28743834af8d702",
+    "tensors": 753,
+    "size": 19643376160
+  },
+  "source": {
+    "repo": "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP",
+    "file_type": null,
+    "file": null
+  },
+  "imatrix": {
+    "policy": "none",
+    "repo": null,
+    "rev": null,
+    "file": null,
+    "sha256": null
+  },
+  "mtp": {
+    "policy": "none"
+  },
+  "drafter": {
+    "ship": false
+  },
+  "mmproj": {
+    "repo": "kingjones777/Cyber-Tiel-Coder-35B-A3B-MTP-ROCmFP4-STRIX_LEAN-GGUF",
+    "file": "mmproj-BF16.gguf",
+    "ship": true,
+    "rev": "8af0c48b43bab070479efc61314c086b18f43bb2",
+    "sha256": "d9ce31026d1cb1f3f8d5152e2e2a014d9d2b302b6c93a7dc07bb0a0487f52837",
+    "size": 902822016
+  },
+  "file_pattern": "{title}-Q4_0_ROCMFP4_STRIX_LEAN.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "skeleton from family-from",
+  "quant": {
+    "tool": "superroc-quant 0.9.1",
+    "recipe": "STRIX_LEAN",
+    "output_tensor_type": "Q6_K"
+  }
+}

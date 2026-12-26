@@ -18,6 +18,9 @@
 
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -266,7 +269,7 @@ int main() {
   float const_err = 0.0F;
   for (std::uint32_t j = 0; j < kHidden; ++j) {
     zero_max = std::max(zero_max, std::fabs(zero_row[j]));
-    const_err = std::max(const_err, std::fabs(const_row[j] - 0.5F));
+    const_err = std::max(const_err, OrInf(std::fabs(const_row[j] - 0.5F)));
   }
   std::snprintf(nums, sizeof(nums),
                 "zero_row_max=%.6f const_row_err=%.4f (limit 0.05)", zero_max,
@@ -393,13 +396,74 @@ int main() {
         sampled_ok = false;
       }
     }
-    worst_sum_err =
-        std::max(worst_sum_err, static_cast<float>(std::fabs(sum - 1.0)));
+    worst_sum_err = std::max(worst_sum_err,
+                             OrInf(static_cast<float>(std::fabs(sum - 1.0))));
     sampled_ok = sampled_ok && token_in && std::fabs(sum - 1.0) < 1e-5;
   }
   std::snprintf(nums, sizeof(nums), "worst_prob_sum_err=%.7f (limit 1e-5)",
                 worst_sum_err);
   Report("shortlist-sampled-rows-valid", sampled_ok, nums);
+
+  // 4. With the log-sum-exp outputs a sampled slot reports the top-1
+  //    probability of its logits, whatever was drawn; without them, the share
+  //    of the drawn candidate.
+  const std::size_t sums =
+      static_cast<std::size_t>(kRows) *
+      superroc::hip::kernels::DFlashSelectorPartialBlocks(kVocab, 0U, 0U);
+  float* d_max = static_cast<float*>(alloc(sums * sizeof(float)));
+  float* d_sum = static_cast<float*>(alloc(sums * sizeof(float)));
+  const auto sampled_confidence = [&](bool shortlist,
+                                      const std::vector<float>& draw) {
+    std::vector<float> out(kRows, -1.0F);
+    const std::uint32_t anchor = kAnchor;
+    if (d_max == nullptr || d_sum == nullptr ||
+        !up(d_tokens, &anchor, sizeof(anchor)) ||
+        !up(d_uniforms, draw.data(), draw.size() * sizeof(float))) {
+      return out;
+    }
+    const std::array sequences{
+        superroc::hip::kernels::DFlashSelectorSequence{kRows, 1.0F, 0.0F}};
+    if (shortlist) {
+      superroc::hip::kernels::LaunchDFlashSelectorShortlistBatch(
+          d_logits, d_q8, d_hidden, d_projected, d_pred, d_succ, d_tokens,
+          d_conf, d_pscores, d_pids, d_uniforms, d_cand_ids, d_cand_probs,
+          sequences, kVocab, kHidden, kRank, kTopK, nullptr, d_max, d_sum);
+    } else {
+      superroc::hip::kernels::LaunchDFlashSelectorBatch(
+          d_logits, d_projected, d_pred, d_succ, d_tokens, d_conf, d_pscores,
+          d_pids, d_uniforms, d_cand_ids, d_cand_probs, sequences, kVocab,
+          kRank, kTopK, nullptr, 0U, nullptr, 0U, d_max, d_sum);
+    }
+    if (!HipOk(hipDeviceSynchronize(), "confidence sync") ||
+        !HipOk(hipMemcpy(out.data(), d_conf, out.size() * sizeof(float),
+                         hipMemcpyDeviceToHost),
+               "D2H confidence")) {
+      out.assign(kRows, -1.0F);
+    }
+    return out;
+  };
+  for (const bool shortlist : {false, true}) {
+    const std::vector<float> one = sampled_confidence(shortlist, uniforms);
+    const std::vector<float> two =
+        sampled_confidence(shortlist, {0.98F, 0.02F, 0.40F});
+    float worst = 0.0F;
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+      const auto row = logits_exact.begin() +
+                       static_cast<std::ptrdiff_t>(std::size_t{r} * kVocab);
+      const double top = *std::max_element(row, row + kVocab);
+      double sum = 0.0;
+      for (auto it = row; it != row + kVocab; ++it) {
+        sum += std::exp(static_cast<double>(*it) - top);
+      }
+      worst = std::max(
+          worst, OrInf(static_cast<float>(std::fabs(one[r] * sum - 1.0))));
+    }
+    std::snprintf(nums, sizeof(nums),
+                  "worst_rel_err=%.7f (limit 1e-4) same_for_two_draws=%d",
+                  worst, one == two ? 1 : 0);
+    Report(shortlist ? "shortlist-sampled-certainty" : "full-sampled-certainty",
+           worst < 1e-4F && one == two, nums);
+  }
 
   std::cout << (g_fail ? "FAIL inkling2_dflash_shortlist_test\n"
                        : "PASS inkling2_dflash_shortlist_test\n");

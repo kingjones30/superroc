@@ -1,9 +1,15 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include "src/models/qwen/hip/kernels/fp4_decode.hpp"
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
+#include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
+
 #include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
+#include "src/models/qwen/hip/kernels/q8_lane_gemm.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "src/core/hip_launch_check.hpp"
 
@@ -32,7 +38,7 @@ using v16bf = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f WmmaHalf(v16bf a, v16bf b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 // Permute 16-byte halves and the LDS row to avoid repeated bank conflicts.
@@ -359,18 +365,19 @@ __device__ __forceinline__ superroc::hip::QuantSub16 DecodeRaw(
   return q;
 }
 
-enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual };
+enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual, kSquaredRelu };
 
 // Fully scaled FP16 weights and activations; FP32 accumulation in K16 order.
+// HalfStore rounds only the final kStore store to FP16; accumulation is FP32.
 template<int BM, int BN, int WM, int WN, superroc::core::GgmlType Type,
          HalfEpilogue Epilogue, bool Complete = false,
-         superroc::core::GgmlType UpType, bool Panel, bool Pad, int LocalShift = -1>
-__device__ __forceinline__
-    void HalfPrefillBody(const void* __restrict__ w,
-                               const short* __restrict__ x,
-                               float* __restrict__ y, int batch, int m, int k,
-                               const float* __restrict__ gate,
-                               const void* __restrict__ up = nullptr) {
+         superroc::core::GgmlType UpType, bool Panel, bool Pad,
+         int LocalShift = -1, bool HalfStore = false>
+__device__ __forceinline__ void HalfPrefillBody(
+    const void* __restrict__ w, const short* __restrict__ x,
+    float* __restrict__ y, int batch, int m, int k,
+    const float* __restrict__ gate, const void* __restrict__ up = nullptr,
+    float limit = 0.0F) {
   constexpr bool Paired = Epilogue == HalfEpilogue::kGateUp;
   constexpr bool Mixed = Paired && Type != UpType;
   constexpr bool UpRaw = UpType == superroc::core::GgmlType::kQ4_K ||
@@ -422,8 +429,13 @@ __device__ __forceinline__
   const int wave = tid / WaveSize;
   const int lane = tid % WaveSize;
   const int sl = lane & 15;
-  const int wr = wave / WN;
-  const int wt = wave % WN;
+  // Waves with neighbouring numbers go to different SIMDs. In the large tile
+  // those that hold the same tokens are neighbours, so that a tile only partly
+  // filled with tokens spreads the waves that have work over all SIMDs. The
+  // small tiles hold too few tokens for that and would need more registers.
+  constexpr bool kSpread = BN == 256;
+  const int wr = kSpread ? wave % WM : wave / WN;
+  const int wt = kSpread ? wave / WM : wave % WN;
 
   unsigned row_tile = blockIdx.y, token_tile = blockIdx.x;
   {
@@ -696,7 +708,27 @@ __device__ __forceinline__
       }
     }
   };
-  fetch(0);
+  // The same columns of all rows lie a power of two apart, in one channel of
+  // the memory. Every tile of the weights starts at columns of its own, so
+  // that the groups at work read from all channels together. The start depends
+  // on the weights alone: a token's sums do not change with its place in the
+  // pass, which SUPERROC_CANONICAL_CACHE promises.
+  // The place within sixteen steps stays, which the block formats count on.
+  // Only the large tiles of our 4-bit types have the registers for it.
+  constexpr bool kOwnStart = Fp4Raw && BM == 256 && BN == 256;
+  const int step_blocks = kOwnStart && ksteps % 16 == 0 ? ksteps / 16 : 0;
+  const int first_block =
+      step_blocks > 0
+          ? static_cast<int>(row_tile % step_blocks)
+          : 0;
+  const auto step_of = [&](int step) {
+    const int block = (step >> 4) + first_block;
+    return ((step_blocks > 0 && block >= step_blocks ? block - step_blocks
+                                                     : block)
+            << 4) |
+           (step & 15);
+  };
+  fetch(step_of(0));
   // A wave with all its token tiles past the batch has nothing to store: a
   // short chunk's last tile runs its stages without that matrix work.
   const bool matrix_live = Complete || t_block + wt * WTS * 16 < batch;
@@ -704,7 +736,7 @@ __device__ __forceinline__
     commit();
     __syncthreads();
     if (ks0 + BK < ksteps)
-      fetch(ks0 + BK);
+      fetch(step_of(ks0 + BK));
     // Keeps the next stage's loads ahead of the matrix work.
     if constexpr (Fp4Raw)
       __builtin_amdgcn_sched_barrier(0);
@@ -761,6 +793,13 @@ __device__ __forceinline__
     } else if constexpr (Epilogue == HalfEpilogue::kResidual) {
       // Add only after the dot product, preserving the FP32 residual link.
       y[index] = __fadd_rn(y[index], value);
+    } else if constexpr (Epilogue == HalfEpilogue::kSquaredRelu) {
+      const float clamped = fmaxf(0.0F, limit * tanhf(value / limit));
+      reinterpret_cast<__half*>(y)[index] = __float2half_rn(clamped * clamped);
+    } else if constexpr (HalfStore) {
+      // RoundActivation pins the float before the cast, as the other half
+      // stores do: a fused multiply-and-cast would round once and move bits.
+      reinterpret_cast<__half*>(y)[index] = RoundActivation(value);
     } else
       y[index] = value;
   };
@@ -853,15 +892,15 @@ __device__ __forceinline__
 
 template<int BM, int BN, int WM, int WN, superroc::core::GgmlType Type,
          HalfEpilogue Epilogue, bool Complete = false,
-         superroc::core::GgmlType UpType = Type>
+         superroc::core::GgmlType UpType = Type, bool HalfStore = false>
 __launch_bounds__(WM * WN * 32) __global__
     void HalfPrefillGemmKernel(const void* __restrict__ w,
                                const short* __restrict__ x,
                                float* __restrict__ y, int batch, int m, int k,
                                const float* __restrict__ gate,
                                const void* __restrict__ up = nullptr) {
-  HalfPrefillBody<BM, BN, WM, WN, Type, Epilogue, Complete, UpType, false, false>(
-      w, x, y, batch, m, k, gate, up);
+  HalfPrefillBody<BM, BN, WM, WN, Type, Epilogue, Complete, UpType, false,
+                  false, -1, HalfStore>(w, x, y, batch, m, k, gate, up);
 }
 
 // Pair each 256-row slab with 64 successive columns in load order.
@@ -880,17 +919,30 @@ __global__ void PackDensePanelKernel(const unsigned char* w, uint4* panel,
   panel[2 * at + 1] = v.high;
 }
 
+// The same order for weights that are halves already.
+__global__ void PackHalfPanelKernel(const uint4* w, uint4* panel, unsigned k) {
+  const unsigned i = blockIdx.x * 256 + threadIdx.x;
+  const unsigned r = i / (k / 16), step = i % (k / 16);
+  const size_t from = 2 * static_cast<size_t>(i);
+  const size_t at =
+      (static_cast<size_t>(r / 256) * (k / 64) + step / 4) * 1024 +
+      (r % 256) * 4 + step % 4;
+  panel[2 * at] = w[from];
+  panel[2 * at + 1] = w[from + 1];
+}
+
 __global__ void PadDenseRowsKernel(const uint4* src, uint4* dst, unsigned cols) {
   for (unsigned i = threadIdx.x; i < cols; i += blockDim.x)
     dst[blockIdx.x * (cols + 8) + i] = src[blockIdx.x * cols + i];
 }
 
-template <bool Panel, bool Pad>
-__launch_bounds__(1024) __global__ void DensePanelGemmKernel(
-    const void* w, const short* x, float* out, int batch, int m, int k) {
+template<bool Panel, bool HalfStore = false>
+__launch_bounds__(1024) __global__
+    void DensePanelGemmKernel(const void* w, const short* x, float* out,
+                              int batch, int m, int k) {
   constexpr auto type = core::GgmlType::kQ4_0_ROCMFP4_FAST;
-  HalfPrefillBody<256, 256, 8, 4, type, HalfEpilogue::kStore, true, type,
-                  Panel, Pad>(w, x, out, batch, m, k, nullptr);
+  HalfPrefillBody<256, 256, 8, 4, type, HalfEpilogue::kStore, true, type, Panel,
+                  true, -1, HalfStore>(w, x, out, batch, m, k, nullptr);
 }
 
 __global__ void HalfNorm(const float* x, const float* residual,
@@ -952,8 +1004,13 @@ __global__ void HalfNorm5120(const float* __restrict__ x,
 
 __global__ void HalfCast(const float* x, __half* y, std::size_t n) {
   auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n)
-    y[i] = __float2half_rn(x[i]);
+  if (i >= n)
+    return;
+  // A value past the range of a half becomes the largest half, not infinity,
+  // which would spoil its whole row in the next product.
+  const float v = x[i];
+  y[i] = __float2half_rn(v > 65504.0F ? 65504.0F
+                                      : (v < -65504.0F ? -65504.0F : v));
 }
 }  // namespace
 bool PackDensePanel(const void* w, void* out, unsigned rows, unsigned cols) {
@@ -963,54 +1020,386 @@ bool PackDensePanel(const void* w, void* out, unsigned rows, unsigned cols) {
   return hipGetLastError() == hipSuccess;
 }
 
-template<int BM, int BN, int WM, int WN, int Shift>
-__launch_bounds__(WM * WN * 32) __global__ void NcPanelTile(
-    const void* w, const short* x, float* out, int batch, int m, int k) {
+bool PackHalfPanel(const void* w, void* out, unsigned rows, unsigned cols) {
+  if (!w || !out || rows % 256 || cols % 64)
+    return false;
+  PackHalfPanelKernel<<<rows / 256 * (cols / 16), 256>>>(
+      static_cast<const uint4*>(w), static_cast<uint4*>(out), cols);
+  return hipGetLastError() == hipSuccess;
+}
+
+// NemoChonk's dense projections on unpacked panels: 256 weight rows by 128
+// prompt rows, eight waves by two. The rows of a prompt are rarely a multiple
+// of a tile, so the last token tile reads clamped rows and stores its own rows
+// only. Knowing that a tile is whole saved nothing (4,096 rows, eleven shapes),
+// so there is one form.
+template<int BN, int K, ShortRowsEpilogue E, bool Fast, bool Q8 = false>
+__global__ __launch_bounds__(128) void ShortRowsKernel(
+    const unsigned char* __restrict__ raw, const __half* __restrict__ x,
+    float* __restrict__ y, unsigned batch, unsigned m, const float* gate, __half* act, unsigned tile_rows) {
+  constexpr int Rows = 32;
+  static_assert((Rows == 16 || Rows == 32) && K % 256 == 0);
+  constexpr int BK = 2;
+  constexpr int Tiles = Rows / 16;
+  constexpr int Blocks = K / 32;
+  constexpr int Scratch = 4 * 16 * (Rows + 4) / 4;
+  constexpr int Chunks = BK * BN * 4;
+  __shared__ uint4 lds[Chunks > Scratch ? Chunks : Scratch];
+  auto* b = reinterpret_cast<uint4(*)[BN][4]>(lds);
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+  const int sub = lane % 16, half = lane / 16;
+  const unsigned row = (blockIdx.x * 4 + wave) * Rows;
+  constexpr int Span = 256 / Rows;
+  // Adjacent lanes read consecutive weight blocks.
+  // LDS belongs to this wave alone. The last Gemma group has eight blocks.
+  __shared__ uint4 wc[4][Span][Rows][Q8 ? 2 : 1];
+  __shared__ unsigned short ws[4][Span][Rows];
+  const int token = tid / 2;
+  const int offset = tid % 2;
+  const auto sw = [](int t, int j) { return j ^ ((t >> 1) & 3); };
+  uint4 codes[Tiles][Q8 ? 2 : 1], xb[BN > 64 ? 8 : 4];
+  unsigned short sc[Tiles];
+  // Match the original tile (256 rows direct, 128 paired) and rotation in groups of 16 K16 steps.
+  const int first = Q8 ? 0 : ((row / tile_rows) % (Blocks / 8)) * 8;
+  const auto fetch = [&](int step) {
+    const int kb = (step + first) % Blocks;
+    if ((kb & (Span - 1))==0) {
+      __builtin_amdgcn_wave_barrier();
+#pragma unroll
+      for(int i=0;i<8;i++){
+        const unsigned r = (32 / Span) * i + lane / Span;
+        const unsigned c = lane % Span;
+        const unsigned slot = r ^ (Rows == 32 ? c : c / 2);
+        if(kb+c<Blocks){
+          auto src=raw+((row+r)*Blocks+kb+c)*(Q8 ? 34 : Fast ? 17 : 18);
+          uint4 v;
+          __builtin_memcpy(&v, src + (Q8 ? 2 : 0), 16);
+          wc[wave][c][slot][0] = v;
+          if constexpr (Q8) {
+            __builtin_memcpy(&v, src + 18, 16);
+            wc[wave][c][slot][1] = v;
+            ws[wave][c][slot] = src[0] | (src[1] << 8);
+          } else {
+            ws[wave][c][slot] = src[16] | ((Fast ? src[16] : src[17]) << 8);
+          }
+        }
+      }
+      __builtin_amdgcn_wave_barrier();
+    }
+    // Both halves use the same XOR as the stores, so the transpose
+    // keeps lane parity and WMMA accumulation order.
+    const int col=(kb & (Span - 1))+((sub&1)^half);
+#pragma unroll
+    for (int i = 0; i < Tiles; ++i) {
+      const unsigned slot = 16 * i + (sub ^ (Rows == 32 ? col : col / 2));
+      codes[i][0] = wc[wave][col][slot][0];
+      if constexpr (Q8) codes[i][1] = wc[wave][col][slot][1];
+      sc[i] = ws[wave][col][slot];
+    }
+#pragma unroll
+    for (int t = 0; t < BN; t += 64) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        xb[t / 16 + j] = token + t < BN && token + t < batch
+            ? reinterpret_cast<const uint4*>(x + (token + t) * K + (kb + offset) * 32)[j]
+            : make_uint4(0, 0, 0, 0);
+      }
+    }
+  };
+  v8f acc[Tiles][BN / 16] = {};
+  fetch(0);
+  for (int kb = 0; kb < Blocks; kb += 2) {
+    v16bf lo[Tiles], hi[Tiles];
+#pragma unroll
+    for (int i = 0; i < Tiles; i++) {
+      if constexpr (Q8) {
+        const float scale = __half2float(__ushort_as_half(sc[i]));
+        signed char bytes[32];
+        __builtin_memcpy(bytes, codes[i], 32);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          lo[i][j] = static_cast<_Float16>(__fmul_rn(scale, float(bytes[j])));
+          hi[i][j] = static_cast<_Float16>(__fmul_rn(scale, float(bytes[j + 16])));
+        }
+      } else {
+        RawFp4Weights raw_block;
+        __builtin_memcpy(raw_block.packed, &codes[i][0], 16);
+        raw_block.scale = sc[i] & 255;
+        auto a0 = DecodeFp4Raw(raw_block, 0);
+        raw_block.scale = sc[i] >> 8;
+        auto a1 = DecodeFp4Raw(raw_block, 4);
+        __builtin_memcpy(&lo[i], &a0, 32);
+        __builtin_memcpy(&hi[i], &a1, 32);
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < BN; t += 64) {
+      if (token + t < BN) {
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+          b[offset][token+t][sw(token+t, j)] = xb[t / 16 + j];
+      }
+    }
+    __syncthreads();
+    if (kb + 2 < Blocks) fetch(kb + 2);
+    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+    for (int z = 0; z < 2; z++) {
+      if (z) {
+        const auto peer = [](v16bf v) {
+          unsigned tmp[8];
+          __builtin_memcpy(tmp, &v, 32);
+#pragma unroll
+          for (int i = 0; i < 8; i++) {
+            tmp[i] = __builtin_amdgcn_permlanex16(
+                tmp[i], tmp[i], 0x76543210u, 0xfedcba98u, false, false);
+          }
+          __builtin_memcpy(&v, tmp, 32);
+          return v;
+        };
+#pragma unroll
+        for (int i = 0; i < Tiles; i++) {
+          lo[i] = peer(lo[i]);
+          hi[i] = peer(hi[i]);
+        }
+      }
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int j = 0; j < BN / 16; j++) {
+        const int t = j * 16 + sub;
+        uint4 c[4];
+#pragma unroll
+        for (int h = 0; h < 4; h++) c[h] = b[z][t][sw(t, h)];
+        v16bf u, v;
+        __builtin_memcpy(&u, c, 32);
+        __builtin_memcpy(&v, c + 2, 32);
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int i = 0; i < Tiles; i++) {
+          acc[i][j] = WmmaHalf(lo[i], u, acc[i][j]);
+          acc[i][j] = WmmaHalf(hi[i], v, acc[i][j]);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+    __syncthreads();
+  }
+  constexpr int Stride = Rows + 4;
+  float* tmp = reinterpret_cast<float*>(lds) + wave * 16 * Stride;
+#pragma unroll
+  for (int j = 0; j < BN / 16; j++) {
+#pragma unroll
+    for (int i = 0; i < Tiles; i++) {
+#pragma unroll
+      for (int l = 0; l < 8; l++)
+        tmp[sub * Stride + 16 * i + 2 * l + half] = acc[i][j][l];
+    }
+    __builtin_amdgcn_wave_barrier();
+    const int t = 16 * j + lane / 2, r = (lane % 2) * (Rows / 2);
+    if (t < batch) {
+      if constexpr (E == ShortRowsEpilogue::SwiGLU) {
+        const unsigned base = t * m + row + r;
+        __half h[Rows / 2];
+#pragma unroll
+        for (int q = 0; q < Rows / 2; ++q) {
+          const float g = gate[base + q];
+          const float sig = 1.0F / (1.0F + expf(-g));
+          h[q] = RoundActivation(__fmul_rn(g * sig, tmp[(lane / 2) * Stride + r + q]));
+        }
+        __builtin_memcpy(act + base, h, sizeof(h));
+      } else if constexpr (E == ShortRowsEpilogue::Residual) {
+#pragma unroll
+        for (int q = 0; q < Rows / 2; ++q) {
+          const unsigned ix = t * m + row + r + q;
+          y[ix] = __fadd_rn(y[ix], tmp[(lane / 2) * Stride + r + q]);
+        }
+      } else {
+#pragma unroll
+      for (int l = 0; l < Rows / 8; l++)
+        reinterpret_cast<float4*>(y + t * m + row + r)[l] =
+            reinterpret_cast<float4*>(tmp + (lane / 2) * Stride + r)[l];
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+  }
+}
+
+
+template<int K, ShortRowsEpilogue E, bool Fast, bool Q8 = false>
+void LaunchShortRows(const void* w, const void* x, float* y, unsigned n,
+                     unsigned m, const float* gate, hipStream_t stream,
+                     unsigned tile_rows = 256) {
+  constexpr bool Swi = E == ShortRowsEpilogue::SwiGLU;
+  const auto launch = [&]<int BN>() {
+    ShortRowsKernel<BN, K, E, Fast, Q8><<<m / 128, 128, 0, stream>>>(
+        static_cast<const unsigned char*>(w), static_cast<const __half*>(x),
+        Swi ? nullptr : y, n, m, gate, Swi ? reinterpret_cast<__half*>(y) : nullptr, tile_rows);
+    SUPERROC_CHECK_LAUNCH("ShortRowsKernel");
+  };
+  if (n <= 16) launch.template operator()<16>();
+  else if (n <= 32) launch.template operator()<32>();
+  else if (n <= 48) launch.template operator()<48>();
+  else if (n <= 64) launch.template operator()<64>();
+  else if constexpr (!Q8) {
+    if (n <= 80) launch.template operator()<80>();
+    else if constexpr (K == 5120) launch.template operator()<96>();
+  }
+}
+
+using ShortLaunch = void (*)(const void*, const void*, const void*, float*, float*,
+                             unsigned, unsigned, hipStream_t);
+struct QwenRow {
+  ShortRowsEntry rule;
+  ShortLaunch launch;
+};
+
+template<unsigned M, unsigned K, ShortRowsEpilogue E, core::GgmlType Type>
+static constexpr QwenRow Row(unsigned from, unsigned to) {
+  return {{M, K, E, Type, from, to},
+          [](const void* w, const void* up, const void* x, float* y, float* aux,
+             unsigned n, unsigned m, hipStream_t stream) {
+            constexpr bool fast = Type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+            constexpr bool q8 = Type == core::GgmlType::kQ8_0;
+            if constexpr (E == ShortRowsEpilogue::Pair) {
+              LaunchShortRows<K, ShortRowsEpilogue::Store, fast>(
+                  w, x, aux, n, m, nullptr, stream, 128);
+              LaunchShortRows<K, ShortRowsEpilogue::SwiGLU, fast>(
+                  up, x, y, n, m, aux, stream, 128);
+            } else {
+              LaunchShortRows<K, E, fast, q8>(w, x, y, n, m, aux, stream);
+            }
+          }};
+}
+
+namespace {
+using Epi = ShortRowsEpilogue;
+constexpr auto Fast = core::GgmlType::kQ4_0_ROCMFP4_FAST;
+constexpr auto Regular = core::GgmlType::kQ4_0_ROCMFP4;
+constexpr auto Q8 = core::GgmlType::kQ8_0;
+constexpr QwenRow kQwenRows[] = {
+    Row<12288, 5120, Epi::Store, Fast>(2, 48),
+    Row<6144, 5120, Epi::Store, Fast>(2, 64),
+    Row<10240, 5120, Epi::Store, Regular>(2, 48),
+    Row<1024, 5120, Epi::Store, Regular>(2, 64),
+    Row<5120, 6144, Epi::Residual, Fast>(2, 48),
+    Row<5120, 6144, Epi::Residual, Fast>(65, 80),
+    Row<5120, 17408, Epi::Residual, Fast>(17, 32),
+    Row<5120, 17408, Epi::Residual, Fast>(65, 80),
+    Row<5120, 17408, Epi::Residual, Regular>(17, 48),
+    Row<5120, 17408, Epi::Residual, Regular>(65, 80),
+    Row<17408, 5120, Epi::Store, Fast>(2, 96),
+    Row<17408, 5120, Epi::SwiGLU, Fast>(2, 96),
+    Row<17408, 5120, Epi::Store, Regular>(2, 80),
+    Row<17408, 5120, Epi::SwiGLU, Regular>(2, 80),
+    Row<17408, 5120, Epi::Pair, Fast>(2, 48),
+    Row<17408, 5120, Epi::Pair, Fast>(65, 80),
+    Row<17408, 5120, Epi::Pair, Regular>(2, 48),
+    Row<17408, 5120, Epi::Pair, Regular>(65, 80),
+    Row<1024, 2048, Epi::Store, Q8>(2, 16),
+    Row<1536, 3072, Epi::Store, Fast>(2, 64),
+    Row<2048, 1024, Epi::Store, Q8>(2, 64),
+    Row<2048, 4096, Epi::Store, Q8>(2, 64),
+    Row<2048, 6144, Epi::Store, Q8>(2, 64),
+    Row<3072, 768, Epi::Store, Fast>(2, 48),
+    Row<3072, 1536, Epi::Store, Fast>(2, 48),
+    Row<3072, 3072, Epi::Store, Fast>(2, 48),
+    Row<3072, 4096, Epi::Store, Fast>(2, 48),
+    Row<3072, 12288, Epi::Store, Fast>(2, 32),
+    Row<3072, 12288, Epi::Store, Fast>(42, 48),
+    Row<4096, 2048, Epi::Store, Q8>(2, 32),
+    Row<4096, 3072, Epi::Store, Fast>(2, 48),
+    Row<4608, 3072, Epi::Store, Fast>(2, 48),
+    Row<6144, 2048, Epi::Store, Q8>(2, 35),
+    Row<6144, 2048, Epi::Store, Q8>(37, 39),
+    Row<9216, 3072, Epi::Store, Fast>(2, 48),
+    Row<12288, 3072, Epi::Store, Fast>(2, 48),
+};
+}  // namespace
+
+std::vector<ShortRowsEntry> QwenShortRowsRules() {
+  std::vector<ShortRowsEntry> rules;
+  for (const auto& row : kQwenRows) rules.push_back(row.rule);
+  return rules;
+}
+
+static bool TryQwenShortRows(ShortRowsEpilogue epi, core::GgmlType type,
+                             const void* w, const void* up, const void* x,
+                             float* y, std::size_t batch, std::size_t m,
+                             std::size_t k, float* aux, hipStream_t stream) {
+  const bool pair = epi == ShortRowsEpilogue::Pair;
+  if (!w || !x || !y || batch < 2 || batch > 96 ||
+      (pair && (!up || !aux || (reinterpret_cast<std::uintptr_t>(aux) & 15))) ||
+      (epi == ShortRowsEpilogue::SwiGLU && !aux) ||
+      ((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(y)) & 15) ||
+      !superroc::models::qwen38_flash_next::rocm::Fp4ShortRowsOn())
+    return false;
+  for (const auto& [rule, launch] : kQwenRows) {
+    if (rule.m == m && rule.k == k && rule.type == type && rule.epi == epi &&
+        batch >= rule.from && batch <= rule.to) {
+      launch(w, up, x, y, aux, batch, m, stream);
+      return true;
+    }
+  }
+  return false;
+}
+
+template<HalfEpilogue Epilogue, bool HalfStore = false>
+__launch_bounds__(512) __global__
+    void NcPanelTile(const void* w, const short* x, float* out, int batch,
+                     int m, int k, float limit) {
   constexpr auto type = core::GgmlType::kQ4_0_ROCMFP4_FAST;
-  HalfPrefillBody<BM, BN, WM, WN, type, HalfEpilogue::kStore, true, type,
-                  true, false, Shift>(w, x, out, batch, m, k, nullptr);
+  HalfPrefillBody<256, 128, 8, 2, type, Epilogue, false, type, true, false, 3,
+                  HalfStore>(w, x, out, batch, m, k, nullptr, nullptr, limit);
+}
+
+template<bool HalfStore>
+bool DensePanelGemmImpl(const void* w, const void* input, float* out,
+                        unsigned batch, unsigned rows, unsigned cols,
+                        void* padded, bool panel, float relu_limit) {
+  if (!w || !input || !out || !batch || rows % 256 || cols % 64)
+    return false;
+  if (!padded) {
+    if (!panel)
+      return false;
+    const dim3 tiles((batch + 127) / 128, rows / 256);
+    const auto* half = static_cast<const short*>(input);
+    if (relu_limit > 0.0F)
+      NcPanelTile<HalfEpilogue::kSquaredRelu>
+          <<<tiles, 512>>>(w, half, out, batch, rows, cols, relu_limit);
+    else
+      NcPanelTile<HalfEpilogue::kStore, HalfStore>
+          <<<tiles, 512>>>(w, half, out, batch, rows, cols, 0.0F);
+    return hipGetLastError() == hipSuccess;
+  }
+  if (batch % 256 || relu_limit > 0.0F)
+    return false;
+  PadDenseRowsKernel<<<batch, 256>>>(static_cast<const uint4*>(input),
+                                     static_cast<uint4*>(padded), cols / 8);
+  if (hipGetLastError() != hipSuccess)
+    return false;
+  const auto* x = static_cast<const short*>(padded);
+  const dim3 grid(batch / 256, rows / 256);
+  if (panel)
+    DensePanelGemmKernel<true, HalfStore>
+        <<<grid, 1024>>>(w, x, out, batch, rows, cols);
+  else
+    DensePanelGemmKernel<false, HalfStore>
+        <<<grid, 1024>>>(w, x, out, batch, rows, cols);
+  return hipGetLastError() == hipSuccess;
 }
 
 bool DensePanelGemm(const void* w, const void* input, float* out,
-                    unsigned batch, unsigned rows, unsigned cols,
-                    void* padded, bool panel) {
-  if (!w || !input || !out || batch % 256 || rows % 256 || cols % 64)
-    return false;
-  if (padded) {
-    PadDenseRowsKernel<<<batch, 256>>>(static_cast<const uint4*>(input),
-                                      static_cast<uint4*>(padded), cols / 8);
-    if (hipGetLastError() != hipSuccess) return false;
-  }
-  const auto* x = static_cast<const short*>(padded ? padded : input);
-  const dim3 grid(batch / 256, rows / 256);
-  // NemoChonk's full panels. Keep the 256-row pack and accumulation
-  // order. Use shorter sequence tiles to expose more independent CTAs.
-  // The 256-row terminal FFN must use exactly the same tile and
-  // reduction order as the larger prompt it was sliced from.
-  if (panel && !padded && (batch >= 4096 || batch == 256)) {
-    const dim3 narrow(batch / 128, rows / 256);
-    if (rows == 3072 && (cols == 768 || cols == 1536 || cols == 3072 || cols == 4096)) {
-      NcPanelTile<256, 128, 4, 4, 4><<<narrow, 512>>>(
-          w, x, out, batch, rows, cols);
-      return hipGetLastError() == hipSuccess;
-    }
-    if ((cols == 3072 && (rows == 1536 || rows == 4096 ||
-                         rows == 4608 || rows == 9216 || rows == 12288)) ||
-        (cols == 12288 && rows == 3072)) {
-      NcPanelTile<256, 128, 8, 2, 3><<<narrow, 512>>>(
-          w, x, out, batch, rows, cols);
-      return hipGetLastError() == hipSuccess;
-    }
-  }
-  if (!panel && padded)
-    DensePanelGemmKernel<false, true><<<grid, 1024>>>(w, x, out, batch, rows, cols);
-  else if (panel && padded)
-    DensePanelGemmKernel<true, true><<<grid, 1024>>>(w, x, out, batch, rows, cols);
-  else if (panel)
-    DensePanelGemmKernel<true, false><<<grid, 1024>>>(w, x, out, batch, rows, cols);
-  else
-    return false;
-  return hipGetLastError() == hipSuccess;
+                    unsigned batch, unsigned rows, unsigned cols, void* padded,
+                    bool panel, float relu_limit) {
+  return DensePanelGemmImpl<false>(w, input, out, batch, rows, cols, padded,
+                                   panel, relu_limit);
+}
+
+bool DensePanelGemmHalf(const void* w, const void* input, __half* out,
+                        unsigned batch, unsigned rows, unsigned cols,
+                        void* padded, bool panel) {
+  return DensePanelGemmImpl<true>(w, input, reinterpret_cast<float*>(out),
+                                  batch, rows, cols, padded, panel, 0.0F);
 }
 
 void LaunchBatchedRMSNormFp16(const float* x, const float* residual,
@@ -1045,22 +1434,41 @@ bool FlintDenseTileOn() {
   return on;
 }
 
-template<HalfEpilogue Epilogue>
+template<HalfEpilogue Epilogue, bool HalfStore = false>
 void DirectGemm(superroc::core::GgmlType type, const void* w, const void* x,
                 float* y, std::size_t batch, std::size_t m, std::size_t k,
-                const float* gate, hipStream_t stream) {
+                const float* gate, hipStream_t stream, bool allow_short = true) {
+  static_assert(!HalfStore || Epilogue == HalfEpilogue::kStore,
+                "the half store is only for the plain store epilogue");
+  if constexpr (!HalfStore) {
+    constexpr auto epi = Epilogue == HalfEpilogue::kSwiGLU ? Epi::SwiGLU
+                       : Epilogue == HalfEpilogue::kResidual ? Epi::Residual
+                       : Epi::Store;
+    if (allow_short && TryQwenShortRows(epi, type, w, nullptr, x, y, batch,
+                                        m, k, const_cast<float*>(gate), stream))
+      return;
+  }
+  // The register-resident Q8_0 lane kernel takes the plain store (both
+  // widths) and the residual epilogue when its tile fits; every other
+  // epilogue and shape keeps the staged kernels below.
+  if constexpr (Epilogue == HalfEpilogue::kStore) {
+    if (TryQ8LaneGemm(type, w, x, y, HalfStore, batch, m, k, stream)) return;
+  } else if constexpr (Epilogue == HalfEpilogue::kResidual) {
+    if (TryQ8LaneGemmResidual(type, w, x, y, batch, m, k, stream)) return;
+  }
   const auto launch = [&]<superroc::core::GgmlType Type>() {
     if constexpr (Epilogue == HalfEpilogue::kStore) {
       // Flint attn k/v (Q8_0/Q5_K, m=512, k=2048=H): today's chain
       // picks the small tile (m<1024); the large tile is 34% faster at
       // batch 2370 and bit-identical. Batch>=1024 keeps today's small tile
       // for short prefills; batch>=8192 takes the medium tile (measured
-      // fastest at 11169; in-server batch never exceeds kMaxPromptBatch).
+      // fastest at 11169; in-server batch never exceeds kPromptBatch).
       if (FlintDenseTileOn() && k == 2048 && m == 512 && batch >= 1024 &&
           (Type == superroc::core::GgmlType::kQ8_0 ||
            Type == superroc::core::GgmlType::kQ5_K)) {
         if (batch < 8192) {
-          HalfPrefillGemmKernel<256, 256, 8, 4, Type, Epilogue>
+          HalfPrefillGemmKernel<256, 256, 8, 4, Type, Epilogue, false, Type,
+                                HalfStore>
               <<<dim3((batch + 255) / 256, (m + 255) / 256), 1024, 0,
                  stream>>>(w, static_cast<const short*>(x), y, batch, m, k,
                            nullptr);
@@ -1068,7 +1476,8 @@ void DirectGemm(superroc::core::GgmlType type, const void* w, const void* x,
               "HalfPrefillGemmKernel<256, 256, 8, 4> G4 flint512");
           return;
         }
-        HalfPrefillGemmKernel<64, 128, 2, 4, Type, Epilogue>
+        HalfPrefillGemmKernel<64, 128, 2, 4, Type, Epilogue, false, Type,
+                              HalfStore>
             <<<dim3((batch + 127) / 128, (m + 63) / 64), 256, 0, stream>>>(
                 w, static_cast<const short*>(x), y, batch, m, k, nullptr);
         SUPERROC_CHECK_LAUNCH(
@@ -1086,22 +1495,30 @@ void DirectGemm(superroc::core::GgmlType type, const void* w, const void* x,
                                  Type ==
                                  superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST;
     const auto large = [&]<bool Full>() {
-      HalfPrefillGemmKernel<256, 256, 8, 4, Type, Epilogue, Full>
+      HalfPrefillGemmKernel<256, 256, 8, 4, Type, Epilogue, Full, Type,
+                            HalfStore>
           <<<dim3((batch + 255) / 256, (m + 255) / 256), 1024, 0, stream>>>(
               w, static_cast<const short*>(x), y, batch, m, k, gate);
       SUPERROC_CHECK_LAUNCH("HalfPrefillGemmKernel<256, 256, 8, 4, Type, Epilogue, Full>");
     };
     if (Epilogue == HalfEpilogue::kSwiGLU || m >= 4096 ||
-        (LargeKvTile && m >= 1024 && batch >= 1024)) {
+        // The sums of our 4-bit types start at columns of their own on it
+        // (kOwnStart), so where a prompt was cut must not decide for or
+        // against it. It costs short passes nothing.
+        (LargeKvTile && m >= 1024 &&
+         (batch >= 1024 || Type == superroc::core::GgmlType::kQ4_0_ROCMFP4 ||
+          Type == superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST))) {
       // Only Q4/Q5 benefit from removing the tail checks on complete tiles.
       // Other formats retain the general kernel's better register schedule.
       // FP4 joins the Complete specialization (same full-tile
       // guarantee; FP4-only constexpr, other formats unaffected).
+      // It reads four steps of 16 columns at a time without looking for the
+      // end of a row.
       if constexpr (Type == superroc::core::GgmlType::kQ4_K ||
                     Type == superroc::core::GgmlType::kQ5_K ||
                     Type == superroc::core::GgmlType::kQ4_0_ROCMFP4 ||
                     Type == superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST) {
-        if (m % 256 == 0 && batch % 256 == 0) {
+        if (m % 256 == 0 && batch % 256 == 0 && k % 64 == 0) {
           large.template operator()<true>();
           return;
         }
@@ -1109,12 +1526,14 @@ void DirectGemm(superroc::core::GgmlType type, const void* w, const void* x,
       large.template operator()<false>();
     } else if constexpr (Epilogue != HalfEpilogue::kSwiGLU) {
       if (m >= 1024) {
-        HalfPrefillGemmKernel<64, 128, 2, 4, Type, Epilogue>
+        HalfPrefillGemmKernel<64, 128, 2, 4, Type, Epilogue, false, Type,
+                              HalfStore>
             <<<dim3((batch + 127) / 128, (m + 63) / 64), 256, 0, stream>>>(
                 w, static_cast<const short*>(x), y, batch, m, k, nullptr);
         SUPERROC_CHECK_LAUNCH("HalfPrefillGemmKernel<64, 128, 2, 4, Type, Epilogue>");
       } else {
-        HalfPrefillGemmKernel<32, 64, 2, 2, Type, Epilogue>
+        HalfPrefillGemmKernel<32, 64, 2, 2, Type, Epilogue, false, Type,
+                              HalfStore>
             <<<dim3((batch + 63) / 64, (m + 31) / 32), 128, 0, stream>>>(
                 w, static_cast<const short*>(x), y, batch, m, k, nullptr);
         SUPERROC_CHECK_LAUNCH("HalfPrefillGemmKernel<32, 64, 2, 2, Type, Epilogue>");
@@ -1169,6 +1588,14 @@ void LaunchBatchedQuantGEMMFp16(superroc::core::GgmlType type, const void* w,
                                 hipStream_t stream) {
   DirectGemm<HalfEpilogue::kStore>(type, w, x, y, batch, m, k, nullptr, stream);
 }
+void LaunchBatchedQuantGEMMFp16Half(superroc::core::GgmlType type,
+                                    const void* w, const void* x, __half* y,
+                                    std::size_t batch, std::size_t m,
+                                    std::size_t k, hipStream_t stream) {
+  DirectGemm<HalfEpilogue::kStore, true>(type, w, x,
+                                         reinterpret_cast<float*>(y), batch, m,
+                                         k, nullptr, stream);
+}
 void LaunchBatchedQuantGEMMSwiGLUFp16(superroc::core::GgmlType type, const void* w,
                                       const void* x, const float* gate, void* y,
                                       std::size_t batch, std::size_t m,
@@ -1186,6 +1613,15 @@ void LaunchBatchedQuantGEMMResidualFp16(superroc::core::GgmlType type,
                                       nullptr, stream);
 }
 
+bool TryLaunchShortRowsPair(core::GgmlType gate_type, core::GgmlType up_type,
+                       const void* w, const void* up, const void* x, void* y,
+                       float* scratch, std::size_t batch, std::size_t m,
+                       std::size_t k, hipStream_t stream) {
+  return gate_type == up_type &&
+         TryQwenShortRows(Epi::Pair, gate_type, w, up, x, static_cast<float*>(y),
+                          batch, m, k, scratch, stream);
+}
+
 bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
     superroc::core::GgmlType gate_type, superroc::core::GgmlType up_type,
     const void* gate_weights, const void* up_weights, const void* x, void* y,
@@ -1198,79 +1634,89 @@ bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
           <<<dim3((batch + 255) / 256, (m + 127) / 128), 1024, 0, stream>>>(
               gate_weights, static_cast<const short*>(x),
               static_cast<float*>(y), batch, m, k, nullptr, up_weights);
-      if (::superroc::hip_check::LaunchFailed()) return false;
+      SUPERROC_CHECK_LAUNCH("HalfPrefillGemmKernel");
+      return true;
     };
     if constexpr ((Type == superroc::core::GgmlType::kQ4_K ||
                    Type == superroc::core::GgmlType::kQ5_K) &&
                   (UpType == superroc::core::GgmlType::kQ4_K ||
                    UpType == superroc::core::GgmlType::kQ5_K)) {
-      if (m % 128 == 0 && batch % 256 == 0) {
-        tile.template operator()<true>();
-        return;
+      if (m % 128 == 0 && batch % 256 == 0 && k % 64 == 0) {
+        return tile.template operator()<true>();
       }
     }
-    tile.template operator()<false>();
+    return tile.template operator()<false>();
   };
   using superroc::core::GgmlType;
   // Mixed pairs keep independent row strides and decoders. Qualify each
   // pairing: a shared input alone does not guarantee a faster kernel.
   if (gate_type != up_type) {
     if (gate_type == GgmlType::kQ4_K && up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kQ4_K, GgmlType::kQ5_K>();
+      return launch.template operator()<GgmlType::kQ4_K, GgmlType::kQ5_K>();
     } else if (gate_type == GgmlType::kIQ4_XS &&
                up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ5_K>();
+      return launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ5_K>();
     } else if (gate_type == GgmlType::kQ4_K &&
                up_type == GgmlType::kIQ4_XS) {
-      launch.template operator()<GgmlType::kQ4_K, GgmlType::kIQ4_XS>();
+      return launch.template operator()<GgmlType::kQ4_K, GgmlType::kIQ4_XS>();
     } else if (gate_type == GgmlType::kIQ4_XS &&
                up_type == GgmlType::kQ4_K) {
-      launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ4_K>();
+      return launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ4_K>();
     } else if (gate_type == GgmlType::kQ6_K &&
                up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kQ6_K, GgmlType::kQ5_K>();
+      return launch.template operator()<GgmlType::kQ6_K, GgmlType::kQ5_K>();
     } else if (gate_type == GgmlType::kIQ4_XS &&
                up_type == GgmlType::kQ3_K) {
-      launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ3_K>();
+      return launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ3_K>();
     } else if (gate_type == GgmlType::kQ3_K &&
                up_type == GgmlType::kIQ4_XS) {
-      launch.template operator()<GgmlType::kQ3_K, GgmlType::kIQ4_XS>();
+      return launch.template operator()<GgmlType::kQ3_K, GgmlType::kIQ4_XS>();
     } else if (gate_type == GgmlType::kIQ4_NL &&
                up_type == GgmlType::kIQ4_XS) {
-      launch.template operator()<GgmlType::kIQ4_NL, GgmlType::kIQ4_XS>();
+      return launch.template operator()<GgmlType::kIQ4_NL, GgmlType::kIQ4_XS>();
     } else if (gate_type == GgmlType::kIQ4_NL &&
                up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kIQ4_NL, GgmlType::kQ5_K>();
+      return launch.template operator()<GgmlType::kIQ4_NL, GgmlType::kQ5_K>();
     } else if (gate_type == GgmlType::kQ5_K &&
                up_type == GgmlType::kIQ4_NL) {
-      launch.template operator()<GgmlType::kQ5_K, GgmlType::kIQ4_NL>();
+      return launch.template operator()<GgmlType::kQ5_K, GgmlType::kIQ4_NL>();
     } else {
       return false;
     }
-    return true;
   }
   switch (gate_type) {
     case GgmlType::kQ4_K:
-      launch.template operator()<GgmlType::kQ4_K>();
-      return true;
+      return launch.template operator()<GgmlType::kQ4_K>();
     case GgmlType::kQ5_K:
-      launch.template operator()<GgmlType::kQ5_K>();
-      return true;
+      return launch.template operator()<GgmlType::kQ5_K>();
     case GgmlType::kQ6_K:
-      launch.template operator()<GgmlType::kQ6_K>();
-      return true;
+      return launch.template operator()<GgmlType::kQ6_K>();
     case GgmlType::kIQ4_XS:
-      launch.template operator()<GgmlType::kIQ4_XS>();
-      return true;
+      return launch.template operator()<GgmlType::kIQ4_XS>();
     case GgmlType::kQ4_0_ROCMFP4:
-      launch.template operator()<GgmlType::kQ4_0_ROCMFP4>();
-      return true;
+      return launch.template operator()<GgmlType::kQ4_0_ROCMFP4>();
     case GgmlType::kQ4_0_ROCMFP4_FAST:
-      launch.template operator()<GgmlType::kQ4_0_ROCMFP4_FAST>();
-      return true;
+      return launch.template operator()<GgmlType::kQ4_0_ROCMFP4_FAST>();
     default:
       return false;
   }
+}
+
+bool RunShortRowsCheck(const ShortRowsEntry& r, const void* w, const void* up,
+                       const void* x, float* y, float* scratch, std::size_t n,
+                       bool reference, hipStream_t stream) {
+  if (!reference)
+    return TryQwenShortRows(r.epi, r.type, w, up, x, y, n, r.m, r.k, scratch, stream);
+  if (r.epi == Epi::Pair)
+    return TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+        r.type, r.type, w, up, x, y, n, r.m, r.k, stream);
+  if (r.epi == Epi::Store)
+    DirectGemm<HalfEpilogue::kStore>(r.type, w, x, y, n, r.m, r.k, nullptr, stream, false);
+  else if (r.epi == Epi::Residual)
+    DirectGemm<HalfEpilogue::kResidual>(r.type, w, x, y, n, r.m, r.k, nullptr, stream, false);
+  else
+    DirectGemm<HalfEpilogue::kSwiGLU>(r.type, w, x, y, n, r.m, r.k, scratch, stream, false);
+  return true;
 }
 
 }  // namespace superroc::hip

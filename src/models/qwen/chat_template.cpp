@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -113,6 +114,29 @@ bool IsQwen38ReasoningTemplate(std::string_view value) {
   const std::string hash = TemplateSha256(value);
   return hash == QwenChatTemplate::OfficialTemplateSha256() ||
          hash == QwenChatTemplate::UnslothArtifactTemplateSha256();
+}
+
+/// A supported family whose file carries a template text this build has not
+/// seen (publishers reword templates between uploads). The family's own
+/// renderer still speaks its protocol, so the file is served with it and the
+/// log says so. SUPERROC_STRICT_TEMPLATE=1 refuses such a file instead.
+bool AcceptUnpinnedTemplate(std::string_view family, const std::string& sha,
+                            std::string* error_msg) {
+  const char* strict = std::getenv("SUPERROC_STRICT_TEMPLATE");
+  if (strict != nullptr && strict[0] == '1' && strict[1] == '\0') {
+    if (error_msg != nullptr) {
+      *error_msg = std::string(family) +
+                   " chat template SHA-256 is not the pinned template: " + sha;
+    }
+    return false;
+  }
+  std::fprintf(stderr,
+               "[template] %.*s: unknown chat template %s; using the built-in "
+               "%.*s renderer (SUPERROC_STRICT_TEMPLATE=1 refuses)\n",
+               static_cast<int>(family.size()), family.data(),
+               sha.substr(0, 16).c_str(), static_cast<int>(family.size()),
+               family.data());
+  return true;
 }
 
 bool IsQwen4Template(std::string_view value) {
@@ -497,13 +521,68 @@ std::string_view StripFramingNewlines(std::string_view value) {
   return value;
 }
 
-// Hold a possible closing delimiter until its next byte disambiguates it.
-std::string_view BeforePartialDelimiter(std::string_view value,
-                                        std::string_view delimiter) {
-  for (auto size = std::min(value.size(), delimiter.size()); size > 0; --size)
-    if (delimiter.starts_with(value.substr(value.size() - size)))
-      return value.substr(0, value.size() - size);
-  return value;
+// Where a value on lines of its own ends, or npos while it is open: at a
+// closing tag on a line of its own, or at one that the rest of the call
+// follows. Any other closing tag is text, as in code that holds one. The
+// grammar of a Qwen call (JsonConstraint) ends the value at the same place.
+// Behind the tag "\r\n" is a line break too. `compact`: a header without line
+// breaks also admits blanks in front of the rest of the call.
+std::size_t FramedValueEnd(std::string_view body, bool compact) {
+  constexpr auto kClose = QwenToolSyntax::kParameterClose;
+  const auto rest_of_call = [](std::string_view tail) {
+    return tail.starts_with(QwenToolSyntax::kFunctionClose) ||
+           tail.starts_with(QwenToolSyntax::kParameterOpen);
+  };
+  for (auto close = body.find(kClose); close != std::string_view::npos;
+       close = body.find(kClose, close + 1)) {
+    const auto tail = body.substr(close + kClose.size());
+    const std::size_t line_break = tail.starts_with('\n')     ? 1
+                                   : tail.starts_with("\r\n") ? 2
+                                                              : 0;
+    const bool own_line = close > 0 && body[close - 1] == '\n';
+    if ((own_line && line_break != 0) ||
+        rest_of_call(tail.substr(line_break)) ||
+        (own_line && compact && rest_of_call(TrimAscii(tail))))
+      return close;
+  }
+  return std::string_view::npos;
+}
+
+// Whether the closing tag behind a value on the line of its tag belongs to
+// another call: the value was never closed, and the model started over. That
+// call is the one to read. A <tool_call> alone is argument data; in the
+// template's own form (`canonical`) so is an opener without a parameter, which
+// has nothing the tag could close.
+bool ClosesNextCall(std::string_view value, bool canonical) {
+  const auto nested = value.find(QwenToolSyntax::kCallOpen);
+  if (nested == std::string_view::npos)
+    return false;
+  const auto call =
+      TrimAscii(value.substr(nested + QwenToolSyntax::kCallOpen.size()));
+  if (!call.starts_with(QwenToolSyntax::kFunctionOpen))
+    return false;
+  const auto name_end = call.find('>');
+  return !canonical || (name_end != std::string_view::npos &&
+                        TrimAscii(call.substr(name_end + 1))
+                            .starts_with(QwenToolSyntax::kParameterOpen));
+}
+
+// Holds back what may be the start of the closing tag of an unfinished value.
+std::string_view BeforePartialClose(std::string_view value,
+                                    std::string_view line_break) {
+  const std::string close(QwenToolSyntax::kParameterClose);
+  std::size_t held = 0;
+  for (const std::string& before : {std::string(), std::string(line_break)})
+    for (const std::string after : {"", "\n", "\r\n"})
+      for (const auto next :
+           {QwenToolSyntax::kFunctionClose, QwenToolSyntax::kParameterOpen}) {
+        const std::string end = before + close + after + std::string(next);
+        for (auto size = std::min(value.size(), end.size()); size > held;
+             --size)
+          if (end.starts_with(value.substr(value.size() - size)))
+            held = size;
+      }
+  return value.substr(0, value.size() - held);
 }
 
 }  // namespace
@@ -537,7 +616,7 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text) {
     if (call.name.empty())
       return result;
     bool valid = true;
-    bool canonical_parameters = call.canonical_header;
+    const bool canonical_parameters = call.canonical_header;
     while (consume(QwenToolSyntax::kParameterOpen)) {
       const auto parameter_name_end = body.find('>');
       if (parameter_name_end == std::string_view::npos) {
@@ -549,25 +628,8 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text) {
       auto close = body.find(QwenToolSyntax::kParameterClose);
       const bool framed_value =
           body.starts_with('\n') || body.starts_with("\r\n");
-      canonical_parameters &= framed_value;
       if (framed_value) {
-        // The canonical Qwen delimiter includes the following newline. A line
-        // such as "</parameter> is literal" is argument data.
-        auto framed = body.find("\n</parameter>");
-        while (framed != std::string_view::npos) {
-          const auto tail =
-              body.substr(framed + std::string_view("\n</parameter>").size());
-          // Compact legacy headers also admit compact closers. A canonical
-          // header uses the complete delimiter: apparent tags on the same
-          // line remain argument data, as in llama.cpp.
-          if (tail.starts_with('\n') || tail.starts_with("\r\n") ||
-              (!canonical_parameters &&
-               (TrimAscii(tail).starts_with(QwenToolSyntax::kFunctionClose) ||
-                TrimAscii(tail).starts_with(QwenToolSyntax::kParameterOpen))))
-            break;
-          framed = body.find("\n</parameter>", framed + 1);
-        }
-        close = framed == std::string_view::npos ? framed : framed + 1;
+        close = FramedValueEnd(body, !canonical_parameters);
         // Never recover a nested example from inside an unfinished value.
         result.progress =
             close == std::string_view::npos
@@ -582,8 +644,7 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text) {
           const auto frame = body.starts_with("\r\n") ? std::string_view("\r\n")
                                                       : std::string_view("\n");
           value.remove_prefix(frame.size());
-          value = BeforePartialDelimiter(value, "\n</parameter>\n");
-          value = BeforePartialDelimiter(value, "\n</parameter>\r\n");
+          value = BeforePartialClose(value, frame);
           if (frame == "\r\n" && value.ends_with('\r'))
             value.remove_suffix(1);
           call.unfinished = QwenToolCallParameter{.name = spelled,
@@ -594,13 +655,8 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text) {
         valid = false;
         break;
       }
-      const auto nested = body.find(QwenToolSyntax::kCallOpen);
-      if (!body.starts_with('\n') && !body.starts_with("\r\n") &&
-          nested < close &&
-          TrimAscii(body.substr(nested + QwenToolSyntax::kCallOpen.size()))
-              .starts_with(QwenToolSyntax::kFunctionOpen)) {
-        // Recover an unframed, unterminated legacy call at the next complete
-        // opener. A literal <tool_call> alone is always argument data.
+      if (!framed_value &&
+          ClosesNextCall(body.substr(0, close), canonical_parameters)) {
         valid = false;
         break;
       }
@@ -674,14 +730,10 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
     }
     const std::string sha = TemplateSha256(*template_str);
     // 1.0 pins, plus the 1.5 template (rendered by Glimmer15Render).
-    if (sha != MuseGlimmerTemplateSha256() &&
-        sha != MuseGlimmerTemplateSha256Pretty() &&
-        sha != kGlimmer15ChatTemplateSha256) {
-      if (error_msg != nullptr) {
-        *error_msg =
-            "muse-glimmer chat template SHA-256 is not the pinned template: " +
-            sha;
-      }
+    if ((sha != MuseGlimmerTemplateSha256() &&
+         sha != MuseGlimmerTemplateSha256Pretty() &&
+         sha != kGlimmer15ChatTemplateSha256) &&
+        !AcceptUnpinnedTemplate("muse-glimmer", sha, error_msg)) {
       return nullptr;
     }
     return std::unique_ptr<QwenChatTemplate>(new QwenChatTemplate(
@@ -697,11 +749,8 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
       return nullptr;
     }
     const std::string sha = TemplateSha256(*template_str);
-    if (tokenization::FindLfm2TemplateVariant(sha) == nullptr) {
-      if (error_msg != nullptr) {
-        *error_msg =
-            "lfm2moe chat template SHA-256 is not the pinned template: " + sha;
-      }
+    if ((tokenization::FindLfm2TemplateVariant(sha) == nullptr) &&
+        !AcceptUnpinnedTemplate("lfm2moe", sha, error_msg)) {
       return nullptr;
     }
     return std::unique_ptr<QwenChatTemplate>(
@@ -718,11 +767,8 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
       return nullptr;
     }
     const std::string sha = TemplateSha256(*template_str);
-    if (sha != MiniCpm5TemplateSha256()) {
-      if (error_msg != nullptr) {
-        *error_msg =
-            "minicpm5 chat template SHA-256 is not the pinned template: " + sha;
-      }
+    if ((sha != MiniCpm5TemplateSha256()) &&
+        !AcceptUnpinnedTemplate("minicpm5", sha, error_msg)) {
       return nullptr;
     }
     return std::unique_ptr<QwenChatTemplate>(new QwenChatTemplate(
@@ -739,12 +785,8 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
       return nullptr;
     }
     const std::string sha = TemplateSha256(*template_str);
-    if (sha != NorthTemplateSha256() && sha != NorthSeatTemplateSha256()) {
-      if (error_msg != nullptr) {
-        *error_msg =
-            "cohere2moe chat template SHA-256 is not the pinned template: " +
-            sha;
-      }
+    if ((sha != NorthTemplateSha256() && sha != NorthSeatTemplateSha256()) &&
+        !AcceptUnpinnedTemplate("cohere2moe", sha, error_msg)) {
       return nullptr;
     }
     return std::unique_ptr<QwenChatTemplate>(
@@ -760,11 +802,8 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
       return nullptr;
     }
     const std::string sha = TemplateSha256(*template_str);
-    if (sha != FlintTemplateSha256()) {
-      if (error_msg != nullptr) {
-        *error_msg =
-            "flint chat template SHA-256 is not the pinned template: " + sha;
-      }
+    if ((sha != FlintTemplateSha256()) &&
+        !AcceptUnpinnedTemplate("flint", sha, error_msg)) {
       return nullptr;
     }
     return std::unique_ptr<QwenChatTemplate>(
@@ -778,11 +817,8 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
       return nullptr;
     }
     const std::string sha = TemplateSha256(*template_str);
-    if (sha != Qwen4TemplateSha256()) {
-      if (error_msg != nullptr) {
-        *error_msg =
-            "Qwen4 chat template SHA-256 is not the pinned template: " + sha;
-      }
+    if ((sha != Qwen4TemplateSha256()) &&
+        !AcceptUnpinnedTemplate("Qwen4", sha, error_msg)) {
       return nullptr;
     }
     return std::unique_ptr<QwenChatTemplate>(
@@ -871,6 +907,50 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateDefault(
       std::string(raw_template), TemplateSha256(raw_template), profile));
 }
 
+std::vector<std::string> QwenChatTemplate::ReasoningEffortLevels(
+    Profile profile) {
+  // Keep in step with ResolveQwenChatOptions.
+  switch (profile) {
+    case Profile::kQwen38Reasoning:
+      return {"low", "medium", "xhigh"};
+    case Profile::kQwen4:
+      return {"low", "high", "xhigh"};
+    case Profile::kLegacyChatMl:
+    case Profile::kMuseGlimmer:
+    case Profile::kLfm2:
+    case Profile::kMiniCpm5:
+    case Profile::kFlint:
+    case Profile::kNorth:
+      break;
+  }
+  return {};
+}
+
+QwenChatTemplate::Profile QwenChatTemplate::ProfileFor(
+    const core::GgufReader& reader) {
+  // The same choice as RenderAndTokenize, which reads the pre-tokenizer.
+  return reader.GetMetadataString("tokenizer.ggml.pre") ==
+                 std::optional<std::string_view>{"qwen4"}
+             ? Profile::kQwen4
+             : Profile::kQwen38Reasoning;
+}
+
+std::vector<std::string> QwenChatTemplate::ReasoningEffortLevels(
+    const core::GgufReader& reader) {
+  if (ProfileFor(reader) == Profile::kQwen4)
+    return ReasoningEffortLevels(Profile::kQwen4);
+  // Every other Qwen file is rendered with the Qwen3.8 formatter, also those
+  // of models that were never taught its effort instructions. Only a template
+  // that has the setting, pinned or reworded, says that the model was.
+  const auto text =
+      reader.GetMetadataString("tokenizer.chat_template").value_or("");
+  if (text.find("reasoning_effort") != std::string_view::npos ||
+      IsQwen38ReasoningTemplate(text)) {
+    return ReasoningEffortLevels(Profile::kQwen38Reasoning);
+  }
+  return {};
+}
+
 std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
   switch (profile_) {
     case Profile::kLegacyChatMl:
@@ -942,6 +1022,43 @@ std::optional<std::size_t> EstimateAndValidatePrompt(
     return std::nullopt;
   }
   return estimated_len;
+}
+
+bool IsSystemMessage(const ChatMessage& message) {
+  return message.role == ChatRole::kSystem ||
+         message.role == ChatRole::kDeveloper;
+}
+
+/// Append `opening` and the trimmed text of a system or developer message.
+/// Writes nothing and returns false when the message holds no text.
+bool AppendSystemText(std::string& output, std::vector<ContentSpan>* spans,
+                      const ChatMessage& message, std::string_view opening) {
+  const std::string untrimmed = message.content + message.framing_suffix;
+  const auto content = Trim(untrimmed);
+  if (content.empty())
+    return false;
+  output.append(opening);
+  const auto begin =
+      static_cast<std::size_t>(content.data() - untrimmed.data());
+  const auto client_end =
+      std::min(message.content.size(), begin + content.size());
+  const auto client_size = client_end > begin ? client_end - begin : 0;
+  AppendContent(output, spans, content.substr(0, client_size));
+  // The suffix is framing except its client ranges (offsets are into
+  // framing_suffix; map them into the trimmed content).
+  std::size_t at = client_size;
+  for (const auto& [offset, size] : message.framing_client_ranges) {
+    const std::size_t raw = message.content.size() + offset;
+    const std::size_t from =
+        std::clamp(raw > begin ? raw - begin : 0, at, content.size());
+    const std::size_t to = std::clamp(
+        raw + size > begin ? raw + size - begin : 0, from, content.size());
+    output.append(content.substr(at, from - at));
+    AppendContent(output, spans, content.substr(from, to - from));
+    at = to;
+  }
+  output.append(content.substr(at));
+  return true;
 }
 
 std::vector<const ChatMessage*> ReorderQwen4Messages(
@@ -1170,6 +1287,36 @@ std::optional<std::string> QwenChatTemplate::Render(
                           content_spans);
 }
 
+void OrderToolResults(std::vector<ChatMessage>* messages) {
+  std::vector<std::string_view> calls;
+  for (std::size_t at = 0; at < messages->size(); ++at) {
+    if ((*messages)[at].role == ChatRole::kAssistant) {
+      calls.clear();
+      for (const auto& call : (*messages)[at].tool_calls)
+        calls.emplace_back(call.id);
+    }
+    if ((*messages)[at].role != ChatRole::kTool)
+      continue;
+    std::size_t end = at;
+    bool answers = true;
+    while (end < messages->size() && (*messages)[end].role == ChatRole::kTool) {
+      const std::string& id = (*messages)[end].tool_call_id;
+      answers =
+          answers && !id.empty() && std::ranges::find(calls, id) != calls.end();
+      ++end;
+    }
+    if (answers) {
+      std::stable_sort(messages->begin() + static_cast<std::ptrdiff_t>(at),
+                       messages->begin() + static_cast<std::ptrdiff_t>(end),
+                       [&](const ChatMessage& a, const ChatMessage& b) {
+                         return std::ranges::find(calls, a.tool_call_id) <
+                                std::ranges::find(calls, b.tool_call_id);
+                       });
+    }
+    at = end - 1;
+  }
+}
+
 std::optional<std::string> QwenChatTemplate::RenderForProfile(
     Profile profile, std::span<const ChatMessage> messages,
     std::span<const ChatTool> tools, const ChatTemplateOptions& options,
@@ -1190,21 +1337,6 @@ std::optional<std::string> QwenChatTemplate::RenderForProfile(
                        stable_prefix_bytes, content_spans);
   }
 
-  // The reference template accepts one leading system turn, but OpenAI clients
-  // such as Codex send system/developer messages mid-conversation. Hoist them,
-  // in order, into that turn; templates that allow them keep them in place.
-  const auto is_system = [](const ChatMessage& message) {
-    return message.role == ChatRole::kSystem ||
-           message.role == ChatRole::kDeveloper;
-  };
-  std::vector<ChatMessage> hoisted;
-  if (std::any_of(std::find_if_not(messages.begin(), messages.end(), is_system),
-                  messages.end(), is_system)) {
-    hoisted.assign(messages.begin(), messages.end());
-    std::stable_partition(hoisted.begin(), hoisted.end(), is_system);
-    messages = hoisted;
-  }
-
   const auto estimated_len =
       EstimateAndValidatePrompt(messages, tools, options, error_msg);
   if (!estimated_len.has_value()) {
@@ -1218,37 +1350,10 @@ std::optional<std::string> QwenChatTemplate::RenderForProfile(
   std::string system_content;
   std::vector<ContentSpan> system_content_spans;
   while (message_index < messages.size() &&
-         (messages[message_index].role == ChatRole::kSystem ||
-          messages[message_index].role == ChatRole::kDeveloper)) {
-    const auto& message = messages[message_index];
-    const std::string untrimmed = message.content + message.framing_suffix;
-    const auto content = Trim(untrimmed);
-    if (!content.empty()) {
-      if (!system_content.empty())
-        system_content.push_back('\n');
-      const auto begin =
-          static_cast<std::size_t>(content.data() - untrimmed.data());
-      const auto client_end =
-          std::min(message.content.size(), begin + content.size());
-      const auto client_size = client_end > begin ? client_end - begin : 0;
-      AppendContent(system_content, &system_content_spans,
-                    content.substr(0, client_size));
-      // The suffix is framing except its client ranges (offsets are into
-      // framing_suffix; map them into the trimmed content).
-      std::size_t at = client_size;
-      for (const auto& [offset, size] : message.framing_client_ranges) {
-        const std::size_t raw = message.content.size() + offset;
-        const std::size_t from =
-            std::clamp(raw > begin ? raw - begin : 0, at, content.size());
-        const std::size_t to = std::clamp(
-            raw + size > begin ? raw + size - begin : 0, from, content.size());
-        system_content.append(content.substr(at, from - at));
-        AppendContent(system_content, &system_content_spans,
-                      content.substr(from, to - from));
-        at = to;
-      }
-      system_content.append(content.substr(at));
-    }
+         IsSystemMessage(messages[message_index])) {
+    AppendSystemText(system_content, &system_content_spans,
+                     messages[message_index],
+                     system_content.empty() ? "" : "\n");
     ++message_index;
   }
 
@@ -1287,11 +1392,15 @@ std::optional<std::string> QwenChatTemplate::RenderForProfile(
       break;
     }
   }
-  if (last_user_index == messages.size()) {
-    if (error_msg != nullptr)
-      *error_msg = "No user query found in messages.";
-    return std::nullopt;
-  }
+  // The reference refuses a chat without a user message. Clients send them (a
+  // system message alone, or a history whose first turns were cut), so it is
+  // rendered as it is, and every reply counts as part of the current cycle.
+  const bool has_user = last_user_index != messages.size();
+  if (!has_user)
+    last_user_index = 0;
+  const auto current_cycle = [&](std::size_t index) {
+    return !has_user || index > last_user_index;
+  };
 
   std::size_t image_count = 0;
   std::optional<std::size_t> mutable_reasoning;
@@ -1301,15 +1410,34 @@ std::optional<std::string> QwenChatTemplate::RenderForProfile(
   // Such context follows a tool result or another user message, not an
   // assistant reply, so only then keep the checkpoint before the final
   // text-only user turn. A client that keeps the message prefills it again.
+  // Later system messages do not count: a reminder before or after the final
+  // user turn neither turns this rule on nor off.
+  const auto earlier = messages.first(last_user_index);
+  const auto before_user =
+      std::find_if_not(earlier.rbegin(), earlier.rend(), IsSystemMessage);
   const bool final_user_turn =
-      last_user_index + 1 == messages.size() &&
-      messages.back().images.empty() && messages.size() >= 2 &&
-      (messages[messages.size() - 2].role == ChatRole::kTool ||
-       messages[messages.size() - 2].role == ChatRole::kUser);
+      has_user &&
+      std::ranges::all_of(messages.subspan(last_user_index + 1),
+                          IsSystemMessage) &&
+      messages[last_user_index].images.empty() &&
+      before_user != earlier.rend() &&
+      (before_user->role == ChatRole::kTool ||
+       before_user->role == ChatRole::kUser);
+  const std::string later_system_turn = std::string(kImStart) + "system\n";
   bool seen_assistant = false;
   std::optional<std::size_t> final_user_start;
   for (; message_index < messages.size(); ++message_index) {
     const auto& msg = messages[message_index];
+    // Agent clients send system messages in the middle of a chat, such as
+    // reminders. Each one stays where it was sent, so the prompt before it
+    // does not change and its cached state is used again. The reference
+    // template refuses these; its successor and several finetunes of this
+    // family write them as a system turn in place.
+    if (IsSystemMessage(msg)) {
+      if (AppendSystemText(output, content_spans, msg, later_system_turn))
+        output.append(kImEnd).append("\n");
+      continue;
+    }
     const bool tool_result = msg.role == ChatRole::kTool;
     if (tool_result) {
       output.append(kImStart).append("user\n");
@@ -1334,7 +1462,7 @@ std::optional<std::string> QwenChatTemplate::RenderForProfile(
     // reasoning is disabled. A new user turn removes it, including empty
     // <think> framing. Keep a checkpoint before the first affected assistant.
     if (!options.preserve_thinking && msg.role == ChatRole::kAssistant &&
-        message_index > last_user_index && !mutable_reasoning)
+        current_cycle(message_index) && !mutable_reasoning)
       mutable_reasoning = output.size();
     if (msg.role == ChatRole::kAssistant)
       seen_assistant = true;
@@ -1348,7 +1476,7 @@ std::optional<std::string> QwenChatTemplate::RenderForProfile(
 
     const std::string_view thought = Trim(msg.thought);
     if (msg.role == ChatRole::kAssistant &&
-        (options.preserve_thinking || message_index > last_user_index)) {
+        (options.preserve_thinking || current_cycle(message_index))) {
       output.append("<think>\n");
       AppendContent(output, content_spans, thought);
       output.append("\n</think>\n\n");
@@ -1461,28 +1589,10 @@ std::vector<TokenId> QwenChatTemplate::EncodeRendered(
     // "x<|im_end|" followed by the renderer's own ">" would otherwise be read
     // as framing and become a real <|im_end|>. A spelling wholly inside the
     // framing (a real marker next to the span) does not count, so ordinary
-    // prompts tokenize exactly as before. The search runs over a window of
-    // len - 1 bytes either side of the span only (linear in the prompt, not
-    // quadratic on a long tool history), and over the whole render rather
-    // than [begin, end), so a spelling that crosses the slice edge still
-    // forces the span to content.
-    const auto spells_special = [&](const std::string& s) {
-      if (s.empty())
-        return false;
-      const std::size_t len = s.size();
-      const std::size_t lo = from >= len - 1 ? from - (len - 1) : 0;
-      const std::size_t hi = std::min(rendered.size(), to + (len - 1));
-      const auto window = rendered.substr(lo, hi - lo);
-      for (std::size_t at = window.find(s); at != std::string_view::npos;
-           at = window.find(s, at + 1)) {
-        if (lo + at < to && lo + at + len > from)
-          return true;
-      }
-      return false;
-    };
-    if (std::none_of(
-            tokenizer.SpecialTokens().begin(), tokenizer.SpecialTokens().end(),
-            [&](const auto& token) { return spells_special(token.first); }))
+    // prompts tokenize exactly as before. The search runs over the whole
+    // render rather than [begin, end), so a spelling that crosses the slice
+    // edge still forces the span to content.
+    if (!tokenizer.SpecialOverlaps(rendered, from, to))
       continue;
     if (from > cursor) {
       const auto framing = encode(cursor, from, as_framing);

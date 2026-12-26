@@ -406,6 +406,7 @@ QwenGpuExecutor::ForwardLlamaVerificationChunk(
   h_verification_hidden_.clear();
   h_verification_logits_.clear();
   last_verification_rows_ = candidate_tokens.size();
+  verification_kept_.Clear();
   if (candidate_tokens.empty()) {
     return {};
   }
@@ -423,7 +424,9 @@ QwenGpuExecutor::ForwardLlamaVerificationChunk(
   if (batch == 1) {
     // Single row: the exact decode step, mirroring the LFM2 branch.
     std::vector<tokenization::TokenId> predictions;
+    const WholeRows whole(*this, capture_logits);
     predictions.push_back(ForwardToken(candidate_tokens[0], start_pos, true));
+    verification_kept_.Take(last_kept_, 0);
     if (capture_prompt_hidden_) {
       const auto hidden = CopyLastHidden();
       h_verification_hidden_.assign(hidden.begin(), hidden.end());
@@ -679,6 +682,17 @@ QwenGpuExecutor::ForwardLlamaVerificationChunk(
   LaunchBatchedRMSNorm(arena_.d_hidden,
                        static_cast<const float*>(weights_.output_norm.data),
                        arena_.d_normed, nullptr, batch, H, eps, arena_.stream);
+  last_kept_.Clear();
+  if (std::vector<tokenization::TokenId> tokens(batch); !capture_logits) {
+    const HeadPart part{this, batch};
+    if (RunTwoStageHead({&part, 1}, true, arena_.d_normed, tokens,
+                        arena_.stream)) {
+      // CopyLastLogits answers for the last row here too.
+      last_kept_.Take(verification_kept_, batch - 1);
+      last_hidden_offset_ = (batch - 1) * H;
+      return tokens;
+    }
+  }
   LaunchBatchedQuantGEMMFp32(weights_.output.type, weights_.output.data,
                              arena_.d_normed, d_verification_logits_, batch,
                              vocab, H, arena_.stream);

@@ -13,11 +13,14 @@ function(add_qwen38_flash_next_test name library labels)
 endfunction()
 
 add_qwen38_flash_next_test(config superroc_qwen38_flash_next "cpu")
+add_qwen38_flash_next_test(expert_rotation superroc_core "cpu")
 add_qwen38_flash_next_test(weights_bind superroc_qwen38_flash_next "cpu")
+add_qwen38_flash_next_test(iq4xs_bind superroc_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(continuation_layout superroc_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(ngram superroc_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(mtp_sampling superroc_core "cpu")
 add_qwen38_flash_next_test(mtp_defaults superroc_core "cpu")
+add_qwen38_flash_next_test(batch_switches superroc_core "cpu")
 # Cache in-pass grid env handling: one process per SUPERROC_CACHE_INPASS_GRID
 # value (ctest ENVIRONMENT), so the wrapper's remembered env text is read
 # fresh in each registration. The unset one carries no property: the caller's
@@ -42,9 +45,11 @@ set_tests_properties(qwen38_flash_next.cache_inpass_grid_env_off PROPERTIES
   LABELS "qwen38_flash_next;cpu" ENVIRONMENT "SUPERROC_CACHE_INPASS_GRID=0")
 add_qwen38_flash_next_test(ssm_out_route superroc_core "cpu")
 add_qwen38_flash_next_test(ssm_fused_route superroc_core "cpu")
+add_qwen38_flash_next_test(staging_limits superroc_core "cpu")
 add_qwen38_flash_next_test(draft_vocab superroc_core "cpu")
 add_qwen38_flash_next_test(prompt_lookup superroc_core "cpu")
 add_qwen38_flash_next_test(copy_width superroc_core "cpu")
+add_qwen38_flash_next_test(draft_switch superroc_core "cpu")
 
 add_executable(qwen38_flash_next_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
 target_link_libraries(qwen38_flash_next_reference_probe PRIVATE
@@ -76,12 +81,105 @@ if (ENGINE_ENABLE_HIP)
 endif()
 
 if (ENGINE_ENABLE_HIP)
-  foreach(name IN ITEMS mtp_ops blaslt_ops hc_mix_ops gdn_ops gdn_wmma_ops
+  foreach(name IN ITEMS mtp_ops blaslt_ops hc_mix_ops hc267_ops gdn_ops gdn_wmma_ops
+      attention_rows
       attention_ops verify_attn_shared prep_attn_split_ops moe_epilogue_ops
       moe_ids_ops projection_ops routed_wmma_ops select_ops snapshot_copy
-      xpert_moe_ops kq_routed_ops launch_order_ops residual16_ops)
+      xpert_moe_ops kq_routed_ops kq_decode_ops launch_order_ops residual16_ops
+      fused_decode_ops fused_mixer_ops iq4xs_routed split_head_ops batch_once_ops
+      batch_attention_ops hc2560_ops index_step_ops)
     add_qwen38_flash_next_test(${name} superroc_qwen38_flash_next "hip;gpu;gfx1151")
   endforeach()
+  add_test(NAME qwen38_flash_next.hc267_ops_steps2
+    COMMAND qwen38_flash_next_hc267_ops_test)
+  set_tests_properties(qwen38_flash_next.hc267_ops_steps2 PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151"
+    ENVIRONMENT "SUPERROC_TEST_STEPS2=1;SUPERROC_TEST_HC267_TIME=1")
+  # Again on one work-group processor, where the groups of a launch run one
+  # after another: a group that reads what another one writes cannot hide.
+  foreach(name IN ITEMS batch_once_ops batch_attention_ops hc2560_ops index_step_ops)
+    add_test(NAME qwen38_flash_next.${name}_narrow
+      COMMAND qwen38_flash_next_${name}_test)
+    set_tests_properties(qwen38_flash_next.${name}_narrow PROPERTIES
+      LABELS "qwen38_flash_next;hip;gpu;gfx1151"
+      ENVIRONMENT "HSA_CU_MASK=0:0-1")
+  endforeach()
+  # The packed input projection of up to eight rows against the unpacked one:
+  # batch_once_ops takes it as the reference for longer passes.
+  add_test(NAME qwen38_flash_next.projection_ops_packed_input
+    COMMAND qwen38_flash_next_projection_ops_test)
+  set_tests_properties(qwen38_flash_next.projection_ops_packed_input PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151"
+    ENVIRONMENT "SUPERROC_TEST_Q4DENSE69=1")
+  # The router and the shared expert of one row in one launch, against the
+  # separate launches.
+  add_test(NAME qwen38_flash_next.projection_ops_shared20
+    COMMAND qwen38_flash_next_projection_ops_test)
+  set_tests_properties(qwen38_flash_next.projection_ops_shared20 PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151"
+    ENVIRONMENT "SUPERROC_TEST_SHARED20=1")
+  # The expert kernels that hold the slots of one to three rows in one launch,
+  # with the shared expert (fused) and without it (slots): six, seven, eight and
+  # ten experts, on the whole device and on one work-group processor.
+  foreach(kind IN ITEMS fused slots)
+    foreach(place IN ITEMS "" _narrow)
+      set(name qwen38_flash_next.xpert_moe_ops_${kind}${place})
+      set(env SUPERROC_TEST_THIN_ONLY=1 SUPERROC_FN_PACK32=1)
+      if (kind STREQUAL "fused")
+        list(APPEND env SUPERROC_FN_MOE50=1)
+      else()
+        list(APPEND env SUPERROC_FN_XPERT_SLOTS=1)
+      endif()
+      if (place)
+        list(APPEND env HSA_CU_MASK=0:0-1)
+      endif()
+      add_test(NAME ${name} COMMAND qwen38_flash_next_xpert_moe_ops_test)
+      set_tests_properties(${name} PROPERTIES
+        LABELS "qwen38_flash_next;hip;gpu;gfx1151" ENVIRONMENT "${env}")
+    endforeach()
+  endforeach()
+  # Slots without an expert, on the whole device and on one work-group
+  # processor.
+  foreach(place IN ITEMS "" _narrow)
+    set(name qwen38_flash_next.xpert_moe_ops_left_out${place})
+    set(env SUPERROC_TEST_LEFT_OUT=1 SUPERROC_FN_PACK32=1 SUPERROC_FN_PLAN33=1)
+    if (place)
+      list(APPEND env HSA_CU_MASK=0:0-1)
+    endif()
+    add_test(NAME ${name} COMMAND qwen38_flash_next_xpert_moe_ops_test)
+    set_tests_properties(${name} PROPERTIES
+      LABELS "qwen38_flash_next;hip;gpu;gfx1151" ENVIRONMENT "${env}")
+  endforeach()
+  # The narrow expert kernels for one to three rows in every mode of their
+  # switch, on the whole device and on one work-group processor.
+  foreach(mode RANGE 1 8)
+    foreach(place IN ITEMS "" _narrow)
+      set(name qwen38_flash_next.xpert_moe_ops_narrow93_mode${mode}${place})
+      set(env SUPERROC_TEST_NARROW93=1 SUPERROC_Q4_NARROW93=${mode}
+        SUPERROC_FN_PACK32=1)
+      if (place)
+        list(APPEND env HSA_CU_MASK=0:0-1)
+      endif()
+      add_test(NAME ${name} COMMAND qwen38_flash_next_xpert_moe_ops_test)
+      set_tests_properties(${name} PROPERTIES
+        LABELS "qwen38_flash_next;hip;gpu;gfx1151" ENVIRONMENT "${env}")
+    endforeach()
+  endforeach()
+  # Stored rows after a length-limited turn. Without the two model files it
+  # exits with 77 and ctest skips it.
+  add_executable(qwen38_flash_next_boundary_rows_test boundary_rows_test.cpp)
+  target_link_libraries(qwen38_flash_next_boundary_rows_test PRIVATE
+    superroc_qwen38_flash_next)
+  add_dependencies(qwen38_flash_next_tests qwen38_flash_next_boundary_rows_test)
+  add_test(NAME qwen38_flash_next.boundary_rows
+    COMMAND qwen38_flash_next_boundary_rows_test
+    --model "$SUPERROC_FN_GGUF" --mtp-model "$SUPERROC_FN_MTP_GGUF")
+  set_tests_properties(qwen38_flash_next.boundary_rows PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151" SKIP_RETURN_CODE 77)
+  add_test(NAME qwen38_flash_next.gdn_wmma_epilogue
+    COMMAND qwen38_flash_next_gdn_wmma_ops_test --epilogue)
+  set_tests_properties(qwen38_flash_next.gdn_wmma_epilogue PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151")
 
   # The serve text sources and their model libraries come from the shared
   # lists of the top-level CMakeLists.txt (inference_backend.cpp reaches the
@@ -113,8 +211,14 @@ if (ENGINE_ENABLE_HIP)
     batch_parity_probe.cpp)
   target_link_libraries(qwen38_flash_next_batch_parity_probe PRIVATE
     superroc_qwen38_flash_next)
+  # Single steps against check passes with the recurrent state behind its log.
+  add_executable(qwen38_flash_next_recurrent_log_test EXCLUDE_FROM_ALL
+    recurrent_log_test.cpp)
+  target_link_libraries(qwen38_flash_next_recurrent_log_test PRIVATE
+    superroc_qwen38_flash_next)
   add_custom_target(qwen38_flash_next_model_tests
     DEPENDS qwen38_flash_next_session_test qwen38_flash_next_snapshot_test
+      qwen38_flash_next_recurrent_log_test
       qwen38_flash_next_continuation_adapter_test
       qwen38_flash_next_batch_parity_probe)
 
@@ -162,4 +266,9 @@ if (ENGINE_ENABLE_HIP)
   add_qwen38_flash_next_test(fp4_f16 superroc_qwen38_flash_next "hip;gpu;gfx1151")
   set_source_files_properties(fp4_f16_test.cpp
     PROPERTIES LANGUAGE HIP)
+endif()
+
+# The places that spell out the 4-bit steps themselves, with all step sets.
+if (ENGINE_ENABLE_HIP)
+  add_qwen38_flash_next_test(fp4_steps_gpu superroc_qwen38_flash_next "hip;gpu;gfx1151")
 endif()

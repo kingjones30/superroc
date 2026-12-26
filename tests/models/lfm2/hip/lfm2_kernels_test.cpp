@@ -16,6 +16,9 @@
 
 #include "src/models/qwen/hip/ops/norm_residual.hpp"  // reference
 #include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -171,11 +174,11 @@ void CaseDecode(std::mt19937& rng) {
     for (std::uint32_t c = 0; c < kH && alloc_ok; ++c) {
       const float gap =
           std::fabs(gpu_y[c] - cpu_y[c]) / (1.0F + std::fabs(cpu_y[c]));
-      worst_y = std::max(worst_y, gap);
+      worst_y = std::max(worst_y, OrInf(gap));
       const float sgap = std::fabs(gpu_state[c] - cpu_state[c]);
-      worst_s = std::max(worst_s, sgap);
+      worst_s = std::max(worst_s, OrInf(sgap));
       const float sgap2 = std::fabs(gpu_state[kH + c] - cpu_state[kH + c]);
-      worst_s = std::max(worst_s, sgap2);
+      worst_s = std::max(worst_s, OrInf(sgap2));
     }
   }
   hipFree(d_bcx);
@@ -263,11 +266,11 @@ void CasePrefillOne(std::mt19937& rng,
   float worst_y = 0.0F;
   float worst_s = 0.0F;
   for (std::size_t i = 0; i < gpu_y.size(); ++i) {
-    worst_y = std::max(
-        worst_y, std::fabs(gpu_y[i] - cpu_y[i]) / (1.0F + std::fabs(cpu_y[i])));
+    worst_y = std::max(worst_y, OrInf(std::fabs(gpu_y[i] - cpu_y[i]) /
+                                      (1.0F + std::fabs(cpu_y[i]))));
   }
   for (std::size_t i = 0; i < gpu_state.size(); ++i) {
-    worst_s = std::max(worst_s, std::fabs(gpu_state[i] - cpu_state[i]));
+    worst_s = std::max(worst_s, OrInf(std::fabs(gpu_state[i] - cpu_state[i])));
   }
   Report("prefill_n" + std::to_string(n_tokens),
          worst_y <= 1e-5F && worst_s <= 1e-6F,
@@ -373,11 +376,12 @@ void CasePrefillDecodeEquiv(std::mt19937& rng,
   float worst_s = 0.0F;
   for (std::uint32_t t = 0; t < kN; ++t) {
     for (std::uint32_t c = 0; c < kH; ++c) {
-      worst_y = std::max(worst_y, std::fabs(gpu_yp[t * kH + c] - dec_y[t][c]));
+      worst_y =
+          std::max(worst_y, OrInf(std::fabs(gpu_yp[t * kH + c] - dec_y[t][c])));
     }
   }
   for (std::size_t i = 0; i < gpu_sp.size(); ++i) {
-    worst_s = std::max(worst_s, std::fabs(gpu_sp[i] - gpu_sd[i]));
+    worst_s = std::max(worst_s, OrInf(std::fabs(gpu_sp[i] - gpu_sd[i])));
   }
   Report("prefill37_vs_decode", worst_y <= 1e-6F && worst_s <= 1e-6F,
          "worst_y_abs=" + F(worst_y) + " worst_state_abs=" + F(worst_s));
@@ -464,17 +468,19 @@ void CaseRouteOne(std::mt19937& rng,
       if (gpu_ids[i] != cpu_ids[i]) {
         ++id_bad;
       }
-      worst_w = std::max(worst_w, std::fabs(gpu_w[i] - cpu_w[i]));
+      worst_w = std::max(worst_w, OrInf(std::fabs(gpu_w[i] - cpu_w[i])));
     }
     for (std::uint32_t e = 0; e < n_expert; ++e) {
-      worst_l = std::max(worst_l, std::fabs(gpu_logits[e] - cpu_logits[e]) /
-                                      (1.0F + std::fabs(cpu_logits[e])));
+      worst_l =
+          std::max(worst_l, OrInf(std::fabs(gpu_logits[e] - cpu_logits[e]) /
+                                  (1.0F + std::fabs(cpu_logits[e]))));
     }
     double sum = 0.0;
     for (float w : gpu_w) {
       sum += w;
     }
-    worst_sum = std::max(worst_sum, static_cast<float>(std::fabs(sum - 1.0)));
+    worst_sum =
+        std::max(worst_sum, OrInf(static_cast<float>(std::fabs(sum - 1.0))));
   }
   hipFree(d_x);
   hipFree(d_gate);
@@ -569,7 +575,7 @@ void CaseRouteTies(std::mt19937& rng,
       if (cpu_ids[i] >= static_cast<int>(half)) {
         ++tie_picks;
       }
-      worst_w = std::max(worst_w, std::fabs(gpu_w[i] - cpu_w[i]));
+      worst_w = std::max(worst_w, OrInf(std::fabs(gpu_w[i] - cpu_w[i])));
     }
   }
   hipFree(d_x);

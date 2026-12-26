@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_fp16.h>
@@ -583,11 +584,7 @@ __device__ inline void LoadQuantWords16(const std::uint8_t* __restrict__ src,
 /// Decodes the `sub16`-th 16-element sub-block of the row starting at `row`.
 /// `row` must point at the first block of the row for `type`.
 __device__ inline int RocmFp4Code(unsigned q) noexcept {
-  q &= 0x0Fu;
-  const unsigned mag3 = q & 7u;
-  const int mag =
-      mag3 <= 4u ? static_cast<int>(mag3) : static_cast<int>(2u * mag3 - 4u);
-  return (q & 8u) ? -mag : mag;
+  return ::superroc::core::Fp4StepOf(SUPERROC_FP4_STEPS, q);
 }
 
 __device__ inline float RocmFp4Ue4m3Half(std::uint8_t e) noexcept {
@@ -597,13 +594,14 @@ __device__ inline float RocmFp4Ue4m3Half(std::uint8_t e) noexcept {
   const int exp = (e >> 3) & 0xF;
   const int man = e & 0x7;
   if (exp == 0) {
-    return static_cast<float>(man) * (1.0F / 1024.0F);
+    return static_cast<float>(man) * SUPERROC_FP4_STEPS.low;
   }
   union {
     std::uint32_t u;
     float f;
   } cast{};
-  cast.u = (static_cast<std::uint32_t>(exp) + 119U) << 23 |
+  cast.u = (static_cast<std::uint32_t>(exp) + SUPERROC_FP4_STEPS.float_exponent)
+               << 23 |
            (static_cast<std::uint32_t>(man) << 20);
   return cast.f;
 }

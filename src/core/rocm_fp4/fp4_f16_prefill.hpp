@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "src/core/rocm_fp4/grid_tile.hpp"
 
@@ -29,11 +30,10 @@
 // e > 0x7e -> 0) matches src/core/rocm_fp4/superroc_fp4_quant.hpp, the CPU
 // oracle the exactness test compares against bit-exactly.
 //
-// Exactness: |code| <= 10 (4 significant bits) and the ue4m3 scale (4
-// significant bits) multiply to at most 8 significant bits, exactly
-// representable in F16; the exponent range ([2^-10, 2400]) sits inside F16's.
-// (The wave brief says +/-12; the oracle and the fork codebook say
-// 2*7-4 = 10. Max code 10 = 0x4900, low byte still 0x00.)
+// Exactness: a code of any step set (fp4_steps.hpp) is at most 20 with at
+// most 4 significant bits, the ue4m3 scale has 4: the product has at most 8,
+// exactly representable in F16, and its range ([2^-12, 2400]) sits inside
+// F16's.
 //
 // The F16 codes of every nibble have a zero low byte, so a code is one table
 // byte shifted to the F16 high position; the magic-number trick used for Q8_0
@@ -42,6 +42,8 @@
 // at the same cost as a multiply.
 
 #include <cstdint>
+
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 // Unification: the routed kernel's scalar twins live here
 // so this header is the single FP4->F16 decode source. The device-only
@@ -62,7 +64,8 @@ namespace superroc::models::qwen38_flash_next::rocm::fp4_f16 {
 // ue4m3 scale byte -> F16 bits. Value-identical to superroc_fp4_ue4m3_half:
 // e > 0x7e -> +0; exp == 0 -> man * 2^-10 (normal in F16: 2^-10 >> 2^-14);
 // else 2^(exp-8) * (1 + man/8).
-constexpr std::uint16_t Fp4ScaleByteToHalf(std::uint8_t e) {
+constexpr std::uint16_t Fp4ScaleByteToHalf(std::uint8_t e,
+                                           std::uint32_t half_exponent = 7U) {
   if (e > 0x7e) {
     return 0;
   }
@@ -73,28 +76,18 @@ constexpr std::uint16_t Fp4ScaleByteToHalf(std::uint8_t e) {
       return 0;
     }
     if (man >= 4) {
-      return static_cast<std::uint16_t>((7u << 10) | ((man & 3u) << 8));
+      return static_cast<std::uint16_t>((half_exponent << 10) |
+                                        ((man & 3u) << 8));
     }
     if (man >= 2) {
-      return static_cast<std::uint16_t>((6u << 10) | ((man & 1u) << 9));
+      return static_cast<std::uint16_t>(((half_exponent - 1U) << 10) |
+                                        ((man & 1u) << 9));
     }
-    return 5u << 10;
+    return static_cast<std::uint16_t>((half_exponent - 2U) << 10);
   }
-  return static_cast<std::uint16_t>(((exp + 7u) << 10) | (man << 7));
+  return static_cast<std::uint16_t>(((exp + half_exponent) << 10) | (man << 7));
 }
 
-// 256-entry scale table, compile-time, constant memory (same precedent as
-// GGML_TABLE_BEGIN in mmq/ggml-common.h). No host upload, no init hook.
-struct Fp4ScaleTable {
-  std::uint16_t v[256];
-};
-constexpr Fp4ScaleTable Fp4BuildScaleTable() {
-  Fp4ScaleTable t{};
-  for (unsigned i = 0; i < 256; ++i) {
-    t.v[i] = Fp4ScaleByteToHalf(static_cast<std::uint8_t>(i));
-  }
-  return t;
-}
 // Scalar twins of the device decode (moved here verbatim from the retired
 // fp4_f16_routed.hpp, unification; the routed unit test checks them
 // against the superroc_fp4 CPU oracle). Callable from host and device.
@@ -115,18 +108,19 @@ FP4_F16_HD inline std::uint16_t Fp4Ue4m3ToHalfU16(std::uint8_t e) {
     // man*2^-10 = (1 + f/8) * 2^(l-10), l = floor(log2(man)).
     const std::uint32_t l = man >= 4U ? 2U : (man >= 2U ? 1U : 0U);
     const std::uint32_t man3 = (man - (1U << l)) << (3U - l);
-    return static_cast<std::uint16_t>(((l + 5U) << 10) | (man3 << 7));
+    return static_cast<std::uint16_t>(
+        ((l + SUPERROC_FP4_STEPS.half_exponent - 2U) << 10) | (man3 << 7));
   }
-  return static_cast<std::uint16_t>(((exp + 7U) << 10) | (man << 7));
+  return static_cast<std::uint16_t>(
+      ((exp + SUPERROC_FP4_STEPS.half_exponent) << 10) | (man << 7));
 }
 
-// One FP4 nibble (low 4 bits) -> signed code biased by +16, scalar twin of
+// One FP4 nibble (low 4 bits) -> signed code biased by +32, scalar twin of
 // Fp4NibblesToBiased below. Nibble 8 is +0, like the oracle.
 FP4_F16_HD inline std::uint8_t Fp4CodeBiased(std::uint32_t nib) {
-  // Indexed by nibble: 16,17,18,19,20,22,24,26,16,15,14,13,12,10,8,6.
-  constexpr std::uint8_t kTable[16] = {16, 17, 18, 19, 20, 22, 24, 26,
-                                       16, 15, 14, 13, 12, 10, 8,  6};
-  return kTable[nib & 0xFU];
+  nib &= 0xFU;
+  return static_cast<std::uint8_t>(SUPERROC_FP4_STEPS.biased[nib >> 2U] >>
+                                   (8U * (nib & 3U)));
 }
 
 #if FP4_F16_HAVE_HIP
@@ -137,8 +131,11 @@ __device__ __forceinline__ std::uint32_t Fp4ScaleHalfBits(std::uint32_t e) {
   const std::uint32_t exp = (e >> 3) & 0xFU;
   const std::uint32_t man = e & 7U;
   const std::uint32_t tiny =
-      __builtin_amdgcn_perm(0x1F1E1D1CU, 0x1A181400U, man) << 8;
-  const std::uint32_t normal = ((exp + 7U) << 10) | (man << 7);
+      __builtin_amdgcn_perm(SUPERROC_FP4_STEPS.half_low[1],
+                            SUPERROC_FP4_STEPS.half_low[0], man)
+      << 8;
+  const std::uint32_t normal =
+      ((exp + SUPERROC_FP4_STEPS.half_exponent) << 10) | (man << 7);
   const std::uint32_t bits = exp == 0 ? tiny : normal;
   return e > 0x7EU ? 0U : bits;
 }
@@ -161,10 +158,9 @@ __device__ __forceinline__ __half2 Fp4Scale1(std::uint8_t e) {
 __device__ __forceinline__ void Fp4NibblesToCodes(std::uint32_t nib,
                                                   std::uint32_t& c0,
                                                   std::uint32_t& c1) {
-  // mag3 0..3 -> F16 high bytes 0x00,0x3C,0x40,0x42 (codes 0,1,2,3);
-  // mag3 4..7 -> 0x44,0x46,0x48,0x49 (codes 4,6,8,10).
-  constexpr std::uint32_t kMag0 = 0x42403C00u;
-  constexpr std::uint32_t kMag1 = 0x49484644u;
+  // F16 high bytes of the magnitudes mag3 0..3 and 4..7.
+  const std::uint32_t kMag0 = SUPERROC_FP4_STEPS.half[0];
+  const std::uint32_t kMag1 = SUPERROC_FP4_STEPS.half[1];
   const std::uint32_t mh =
       __builtin_amdgcn_perm(kMag1, kMag0, nib & 0x07070707u);
   const std::uint32_t hi = mh | ((nib & 0x08080808u) << 4);
@@ -173,41 +169,100 @@ __device__ __forceinline__ void Fp4NibblesToCodes(std::uint32_t nib,
   c1 = __builtin_amdgcn_perm(hi, 0u, 0x07030602u);
 }
 
+// code * scale + 0 for two elements, as one fixed instruction. Every product
+// is exact. The added +0 turns a negative zero (code 8, or a negative code
+// under a zero scale) into +0, and the matrix instruction returns other low
+// bits for the two zeros, so the choice is part of the result. Written as
+// __hfma2 it was the compiler's: under fast math some releases drop the +0
+// and keep the sign. Host packers of decoded weights follow this rule too
+// (q4_ssm86.hpp). Device only.
+__device__ __forceinline__ __half2 Fp4ScaleCodes(std::uint32_t codes,
+                                                 __half2 scale) {
+  __half2 h;
+  __asm__("v_pk_fma_f16 %0, %1, %2, 0" : "=v"(h) : "v"(codes), "v"(scale));
+  return h;
+}
+
 // One full 32-element block: code4 = the 16 code bytes as 4 dwords, s0/s1 =
 // the scale bytes (type 101 passes the same byte twice). h[16] comes out in K
-// order. Scaling uses hfma(code, scale, +0): every product is exact, and
-// code 8's -0 normalizes to the oracle's +0. Device only.
+// order. Device only.
 __device__ __forceinline__ void Fp4DecodeBlock(const std::uint32_t code4[4],
                                                std::uint8_t s0, std::uint8_t s1,
                                                __half2 h[16]) {
   const __half2 sc_lo = Fp4Scale1(s0);
   const __half2 sc_hi = Fp4Scale1(s1);
-  const __half2 zero2 = __floats2half2_rn(0.0F, 0.0F);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     std::uint32_t c0 = 0;
     std::uint32_t c1 = 0;
     Fp4NibblesToCodes(code4[i], c0, c1);
-    h[2 * i] = __hfma2(__builtin_bit_cast(__half2, c0), sc_lo, zero2);
-    h[2 * i + 1] = __hfma2(__builtin_bit_cast(__half2, c1), sc_lo, zero2);
+    h[2 * i] = Fp4ScaleCodes(c0, sc_lo);
+    h[2 * i + 1] = Fp4ScaleCodes(c1, sc_lo);
     Fp4NibblesToCodes(code4[i] >> 4, c0, c1);
-    h[8 + 2 * i] = __hfma2(__builtin_bit_cast(__half2, c0), sc_hi, zero2);
-    h[8 + 2 * i + 1] = __hfma2(__builtin_bit_cast(__half2, c1), sc_hi, zero2);
+    h[8 + 2 * i] = Fp4ScaleCodes(c0, sc_hi);
+    h[8 + 2 * i + 1] = Fp4ScaleCodes(c1, sc_hi);
+  }
+}
+
+// The same block from its 16 code bytes and the four bytes it ends with (the
+// scale bytes are the last two, or the last one for type 101): lo[8] are
+// elements 0-15 and hi[8] elements 16-31, two halves a word in K order. Every
+// output bit equals Fp4DecodeBlock's. The code table is scaled by 2^7 and the
+// scale byte, moved into place, reads as its value times 2^-7, so no exponent
+// is rebuilt; scale bytes above 0x7E are zero there and here. Device only.
+template<bool kFast>
+__device__ __forceinline__ void Fp4DecodeBlockTail(const std::uint32_t code4[4],
+                                                   std::uint32_t tail,
+                                                   std::uint32_t lo[8],
+                                                   std::uint32_t hi[8]) {
+  using Short2 = __attribute__((__vector_size__(4))) unsigned short;
+  const Short2 y =
+      __builtin_bit_cast(
+          Short2,
+          __builtin_amdgcn_perm(0U, tail, kFast ? 0x030C030CU : 0x030C020CU)) >>
+      1;
+  std::uint32_t over = 0;  // all ones in the half of a scale above 0x7E
+  __asm__("v_pk_ashrrev_i16 %0, 15, %1 op_sel_hi:[0,1]"
+          : "=v"(over)
+          : "v"(__builtin_bit_cast(std::uint32_t, y + Short2{0x40FF, 0x40FF})));
+  std::uint32_t both = __builtin_bit_cast(std::uint32_t, y) & ~over;
+  __asm__("" : "+v"(both));
+  const __half2 scales = __builtin_bit_cast(__half2, both);
+  const __half2 s_lo{scales.x, scales.x};
+  const __half2 s_hi{scales.y, scales.y};
+  const auto codes = [](std::uint32_t sign, std::uint32_t nib, __half2 scale,
+                        std::uint32_t* out) {
+    // High bytes of the magnitudes times 2^7 and the set's scale unit.
+    const std::uint32_t mag = __builtin_amdgcn_perm(
+        SUPERROC_FP4_STEPS.half_tail[1], SUPERROC_FP4_STEPS.half_tail[0],
+        nib & 0x07070707U);
+    const std::uint32_t high = (sign & 0x80808080U) | (mag & 0x7F7F7F7FU);
+    out[0] = __builtin_bit_cast(
+        std::uint32_t,
+        Fp4ScaleCodes(__builtin_amdgcn_perm(high, 0U, 0x05010400U), scale));
+    out[1] = __builtin_bit_cast(
+        std::uint32_t,
+        Fp4ScaleCodes(__builtin_amdgcn_perm(high, 0U, 0x07030602U), scale));
+  };
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    codes(code4[i] << 4, code4[i], s_lo, lo + 2 * i);
+    codes(code4[i], code4[i] >> 4, s_hi, hi + 2 * i);
   }
 }
 
 // Four nibbles (low 4 bits of each byte of nib) -> four biased code bytes
-// (code + 16, matching Fp4CodeBiased). Moved here verbatim from the retired
+// (code + 32, matching Fp4CodeBiased). Moved here verbatim from the retired
 // fp4_f16_routed.hpp. The fork's Codebook10 shape: two
 // 8-entry perm LUTs (sign 0 / sign 1) plus a perm blend on bit 3. The caller
-// feeds the bytes to the 1040 magic (0x6400 | q = 1024 + q, minus 1040),
+// feeds the bytes to the 1056 magic (0x6400 | q = 1024 + q, minus 1056),
 // so the FMA computes code * scale with a zero offset. Device only.
 __device__ __forceinline__ std::uint32_t Fp4NibblesToBiased(std::uint32_t nib) {
   // Bytes (little-endian): entries 0-3 then 4-7 of each sign table.
-  constexpr std::uint32_t kBias0 = 0x13121110U;  // 16,17,18,19
-  constexpr std::uint32_t kBias1 = 0x1a181614U;  // 20,22,24,26
-  constexpr std::uint32_t kBias2 = 0x0d0e0f10U;  // 16,15,14,13
-  constexpr std::uint32_t kBias3 = 0x06080a0cU;  // 12,10,8,6
+  const std::uint32_t kBias0 = SUPERROC_FP4_STEPS.biased[0];
+  const std::uint32_t kBias1 = SUPERROC_FP4_STEPS.biased[1];
+  const std::uint32_t kBias2 = SUPERROC_FP4_STEPS.biased[2];
+  const std::uint32_t kBias3 = SUPERROC_FP4_STEPS.biased[3];
   const std::uint32_t idx = nib & 0x07070707U;
   const std::uint32_t v_low = __builtin_amdgcn_perm(kBias1, kBias0, idx);
   const std::uint32_t v_high = __builtin_amdgcn_perm(kBias3, kBias2, idx);
@@ -230,17 +285,18 @@ __device__ __forceinline__ std::uint32_t Fp4NibblesToBiased(std::uint32_t nib) {
 // ue4m3 scale byte -> F32 scale. Value-identical to superroc_fp4_ue4m3_half for
 // the int8 route's per-block float scale: e > 0x7e -> +0;
 // exp == 0 -> man / 1024; else 2^(exp-8) * (1 + man/8). Host + device.
-constexpr float Fp4ScaleByteToFloat(std::uint8_t e) {
+FP4_F16_HD inline float Fp4ScaleByteToFloat(std::uint8_t e) {
   if (e > 0x7e) {
     return 0.0F;
   }
   const unsigned exp = (e >> 3) & 0xF;
   const unsigned man = e & 0x7;
   if (exp == 0) {
-    return static_cast<float>(man) / 1024.0F;
+    return static_cast<float>(man) * SUPERROC_FP4_STEPS.low;
   }
   // 2^(exp-8): exp in 1..14 -> -7..6, exact; (8+man)/8 exact.
-  unsigned bits = ((exp + 119u) << 23) | (man << 20);
+  unsigned bits =
+      ((exp + SUPERROC_FP4_STEPS.float_exponent) << 23) | (man << 20);
   return __builtin_bit_cast(float, bits);
 }
 
@@ -251,11 +307,10 @@ constexpr float Fp4ScaleByteToFloat(std::uint8_t e) {
 // Device only.
 __device__ __forceinline__ void Fp4NibblesToInt8(std::uint32_t nib,
                                                  std::uint32_t& out) {
-  // mag3 0..3 -> {0,1,2,3}, mag3 4..7 -> {4,6,8,10}; negated the same.
-  constexpr std::uint32_t kPos0 = 0x03020100u;
-  constexpr std::uint32_t kPos1 = 0x0A080604u;
-  constexpr std::uint32_t kNeg0 = 0xFDFEFF00u;  // {0,-1,-2,-3}
-  constexpr std::uint32_t kNeg1 = 0xF6F8FAFCu;  // {-4,-6,-8,-10}
+  const std::uint32_t kPos0 = SUPERROC_FP4_STEPS.code[0];  // magnitudes 0..3
+  const std::uint32_t kPos1 = SUPERROC_FP4_STEPS.code[1];  // magnitudes 4..7
+  const std::uint32_t kNeg0 = SUPERROC_FP4_STEPS.code[2];  // the same, negative
+  const std::uint32_t kNeg1 = SUPERROC_FP4_STEPS.code[3];
   const std::uint32_t pos =
       __builtin_amdgcn_perm(kPos1, kPos0, nib & 0x07070707u);
   const std::uint32_t neg =
@@ -300,11 +355,60 @@ bool Fp4HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
 /// F16 activation rows [batch][k], ROCmFP4 weights (type 100 when fast is
 /// false, 101 when true) dequantized to F16 in LDS, F32 accumulation.
 /// out is [batch][m]. Same tile plan as DenseF16Gemm, plain row mapping.
+/// x_stride: halves from one activation row to the next, a multiple of 8 and
+/// at least k; 0 = k. Rows off a 4 or 5 KiB pitch spread over more cache
+/// channels. The bits are the same at any stride.
 /// Unsupported shapes launch nothing.
 bool Fp4DenseF16Gemm(const void* w, const __half* x, float* out,
                      std::size_t batch, std::size_t m, std::size_t k, bool fast,
-                     hipStream_t stream,
-                     std::uint32_t order = kTokGroupDefault);
+                     hipStream_t stream, std::uint32_t order = kTokGroupDefault,
+                     std::size_t x_stride = 0);
+
+/// The same products as Fp4DenseF16Gemm, rounded to F16 on the way out: a
+/// reader of the result takes half the bytes. Only for the shapes of the
+/// register-weight tile; false without a launch for all others.
+bool Fp4DenseHalfGemm(const void* w, const __half* x, __half* out,
+                      std::size_t batch, std::size_t m, std::size_t k,
+                      bool fast, hipStream_t stream);
+
+/// Up to this many tokens (128, one block) a pass of Fp4DenseF16Gemm takes the
+/// 64-row tile, whatever the shape. The wide tiles make too few groups of one
+/// block of tokens: 5,376 rows are 21 groups of 256, and the chip has 40 units.
+/// Every tile gives the same bits. SUPERROC_FP4_DENSE_SHORT sets the number, 0
+/// leaves the choice to the shape.
+std::size_t Fp4DenseShortTokens();
+
+/// True when Fp4DenseF16Gemm launches the register-weight tile
+/// (fp4_lane_gemm.inc) for this shape on the current device.
+bool Fp4DenseLaneGemmTakes(std::size_t batch, std::size_t m, std::size_t k);
+
+/// One product that a pass of few rows takes through the kernels of
+/// fp4_short_rows.inc: they read neighbouring blocks of a weight row together,
+/// give the bits of the other kernels and need less time.
+struct ShortRowsRule {
+  /// The function it comes through: Fp4RegWF16Gemm, Fp4RegWUpSwiGLUGemm or
+  /// Fp4DenseF16Gemm.
+  enum class Entry : std::uint8_t { kRegister, kSwiGlu, kDense, kPacked };
+  std::uint32_t m, k;
+  Entry entry;
+  bool fast;               ///< FAST blocks, else Q8 for packed or regular FP4
+  std::uint16_t from, to;  ///< rows of a pass, both included
+};
+
+/// Every such product, for the test.
+std::vector<ShortRowsRule> Fp4ShortRowsRules();
+
+/// On unless SUPERROC_FP4_SHORT_ROWS is 0. Read once.
+bool Fp4ShortRowsOn();
+
+bool TryPackedShortRows(const void* w, const void* x, float* y, std::size_t n,
+                        std::size_t m, std::size_t k, bool fast,
+                        hipStream_t stream);
+void PackedShortReference(const void* w, const void* x, float* y, std::size_t n,
+                          std::size_t m, std::size_t k, bool fast,
+                          hipStream_t stream);
+void W8A8ShortReference(const void* w, const void* x, float* y, std::size_t n,
+                        std::size_t m, std::size_t k, hipStream_t stream);
 
 /// Register-weight variant of Fp4DenseF16Gemm on the <256,128,2,8,1>
 /// tile (weights decode into registers, activations stage through LDS).
@@ -338,8 +442,8 @@ bool Fp4DenseF16GemmTile(int tile, const void* w, const __half* x, float* out,
 /// k == 2560) and wide batches only; anything else returns false.
 bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
                      std::size_t batch, std::size_t m, std::size_t k, bool fast,
-                     hipStream_t stream,
-                     std::uint32_t order = kTokGroupDefault);
+                     hipStream_t stream, std::uint32_t order = kTokGroupDefault,
+                     std::size_t x_stride = 0);
 
 /// Register-weight FP4 GEMM with one plain F32 output (no q|gate split):
 /// the same tile as Fp4SplitF16Gemm launched with the plain epilogue.
@@ -352,7 +456,8 @@ bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
 bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
                         std::uint32_t n_tokens, std::uint32_t m,
                         std::uint32_t k, bool fast, hipStream_t stream,
-                        bool plain = true, std::uint32_t order = 1u);
+                        bool plain = true, std::uint32_t order = 1u,
+                        std::uint32_t x_stride = 0);
 
 bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    const float* conv_w, const float* history, float* qkvz,
@@ -373,7 +478,8 @@ bool Fp4SsmF16Gemm78(const void* packed78, const void* w0, const void* w1,
                      bool fast_qkv = false, bool fast_gate = true,
                      std::uint32_t checkpoint_tokens = 0,
                      std::uint32_t checkpoint2_tokens = 0,
-                     std::uint32_t order = kTokGroupDefault);
+                     std::uint32_t order = kTokGroupDefault,
+                     std::uint32_t x_stride = 0);
 
 // Occupancy proof hook: every ported
 // instantiation must hold >= 2 waves/SIMD. Returns the minimum

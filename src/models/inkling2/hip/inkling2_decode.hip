@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -41,6 +42,7 @@
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 namespace superroc::hip {
 namespace {
@@ -1234,10 +1236,10 @@ __device__ __forceinline__ uint4 InkDlcLoad16(__amdgpu_buffer_rsrc_t r,
 // The core codebook expansion (ls1_fp4_codebook16), copied so this file
 // needs nothing from the core translation unit.
 __device__ __forceinline__ int2 InkDlcCodebook16(std::uint32_t q4) {
-  constexpr std::uint32_t values0 = 0x03020100u;
-  constexpr std::uint32_t values1 = 0x0a080604u;
-  constexpr std::uint32_t values2 = 0xfdfeff00u;
-  constexpr std::uint32_t values3 = 0xf6f8fafcu;
+  const std::uint32_t values0 = SUPERROC_FP4_STEPS.code[0];
+  const std::uint32_t values1 = SUPERROC_FP4_STEPS.code[1];
+  const std::uint32_t values2 = SUPERROC_FP4_STEPS.code[2];
+  const std::uint32_t values3 = SUPERROC_FP4_STEPS.code[3];
   const std::uint32_t q_even = q4;
   const std::uint32_t q_odd = q4 >> 4;
   const std::uint32_t v_even_low =
@@ -2340,11 +2342,18 @@ static bool Inkling2GemmQ80Rows(core::GgmlType type, const void* w,
   return true;
 }
 
-// Strided Q8_0 GEMV, no staging launch.
+// Strided Q8_0 GEMV, no staging launch. A BF16 matrix (stock sink/conv
+// projections) declines here and runs the per-row LaunchGEMV instead.
 static bool Inkling2GemmQ80RowsStrided(
-    const void* w, const float* x, std::size_t x_stride, float* y,
-    std::size_t y_stride, std::size_t m, std::size_t k, std::uint32_t rows,
-    std::uint32_t family, hipStream_t stream) {
+    core::GgmlType type, const void* w, const float* x, std::size_t x_stride,
+    float* y, std::size_t y_stride, std::size_t m, std::size_t k,
+    std::uint32_t rows, std::uint32_t family, hipStream_t stream) {
+  if (type != core::GgmlType::kQ8_0) {
+    if (rows >= 2) {
+      Inkling2RowsFallbackOnce(family, "not-q8_0");
+    }
+    return false;
+  }
   if (rows < 2 || rows > 8 || w == nullptr || x == nullptr || y == nullptr ||
       m == 0 || k == 0 || x_stride < k || y_stride < m) {
     if (rows >= 2) {
@@ -2354,6 +2363,25 @@ static bool Inkling2GemmQ80RowsStrided(
   }
   LaunchBatchedQuantGEMMFp32Strided(w, x, x_stride, y, y_stride, rows, m, k,
                                     stream);
+  return true;
+}
+
+// One Q8_0 matrix over 2..8 rows that lie at a constant distance, read once for
+// all of them, or false: the caller goes row by row.
+static bool InkQ80Rows(core::GgmlType type, const void* w,
+                       const float* const (&x)[2], float* const (&y)[2],
+                       std::size_t m, std::size_t k, std::uint32_t rows,
+                       hipStream_t stream) {
+  if (type != core::GgmlType::kQ8_0 || rows < 2 || rows > 8 || w == nullptr) {
+    return false;
+  }
+  const std::uint32_t x_stride = Inkling2RowsStride(x[1], x[0]);
+  const std::uint32_t y_stride = Inkling2RowsStride(y[1], y[0]);
+  if (x_stride < k || y_stride < m) {
+    return false;
+  }
+  LaunchBatchedQuantGEMMFp32Strided(w, x[0], x_stride, y[0], y_stride, rows, m,
+                                    k, stream);
   return true;
 }
 
@@ -3554,6 +3582,14 @@ static void RunSite_F2(QwenGpuArena& arena,
       fold.in2 ? g_ink_rows_q8_in[2].qs : nullptr;
   const float* d2 = fold.in2 ? g_ink_rows_q8_in[2].ds : nullptr;
   bool have_quant = false;
+  // An 8-bit matrix takes none of the 4-bit forms below: it is read once for
+  // all rows here, or once per row where that does not fit.
+  const auto q80 = [&](const auto& mat, int in, float* y0, float* y1,
+                       std::size_t m) {
+    return InkQ80Rows(mat.type, mat.data,
+                      {rows[0].attn_in[in], rows[1].attn_in[in]}, {y0, y1}, m,
+                      hidden, nrows, stream);
+  };
   // One launch for the five independent input projections (q, rel, gate,
   // k, v): same per-pair arithmetic as the five calls below, only the
   // launch is shared. Biggest matrices first. Falls back to the five
@@ -3669,7 +3705,7 @@ static void RunSite_F2(QwenGpuArena& arena,
                                            stream)));
   if (q_ok) {
     have_quant = true;
-  } else {
+  } else if (!q80(layer.attn_q, 0, rows[0].s.q, rows[1].s.q, attn)) {
     for (std::uint32_t r = 0; r < nrows; ++r) {
       InkGemvShared(layer.attn_q.data, layer.attn_q.type, rows[r].attn_in[0],
                     rows[r].s.q, attn, hidden,
@@ -3693,7 +3729,7 @@ static void RunSite_F2(QwenGpuArena& arena,
                             stream)));
   if (rel_ok) {
     have_quant = true;
-  } else {
+  } else if (!q80(layer.attn_rel, 0, rows[0].s.rel, rows[1].s.rel, rel_n)) {
     for (std::uint32_t r = 0; r < nrows; ++r) {
       InkGemvShared(layer.attn_rel.data, layer.attn_rel.type,
                     rows[r].attn_in[0], rows[r].s.rel, rel_n, hidden,
@@ -3737,7 +3773,8 @@ static void RunSite_F2(QwenGpuArena& arena,
                               static_cast<std::uint32_t>(attn), stream);
   }
   if (gate_ok && no_gather && !list5_ok) {
-  } else if (!gate_ok) {
+  } else if (!gate_ok &&
+             !q80(layer.attn_gate, 0, rows[0].s.gate, rows[1].s.gate, attn)) {
     for (std::uint32_t r = 0; r < nrows; ++r) {
       InkGemvShared(layer.attn_gate.data, layer.attn_gate.type,
                     rows[r].attn_in[0], rows[r].s.gate, attn, hidden,
@@ -3746,7 +3783,7 @@ static void RunSite_F2(QwenGpuArena& arena,
     }
   }
   for (std::uint32_t r = 0; r < nrows; ++r) {
-    rows[r].gate_done = gate_ok;
+    rows[r].gate_done = true;  // by one of the forms above
   }
   // k and v are solo groups (own inputs): quantize or per-row singles.
   // Folded: read the per-row fold buffer. ROWS2 bit 4 gives base + stride.
@@ -3774,7 +3811,8 @@ static void RunSite_F2(QwenGpuArena& arena,
                                   rows[0].s.k, kv, hidden, nrows, false, 1,
                                   stream);
   };
-  if (!list5_ok && !f2_k_rows()) {
+  if (!list5_ok && !f2_k_rows() &&
+      !q80(layer.attn_k, 1, rows[0].s.k, rows[1].s.k, kv)) {
     for (std::uint32_t r = 0; r < nrows; ++r) {
       InkGemvShared(layer.attn_k.data, layer.attn_k.type, rows[r].attn_in[1],
                     rows[r].s.k, kv, hidden, SUPERROC_FP4_Q8_SLOT_FFN_X,
@@ -3798,7 +3836,8 @@ static void RunSite_F2(QwenGpuArena& arena,
                                   rows[0].s.v, kv, hidden, nrows, false, 1,
                                   stream);
   };
-  if (!list5_ok && !f2_v_rows()) {
+  if (!list5_ok && !f2_v_rows() &&
+      !q80(layer.attn_v, 2, rows[0].s.v, rows[1].s.v, kv)) {
     for (std::uint32_t r = 0; r < nrows; ++r) {
       InkGemvShared(layer.attn_v.data, layer.attn_v.type, rows[r].attn_in[2],
                     rows[r].s.v, kv, hidden, SUPERROC_FP4_Q8_SLOT_FFN_H,
@@ -3974,8 +4013,9 @@ static void RunSite_F5a(QwenGpuArena& arena,
   bool f5a_k_ok = false;
   if (no_gather) {
     f5a_k_ok = Inkling2GemmQ80RowsStrided(
-        layer.attn_k_conv_proj.data, rows[0].attn_in[1], x_stride_f5a,
-        rows[0].s.conv_tap, tap_stride_f5a, conv_n, hidden, nrows, 4, stream);
+        layer.attn_k_conv_proj.type, layer.attn_k_conv_proj.data,
+        rows[0].attn_in[1], x_stride_f5a, rows[0].s.conv_tap, tap_stride_f5a,
+        conv_n, hidden, nrows, 4, stream);
   } else {
     f5a_k_ok = Inkling2GemmQ80Rows(
         layer.attn_k_conv_proj.type, layer.attn_k_conv_proj.data, x1,
@@ -4005,9 +4045,9 @@ static void RunSite_F5a(QwenGpuArena& arena,
         nrows >= 2 ? Inkling2RowsStride(rows[1].attn_in[2], rows[0].attn_in[2])
                    : 0;
     f5a_v_ok = Inkling2GemmQ80RowsStrided(
-        layer.attn_v_conv_proj.data, rows[0].attn_in[2], x2_stride,
-        rows[0].s.conv_tap + conv_n, tap_stride_f5a, conv_n, hidden, nrows, 4,
-        stream);
+        layer.attn_v_conv_proj.type, layer.attn_v_conv_proj.data,
+        rows[0].attn_in[2], x2_stride, rows[0].s.conv_tap + conv_n,
+        tap_stride_f5a, conv_n, hidden, nrows, 4, stream);
   } else {
     f5a_v_ok = Inkling2GemmQ80Rows(
         layer.attn_v_conv_proj.type, layer.attn_v_conv_proj.data, x2,
@@ -4152,8 +4192,9 @@ static void RunSite_F5b(QwenGpuArena& arena,
     const std::size_t y_stride =
         Inkling2RowsStride(rows[1].s.sinks, rows[0].s.sinks);
     if (Inkling2GemmQ80RowsStrided(
-            layer.attn_sink_proj.data, rows[0].attn_in[0], x_stride,
-            rows[0].s.sinks, y_stride, heads, hidden, nrows, 4, stream)) {
+            layer.attn_sink_proj.type, layer.attn_sink_proj.data,
+            rows[0].attn_in[0], x_stride, rows[0].s.sinks, y_stride, heads,
+            hidden, nrows, 4, stream)) {
       return;
     }
   }
@@ -4508,6 +4549,13 @@ static void RunSite_F3(QwenGpuArena& arena,
                                nrows, false, 2, stream)) {
       return;
     }
+  }
+  if ((mask & 4u) != 0u && nrows >= 2 &&
+      InkQ80Rows(layer.attn_output.type, layer.attn_output.data,
+                 {rows[0].s.attn, rows[1].s.attn},
+                 {rows[0].s.proj, rows[1].s.proj}, hidden, attn, nrows,
+                 stream)) {
+    return;
   }
   if ((mask & 4u) != 0u && nrows >= 2) {
     Inkling2RowsFallbackOnce(2, "attn_out-single");
@@ -4880,34 +4928,113 @@ static void RunF1Single(QwenGpuArena& arena,
             config.situ_linear_beta, s.ffn_out, arena.stream);
       }
     }
+    bool stock_mix = false;
     if (expert_rc != 0) {
-      if (layer.ffn_gate_up_exps.type != core::GgmlType::kQ8_0 ||
-          layer.ffn_down_exps.type != core::GgmlType::kQ8_0) {
+      const bool both_q8 =
+          layer.ffn_gate_up_exps.type == core::GgmlType::kQ8_0 &&
+          layer.ffn_down_exps.type == core::GgmlType::kQ8_0 &&
+          layer.ffn_gate_up_exps_scale.empty() &&
+          layer.ffn_down_exps_scale.empty();
+      const bool up_ok = quant::StockExpertsTypeServed(
+          layer.ffn_gate_up_exps.type, 2 * expert_ff, hidden);
+      const bool down_ok = quant::StockExpertsTypeServed(
+          layer.ffn_down_exps.type, hidden, expert_ff);
+      stock_mix = !both_q8 && up_ok && down_ok;
+      if (!both_q8 && !stock_mix) {
         throw std::runtime_error(
-            "inkling2: the routed experts must be Q8_0 or ROCmFP4");
+            std::string("inkling2: ") +
+            (up_ok ? "ffn_down_exps" : "ffn_gate_up_exps") + " stores " +
+            std::string(core::ToString(
+                up_ok ? layer.ffn_down_exps.type
+                      : layer.ffn_gate_up_exps.type)) +
+            "; routed experts run as Q8_0, ROCmFP4, NVFP4 or Q5_K");
       }
-      // Packed gate and up: one grouped GEMM with 2 * n_ff output rows, then
-      // the SITU halves (gate rows first, up rows after them).
-      LaunchInkling2ExpertQ8(layer.ffn_gate_up_exps.data, s.in0, s.ids,
-                             s.gate_up, n_exec,
-                             static_cast<std::uint32_t>(2 * expert_ff),
-                             static_cast<std::uint32_t>(hidden), 0, arena.stream);
-      LaunchInkling2Situ(s.gate_up, s.mid, n_exec,
-                         static_cast<std::uint32_t>(expert_ff),
-                         config.situ_beta, config.situ_linear_beta,
-                         arena.stream);
-      // The down projection's slot rows are independent inputs, so every slot
-      // reads its own activation row.
-      LaunchInkling2ExpertQ8(layer.ffn_down_exps.data, s.mid, s.ids, s.down,
-                             n_exec, static_cast<std::uint32_t>(hidden),
-                             static_cast<std::uint32_t>(expert_ff), expert_ff,
-                             arena.stream);
+      if (stock_mix) {
+        // A stock NVFP4 / Q5_K / Q8_0 mix through the stock helper: the
+        // merged gate/up rows run through the routed kernels, then the
+        // SITU halves, the down rows, and the weighted sum with the
+        // file's per-expert scales applied.
+        const std::uint32_t ff32 = static_cast<std::uint32_t>(expert_ff);
+        const std::uint32_t hidden32 = static_cast<std::uint32_t>(hidden);
+        if (!arena.stock_experts_ready) {
+          std::string stock_error;
+          if (!quant::StockExpertsInit(
+                  &arena.stock_experts, 2048, config.expert_used_count,
+                  n_expert, hidden32, 2 * ff32, hidden32, ff32, true,
+                  arena.stream, &stock_error)) {
+            throw std::runtime_error(
+                "inkling2: stock expert scratch failed: " + stock_error);
+          }
+          arena.stock_experts_ready = true;
+        }
+        if (hipStreamSynchronize(arena.stream) != hipSuccess) {
+          throw std::runtime_error("inkling2: stock expert ids failed");
+        }
+        std::vector<std::int32_t> host_ids(n_exec);
+        std::vector<float> host_weights(n_exec);
+        if (hipMemcpy(host_ids.data(), s.ids,
+                      static_cast<std::size_t>(n_exec) * sizeof(std::int32_t),
+                      hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(host_weights.data(), s.weights,
+                      static_cast<std::size_t>(n_exec) * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess) {
+          throw std::runtime_error("inkling2: stock expert ids failed");
+        }
+        quant::StockExpertsRunArgs stock_args;
+        stock_args.up.data = layer.ffn_gate_up_exps.data;
+        stock_args.up.type = layer.ffn_gate_up_exps.type;
+        stock_args.up.rows = 2 * expert_ff;
+        stock_args.up.cols = hidden;
+        stock_args.down.data = layer.ffn_down_exps.data;
+        stock_args.down.type = layer.ffn_down_exps.type;
+        stock_args.down.rows = hidden;
+        stock_args.down.cols = expert_ff;
+        stock_args.ids_host = host_ids.data();
+        stock_args.weights_host = host_weights.data();
+        stock_args.rows_device = s.in0;
+        stock_args.rows = 1;
+        stock_args.slots = n_exec;
+        stock_args.n_experts = n_expert;
+        stock_args.up_scales_device = static_cast<const float*>(
+            layer.ffn_gate_up_exps_scale.data);
+        stock_args.down_scales_device = static_cast<const float*>(
+            layer.ffn_down_exps_scale.data);
+        stock_args.out_device = s.ffn_out;
+        stock_args.activation = quant::StockActivation::kMergedSitu;
+        stock_args.situ.beta = config.situ_beta;
+        stock_args.situ.linear_beta = config.situ_linear_beta;
+        stock_args.stream = arena.stream;
+        std::string stock_error;
+        if (!quant::StockExpertsRun(&arena.stock_experts, stock_args,
+                                    &stock_error)) {
+          throw std::runtime_error("inkling2: stock experts failed: " +
+                                   stock_error);
+        }
+      } else {
+        // Packed gate and up: one grouped GEMM with 2 * n_ff output rows,
+        // then the SITU halves (gate rows first, up rows after them).
+        LaunchInkling2ExpertQ8(layer.ffn_gate_up_exps.data, s.in0, s.ids,
+                               s.gate_up, n_exec,
+                               static_cast<std::uint32_t>(2 * expert_ff),
+                               static_cast<std::uint32_t>(hidden), 0,
+                               arena.stream);
+        LaunchInkling2Situ(s.gate_up, s.mid, n_exec,
+                           static_cast<std::uint32_t>(expert_ff),
+                           config.situ_beta, config.situ_linear_beta,
+                           arena.stream);
+        // The down projection's slot rows are independent inputs, so every
+        // slot reads its own activation row.
+        LaunchInkling2ExpertQ8(layer.ffn_down_exps.data, s.mid, s.ids, s.down,
+                               n_exec, static_cast<std::uint32_t>(hidden),
+                               static_cast<std::uint32_t>(expert_ff), expert_ff,
+                               arena.stream);
+      }
     }
     InkProfKern(profile);
     if (dump) {
       LaunchInkling2AccumulateSum(s.weights, s.dump, kInkling2DumpPerSlot * entry.slot + 12,
                                   n_exec, arena.stream);
-      if (expert_rc != 0) {
+      if (expert_rc != 0 && !stock_mix) {
         LaunchInkling2AccumulateSum(s.gate_up, s.dump, kInkling2DumpPerSlot * entry.slot + 13,
                                     n_exec * static_cast<std::uint32_t>(2 * expert_ff),
                                     arena.stream);
@@ -4928,8 +5055,9 @@ static void RunF1Single(QwenGpuArena& arena,
                                     arena.stream);
     }
     // The fused entry already wrote the weighted expert sum into s.ffn_out;
-    // only the grouped-Q8 fallback needs the separate weighted sum.
-    if (expert_rc != 0) {
+    // only the grouped-Q8 fallback needs the separate weighted sum. The
+    // stock helper writes the combined rows itself, so it skips this too.
+    if (expert_rc != 0 && !stock_mix) {
       LaunchInkling2MoeSum(s.down, s.weights, s.ffn_out, n_exec,
                            static_cast<std::uint32_t>(hidden), arena.stream);
     }
@@ -5325,6 +5453,9 @@ static void RunInkling2Head(QwenGpuArena& arena,
           hidden * sizeof(float), hipMemcpyDeviceToDevice, arena.stream));
     }
   }
+  if (arena.defer_output_head) {
+    return;  // the two-stage head reads s.normed after the step
+  }
   const std::uint32_t vocab =
       config.vocab_size_unpadded != 0
           ? config.vocab_size_unpadded
@@ -5518,11 +5649,13 @@ void ExecuteInkling2DecodeStep(QwenGpuArena& arena,
                                 kInkling2DumpPerSlot * config.LoopSlotCount(),
                                 static_cast<std::uint32_t>(hidden),
                                 arena.stream);
-    LaunchInkling2AccumulateSum(s.logits, s.dump,
-                                kInkling2DumpPerSlot * config.LoopSlotCount() + 1,
-                                vocab, arena.stream);
+    if (!arena.defer_output_head) {
+      LaunchInkling2AccumulateSum(
+          s.logits, s.dump, kInkling2DumpPerSlot * config.LoopSlotCount() + 1,
+          vocab, arena.stream);
+    }
   }
-  if (!compute_logits) {
+  if (!compute_logits || arena.defer_output_head) {
     InkProfEnd(profile);
     superroc_fp4_expert_split_flush();
     if (profile != nullptr) {
@@ -6084,7 +6217,8 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
           rows[0].s.dattn_partials + rr * partials_row_stride, heads,
           kv_heads, head_dim, n_cells_r, plane_rows, is_local ? 1U : 0U, pos_r,
           extent, stream, fuse ? rows[0].s.gate + rr * gate_stride : nullptr,
-          nullptr, nullptr, rows_k8, rows_v8, rows_k8s, rows_v8s);
+          nullptr, nullptr, rows_k8, rows_v8, rows_k8s, rows_v8s,
+          arena.d_inkling_s2_done);
     }
   } else {
     HIP_CHECK(hipMemsetAsync(g_ink_rows_done, 0,
@@ -7172,12 +7306,15 @@ static void Inkling2PfAddCtrl(Inkling2PfList& l,
   }
 }
 
+/// With `head_rows` the pass leaves the output head to its caller: it gets the
+/// head's input rows [rows][hidden], valid until the next pass, and
+/// `logits_out` is not written.
 static void ExecuteInkling2DecodeRowsImpl(
     QwenGpuArena& arena, const models::QwenModelWeights& weights,
     const tokenization::TokenId* tokens, QwenGpuArena* const* row_arenas,
     const std::uint32_t* row_pos, std::uint32_t rows, std::uint32_t pos0,
     float* logits_out, float* row_conv_out, float* tap_host_out_or_null,
-    float* tap_dev_out_or_null = nullptr) {
+    float* tap_dev_out_or_null = nullptr, const float** head_rows = nullptr) {
   const auto& config = weights.config;
   // Cross-session batch: when row_arenas is set, row r runs against session
   // row_arenas[r]'s own KV / conv state at position row_pos[r] (not pos0 + r).
@@ -7192,7 +7329,7 @@ static void ExecuteInkling2DecodeRowsImpl(
   if (arena.d_inkling_kv == nullptr || arena.d_inkling_conv == nullptr) {
     throw std::runtime_error("inkling2 requires the loop caches");
   }
-  if (logits_out == nullptr) {
+  if (logits_out == nullptr && head_rows == nullptr) {
     throw std::runtime_error("inkling2 decode rows needs a logits buffer");
   }
   if (multi) {
@@ -7711,6 +7848,14 @@ static void ExecuteInkling2DecodeRowsImpl(
       RunInkling2HeadProd(arena, weights, row_states[r], ctx);
     }
   }
+  if (head_rows != nullptr) {
+    *head_rows = row_states[0].s.normed;
+    ctx.tap_host_row = nullptr;
+    ctx.tap_dev_row = nullptr;
+    InkProfEnd(profile);
+    superroc_fp4_expert_split_flush();
+    return;
+  }
   // Head GEMV(s) + softcap: one kHead span over the whole dispatch (the
   // per-row head prod above opened its own kHead spans).
   InkProfOpen(profile, InkProfGroup::kHead, -1);
@@ -7774,12 +7919,13 @@ void ExecuteInkling2DecodeRows(QwenGpuArena& arena,
 
 void ExecuteInkling2DecodeRowsMulti(
     QwenGpuArena& coordinator, const models::QwenModelWeights& weights,
-    std::span<const Inkling2DecodeRow> sessions, float* logits_staging) {
+    std::span<const Inkling2DecodeRow> sessions, float* logits_staging,
+    float* taps, const float** head_rows) {
   const std::uint32_t rows = static_cast<std::uint32_t>(sessions.size());
   if (rows == 0 || rows > 8) {
     throw std::runtime_error("inkling2 decode rows multi needs 1..8 sessions");
   }
-  if (logits_staging == nullptr) {
+  if (logits_staging == nullptr && head_rows == nullptr) {
     throw std::runtime_error(
         "inkling2 decode rows multi needs a logits buffer");
   }
@@ -7802,16 +7948,27 @@ void ExecuteInkling2DecodeRowsMulti(
         "inkling2 decode rows multi: one-row coordinator mismatch");
   }
   ExecuteInkling2DecodeRowsImpl(coordinator, weights, tokens, arenas, pos, rows,
-                                0, logits_staging, nullptr, nullptr);
+                                0, logits_staging, nullptr, taps, nullptr,
+                                head_rows);
+  if (head_rows == nullptr) {
+    LandInkling2DecodeRows(coordinator, weights, sessions, logits_staging);
+  }
+}
+
+void LandInkling2DecodeRows(QwenGpuArena& coordinator,
+                            const models::QwenModelWeights& weights,
+                            std::span<const Inkling2DecodeRow> sessions,
+                            const float* logits_staging) {
   // Land each row's softcapped logits in its own session scratch and argmax
   // there, so a batched step leaves every session exactly as a serial step.
+  const std::uint32_t rows = static_cast<std::uint32_t>(sessions.size());
   const auto& config = weights.config;
   const std::uint32_t vocab =
       config.vocab_size_unpadded != 0
           ? config.vocab_size_unpadded
           : static_cast<std::uint32_t>(config.vocab_size);
   for (std::uint32_t r = 0; r < rows; ++r) {
-    models::inkling2::Scratch scratch = arenas[r]->GetInkling2Scratch();
+    models::inkling2::Scratch scratch = sessions[r].arena->GetInkling2Scratch();
     if (scratch.logits == nullptr || scratch.sampled == nullptr) {
       throw std::runtime_error(
           "inkling2 decode rows multi: session scratch is not allocated");
@@ -7891,34 +8048,79 @@ tokenization::TokenId QwenGpuExecutor::ForwardInkling2PromptChunk(    std::span<
   // state is exact at prompt_checkpoint_position_. Copy the local-slot rings
   // (K block then V block, one contiguous span) and the per-slot conv state
   // into the checkpoint buffers; full-slot rows are positional and are read
-  // live by SavePromptCheckpoint.
-  const auto capture_checkpoint = [&] {
+  // live by SavePromptCheckpoint. The step or chunk that ended there also left
+  // that row's logits, which the snapshot holds like any other's.
+  const std::size_t checkpoint_vocab = config.vocab_size_unpadded != 0
+                                           ? config.vocab_size_unpadded
+                                           : config.vocab_size;
+  std::uint32_t checkpoint_token = 0;
+  const auto copy_checkpoint_row = [&] {
+    h_prompt_checkpoint_logits_.assign(config.vocab_size,
+                                       -std::numeric_limits<float>::infinity());
+    HIP_CHECK(hipMemcpyAsync(h_prompt_checkpoint_logits_.data(),
+                             arena_.GetInkling2Scratch().logits,
+                             checkpoint_vocab * sizeof(float),
+                             hipMemcpyDeviceToHost, arena_.stream));
+    HIP_CHECK(hipMemcpyAsync(&checkpoint_token,
+                             arena_.GetInkling2Scratch().sampled,
+                             sizeof(checkpoint_token), hipMemcpyDeviceToHost,
+                             arena_.stream));
+  };
+  // `kept`: the pass went on behind the position. It has written the
+  // convolution state and copied the row already.
+  const std::uint32_t end_pos =
+      start_pos + static_cast<std::uint32_t>(prompt_tokens.size());
+  // The rings hold a prompt chunk of rows more than the window. As long as no
+  // more tokens than that follow the position, the window before it stays in
+  // them, and the save reads it there: a copy of the rings takes 20 ms.
+  const auto ring_stays = [&] {
+    return end_pos - prompt_checkpoint_position_ <=
+           models::inkling2::Inkling2PrefillChunk();
+  };
+  const auto copy_checkpoint_rings = [&] {
+    prompt_checkpoint_inkling_live_ring_ = false;
     const auto& geometry = arena_.GetInkling2KvGeometry();
-    if (d_prompt_checkpoint_inkling_ring_ != nullptr &&
-        geometry.local_plane_elements != 0) {
-      // F16 ring: skip the two F16 full planes with a byte offset, copy
-      // the K block then V block span in halves (conv stays F32 below).
-      const auto* ring_base = static_cast<const std::uint8_t*>(
-                                  static_cast<const void*>(
-                                      arena_.d_inkling_kv)) +
-                              2 * geometry.full_plane_elements *
-                                  sizeof(std::uint16_t);
-      HIP_CHECK(hipMemcpyAsync(
-          d_prompt_checkpoint_inkling_ring_.get(), ring_base,
-          geometry.local_plane_elements * 2 * sizeof(std::uint16_t),
-          hipMemcpyDeviceToDevice, arena_.stream));
+    if (d_prompt_checkpoint_inkling_ring_ == nullptr ||
+        geometry.local_plane_elements == 0) {
+      return;
     }
-    if (d_prompt_checkpoint_inkling_conv_ != nullptr) {
+    // F16 ring: skip the two F16 full planes with a byte offset, copy
+    // the K block then V block span in halves (conv stays F32 below).
+    const auto* ring_base =
+        static_cast<const std::uint8_t*>(
+            static_cast<const void*>(arena_.d_inkling_kv)) +
+        2 * geometry.full_plane_elements * sizeof(std::uint16_t);
+    HIP_CHECK(hipMemcpyAsync(
+        d_prompt_checkpoint_inkling_ring_.get(), ring_base,
+        geometry.local_plane_elements * 2 * sizeof(std::uint16_t),
+        hipMemcpyDeviceToDevice, arena_.stream));
+  };
+  // A further pass behind the position: the rows go before it writes on them.
+  if (prompt_checkpoint_position_ != 0 && prompt_checkpoint_inkling_captured_ &&
+      prompt_checkpoint_inkling_live_ring_ && !ring_stays()) {
+    copy_checkpoint_rings();
+  }
+  const auto capture_checkpoint = [&](bool kept = false) {
+    if (ring_stays()) {
+      prompt_checkpoint_inkling_live_ring_ = true;
+    } else {
+      copy_checkpoint_rings();
+    }
+    if (!kept && d_prompt_checkpoint_inkling_conv_ != nullptr) {
       HIP_CHECK(hipMemcpyAsync(
           d_prompt_checkpoint_inkling_conv_.get(), arena_.d_inkling_conv,
           static_cast<std::size_t>(config.LoopSlotCount()) *
               models::inkling2::ConvStateFloats(config) * sizeof(float),
           hipMemcpyDeviceToDevice, arena_.stream));
     }
+    if (!kept) {
+      copy_checkpoint_row();
+    }
+    HIP_CHECK(hipStreamSynchronize(arena_.stream));
+    prompt_checkpoint_frontier_ =
+        CheckedSampleToken(checkpoint_token, checkpoint_vocab);
     prompt_checkpoint_inkling_captured_ = true;
   };
-  const std::uint32_t end_pos =
-      start_pos + static_cast<std::uint32_t>(prompt_tokens.size());
   const bool checkpoint_here = prompt_checkpoint_position_ != 0 &&
                                prompt_checkpoint_position_ > start_pos &&
                                prompt_checkpoint_position_ <= end_pos;
@@ -7963,9 +8165,12 @@ tokenization::TokenId QwenGpuExecutor::ForwardInkling2PromptChunk(    std::span<
       } else if (prompt_tokens.size() == 1) {
         row = step_row;
       }
-      ExecuteInkling2DecodeStep(arena_, weights_, prompt_tokens[i], pos,
-                                compute_logits && i + 1 == prompt_tokens.size(),
-                                &vision_input_, row);
+      const bool ends_here =
+          checkpoint_here && pos + 1 == prompt_checkpoint_position_;
+      ExecuteInkling2DecodeStep(
+          arena_, weights_, prompt_tokens[i], pos,
+          ends_here || (compute_logits && i + 1 == prompt_tokens.size()),
+          &vision_input_, row);
       if (tap_count > 0 &&
           static_cast<std::uint32_t>(start_pos + i) >= tap_first_row) {
         const auto taps = CopyLastHidden();
@@ -7973,7 +8178,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardInkling2PromptChunk(    std::span<
                              i * tap_count * tap_hidden;
         std::copy(taps.begin(), taps.end(), destination);
       }
-      if (checkpoint_here && pos + 1 == prompt_checkpoint_position_) {
+      if (ends_here) {
         capture_checkpoint();
       }
     }
@@ -7981,13 +8186,18 @@ tokenization::TokenId QwenGpuExecutor::ForwardInkling2PromptChunk(    std::span<
     // Batched prompt pass in chunks of <= one prompt chunk (2048 default,
     // 4096 via SUPERROC_INK_PREFILL_CHUNK; the local rings hold window + that
     // many rows). Each chunk runs the full walk batched over n; only the last
-    // row's logits are kept. A chunk ends exactly at an armed checkpoint so
-    // the captured state is the state at that position. Image rows whose
+    // row's logits are kept. An armed checkpoint inside a chunk is kept on the
+    // way; with SUPERROC_INK_KEEP_ROW=0 the chunk ends there, and what is behind
+    // it, often five tokens, costs a pass of its own. Image rows whose
     // absolute positions fall in the chunk are passed as a pointer offset plus
     // chunk-relative slots. Placeholder token ids at those positions are
     // overwritten inside the pass.
     const std::size_t kPromptChunk = models::inkling2::Inkling2PrefillChunk();
     const std::size_t hidden = config.hidden_size;
+    static const bool kKeepRow = [] {
+      const char* e = std::getenv("SUPERROC_INK_KEEP_ROW");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
     std::vector<std::uint32_t> slots;
     for (std::size_t offset = 0; offset < prompt_tokens.size();) {
       const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(offset);
@@ -7995,9 +8205,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardInkling2PromptChunk(    std::span<
       if (chunk > kPromptChunk) {
         chunk = kPromptChunk;
       }
+      InkPromptKeep keep;
       if (checkpoint_here && pos < prompt_checkpoint_position_ &&
           pos + chunk > prompt_checkpoint_position_) {
-        chunk = prompt_checkpoint_position_ - pos;
+        if (kKeepRow && d_prompt_checkpoint_inkling_conv_ != nullptr) {
+          keep = {.rows = prompt_checkpoint_position_ - pos,
+                  .conv = static_cast<float*>(d_prompt_checkpoint_inkling_conv_.get()),
+                  .scored = copy_checkpoint_row};
+        } else {
+          chunk = prompt_checkpoint_position_ - pos;
+        }
       }
       const float* chunk_rows = nullptr;
       const std::uint32_t* chunk_slots = nullptr;
@@ -8032,9 +8249,11 @@ tokenization::TokenId QwenGpuExecutor::ForwardInkling2PromptChunk(    std::span<
       Inkling2PromptPass(arena_, weights_, prompt_tokens.data() + offset,
                          static_cast<std::uint32_t>(chunk), pos, false, nullptr,
                          chunk_rows, chunk_slots, n_img, nullptr, chunk_taps,
-                         chunk_first_row);
+                         chunk_first_row, keep.rows != 0 ? &keep : nullptr);
       offset += chunk;
-      if (checkpoint_here &&
+      if (keep.rows != 0) {
+        capture_checkpoint(true);
+      } else if (checkpoint_here &&
           start_pos + static_cast<std::uint32_t>(offset) ==
               prompt_checkpoint_position_) {
         capture_checkpoint();
@@ -8171,6 +8390,7 @@ QwenGpuExecutor::ForwardInkling2VerificationRows(
   last_verification_rows_ = rows;
   h_verification_hidden_.clear();
   h_verification_logits_.clear();
+  verification_kept_.Clear();
   replaying_ssm_state_ = false;
   arena_.DisableSsmReplayCapture();
   EnsureVerificationLogits(rows);
@@ -8183,14 +8403,25 @@ QwenGpuExecutor::ForwardInkling2VerificationRows(
       models::inkling2::ConvStateFloats(config);
   const std::size_t row_conv_floats =
       static_cast<std::size_t>(config.LoopSlotCount()) * conv_slot_floats;
-  if (d_inkling_row_conv_ == nullptr) {
+  // Sized for the rows drafting asks for; a wider pass grows them.
+  const std::size_t held_rows =
+      std::max<std::size_t>(rows, MaxVerificationRows());
+  if (inkling_verify_rows_ < held_rows) {
+    inkling_verify_rows_ = 0;
+    if (d_inkling_row_conv_ != nullptr) {
+      HIP_CHECK(hipFree(d_inkling_row_conv_));
+      d_inkling_row_conv_ = nullptr;
+    }
+    if (d_inkling_verify_logits_ != nullptr) {
+      HIP_CHECK(hipFree(d_inkling_verify_logits_));
+      d_inkling_verify_logits_ = nullptr;
+    }
     HIP_CHECK(hipMalloc(&d_inkling_row_conv_,
-                        64 * row_conv_floats * sizeof(float)));
-  }
-  if (d_inkling_verify_logits_ == nullptr) {
+                        held_rows * row_conv_floats * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_inkling_verify_logits_,
-                        64 * static_cast<std::size_t>(vocab_full) *
+                        held_rows * static_cast<std::size_t>(vocab_full) *
                             sizeof(float)));
+    inkling_verify_rows_ = held_rows;
   }
   const std::uint32_t n = static_cast<std::uint32_t>(rows);
   // The same all-rows tap capture as the prompt chunk, into the
@@ -8240,10 +8471,24 @@ QwenGpuExecutor::ForwardInkling2VerificationRows(
     }
   }
   if (n <= 8 && Inkling2UseDecodeRows()) {
+    const bool two_stage = !capture_logits && WantsTwoStageHead();
+    const float* head_rows = nullptr;
     ExecuteInkling2DecodeRowsImpl(arena_, weights_, tokens.data(), nullptr,
                                   nullptr, n, start_pos,
                                   d_inkling_verify_logits_,
-                                  d_inkling_row_conv_, row_taps, row_dev_taps);
+                                  d_inkling_row_conv_, row_taps, row_dev_taps,
+                                  two_stage ? &head_rows : nullptr);
+    if (two_stage) {
+      std::vector<tokenization::TokenId> predictions(rows);
+      const HeadPart part{this, rows};
+      if (RunTwoStageHead({&part, 1}, true, head_rows, predictions,
+                          arena_.stream)) {
+        last_hidden_offset_ = 0;
+        inkling_rows_verified_ = true;
+        return predictions;
+      }
+      two_stage_->Whole(head_rows, d_inkling_verify_logits_, arena_.stream, n);
+    }
   } else {
     Inkling2PromptPass(arena_, weights_, tokens.data(), n, start_pos,
                        true, d_inkling_verify_logits_,

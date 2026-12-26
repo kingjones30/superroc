@@ -8,10 +8,15 @@
 #include <string_view>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops.hpp"
@@ -25,6 +30,8 @@ namespace {
 using superroc::hip::QwenExecutionPolicy;
 using superroc::hip::QwenGpuArena;
 using superroc::hip::QwenKvCacheStorage;
+using superroc::hip::VerificationRows;
+using superroc::hip::VerifyHalfBytes;
 
 void Expect(bool condition, std::string_view message) {
   if (!condition) {
@@ -153,6 +160,84 @@ void TestProductionMemoryScaling() {
   }
 }
 
+// The estimate decides how much context a card can serve, so it has to name
+// the buffers a session really allocates.
+void TestEstimateNamesExpertAndLoopBuffers() {
+  constexpr std::uint32_t context = 4096;
+  auto config = ProductionQwen27BConfig();
+  const std::size_t hidden = config.hidden_size;
+  const auto dense =
+      QwenGpuArena::EstimateMemoryUsage(config, context, Fp16Policy());
+  // A dense model holds half-precision rows for its long checks, experts none.
+  const std::size_t dense_rows = VerifyHalfBytes(config);
+  config.is_moe = true;
+  config.expert_count = 256;
+  config.expert_used_count = 8;
+  config.expert_feed_forward_length = 512;
+  config.expert_shared_feed_forward_length = 2048;
+  const auto experts =
+      QwenGpuArena::EstimateMemoryUsage(config, context, Fp16Policy());
+  const std::size_t arena =
+      std::size_t{context} * (256 + 2 * 8 + 2 + 2 * hidden) * sizeof(float);
+  const std::size_t executor = (512 * 8 * (hidden + 2 * 512) + 512 * 2048 +
+                                2 * std::size_t{context} * 2048) *
+                               sizeof(float);
+  Expect(experts.temporary_scratch_bytes + dense_rows -
+                 dense.temporary_scratch_bytes ==
+             arena + executor,
+         "the estimate must count the expert buffers");
+  Expect(experts.request_state_bytes == dense.request_state_bytes,
+         "experts keep no state between steps");
+
+  // Four layers, the last two run three times: eight slots, four of them full.
+  config = ProductionQwen27BConfig();
+  config.inkling2 = true;
+  config.num_layers = 4;
+  config.loop_start = 2;
+  config.loop_end = 4;
+  config.loop_count = 3;
+  config.conv_width = 4;
+  config.swa_window = 1024;
+  config.use_rope[0] = config.use_rope[2] = 1;
+  config.use_rope[1] = config.use_rope[3] = 0;
+  const auto state = [&](std::uint32_t tokens) {
+    return QwenGpuArena::EstimateMemoryUsage(config, tokens, Fp16Policy())
+        .request_state_bytes;
+  };
+  Expect(state(16384) - state(8192) ==
+             std::size_t{4} * 8192 * config.num_key_value_heads *
+                 config.head_dim * 2 * sizeof(std::uint16_t),
+         "only the full slots of the loop grow with the context");
+
+  // What a session allocates after its first steps.
+  const auto later = [&](bool drafts, bool checkpoints) {
+    return QwenGpuArena::EstimateLaterBytes(config, 8192, Fp16Policy(), drafts,
+                                            checkpoints);
+  };
+  const std::size_t kv = std::size_t{4} * 256;
+  const std::size_t conv =
+      std::size_t{8} * (2 * kv + 2 * hidden) * 3 * sizeof(float);
+  const std::size_t rows = VerificationRows(config);
+  Expect(later(false, false) == 0, "plain decoding keeps no second state");
+  Expect(later(true, false) ==
+             (rows + 1) * conv + rows * config.vocab_size * sizeof(float),
+         "a checked draft keeps the state and the logits of each row");
+  Expect(later(true, true) > later(true, false) + conv,
+         "a checkpoint adds the local ring and the state");
+  Expect(superroc::models::inkling2::PromptWorkspaceBytes(config, 2048) ==
+             2 * superroc::models::inkling2::PromptWorkspaceBytes(config, 1024),
+         "the prompt workspace grows with the pass");
+
+  config = ProductionQwen27BConfig();
+  const std::size_t recurrent =
+      std::size_t{48} *
+      (std::size_t{config.SsmQkvSize()} * 4 * sizeof(float) +
+       std::size_t{48} * 128 * config.SsmValueSize() * sizeof(float));
+  Expect(later(false, false) == 0 && later(true, false) == recurrent &&
+             later(true, true) == 2 * recurrent,
+         "a draft and a checkpoint each keep one recurrent state");
+}
+
 void TestCanonicalMemoryAccountingAndSnapshot() {
   const auto config = superroc::models::qwen::make_small_qwen_config();
   constexpr std::uint32_t context = 32;
@@ -206,6 +291,7 @@ void TestCanonicalMemoryAccountingAndSnapshot() {
     HIP_CHECK(
         hipMemset(fp32_arena.d_kv_cache, 0, source.size() * sizeof(float)));
     HIP_CHECK(hipDeviceSynchronize());
+    fp32_arena.ClipSnapshotLineage(0);  // the rows were written over
     if (disk)
       fp32_arena.RestoreCompactSnapshot(serialized, 7);
     else
@@ -527,7 +613,7 @@ void TestOnlineAndGraphDecodeFp16Equivalence() {
   for (std::size_t index = 0; index < fp32.size(); ++index) {
     Expect(std::isfinite(fp16[index]),
            "FP16 online/graph decode produced a non-finite result");
-    max_diff = std::max(max_diff, std::abs(fp32[index] - fp16[index]));
+    max_diff = std::max(max_diff, OrInf(std::abs(fp32[index] - fp16[index])));
   }
   std::cout << "FP16 online+graph decode max FP32 diff: " << max_diff << '\n';
   Expect(max_diff < 7e-4F,
@@ -636,7 +722,7 @@ void TestSplitKDecodeFp16Equivalence() {
   for (std::size_t index = 0; index < fp32.size(); ++index) {
     Expect(std::isfinite(fp16[index]),
            "FP16 split-K decode produced a non-finite result");
-    max_diff = std::max(max_diff, std::abs(fp32[index] - fp16[index]));
+    max_diff = std::max(max_diff, OrInf(std::abs(fp32[index] - fp16[index])));
   }
   std::cout << "FP16 split-K decode max FP32 diff: " << max_diff << '\n';
   Expect(max_diff < 1.5e-3F,
@@ -661,6 +747,7 @@ void TestSplitKDecodeFp16Equivalence() {
 
 int main() {
 #if defined(ENGINE_ENABLE_HIP)
+  TestEstimateNamesExpertAndLoopBuffers();
   const int device_status = superroc::test::GateHipDevice(
       superroc::test::HipDeviceRequirement::kOptional,
       "Qwen FP16 KV storage ops test");

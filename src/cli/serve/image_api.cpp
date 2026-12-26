@@ -209,7 +209,7 @@ Parsed Multipart(const HttpRequest& request) {
       image_pixels += static_cast<std::size_t>(decoded.width) * decoded.height;
       if (image_pixels > core::kMaxImagePixels)
         throw std::invalid_argument(
-            "reference images exceed 32 megapixels combined");
+            "reference images exceed 67 megapixels combined");
     } else {
       if (name == "mask")
         throw std::invalid_argument(

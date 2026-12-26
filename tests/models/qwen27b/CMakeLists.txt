@@ -6,7 +6,7 @@ set_tests_properties(qwen27b.tools PROPERTIES LABELS "cpu;qwen27b;tools")
 function(add_qwen27b_test target source labels)
   add_executable(${target} ${CMAKE_CURRENT_SOURCE_DIR}/${source})
   target_link_libraries(${target} PRIVATE superroc_core)
-  add_test(NAME ${target} COMMAND ${target})
+  add_test(NAME ${target} COMMAND ${target} ${ARGN})
   set_tests_properties(${target} PROPERTIES LABELS "qwen27b;${labels}"
     SKIP_RETURN_CODE 77)
 endfunction()
@@ -42,10 +42,17 @@ if (ENGINE_ENABLE_HIP)
     "gpu;hip;target;external-model")
   add_qwen27b_test(verify_equals_decode_test verify_equals_decode_test.cpp
     "gpu;hip;verify;external-model")
+  # The same rows in chunks of eight, the way a pass of more than 32 runs.
+  add_test(NAME verify_equals_decode_chunks_test
+    COMMAND verify_equals_decode_test)
+  set_tests_properties(verify_equals_decode_chunks_test PROPERTIES
+    LABELS "qwen27b;gpu;hip;verify;external-model" SKIP_RETURN_CODE 77
+    ENVIRONMENT "SUPERROC_VERIFY_WAVE_ROWS=8")
   # SUPERROC_CANONICAL_CACHE=1: the prompt state is the same bits wherever
   # earlier requests cut the prompt.
   add_qwen27b_test(qwen27b_prompt_split_test prompt_split_test.cpp
     "gpu;hip;cache;external-model")
+  set_tests_properties(qwen27b_prompt_split_test PROPERTIES TIMEOUT 1200)
   add_qwen27b_test(fp4_slot_grow_test fp4_slot_grow_test.cpp
     "gpu;hip;rocm_fp4;external-model")
   # Four KAT+MTP sessions at once, three fresh servers;
@@ -72,10 +79,12 @@ if (ENGINE_ENABLE_HIP)
     "gpu;hip;dflash;dflash2;raon1;external-model")
   # Raon-1 mini's engine against its CPU reference, op by op, at the last
   # prompt position. The artifact comes from RAON1_TARGET_MODEL; without it
-  # the test is skipped.
+  # the test is skipped. The reference reads the prompt on the CPU, which takes
+  # minutes beside other work.
   add_test(NAME raon1_engine_reference_test COMMAND raon1_gpu_test)
   set_tests_properties(raon1_engine_reference_test PROPERTIES
-    LABELS "qwen27b;gpu;hip;raon1;external-model" SKIP_RETURN_CODE 77)
+    LABELS "qwen27b;gpu;hip;raon1;external-model" SKIP_RETURN_CODE 77
+    TIMEOUT 230)
   add_qwen27b_test(qwen_dflash_noncausal_attention_ops_test attention_test.cpp
     "gpu;hip;dflash;dflash2;kernels")
   target_link_libraries(qwen_dflash_noncausal_attention_ops_test PRIVATE hip::host)
@@ -92,12 +101,15 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(inference_backend_gpu_test PRIVATE qwen_serving_test_support)
   add_executable(qwen_vision_serving_test ../qwen/vision_serving_test.cpp)
   target_link_libraries(qwen_vision_serving_test PRIVATE qwen_serving_test_support)
-  add_test(NAME qwen_vision_serving_test COMMAND qwen_vision_serving_test)
+  add_test(NAME qwen_vision_serving_test COMMAND qwen_vision_serving_test
+    "$SUPERROC_FN_GGUF" "$SUPERROC_FN_MTP_GGUF"
+    ${PROJECT_SOURCE_DIR}/tests/fixtures/vision)
   set_tests_properties(qwen_vision_serving_test PROPERTIES
     LABELS "qwen27b;qwen38-flash-next;hip;gpu;vision;external-model"
     SKIP_RETURN_CODE 77)
   add_qwen27b_test(qwen_vision_prepare_test ../qwen/vision_prepare_test.cpp
-    "qwen38-flash-next;gpu;hip;vision;external-model")
+    "qwen38-flash-next;gpu;hip;vision;external-model"
+    "$SUPERROC_TEST_QWEN_MMPROJ")
   target_link_libraries(qwen_vision_prepare_test PRIVATE hip::host)
   target_link_options(qwen_vision_prepare_test PRIVATE -Wl,--wrap=hipMemcpyAsync)
   add_test(NAME inference_backend_gpu_test COMMAND inference_backend_gpu_test)

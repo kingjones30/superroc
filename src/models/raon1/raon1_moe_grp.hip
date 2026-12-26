@@ -34,6 +34,7 @@
 // Determinism: int32 WMMA dot + one k-ascending float += per 32-block per
 // output element, no atomics; the same binary reproduces the same bytes.
 
+#include "src/core/amd/wmma.hpp"
 #include "src/models/raon1/raon1_kernels.hpp"
 #include "src/models/ling3/kernels/ling3_wmma.hpp"
 
@@ -228,7 +229,7 @@ __device__ __forceinline__ int sum_i8_16(int32x4_t v) {
 
 __device__ __forceinline__ int32x4_t wmma_w64(int32x4_t a, int32x4_t b,
                                                int32x4_t c) {
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64(true, a, true, b, c, true);
+  return SR_WMMA_I8_64(true, a, true, b, c, true);
 }
 
 // ---------------------------------------------------------------------------

@@ -417,8 +417,9 @@ void mla_block_decode(const MlaShape& sh, const MlaScalars& sc,
                       const MlaInputs& in, const int* pos, int n_pos,
                       const View& out, hipStream_t stream);
 
-// Null keeps every rope angle equal to pos[t] * freq. A device table
-// of (t, h, w) per physical token selects sections [8, 12, 12].
+// Null keeps every rope angle equal to pos[t] * freq. A device table holds
+// (time, height, width) per physical token; RopePairAxis (ling3_rope_axis.hpp)
+// says which of the three turns a rotary pair.
 void mla_set_mrope(const int* device_triples_or_null);
 
 const char* mla_version();  // "ling3-mla/1.0"

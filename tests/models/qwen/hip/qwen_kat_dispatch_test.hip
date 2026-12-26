@@ -9,15 +9,6 @@
 // (type 101), which the Q8 GEMV this step runs refuses ("KAT-MTP: expert
 // matrix must be Q8_0 or Q8_K"). blk.40 is the one real KAT layer slice
 // this step executes, so the test binds it.
-#include "src/core/gguf_reader.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
-#include "src/models/qwen/forward.hpp"
-#include "src/models/qwen/hip/mtp/kat_moe_ffn.hpp"
-#include "src/models/qwen/moe/forward_moe.hpp"
-#include "src/models/qwen/moe/qwen_moe_ffn.hpp"
-#include "src/models/qwen/moe/qwen_moe_route.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
-
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -32,6 +23,18 @@
 #include <string>
 #include <vector>
 
+#include "src/core/gguf_reader.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
+#include "src/models/qwen/forward.hpp"
+#include "src/models/qwen/hip/mtp/kat_moe_ffn.hpp"
+#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen/moe/forward_moe.hpp"
+#include "src/models/qwen/moe/qwen_moe_ffn.hpp"
+#include "src/models/qwen/moe/qwen_moe_route.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 namespace {
 
 void Expect(bool ok, const std::string& msg) {
@@ -41,19 +44,20 @@ void Expect(bool ok, const std::string& msg) {
   }
 }
 
-// exists() throws or says yes for a fixture the user cannot read; open it instead.
+// exists() throws or says yes for a fixture the user cannot read; open it
+// instead.
 bool FixtureReadable(const std::string& p) {
   std::ifstream f(p, std::ios::binary);
   return f.good();
 }
 
-#define HIP_REQUIRE(expr)                                                      \
-  do {                                                                         \
-    const hipError_t err_ = (expr);                                            \
-    if (err_ != hipSuccess) {                                                  \
-      std::cerr << "FAIL hip " << hipGetErrorString(err_) << "\n";             \
-      std::exit(1);                                                            \
-    }                                                                          \
+#define HIP_REQUIRE(expr)                                          \
+  do {                                                             \
+    const hipError_t err_ = (expr);                                \
+    if (err_ != hipSuccess) {                                      \
+      std::cerr << "FAIL hip " << hipGetErrorString(err_) << "\n"; \
+      std::exit(1);                                                \
+    }                                                              \
   } while (0)
 
 struct DeviceBuf {
@@ -105,8 +109,8 @@ __global__ void RefAxpyKernel(const float* __restrict__ x, float scale,
 }
 
 __global__ void RefScaleAddKernel(const float* __restrict__ x,
-                                 const float* __restrict__ scale,
-                                 float* __restrict__ out, int n) {
+                                  const float* __restrict__ scale,
+                                  float* __restrict__ out, int n) {
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= n) {
     return;
@@ -143,8 +147,8 @@ void ReferenceMoe(const superroc::models::QwenLayerWeights& layer,
   const int hidden = static_cast<int>(config.hidden_size);
   const int ff = static_cast<int>(config.expert_feed_forward_length);
   const int ff_s = static_cast<int>(config.expert_shared_feed_forward_length);
-  Expect(LaunchQwenMoeRoute(d_x, d_router, hidden, n_expert, n_used,
-                                  d_logits, d_ids, d_w, stream) == 0,
+  Expect(LaunchQwenMoeRoute(d_x, d_router, hidden, n_expert, n_used, d_logits,
+                            d_ids, d_w, stream) == 0,
          "ref route launch");
   std::vector<int> host_ids(static_cast<std::size_t>(n_used));
   std::vector<float> host_w(static_cast<std::size_t>(n_used));
@@ -154,7 +158,8 @@ void ReferenceMoe(const superroc::models::QwenLayerWeights& layer,
   HIP_REQUIRE(hipMemcpyAsync(host_w.data(), d_w, host_w.size() * sizeof(float),
                              hipMemcpyDeviceToHost, stream));
   HIP_REQUIRE(hipStreamSynchronize(stream));
-  HIP_REQUIRE(hipMemsetAsync(d_out, 0, static_cast<std::size_t>(hidden) * sizeof(float), stream));
+  HIP_REQUIRE(hipMemsetAsync(
+      d_out, 0, static_cast<std::size_t>(hidden) * sizeof(float), stream));
   for (int slot = 0; slot < n_used; ++slot) {
     Expect(host_ids[static_cast<std::size_t>(slot)] >= 0 &&
                host_ids[static_cast<std::size_t>(slot)] < n_expert,
@@ -169,31 +174,31 @@ void ReferenceMoe(const superroc::models::QwenLayerWeights& layer,
         layer.ffn_down_exps, host_ids[static_cast<std::size_t>(slot)], hidden,
         ff);
     superroc::hip::LaunchBatchedQuantGEMMFp32(gate_w.type, gate_w.data, d_x,
-                                          d_gate, 1, ff, hidden, stream);
-    superroc::hip::LaunchBatchedQuantGEMMFp32(up_w.type, up_w.data, d_x, d_up, 1,
-                                          ff, hidden, stream);
+                                              d_gate, 1, ff, hidden, stream);
+    superroc::hip::LaunchBatchedQuantGEMMFp32(up_w.type, up_w.data, d_x, d_up,
+                                              1, ff, hidden, stream);
     RefSwiglu(d_gate, d_up, d_act, ff);
     superroc::hip::LaunchBatchedQuantGEMMFp32(down_w.type, down_w.data, d_act,
-                                          d_h, 1, hidden, ff, stream);
+                                              d_h, 1, hidden, ff, stream);
     RefAxpy(d_h, host_w[static_cast<std::size_t>(slot)], d_out, hidden);
   }
   if (!layer.ffn_up_shexp.empty()) {
     Expect(LaunchQwenMoeShexpSigmoid(d_x, d_gatevec, hidden, 1, d_sig,
-                                           stream) == 0,
+                                     stream) == 0,
            "ref sigmoid launch");
-    const auto gate_w =
-        superroc::models::KatExpertSlice(layer.ffn_gate_shexp, -1, ff_s, hidden);
+    const auto gate_w = superroc::models::KatExpertSlice(layer.ffn_gate_shexp,
+                                                         -1, ff_s, hidden);
     const auto up_w =
         superroc::models::KatExpertSlice(layer.ffn_up_shexp, -1, ff_s, hidden);
-    const auto down_w =
-        superroc::models::KatExpertSlice(layer.ffn_down_shexp, -1, hidden, ff_s);
+    const auto down_w = superroc::models::KatExpertSlice(layer.ffn_down_shexp,
+                                                         -1, hidden, ff_s);
     superroc::hip::LaunchBatchedQuantGEMMFp32(gate_w.type, gate_w.data, d_x,
-                                          d_gate, 1, ff_s, hidden, stream);
-    superroc::hip::LaunchBatchedQuantGEMMFp32(up_w.type, up_w.data, d_x, d_up, 1,
-                                          ff_s, hidden, stream);
+                                              d_gate, 1, ff_s, hidden, stream);
+    superroc::hip::LaunchBatchedQuantGEMMFp32(up_w.type, up_w.data, d_x, d_up,
+                                              1, ff_s, hidden, stream);
     RefSwiglu(d_gate, d_up, d_act, ff_s);
     superroc::hip::LaunchBatchedQuantGEMMFp32(down_w.type, down_w.data, d_act,
-                                          d_h, 1, hidden, ff_s, stream);
+                                              d_h, 1, hidden, ff_s, stream);
     RefScaleAdd(d_h, d_sig, d_out, hidden);
   }
   HIP_REQUIRE(hipStreamSynchronize(stream));
@@ -204,10 +209,9 @@ void ReferenceMoe(const superroc::models::QwenLayerWeights& layer,
 int main() {
   const char* path_env = std::getenv("KAT_GGUF");
   const std::string path =
-      path_env != nullptr
-          ? path_env
-          : "/path/to/models/swap/kat-coder/"
-            "KAT-Coder-V2.5-Dev-Q4_0_ROCMFP4_STRIX-MTP.gguf";
+      path_env != nullptr ? path_env
+                          : "/path/to/models/swap/kat-coder/"
+                            "KAT-Coder-V2.5-Dev-Q4_0_ROCMFP4_STRIX-MTP.gguf";
   if (!FixtureReadable(path)) {
     std::cout << "SKIP: KAT GGUF not found: " << path << " (set KAT_GGUF)\n";
     return 77;
@@ -215,7 +219,8 @@ int main() {
   std::string error;
   auto reader = superroc::core::GgufReader::OpenFile(path, &error);
   Expect(reader != nullptr, "open: " + error);
-  auto weights = superroc::models::QwenModelWeights::LoadFromGguf(*reader, &error);
+  auto weights =
+      superroc::models::QwenModelWeights::LoadFromGguf(*reader, &error);
   Expect(weights.has_value(), "bind: " + error);
   const auto& cfg = weights->config;
   Expect(weights->mtp.has_value(), "mtp block bound");
@@ -235,8 +240,8 @@ int main() {
              layer.ffn_down_exps.type == superroc::core::GgmlType::kQ8_0,
          "mtp experts q8");
   Expect(!layer.ffn_up_shexp.empty(), "mtp shexp bound");
-  std::cout << "KAT_DISPATCH shape hidden=" << hidden << " experts="
-            << n_expert << " topk=" << n_used << " ff=" << ff << "\n";
+  std::cout << "KAT_DISPATCH shape hidden=" << hidden << " experts=" << n_expert
+            << " topk=" << n_used << " ff=" << ff << "\n";
 
   const std::size_t rb_k = superroc::quant::QuantizedRowBytes(
       layer.ffn_gate_exps.type, static_cast<std::size_t>(hidden));
@@ -274,10 +279,10 @@ int main() {
                         hipMemcpyHostToDevice));
   DeviceBuf d_router(static_cast<std::size_t>(n_expert) * hidden *
                      sizeof(float));
-  HIP_REQUIRE(hipMemcpy(d_router.p, layer.ffn_gate_inp.data,
-                        static_cast<std::size_t>(n_expert) * hidden *
-                            sizeof(float),
-                        hipMemcpyHostToDevice));
+  HIP_REQUIRE(
+      hipMemcpy(d_router.p, layer.ffn_gate_inp.data,
+                static_cast<std::size_t>(n_expert) * hidden * sizeof(float),
+                hipMemcpyHostToDevice));
   DeviceBuf d_gatevec(static_cast<std::size_t>(hidden) * sizeof(float));
   HIP_REQUIRE(hipMemcpy(d_gatevec.p, layer.ffn_gate_inp_shexp.data,
                         static_cast<std::size_t>(hidden) * sizeof(float),
@@ -299,10 +304,12 @@ int main() {
   DeviceBuf d_ids(static_cast<std::size_t>(n_used) * sizeof(int));
   DeviceBuf d_w(static_cast<std::size_t>(n_used) * sizeof(float));
   DeviceBuf d_sig(sizeof(float));
-  DeviceBuf d_sgate(static_cast<std::size_t>(ff) * sizeof(float));
-  DeviceBuf d_sup(static_cast<std::size_t>(ff) * sizeof(float));
-  DeviceBuf d_sact(static_cast<std::size_t>(ff) * sizeof(float));
-  DeviceBuf d_sh(static_cast<std::size_t>(hidden) * sizeof(float));
+  // One row per routed slot: the forward runs every slot in one launch.
+  const std::size_t slot_rows = static_cast<std::size_t>(n_used);
+  DeviceBuf d_sgate(slot_rows * ff * sizeof(float));
+  DeviceBuf d_sup(slot_rows * ff * sizeof(float));
+  DeviceBuf d_sact(slot_rows * ff * sizeof(float));
+  DeviceBuf d_sh(slot_rows * hidden * sizeof(float));
   DeviceBuf d_ref(static_cast<std::size_t>(hidden) * sizeof(float));
   DeviceBuf d_new(static_cast<std::size_t>(hidden) * sizeof(float));
 
@@ -330,8 +337,8 @@ int main() {
                  d_sh.f32(), nullptr);
     HIP_REQUIRE(hipMemcpy(ref.data(), d_ref.p, ref.size() * sizeof(float),
                           hipMemcpyDeviceToHost));
-    superroc::hip::LaunchKatMtpMoeFfn(layer, cfg, d_x.f32(), d_new.f32(), scratch,
-                                  nullptr);
+    superroc::hip::LaunchKatMtpMoeFfn(layer, cfg, d_x.f32(), d_new.f32(),
+                                      scratch, nullptr);
     HIP_REQUIRE(hipDeviceSynchronize());
     HIP_REQUIRE(hipMemcpy(got.data(), d_new.p, got.size() * sizeof(float),
                           hipMemcpyDeviceToHost));
@@ -340,7 +347,7 @@ int main() {
     float max_abs = 0.0F;
     if (!same) {
       for (std::size_t i = 0; i < ref.size(); ++i) {
-        max_abs = std::max(max_abs, std::fabs(ref[i] - got[i]));
+        max_abs = std::max(max_abs, OrInf(std::fabs(ref[i] - got[i])));
       }
     }
     std::cout << "KAT_DISPATCH vec=" << v

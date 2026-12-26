@@ -28,29 +28,13 @@ constexpr std::size_t kReadBatch = 8;
 constexpr std::size_t kBatchJobs = 1024;
 constexpr std::size_t kCacheBytes = 128 * 1024 * 1024;
 // A resident table (Model::PlaceNgramTable, SUPERROC_FN_PLE_RESIDENT) is read
-// in large direct reads, several at a time, so loading it adds no page cache.
+// in large reads, several at a time.
 constexpr std::size_t kResidentChunk = 64 * 1024 * 1024;
-constexpr std::size_t kResidentThreads = 8;
+constexpr std::size_t kResidentThreads = 16;
 
 }  // namespace
 
-std::uint64_t NgramMemAvailableBytes() {
-  std::FILE* f = std::fopen("/proc/meminfo", "r");
-  if (f == nullptr) {
-    return 0;
-  }
-  char line[256];
-  unsigned long long kib = 0;
-  while (std::fgets(line, sizeof(line), f) != nullptr) {
-    if (std::sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
-      break;
-    }
-  }
-  std::fclose(f);
-  return static_cast<std::uint64_t>(kib) * 1024;
-}
-
-bool NgramTable::MakeResident(std::string* error_msg) {
+bool NgramTable::MakeResident(std::string* error_msg, bool keep_file_cached) {
   if (resident_ != nullptr) {
     return true;
   }
@@ -61,7 +45,7 @@ bool NgramTable::MakeResident(std::string* error_msg) {
     }
     return false;
   }
-  return LoadResident(error_msg);
+  return LoadResident(error_msg, keep_file_cached);
 }
 
 namespace {
@@ -148,7 +132,7 @@ NgramTable::~NgramTable() {
   }
 }
 
-bool NgramTable::LoadResident(std::string* error_msg) {
+bool NgramTable::LoadResident(std::string* error_msg, bool keep_file_cached) {
   const auto t0 = std::chrono::steady_clock::now();
   const std::uint64_t first = base_offset_;
   const std::uint64_t last = base_offset_ + rows_ * row_bytes_;
@@ -166,6 +150,12 @@ bool NgramTable::LoadResident(std::string* error_msg) {
   }
   (void)::madvise(map, bytes, MADV_HUGEPAGE);
   auto* dst = static_cast<std::uint8_t*>(map);
+  // The gathers read past the page cache. This read may fill it, so that the
+  // next start takes the table from memory.
+  const auto path = "/proc/self/fd/" + std::to_string(fd_);
+  const int cached =
+      keep_file_cached ? ::open(path.c_str(), O_RDONLY | O_CLOEXEC) : -1;
+  const int source = cached >= 0 ? cached : fd_;
   std::atomic<std::size_t> next{0};
   std::atomic<bool> ok{true};
   const auto reader = [&] {
@@ -177,7 +167,7 @@ bool NgramTable::LoadResident(std::string* error_msg) {
       const std::size_t want = std::min(kResidentChunk, bytes - at);
       std::size_t got = 0;
       while (got < want) {
-        const ssize_t n = ::pread(fd_, dst + at + got, want - got,
+        const ssize_t n = ::pread(source, dst + at + got, want - got,
                                   static_cast<off_t>(begin + at + got));
         if (n < 0 && errno == EINTR) {
           continue;
@@ -200,6 +190,9 @@ bool NgramTable::LoadResident(std::string* error_msg) {
   }
   for (auto& th : threads) {
     th.join();
+  }
+  if (cached >= 0) {
+    ::close(cached);
   }
   if (!ok.load()) {
     ::munmap(map, bytes);

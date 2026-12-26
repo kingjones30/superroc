@@ -20,6 +20,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "src/core/rocm_fp4/fp4_steps.hpp"
+
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
 #define SUPERROC_FP4_HD __host__ __device__
 #elif defined(__HIPCC__) || defined(__CUDACC__)
@@ -38,6 +40,10 @@ enum {
   // attach() and every entry that resolves a set.
   SUPERROC_FP4_ERR_BUSY = 4
 };
+
+// The id of an expert slot that stays empty: its weight is zero and the grouped
+// expert kernels read no weights for it.
+enum { SUPERROC_FP4_NO_EXPERT = -2 };
 
 enum {
   SUPERROC_FP4_F32 = 0,
@@ -127,14 +133,16 @@ SUPERROC_FP4_HD inline float superroc_fp4_ue4m3_half(uint8_t e) {
   int exp = (e >> 3) & 0xF;
   int man = e & 0x7;
   if (exp == 0) {
-    return (float)man * (1.0f / 1024.0f);
+    return (float)man * SUPERROC_FP4_STEPS.low;
   }
-  uint32_t bits = ((uint32_t)exp + 119u) << 23 | ((uint32_t)man << 20);
+  uint32_t bits = ((uint32_t)exp + SUPERROC_FP4_STEPS.float_exponent) << 23 |
+                  ((uint32_t)man << 20);
   return superroc_fp4_u32_as_f32(bits);
 }
 
 // Only for a single unsigned E4M3 scale shared by both 16-value dots.
-// abs(a+b) <= 40960, times a four-bit significand fits FP32 exactly.
+// abs(a+b) <= 81920 (32 codes of up to 20 times 128, 17 bits), times a
+// four-bit significand fits FP32 exactly.
 // At scale +0 the original sum is -0 iff both inputs are negative.
 // Their bitwise AND keeps that sign even for unequal opposite signs.
 SUPERROC_FP4_HD inline float superroc_fp4_scaled35(float scale, int a, int b) {
@@ -142,13 +150,10 @@ SUPERROC_FP4_HD inline float superroc_fp4_scaled35(float scale, int a, int b) {
   return scale * static_cast<float>(dot);
 }
 
-// Fork rocmfp4_decode: mag = m<=4 ? m : 2m-4, sign bit 3.
+// The step of a nibble, sign in bit 3 (fp4_steps.hpp).
 // Equivalent to S2 mmf16dq_rocmfp4_value for m in 0..7, except code 8 is +0.
 SUPERROC_FP4_HD inline int superroc_fp4_rocmfp4_code(uint32_t q) {
-  q &= 0x0fu;
-  uint32_t mag3 = q & 7u;
-  int mag = mag3 <= 4u ? (int)mag3 : (int)(2u * mag3 - 4u);
-  return (q & 8u) ? -mag : mag;
+  return ::superroc::core::Fp4StepOf(SUPERROC_FP4_STEPS, q);
 }
 
 SUPERROC_FP4_HD inline int superroc_fp4_blck_size(int qtype) {

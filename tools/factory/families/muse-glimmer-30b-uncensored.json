@@ -1,0 +1,56 @@
+{
+  "schema": "superroc-family/1",
+  "name": "muse-glimmer-30b-uncensored",
+  "arch": "muse-glimmer",
+  "match": {
+    "arch": "muse-glimmer",
+    "hparams": {
+      "block_count": 52,
+      "embedding_length": 6656,
+      "feed_forward_length": 19968,
+      "head_count": 32
+    }
+  },
+  "types": "muse-glimmer-30b-uncensored.types.tsv",
+  "reference": {
+    "repo": "kingjones777/Muse-Glimmer-30B-Uncensored-ROCmFP4-GGUF",
+    "rev": "da47b44b21d44a4bbd109e7953daec46eea9e0ab",
+    "file": "muse-glimmer-30B-Uncensored-ROCmFP4-FAST.gguf",
+    "sha256": "5aa86f3725eaa4aaa0144ce368a5d799f7f8885f43f5dc3193c49b2805ef52e4",
+    "tensors": 731,
+    "size": 14815845408
+  },
+  "source": {
+    "repo": null,
+    "file_type": null,
+    "file": null
+  },
+  "imatrix": {
+    "policy": "none",
+    "repo": null,
+    "rev": null,
+    "file": null,
+    "sha256": null
+  },
+  "mtp": {
+    "policy": "none"
+  },
+  "drafter": {
+    "ship": false
+  },
+  "mmproj": {
+    "ship": true,
+    "repo": "kingjones777/Muse-Glimmer-30B-Uncensored-ROCmFP4-GGUF",
+    "file": "mmproj-kquant.gguf",
+    "rev": "da47b44b21d44a4bbd109e7953daec46eea9e0ab",
+    "sha256": "f48b452316f9b213758e8659444029b961a24a07f99a1abb2a9f88b06f7c00c6",
+    "size": 1400328928
+  },
+  "file_pattern": "{title}-ROCmFP4-FAST.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "skeleton from family-from"
+}

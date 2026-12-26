@@ -14,18 +14,34 @@ Modes:
   check-kernel-resources.py BINARY --baseline FILE
       Compare each kernel with the allowance in FILE. The default allowance is
       0 bytes. Exit status 1 if a kernel uses more scratch than its allowance.
-  check-kernel-resources.py BINARY --write-baseline FILE
-      Write FILE with an allowance for each kernel that uses scratch now.
+  check-kernel-resources.py BINARY --write-baseline FILE --note REASON [--only NAME]
+      Write FILE with an allowance for each kernel that uses scratch now. If
+      FILE exists, a kernel that does not need more than before keeps its
+      reason. A new or larger allowance gets REASON, and there must be one.
+      With --only, only the kernels with NAME in their name change.
+      With --also OTHER_BINARY, each allowance is the larger one of the two
+      builds. Use it for a second compiler: a second run would lower the
+      allowances of the first.
   check-kernel-resources.py BINARY --report [FILTER]
       List the kernels that use scratch.
   check-kernel-resources.py BINARY --compare BASE_BINARY
       Compare two builds, for example two compilers. List each kernel that
       has more scratch, more spilled VGPRs or less VGPR occupancy than in
+      BASE_BINARY, and each kernel that uses scratch and is not in
       BASE_BINARY. Exit status 1 if the scratch of a kernel increases.
+      With --baseline FILE: exit status 1 if a kernel uses scratch that
+      neither BASE_BINARY nor FILE allows, or has fewer waves on a compute
+      unit than in BASE_BINARY. "fewer_waves" in FILE names the kernels that
+      may, each with its waves and a comment.
+      A kernel that is only in BASE_BINARY is listed as GONE: it was removed,
+      or it is no longer built.
 
 The allowances use the mangled kernel names. The Itanium ABI keeps these names
 the same across compilers. The tool removes the version from the rocPRIM
 inline namespace, so a baseline stays valid after a ROCm update.
+A template that got more parameters or arguments has a new name. The tool then
+finds the kernel again by its name and its template arguments without the
+trailing zeros, when exactly one kernel on each side fits.
 
 Compressed offload bundles (CCOB) need Python zstd or zlib. If they are not
 available, the tool uses clang-offload-bundler (--bundler, the HIP toolchain,
@@ -235,6 +251,25 @@ def key(mangled: str) -> str:
     return name
 
 
+def stem(name: str) -> str | None:
+    """The kernel's name and template arguments, without the trailing arguments that are 0 or false and
+    without the function's parameters: what stays when a template gets one more switch that is off."""
+    m = None if "ROCPRIM" in name else re.match(r"_ZN.*?I.*?E(?=EEv)|_Z[^N].*?I.*?E(?=Ev)", name)
+    return re.sub(r"(?:L[a-z]0E)+$", "", m.group()) if m else None
+
+
+def renamed(old, new) -> dict[str, str]:
+    """New name -> old name for the kernels that only changed their list of parameters."""
+    def by_stem(names):
+        found: dict[str, list[str]] = {}
+        for n in names:
+            if (s := stem(n)) is not None:
+                found.setdefault(s, []).append(n)
+        return found
+    before, after = by_stem(set(old) - set(new)), by_stem(set(new) - set(old))
+    return {names[0]: before[s][0] for s, names in after.items() if len(names) == 1 and len(before.get(s, ())) == 1}
+
+
 def binary_kernels(path: str, bundler: str | None) -> dict[str, dict]:
     data = Path(path).read_bytes()
     sections = elf_sections(data)
@@ -296,12 +331,40 @@ def waves(vgpr: int) -> int:
     return min(16, 1536 // granule)
 
 
-def compare(base: dict, cand: dict) -> int:
+def limits(baseline: dict, kernels=()):
+    """Return the function that gives the allowance in bytes of a kernel."""
+    default = int(baseline.get("default_max_scratch", 0))
+    allow = baseline.get("allow", {})
+    was: dict[str, int] = {}  # Several old names of one kernel: the largest allowance.
+    for n, entry in allow.items():
+        # A listed kernel that still exists keeps its allowance for itself.
+        if n not in kernels and (s := stem(n)) is not None:
+            was[s] = max(was.get(s, 0), int(entry["max_scratch"]))
+    now: dict[str, int] = {}
+    for n in kernels:
+        if n not in allow and (s := stem(n)) is not None:
+            now[s] = now.get(s, 0) + 1
+
+    def limit(name: str) -> int:
+        if name in allow:
+            return int(allow[name].get("max_scratch", default))
+        s = stem(name)
+        return was[s] if s in was and now.get(s, 1) == 1 else default
+    return limit
+
+
+def compare(base: dict, cand: dict, baseline: dict | None = None) -> int:
+    base = dict(base)
+    for n, before in renamed(base, cand).items():
+        base[n] = base.pop(before)
     rows, counts = [], {"worse": 0, "better": 0, "same": 0, "one side only": 0}
+    new = []
     for n in sorted(set(base) | set(cand)):
         b, c = base.get(n), cand.get(n)
         if not b or not c:
             counts["one side only"] += 1
+            if c and c["scratch"]:
+                new.append(n)
             continue
         worse = (c["scratch"] > b["scratch"] or c["vgpr_spill"] > b["vgpr_spill"]
                  or waves(c["vgpr"]) < waves(b["vgpr"]))
@@ -310,15 +373,59 @@ def compare(base: dict, cand: dict) -> int:
         counts["worse" if worse else "better" if better else "same"] += 1
         if worse:
             rows.append((n, b, c))
-    dm = demangle([n for n, _, _ in rows])
+    gone = [n for n in base if n not in cand]
+    dm = demangle([n for n, _, _ in rows] + new + gone)
     grew = 0
     for n, b, c in sorted(rows, key=lambda r: -(r[2]["scratch"] - r[1]["scratch"])):
         grew += c["scratch"] > b["scratch"]
         print(f"{b['vgpr']:3d} vgpr {b['vgpr_spill']:4d} spill {b['scratch']:4d} B {waves(b['vgpr']):2d}w"
               f"  ->  {c['vgpr']:3d} vgpr {c['vgpr_spill']:4d} spill {c['scratch']:4d} B {waves(c['vgpr']):2d}w"
               f"  {dm[n]}")
-    print(", ".join(f"{v} {k}" for k, v in counts.items()) + f"; scratch increased in {grew}")
-    return 1 if grew else 0
+    for n in sorted(new, key=lambda n: -cand[n]["scratch"]):
+        c = cand[n]
+        print(f"new kernel with scratch: {c['scratch']} B, {c['vgpr']} vgpr, {c['vgpr_spill']} spill  {dm[n]}")
+    for name in sorted(dm[n] for n in gone):
+        print(f"GONE only in the base binary: {name}")
+    print(", ".join(f"{v} {k}" for k, v in counts.items())
+          + f"; scratch increased in {grew}, {len(new)} new kernels use scratch, {len(gone)} kernels are gone")
+    if baseline is None:
+        return 1 if grew else 0
+    limit = limits(baseline, cand)
+    bad = [n for n in [n for n, _, _ in rows] + new
+           if cand[n]["scratch"] > max(limit(n), base.get(n, {}).get("scratch", 0))]
+    for n in sorted(bad, key=lambda n: -cand[n]["scratch"]):
+        print(f"FAIL {cand[n]['scratch']} B scratch, more than the base binary and the baseline allow: {dm[n]}")
+    allowed = baseline.get("fewer_waves", {})
+    thin = [(n, waves(b["vgpr"]), waves(c["vgpr"])) for n, b, c in rows
+            if waves(c["vgpr"]) < min(waves(b["vgpr"]), allowed.get(n, {}).get("waves", 99))]
+    for n, before, now in sorted(thin):
+        print(f"FAIL {now} waves on a compute unit, {before} in the base binary: {dm[n]}")
+    return 1 if bad or thin else 0
+
+
+def updated_baseline(old: dict, using: dict, note: str, only: str) -> tuple[dict, list[str]]:
+    """Return the new baseline and the kernels that need a reason but got none."""
+    limit, before = limits(old, using), old.get("allow", {})
+    moved = renamed(before, using)
+    # Old entries keep their place, new ones follow. This keeps the diff small.
+    names = demangle([*before, *sorted(set(using) - set(before))])
+    if not any(only in name for name in names.values()):
+        raise SystemExit(f"--only: no kernel with scratch or an allowance has {only!r} in its name")
+    allow, unexplained = {}, []
+    for n in names:
+        entry = before.get(n) or before.get(moved.get(n, ""))  # The reason stays with a renamed kernel.
+        if only in names[n]:
+            if n not in using:
+                continue  # The kernel does not use scratch now, or does not exist.
+            entry = dict(entry or {}, max_scratch=using[n]["scratch"])
+            if using[n]["scratch"] > limit(n):
+                entry = {"max_scratch": using[n]["scratch"], "comment": note}
+                if not note:
+                    unexplained.append(names[n])
+        if entry is not None:
+            allow[n] = entry
+    return dict(old, schema="superroc.kernel-resources.v1",
+                default_max_scratch=int(old.get("default_max_scratch", 0)), allow=allow), unexplained
 
 
 def main() -> int:
@@ -328,7 +435,10 @@ def main() -> int:
     ap.add_argument("--write-baseline", help="write a JSON file that allows the current scratch of each kernel")
     ap.add_argument("--report", nargs="?", const="", help="list the kernels that use scratch (optional name filter)")
     ap.add_argument("--bundler", default=None, help="path of clang-offload-bundler, for compressed bundles")
-    ap.add_argument("--note", default="", help="text that --write-baseline records in the file")
+    ap.add_argument("--note", default="", help="reason that --write-baseline records for each new or larger allowance")
+    ap.add_argument("--only", default="", help="--write-baseline changes only the kernels with this text in their name")
+    ap.add_argument("--also", action="append", default=[], metavar="OTHER_BINARY",
+                    help="--write-baseline allows what this build needs too, for example of another compiler")
     ap.add_argument("--compare", metavar="BASE_BINARY", help="list the kernels that are worse than in BASE_BINARY")
     args = ap.parse_args()
 
@@ -337,14 +447,24 @@ def main() -> int:
     using = {n: k for n, k in kernels.items() if k["scratch"] > 0}
 
     if args.compare:
-        return compare(binary_kernels(args.compare, bundler), kernels)
+        return compare(binary_kernels(args.compare, bundler), kernels,
+                       json.loads(Path(args.baseline).read_text()) if args.baseline else None)
 
     if args.write_baseline:
-        allow = {n: {"max_scratch": k["scratch"]} for n, k in sorted(using.items())}
-        Path(args.write_baseline).write_text(json.dumps(
-            {"schema": "superroc.kernel-resources.v1", "note": args.note,
-             "default_max_scratch": 0, "allow": allow}, indent=1) + "\n")
-        print(f"wrote {len(allow)} allowances ({len(kernels)} kernels) to {args.write_baseline}")
+        for other in args.also:
+            for n, k in binary_kernels(other, bundler).items():
+                if k["scratch"] > using.get(n, {"scratch": 0})["scratch"]:
+                    using[n] = k
+        path = Path(args.write_baseline)
+        baseline, unexplained = updated_baseline(
+            json.loads(path.read_text()) if path.is_file() else {}, using, args.note, args.only)
+        if unexplained:
+            print("\n".join(unexplained))
+            print(f"{len(unexplained)} new or larger allowances need a reason: give --note, "
+                  "and --only to give each group of kernels its own. Nothing was written.")
+            return 1
+        path.write_text(json.dumps(baseline, indent=1) + "\n")
+        print(f"wrote {len(baseline['allow'])} allowances ({len(kernels)} kernels) to {path}")
         return 0
 
     if args.report is not None:
@@ -358,11 +478,10 @@ def main() -> int:
     if not args.baseline:
         ap.error("one of --baseline, --write-baseline or --report is required")
     budget = json.loads(Path(args.baseline).read_text())
-    default = int(budget.get("default_max_scratch", 0))
-    allow = budget.get("allow", {})
-    bad = [(n, k["scratch"], int(allow.get(n, {}).get("max_scratch", default)))
-           for n, k in kernels.items() if k["scratch"] > int(allow.get(n, {}).get("max_scratch", default))]
-    stale = sorted(set(allow) - set(kernels))
+    limit = limits(budget, kernels)
+    bad = [(n, k["scratch"], limit(n)) for n, k in kernels.items() if k["scratch"] > limit(n)]
+    alive = {stem(n) for n in kernels} - {None}
+    stale = sorted(n for n in set(budget.get("allow", {})) - set(kernels) if stem(n) not in alive)
     dm = demangle([n for n, _, _ in bad] + stale)
     for n, have, limit in sorted(bad, key=lambda t: -t[1]):
         k = kernels[n]

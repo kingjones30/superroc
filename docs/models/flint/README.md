@@ -89,10 +89,19 @@ kernel and its wide value reads (`SUPERROC_FLINT_ATTN_SWAWIN`, `SUPERROC_FLINT_S
 the other attention layers (`SUPERROC_FLINT_ATTN_WIDE`), launch merges in the one-token step (`SUPERROC_FLINT_QKV_ONE`,
 `SUPERROC_FLINT_OPROJ_NORM`, `SUPERROC_FLINT_FFN_HEAD`, `SUPERROC_FLINT_FFN_TAIL`, `SUPERROC_FLINT_MOE_FOLD`,
 `SUPERROC_FLINT_FUSE_QKROPE`, `SUPERROC_FLINT_FUSE_QUANT`, `SUPERROC_FLINT_FUSE_RESADD`, `SUPERROC_FLINT_FUSE_ROUTER`),
+the same merges for the check of drafted words (`SUPERROC_FLINT_ROWS_FUSED`, two to four rows), heads that are
+finished inside the projections' launch (`SUPERROC_FLINT_QKV_HEADS`),
+the output head in two stages, where a two-bit copy finds the top tokens and only those are computed with the real head
+(`SUPERROC_QWEN_SPLIT_HEAD`),
 the fastest bit-identical tile for each dense prompt GEMM shape (`SUPERROC_FLINT_DENSE_TILE`), the prompt-pass side stream
-for the key/value projections (`SUPERROC_FLINT_SIDE=attn`, which acts only together with the tuned
-`SUPERROC_FLINT_F16_DENSE`) and window-compact cache snapshots (`SUPERROC_SNAPSHOT_SWA_COMPACT`). Set one to `0` to turn it
-off.
+for the key/value projections (`SUPERROC_FLINT_SIDE=attn`), half-width activations that go from kernel to kernel without a
+full-width copy (`SUPERROC_FLINT_TRAFFIC`), the small steps of a prompt pass merged into their neighbours
+(`SUPERROC_FLINT_PF_FUSE`) and window-compact cache snapshots (`SUPERROC_SNAPSHOT_SWA_COMPACT`). The side stream and the two
+prompt switches act only together with the tuned `SUPERROC_FLINT_F16_DENSE`. Set one to `0` to turn it off.
+
+`attn` is the only side stream there is: the former values `1` and `moe` of `SUPERROC_FLINT_SIDE` ran library matrix
+products on two queues at once, which could change results from run to run. They are refused with a line in the log; `1`
+runs as `attn` and `moe` as `0`.
 
 `--recipe tuned` adds the F16 prompt route for dense projections and routed experts (`SUPERROC_FLINT_F16_DENSE`,
 `SUPERROC_MOE_F16_EXPERTS`, `SUPERROC_MOE_F16_SHIFT=4`), prompt-pass router logits from the half copy of the gate weights
@@ -112,7 +121,8 @@ been measured on these files. An F16 routed-expert call that overflows runs agai
 - Up to release 0.22.6 the first serving of a prompt longer than 2,048 tokens could give a different reply than later
   servings of the same prompt: the first serving cut the prompt pass at checkpoint rows (multiples of 2,048 tokens), a
   repeat that found the checkpoints stored did not, and the two round differently (token scores differ by about 1e-4);
-  both replies are valid. Release 0.22.7 and later cut a repeat at the same rows as its first serving. On 0.22.6 and earlier,
+  both replies are valid. Release 0.22.7 and later cut a repeat at the same rows as its first serving, and from this
+  release on neither is cut: whole passes read a prompt, and it is saved afterwards. On 0.22.6 and earlier,
   `SUPERROC_CACHE_GRID_CHECKPOINTS=0` gives the same reply on every serving, without the mid-prompt checkpoints.
 - Earlier opt-in measurements, now part of the default switches: the four decode fusions raised decode from 69.1 to 72.6
   tok/s and `SUPERROC_FLINT_ATTN_SWAWIN=1` from 72.9 to 74.1 tok/s after a 1.5K-token prompt, outputs byte-identical.

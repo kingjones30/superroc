@@ -58,9 +58,34 @@ inline constexpr std::size_t kMoeDownExpertBytes =
     kMoeLatent * (kMoeExpertHidden / 32) * sizeof(MoeMxfp4Block);
 
 /// ids[t][slot] (10 indices into 512 experts) and weights[t][slot].
+/// floor: slots holding less than this share of their token's routing weight
+/// get weight 0; with leave_out their id is -2 (no expert) instead of the
+/// real id. No renormalising of the others. Unset or 0 keeps every byte as
+/// today.
 bool MoeRouter(const float* sc, const float* gate_inp, const float* bias,
                std::int32_t* ids, float* weights, std::uint32_t tokens,
-               hipStream_t stream);
+               hipStream_t stream, float floor = 0.0f, bool leave_out = false);
+
+/// The router floor clamp every launcher applies: with ten slots the largest
+/// share is at least a tenth, so a floor above 0.1 could drop the largest
+/// slot, and a negative floor drops nothing.
+inline float MoeClampFloor(float floor) {
+  if (floor < 0.0f) {
+    return 0.0f;
+  }
+  if (floor > 0.1f) {
+    return 0.1f;
+  }
+  return floor;
+}
+
+/// Kept test for one router slot, against limit = floor * token sum. The
+/// clamp above keeps the largest probability slot passing: its share is at
+/// least a tenth, whichever slot holds it, so no caller keeps a slot by its
+/// position.
+inline __host__ __device__ bool MoeFloorKept(float prob, float limit) {
+  return !(prob < limit);
+}
 
 /// z[t][768], the router ids/weights, the stacked MXFP4 experts, and
 /// routed_norm[768]; out[t][768] = rmsnorm(sum_e w_e * expert_e(z)) *

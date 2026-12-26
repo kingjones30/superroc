@@ -2,6 +2,7 @@
 // or 4096 via SUPERROC_INK_PREFILL_CHUNK) through the same slot walk as the
 // decode step, every op batched over n.
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include "src/models/inkling2/hip/inkling2_prefill.hpp"
 
 #include <hip/hip_fp16.h>
@@ -1698,6 +1699,58 @@ __global__ void PrefillConvStateKernel(const float* x, float* state,
   }
 }
 
+// The history as it stands after the first `rows` tokens of the chunk, for a
+// prompt pass that keeps the state of one row on its way. It reads the inputs of
+// the chunk and the old state: launched between the convolution and
+// PrefillConvStateKernel, whose rule it follows.
+__global__ void PrefillConvKeepKernel(const float* x, const float* state,
+                                      float* kept, std::uint32_t seg_offset,
+                                      std::uint32_t channels,
+                                      std::uint32_t width, std::uint32_t rows) {
+  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels) {
+    return;
+  }
+  const std::uint32_t depth = width - 1;
+  const std::size_t at = (static_cast<std::size_t>(seg_offset) + c) * depth;
+  for (std::uint32_t j = 0; j < depth; ++j) {
+    const std::uint32_t from = rows + j;
+    kept[at + j] =
+        from < depth
+            ? state[at + from]
+            : x[static_cast<std::size_t>(from - depth) * channels + c];
+  }
+}
+
+// The row whose state the running prompt pass keeps. The launchers of the
+// convolutions know where their slot lies in the state; its copy lies at the
+// same place of `kept`.
+struct InkKeptRow {
+  const float* state = nullptr;
+  float* kept = nullptr;
+  std::uint32_t rows = 0;
+};
+thread_local InkKeptRow ink_kept_row;
+
+struct InkKeptRowGuard {
+  explicit InkKeptRowGuard(const InkKeptRow& row) { ink_kept_row = row; }
+  ~InkKeptRowGuard() { ink_kept_row = {}; }
+  InkKeptRowGuard(const InkKeptRowGuard&) = delete;
+  InkKeptRowGuard& operator=(const InkKeptRowGuard&) = delete;
+};
+
+void KeepConvRow(const float* x, const float* state, std::uint32_t seg_offset,
+                 std::uint32_t channels, std::uint32_t width,
+                 hipStream_t stream) {
+  if (ink_kept_row.rows == 0) {
+    return;
+  }
+  PrefillConvKeepKernel<<<(channels + 255u) / 256u, 256, 0, stream>>>(
+      x, state, ink_kept_row.kept + (state - ink_kept_row.state), seg_offset,
+      channels, width, ink_kept_row.rows);
+  HIP_CHECK(hipGetLastError());
+}
+
 // One token per block row and 256 channels per block column. The element
 // body matches PrefillConvChunkKernel, without the 64-bit index division.
 // (The other tree's 16-bit y stores belong to a switch that is not ported;
@@ -1984,6 +2037,7 @@ void LaunchPrefillConvChunk(const float* x, float* state,
         inv, n, row_state_out, row_state_stride, nullptr);
     HIP_CHECK(hipGetLastError());
   }
+  KeepConvRow(x, state, seg_offset, channels, width, stream);
   const std::uint32_t sblocks = (channels + threads - 1) / threads;
   PrefillConvStateKernel<<<sblocks, threads, 0, stream>>>(
       x, state, seg_offset, channels, width, n);
@@ -2036,6 +2090,7 @@ void LaunchPrefillConvChunkResidual(const float* x, float* state,
         inv, n, row_state_out, row_state_stride, resid_or_null);
     HIP_CHECK(hipGetLastError());
   }
+  KeepConvRow(x, state, seg_offset, channels, width, stream);
   const std::uint32_t sblocks = (channels + threads - 1) / threads;
   PrefillConvStateKernel<<<sblocks, threads, 0, stream>>>(
       x, state, seg_offset, channels, width, n);
@@ -2339,6 +2394,7 @@ void LaunchPrefillConvChunkKv(
         plane_rows, pos0, is_k, threshold, eps);
     HIP_CHECK(hipGetLastError());
   }
+  KeepConvRow(x, state, seg_offset, channels, width, stream);
   const std::uint32_t sblocks = (channels + threads - 1) / threads;
   PrefillConvStateKernel<<<sblocks, threads, 0, stream>>>(
       x, state, seg_offset, channels, width, n);
@@ -2734,7 +2790,7 @@ using inkling2_ctrl_wmma_v8f =
 __device__ __forceinline__ inkling2_ctrl_wmma_v8f Inkling2CtrlWmma(
     inkling2_ctrl_wmma_v16h a, inkling2_ctrl_wmma_v16h b,
     inkling2_ctrl_wmma_v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 __device__ __forceinline__ inkling2_ctrl_wmma_v16h Inkling2CtrlLoadFrag(
@@ -4531,6 +4587,29 @@ __global__ void InkSlotConvCommitKernel(float* __restrict__ state,
   }
 }
 
+// PrefillConvKeepKernel where the inputs are the per-slot partials.
+__global__ void InkSlotConvKeepKernel(const __half* __restrict__ partials,
+                                      const float* __restrict__ slot_w,
+                                      const float* __restrict__ state,
+                                      float* __restrict__ kept,
+                                      std::uint32_t seg_offset,
+                                      std::uint32_t channels,
+                                      std::uint32_t depth, std::uint32_t rows) {
+  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels) {
+    return;
+  }
+  const std::size_t at = (static_cast<std::size_t>(seg_offset) + c) * depth;
+  for (std::uint32_t j = 0; j < depth; ++j) {
+    const std::uint32_t from = rows + j;
+    kept[at + j] = from < depth
+                       ? state[at + from]
+                       : InkSlot8At(partials, slot_w,
+                                    static_cast<int>(from - depth),
+                                    static_cast<int>(c));
+  }
+}
+
 void LaunchInkSlotConv(const __half* partials, const float* slot_w,
                        float* sum_or_null, float* state,
                        std::uint32_t seg_offset, const float* conv_w,
@@ -4561,6 +4640,13 @@ void LaunchInkSlotConv(const __half* partials, const float* slot_w,
       resid_or_null, channels, width, inv, n, row_state_out, row_state_stride,
       scratch);
   HIP_CHECK(hipGetLastError());
+  if (ink_kept_row.rows != 0) {
+    InkSlotConvKeepKernel<<<(channels + 255u) / 256u, 256, 0, stream>>>(
+        partials, slot_w, state,
+        ink_kept_row.kept + (state - ink_kept_row.state), seg_offset, channels,
+        H, ink_kept_row.rows);
+    HIP_CHECK(hipGetLastError());
+  }
   InkSlotConvCommitKernel<<<(channels + 255u) / 256u, 256, 0, stream>>>(
       state, seg_offset, scratch, channels, H, n);
   HIP_CHECK(hipGetLastError());
@@ -5562,9 +5648,14 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                         const float* image_rows, const std::uint32_t* image_slots,
                         std::uint32_t n_img,
                         float* row_conv_out,
-                        float* tap_host_out, std::uint32_t tap_first_row) {
+                        float* tap_host_out, std::uint32_t tap_first_row,
+                        const InkPromptKeep* keep) {
   if (n == 0 || n > models::inkling2::Inkling2PrefillChunk()) {
     throw std::runtime_error("inkling2 prefill: token count out of range");
+  }
+  if (keep != nullptr && (keep->rows == 0 || keep->rows >= n ||
+                          keep->conv == nullptr || want_all_logits)) {
+    throw std::runtime_error("inkling2 prefill: no such row to keep");
   }
   if (n_img > n ||
       (n_img > 0 && (image_rows == nullptr || image_slots == nullptr))) {
@@ -5631,6 +5722,9 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       static_cast<std::size_t>(kv_heads) * local_rows * head_dim;
   auto s = arena.GetInkling2Scratch();
   float* conv_state_base = arena.d_inkling_conv;
+  const InkKeptRowGuard kept_row(
+      keep != nullptr ? InkKeptRow{conv_state_base, keep->conv, keep->rows}
+                      : InkKeptRow{});
   const std::size_t conv_slot_floats = models::inkling2::ConvStateFloats(config);
   // Verification rows: per-row history stride over all slots; the
   // per-slot base is added at each slot below.
@@ -5831,7 +5925,8 @@ void Inkling2PromptPass(QwenGpuArena& arena,
   }();
   // SUPERROC_INK_PF_KEEP=1 (read once). Unset keeps today's allocate-and-free
   // path. Set keeps one grow-only slab for the process: one prompt pass runs
-  // at a time, on one stream. SUPERROC_INK_PF_RESERVE sizes that slab for
+  // at a time, and ForwardPromptBatch waits for the last one before another
+  // session's pass starts. SUPERROC_INK_PF_RESERVE sizes that slab for
   // max(n, rows) on the first pass. A later pass that needs more synchronizes,
   // frees the slab, and allocates the larger size. The slab is not freed at
   // the end of a pass.
@@ -6947,15 +7042,102 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       Inkling2ProfileEnd(prof_route, kInkling2ProfileRouter, stream);
       SnapOpIdsStage(op_sink, op_armed, 23, d_ids, n_used, n_used, stream);
       SnapOpStage(op_sink, op_armed, 24, d_weights, n_used, n_used, stream);
-      if (layer.ffn_gate_up_exps.type != core::GgmlType::kQ8_0 &&
-          layer.ffn_gate_up_exps.type != core::GgmlType::kQ4_0_ROCMFP4 &&
-          layer.ffn_gate_up_exps.type !=
-              core::GgmlType::kQ4_0_ROCMFP4_FAST) {
+      // Only the F16 pipeline below leaves per-slot partials for the FFN-out
+      // convolution. Clear them for every layer: a layer of another type
+      // would convolve those of the layer before.
+      InkPipeTailGet() = InkPipeTail{};
+      // The packed paths run Q8_0 and the two ROCmFP4 types, one type for
+      // both stacks; a stock NVFP4 / Q5_K / Q8_0 mix runs through the stock
+      // helper instead.
+      const auto packed = [](core::GgmlType type) {
+        return type == core::GgmlType::kQ8_0 ||
+               type == core::GgmlType::kQ4_0_ROCMFP4 ||
+               type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+      };
+      const bool scaled = !layer.ffn_gate_up_exps_scale.empty() ||
+                          !layer.ffn_down_exps_scale.empty();
+      const bool pre_keep =
+          !scaled && packed(layer.ffn_gate_up_exps.type) &&
+          layer.ffn_down_exps.type == layer.ffn_gate_up_exps.type;
+      const bool pre_up_ok = quant::StockExpertsTypeServed(
+          layer.ffn_gate_up_exps.type, 2 * expert_ff, hidden);
+      const bool pre_down_ok = quant::StockExpertsTypeServed(
+          layer.ffn_down_exps.type, hidden, expert_ff);
+      const bool pre_stock = !pre_keep && pre_up_ok && pre_down_ok;
+      if (!pre_keep && !pre_stock) {
         throw std::runtime_error(
-            "inkling2 prefill: routed experts must be Q8_0 or ROCmFP4");
+            std::string("inkling2 prefill: ") +
+            (pre_up_ok ? "ffn_down_exps" : "ffn_gate_up_exps") + " stores " +
+            std::string(core::ToString(
+                pre_up_ok ? layer.ffn_down_exps.type
+                          : layer.ffn_gate_up_exps.type)) +
+            "; routed experts run as Q8_0, ROCmFP4, NVFP4 or Q5_K");
       }
       pf_times.Set(InkPfTimes::kRouted);
       const int prof_exp = Inkling2ProfileBegin(stream);
+      if (pre_stock) {
+        if (!arena.stock_experts_ready) {
+          std::string stock_error;
+          if (!quant::StockExpertsInit(
+                  &arena.stock_experts, 4096, n_used, n_expert,
+                  static_cast<std::uint32_t>(hidden),
+                  static_cast<std::uint32_t>(2 * expert_ff),
+                  static_cast<std::uint32_t>(hidden),
+                  static_cast<std::uint32_t>(expert_ff), true, stream,
+                  &stock_error)) {
+            throw std::runtime_error(
+                "inkling2 prefill: stock expert scratch failed: " +
+                stock_error);
+          }
+          arena.stock_experts_ready = true;
+        }
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+          throw std::runtime_error(
+              "inkling2 prefill: stock expert ids failed");
+        }
+        const std::size_t pre_slots = static_cast<std::size_t>(n) * n_used;
+        std::vector<std::int32_t> pre_ids(pre_slots);
+        std::vector<float> pre_weights(pre_slots);
+        if (hipMemcpy(pre_ids.data(), d_ids,
+                      pre_slots * sizeof(std::int32_t),
+                      hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(pre_weights.data(), d_weights,
+                      pre_slots * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess) {
+          throw std::runtime_error(
+              "inkling2 prefill: stock expert ids failed");
+        }
+        quant::StockExpertsRunArgs pre_args;
+        pre_args.up.data = layer.ffn_gate_up_exps.data;
+        pre_args.up.type = layer.ffn_gate_up_exps.type;
+        pre_args.up.rows = 2 * expert_ff;
+        pre_args.up.cols = hidden;
+        pre_args.down.data = layer.ffn_down_exps.data;
+        pre_args.down.type = layer.ffn_down_exps.type;
+        pre_args.down.rows = hidden;
+        pre_args.down.cols = expert_ff;
+        pre_args.ids_host = pre_ids.data();
+        pre_args.weights_host = pre_weights.data();
+        pre_args.rows_device = d_ffn_in;
+        pre_args.rows = n;
+        pre_args.slots = n_used;
+        pre_args.n_experts = n_expert;
+        pre_args.up_scales_device = static_cast<const float*>(
+            layer.ffn_gate_up_exps_scale.data);
+        pre_args.down_scales_device = static_cast<const float*>(
+            layer.ffn_down_exps_scale.data);
+        pre_args.out_device = d_ffn_out;
+        pre_args.activation = quant::StockActivation::kMergedSitu;
+        pre_args.situ.beta = config.situ_beta;
+        pre_args.situ.linear_beta = config.situ_linear_beta;
+        pre_args.stream = stream;
+        std::string stock_error;
+        if (!quant::StockExpertsRun(&arena.stock_experts, pre_args,
+                                    &stock_error)) {
+          throw std::runtime_error(
+              "inkling2 prefill: stock experts failed: " + stock_error);
+        }
+      } else {
       {
         const int qtype = PrefillMoeQtype(layer.ffn_gate_up_exps.type);
         if (qtype < 0) {
@@ -6971,7 +7153,6 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                  core::GgmlType::kQ4_0_ROCMFP4_FAST);
         int rc = 0;
         if (use_moe_f16) {
-          InkPipeTailGet() = InkPipeTail{};
           InkMoeF16Ctx f16ctx;
           f16ctx.w = layer.ffn_gate_up_exps.data;
           f16ctx.type =
@@ -7030,6 +7211,7 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         if (rc != 0) {
           throw std::runtime_error(
               "inkling2 prefill: superroc_fp4_moe_prefill_situ failed");
+        }
         }
       }
       Inkling2ProfileEnd(prof_exp, kInkling2ProfileExperts, stream);
@@ -7191,20 +7373,25 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                                hipMemcpyDeviceToDevice, stream));
       LaunchGPUArgmax(s.logits, s.sampled, vocab, stream);
     } else {
-      HIP_CHECK(hipMemcpyAsync(s.normed,
-                               d_ffn_in +
-                                   (static_cast<std::size_t>(n) - 1) * hidden,
-                               hidden * sizeof(float), hipMemcpyDeviceToDevice,
-                               stream));
-      const void* f16_last = nullptr;
-      if (use_fp16_proj) {
-        LaunchFloatToFp16(s.normed, d_f16_wide, hidden, stream);
-        f16_last = d_f16_wide;
+      const auto score = [&](std::uint32_t row) {
+        HIP_CHECK(hipMemcpyAsync(
+            s.normed, d_ffn_in + static_cast<std::size_t>(row) * hidden,
+            hidden * sizeof(float), hipMemcpyDeviceToDevice, stream));
+        const void* f16_row = nullptr;
+        if (use_fp16_proj) {
+          LaunchFloatToFp16(s.normed, d_f16_wide, hidden, stream);
+          f16_row = d_f16_wide;
+        }
+        PrefillDenseGemm(weights.output, s.normed, s.logits, 1, vocab,
+                         static_cast<std::uint32_t>(hidden), stream, f16_row);
+        LaunchInkling2Softcap(s.logits, vocab, config.final_softcap, stream);
+        LaunchGPUArgmax(s.logits, s.sampled, vocab, stream);
+      };
+      if (keep != nullptr) {
+        score(keep->rows - 1);
+        keep->scored();
       }
-      PrefillDenseGemm(weights.output, s.normed, s.logits, 1, vocab,
-                       static_cast<std::uint32_t>(hidden), stream, f16_last);
-      LaunchInkling2Softcap(s.logits, vocab, config.final_softcap, stream);
-      LaunchGPUArgmax(s.logits, s.sampled, vocab, stream);
+      score(n - 1);
     }
     Inkling2ProfileEnd(prof_head, kInkling2ProfileHead, stream);
     pf_times.End(n, pos0);

@@ -1,7 +1,12 @@
 #ifndef SUPERROC_MODELS_INKLING2_DSPARK_DSPARK_VALUE_HPP_
 #define SUPERROC_MODELS_INKLING2_DSPARK_DSPARK_VALUE_HPP_
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+
+#include "src/core/speculative/round_cost.hpp"
 
 namespace superroc::hip {
 
@@ -45,7 +50,7 @@ inline constexpr double kValueProb[7][12] = {
 };
 
 // Starting costs in ms, measured on one Strix Halo box (depth buckets below
-// 1K, 1K-8K, 8K-20K, above 20K); the running averages replace them.
+// 1K, 1K-8K, 8K-20K, above 20K); measured rounds replace them (ValuePrices).
 inline constexpr double kValueInitPlain[4] = {
     20.576131687242796, 21.978021978021978, 24.096385542168676,
     26.31578947368421};
@@ -95,6 +100,42 @@ inline unsigned ValueBin12(float p) noexcept {
   const unsigned b = static_cast<unsigned>(p * 12.0F);
   return b > 11U ? 11U : b;
 }
+
+/// What a plain step (index 1) and a check pass of 2 to 8 rows cost at one
+/// depth: measured where there are rounds, else the tables above scaled by
+/// what was measured.
+inline std::array<double, 9> ValuePrices(
+    const std::array<speculative::RoundCosts<8>, 4>& costs, unsigned bucket,
+    std::uint64_t round) noexcept {
+  static constexpr auto kPrior = [] {
+    std::array<std::array<double, 9>, 4> prior{};
+    for (std::size_t d = 0; d < prior.size(); ++d)
+      std::copy_n(kValueInitVerify[d], 9, prior[d].begin());
+    return prior;
+  }();
+  const double scale = speculative::NearestScale<8, 4>(costs, kPrior, bucket);
+  std::array<double, 9> prices{};
+  for (std::size_t rows = 1; rows < prices.size(); ++rows)
+    prices[rows] = costs[bucket].Price(rows, kPrior[bucket], round, scale);
+  return prices;
+}
+
+/// When the next draft is due while drafting does not pay. Every draft that
+/// did not pay doubles the wait, up to kValueProbeMost plain steps; one that
+/// paid ends it. A draft costs its time even when no width of it is kept.
+inline constexpr int kValueProbeMost = 8;
+struct ValueProbe {
+  int since = 0;  ///< plain steps since the last draft
+  int wait = 1;
+
+  [[nodiscard]] bool Due(int least) const noexcept {
+    return since >= std::max(least, wait);
+  }
+  void Drafted(double gain) noexcept {
+    since = 0;
+    wait = gain > 0.0 ? 1 : std::min(2 * wait, kValueProbeMost);
+  }
+};
 
 struct ValueBest {
   std::uint32_t w = 0;

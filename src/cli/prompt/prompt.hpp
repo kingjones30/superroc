@@ -9,8 +9,12 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/gguf_reader.hpp"
+#include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/text_sampling_defaults.hpp"
+#include "src/models/qwen/chat_template.hpp"
+#include "src/models/qwen/tokenizer.hpp"
 
 namespace superroc::cli {
 
@@ -18,6 +22,8 @@ namespace superroc::cli {
 struct PromptOptions {
   std::string model_path;
   std::string vision_model_path;
+  /// `--mmproj off`: no image file, not even one found beside the model.
+  bool vision_off{false};
   std::vector<std::string> image_paths;
   bool add_vision_id{false};
   std::string prompt_text;
@@ -33,6 +39,8 @@ struct PromptOptions {
   bool use_chat_template = true;
   bool verbose = false;
   bool force_cpu = false;
+  std::size_t cpu_layers = 0;
+  bool plan_weights = false;
   std::string speculative_backend;
   std::string mtp_model_path;
   std::string dflash_model_path;
@@ -72,6 +80,15 @@ enum class ChatTemplateFamily {
 };
 [[nodiscard]] ChatTemplateFamily ChatTemplateFamilyForArchitecture(
     std::string_view architecture);
+
+/// One chat render for `prompt` and `chat`, with the renderer that serve uses
+/// for this file. Prints the error and returns nullopt on failure.
+[[nodiscard]] std::optional<std::string> RenderChatForModel(
+    const core::GgufReader& reader,
+    const tokenization::QwenTokenizer* tokenizer,
+    const std::vector<tokenization::ChatMessage>& messages,
+    const ReasoningOptions& reasoning, bool add_vision_id,
+    std::vector<tokenization::ContentSpan>* content_spans);
 
 }  // namespace superroc::cli
 

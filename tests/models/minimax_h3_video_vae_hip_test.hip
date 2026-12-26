@@ -13,11 +13,14 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/env.hpp"
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
 #include "src/models/minimax_h3/sha256.hpp"
 #include "src/models/minimax_h3/video_vae.hpp"
-#include "src/core/env.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -69,7 +72,7 @@ void CheckBoundary(std::string_view name, std::span<const float> got,
     const double delta = static_cast<double>(got[index]) - expected[index];
     error_square += delta * delta;
     value_square += static_cast<double>(expected[index]) * expected[index];
-    maximum_error = std::max(maximum_error, std::abs(delta));
+    maximum_error = std::max(maximum_error, OrInf(std::abs(delta)));
     maximum_value =
         std::max(maximum_value, std::abs(static_cast<double>(expected[index])));
   }
@@ -102,10 +105,11 @@ void RecordProgress(int completed, int total, void* opaque) {
 int main() {
   constexpr std::array<int, 5> kSelectedIndexes = {0, 5, 11, 16, 21};
   const char* root = ::superroc::core::GetEnv("SUPERROC_H3_MODEL_ROOT");
-  const char* golden_value = ::superroc::core::GetEnv("SUPERROC_H3_VIDEO_VAE_GOLDEN");
+  const char* golden_value =
+      ::superroc::core::GetEnv("SUPERROC_H3_VIDEO_VAE_GOLDEN");
   if (root == nullptr || golden_value == nullptr) {
-    std::cout
-        << "SKIP: SUPERROC_H3_MODEL_ROOT or SUPERROC_H3_VIDEO_VAE_GOLDEN unset\n";
+    std::cout << "SKIP: SUPERROC_H3_MODEL_ROOT or SUPERROC_H3_VIDEO_VAE_GOLDEN "
+                 "unset\n";
     return 77;
   }
   constexpr std::size_t kLatentElements = 24 * 7 * 16 * 16;
@@ -118,7 +122,7 @@ int main() {
     const h3::json::Value fixture =
         h3::json::ParseFile(SUPERROC_H3_VIDEO_VAE_FIXTURE, 1U << 20U);
     CHECK((RequireField(fixture, "schema").AsString()) ==
-        ("superroc.minimax-h3-video-vae-golden.v1"));
+          ("superroc.minimax-h3-video-vae-golden.v1"));
     CHECK(RequireField(fixture, "model_revision").AsString() ==
           "42ed227ee7df40d41602854ae760620d6eb651fe");
     CHECK(RequireField(fixture, "reference_revision").AsString() ==

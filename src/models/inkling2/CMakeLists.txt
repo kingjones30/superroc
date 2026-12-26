@@ -13,10 +13,12 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_kernels.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_decode.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_moe_wide.hip
+    ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_split_head.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_router_fused.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_ctrl_fused.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_bf16_shadow.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_decode_attention.hip
+    ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_full_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_prefill_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/vision/preprocess.cpp
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/vision/encoder.hip

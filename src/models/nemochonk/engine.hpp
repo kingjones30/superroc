@@ -18,6 +18,7 @@
 #ifndef SUPERROC_MODELS_NEMOCHONK_ENGINE_HPP_
 #define SUPERROC_MODELS_NEMOCHONK_ENGINE_HPP_
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -31,11 +32,18 @@
 
 namespace superroc::models::nemochonk {
 
+namespace vision {
+class Encoder;
+struct Prompt;
+}  // namespace vision
+
 /// Load-time options.
 struct ModelOptions {
   /// The default context of a session created with a zero `max_context`.
   /// Zero selects the artifact's own `context_length`.
   std::uint32_t max_context{0};
+  /// The projector GGUF for image input. Empty loads the language model only.
+  std::string vision_path;
 };
 
 /// What one load moved to the device. `tensor_bytes` is the encoded payload
@@ -112,7 +120,57 @@ struct StageTimes {
     std::uint32_t hidden, std::uint32_t dense_ff,
     std::uint32_t shared_ff) noexcept;
 
+/// Rows a session's working memory is first sized for, and the next size: the
+/// two take 1.8 and 6.6 GB on the 95B model.
+inline constexpr std::uint32_t kFirstWorkRows = 4096;
+inline constexpr std::uint32_t kWideWorkRows = 16384;
+
+/// The rows to make room for when a pass of `tokens` rows needs more working
+/// memory than a session holds. `widest` is the widest pass the caller will
+/// ever ask for; the result is never above it (nor below `tokens`). A growth
+/// stops the device and takes tens of milliseconds, so room is made in few,
+/// large steps: 256 rows, kFirstWorkRows, kWideWorkRows, then powers of two.
+/// Passes that only check drafts get exactly what they ask for.
+[[nodiscard]] std::uint32_t WorkRoomRows(std::uint32_t tokens,
+                                         std::uint32_t widest) noexcept;
+
+/// The rows the next prompt pass takes when `rows` are wanted: all of them, or
+/// kFirstWorkRows when the `need` bytes of working memory for them are above
+/// `limit` (0: no limit) or would leave less than 4 GiB of the machine's
+/// memory free. A session that already holds `held` >= `need` bytes takes all.
+[[nodiscard]] std::uint32_t PassRowsInMemory(std::uint32_t rows,
+                                             std::uint64_t need,
+                                             std::uint64_t held,
+                                             std::uint64_t free,
+                                             std::uint64_t limit) noexcept;
+
+/// Whether a session takes the room for wide prompt passes (`need` bytes) when
+/// it starts: at least 32 GiB of the machine's memory stay free then and
+/// `limit` (0: no limit) allows it. Otherwise the first long prompt waits for
+/// it, a third of a second on the 95B model.
+[[nodiscard]] bool WideWorkAtStart(std::uint64_t need, std::uint64_t free,
+                                   std::uint64_t limit) noexcept;
+
 class Session;
+
+// A RAM snapshot may borrow immutable trunk attention rows. Offsets
+// describe insertions in the compact payload, including its runner header.
+struct SharedRows {
+  struct Prefix {
+    std::uint32_t count{};
+    std::vector<std::uint8_t> data;
+  };
+  struct Slice {
+    std::size_t at, bytes;
+  };
+  std::shared_ptr<const Prefix> prefix;
+  std::vector<Slice> slices;
+  std::size_t Bytes() const noexcept {
+    return prefix ? prefix->data.size() : 0;
+  }
+  void Expand(std::span<const std::uint8_t> src,
+              std::span<std::uint8_t> dst) const;
+};
 
 /// One resident artifact: every tensor on the device, any number of sessions.
 class Model final : public std::enable_shared_from_this<Model> {
@@ -147,6 +205,8 @@ public:
   /// when the span is not exactly SessionBytes(session) bytes, and
   /// std::runtime_error when a device copy fails.
   void SaveSession(const Session& session, std::span<std::uint8_t> image) const;
+  void AppendSession(const Session&, std::vector<std::uint8_t>& payload,
+                     SharedRows&) const;
   /// Restores `session` from an image this model saved. The session is reset
   /// first. Throws std::invalid_argument when the header is not this format
   /// or not this model's geometry, and std::runtime_error when a device copy
@@ -158,10 +218,14 @@ public:
   [[nodiscard]] const LoadReport& load_report() const noexcept;
   /// The largest context a session may request.
   [[nodiscard]] std::uint32_t MaxContext() const noexcept;
-  /// Device bytes held by this model (the weight arena).
+  /// Device bytes held by this model (the weight arena and the image tower).
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
+  /// The image tower, or null when the model was loaded without a projector.
+  [[nodiscard]] const std::shared_ptr<vision::Encoder>& vision() const noexcept;
 
 private:
+  void SaveImage(const Session&, std::span<std::uint8_t>, SharedRows*,
+                 SharedRows::Prefix*, std::size_t) const;
   Model() = default;
   [[nodiscard]] bool Init(const std::string& model_path,
                           const ModelOptions& options, std::string* error_msg);
@@ -199,9 +263,47 @@ public:
                                    std::string* error_msg);
 
   /// Populate only prediction keys and values from aligned (h[i], id[i+1]).
+  /// `token_position` is the prompt position of tokens[0]. Only a prompt with
+  /// pictures needs it: it finds the rows of picture cells.
   [[nodiscard]] bool PrimeMtp(std::span<const float> rows,
                               std::span<const std::uint32_t> tokens,
-                              std::string* error_msg = nullptr);
+                              std::string* error_msg = nullptr,
+                              std::uint32_t token_position = 0);
+
+  /// Makes room now for prompt passes of up to `rows` rows: kWideWorkRows at
+  /// most when WideWorkAtStart allows it, else kFirstWorkRows; without it the
+  /// first long prompt waits for the memory. `rows` is the widest pass the
+  /// caller will ask for from now on.
+  /// False when the memory is short; the session still works and tries again
+  /// when a pass needs it.
+  [[nodiscard]] bool ReservePass(std::uint32_t rows,
+                                 std::string* error_msg = nullptr);
+  /// Makes room for the next prompt pass and says how many of its `rows` rows
+  /// one pass takes: all, or kFirstWorkRows when the memory for more cannot be
+  /// had (or is above SUPERROC_NEMO_WORK_MIB). The caller cuts its prompt
+  /// there. 0 when even those do not fit.
+  [[nodiscard]] std::uint32_t FitPass(std::uint32_t rows,
+                                      std::string* error_msg = nullptr);
+  /// Bytes of working memory held now. They stay until the session goes.
+  [[nodiscard]] std::size_t WorkBytes() const noexcept;
+
+  /// The pictures of the prompt the next forward passes read; null for a
+  /// text prompt. They stay until the next call. Throws
+  /// std::invalid_argument when the model has no image tower.
+  void SetImages(std::shared_ptr<const vision::Prompt> prompt);
+  /// Encodes the next picture at or after prompt position `position`, for
+  /// about `slice`. True when it worked: call again before the pass that
+  /// starts there, after giving other sessions their turn. Throws when the
+  /// picture cannot be used or the GPU fails.
+  [[nodiscard]] bool PrepareImages(std::uint32_t position,
+                                   std::chrono::milliseconds slice);
+  /// How many of `tokens` prompt positions from `offset` one pass takes, so
+  /// that it needs one picture at most.
+  [[nodiscard]] std::size_t ImagePassTokens(std::size_t offset,
+                                            std::size_t tokens) const;
+  /// Polled between the blocks of the image tower; a pass whose check turns
+  /// true fails.
+  void SetCancellationCheck(std::function<bool()> check);
 
   /// Runs the trailing prediction block for `next_token` on hidden row `h`
   /// (the row a forward pass returned, or the previous draft's) in CONTRACT §6
@@ -251,7 +353,14 @@ public:
   /// overwrite the retired ones). Moving forward is refused.
   void RollbackMtp(std::uint32_t rows) noexcept;
 
-  /// One verify pass (CONTRACT §7): forwards `tokens` — 1..8 rows, the last
+  /// The most rows of a verify pass, and of one that keeps the inputs of its
+  /// recurrent blocks. A longer pass runs the kernels of a prompt; when some of
+  /// its rows are rejected, the kept ones run again. It is meant for text
+  /// copied from the conversation.
+  static constexpr std::uint32_t kVerifyRows = 48;
+  static constexpr std::uint32_t kSmallVerifyRows = 8;
+
+  /// One verify pass (CONTRACT §7): forwards `tokens` — 1..48 rows, the last
   /// accepted token first, then the drafted ones — through the trunk and
   /// returns every row's logits and head row. The session's state is left
   /// covering the whole pass; the caller greedy-accepts the longest prefix
@@ -284,6 +393,14 @@ public:
 
   /// Materialize a full retained target row for a snapshot or sampler.
   [[nodiscard]] bool ReadPrior(std::vector<float>* out) const;
+
+  /// The full output head on one head row, as a plain step runs it. A verify
+  /// pass with a `shortlist_margin` lowers the scores of the tokens far below
+  /// the best one; its head row gives them back. Not between Verify and
+  /// CommitVerify.
+  [[nodiscard]] bool HeadRow(std::span<const float> row,
+                             std::vector<float>* out,
+                             std::string* error_msg = nullptr) const;
 
   /// Tokens forwarded so far: the next position.
   [[nodiscard]] std::uint32_t Position() const noexcept { return position_; }
@@ -318,7 +435,8 @@ public:
 private:
   friend class Model;
   bool PrimeImpl(std::span<const float> rows,
-                 std::span<const std::uint32_t> tokens, bool from_forward,
+                 std::span<const std::uint32_t> tokens,
+                 std::uint32_t token_position, bool from_forward,
                  std::string* error_msg);
   Session() = default;
 

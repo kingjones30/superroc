@@ -21,6 +21,8 @@
 
 namespace superroc::hip {
 
+struct QwenMtpBatchScratch;
+
 /// Immutable GPU-visible MTP layer weights. Current GGUF K-quant matrices are
 /// expanded once to BF16; the tied embedding and LM head remain shared with
 /// the target model.
@@ -78,6 +80,12 @@ public:
   [[nodiscard]] const QwenGpuModel& GetTargetModel() const noexcept {
     return *target_model_;
   }
+  /// Buffers of a draft step several sessions take together. One set per
+  /// model, allocated on the first such step.
+  [[nodiscard]] const std::shared_ptr<QwenMtpBatchScratch>& BatchScratch()
+      const noexcept {
+    return batch_scratch_;
+  }
 
 private:
   QwenMtpGpuModel(std::shared_ptr<const core::GgufReader> mtp_reader,
@@ -103,6 +111,7 @@ private:
   std::size_t packed_weight_bytes_{0};
   double pack_time_seconds_{0.0};
   std::vector<float> target_output_norm_;
+  std::shared_ptr<QwenMtpBatchScratch> batch_scratch_;
 };
 
 class QwenMtpGpuSnapshot;
@@ -129,6 +138,9 @@ public:
   void Seek(std::uint32_t position);
   void Sync();
 
+  /// Runs the block at `position`. With compute_logits false only the row the
+  /// block leaves in the draft KV is computed, and 0 is returned: the block
+  /// has one layer, so later positions read nothing else of this one.
   [[nodiscard]] tokenization::TokenId ForwardTargetHidden(
       tokenization::TokenId input_token, std::span<const float> target_hidden,
       std::uint32_t position, bool compute_logits = true);
@@ -136,6 +148,31 @@ public:
   [[nodiscard]] tokenization::TokenId ForwardFeedback(
       tokenization::TokenId input_token, std::uint32_t position,
       bool compute_logits = true);
+
+  /// One session's part of a draft step that several sessions take together.
+  struct BatchStep {
+    QwenMtpGpuExecutor* executor{nullptr};
+    tokenization::TokenId input_token{0};
+    /// The target's hidden row; empty feeds back this session's last one.
+    std::span<const float> target_hidden;
+    std::uint32_t position{0};
+    /// Leaves the row where CopyLastLogits() reads it.
+    bool keep_logits{false};
+    tokenization::TokenId token{0};
+  };
+  /// Most sessions one ForwardBatch call takes.
+  static constexpr std::size_t kMaxBatchSteps = 8;
+
+  /// The next draft token of every session in `steps`, each the token and the
+  /// LastTop1Probability() its own forward gives. The sessions' blocks run on
+  /// their own streams at the same time, and the LM head, the largest read of
+  /// a draft step, is read once for all of them.
+  static void ForwardBatch(std::span<BatchStep> steps);
+
+  /// Whether this model's sessions can take draft steps together: allocates
+  /// the buffers of such a step on the first call. False when the device has no
+  /// room for them; every session then drafts for itself.
+  [[nodiscard]] bool PrepareForwardBatch();
 
   /// Batched prompt priming. One MTP-block forward for a whole
   /// chunk of cells [start_pos, start_pos + tokens.size()); hidden_rows are
@@ -180,6 +217,10 @@ public:
   [[nodiscard]] std::size_t GetHiddenSize() const noexcept {
     return model_->GetConfig().hidden_size;
   }
+  /// The shared weights: sessions with the same model can step together.
+  [[nodiscard]] const QwenMtpGpuModel* Model() const noexcept {
+    return model_.get();
+  }
   [[nodiscard]] bool IsMoe() const noexcept {
     return model_->GetWeights().layer.is_moe;
   }
@@ -202,6 +243,11 @@ public:
   /// different class) can size payloads.
   [[nodiscard]] static bool KvSinglePlane() noexcept;
 
+  /// What one session's draft executor allocates at `max_context`, its prompt
+  /// scratch included.
+  [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
+      const QwenMtpGpuModel& model, std::uint32_t max_context);
+
   /// Exact device bytes SaveSnapshot will allocate for the valid prefix.
   [[nodiscard]] std::size_t SnapshotPayloadBytes() const;
   [[nodiscard]] std::size_t SnapshotPayloadBytesAt(
@@ -222,6 +268,30 @@ private:
                                           const float* hidden_input,
                                           std::uint32_t position,
                                           bool compute_logits);
+  /// Queues the MTP block for one position on stream_: embedding to the
+  /// normalized hidden row in d_feedback_hidden_, or only to the KV row.
+  /// Advances the position.
+  void LaunchBlock(tokenization::TokenId input_token, const float* hidden_input,
+                   std::uint32_t position, bool kv_only);
+  /// The block in three parts, for a step whose sessions pass their dense
+  /// feed-forward together: embedding to the feed-forward input in d_normed_
+  /// (or only the KV row), the feed-forward into d_ffn_out_, and the residual
+  /// with the final norm, which also advances the position.
+  void LaunchBlockAttention(tokenization::TokenId input_token,
+                            const float* hidden_input, std::uint32_t position,
+                            bool kv_only);
+  void LaunchBlockFfn();
+  void LaunchBlockOutput(const float* ffn_out, hipStream_t stream);
+  /// Queues the copy of a target hidden row and returns its device address.
+  [[nodiscard]] const float* StageTargetHidden(
+      std::span<const float> target_hidden);
+  /// The token id of a row the draft head scored.
+  [[nodiscard]] tokenization::TokenId DraftRowToken(
+      std::uint32_t row) const noexcept {
+    return draft_rows_ != 0 && row >= draft_head_rows_
+               ? draft_tail_start_ + (row - draft_head_rows_)
+               : row;
+  }
   void Allocate();
   void Free() noexcept;
   /// Super Roc DVT (draft vocab trim), read once from SUPERROC_MTP_DRAFT_VOCAB.
@@ -332,6 +402,10 @@ private:
   std::uint32_t draft_rows_{0};
   std::size_t draft_row_bytes_{0};
   std::vector<float> h_draft_logits_;
+  /// The target's two-stage head reads the head's rows [0, draft_head_rows_)
+  /// for a drafted token, in this memory; null: the whole rows are read.
+  const detail::QwenTwoStageHead* two_stage_{nullptr};
+  std::uint8_t* d_two_stage_{nullptr};
 };
 
 /// Device copy of the MTP draft KV prefix [0, valid_context): the FP32
@@ -427,6 +501,14 @@ public:
     return sampled_enabled_;
   }
 
+  /// Several sessions' proposals, drafted in step: each depth reads the LM
+  /// head once for all of them. Every session keeps its own state, p-min gate,
+  /// length limit and random draws, so it proposes what Propose() or
+  /// ProposeSampled() alone would. SUPERROC_MTP_BATCH_DRAFT=0 drafts one
+  /// session after the other.
+  [[nodiscard]] std::vector<speculative::DraftProposal> ProposeBatch(
+      std::span<const speculative::DraftProposalRequest> requests) override;
+
   void AcceptFeedback(std::span<const tokenization::TokenId> accepted,
                       tokenization::TokenId correction_token) override;
 
@@ -493,6 +575,20 @@ private:
   /// RMSNorms a captured pre-final-norm target feature row with the
   /// target's output_norm weights (in place into normed_hidden_).
   std::span<const float> NormalizeTargetHidden(std::span<const float> hidden);
+  /// Checks and opens a proposal at current_pos; returns how many tokens it
+  /// may hold (0: nothing was opened).
+  [[nodiscard]] std::uint32_t BeginProposal(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t current_pos, std::uint32_t max_tokens,
+      speculative::DraftProposal* proposal);
+  /// Takes the greedy draft of the executor's last step, or ends the proposal
+  /// before it when the head gives it less than p_min.
+  [[nodiscard]] bool KeepDraft(tokenization::TokenId drafted,
+                               std::uint32_t index, float p_min);
+  /// Draws one token from the executor's last logits into the proposal.
+  tokenization::TokenId DrawDraft(std::uint32_t index, float temperature,
+                                  std::uint64_t* rng_state,
+                                  speculative::DraftProposal* proposal);
   void TfRecord(tokenization::TokenId token, std::uint32_t cell,
                 std::uint32_t index);
   void TfFlush(std::size_t accepted);
@@ -518,6 +614,9 @@ private:
   std::uint32_t proposal_checkpoint_{0};
   bool primed_{false};
   bool proposal_active_{false};
+  /// The last proposal ended at its first token: the draft KV already holds
+  /// the row of proposal_input_ at proposal_checkpoint_.
+  bool input_row_written_{false};
   std::string last_error_;
   std::string tf_path_;
   std::FILE* tf_file_{nullptr};

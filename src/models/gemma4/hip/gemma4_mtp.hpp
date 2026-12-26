@@ -20,9 +20,10 @@
 // the verified output: the target checks every drafted token.
 //
 // ObserveEmitted counts, over the last 64 verified tokens, how many are
-// absent from that list. At 4 the step scores the full head. It returns to
-// the list only after 64 verified tokens in a row with none absent. The
-// count is tokens, never a clock. ResetDraftMode clears it at request start.
+// absent from that list. At kDraftMissLimit the step scores the full head; at
+// kDraftMissReturn or fewer it returns to the list. The count is tokens,
+// never a clock. ResetDraftMode clears it at request start. The tokens of the
+// conversation join the list (NoteContext), so a word misses once.
 
 #ifndef SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_MTP_HPP_
 #define SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_MTP_HPP_
@@ -31,7 +32,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -42,10 +45,15 @@
 
 namespace superroc::models::gemma4::gpu {
 
-/// Tokens in the miss window, and how many of them must be absent from the
-/// active list before the drafter scores the full head.
+/// Tokens in the miss window, how many of them must be absent from the active
+/// list before the drafter scores the full head, and how few let it return.
+/// On the 26B model a step with the full head takes 1.4 ms longer, which a
+/// round of three drafts earns back from about ten misses on.
 inline constexpr std::uint32_t kDraftMissWindow = 64;
-inline constexpr std::uint32_t kDraftMissLimit = 4;
+inline constexpr std::uint32_t kDraftMissLimit = 10;
+inline constexpr std::uint32_t kDraftMissReturn = 4;
+/// Rows the list can take from the text itself (NoteContext).
+inline constexpr std::uint32_t kDraftContextRows = 4096;
 /// DraftModeState::mode. List scores the shortlist; full scores every row.
 inline constexpr std::uint8_t kDraftModeList = 0;
 inline constexpr std::uint8_t kDraftModeFull = 1;
@@ -96,7 +104,7 @@ inline void DraftModePush(DraftModeState* state, bool miss) noexcept {
     if (misses >= kDraftMissLimit) {
       state->mode = kDraftModeFull;
     }
-  } else if (filled == kDraftMissWindow && misses == 0) {
+  } else if (filled == kDraftMissWindow && misses <= kDraftMissReturn) {
     state->mode = kDraftModeList;
   }
 }
@@ -188,10 +196,18 @@ public:
                                   std::string* error_msg = nullptr);
 
   /// Records `n` verified (emitted) token ids against the active list.
-  /// Four misses inside the last 64 score the full head; 64 in a row with
-  /// no miss return to the list. A no-op when the fallback is off or no
-  /// list is armed (the full head has no misses).
+  /// kDraftMissLimit misses inside the last 64 score the full head;
+  /// kDraftMissReturn or fewer return to the list. A no-op when the fallback
+  /// is off or no list is armed (the full head has no misses). A token that
+  /// missed joins the list as in NoteContext.
   void ObserveEmitted(const std::int32_t* tokens, std::uint32_t n);
+
+  /// Tokens of the conversation: those outside the list join it, because names
+  /// and identifiers of a text come back in the reply. At most
+  /// kDraftContextRows of them; when a text brings more, the list starts over
+  /// with the newest. Proposals only: the target verifies every token. The
+  /// rows are copied when the next draft step runs.
+  void NoteContext(std::span<const std::int32_t> tokens);
 
   /// List mode and an empty window. The caller uses this at request start
   /// and when it resets the engine.
@@ -214,11 +230,28 @@ public:
   /// A chain of `depth` draft steps at query position `pos` (>= 1): the first
   /// step is fed `token` and `h_in` (device, target hidden floats); writes
   /// the proposals to `out` (host, depth ids). Synchronizes `stream` once.
-  [[nodiscard]] bool Draft(const MtpTargetView& target, std::int32_t token,
-                           const float* h_in, std::uint32_t pos,
-                           std::uint32_t depth, std::int32_t* out,
-                           hipStream_t stream,
-                           std::string* error_msg = nullptr);
+  /// With `probability` (host, depth floats) every step also reports the
+  /// probability of its proposal under the draft head. With `stop_below` above
+  /// zero, too, the chain synchronizes after each of its first `looks` steps
+  /// and ends there when the proposal is less likely than that; `drafted`
+  /// receives the steps that ran.
+  /// With `draw` (then `probability` must be set and the chain looks after
+  /// every step) each step's score row is copied to the host with the token
+  /// copy, and the proposal is `(*draw)(scores, map)`: the step's row
+  /// (`LogitCount()` floats) and the shortlist's token ids on the host when
+  /// scoring the list, empty when scoring the full head. A step whose best
+  /// token is below `stop_below` ends the chain in front of that token: it
+  /// is neither drawn nor reported. Without `draw` nothing changes, not even
+  /// the order of the copies.
+  [[nodiscard]] bool Draft(
+      const MtpTargetView& target, std::int32_t token, const float* h_in,
+      std::uint32_t pos, std::uint32_t depth, std::int32_t* out,
+      hipStream_t stream, std::string* error_msg = nullptr,
+      float* probability = nullptr, float stop_below = 0.0F,
+      std::uint32_t* drafted = nullptr, std::uint32_t looks = UINT32_MAX,
+      const std::function<std::int32_t(std::span<const float> scores,
+                                       std::span<const std::uint32_t> map)>*
+          draw = nullptr);
 
   /// One step for tests: fed the device token id `d_token` and `h_in`;
   /// afterwards Logits() holds the scored rows (vocabulary or shortlist),

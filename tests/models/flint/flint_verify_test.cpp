@@ -7,7 +7,7 @@
 // Flint keeps no recurrent state). The drafter taps of the verify rows must
 // equal the one-token step's taps, and a prompt pass that skips leading tap
 // rows must leave the copied rows unchanged.
-// usage: flint_verify_test [gguf]  (or FLINT_GGUF under ctest)
+// usage: flint_verify_test [gguf [prompt tokens]]  (or FLINT_GGUF under ctest)
 // Exit 0 pass, 1 fail, 77 skipped (no file named).
 
 #include <algorithm>
@@ -31,7 +31,6 @@ using Token = superroc::tokenization::TokenId;
 using Executor = superroc::hip::QwenGpuExecutor;
 
 constexpr int kSkipped = 77;
-constexpr std::uint32_t kPromptSize = 24;
 constexpr std::size_t kMaxWidth = 8;
 
 void Expect(bool condition, const std::string& message) {
@@ -87,6 +86,8 @@ int main(int argc, const char* const* argv) {
     std::cout << "SKIP flint_verify_test: FLINT_GGUF is unset\n";
     return kSkipped;
   }
+  const std::uint32_t prompt_size =
+      argc > 2 ? static_cast<std::uint32_t>(std::stoul(argv[2])) : 24;
   try {
     std::string error;
     auto owner = superroc::core::GgufReader::OpenFile(model, &error);
@@ -100,7 +101,8 @@ int main(int argc, const char* const* argv) {
     policy.kv_cache_storage = superroc::hip::QwenKvCacheStorage::kFp32;
     policy.fuse_qk_norm_rope_kv = false;
     policy.glimmer_fp16_kv = true;
-    auto executor = Executor::Create(shared, &error, 512, policy);
+    auto executor = Executor::Create(shared, &error,
+                                     std::max(512U, prompt_size + 64), policy);
     Expect(executor != nullptr, error);
     const auto& config = executor->GetConfig();
     Expect(config.flint, "model is not flint");
@@ -108,10 +110,10 @@ int main(int argc, const char* const* argv) {
     std::cout << "model layers=" << config.num_layers
               << " hidden=" << config.hidden_size << " vocab=" << vocab << "\n";
 
-    std::vector<Token> prime(kPromptSize);
+    std::vector<Token> prime(prompt_size);
     std::vector<Token> cand(kMaxWidth);
-    for (std::size_t i = 0; i < kPromptSize; ++i) {
-      prime[i] = static_cast<Token>(1000 + i);
+    for (std::size_t i = 0; i < prompt_size; ++i) {
+      prime[i] = static_cast<Token>(1000 + i * 7919 % 100000);
     }
     for (std::size_t i = 0; i < kMaxWidth; ++i) {
       cand[i] = static_cast<Token>(2000 + i);
@@ -123,12 +125,12 @@ int main(int argc, const char* const* argv) {
       // Reference: one decode step per row from the same state.
       executor->Reset();
       (void)executor->ForwardPromptBatch(prime);
-      executor->SaveState(kPromptSize);
+      executor->SaveState(prompt_size);
       std::vector<std::vector<float>> ref_logits;
       std::vector<Token> ref_pred;
       for (std::size_t r = 0; r < w; ++r) {
         ref_pred.push_back(executor->ForwardToken(
-            tokens[r], kPromptSize + static_cast<std::uint32_t>(r), true));
+            tokens[r], prompt_size + static_cast<std::uint32_t>(r), true));
         const auto logits = executor->CopyLastLogits();
         Expect(logits.size() == vocab, "reference logits size");
         ref_logits.emplace_back(logits.begin(), logits.end());
@@ -136,9 +138,9 @@ int main(int argc, const char* const* argv) {
       executor->RestoreState();
 
       // Verify: one chunk over the same positions and state.
-      executor->SaveState(kPromptSize);
+      executor->SaveState(prompt_size);
       const auto pred =
-          executor->ForwardVerificationChunk(tokens, kPromptSize, true);
+          executor->ForwardVerificationChunk(tokens, prompt_size, true);
       Expect(pred.size() == w, "verification width mismatch");
       const auto verify_logits = executor->GetVerificationLogits();
       Expect(verify_logits.size() == w * vocab, "verification logits size");
@@ -165,12 +167,12 @@ int main(int argc, const char* const* argv) {
       for (std::size_t k = 1; width_ok && k < w; ++k) {
         executor->Reset();
         (void)executor->ForwardPromptBatch(prime);
-        executor->SaveState(kPromptSize);
-        (void)executor->ForwardVerificationChunk(tokens, kPromptSize, true);
+        executor->SaveState(prompt_size);
+        (void)executor->ForwardVerificationChunk(tokens, prompt_size, true);
         executor->RestoreState();
-        executor->CommitVerificationChunk(tokens.first(k), kPromptSize);
+        executor->CommitVerificationChunk(tokens.first(k), prompt_size);
         const Token next = executor->ForwardToken(
-            tokens[k], kPromptSize + static_cast<std::uint32_t>(k), true);
+            tokens[k], prompt_size + static_cast<std::uint32_t>(k), true);
         const auto logits = executor->CopyLastLogits();
         if (!ByteEqual(logits, ref_logits[k])) {
           FailRow(w, k, ref_logits[k], logits);
@@ -206,20 +208,20 @@ int main(int argc, const char* const* argv) {
       (void)executor->ForwardPromptBatch(prime);
       const auto full = executor->GetPromptHiddenStates();
       const std::vector<float> full_copy(full.begin(), full.end());
-      Expect(full_copy.size() == kPromptSize * tap_width,
+      Expect(full_copy.size() == prompt_size * tap_width,
              "prompt tap capture size");
-      executor->SaveState(kPromptSize);
+      executor->SaveState(prompt_size);
       std::vector<float> ref_taps;
       for (std::size_t r = 0; r < w; ++r) {
         (void)executor->ForwardToken(
-            tokens[r], kPromptSize + static_cast<std::uint32_t>(r), true);
+            tokens[r], prompt_size + static_cast<std::uint32_t>(r), true);
         const auto hidden = executor->CopyLastHidden();
         Expect(hidden.size() == tap_width, "decode tap width");
         ref_taps.insert(ref_taps.end(), hidden.begin(), hidden.end());
       }
       executor->RestoreState();
-      executor->SaveState(kPromptSize);
-      (void)executor->ForwardVerificationChunk(tokens, kPromptSize, true);
+      executor->SaveState(prompt_size);
+      (void)executor->ForwardVerificationChunk(tokens, prompt_size, true);
       const auto got = executor->GetVerificationHiddenStates();
       bool taps_ok = got.size() == ref_taps.size();
       for (std::size_t r = 0; taps_ok && r < w; ++r) {

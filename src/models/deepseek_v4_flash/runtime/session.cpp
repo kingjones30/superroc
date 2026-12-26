@@ -238,6 +238,9 @@ static int session_dspark_anchor(ds4_session* session,
                                  const ds4_dspark_sampler* sampler,
                                  int vocabulary_size) {
   if (sampler == nullptr) {
+    // The argmax is the token a sampled cycle left pending, if one did. It is
+    // taken here: a later sampled cycle must not emit it again.
+    session->dspark_state.pending_anchor = -1;
     return ds4_sample_argmax(session->logits.get(), (uint32_t)vocabulary_size);
   }
   const int pending = session->dspark_state.pending_anchor;

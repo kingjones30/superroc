@@ -102,6 +102,21 @@ void Planning() {
   for (std::size_t i = 0; i < plan.size(); ++i) {
     assert(plan[i].boundary == expected[i] && !plan[i].splits_pass);
   }
+  // The late point keeps 64 rows to the stable boundary, so that the pass over
+  // the prompt's end can keep both copies.
+  const auto late = [&](Rows prompt, Rows stable) {
+    return PlanCaptures(
+        adapter, *slot,
+        {prompt, 0, stable, 0, true, false, {}, std::size_t{4}, 64});
+  };
+  plan = late(4000, 3995);
+  assert(std::ranges::find(plan, Rows{3904}, &CaptureCandidate::boundary) !=
+         plan.end());
+  plan = late(4100, 4095);
+  assert(std::ranges::find(plan, Rows{3968}, &CaptureCandidate::boundary) !=
+             plan.end() &&
+         std::ranges::find(plan, Rows{4032}, &CaptureCandidate::boundary) ==
+             plan.end());
   // Canonical plans (canonical_min_pass 16): only cuts on multiples of 64
   // rows with 16 rows on both sides. The stable and prompt-end points are
   // left out, and the last allowed cut before the prompt end is planned.
@@ -1189,6 +1204,14 @@ void SuperrocTailPointHelper() {
   assert(!SuperrocTailPoint(8261, 21, 0, 8192));
   assert(!SuperrocTailPoint(8260, 192, 0, 8260));
   assert(!SuperrocTailPoint(8260, 192, 0, 8261));
+  // A prompt whose length leaves less than 64 rows between P and S: P moves
+  // back by 64, so that both are copied inside the last pass.
+  assert(SuperrocTailPoint(4100, 64, 0, 4095) ==
+         std::optional<std::size_t>(3968));
+  assert(SuperrocTailPoint(4108, 64, 0, 4103) ==
+         std::optional<std::size_t>(4032));
+  // Not closer than 512 rows to the reused frontier.
+  assert(!SuperrocTailPoint(4100, 64, 3500, 4095));
   // T = 0 (or a prompt no longer than the tail) keeps the default plan.
   assert(!SuperrocTailPoint(8260, 0, 0, 8192));
   assert(!SuperrocTailPoint(200, 8260, 0, 128));

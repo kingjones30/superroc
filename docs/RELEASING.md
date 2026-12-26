@@ -67,13 +67,19 @@ of the release version.
 
 ## Release flow
 
-`version.txt` is the canonical release version. A release is cut by a
-maintainer:
+`version.txt` is the canonical release version. Before a release, run
+`python3 tools/factory/build_model.py drafter-check`: it asks the hub whether a
+newer drafter, draft head or projector exists than the one each model family
+records. Exit 4 means a recorded file changed or is gone: try the new one (same
+prompts, greedy replies compared) and record the choice. Then a release is cut
+by a maintainer:
 
 1. Run the GPU suite on Strix Halo (`cmake --preset gpu-test`, then
    `ctest -L gpu`) and the CPU suite (`cmake --preset cpu-test`, then
    `ctest -L cpu`) on the commit to release, plus `tools/ci/check-format.py`,
-   `tools/ci/check-docs.py` and `tools/ci/check-dependencies.py`.
+   `tools/ci/check-docs.py`, `tools/ci/check-dependencies.py`,
+   `tools/ci/check-tests-called.py`, `tools/ci/check-async-streams.py` and
+   `tools/ci/check-nan-blind.py`.
 2. Update `version.txt` and move the `[Unreleased]` section of `CHANGELOG.md`
    under the new version and date in the same commit.
 3. Tag that commit `vX.Y.Z`, push the tag and publish the GitHub Release with

@@ -25,6 +25,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "tests/testing/step_set.hpp"
 
 namespace {
 
@@ -187,6 +188,9 @@ int RunOne(const std::string& path, int want_qtype, int layer,
 }  // namespace
 
 int main(int argc, const char* const* argv) {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   const char* g100 = std::getenv("SUPERROC_INK_FP4_GGUF");
   const char* g101 = std::getenv("SUPERROC_INK_FP4FAST_GGUF");
   const bool has100 = g100 != nullptr && Readable(g100);

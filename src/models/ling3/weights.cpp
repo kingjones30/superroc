@@ -241,6 +241,13 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& gguf,
       m.gate_exps = b.Get(p + "ffn_gate_exps.weight", {H, ff, E});
       m.up_exps = b.Get(p + "ffn_up_exps.weight", {H, ff, E});
       m.down_exps = b.Get(p + "ffn_down_exps.weight", {ff, H, E});
+      if (m.gate_exps.type != m.up_exps.type) {
+        b.Fail(p + "ffn_gate_exps.weight is " +
+               std::string(core::ToString(m.gate_exps.type)) +
+               " and ffn_up_exps.weight is " +
+               std::string(core::ToString(m.up_exps.type)) +
+               ": one launch reads both, so they must share one type");
+      }
       m.gate_shexp =
           b.Get(p + "ffn_gate_shexp.weight", {H, c.shared_expert_ff});
       m.up_shexp = b.Get(p + "ffn_up_shexp.weight", {H, c.shared_expert_ff});

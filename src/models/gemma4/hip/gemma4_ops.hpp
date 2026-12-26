@@ -9,7 +9,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
+#include "src/core/hip/split_head.hpp"
 #include "src/models/gemma4/hip/gemma4_kernels.hpp"
 
 namespace superroc::models::gemma4::gpu {
@@ -31,6 +33,13 @@ Gemma4Status Gemma4AddScale(const float* a, const float* b, const float* scale,
 /// x[i] = tanhf(x[i] * (1 / cap)) * cap for n elements.
 Gemma4Status Gemma4Softcap(float* x, std::size_t n, float cap,
                            hipStream_t stream);
+
+/// The tied output head's rows with the cap above, for the two-stage head
+/// (split_head.hpp): LaunchGEMV for one input, LaunchBatchedQuantGEMMFp32 for
+/// more. Null for a format without row code.
+std::unique_ptr<superroc::hip::split_head::Rows> Gemma4SplitHeadRows(
+    const void* embd, superroc::core::GgmlType type, std::size_t vocab,
+    std::size_t width, float cap);
 
 /// The attention tail of one decode row in one launch: the post-attention
 /// norm of `o` (weight `w_post_attn`), the residual `attn_out = normed + x`,

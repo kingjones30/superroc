@@ -1,4 +1,6 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/hip/rows_epilogue.hpp"
+#include "src/core/amd/wmma.hpp"
 #include <cstdio>
 #include <cstdlib>
 
@@ -392,8 +394,8 @@ template<bool SubOpsel>
 __device__ __forceinline__ int32x8_t Wmma_16x16x16_iu8(int32x4_t a, int32x4_t b,
                                                        int32x8_t c) {
 #if defined(__has_builtin) && \
-    __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
+    (__has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32) || defined(__GFX12__))
+  return SR_WMMA_I8(true, a, true, b, c,
                                                     SubOpsel);
 #else
   return c;
@@ -1838,6 +1840,19 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
   }
 
   if (batch > 8) {
+    // The 2048-wide family: its output head and recurrence projections, read
+    // once for the rows of several requests. SUPERROC_VERIFY_WIDE_ROWS=0 reads
+    // them once for every eight rows.
+    static const bool wide_rows = [] {
+      const char* e = ::superroc::core::GetEnv("SUPERROC_VERIFY_WIDE_ROWS");
+      return e == nullptr || e[0] != '0';
+    }();
+    const bool family_2048 =
+        k == 2048 && ((type == core::GgmlType::kQ6_K && m == 248320) ||
+                      ((type == core::GgmlType::kQ4_0_ROCMFP4 ||
+                        type == core::GgmlType::kQ4_0_ROCMFP4_FAST) &&
+                       (m == 8192 || m == 4096)));
+    const bool eight_rows = family_2048 && !wide_rows;
     // Paired seven-row blocks avoid a separate tail on these projections.
     const bool individual_up =
         m == 17408 && k == 5120 &&
@@ -1852,7 +1867,7 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
          type == core::GgmlType::kIQ4_NL ||
          (type == core::GgmlType::kQ5_K && m == 5120 && k == 6144) ||
          iq4_groups || (individual_up && batch <= 42)) &&
-        batch <= 56 && batch % 14 == 0 &&
+        batch <= 56 && batch % 14 == 0 && !eight_rows &&
         detail::TryLaunchKQuantSmallBatchWave64(type, w, fp32_x, y, 14, m, k,
                                                 stream, batch / 14)) {
       return;
@@ -1895,7 +1910,8 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
                                (m == 5120 && k == 6144)));
     for (std::size_t offset = 0; offset < batch;) {
       const std::size_t remaining = batch - offset;
-      const auto groups = std::min<std::size_t>(4, remaining / 16);
+      const auto groups =
+          eight_rows ? 0 : std::min<std::size_t>(4, remaining / 16);
       if (groups > 1) {
         const bool launched =
             q8_projection ? detail::TryLaunchQ8SmallBatchWave64(
@@ -1910,7 +1926,10 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
         }
       }
       std::size_t width =
-          (exact_width || (individual_up && remaining == 14)) && remaining > 8
+          eight_rows ? 0
+          : (exact_width || family_2048 ||
+             (individual_up && remaining == 14)) &&
+                  remaining > 8
               ? std::min<std::size_t>(16, remaining)
           : remaining >= 16 ? 16
           : remaining >= 12 ? 12
@@ -2153,6 +2172,83 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
   SUPERROC_CHECK_LAUNCH("BatchedQuantGEMVKernel<float>");
 }
 
+void LaunchBatchedQ8UpSiluFp32(const void* w, const float* fp32_x,
+                               const float* gate, float* y, std::size_t batch,
+                               std::size_t m, std::size_t k,
+                               hipStream_t stream) {
+  if (w == nullptr || fp32_x == nullptr || gate == nullptr || y == nullptr ||
+      batch == 0 || batch > 8 || m == 0 || k == 0) {
+    return;
+  }
+  constexpr std::size_t kVecWarpsPerBlock = 16;
+  constexpr std::size_t kVecRowsPerWave = 2;
+  constexpr std::size_t kVecRowsPerBlock =
+      kVecWarpsPerBlock * kVecRowsPerWave;
+  const unsigned int vec_blocks = static_cast<unsigned int>(
+      (m + kVecRowsPerBlock - 1) / kVecRowsPerBlock);
+  const dim3 vec_block(static_cast<unsigned int>(32 * kVecWarpsPerBlock));
+  const auto launch = [&]<std::size_t Batch>() {
+    SmallBatchQ8_0ExactFp32VecGEMMKernel<
+        kVecWarpsPerBlock, Batch, kVecRowsPerWave, false, false, 32, 1,
+        Batch, false, false, true><<<vec_blocks, vec_block, 0, stream>>>(
+        w, fp32_x, y, m, k, 0, 0, 0, gate);
+    SUPERROC_CHECK_LAUNCH(
+        "SmallBatchQ8_0ExactFp32VecGEMMKernel (up silu)");
+  };
+  switch (batch) {
+    case 1:
+      launch.template operator()<1>();
+      break;
+    case 2:
+      launch.template operator()<2>();
+      break;
+    case 3:
+      launch.template operator()<3>();
+      break;
+    case 4:
+      launch.template operator()<4>();
+      break;
+    case 5:
+      launch.template operator()<5>();
+      break;
+    case 6:
+      launch.template operator()<6>();
+      break;
+    case 7:
+      launch.template operator()<7>();
+      break;
+    default:
+      launch.template operator()<8>();
+      break;
+  }
+}
+
+// The zero-based count of finished workgroups of the kernel below. Two launches
+// of it must not overlap (one reply stream per process).
+__device__ unsigned int q8_0_rows_add_norm_counter = 0U;
+
+// y = x * W^T for `Batch` rows, then, in the workgroup that finishes last,
+// hidden += y, the RMSNorm of hidden and its Q8_1 copy: the bits of
+// SmallBatchQ8_0ExactFp32VecGEMMKernel followed by the one-row add, norm and
+// quantisation of every row.
+template<std::uint32_t WavesPerBlock, std::size_t Batch>
+__launch_bounds__(WavesPerBlock * 32, 1) __global__
+    void SmallBatchQ8_0RowsAddNormQ8Kernel(
+        const void* __restrict__ w, const float* __restrict__ x,
+        float* __restrict__ y, std::size_t m, std::size_t k,
+        rows_epilogue::AddNorm norm, std::int8_t* __restrict__ qs,
+        float* __restrict__ ds) {
+  SmallBatchQ8_0RowsBody<WavesPerBlock, Batch>(w, x, y, m, k, blockIdx.x);
+  __threadfence();
+  if (!rows_epilogue::FinishedLast(&q8_0_rows_add_norm_counter, gridDim.x)) {
+    return;
+  }
+  rows_epilogue::RunAddNorm<static_cast<int>(Batch), WavesPerBlock * 32>(
+      norm, y, nullptr);
+  rows_epilogue::RunQuantize<static_cast<int>(Batch)>(norm.normed, qs, ds,
+                                                      norm.dim);
+}
+
 // The drafted-verification rows run two or three narrow Q8_0 projections on
 // the same normed activation; one launch instead of two or three removes the
 // launch boundaries between them. The rows per workgroup stay
@@ -2196,6 +2292,37 @@ bool TryLaunchFlintVerifyQ8Group(const void* w0, float* y0, std::size_t m0,
       launch_batch.template operator()<4>();
       return true;
   }
+}
+
+bool TryLaunchQ8RowsAddNormQ8(const void* w, const float* x, float* y,
+                              std::size_t rows, std::size_t m, std::size_t k,
+                              float* hidden, const float* norm_weight,
+                              float* normed, float eps, std::int8_t* qs,
+                              float* ds, hipStream_t stream) {
+  if (w == nullptr || x == nullptr || y == nullptr || hidden == nullptr ||
+      normed == nullptr || qs == nullptr || ds == nullptr || rows < 2 ||
+      rows > 4 || m == 0 || m > 4096 || m % 32 != 0 || k == 0 || k > 4096 ||
+      k % 32 != 0) {
+    return false;
+  }
+  const rows_epilogue::AddNorm norm{hidden, norm_weight, normed,
+                                    static_cast<std::uint32_t>(m), eps};
+  const auto launch = [&]<std::size_t Batch>() {
+    constexpr std::uint32_t kWaves = 16;
+    constexpr std::size_t kRowsPerBlock = kWaves * 2;
+    SmallBatchQ8_0RowsAddNormQ8Kernel<kWaves, Batch>
+        <<<static_cast<unsigned int>((m + kRowsPerBlock - 1) / kRowsPerBlock),
+           kWaves * 32, 0, stream>>>(w, x, y, m, k, norm, qs, ds);
+    SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0RowsAddNormQ8Kernel");
+  };
+  if (rows == 2) {
+    launch.template operator()<2>();
+  } else if (rows == 3) {
+    launch.template operator()<3>();
+  } else {
+    launch.template operator()<4>();
+  }
+  return true;
 }
 
 // Strided Q8_0 batch GEMV for the rows pass.

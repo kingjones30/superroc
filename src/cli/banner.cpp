@@ -8,6 +8,8 @@
 #include <span>
 #include <string_view>
 
+#include "src/core/amd/target.hpp"
+
 namespace superroc::cli {
 
 namespace {
@@ -60,7 +62,8 @@ void PrintStartupBanner(std::string_view version,
   // Super Roc: two-line text banner; same tty/NO_COLOR/unicode rules.
   std::clog << "  " << tint << marker << reset << " " << bold << "Super Roc"
             << reset << ' ' << version << '\n'
-            << "    LLM inference for Strix Halo" << separator << "gfx1151\n"
+            << "    LLM inference for AMD" << separator
+            << SUPERROC_COMPILED_TARGET "\n"
             << std::flush;
 }
 

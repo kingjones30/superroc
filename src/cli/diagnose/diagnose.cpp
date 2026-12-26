@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/cli/arg_parser.hpp"
+#include "src/core/amd/target.hpp"
 #include "src/core/diagnostics/allocation_benchmark.h"
 #include "src/core/diagnostics/artifact_validator.h"
 #include "src/core/diagnostics/bandwidth.h"
@@ -173,14 +174,24 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     check.details["driverName"] = inventory.gpu.driver_name;
     check.details["pciId"] = inventory.gpu.pci_id;
     check.details["powerMode"] = inventory.gpu.power_mode;
+    check.details["powerProfile"] = inventory.power_profile;
+    // A detail and not a warning: the report's status stays what it was.
+    if (const auto advice =
+            diagnostics::PowerProfileAdvice(inventory.power_profile);
+        !advice.empty()) {
+      check.details["powerProfileAdvice"] = advice;
+    }
 
-    if (inventory.gpu.architecture == "gfx1151") {
+    if (superroc::amd::Matches(inventory.gpu.architecture)) {
       check.status = diagnostics::DiagnosticStatus::kPass;
-      check.message = "Detected AMD Strix Halo GPU (gfx1151)";
+      check.message = superroc::amd::kPreview
+                          ? "Experimental GPU target " SUPERROC_COMPILED_TARGET
+                          : "Detected AMD Strix Halo GPU (gfx1151)";
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
       check.message =
-          "Unsupported GPU architecture: expected gfx1151, detected " +
+          "Unsupported GPU architecture: expected " SUPERROC_COMPILED_TARGET
+          ", detected " +
           inventory.gpu.architecture;
       report.AddError("Unsupported GPU architecture: " +
                       inventory.gpu.architecture);

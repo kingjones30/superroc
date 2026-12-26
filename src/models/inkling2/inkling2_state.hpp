@@ -3,6 +3,7 @@
 #ifndef SUPERROC_MODELS_INKLING2_INKLING2_STATE_HPP_
 #define SUPERROC_MODELS_INKLING2_INKLING2_STATE_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -229,6 +230,25 @@ struct KvGeometry {
     return std::uint32_t{2048};
   }();
   return kChunk;
+}
+
+/// GPU memory the workspace of one prompt pass over `rows` tokens takes: the
+/// buffers LaunchInkling2Prefill lays out, both optional groups included.
+[[nodiscard]] inline std::size_t PromptWorkspaceBytes(
+    const core::ModelConfig& c, std::uint32_t rows) noexcept {
+  const std::size_t hidden = c.hidden_size;
+  const std::size_t attn =
+      static_cast<std::size_t>(c.num_attention_heads) * c.head_dim;
+  const std::size_t kv =
+      static_cast<std::size_t>(c.num_key_value_heads) * c.head_dim;
+  const std::size_t floats =
+      24 * hidden + 3 * attn + 2 * kv + std::max(hidden, kv) +
+      static_cast<std::size_t>(c.relative_dims) * c.num_attention_heads +
+      static_cast<std::size_t>(c.conv_width) * c.num_key_value_heads +
+      c.loop_gate_rank + c.num_attention_heads + 2 * c.expert_count +
+      2 * c.expert_used_count + 2;
+  const std::size_t halves = 3 * hidden + std::max(hidden, attn);
+  return rows * (floats * sizeof(float) + halves * sizeof(std::uint16_t));
 }
 
 /// Local-slot ring rows: the attention window plus one prompt chunk.

@@ -1,0 +1,62 @@
+{
+  "schema": "superroc-family/1",
+  "name": "qwen3.8-27b-fable-heretic",
+  "arch": "qwen35",
+  "match": {
+    "arch": "qwen35",
+    "hparams": {
+      "block_count": 65,
+      "embedding_length": 5120,
+      "feed_forward_length": 17408,
+      "head_count": 24
+    }
+  },
+  "types": "qwen3.8-27b-fable-heretic.types.tsv",
+  "reference": {
+    "repo": "kingjones777/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-Heretic-ROCmFP4-FAST-imatrix-GGUF",
+    "rev": "0e97dab26f06213bbb564227e6a60766f5927878",
+    "file": "Qwen3.8-27B-TURBO-Fable-Cold-Fusion-Heretic-Q4_0-ROCmFP4-FAST-imatrix.gguf",
+    "sha256": "04a73b3428ff0baaa4df544f3322f825ab4c803a19141dc687b8eb0b942a87f2",
+    "tensors": 866,
+    "size": 14929749952
+  },
+  "source": {
+    "repo": null,
+    "file_type": null,
+    "file": null
+  },
+  "imatrix": {
+    "policy": "none",
+    "repo": null,
+    "rev": null,
+    "file": null,
+    "sha256": null
+  },
+  "mtp": {
+    "repo": "kingjones777/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-Heretic-ROCmFP4-FAST-imatrix-GGUF",
+    "file": "mtp-Qwen3.8-27B-TURBO-Fable-Cold-Fusion-Heretic-Q4_0.gguf",
+    "ship": true,
+    "rev": "0e97dab26f06213bbb564227e6a60766f5927878",
+    "sha256": "6ce06b967545f25220a10b671ffaa88d6dc2227aa561039ce79d8a1a47ca3193",
+    "size": 1680272320,
+    "policy": "sidecar"
+  },
+  "drafter": {
+    "ship": false
+  },
+  "mmproj": {
+    "repo": "kingjones777/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-Heretic-ROCmFP4-FAST-imatrix-GGUF",
+    "file": "mmproj-Qwen3.8-27B-TURBO-Fable-Cold-Fusion-Heretic-BF16.gguf",
+    "ship": true,
+    "rev": "0e97dab26f06213bbb564227e6a60766f5927878",
+    "sha256": "809ff004953a21b2491ee8eaa828fb0f8940b184650e24f5baf21a4049def24a",
+    "size": 931146336
+  },
+  "file_pattern": "{title}-Q4_0-ROCmFP4-FAST-imatrix.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "skeleton from family-from"
+}

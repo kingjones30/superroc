@@ -21,6 +21,9 @@
 
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -384,7 +387,7 @@ int main() {
   float const_err = 0.0F;
   for (std::uint32_t j = 0; j < kHidden; ++j) {
     zero_max = std::max(zero_max, std::fabs(zero_row[j]));
-    const_err = std::max(const_err, std::fabs(const_row[j] - 0.5F));
+    const_err = std::max(const_err, OrInf(std::fabs(const_row[j] - 0.5F)));
   }
   // Limit from the format, not from the measured value: 16 uniform draws
   // span about 1.76 of the [-1,1] range, so the 2-bit step is about 0.59,
@@ -442,8 +445,8 @@ int main() {
       HostLogits(head_approx, hidden, kRows, kVocab, kHidden);
   float worst_diff = 0.0F;
   for (std::size_t i = 0; i < logits_gemv.size(); ++i) {
-    worst_diff =
-        std::max(worst_diff, std::fabs(logits_gemv[i] - logits_approx[i]));
+    worst_diff = std::max(worst_diff,
+                          OrInf(std::fabs(logits_gemv[i] - logits_approx[i])));
   }
   std::snprintf(nums, sizeof(nums), "max_abs_diff=%.6f (limit 0.005)",
                 worst_diff);
@@ -524,8 +527,8 @@ int main() {
   double wmma_err2 = 0.0;
   double wmma_ref2 = 0.0;
   for (std::size_t i = 0; i < logits_wmma.size(); ++i) {
-    wmma_worst =
-        std::max(wmma_worst, std::fabs(logits_wmma[i] - logits_wmma_host[i]));
+    wmma_worst = std::max(
+        wmma_worst, OrInf(std::fabs(logits_wmma[i] - logits_wmma_host[i])));
     const double d = static_cast<double>(logits_wmma[i]) -
                      static_cast<double>(logits_fp32_8[i]);
     wmma_err2 += d * d;
@@ -709,8 +712,9 @@ int main() {
         capped.cand_ids.begin() + static_cast<std::size_t>(r) * kTopK,
         capped.cand_ids.begin() + static_cast<std::size_t>(r + 1U) * kTopK);
     greedy_same = want == got && full.tokens[r + 1U] == capped.tokens[r + 1U];
-    worst_conf = std::max(
-        worst_conf, std::fabs(full.confidences[r] - capped.confidences[r]));
+    worst_conf =
+        std::max(worst_conf,
+                 OrInf(std::fabs(full.confidences[r] - capped.confidences[r])));
   }
   std::snprintf(nums, sizeof(nums), "rows=%u worst_conf_diff=%.8f (limit 1e-6)",
                 kRows, worst_conf);
@@ -731,9 +735,9 @@ int main() {
         capped128.cand_ids.begin() + static_cast<std::size_t>(r + 1U) * kTopK);
     greedy128_same =
         want == got && full.tokens[r + 1U] == capped128.tokens[r + 1U];
-    worst_conf128 =
-        std::max(worst_conf128,
-                 std::fabs(full.confidences[r] - capped128.confidences[r]));
+    worst_conf128 = std::max(
+        worst_conf128,
+        OrInf(std::fabs(full.confidences[r] - capped128.confidences[r])));
   }
   std::snprintf(nums, sizeof(nums), "rows=%u worst_conf_diff=%.8f (limit 1e-6)",
                 kRows, worst_conf128);
@@ -755,8 +759,8 @@ int main() {
         sampled_ok = false;
       }
     }
-    worst_sum_err =
-        std::max(worst_sum_err, static_cast<float>(std::fabs(sum - 1.0)));
+    worst_sum_err = std::max(worst_sum_err,
+                             OrInf(static_cast<float>(std::fabs(sum - 1.0))));
     sampled_ok = sampled_ok && token_in && std::fabs(sum - 1.0) < 1e-5;
   }
   std::snprintf(nums, sizeof(nums), "worst_prob_sum_err=%.7f (limit 1e-5)",
@@ -782,9 +786,9 @@ int main() {
             static_cast<std::size_t>(r + 1U) * kTopK);
     radix_same =
         want == got && full.tokens[r + 1U] == radix_greedy.tokens[r + 1U];
-    worst_conf_radix =
-        std::max(worst_conf_radix,
-                 std::fabs(full.confidences[r] - radix_greedy.confidences[r]));
+    worst_conf_radix = std::max(
+        worst_conf_radix,
+        OrInf(std::fabs(full.confidences[r] - radix_greedy.confidences[r])));
   }
   std::snprintf(nums, sizeof(nums), "rows=%u worst_conf_diff=%.8f (limit 1e-4)",
                 kRows, worst_conf_radix);
@@ -807,8 +811,8 @@ int main() {
         radix_sampled_ok = false;
       }
     }
-    worst_sum_err_radix =
-        std::max(worst_sum_err_radix, static_cast<float>(std::fabs(sum - 1.0)));
+    worst_sum_err_radix = std::max(
+        worst_sum_err_radix, OrInf(static_cast<float>(std::fabs(sum - 1.0))));
     radix_sampled_ok =
         radix_sampled_ok && token_in && std::fabs(sum - 1.0) < 1e-5;
   }

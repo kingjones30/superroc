@@ -21,6 +21,8 @@ public:
   // Evict oldest unpinned entry. Busy writers cause an immediate false result;
   // capacity is credited only after DiskStore's durable retirement succeeds.
   bool EvictOne();
+  // Metadata that evicting every unpinned entry would give back to the ledger.
+  [[nodiscard]] std::size_t EvictableMetadataBytes() const;
   // Reverse dependency quarantine is immediate, with no I/O-lock wait. Retire
   // quarantined manifests at a later idle boundary after reader pins settle.
   void Invalidate(bool private_file, DiskFileId);

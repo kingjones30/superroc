@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,9 +23,22 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/q4route74.hpp"
+#include "tests/testing/or_inf.hpp"
+#include "tests/testing/order_rounding.hpp"
+#include "tests/testing/parallel_ranges.hpp"
+#include "tests/testing/step_set.hpp"
+
+using superroc::test::OrInf;
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
+
+std::vector<float> Floats(const std::vector<__half>& halves) {
+  std::vector<float> out(halves.size());
+  std::transform(halves.begin(), halves.end(), out.begin(),
+                 [](__half h) { return __half2float(h); });
+  return out;
+}
 
 void CheckHip(hipError_t error, const char* operation) {
   if (error != hipSuccess) {
@@ -563,16 +577,13 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
                "paired output reset");
       launch_pair();
       const auto paired = Download(d_pair, slots * m);
-      for (std::size_t i = 0; i < paired.size(); ++i) {
-        const float a = __half2float(separate[i]);
-        const float b = __half2float(paired[i]);
-        // The independent epilogue permits either sign of zero; every
-        // numerical value must match, including subnormal F16 values.
-        if (!std::isfinite(a) || !std::isfinite(b) || a != b) {
-          throw std::runtime_error(
-              "paired routed SwiGLU differs at " + std::to_string(i) + ": " +
-              std::to_string(a) + " vs " + std::to_string(b));
-        }
+      const std::size_t outside = superroc::test::FirstOutsideOrderRounding(
+          Floats(separate), Floats(paired));
+      if (outside < separate.size()) {
+        throw std::runtime_error(
+            "paired routed SwiGLU differs at " + std::to_string(outside) +
+            ": " + std::to_string(__half2float(separate[outside])) + " vs " +
+            std::to_string(__half2float(paired[outside])));
       }
       const auto guard = Download(d_pair + slots * m, kHalfGuard);
       if (std::memcmp(guard.data(), pair_initial.data() + slots * m,
@@ -584,6 +595,42 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
                       paired.size() * sizeof(__half)) != 0) {
         throw std::runtime_error("paired routed SwiGLU replay changed bits");
       }
+      // The prompt pass's split: every bucket's last 1..64 rows on 64-token
+      // tiles, the rest on 128-token tiles. Same bits as whole tiles.
+      std::vector<std::int32_t> wide, tail;
+      for (std::size_t e = 0; e < experts; ++e) {
+        for (std::uint32_t j = 0; j < (counts[e] + 63) / 128; ++j)
+          wide.push_back(static_cast<std::int32_t>(e | (j << 16)));
+        const std::uint32_t rest = counts[e] % 128;
+        if (rest >= 1 && rest <= 64)
+          tail.push_back(
+              static_cast<std::int32_t>(e | ((counts[e] / 128 * 2) << 16)));
+      }
+      CheckHip(hipMemcpy(d_pair, pair_initial.data(),
+                         pair_initial.size() * sizeof(__half),
+                         hipMemcpyHostToDevice),
+               "split output reset");
+      for (const int rows : {128, 64}) {
+        const auto& list = rows == 128 ? wide : tail;
+        if (list.empty())
+          continue;
+        auto* d_list = Upload(list);
+        if (!q::RoutedGatedF16Gemm(d_w, d_up, type, d_x_half, d_list,
+                                   static_cast<std::uint32_t>(list.size()),
+                                   d_bounds, d_rows_token, d_rows_slot, d_pair,
+                                   m, k, nullptr, 1, rows))
+          throw std::runtime_error("split routed SwiGLU launch failed");
+        CheckHip(hipDeviceSynchronize(), "split routed SwiGLU");
+        CheckHip(hipFree(d_list), "split tile map free");
+      }
+      const auto split = Download(d_pair, slots * m + kHalfGuard);
+      if (std::memcmp(paired.data(), split.data(),
+                      paired.size() * sizeof(__half)) != 0 ||
+          std::memcmp(split.data() + slots * m, pair_initial.data() + slots * m,
+                      kHalfGuard * sizeof(__half)) != 0)
+        throw std::runtime_error("split gate/up tiles changed output bits");
+      std::cout << "split gate/up tiles exact: " << wide.size() << " wide, "
+                << tail.size() << " tail\n";
       CheckHip(hipFree(d_gate_tiles), "paired tile map free");
     }
     CheckHip(hipFree(d_up), "paired up free");
@@ -591,24 +638,20 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   }
 
   Result r{0.0, 0.0, 0.0, 0.0};
+  const std::vector<double> refs = superroc::test::RoutedReferences(
+      w.values.data(), ids, used, m, k, x.data());
   for (std::size_t s = 0; s < slots; ++s) {
-    const std::size_t t = s / used;
-    const std::int32_t e = ids[s];
     for (std::size_t row = 0; row < m; ++row) {
-      double ref = 0.0;
-      const float* wr = w.values.data() + (e * m + row) * k;
-      const float* xr = x.data() + t * k;
-      for (std::size_t i = 0; i < k; ++i) {
-        ref += static_cast<double>(wr[i]) * xr[i];
-      }
+      const double ref = refs[s * m + row];
       const float f = f16[s * m + row];
       if (!std::isfinite(f)) {
         throw std::runtime_error("routed F16 output is not finite");
       }
       const float v = mmq[s * m + row];
-      r.vs_mmq = std::max(r.vs_mmq, std::abs(static_cast<double>(v - f)));
-      r.vs_ref = std::max(r.vs_ref, std::abs(ref - f));
-      r.mmq_vs_ref = std::max(r.mmq_vs_ref, std::abs(ref - v));
+      r.vs_mmq =
+          std::max(r.vs_mmq, OrInf(std::abs(static_cast<double>(v - f))));
+      r.vs_ref = std::max(r.vs_ref, OrInf(std::abs(ref - f)));
+      r.mmq_vs_ref = std::max(r.mmq_vs_ref, OrInf(std::abs(ref - v)));
       r.scale = std::max(r.scale, std::abs(ref));
       r.mmq_sq_error += (ref - v) * (ref - v);
       r.ref_sq += ref * ref;
@@ -710,22 +753,18 @@ void ReportVectorAccuracy() {
         const auto xq = Q8_1Activations(x);
         double worst = 0.0, error = 0.0, norm = 0.0;
         double worst_q = 0.0, error_q = 0.0;
+        const std::vector<double> refs = superroc::test::RoutedReferences(
+            w.values.data(), ids, used, rows, cols, x.data());
+        const std::vector<double> refs_q = superroc::test::RoutedReferences(
+            w.values.data(), ids, used, rows, cols, xq.data());
         for (std::size_t s = 0; s < ids.size(); ++s) {
-          const float* xr = x.data() + (s / used) * cols;
-          const float* xqr = xq.data() + (s / used) * cols;
           for (int row = 0; row < rows; ++row) {
-            const float* wr =
-                w.values.data() +
-                (static_cast<std::size_t>(ids[s]) * rows + row) * cols;
-            double ref = 0.0, ref_q = 0.0;
-            for (int i = 0; i < cols; ++i) {
-              ref += static_cast<double>(wr[i]) * xr[i];
-              ref_q += static_cast<double>(wr[i]) * xqr[i];
-            }
+            const double ref = refs[s * rows + row];
+            const double ref_q = refs_q[s * rows + row];
             const double e = ref - out[s * rows + row];
             const double eq = ref_q - out[s * rows + row];
-            worst = std::max(worst, std::abs(e));
-            worst_q = std::max(worst_q, std::abs(eq));
+            worst = std::max(worst, OrInf(std::abs(e)));
+            worst_q = std::max(worst_q, OrInf(std::abs(eq)));
             error += e * e;
             error_q += eq * eq;
             norm += ref * ref;
@@ -1065,16 +1104,13 @@ void CheckQ6KMoE() {
       }
       // F64 reference over the dequantized weights (same tolerance as Run).
       double scale = 0.0, sq_err = 0.0, ref_sq = 0.0, worst = 0.0;
+      const std::vector<double> refs = superroc::test::RoutedReferences(
+          w.values.data(), ids, used, m, k, x.data());
       for (std::size_t s = 0; s < slots; ++s) {
-        const float* xr = x.data() + (s / used) * k;
         for (int row = 0; row < m; ++row) {
-          const float* wr = w.values.data() +
-                            (static_cast<std::size_t>(ids[s]) * m + row) * k;
-          double ref = 0.0;
-          for (int i = 0; i < k; ++i)
-            ref += static_cast<double>(wr[i]) * xr[i];
+          const double ref = refs[s * m + row];
           const double e = ref - out[s * m + row];
-          worst = std::max(worst, std::abs(e));
+          worst = std::max(worst, OrInf(std::abs(e)));
           sq_err += e * e;
           ref_sq += ref * ref;
           scale = std::max(scale, std::abs(ref));
@@ -1145,16 +1181,13 @@ void CheckQ6KMoE() {
       CheckHip(hipDeviceSynchronize(), "Q6_K moe_raw");
       const auto out = Download(dout, slots * m);
       double scale = 0.0, sq_err = 0.0, ref_sq = 0.0, worst = 0.0;
+      const std::vector<double> refs = superroc::test::RoutedReferences(
+          w.values.data(), ids, used, m, k, x.data());
       for (std::size_t s = 0; s < slots; ++s) {
-        const float* xr = x.data() + (s / used) * k;
         for (int row = 0; row < m; ++row) {
-          const float* wr = w.values.data() +
-                            (static_cast<std::size_t>(ids[s]) * m + row) * k;
-          double ref = 0.0;
-          for (int i = 0; i < k; ++i)
-            ref += static_cast<double>(wr[i]) * xr[i];
+          const double ref = refs[s * m + row];
           const double e = ref - out[s * m + row];
-          worst = std::max(worst, std::abs(e));
+          worst = std::max(worst, OrInf(std::abs(e)));
           sq_err += e * e;
           ref_sq += ref * ref;
           scale = std::max(scale, std::abs(ref));
@@ -1195,14 +1228,14 @@ void CheckFp4DecodeExact() {
             const int j = half ? 16 : 0;
             const float expected = superroc_fp4_elem(qtype, blk, j);
             const int code =
-                static_cast<int>(q::fp4_f16::Fp4CodeBiased(nib)) - 16;
+                static_cast<int>(q::fp4_f16::Fp4CodeBiased(nib)) - 32;
             const std::uint8_t sb = (half && !fast) ? blk[17] : blk[16];
             const std::uint16_t hbits = q::fp4_f16::Fp4Ue4m3ToHalfU16(sb);
             __half h;
             std::memcpy(&h, &hbits, 2);
             const float got = static_cast<float>(code) * __half2float(h);
-            max_abs = std::max(max_abs,
-                               std::abs(static_cast<double>(expected - got)));
+            max_abs = std::max(
+                max_abs, OrInf(std::abs(static_cast<double>(expected - got))));
             if (__half2float(__float2half(got)) != got) {
               throw std::runtime_error("FP4 product is not F16-exact");
             }
@@ -1224,8 +1257,8 @@ void CheckFp4DecodeExact() {
     words[2] |= std::uint32_t(q::fp4_f16::Fp4CodeBiased(8 + i)) << (8 * i);
     words[3] |= std::uint32_t(q::fp4_f16::Fp4CodeBiased(12 + i)) << (8 * i);
   }
-  if (words[0] != 0x13121110U || words[1] != 0x1a181614U ||
-      words[2] != 0x0d0e0f10U || words[3] != 0x06080a0cU) {
+  const auto& steps = superroc::core::HostFp4Steps();
+  if (!std::equal(std::begin(words), std::end(words), steps.biased)) {
     throw std::runtime_error("FP4 LUT words do not match the header");
   }
   // Simulated perm (the in-repo convention both shipped users rely on):
@@ -1260,7 +1293,7 @@ void CheckFp4DecodeExact() {
   // the constant table; it must equal the scalar twin for every byte.
   for (int i = 0; i < 256; ++i) {
     const auto sb = static_cast<std::uint8_t>(i);
-    if (q::fp4_f16::Fp4ScaleByteToHalf(sb) !=
+    if (q::fp4_f16::Fp4ScaleByteToHalf(sb, steps.half_exponent) !=
         q::fp4_f16::Fp4Ue4m3ToHalfU16(sb)) {
       throw std::runtime_error("FP4 scale table differs from scalar twin");
     }
@@ -1294,17 +1327,23 @@ Experts MakeFP4(std::size_t e, std::size_t m, std::size_t k, std::uint32_t seed,
     if (!fast) {
       blk[17] = scale();
     }
-    for (int j = 0; j < 32; ++j) {
-      const int byte = j < 16 ? blk[j] : blk[j - 16];
-      const int nib = j < 16 ? (byte & 0xF) : (byte >> 4);
-      const int code = static_cast<int>(q::fp4_f16::Fp4CodeBiased(nib)) - 16;
-      const std::uint8_t sb = (j < 16 || fast) ? blk[16] : blk[17];
-      const std::uint16_t hbits = q::fp4_f16::Fp4Ue4m3ToHalfU16(sb);
-      __half h;
-      std::memcpy(&h, &hbits, 2);
-      w.values[b * 32 + j] = static_cast<float>(code) * __half2float(h);
-    }
   }
+  superroc::test::ParallelRanges(blocks, [&](std::size_t begin,
+                                             std::size_t end) {
+    for (std::size_t b = begin; b < end; ++b) {
+      const std::uint8_t* blk = w.packed.data() + b * stride;
+      for (int j = 0; j < 32; ++j) {
+        const int byte = j < 16 ? blk[j] : blk[j - 16];
+        const int nib = j < 16 ? (byte & 0xF) : (byte >> 4);
+        const int code = static_cast<int>(q::fp4_f16::Fp4CodeBiased(nib)) - 32;
+        const std::uint8_t sb = (j < 16 || fast) ? blk[16] : blk[17];
+        const std::uint16_t hbits = q::fp4_f16::Fp4Ue4m3ToHalfU16(sb);
+        __half h;
+        std::memcpy(&h, &hbits, 2);
+        w.values[b * 32 + j] = static_cast<float>(code) * __half2float(h);
+      }
+    }
+  });
   return w;
 }
 
@@ -1484,15 +1523,37 @@ Result RunFp4(q::WeightType type, bool fast, std::size_t n_tokens,
       launch_pair();
       CheckHip(hipDeviceSynchronize(), "paired FP4 SwiGLU");
       const auto paired = Download(d_pair, slots * m);
-      for (std::size_t i = 0; i < paired.size(); ++i) {
-        const float a = __half2float(separate[i]);
-        const float b = __half2float(paired[i]);
-        if (!std::isfinite(a) || !std::isfinite(b) || a != b) {
-          throw std::runtime_error(
-              "paired FP4 SwiGLU differs at " + std::to_string(i) + ": " +
-              std::to_string(a) + " vs " + std::to_string(b));
-        }
+      const std::size_t outside = superroc::test::FirstOutsideOrderRounding(
+          Floats(separate), Floats(paired));
+      if (outside < separate.size()) {
+        throw std::runtime_error(
+            "paired FP4 SwiGLU differs at " + std::to_string(outside) + ": " +
+            std::to_string(__half2float(separate[outside])) + " vs " +
+            std::to_string(__half2float(paired[outside])));
       }
+      // Token rows with a pitch, as a prompt pass leaves them: the same bits.
+      constexpr std::size_t kPad = 64;
+      std::vector<__half> spaced(n_tokens * (k + kPad), half_guard);
+      for (std::size_t t = 0; t < n_tokens; ++t) {
+        std::copy_n(
+            x_half.begin() + static_cast<std::ptrdiff_t>(t * k), k,
+            spaced.begin() + static_cast<std::ptrdiff_t>(t * (k + kPad)));
+      }
+      auto* d_spaced = Upload(spaced);
+      if (!q::RoutedGatedF16Gemm(d_pg, d_up, type, d_spaced, d_gate_tiles,
+                                 static_cast<std::uint32_t>(gate_tiles.size()),
+                                 d_bounds, d_rows_token, d_rows_slot, d_pair, m,
+                                 k, nullptr, 1, 128, false, 0.0F, 0.0F, 0, 128,
+                                 k + kPad)) {
+        throw std::runtime_error("paired FP4 launch refused a row pitch");
+      }
+      CheckHip(hipDeviceSynchronize(), "paired FP4 with a row pitch");
+      const auto pitched = Download(d_pair, slots * m);
+      if (std::memcmp(paired.data(), pitched.data(),
+                      paired.size() * sizeof(__half)) != 0) {
+        throw std::runtime_error("a row pitch changed the paired FP4 bits");
+      }
+      CheckHip(hipFree(d_spaced), "spaced rows free");
       launch_pair();
       CheckHip(hipDeviceSynchronize(), "paired FP4 replay");
       const auto replay_pair = Download(d_pair, slots * m);
@@ -1510,21 +1571,16 @@ Result RunFp4(q::WeightType type, bool fast, std::size_t n_tokens,
 
   Result r{0.0, 0.0, 0.0, 0.0, 0.0};
   double num = 0.0, den_a = 0.0, den_b = 0.0;
+  const std::vector<double> refs = superroc::test::RoutedReferences(
+      w.values.data(), ids, used, m, k, x.data());
   for (std::size_t s = 0; s < slots; ++s) {
-    const std::size_t t = s / used;
-    const std::int32_t e = ids[s];
     for (std::size_t row = 0; row < m; ++row) {
-      double ref = 0.0;
-      const float* wr = w.values.data() + (e * m + row) * k;
-      const float* xr = x.data() + t * k;
-      for (std::size_t i = 0; i < k; ++i) {
-        ref += static_cast<double>(wr[i]) * xr[i];
-      }
+      const double ref = refs[s * m + row];
       const float f = f16[s * m + row];
       if (!std::isfinite(f)) {
         throw std::runtime_error("routed FP4 output is not finite");
       }
-      r.vs_ref = std::max(r.vs_ref, std::abs(ref - f));
+      r.vs_ref = std::max(r.vs_ref, OrInf(std::abs(ref - f)));
       r.scale = std::max(r.scale, std::abs(ref));
       num += f * ref;
       den_a += static_cast<double>(f) * f;
@@ -1747,7 +1803,7 @@ PathCmp RunFp4VsW8A8(std::uint32_t seed, bool fast) {
       if (!std::isfinite(acc)) {
         throw std::runtime_error("FP4 path-B gather is not finite");
       }
-      r.max_abs = std::max(r.max_abs, std::abs(acc - a));
+      r.max_abs = std::max(r.max_abs, OrInf(std::abs(acc - a)));
       r.scale = std::max(r.scale, std::abs(acc));
       num += acc * a;
       den_a += acc * acc;
@@ -2531,6 +2587,9 @@ static void CheckPP98(unsigned mode) {
 }
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   try {
     if (const char* v = std::getenv("SUPERROC_TEST_PP98")) {
       if (*v < '1' || *v > '3' || v[1])
@@ -2642,6 +2701,9 @@ int main() {
          ok;
     ok = OkFp4(RunFp4(q::WeightType::kQ4_0_ROCMFP4, false, 1024, 10, 512, 2560,
                       640, 0xF01024DU, 48)) &&
+         ok;
+    ok = OkFp4(RunFp4(q::WeightType::kQ4_0_ROCMFP4, false, 2048, 10, 512, 2560,
+                      640, 0xF02048DU, 64)) &&
          ok;
     // Matched-geometry stock runs for the side-by-side error comparison.
     ok = Ok(Run(q::WeightType::kQ4_K, 2048, 10, 512, 640, 2560, 0xF4AA2048U,

@@ -133,6 +133,35 @@ Message ToolResult(const std::string& call_id, const std::string& name,
   return message;
 }
 
+void TestClosedThoughtHistory() {
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+  RenderOptions off = OptionsWith({kShellJson}, false);
+  const std::vector<Message> p1_messages = {TextMessage("user", "A")};
+  const std::vector<Message> p2_messages = {TextMessage("user", "A"),
+                                            TextMessage("assistant", "text"),
+                                            TextMessage("user", "B")};
+  std::string error;
+  const auto p1 = RenderChat(p1_messages, off, &error);
+  const auto p2 = RenderChat(p2_messages, off, &error);
+  if (!p1.has_value() || !p2.has_value() || p2->rfind(*p1 + "text", 0) != 0) {
+    Fail("closed history: P2 does not start with P1+text");
+  }
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+  const auto p2_off = RenderChat(p2_messages, off, &error);
+  if (!p2_off.has_value() || p2_off->rfind(*p1 + "text", 0) == 0) {
+    Fail("switch off: closed thought in earlier turn");
+  }
+  RenderOptions on = OptionsWith({kShellJson}, true);
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+  const auto on0 = RenderChat(p2_messages, on, &error);
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+  const auto on1 = RenderChat(p2_messages, on, &error);
+  if (!on0.has_value() || !on1.has_value() || *on0 != *on1) {
+    Fail("thinking on: switch changes output");
+  }
+  std::printf("PASS gemma4 closed history\n");
+}
+
 void FixtureA() {
   ExpectRender("A tools-only", {}, OptionsWith({kShellJson}), kGoldenA);
 }
@@ -188,9 +217,12 @@ void FixtureC() {
 }  // namespace
 
 int main() {
+  // Fixtures stay as the maker's template: no closed thought in earlier turns.
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
   FixtureA();
   FixtureB();
   FixtureC();
+  TestClosedThoughtHistory();
   std::printf(
       "gemma4 tool render: 3/3 byte-identical to the official "
       "template\n");

@@ -61,6 +61,16 @@ bool DsaPrefillIndexerTopk(const float* scores, std::int32_t* index_out,
                            std::uint32_t start_pos, std::uint32_t context,
                            hipStream_t stream);
 
+/// Both steps above for a whole pass, in as many row blocks as fit into
+/// `room` floats at `work`: rows are independent, so the lists are the same
+/// for any room. Needs room for 16 rows of `context` scores.
+bool DsaPrefillIndexerSelect(const float* q_index, const float* weights,
+                             const __half* key_cache, float* work,
+                             std::size_t room, std::int32_t* index_out,
+                             std::int32_t* count_out, std::uint32_t tokens,
+                             std::uint32_t start_pos, std::uint32_t context,
+                             hipStream_t stream, bool topk_only = false);
+
 /// Sparse attention: row t attends exactly the keys in index_out row t
 /// (stride kDsaTopK), bounded by count_out[t]; keys above the query's
 /// position are masked. Two tokens per block; each gathered K/V row

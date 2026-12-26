@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "src/models/flint/hip/flint_matrix_attention.hpp"
 #include "src/models/flint/north_prefill_plan.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -169,6 +170,32 @@ inline bool FlintFfnHeadEnabled() {
   return enabled;
 }
 
+// SUPERROC_FLINT_QKV_HEADS=1 runs the q/k norm, rope and cache writes inside
+// the launch of the Q8_0 q/k/v projections (LaunchFlintQkvHeads: the block that
+// completes a head finishes it), for the one-token step and the check pass of
+// two to four rows. Same bits as the two launches. Read once; default off.
+inline bool FlintQkvHeadsEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_QKV_HEADS");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
+// SUPERROC_FLINT_ROWS_FUSED=1 gives the check pass of two to four rows the
+// launches of the one-token step (the attention's output projection with the
+// add, the norm and the Q8_1 copy; the router with the shared gate and up; the
+// expert gate and up with the Q8_1 copy; the down projections with the add and
+// the next norm), and the step itself that last one. Same bits as the separate
+// launches. Read once; default off.
+inline bool FlintRowsFusedEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_ROWS_FUSED");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
 // SUPERROC_FLINT_FFN_TAIL=1 runs the shared expert's Q8_0 down projection
 // inside the routed experts' down launch (superroc_fp4_expert_ffn_dev_xq_side:
 // the same per-output arithmetic as the separate GEMV). Read once; default
@@ -286,13 +313,15 @@ inline std::uint32_t FlintSplitsFull() {
 // teams cover whole 128-key tiles from 1K context up; measured faster per
 // round than 32 at 16K and 32K. Single-row decode keeps FlintSplitsFull():
 // one row with 8 splits fills too few blocks and measured slower at 16K/32K.
+// The matrix unit's kernel takes 20 for a step and a pass alike: 40 blocks
+// with two KV heads.
 // An explicit SUPERROC_FLINT_SPLITS_FULL value wins (same parsing as
 // FlintSplitsFull()). Read once.
 inline std::uint32_t FlintSplitsFullKv16() {
   static const std::uint32_t splits = [] {
     const char* env = std::getenv("SUPERROC_FLINT_SPLITS_FULL");
     if (env == nullptr || env[0] == '\0')
-      return 8U;
+      return FlintMatrixRowsOn() ? 20U : 8U;
     return FlintSplitsFull();
   }();
   return splits;
@@ -544,6 +573,20 @@ inline bool FlintFuseResAddEnabled() {
     std::uint32_t n_splits, float* partial, const float* sinks,
     hipStream_t stream);
 
+// SUPERROC_FLINT_QKV_HEADS: the Q8_0 projections w[0..2] (q, k, v) of `rows`
+// (1..4) consecutive normed rows x and LaunchFlintFusedQkRopeRows behind them,
+// in one launch. Refused (nothing queued) unless head_dim is 128, hidden a
+// multiple of 32 and both widths at most 4096.
+[[nodiscard]] FlintLaunchStatus LaunchFlintQkvHeads(
+    const void* const w[3], const float* x, std::size_t hidden, float* q,
+    float* k, float* v, const float* q_norm, const float* k_norm,
+    float* k_cache, float* v_cache, void* kv_f16, std::uint32_t layer,
+    const std::uint32_t* d_pos, std::uint32_t rows, bool use_rope,
+    std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim,
+    std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
+    hipStream_t stream);
+
 // Flint (SUPERROC_FLINT_FUSE_QKROPE): one launch replacing q per-head RMSNorm,
 // k per-head RMSNorm, rope (q,k; skipped when use_rope is false), the fp32 KV
 // write and the F16 KV write. q/k are normed and roped in place (scratch
@@ -610,6 +653,16 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
     const void* shexp_up_q8_0, float* shexp_out, std::size_t shexp_ff,
     hipStream_t stream);
 
+// LaunchFlintFfnHead for two to four consecutive rows: x, logits, ids, weights
+// and shexp_out hold one row after another, every matrix is read once, and each
+// row has the bits of its own LaunchFlintFfnHead.
+[[nodiscard]] FlintLaunchStatus LaunchFlintFfnHeadRows(
+    const float* x, const void* gate_inp_f16, const float* bias,
+    std::uint32_t k, std::uint32_t n_expert, std::uint32_t n_used,
+    std::uint32_t rows, float* logits, int* ids, float* weights,
+    const void* shexp_gate_q8_0, const void* shexp_up_q8_0, float* shexp_out,
+    std::size_t shexp_ff, hipStream_t stream);
+
 // Flint (SUPERROC_FLINT_OPROJ_NORM): the Q8_0 attention output projection
 // (y = A[m][k] . x, LaunchGEMV) and LaunchLfm2AddRMSNormQ8(hidden, y, weight,
 // out, qs, ds, m, eps) in one launch; the block that completes the
@@ -669,14 +722,30 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
 // positions), reading the position-major F16 cache planes (layer `layer`,
 // [position][kv_head][128]). Writes the same bytes as LaunchQwenWmmaAttention
 // for these layers with SUPERROC_ATTN_FASTEDGE=1 and the window interior
-// shortcut off (no gate, the per-head sink, no log-sum-exp). Refused (nothing
-// launched) for another geometry or for batch < 256.
+// shortcut off (no gate, the per-head sink, no log-sum-exp); with `half_out`
+// the same values rounded to F16. Refused (nothing launched) for another
+// geometry or for batch < 256.
 [[nodiscard]] FlintLaunchStatus LaunchFlintFullAttnPrefill(
-    const float* q, const void* k_f16, const void* v_f16, float* out,
+    const float* q, const void* k_f16, const void* v_f16, void* out,
     std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t window,
-    const float* sinks, hipStream_t stream);
+    const float* sinks, hipStream_t stream, bool half_out = false);
+
+// The query and key rows of a prompt pass between their products and the
+// attention, head_dim 128, in one launch: LaunchBatchedPerHeadRMSNormWarp on
+// both, LaunchBatchedRoPE over all 128 values (`rope`), and the keys and values
+// in the cache as LaunchGlimmerBatchedWriteKv and, with `kv_f16`, as
+// LaunchGlimmerCastKvFp16Range store them. `q` is rewritten in place; `k`
+// keeps the product. Same bytes. `plane` is the distance from the keys to the
+// values in both caches.
+[[nodiscard]] FlintLaunchStatus LaunchFlintPromptQkKv(
+    float* q, const float* k, const float* v, const float* q_norm,
+    const float* k_norm, float* kv_f32, void* kv_f16, std::size_t plane,
+    std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
+    std::uint32_t max_context, std::uint32_t num_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, bool rope,
+    float rope_theta, float eps, hipStream_t stream);
 
 // MiniCPM5 (minicpm5_moe): elementwise x[i] *= sigmoid(g[i]) over n floats
 // (attention gate applied after the attention launcher, before attn_output).

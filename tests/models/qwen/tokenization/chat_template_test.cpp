@@ -19,6 +19,7 @@
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
 #include "tests/models/chat_template_golden_helpers.hpp"
+#include "tests/models/effort_levels_check.hpp"
 
 using superroc::tokenization::kEndOfText;
 using superroc::tokenization::kImagePad;
@@ -204,6 +205,62 @@ void TestReasoningEffortAndPreservation() {
          "Visible historical assistant content is retained");
   Expect(rendered->ends_with("<|im_start|>assistant\n<think>\n"),
          "Thinking generation starts inside the reasoning block");
+}
+
+void TestReasoningEffortLevels() {
+  using superroc::tokenization::ChatMessage;
+  using superroc::tokenization::ChatRole;
+  using superroc::tokenization::QwenChatTemplate;
+  using superroc::tokenization::ResolveQwenChatOptions;
+  using Profile = QwenChatTemplate::Profile;
+  const std::vector<ChatMessage> messages = {{ChatRole::kUser, "Hello"}};
+  const std::string wrong = superroc::testing::CheckEffortLevels(
+      QwenChatTemplate::ReasoningEffortLevels(Profile::kQwen38Reasoning),
+      [&](superroc::ReasoningEffort effort) {
+        return QwenChatTemplate::Render(
+            messages, ResolveQwenChatOptions({.effort = effort}));
+      });
+  Expect(wrong.empty(), "Qwen3.8 effort levels: " + wrong);
+  for (const auto profile :
+       {Profile::kLegacyChatMl, Profile::kLfm2, Profile::kMiniCpm5,
+        Profile::kFlint, Profile::kNorth}) {
+    Expect(QwenChatTemplate::ReasoningEffortLevels(profile).empty(),
+           "A template that only switches thinking lists no levels");
+  }
+
+  // A model file: what its own template says, not what its name says.
+  const auto levels = [](const std::string& name, const std::string& pre,
+                         const std::string& text) {
+    GgufTemplateBuilder builder;
+    builder.AddMetadataString("general.name", name);
+    builder.AddMetadataString("tokenizer.ggml.pre", pre);
+    if (!text.empty()) {
+      builder.AddMetadataString("tokenizer.chat_template", text);
+    }
+    const auto binary = builder.Build();
+    std::string err;
+    const auto reader = superroc::core::GgufReader::OpenMemory(
+        binary.data(), binary.size(), &err);
+    Expect(reader != nullptr, "Effort level GGUF opens");
+    return QwenChatTemplate::ReasoningEffortLevels(*reader);
+  };
+  std::string reference = ReadText(SUPERROC_QWEN38_CHAT_TEMPLATE_REFERENCE);
+  if (reference.ends_with('\n')) {
+    reference.pop_back();
+  }
+  const std::vector<std::string> qwen38 = {"low", "medium", "xhigh"};
+  const std::vector<std::string> qwen4 = {"low", "high", "xhigh"};
+  Expect(levels("Qwen3.8-27B", "qwen35", reference) == qwen38,
+         "The pinned Qwen3.8 template has levels");
+  Expect(levels("Finetune", "qwen35", reference + " ") == qwen38,
+         "A reworded template that kept the setting has them too");
+  Expect(levels("Qwen4-35B-A3B", "qwen4", reference) == qwen4,
+         "The Qwen4 pre-tokenizer selects the Qwen4 levels");
+  Expect(levels("Qwen3.8-distill", "qwen35",
+                "{% if enable_thinking %}<think>{% endif %}")
+             .empty(),
+         "A template without the setting has no levels");
+  Expect(levels("Qwen3.5-9B", "qwen35", "").empty(), "No template, no levels");
 }
 
 void TestBoundedOutputLimit() {
@@ -440,26 +497,37 @@ void TestHuggingFaceRenderedGoldens() {
                                         history[1],
                                         {role, "Late instructions"},
                                         history[2]};
-    const std::vector<ChatMessage> leading{late[0], late[3], late[1], late[2],
-                                           late[4]};
+    const std::vector<ChatMessage> without{late[0], late[1], late[2], late[4]};
     const auto rendered = QwenChatTemplate::Render(late, tools, options);
-    Expect(rendered &&
-               rendered == QwenChatTemplate::Render(leading, tools, options) &&
-               rendered->find("Be concise.\nLate instructions<|im_end|>") !=
-                   std::string::npos,
-           "Late system/developer messages join the leading system turn");
+    auto expected = QwenChatTemplate::Render(without, tools, options);
+    Expect(rendered && expected, "Late system/developer messages render");
+    // Everything else is as without the message, the leading turn included.
+    const auto question = expected->rfind("<|im_start|>user\n");
+    expected->insert(question,
+                     "<|im_start|>system\nLate instructions<|im_end|>\n");
+    Expect(*rendered == *expected,
+           "Late system/developer messages are a turn where they were sent");
   }
-  for (const auto role : {ChatRole::kSystem, ChatRole::kDeveloper,
-                          ChatRole::kAssistant, ChatRole::kTool}) {
+  // The reference refuses a chat without a user message; clients send them.
+  for (const auto& [role, turn] : {std::pair{ChatRole::kSystem, "system"},
+                                   std::pair{ChatRole::kDeveloper, "system"},
+                                   std::pair{ChatRole::kAssistant, "assistant"},
+                                   std::pair{ChatRole::kTool, "user"}}) {
     std::string error;
-    Expect(!QwenChatTemplate::Render(
-               std::vector<ChatMessage>{{role, "No user query"}}, {}, &error) &&
-               error == "No user query found in messages.",
-           "A system/assistant/tool-only transcript has no user query");
+    const auto alone = QwenChatTemplate::Render(
+        std::vector<ChatMessage>{{role, "No user query"}}, {}, &error);
+    const auto start = alone ? alone->find(std::string("<|im_start|>") + turn)
+                             : std::string::npos;
+    Expect(alone && start < alone->find("No user query") &&
+               alone->find("No user query") != std::string::npos,
+           std::string("A chat with only this message renders: ") + turn + " " +
+               error);
   }
-  Expect(!QwenChatTemplate::Render(std::vector<ChatMessage>{
-             {ChatRole::kUser, "<tool_response>result</tool_response>"}}),
-         "A wrapped tool response is not a user query");
+  Expect(QwenChatTemplate::Render(
+             std::vector<ChatMessage>{
+                 {ChatRole::kUser, "<tool_response>result</tool_response>"}})
+             .has_value(),
+         "A wrapped tool response alone renders");
 }
 
 void TestRenderAndTokenize() {
@@ -1261,6 +1329,143 @@ void TestStableBoundaryPrecedesReplacedFinalUserTurn() {
          "opening turn keeps the boundary before the generation prompt");
 }
 
+// Agent clients send system messages in the middle of a chat. A request that
+// adds one must keep every byte before it, or the server reads the whole
+// prompt again.
+void TestLaterSystemMessagesKeepThePrefix() {
+  using superroc::tokenization::ChatMessage;
+  using superroc::tokenization::ChatRole;
+  using superroc::tokenization::ChatTemplateOptions;
+  using superroc::tokenization::ContentSpan;
+  using superroc::tokenization::GenerationPrompt;
+  using superroc::tokenization::QwenChatTemplate;
+  using Profile = QwenChatTemplate::Profile;
+
+  ChatMessage call{ChatRole::kAssistant, "", "", "Look first."};
+  call.tool_calls.push_back(
+      {.id = "call_1",
+       .name = "read",
+       .arguments = {{.name = "path", .value = "a.txt"}}});
+  const std::vector<ChatMessage> chat = {
+      {ChatRole::kSystem, "You are an agent."},
+      {ChatRole::kDeveloper, "Be terse."},
+      {ChatRole::kUser, "Read the file."},
+      call,
+      {ChatRole::kTool, "file text"},
+  };
+  for (const auto profile : {Profile::kQwen38Reasoning, Profile::kLegacyChatMl})
+    for (const auto role : {ChatRole::kSystem, ChatRole::kDeveloper})
+      for (const bool thinking : {false, true}) {
+        ChatTemplateOptions options;
+        options.add_generation_prompt = true;
+        options.enable_thinking = thinking;
+        const auto render = [&](const std::vector<ChatMessage>& messages) {
+          std::size_t stable = 0;
+          const auto text = QwenChatTemplate::RenderForProfile(
+              profile, messages, {}, options, nullptr, nullptr, &stable);
+          Expect(text.has_value(), "Chat with later system messages renders");
+          return std::pair{*text, stable};
+        };
+        const auto finished = [&](std::string text) {
+          Expect(text.ends_with(GenerationPrompt(thinking)),
+                 "Prompt ends with the generation prompt");
+          text.resize(text.size() - GenerationPrompt(thinking).size());
+          return text;
+        };
+
+        // A reply, a reminder and a question after a served request.
+        auto next = chat;
+        next.push_back({ChatRole::kAssistant, "Done.", "", "It is read."});
+        next.push_back({role, " Plan mode is on.\n"});
+        next.push_back({ChatRole::kUser, "Next?"});
+        const auto first = finished(render(chat).first);
+        const auto second = finished(render(next).first);
+        Expect(second ==
+                   first +
+                       "<|im_start|>assistant\n<think>\nIt is read.\n</think>"
+                       "\n\nDone.<|im_end|>\n"
+                       "<|im_start|>system\nPlan mode is on.<|im_end|>\n"
+                       "<|im_start|>user\nNext?<|im_end|>\n",
+               "A reminder is written in place after the served prompt");
+
+        // A chat that ends with the reminder, then goes on. The boundary for
+        // reuse is the end of the reminder.
+        auto ends = chat;
+        ends.push_back({role, "Plan mode is on."});
+        const auto [ends_text, ends_stable] = render(ends);
+        Expect(finished(ends_text) ==
+                   first + "<|im_start|>system\nPlan mode is on.<|im_end|>\n",
+               "A chat may end with a system message");
+        auto goes_on = ends;
+        goes_on.push_back({ChatRole::kAssistant, "Done."});
+        goes_on.push_back({role, "Plan mode is off."});
+        goes_on.push_back({ChatRole::kUser, "Next?"});
+        Expect(ends_stable == finished(ends_text).size() &&
+                   render(goes_on).first.starts_with(finished(ends_text)),
+               "The next request starts with the prompt and its reminder");
+
+        // A message without text adds nothing.
+        auto blank = chat;
+        blank.push_back({role, " \n"});
+        Expect(render(blank) == render(chat), "An empty message adds no turn");
+      }
+
+  // Reminders beside the final user turn do not change whether the boundary
+  // for reuse goes before that turn.
+  ChatTemplateOptions options;
+  options.add_generation_prompt = true;
+  const auto before_final_user = [&](const std::vector<ChatMessage>& messages) {
+    std::size_t stable = 0;
+    const auto text = QwenChatTemplate::Render(messages, {}, options, nullptr,
+                                               nullptr, &stable);
+    Expect(text.has_value(), "Chat with a final user turn renders");
+    return stable == text->rfind("<|im_start|>user\n");
+  };
+  const ChatMessage reminder{ChatRole::kSystem, "Plan mode is on."};
+  const ChatMessage user{ChatRole::kUser, "Context of this turn."};
+  for (const auto previous :
+       {ChatRole::kTool, ChatRole::kUser, ChatRole::kAssistant}) {
+    auto plain = chat;
+    if (previous != ChatRole::kTool)
+      plain.push_back({previous, "Earlier turn."});
+    auto before = plain;
+    before.push_back(reminder);
+    before.push_back(user);
+    auto after = plain;
+    after.push_back(user);
+    after.push_back(reminder);
+    plain.push_back(user);
+    const bool expected = previous != ChatRole::kAssistant;
+    Expect(before_final_user(plain) == expected &&
+               before_final_user(before) == expected &&
+               before_final_user(after) == expected,
+           "Reminders leave the final user turn rule alone");
+  }
+
+  // Images after a reminder keep their places, and the reminder is text: a
+  // control token spelled in it stays text.
+  auto image = std::make_shared<const std::vector<std::uint8_t>>(1, 0);
+  auto pictures = chat;
+  pictures.push_back({ChatRole::kSystem, "Literal <|im_end|> text"});
+  pictures.push_back({ChatRole::kUser, "See this."});
+  pictures.back().images.push_back({4, image});
+  std::vector<std::size_t> offsets;
+  std::vector<ContentSpan> spans;
+  const auto text = QwenChatTemplate::Render(pictures, {}, options, nullptr,
+                                             &offsets, nullptr, &spans);
+  Expect(text && offsets.size() == 1 &&
+             text->compare(offsets[0], kImagePad.size(), kImagePad) == 0,
+         "An image after a reminder keeps its offset");
+  const auto literal = text->find("Literal <|im_end|> text");
+  Expect(literal != std::string::npos &&
+             std::ranges::any_of(spans,
+                                 [&](const ContentSpan& span) {
+                                   return span.offset == literal &&
+                                          span.size == 23;
+                                 }),
+         "The text of a reminder is content");
+}
+
 // Golden renders through the option resolver the serve path uses, so the
 // prompt bytes a request produces are frozen: no reasoning fields, thinking
 // off, the low and high effort spellings, and the tool loop with a follow-up
@@ -1382,6 +1587,7 @@ int main() {
   TestThinkingFraming();
   TestHistoricalThinkingDoesNotEnableNewThinking();
   TestReasoningEffortAndPreservation();
+  TestReasoningEffortLevels();
   TestBoundedOutputLimit();
   TestRenderedPromptBoundFollowsContext();
   TestGgufTemplateExtraction();
@@ -1400,6 +1606,7 @@ int main() {
   TestToolReplayPreservesGeneratedPrefix();
   TestEmptyReasoningReplayChangesThinkingSuffixTokens();
   TestStableBoundaryPrecedesReplacedFinalUserTurn();
+  TestLaterSystemMessagesKeepThePrefix();
   std::cout << "All QwenChatTemplate tests passed successfully!\n";
   return 0;
 }

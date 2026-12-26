@@ -1,0 +1,62 @@
+{
+  "schema": "superroc-family/1",
+  "name": "ornith-1.5-9b",
+  "arch": "qwen35",
+  "match": {
+    "arch": "qwen35",
+    "hparams": {
+      "block_count": 32,
+      "embedding_length": 4096,
+      "feed_forward_length": 12288,
+      "head_count": 16
+    }
+  },
+  "types": "ornith-1.5-9b.types.tsv",
+  "reference": {
+    "repo": "kingjones777/Ornith-1.5-9B-ROCmFP4-STRIX-LEAN-GGUF",
+    "rev": "5fff351ffff93f3868c30a1cb5702eeffadb2a3c",
+    "file": "Ornith-1.5-9B-Q4_0_ROCMFP4_STRIX_LEAN.gguf",
+    "sha256": "5ae76b13af762170b5dbb949a62b9d487a007e02b2d09dd71040e6b473bc785b",
+    "tensors": 427,
+    "size": 5251555776
+  },
+  "source": {
+    "repo": "ornith-ai/Ornith-1.5-9B-GGUF",
+    "file_type": "BF16",
+    "file": null
+  },
+  "imatrix": {
+    "policy": "none",
+    "repo": null,
+    "rev": null,
+    "file": null,
+    "sha256": null
+  },
+  "mtp": {
+    "repo": "kingjones777/OxCoder-9B-MTP-ROCmFP4-GGUF",
+    "file": "OxCoder-9B-MTP-Q4_0-ROCmFP4-STRIX_LEAN.gguf",
+    "ship": false,
+    "rev": "3b5e4752659988c37024eb8c5446191545077eef",
+    "sha256": "1af457fc6f292b98cdaa072295fe3cb6c11293d275914fd706146fbbd23ae5fb",
+    "size": 5398974368,
+    "policy": "sidecar"
+  },
+  "drafter": {
+    "ship": false
+  },
+  "mmproj": {
+    "ship": true,
+    "repo": "kingjones777/Ornith-1.5-9B-ROCmFP4-STRIX-LEAN-GGUF",
+    "file": "mmproj-Ornith-1.5-9B-BF16.gguf",
+    "rev": "5fff351ffff93f3868c30a1cb5702eeffadb2a3c",
+    "sha256": "d65001a94c4b6852bc7a0e7c5cc92fe8506755bb270e54483fd5feec7ae39a19",
+    "size": 921704416
+  },
+  "file_pattern": "{title}-Q4_0_ROCMFP4_STRIX_LEAN.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "The source holds its own draft head (blk.32) now; the reference was built without one. A new build keeps the head, in the types of the draft-head file named under mtp."
+}

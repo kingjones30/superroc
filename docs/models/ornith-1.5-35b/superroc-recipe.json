@@ -1,0 +1,19 @@
+{
+  "schema": "superroc-recipe/1",
+  "model": "Ornith-1.5-35B-A3B-Q4_0_ROCMFP4_LEAN-v1.gguf",
+  "env": {
+    "SUPERROC_MOE_F16_EXPERTS": "1"
+  },
+  "args": [
+    "--think",
+    "off",
+    "--speculative",
+    "mtp",
+    "-d",
+    "2",
+    "--min-draft-tokens",
+    "1"
+  ],
+  "context": 32768,
+  "notes": "The model page's serve settings, with the routed experts of the prompt pass in 16-bit floats. Replies can differ from those without the switch."
+}

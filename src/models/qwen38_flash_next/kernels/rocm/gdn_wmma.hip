@@ -2,6 +2,7 @@
 // matrix products, F32 state carried in accumulators across chunks.
 // Phase timers. Off while the kernel is being brought to zero spills.
 #define GDN_WMMA_PROF 0
+#include "src/core/amd/wmma.hpp"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 
@@ -30,7 +31,7 @@ using v4f = float __attribute__((ext_vector_type(4)));
 using v4u = unsigned __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 // An empty volatile asm that reads and writes v. Volatile asm keeps its
@@ -298,6 +299,7 @@ struct alignas(16) GdnWmmaLds {
   float gam[16];
   float wgt[16];
   float bet[16];
+  float out[16][128];
 };
 
 static_assert(sizeof(GdnWmmaLds) <= 48 * 1024, "lds budget");
@@ -344,7 +346,7 @@ __launch_bounds__(256) __global__ void GdnWmmaKernel(
     const float* __restrict__ a, const float* __restrict__ dt,
     float* __restrict__ state, float* __restrict__ raw,
     std::uint32_t n_tokens, std::uint32_t k_heads, std::uint32_t v_heads,
-    float eps) {
+    float eps, GdnWmmaEpilogue epilogue) {
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int wave = tid >> 5;
@@ -376,8 +378,9 @@ __launch_bounds__(256) __global__ void GdnWmmaKernel(
   GDN_TILES(GDN_LOAD)
 #undef GDN_LOAD
 
-  // q/k are loaded at the start of phase 1. v stays until Y~ in
-  // phase 4; the next chunk reuses that register.
+  // A chunk's q, k, v and gates are loaded in phase 4 of the chunk before
+  // it, so that phase 1 does not wait on memory. v stays until Y~ in phase
+  // 4; the next chunk reuses that register.
   const float* vrow =
       conv_out + (2 * static_cast<std::size_t>(k_heads) + h) * 128 + val;
   float4 q0, q1, k0, k1;
@@ -457,6 +460,52 @@ __launch_bounds__(256) __global__ void GdnWmmaKernel(
       }                                                                    \
     }                                                                      \
   } while (0)
+  // The fused epilogue of a finished chunk runs at the head of the next one,
+  // behind the barrier that ends every chunk; phase 4 is the only writer of
+  // its rows. A wave normalizes and gates two tokens, as GdnEpilogueKernel.
+  const bool gated = epilogue.out != nullptr;
+  float4 z0 = {0.f, 0.f, 0.f, 0.f};
+  float4 z1 = z0;
+  const float4 norm_w =
+      gated ? *reinterpret_cast<const float4*>(epilogue.norm + 4 * lane) : z0;
+  const auto load_z = [&](int base) {
+#pragma unroll
+    for (int row = 0; row < 2; ++row) {
+      const int tok = base + 2 * wave + row;
+      if (tok < ntok) {
+        (row == 0 ? z0 : z1) = *reinterpret_cast<const float4*>(
+            epilogue.z + static_cast<std::size_t>(tok) * epilogue.z_stride +
+            static_cast<std::size_t>(h) * 128 + 4 * lane);
+      }
+    }
+  };
+  const auto gate_rows = [&](int base) {
+#pragma unroll
+    for (int row = 0; row < 2; ++row) {
+      const int t = 2 * wave + row;
+      if (base + t >= ntok)
+        continue;
+      float ss = 0.f;
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const float x = lds.out[t][r * 32 + lane];
+        ss += x * x;
+      }
+      const float scale = rsqrtf(XorSum(ss) / 128.f + eps);
+      const float4 x4 =
+          *reinterpret_cast<const float4*>(&lds.out[t][4 * lane]);
+      const float4 z4 = row == 0 ? z0 : z1;
+      auto* const dst = reinterpret_cast<__half2*>(
+          epilogue.out +
+          static_cast<std::size_t>(base + t) * epilogue.out_stride +
+          static_cast<std::size_t>(h) * 128 + 4 * lane);
+      dst[0] = __floats2half2_rn(x4.x * scale * norm_w.x * SigmoidF(z4.x),
+                                 x4.y * scale * norm_w.y * SigmoidF(z4.y));
+      dst[1] = __floats2half2_rn(x4.z * scale * norm_w.z * SigmoidF(z4.z),
+                                 x4.w * scale * norm_w.w * SigmoidF(z4.w));
+    }
+  };
+  LOAD_QK(0);
   LOAD_GATE(0);
   LOAD_V(0);
 
@@ -469,7 +518,11 @@ __launch_bounds__(256) __global__ void GdnWmmaKernel(
 #if GDN_WMMA_PROF
     long long _mark = Cyc();
 #endif
-    LOAD_QK(base);
+    if (gated) {
+      if (c != 0)
+        gate_rows(base - 16);
+      load_z(base);
+    }
     // Inclusive prefix of x over lanes 0..15. Lanes 16..31 hold 0
     // and are not stored; shifts stop at 8, so they are not read.
     if (wave == 0) {
@@ -587,9 +640,11 @@ __launch_bounds__(256) __global__ void GdnWmmaKernel(
     // not carried into phase 4 of the next chunk.
     const bool more = c + 1 < n_chunks;
     if (more) {
+      LOAD_QK(base + 16);
       LOAD_GATE(base + 16);
       LOAD_V(base + 16);
     } else {
+      q0 = q1 = k0 = k1 = float4{0.f, 0.f, 0.f, 0.f};
       pref_a = 0.f;
       pref_b = 0.f;
       vv = Zero8();
@@ -603,7 +658,11 @@ __launch_bounds__(256) __global__ void GdnWmmaKernel(
       o[e] = lds.gam[t] * y[e];
     }
     o = Wmma(LoadA(pm_p, 0, 0, 24), ToB(u), o);
-    if (raw != nullptr) {
+    if (gated) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        lds.out[2 * e + half][val] = o[e];
+    } else if (raw != nullptr) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int t = 2 * e + half;
@@ -641,6 +700,9 @@ __launch_bounds__(256) __global__ void GdnWmmaKernel(
   }
 #endif
 
+  if (gated)
+    gate_rows((n_chunks - 1) * 16);
+
 #define GDN_STORE(JB, ST)                                                  \
   StoreState(state, h, wave, lane, (JB), (ST));
   GDN_TILES(GDN_STORE)
@@ -663,7 +725,7 @@ bool GdnWmmaRecurrence(const float* conv_out, const float* alpha_beta,
                        std::uint32_t k_heads, std::uint32_t v_heads,
                        std::uint32_t d, float eps, GdnCheckpoint checkpoint,
                        GdnCheckpoint checkpoint2, unsigned mode,
-                       hipStream_t stream) {
+                       hipStream_t stream, const GdnWmmaEpilogue& epilogue) {
   if (d != 128 || k_heads != 16 || (v_heads != 32 && v_heads != 48) ||
       n_tokens == 0 || mode != 1)
     return false;
@@ -706,23 +768,29 @@ bool GdnWmmaRecurrence(const float* conv_out, const float* alpha_beta,
   const std::size_t state_bytes =
       static_cast<std::size_t>(v_heads) * 128u * 128u * sizeof(float);
   auto launch = [&](std::uint32_t first, std::uint32_t last, float* st,
-                    float* rw) {
+                    bool rows) {
     if (last <= first)
       return;
     const std::size_t base = first;
+    GdnWmmaEpilogue span = rows ? epilogue : GdnWmmaEpilogue{};
+    if (span.out != nullptr) {
+      span.z += base * span.z_stride;
+      span.out += base * span.out_stride;
+    }
     float* raw_span =
-        rw == nullptr ? nullptr
-                      : rw + base * static_cast<std::size_t>(v_heads) * 128u;
+        !rows || raw == nullptr || span.out != nullptr
+            ? nullptr
+            : raw + base * static_cast<std::size_t>(v_heads) * 128u;
     hipLaunchKernelGGL(GdnWmmaKernel, dim3(v_heads), dim3(256), 0, stream,
                        conv_out + base * channels,
                        alpha_beta + base * 2u * v_heads, a, dt, st, raw_span,
-                       last - first, k_heads, v_heads, eps);
+                       last - first, k_heads, v_heads, eps, span);
   };
 
   std::uint32_t cursor = 0;
   for (int b = 0; b < n_bounds; ++b) {
     const std::uint32_t at = bounds[b];
-    launch(cursor, at, state, raw);
+    launch(cursor, at, state, true);
     for (int i = 0; i < n_caps; ++i) {
       if (caps[i].chunk != at)
         continue;
@@ -730,11 +798,11 @@ bool GdnWmmaRecurrence(const float* conv_out, const float* alpha_beta,
                          hipMemcpyDeviceToDevice, stream) != hipSuccess)
         return false;
       if (caps[i].tokens > at)
-        launch(at, caps[i].tokens, caps[i].state, nullptr);
+        launch(at, caps[i].tokens, caps[i].state, false);
     }
     cursor = at;
   }
-  launch(cursor, n_tokens, state, raw);
+  launch(cursor, n_tokens, state, true);
   return hipGetLastError() == hipSuccess;
 }
 

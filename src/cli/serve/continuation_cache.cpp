@@ -63,11 +63,12 @@ std::size_t ClampRoomSum(std::size_t base, std::int64_t room) {
 /// Reads live room before the mutex is taken. Any failure keeps main's
 /// static-capacity behaviour: the floor never breaks a request.
 std::optional<std::int64_t> ReadSnapshotRoom(
-    const ContinuationCache::SnapshotSupport& support) {
+    const ContinuationCache::SnapshotSupport& support,
+    std::size_t retained_bytes) {
   if (!support.room_bytes)
     return std::nullopt;
   try {
-    return support.room_bytes();
+    return support.room_bytes(retained_bytes);
   } catch (...) {
     return std::nullopt;
   }
@@ -120,9 +121,40 @@ struct ContinuationCache::Impl {
   std::size_t snapshot_capacity_bytes{0};
   std::size_t retained_snapshot_bytes{0};
   std::size_t reserved_snapshot_bytes{0};
+  /// Removed copies that something else still holds; see
+  /// SnapshotSupport::charge_removed_copies.
+  struct HeldCopy {
+    std::weak_ptr<const ContinuationSnapshot> snapshot;
+    std::size_t bytes;
+  };
+  std::vector<HeldCopy> held_copies;
 
   [[nodiscard]] bool snapshot_mode() const noexcept {
     return static_cast<bool>(snapshot_support.restore);
+  }
+
+  /// Whether removing this copy gives its memory back at once.
+  [[nodiscard]] bool RemovalFreesMemory(const Entry& entry) const noexcept {
+    return !snapshot_support.charge_removed_copies ||
+           entry.snapshot.use_count() <= 1;
+  }
+
+  /// Takes the copy out of its entry. The caller lowers the retained bytes.
+  [[nodiscard]] std::shared_ptr<const ContinuationSnapshot> TakeSnapshot(
+      Entry& entry) {
+    if (!RemovalFreesMemory(entry))
+      held_copies.push_back({entry.snapshot, entry.snapshot_bytes});
+    return std::move(entry.snapshot);
+  }
+
+  /// Bytes of removed copies whose memory is still in use.
+  [[nodiscard]] std::size_t HeldBytes() {
+    std::erase_if(held_copies,
+                  [](const auto& held) { return held.snapshot.expired(); });
+    std::size_t bytes = 0;
+    for (const auto& held : held_copies)
+      bytes += held.bytes;
+    return bytes;
   }
 
   // Rank extra copies before the last useful checkpoint of a prefix family.
@@ -296,8 +328,8 @@ void ContinuationCache::Lease::AdoptRestoredPrefix(std::size_t cached_tokens,
   if (cache_ == nullptr) {
     throw std::logic_error("continuation cache lease is empty");
   }
-  if (cache_hit_ || cached_tokens == 0 || restored_bytes == 0 ||
-      restore_ms < 0.0) {
+  if ((cache_hit_ && cached_tokens <= cached_tokens_) || cached_tokens == 0 ||
+      restored_bytes == 0 || restore_ms < 0.0) {
     throw std::invalid_argument(
         "invalid lower-tier continuation restore metrics");
   }
@@ -492,10 +524,10 @@ ContinuationCache::Lease ContinuationCache::Acquire(
   // A box that fell under the floor gets memory back at this seat's next
   // request. Idle seats do not shrink. The shrink resolves the complete
   // identity per entry, as the lookup does.
-  ShrinkSnapshotsToRoom(ReadSnapshotRoom(impl_->snapshot_support), prompt,
-                        input_identity, impl_->entries.size(), true,
-                        /*acquire_ranking=*/true, input_prefixes,
-                        stable_prefix_tokens);
+  ShrinkSnapshotsToRoom(
+      ReadSnapshotRoom(impl_->snapshot_support, retained_snapshot_bytes()),
+      prompt, input_identity, impl_->entries.size(), true,
+      /*acquire_ranking=*/true, input_prefixes, stable_prefix_tokens);
   const auto emit_candidate_skips = [&](const auto& records) {
     for (const auto& skip : records) {
       Logger::Debug("cache",
@@ -949,12 +981,12 @@ bool ContinuationCache::ReserveSnapshot(
   const auto priority_for = [&](std::size_t candidate) {
     return impl_->RemovalPriority(candidate, incoming, input_identity);
   };
-  const std::optional<std::int64_t> room =
-      ReadSnapshotRoom(impl_->snapshot_support);
   // Snapshot retained BEFORE the shrink: the fit bound must credit the bytes
   // the shrink frees, or the deficit is charged twice and the reserve refuses
   // swaps the floor rule allows.
   const std::size_t preshrink_retained = retained_snapshot_bytes();
+  const std::optional<std::int64_t> room =
+      ReadSnapshotRoom(impl_->snapshot_support, preshrink_retained);
   ShrinkSnapshotsToRoom(room, incoming, input_identity, source_index,
                         preserve_source, /*acquire_ranking=*/false);
   {
@@ -983,8 +1015,9 @@ bool ContinuationCache::ReserveSnapshot(
       };
     };
     const auto fits = [&] {
-      const std::size_t used =
-          impl_->retained_snapshot_bytes + impl_->reserved_snapshot_bytes;
+      const std::size_t used = impl_->retained_snapshot_bytes +
+                               impl_->reserved_snapshot_bytes +
+                               impl_->HeldBytes();
       return snapshot_bytes != 0 && used <= fit_cap &&
              snapshot_bytes <= fit_cap - used;
     };
@@ -1011,6 +1044,7 @@ bool ContinuationCache::ReserveSnapshot(
              candidate < impl_->entries.size(); ++candidate) {
           const auto& entry = *impl_->entries[candidate];
           if (!entry.valid || entry.snapshot == nullptr ||
+              !impl_->RemovalFreesMemory(entry) ||
               (!allow_source && candidate == source_index)) {
             continue;
           }
@@ -1033,6 +1067,7 @@ bool ContinuationCache::ReserveSnapshot(
           return false;
         const auto& source = *impl_->entries[source_index];
         return source.valid && source.snapshot &&
+               impl_->RemovalFreesMemory(source) &&
                priority_for(source_index) < 3 &&
                source.tokens.size() < replacement_prefix.size() &&
                std::ranges::equal(source.input_identity, input_identity) &&
@@ -1047,6 +1082,7 @@ bool ContinuationCache::ReserveSnapshot(
              candidate < impl_->entries.size(); ++candidate) {
           const auto& entry = *impl_->entries[candidate];
           if (candidate != source_index && entry.valid && entry.snapshot &&
+              impl_->RemovalFreesMemory(entry) &&
               std::ranges::equal(entry.tokens, replacement_prefix) &&
               std::ranges::equal(entry.input_identity, input_identity)) {
             exact = candidate;
@@ -1055,14 +1091,16 @@ bool ContinuationCache::ReserveSnapshot(
         }
       }
 
+      const std::size_t fixed_bytes =
+          impl_->reserved_snapshot_bytes + impl_->HeldBytes();
       const bool can_fit_after_eviction =
-          snapshot_bytes != 0 && impl_->reserved_snapshot_bytes <= fit_cap &&
-          snapshot_bytes <= fit_cap - impl_->reserved_snapshot_bytes;
+          snapshot_bytes != 0 && fixed_bytes <= fit_cap &&
+          snapshot_bytes <= fit_cap - fixed_bytes;
       const auto remove = [&](std::size_t target, SnapshotEventReason reason) {
         auto& entry = *impl_->entries[target];
         const std::size_t removed_bytes = entry.snapshot_bytes;
         const std::size_t removed_tokens = entry.tokens.size();
-        removed_snapshots.push_back(std::move(entry.snapshot));
+        removed_snapshots.push_back(impl_->TakeSnapshot(entry));
         entry.tokens.clear();
         entry.snapshot_bytes = 0;
         entry.valid = false;
@@ -1300,7 +1338,7 @@ std::size_t ContinuationCache::Commit(
           if (snapshot_entry.snapshot != nullptr) {
             const std::size_t removed_bytes = snapshot_entry.snapshot_bytes;
             const std::size_t removed_tokens = snapshot_entry.tokens.size();
-            removed_snapshots.push_back(std::move(snapshot_entry.snapshot));
+            removed_snapshots.push_back(impl_->TakeSnapshot(snapshot_entry));
             impl_->retained_snapshot_bytes -= removed_bytes;
             snapshot_entry.tokens.clear();
             snapshot_entry.snapshot_bytes = 0;

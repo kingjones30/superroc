@@ -32,6 +32,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "src/core/rocm_fp4/fp4_steps.hpp"
+
 static int ls1_chk(const char * what) {
     const hipError_t e = hipGetLastError();
     if (e != hipSuccess) {
@@ -86,10 +88,10 @@ static void ls1_dbg_sync(const char * what) {
 //     line-for-line comparable.
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ int2 ls1_fp4_codebook16(int q4) {
-    constexpr uint32_t values0 = 0x03020100u;
-    constexpr uint32_t values1 = 0x0a080604u;
-    constexpr uint32_t values2 = 0xfdfeff00u;
-    constexpr uint32_t values3 = 0xf6f8fafcu;
+    const uint32_t values0 = SUPERROC_FP4_STEPS.code[0];
+    const uint32_t values1 = SUPERROC_FP4_STEPS.code[1];
+    const uint32_t values2 = SUPERROC_FP4_STEPS.code[2];
+    const uint32_t values3 = SUPERROC_FP4_STEPS.code[3];
 
     const uint32_t q_even = (uint32_t) q4;
     const uint32_t q_odd  = (uint32_t) q4 >> 4;
@@ -3303,6 +3305,200 @@ __global__ void k_moe_down_one_m(int qtype, const uint8_t * down, size_t rb_ff,
 }
 
 static float * ls1_moe_hs_m = nullptr;
+// The ROCmFP4 m-row kernels of the verify (k_gemv_wide_q8_m, k_moe_gu_one_m,
+// k_moe_down_one_m) with the row count a compile-time constant
+// (SUPERROC_LING3_VERIFY_MT), so the per-row partials live in registers. The
+// quant type stays a runtime argument and every expression is the runtime-m
+// kernel's text.
+template <int M>
+__global__ __launch_bounds__(64) void k_gemv_wide_q8_mt(int qtype, const uint8_t * W, size_t row_bytes,
+                                 const int8_t * xq, const float * xd,
+                                 float * y, int k, int n) {
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const uint8_t * w = W + (size_t) row * row_bytes;
+    const int tsz = ling3_type_size(qtype);
+    const int nblk = k / 32;
+    const int nb32 = k / 32;
+    __shared__ float red[M * 32];
+
+    float s[M];
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        s[t] = 0.f;
+    }
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        const ls1_blk32 c = ls1_load_blk32(qtype, w + (size_t) qb * (size_t) tsz);
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            s[t] += ls1_dot_blk32(c, xq + (size_t) t * (size_t) k + (size_t) qb * 32,
+                                  xd[(size_t) t * (size_t) nb32 + (size_t) qb]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        const float r = ls1_block_sum(s[t], red + t * 32);
+        if (threadIdx.x == 0) {
+            y[(size_t) t * (size_t) n + (size_t) row] = r;
+        }
+    }
+}
+
+template <int M>
+__global__ __launch_bounds__(64) void k_moe_gu_one_mt(int qtype, const uint8_t * gate, const uint8_t * up,
+                               size_t rb_k, const int8_t * xq, const float * xd,
+                               const int * ids_d, float * hs, float limit,
+                               int n_expert, int k, int n_ff, int * rc) {
+    const int j = (int) blockIdx.x;
+    __shared__ float red[32];
+    const int id = ids_d[0];
+    bool ok = (id >= 0 && id < n_expert);
+#pragma unroll
+    for (int t = 1; t < M; ++t) {
+        if (ids_d[t] != id) ok = false;
+    }
+    if (!ok && threadIdx.x == 0) {
+        *rc = LING3_ERR_ARG;
+    }
+    const size_t base = ok ? (((size_t) id * (size_t) n_ff + (size_t) j) * rb_k) : 0;
+    const int tsz = ling3_type_size(qtype);
+    const int nblk = k / 32;
+    const int nb32 = k / 32;
+    const uint8_t * grow = gate + base;
+    const uint8_t * urow = up + base;
+    float sg[M], su[M];
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        sg[t] = 0.f;
+        su[t] = 0.f;
+    }
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        const ls1_blk32 cg = ls1_load_blk32(qtype, grow + (size_t) qb * (size_t) tsz);
+        const ls1_blk32 cu = ls1_load_blk32(qtype, urow + (size_t) qb * (size_t) tsz);
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            const int8_t * xqt = xq + (size_t) t * (size_t) k + (size_t) qb * 32;
+            const float xdt = xd[(size_t) t * (size_t) nb32 + (size_t) qb];
+            sg[t] += ls1_dot_blk32(cg, xqt, xdt);
+            su[t] += ls1_dot_blk32(cu, xqt, xdt);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        const float g = ls1_block_sum(sg[t], red);
+        const float u = ls1_block_sum(su[t], red);
+        if (threadIdx.x == 0) {
+            hs[(size_t) t * (size_t) n_ff + (size_t) j] = ling3_swiglu_elem(g, u, limit);
+        }
+    }
+}
+
+template <int M>
+__global__ __launch_bounds__(64) void k_moe_down_one_mt(int qtype, const uint8_t * down, size_t rb_ff,
+                                 const int * ids_d, const float * weights_d,
+                                 const int8_t * hq, const float * hd, float * y,
+                                 int n_expert, int k, int n_ff, int * rc) {
+    const int j = (int) blockIdx.x;
+    __shared__ float red[32];
+    const int id = ids_d[0];
+    bool ok = (id >= 0 && id < n_expert);
+#pragma unroll
+    for (int t = 1; t < M; ++t) {
+        if (ids_d[t] != id) ok = false;
+    }
+    if (!ok && threadIdx.x == 0) {
+        *rc = LING3_ERR_ARG;
+    }
+    const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
+    const int tsz = ling3_type_size(qtype);
+    const int nblk = n_ff / 32;
+    const uint8_t * drow = down + base;
+    float part[M];
+    float acc[M];
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        part[t] = 0.f;
+        acc[t] = 0.f;
+    }
+    for (int qb = (int) threadIdx.x; qb < nblk; qb += (int) blockDim.x) {
+        const ls1_blk32 c = ls1_load_blk32(qtype, drow + (size_t) qb * (size_t) tsz);
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            part[t] += ls1_dot_blk32(
+                c, hq + (size_t) t * (size_t) n_ff + (size_t) qb * 32,
+                hd[(size_t) t * (size_t) (n_ff / 32) + (size_t) qb]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        const float p = ls1_block_sum(part[t], red);
+        if (threadIdx.x == 0) {
+            acc[t] += weights_d[t] * p;
+        }
+    }
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            y[(size_t) t * (size_t) k + (size_t) j] = acc[t];
+        }
+    }
+}
+
+// The ROCmFP4 routed down for the verify rows with the slots spread over the
+// eight warps of one CTA (SUPERROC_LING3_VERIFY_MT): each slot's partial is
+// the plain step's k_moe_down_weighted_rows<true> partial (lane l sums the
+// blocks qb = l, l + 32, ... with ls1_dot_blk32_q8t<true>, then ls1_warp_sum),
+// and thread t adds its token's slots in slot order.
+__global__ __launch_bounds__(256) void k_moe_down_m_warps_fp4(int qtype, const uint8_t * down,
+                                                              size_t rb_ff, const int * ids_d,
+                                                              const float * weights_d,
+                                                              const int8_t * hq, const float * hd,
+                                                              float * y, int n_used, int n_expert,
+                                                              int k, int n_ff, int n_slots, int m,
+                                                              int * rc) {
+    const int j = (int) blockIdx.x;
+    const int lane = (int) (threadIdx.x & 31);
+    const int w = (int) (threadIdx.x >> 5);
+    const int nb = n_ff / 32;
+    __shared__ float parts[LS1_MAX_M * 16];
+    for (int s = w; s < n_slots; s += 8) {
+        const int id = ids_d[s];
+        const bool ok = (id >= 0 && id < n_expert);
+        if (!ok && lane == 0) {
+            *rc = LING3_ERR_ARG;
+        }
+        const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
+        const uint8_t * drow = down + base;
+        float part = 0.f;
+        for (int qb = lane; qb < nb; qb += 32) {
+            part += ls1_dot_blk32_q8t<true>(qtype, drow + (size_t) qb * (size_t) ling3_type_size(qtype),
+                                            hq + (size_t) s * (size_t) n_ff + (size_t) qb * 32,
+                                            hd[(size_t) s * (size_t) nb + (size_t) qb]);
+        }
+        part = ls1_warp_sum(part);
+        if (lane == 0) {
+            parts[s] = part;
+        }
+    }
+    __syncthreads();
+    if ((int) threadIdx.x < m) {
+        const int t = (int) threadIdx.x;
+        float acc = 0.f;
+        for (int i = 0; i < n_used; ++i) {
+            const int s = t * n_used + i;
+            acc += weights_d[s] * parts[s];
+        }
+        y[(size_t) t * (size_t) k + (size_t) j] = acc;
+    }
+}
+
+static int ls1_verify_mt() {
+    static const int v = ls1_env_int("SUPERROC_LING3_VERIFY_MT", 0);
+    return v;
+}
+
 static int ls1_moe_hs_m_cap = 0;
 static int * ls1_moe_rc_m = nullptr;
 static int8_t * g_qs_m = nullptr;
@@ -3408,6 +3604,49 @@ __global__ void k_gemv_f32_m(const float * W, const float * x, float * y, int k,
     }
 }
 
+// k_gemv_f32_m with a compile-time column count (SUPERROC_LING3_VERIFY_MT).
+template <int M>
+__global__ __launch_bounds__(64) void k_gemv_f32_mt(const float * W, const float * x, float * y, int k, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)   // same fp mode as k_gemv_wide
+#endif
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const float * w = W + (size_t) row * (size_t) k;
+    __shared__ float red[64 * M];
+
+    float s[M];
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        s[t] = 0.f;
+    }
+#pragma unroll 8
+    for (int i = (int) threadIdx.x; i < k; i += 64) {
+        const float wv = w[i];
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            s[t] += wv * x[(size_t) t * (size_t) k + (size_t) i];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        float * r = red + t * 64;
+        r[threadIdx.x] = s[t];
+        __syncthreads();
+        for (int off = 32; off > 0; off >>= 1) {
+            if ((int) threadIdx.x < off) {
+                r[threadIdx.x] += r[threadIdx.x + off];
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            y[(size_t) t * (size_t) n + (size_t) row] = r[0];
+        }
+    }
+}
+
 // lvl_gemv_q6k_cta64_q8's m-column form. The piece's eight q words and its two
 // sub-scales are decoded once per 32-value piece, then dotted with each
 // column's Q8_1 piece exactly as the m = 1 kernel does.
@@ -3491,6 +3730,92 @@ __global__ __launch_bounds__(64) void lvl_gemv_q6k_cta64_q8_m(
     }
 }
 
+// SUPERROC_LING3_VERIFY_MT: lvl_gemv_q6k_cta64_q8_m and k_gemv_f32_m with the
+// column count a compile-time constant, so the per-column partials stay in
+// registers. The text of every expression is the runtime-m kernel's.
+template <int M>
+__global__ __launch_bounds__(64) void lvl_gemv_q6k_cta64_q8_mt(
+        const uint8_t * __restrict__ W, const int8_t * __restrict__ xq,
+        const float * __restrict__ xd, float * __restrict__ y, int k, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int row = (int) blockIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const int nb32 = k >> 5;
+    const uint8_t * w =
+        W + (size_t) row * (size_t) (nb32 >> 3) * (size_t) LVL_Q6K_TSZ;
+    __shared__ float red[M * 32];
+
+    float s[M];
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        s[t] = 0.f;
+    }
+    for (int qb = (int) threadIdx.x; qb < nb32; qb += (int) blockDim.x) {
+        const int b = qb >> 3;
+        const int p = qb & 7;
+        const int half = p >> 2;
+        const int piece = p & 3;
+        const uint8_t * blk = w + (size_t) b * (size_t) LVL_Q6K_TSZ;
+        const float d = ling3_fp16_to_fp32(ling3_ld16(blk + 208));
+        const uint8_t * qlp =
+            blk + (size_t) half * 64u + (size_t) (piece & 1) * 32u;
+        const uint8_t * qhp = blk + 128u + (size_t) half * 32u;
+        const int sc0 = (int) (int8_t) ling3_ld8(
+            blk + 192u + (size_t) half * 8u + (size_t) (piece * 2));
+        const int sc1 = (int) (int8_t) ling3_ld8(
+            blk + 193u + (size_t) half * 8u + (size_t) (piece * 2));
+        // The piece's weight words, decoded ONCE and reused by every column.
+        int q0[4], q1[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t qh4 = ls1_ld32(qhp + 4 * j);
+            const uint32_t ql4 = ls1_ld32(qlp + 4 * j);
+            const uint32_t nib0 = (piece >= 2) ? ((ql4 >> 4) & 0x0f0f0f0fu)
+                                               : (ql4 & 0x0f0f0f0fu);
+            const uint32_t hb0 = (qh4 >> (piece * 2)) & 0x03030303u;
+            q0[j] = (int) (nib0 | (hb0 << 4));
+            const uint32_t qh4b = ls1_ld32(qhp + 16 + 4 * j);
+            const uint32_t ql4b = ls1_ld32(qlp + 16 + 4 * j);
+            const uint32_t nib1 = (piece >= 2) ? ((ql4b >> 4) & 0x0f0f0f0fu)
+                                               : (ql4b & 0x0f0f0f0fu);
+            const uint32_t hb1 = (qh4b >> (piece * 2)) & 0x03030303u;
+            q1[j] = (int) (nib1 | (hb1 << 4));
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            const int8_t * xg =
+                xq + (size_t) t * (size_t) k + (size_t) qb * 32u;
+            int s0 = 0;
+            int s1 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int x0 = (int) ls1_ld32((const uint8_t *) (xg + 4 * j));
+                s0 = (int) __builtin_amdgcn_sudot4(true, q0[j], true, x0, s0, false);
+                s0 = (int) __builtin_amdgcn_sudot4(true, (int) 0xE0E0E0E0u, true, x0,
+                                                   s0, false);
+                const int x1 = (int) ls1_ld32((const uint8_t *) (xg + 16 + 4 * j));
+                s1 = (int) __builtin_amdgcn_sudot4(true, q1[j], true, x1, s1, false);
+                s1 = (int) __builtin_amdgcn_sudot4(true, (int) 0xE0E0E0E0u, true, x1,
+                                                   s1, false);
+            }
+            const float dd = d * xd[(size_t) t * (size_t) nb32 + (size_t) qb];
+            s[t] += ((dd * (float) sc0) * (float) s0) +
+                    ((dd * (float) sc1) * (float) s1);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        const float tot = ls1_block_sum(s[t], red + t * 32);
+        if (threadIdx.x == 0) {
+            y[(size_t) t * (size_t) n + (size_t) row] = 0.0f + tot;
+        }
+    }
+}
+
 // k_moe_gate_up_swiglu<false>'s per-(token, slot) body with the plain block
 // dispatcher. One CTA per (slot, row); no sharing is possible here (every pair
 // has its own expert), so this is the m = 1 arithmetic under the m-row entry
@@ -3553,6 +3878,60 @@ __global__ void k_moe_down_m_plain(int dqtype, const uint8_t * down, size_t rb_f
         if (threadIdx.x == 0) {
             y[(size_t) t * (size_t) k + (size_t) j] = acc[t];
         }
+    }
+}
+
+// SUPERROC_LING3_VERIFY_MT: k_moe_down_m_plain with the slots spread over
+// the warps of one CTA instead of walked one after the other. One 256-thread
+// CTA per output row j; warp w computes the slots w, w + 8, ... Each slot's
+// partial is k_moe_down_weighted_rows' (the plain step's routed down): lane l
+// sums the blocks qb = l, l + 32, ... with the same block-dot, then the same
+// ls1_warp_sum. (k_moe_down_m_plain's 64-thread block sum equals that warp sum
+// while n_ff / 32 <= 32: the second warp adds +0.) The partials meet in LDS
+// and thread t adds its token's slots in slot order with the step's
+// `acc += weights[s] * part`.
+template <int QT>
+__global__ __launch_bounds__(256) void k_moe_down_m_warps(const uint8_t * down, size_t rb_ff,
+                                                          const int * ids_d,
+                                                          const float * weights_d,
+                                                          const int8_t * hq, const float * hd,
+                                                          float * y, int n_used, int n_expert,
+                                                          int k, int n_ff, int n_slots, int m,
+                                                          int * rc) {
+    const int j = (int) blockIdx.x;
+    const int lane = (int) (threadIdx.x & 31);
+    const int w = (int) (threadIdx.x >> 5);
+    const int nb = n_ff / 32;
+    const int tsz = ling3_type_size(QT);
+    __shared__ float parts[LS1_MAX_M * 16];
+    for (int s = w; s < n_slots; s += 8) {
+        const int id = ids_d[s];
+        const bool ok = (id >= 0 && id < n_expert);
+        if (!ok && lane == 0) {
+            *rc = LING3_ERR_ARG;
+        }
+        const size_t base = ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
+        const uint8_t * drow = down + base;
+        float part = 0.f;
+        for (int qb = lane; qb < nb; qb += 32) {
+            part += ls1_dot_blk32_q8t<false>(QT, drow + (size_t) qb * (size_t) tsz,
+                                             hq + (size_t) s * (size_t) n_ff + (size_t) qb * 32,
+                                             hd[(size_t) s * (size_t) nb + (size_t) qb]);
+        }
+        part = ls1_warp_sum(part);
+        if (lane == 0) {
+            parts[s] = part;
+        }
+    }
+    __syncthreads();
+    if ((int) threadIdx.x < m) {
+        const int t = (int) threadIdx.x;
+        float acc = 0.f;
+        for (int i = 0; i < n_used; ++i) {
+            const int s = t * n_used + i;
+            acc += weights_d[s] * parts[s];
+        }
+        y[(size_t) t * (size_t) k + (size_t) j] = acc;
     }
 }
 
@@ -3689,12 +4068,28 @@ extern "C" int ling3_gemv_q8_m(int qtype, const void * W, const int8_t * xq, con
     if (!W || !xq || !xd || !y || rb == 0 || n <= 0) return LING3_ERR_ARG;
     if (m < 1 || m > LS1_MAX_M || (k % 32) != 0) return LING3_ERR_ARG;
     if (ls1_is_fp4(qtype)) {
-        k_gemv_wide_q8_m<<<(unsigned) n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, xq, xd, y, k, n, m);
+        if (ls1_verify_mt() && m == 2) {
+            k_gemv_wide_q8_mt<2><<<(unsigned) n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, xq, xd, y, k, n);
+        } else if (ls1_verify_mt() && m == 3) {
+            k_gemv_wide_q8_mt<3><<<(unsigned) n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, xq, xd, y, k, n);
+        } else if (ls1_verify_mt() && m == 4) {
+            k_gemv_wide_q8_mt<4><<<(unsigned) n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, xq, xd, y, k, n);
+        } else {
+            k_gemv_wide_q8_m<<<(unsigned) n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, xq, xd, y, k, n, m);
+        }
     } else if (ls1_q8act_type(qtype)) {
         k_gemv_wide_q8_m_plain<<<(unsigned) n, 64, 0, stream>>>(qtype, (const uint8_t *) W, rb, xq, xd, y, k, n, m);
     } else if (qtype == LING3_Q6_K && (k % 256) == 0) {
-        lvl_gemv_q6k_cta64_q8_m<<<(unsigned) n, 64, 0, stream>>>(
-            (const uint8_t *) W, xq, xd, y, k, n, m);
+        const uint8_t * Wb = (const uint8_t *) W;
+        if (ls1_verify_mt() && m == 2) {
+            lvl_gemv_q6k_cta64_q8_mt<2><<<(unsigned) n, 64, 0, stream>>>(Wb, xq, xd, y, k, n);
+        } else if (ls1_verify_mt() && m == 3) {
+            lvl_gemv_q6k_cta64_q8_mt<3><<<(unsigned) n, 64, 0, stream>>>(Wb, xq, xd, y, k, n);
+        } else if (ls1_verify_mt() && m == 4) {
+            lvl_gemv_q6k_cta64_q8_mt<4><<<(unsigned) n, 64, 0, stream>>>(Wb, xq, xd, y, k, n);
+        } else {
+            lvl_gemv_q6k_cta64_q8_m<<<(unsigned) n, 64, 0, stream>>>(Wb, xq, xd, y, k, n, m);
+        }
     } else {
         return LING3_ERR_ARG;
     }
@@ -3711,7 +4106,15 @@ extern "C" int ling3_gemv_f32_m(const float * W, const float * x, float * y, int
     if (!W || !x || !y || k <= 0 || n <= 0) return LING3_ERR_ARG;
     if (m < 1 || m > LS1_MAX_M) return LING3_ERR_ARG;
     if (n > 8192) return LING3_ERR_ARG;
-    k_gemv_f32_m<<<(unsigned) n, 64, 0, stream>>>(W, x, y, k, n, m);
+    if (ls1_verify_mt() && m == 2) {
+        k_gemv_f32_mt<2><<<(unsigned) n, 64, 0, stream>>>(W, x, y, k, n);
+    } else if (ls1_verify_mt() && m == 3) {
+        k_gemv_f32_mt<3><<<(unsigned) n, 64, 0, stream>>>(W, x, y, k, n);
+    } else if (ls1_verify_mt() && m == 4) {
+        k_gemv_f32_mt<4><<<(unsigned) n, 64, 0, stream>>>(W, x, y, k, n);
+    } else {
+        k_gemv_f32_m<<<(unsigned) n, 64, 0, stream>>>(W, x, y, k, n, m);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return LING3_OK;
 }
@@ -3792,10 +4195,16 @@ extern "C" int ling3_expert_ffn_m(int qtype, const void * gate, const void * up,
     rc = ls1_quant_m(ls1_moe_hs_m, (int) nn, stream);
     if (rc != LING3_OK) return rc;
 
-    k_moe_down_m<<<(unsigned) k, 64, 0, stream>>>(qtype, (const uint8_t *) down, rb_ff,
-                                       ids_d, weights_d, g_qs_m, g_ds_m, y,
-                                       n_used, n_expert, k, n_ff, n_slots, n_tokens,
-                                       ls1_moe_rc_m);
+    if (ls1_verify_mt() && n_slots <= LS1_MAX_M * 16 && n_ff <= 32 * 32) {
+        k_moe_down_m_warps_fp4<<<(unsigned) k, 256, 0, stream>>>(qtype, (const uint8_t *) down,
+            rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y, n_used, n_expert, k, n_ff, n_slots,
+            n_tokens, ls1_moe_rc_m);
+    } else {
+        k_moe_down_m<<<(unsigned) k, 64, 0, stream>>>(qtype, (const uint8_t *) down, rb_ff,
+                                           ids_d, weights_d, g_qs_m, g_ds_m, y,
+                                           n_used, n_expert, k, n_ff, n_slots, n_tokens,
+                                           ls1_moe_rc_m);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls1_chk("moe m down");
 }
@@ -3838,19 +4247,41 @@ extern "C" int ling3_expert_ffn_shared_m(int qtype, const void * gate, const voi
     int rc = ls1_quant_m(x, n_tokens * k, stream);
     if (rc != LING3_OK) return rc;
 
-    k_moe_gu_one_m<<<(unsigned) n_ff, 64, 0, stream>>>(
-        qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
-        g_qs_m, g_ds_m, ids_d, ls1_moe_hs_m, limit, n_expert, k, n_ff, n_tokens,
-        ls1_moe_rc_m);
+    if (ls1_verify_mt() && n_tokens == 2) {
+        k_moe_gu_one_mt<2><<<(unsigned) n_ff, 64, 0, stream>>>(qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k, g_qs_m, g_ds_m, ids_d, ls1_moe_hs_m, limit, n_expert, k, n_ff, ls1_moe_rc_m);
+    } else if (ls1_verify_mt() && n_tokens == 3) {
+        k_moe_gu_one_mt<3><<<(unsigned) n_ff, 64, 0, stream>>>(qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k, g_qs_m, g_ds_m, ids_d, ls1_moe_hs_m, limit, n_expert, k, n_ff, ls1_moe_rc_m);
+    } else if (ls1_verify_mt() && n_tokens == 4) {
+        k_moe_gu_one_mt<4><<<(unsigned) n_ff, 64, 0, stream>>>(qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k, g_qs_m, g_ds_m, ids_d, ls1_moe_hs_m, limit, n_expert, k, n_ff, ls1_moe_rc_m);
+    } else {
+        k_moe_gu_one_m<<<(unsigned) n_ff, 64, 0, stream>>>(
+            qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k,
+            g_qs_m, g_ds_m, ids_d, ls1_moe_hs_m, limit, n_expert, k, n_ff, n_tokens,
+            ls1_moe_rc_m);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     if ((rc = ls1_chk("shared m gate/up")) != LING3_OK) return rc;
 
     rc = ls1_quant_m(ls1_moe_hs_m, (int) nn, stream);
     if (rc != LING3_OK) return rc;
 
-    k_moe_down_one_m<<<(unsigned) k, 64, 0, stream>>>(
-        qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y,
-        n_expert, k, n_ff, n_tokens, ls1_moe_rc_m);
+    if (ls1_verify_mt() && n_tokens == 2) {
+        k_moe_down_one_mt<2><<<(unsigned) k, 64, 0, stream>>>(
+            qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y,
+            n_expert, k, n_ff, ls1_moe_rc_m);
+    } else if (ls1_verify_mt() && n_tokens == 3) {
+        k_moe_down_one_mt<3><<<(unsigned) k, 64, 0, stream>>>(
+            qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y,
+            n_expert, k, n_ff, ls1_moe_rc_m);
+    } else if (ls1_verify_mt() && n_tokens == 4) {
+        k_moe_down_one_mt<4><<<(unsigned) k, 64, 0, stream>>>(
+            qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y,
+            n_expert, k, n_ff, ls1_moe_rc_m);
+    } else {
+        k_moe_down_one_m<<<(unsigned) k, 64, 0, stream>>>(
+            qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y,
+            n_expert, k, n_ff, n_tokens, ls1_moe_rc_m);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     return ls1_chk("shared m down");
 }
@@ -3928,9 +4359,22 @@ extern "C" int ling3_expert_ffn_m2(int qtype, int dqtype, const void * gate,
     if (rc != LING3_OK) return rc;
     ls1_dbg_sync("m2 quant hs");
 
-    k_moe_down_m_plain<<<(unsigned) k, 64, 0, stream>>>(
-        dqtype, (const uint8_t *) down, rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y,
-        n_used, n_expert, k, n_ff, n_slots, n_tokens, ls1_moe_rc_m);
+    if (ls1_verify_mt() && n_slots <= LS1_MAX_M * 16 && n_ff <= 32 * 32 &&
+        (dqtype == LING3_Q4_0 || dqtype == LING3_Q4_1 || dqtype == LING3_Q5_0 ||
+         dqtype == LING3_Q8_0)) {
+#define LS1_DOWNW(QT) k_moe_down_m_warps<QT><<<(unsigned) k, 256, 0, stream>>>( \
+            (const uint8_t *) down, rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y, n_used, \
+            n_expert, k, n_ff, n_slots, n_tokens, ls1_moe_rc_m)
+        if (dqtype == LING3_Q4_0) LS1_DOWNW(LING3_Q4_0);
+        else if (dqtype == LING3_Q4_1) LS1_DOWNW(LING3_Q4_1);
+        else if (dqtype == LING3_Q5_0) LS1_DOWNW(LING3_Q5_0);
+        else LS1_DOWNW(LING3_Q8_0);
+#undef LS1_DOWNW
+    } else {
+        k_moe_down_m_plain<<<(unsigned) k, 64, 0, stream>>>(
+            dqtype, (const uint8_t *) down, rb_ff, ids_d, weights_d, g_qs_m, g_ds_m, y,
+            n_used, n_expert, k, n_ff, n_slots, n_tokens, ls1_moe_rc_m);
+    }
     if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
     ls1_dbg_sync("m2 down");
     return ls1_chk("moe m2 down");

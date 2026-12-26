@@ -49,12 +49,15 @@
 //   * dense: <128, 64, 2, 4, 1, 64> for the KDA/MLA-out/shared/dense
 //     projections.
 
+#include "src/core/amd/wmma.hpp"
 #include "ling3_wmma.hpp"
 #include "src/core/hip_launch_check.hpp"
 
 #include <hip/hip_runtime.h>
 #include <stdio.h>
 #include <cstdlib>
+
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 namespace ls3w {
 
@@ -94,10 +97,10 @@ __device__ __forceinline__ void fp4_sub16(int fast, const uint8_t * __restrict__
     uint32_t packed[4];
     __builtin_memcpy(packed, blk, 16);
 
-    constexpr uint32_t values0 = 0x03020100u;
-    constexpr uint32_t values1 = 0x0a080604u;
-    constexpr uint32_t values2 = 0xfdfeff00u;
-    constexpr uint32_t values3 = 0xf6f8fafcu;
+    const uint32_t values0 = SUPERROC_FP4_STEPS.code[0];
+    const uint32_t values1 = SUPERROC_FP4_STEPS.code[1];
+    const uint32_t values2 = SUPERROC_FP4_STEPS.code[2];
+    const uint32_t values3 = SUPERROC_FP4_STEPS.code[3];
 
     uint32_t w[4];
 #pragma unroll
@@ -377,7 +380,7 @@ struct GrpTile<WtQ4_0> {
 };
 
 __device__ __forceinline__ int32x4_t wmma_w64(int32x4_t a, int32x4_t b, int32x4_t c) {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64(true, a, true, b, c, true);
+    return SR_WMMA_I8_64(true, a, true, b, c, true);
 }
 
 // ---------------------------------------------------------------------------

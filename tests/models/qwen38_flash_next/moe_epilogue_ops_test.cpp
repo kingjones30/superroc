@@ -12,6 +12,9 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
@@ -291,7 +294,8 @@ int main() {
     const auto vec = Download(&d_vec, kOut);
     double worst = 0.0;
     for (std::size_t i = 0; i < kOut; ++i) {
-      worst = std::max(worst, std::abs(static_cast<double>(ref[i] - vec[i])));
+      worst = std::max(worst,
+                       OrInf(std::abs(static_cast<double>(ref[i] - vec[i]))));
     }
     std::cout << "MoE epilogue vec4 worst absolute error " << worst << '\n';
     // Omitting an unused norm must preserve the fused residual exactly.

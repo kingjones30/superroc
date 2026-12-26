@@ -1,10 +1,13 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 #include "src/core/env.hpp"
@@ -12,6 +15,7 @@
 #include "src/models/qwen/hip/kernels/q4_0_gemv.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
+#include "src/models/qwen/hip/mtp/detail/batch_scratch.hpp"
 #include "src/models/qwen/hip/mtp/kat_moe_ffn.hpp"
 #include "src/models/qwen/hip/mtp/prime_route.hpp"
 #include "src/models/qwen/hip/ops/attention.hpp"
@@ -27,6 +31,310 @@ void LaunchMtpFusionNorms(const float* embed_rows, const float* h_rows,
                           const float* enorm, const float* hnorm, float* fusion,
                           std::size_t batch_size, std::size_t hidden, float eps,
                           hipStream_t stream);
+
+namespace {
+
+void CheckDraftBatch(hipError_t error, const char* what) {
+  if (error != hipSuccess) {
+    throw std::runtime_error(std::string("MTP shared draft step: ") + what +
+                             " failed: " + hipGetErrorString(error));
+  }
+}
+
+/// Whether the sessions of a step can pass the block's dense feed-forward
+/// together: a type whose shared launch gives each row its own launch's values.
+/// SUPERROC_MTP_SHARED_FFN=0 runs one pass per session.
+[[nodiscard]] bool ShareDenseFfn(const models::QwenLayerWeights& layer) {
+  static const bool enabled = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_MTP_SHARED_FFN");
+    return e == nullptr || e[0] != '0';
+  }();
+  const auto type = layer.ffn_gate.type;
+  return enabled && !layer.is_moe && type == layer.ffn_up.type &&
+         type == layer.ffn_down.type &&
+         (type == core::GgmlType::kQ4_0 ||
+          type == core::GgmlType::kQ4_0_ROCMFP4 ||
+          type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+}
+
+/// The dense feed-forward of `count` rows, weights read once. `act` has room
+/// for three rows of `intermediate` values per token.
+void LaunchSharedFfn(const models::QwenLayerWeights& layer, const float* input,
+                     float* act, float* out, std::size_t count,
+                     std::size_t intermediate, std::size_t hidden,
+                     hipStream_t stream) {
+  if (layer.ffn_gate.type != core::GgmlType::kQ4_0 ||
+      !TryLaunchQ4_0RowsSwiglu(layer.ffn_gate.data, layer.ffn_up.data, input,
+                               act, count, intermediate, hidden, stream)) {
+    float* const gate = act + count * intermediate;
+    float* const up = gate + count * intermediate;
+    LaunchSharedRowsGEMV(layer.ffn_gate.data, layer.ffn_gate.type, input, gate,
+                         count, intermediate, hidden, stream);
+    LaunchSharedRowsGEMV(layer.ffn_up.data, layer.ffn_up.type, input, up, count,
+                         intermediate, hidden, stream);
+    LaunchBatchedSwiGLUActivation(gate, up, act, nullptr, count * intermediate,
+                                  stream);
+  }
+  LaunchSharedRowsGEMV(layer.ffn_down.data, layer.ffn_down.type, act, out,
+                       count, hidden, intermediate, stream);
+}
+
+}  // namespace
+
+void QwenMtpBatchScratch::Ensure(std::size_t hidden_size,
+                                 std::size_t logit_rows) {
+  if (host_probabilities != nullptr && hidden_elems == hidden_size &&
+      logit_elems == logit_rows) {
+    return;
+  }
+  Release();
+  const auto device = [](auto*& pointer, std::size_t elements) {
+    pointer = static_cast<std::remove_reference_t<decltype(pointer)>>(
+        detail::AllocateDevice(elements * sizeof(*pointer)));
+  };
+  try {
+    device(hidden, kMaxRows * hidden_size);
+    device(logits, kMaxRows * logit_rows);
+    device(tokens, kMaxRows);
+    device(probabilities, kMaxRows);
+    for (auto& event : ready) {
+      CheckDraftBatch(hipEventCreateWithFlags(&event, hipEventDisableTiming),
+                      "event creation");
+    }
+    CheckDraftBatch(
+        hipHostMalloc(reinterpret_cast<void**>(&host_tokens),
+                      kMaxRows * sizeof(*host_tokens), hipHostMallocDefault),
+        "result buffer allocation");
+    // Last: its pointer is the "already allocated" mark above.
+    CheckDraftBatch(hipHostMalloc(reinterpret_cast<void**>(&host_probabilities),
+                                  kMaxRows * sizeof(*host_probabilities),
+                                  hipHostMallocDefault),
+                    "result buffer allocation");
+  } catch (...) {
+    Release();
+    throw;
+  }
+  hidden_elems = hidden_size;
+  logit_elems = logit_rows;
+}
+
+void QwenMtpBatchScratch::Release() noexcept {
+  const auto free_device = [](auto*& pointer) {
+    if (pointer != nullptr) {
+      (void)hipFree(pointer);
+      pointer = nullptr;
+    }
+  };
+  const auto free_host = [](auto*& pointer) {
+    if (pointer != nullptr) {
+      (void)hipHostFree(pointer);
+      pointer = nullptr;
+    }
+  };
+  free_device(hidden);
+  free_device(logits);
+  free_device(ffn);
+  free_device(tokens);
+  free_device(probabilities);
+  free_host(host_tokens);
+  free_host(host_probabilities);
+  for (auto& event : ready) {
+    if (event != nullptr) {
+      (void)hipEventDestroy(event);
+      event = nullptr;
+    }
+  }
+  hidden_elems = 0;
+  logit_elems = 0;
+  ffn_elems = 0;
+}
+
+bool QwenMtpBatchScratch::EnsureFfn(std::size_t hidden_size,
+                                    std::size_t intermediate_size) noexcept {
+  const std::size_t wanted = hidden_size + 3 * intermediate_size;
+  if (ffn != nullptr && ffn_elems == wanted) {
+    return true;
+  }
+  if (ffn != nullptr) {
+    (void)hipFree(ffn);
+    ffn = nullptr;
+    ffn_elems = 0;
+  }
+  void* memory = nullptr;
+  if (hipMalloc(&memory, kMaxRows * wanted * sizeof(*ffn)) != hipSuccess) {
+    // The error stays with the thread; the next launch must not see it.
+    (void)hipGetLastError();
+    return false;
+  }
+  ffn = static_cast<float*>(memory);
+  ffn_elems = wanted;
+  return true;
+}
+
+bool QwenMtpGpuExecutor::PrepareForwardBatch() {
+  QwenMtpBatchScratch& scratch = *model_->BatchScratch();
+  if (scratch.refused) {
+    return false;
+  }
+  const auto& config = model_->GetWeights().config;
+  try {
+    scratch.Ensure(config.hidden_size,
+                   draft_rows_ != 0 ? draft_rows_ : config.vocab_size);
+  } catch (const std::exception& error) {
+    // The error stays with the thread; the next launch must not see it.
+    (void)hipGetLastError();
+    scratch.refused = true;
+    std::fprintf(stderr,
+                 "[MTP] no GPU memory for the draft steps of several requests, "
+                 "each drafts for itself: %s\n",
+                 error.what());
+    return false;
+  }
+  return true;
+}
+
+void QwenMtpGpuExecutor::ForwardBatch(std::span<BatchStep> steps) {
+  static_assert(kMaxBatchSteps == QwenMtpBatchScratch::kMaxRows);
+  if (steps.empty() || steps.size() > kMaxBatchSteps) {
+    throw std::invalid_argument("MTP shared draft step count is invalid");
+  }
+  for (std::size_t t = 0; t < steps.size(); ++t) {
+    if (steps[t].executor == nullptr ||
+        steps[t].executor->model_ != steps.front().executor->model_) {
+      throw std::invalid_argument("MTP shared draft step mixes models");
+    }
+    for (std::size_t other = 0; other < t; ++other) {
+      if (steps[other].executor == steps[t].executor) {
+        throw std::invalid_argument("MTP shared draft step repeats a session");
+      }
+    }
+  }
+  if (steps.size() == 1) {
+    auto& step = steps.front();
+    step.token =
+        step.target_hidden.empty()
+            ? step.executor->ForwardFeedback(step.input_token, step.position,
+                                             true)
+            : step.executor->ForwardTargetHidden(
+                  step.input_token, step.target_hidden, step.position, true);
+    return;
+  }
+
+  QwenMtpGpuExecutor& lead = *steps.front().executor;
+  const auto& weights = lead.model_->GetWeights();
+  const auto& config = weights.config;
+  const std::size_t hidden = config.hidden_size;
+  const std::size_t count = steps.size();
+  const bool trimmed = lead.draft_rows_ != 0;
+  const std::size_t head_rows =
+      trimmed ? lead.draft_head_rows_ : config.vocab_size;
+  const std::size_t tail_rows =
+      trimmed ? lead.draft_rows_ - lead.draft_head_rows_ : 0;
+  QwenMtpBatchScratch& scratch = *lead.model_->BatchScratch();
+  scratch.Ensure(hidden, head_rows + tail_rows);
+  ++scratch.shared_steps;
+  float* const tail = scratch.logits + count * head_rows;
+  const hipStream_t stream = lead.stream_;
+  const auto& layer = weights.layer;
+  const std::size_t intermediate = config.intermediate_size;
+  const bool share_ffn =
+      ShareDenseFfn(layer) && scratch.EnsureFfn(hidden, intermediate);
+  try {
+    // Every session's block on its own stream: they share no buffer, and the
+    // small launches of one fill the gaps between those of another.
+    std::array<const float*, kMaxBatchSteps> rows{};
+    for (std::size_t t = 0; t < count; ++t) {
+      auto& step = steps[t];
+      auto& executor = *step.executor;
+      const float* const input =
+          step.target_hidden.empty()
+              ? executor.d_feedback_hidden_
+              : executor.StageTargetHidden(step.target_hidden);
+      if (share_ffn) {
+        executor.LaunchBlockAttention(step.input_token, input, step.position,
+                                      false);
+        rows[t] = executor.d_normed_;
+      } else {
+        executor.LaunchBlock(step.input_token, input, step.position, false);
+        rows[t] = executor.d_feedback_hidden_;
+      }
+      if (t != 0) {
+        CheckDraftBatch(hipEventRecord(scratch.ready[t], executor.stream_),
+                        "event record");
+      }
+    }
+    for (std::size_t t = 1; t < count; ++t) {
+      CheckDraftBatch(hipStreamWaitEvent(stream, scratch.ready[t], 0),
+                      "stream wait");
+    }
+    if (share_ffn) {
+      float* const out = scratch.ffn;
+      float* const act = out + count * hidden;
+      LaunchMtpGatherRows(rows.data(), count, hidden, scratch.hidden, stream);
+      LaunchSharedFfn(layer, scratch.hidden, act, out, count, intermediate,
+                      hidden, stream);
+      for (std::size_t t = 0; t < count; ++t) {
+        auto& executor = *steps[t].executor;
+        executor.LaunchBlockOutput(out + t * hidden, stream);
+        rows[t] = executor.d_feedback_hidden_;
+      }
+    }
+    LaunchMtpGatherRows(rows.data(), count, hidden, scratch.hidden, stream);
+    LaunchSharedRowsGEMV(weights.output.data, weights.output.type,
+                         scratch.hidden, scratch.logits, count, head_rows,
+                         hidden, stream);
+    if (tail_rows != 0) {
+      LaunchSharedRowsGEMV(
+          static_cast<const std::uint8_t*>(weights.output.data) +
+              static_cast<std::size_t>(lead.draft_tail_start_) *
+                  lead.draft_row_bytes_,
+          weights.output.type, scratch.hidden, tail, count, tail_rows, hidden,
+          stream);
+    }
+    LaunchMtpDraftChoice(scratch.logits, tail, count, head_rows, tail_rows,
+                         scratch.tokens, scratch.probabilities, stream);
+    for (std::size_t t = 0; t < count; ++t) {
+      if (!steps[t].keep_logits) {
+        continue;
+      }
+      float* const logits = steps[t].executor->d_logits_;
+      CheckDraftBatch(hipMemcpyAsync(logits, scratch.logits + t * head_rows,
+                                     head_rows * sizeof(float),
+                                     hipMemcpyDeviceToDevice, stream),
+                      "logit copy");
+      if (tail_rows != 0) {
+        CheckDraftBatch(hipMemcpyAsync(logits + head_rows, tail + t * tail_rows,
+                                       tail_rows * sizeof(float),
+                                       hipMemcpyDeviceToDevice, stream),
+                        "logit copy");
+      }
+    }
+    CheckDraftBatch(hipMemcpyAsync(scratch.host_tokens, scratch.tokens,
+                                   count * sizeof(*scratch.tokens),
+                                   hipMemcpyDeviceToHost, stream),
+                    "result copy");
+    CheckDraftBatch(
+        hipMemcpyAsync(scratch.host_probabilities, scratch.probabilities,
+                       count * sizeof(*scratch.probabilities),
+                       hipMemcpyDeviceToHost, stream),
+        "result copy");
+    // The lead stream waited for the others, so this drains all of them.
+    CheckDraftBatch(hipStreamSynchronize(stream), "synchronization");
+  } catch (...) {
+    // No session may keep queued work: its stream shares scratch with its
+    // target pass.
+    for (const auto& step : steps) {
+      (void)hipStreamSynchronize(step.executor->stream_);
+    }
+    throw;
+  }
+  for (std::size_t t = 0; t < count; ++t) {
+    auto& executor = *steps[t].executor;
+    executor.last_top1_probability_ = scratch.host_probabilities[t];
+    steps[t].token = CheckedSampleToken(
+        executor.DraftRowToken(scratch.host_tokens[t]), config.vocab_size);
+  }
+}
 
 void QwenMtpGpuExecutor::ForwardTargetBatch(
     std::span<const tokenization::TokenId> tokens,

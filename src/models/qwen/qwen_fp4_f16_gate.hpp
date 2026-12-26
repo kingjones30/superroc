@@ -1,12 +1,14 @@
 #ifndef SUPERROC_MODELS_QWEN_QWEN_FP4_F16_GATE_HPP_
 #define SUPERROC_MODELS_QWEN_QWEN_FP4_F16_GATE_HPP_
 
-// A kernel cell that has never run on hardware is
-// not taken by default. Type-100 (kQ4_0_ROCMFP4) tensors on the fused-epilogue
-// prefill cells (ffn_up kSwiGLU; ffn_down, ssm_out, attn_output kResidual) are
-// the first candidate (a): bench-proven only on kStore, never on an epilogue
-// with type 100. This header is the whole new decision, pure and host-only, so
-// the engine and the host test share it exactly. No HIP, no device.
+// Which prompt route a file with FP4 tensors takes. Type-100 (kQ4_0_ROCMFP4)
+// tensors on the fused-epilogue cells (ffn_up kSwiGLU; ffn_down, ssm_out,
+// attn_output kResidual) used to be refused, because no file had run them. A
+// 27B file with two scales in ffn_gate and ffn_up now has: 10,249 scored
+// tokens, KL to the BF16 weights 0.01585 on the F16 route and 0.01600 on the
+// old one, prompts of 2K and 8K tokens at 600 instead of 380 tokens/s. This
+// header is the whole decision, pure and host-only, so the engine and the host
+// test share it exactly. No HIP, no device.
 
 #include <cstddef>
 #include <span>
@@ -17,19 +19,19 @@ namespace superroc::models::qwen {
 
 // Values of SUPERROC_QWEN_FP4_F16_PREFILL.
 constexpr int kQwenFp4F16PrefillOff = 0;    // kill switch: pre-f85008b dispatch
-constexpr int kQwenFp4F16PrefillGated = 1;  // fail-closed gate (default)
-constexpr int kQwenFp4F16PrefillForce = 2;  // tag behaviour: F16 for every FP4
+constexpr int kQwenFp4F16PrefillGated = 1;  // refuses type 100 on epilogues
+constexpr int kQwenFp4F16PrefillForce = 2;  // F16 for every FP4 (default)
 
 constexpr bool IsQwenFp4GateType(core::GgmlType type) noexcept {
   return type == core::GgmlType::kQ4_0_ROCMFP4 ||
          type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
 }
 
-// Unset/empty/unknown -> gated; a leading '0' -> off (exactly today's off
-// condition); exact "2" -> force. Unknown values fail closed.
+// Unset/empty/"2" -> F16 for every FP4 type; a leading '0' -> off. "1" and
+// unknown values -> gated, they fail closed.
 constexpr int ParseQwenFp4F16PrefillMode(const char* env) noexcept {
   if (env == nullptr || env[0] == '\0')
-    return kQwenFp4F16PrefillGated;
+    return kQwenFp4F16PrefillForce;
   if (env[0] == '0')
     return kQwenFp4F16PrefillOff;
   if (env[0] == '2' && env[1] == '\0')
@@ -128,6 +130,14 @@ constexpr QwenFp4F16Decision DecideQwenFp4F16Prefill(
   }
   decision.route = QwenFp4F16Route::kF16;
   return decision;
+}
+
+// The routed experts of a mixture-of-experts layer take the F16 prompt route
+// (SUPERROC_MOE_F16_EXPERTS=1) only when gate, up and down share one packed
+// 4-bit type. Any other file keeps the grouped route, switch or no switch.
+constexpr bool QwenMoeExpertsFitF16(core::GgmlType gate, core::GgmlType up,
+                                    core::GgmlType down) noexcept {
+  return IsQwenFp4GateType(gate) && gate == up && gate == down;
 }
 
 }  // namespace superroc::models::qwen

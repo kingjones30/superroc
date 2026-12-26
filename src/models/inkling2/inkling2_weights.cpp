@@ -82,19 +82,59 @@ public:
   }
 
   /// Expert tensors: the file's own quantization per layer, so the accepted
-  /// set is the formats this family ships in. The decode step and the prompt
-  /// pass (superroc_fp4_moe_prefill_situ) both run Q8_0 and the two ROCmFP4
-  /// expert types (100/101).
+  /// set is the formats this family ships in. The packed paths run Q8_0 and
+  /// the two ROCmFP4 expert types (100/101); a stock file's NVFP4 and Q5_K
+  /// experts run through the stock helper.
   bool OkExpert(const QwenTensorRef& ref,
                 std::initializer_list<std::uint64_t> dims,
                 std::string_view name) {
     if (ref.type != core::GgmlType::kIQ4_NL &&
         ref.type != core::GgmlType::kQ8_0 &&
         ref.type != core::GgmlType::kQ4_0_ROCMFP4 &&
-        ref.type != core::GgmlType::kQ4_0_ROCMFP4_FAST) {
+        ref.type != core::GgmlType::kQ4_0_ROCMFP4_FAST &&
+        ref.type != core::GgmlType::kNVFP4 &&
+        ref.type != core::GgmlType::kQ5_K) {
       return Fail("expert tensor " + std::string(name) + " is " +
                   std::string(core::ToString(ref.type)) +
-                  "; inkling2 experts are IQ4_NL, Q8_0 or ROCmFP4");
+                  "; inkling2 experts run as IQ4_NL, Q8_0, ROCmFP4, NVFP4 "
+                  "or Q5_K");
+    }
+    return Ok(ref, ref.type, dims, name);
+  }
+
+  /// The gate and up stack's type picks a layer's path. The packed paths read
+  /// both stacks by that type; the stock path reads each by its own, Q8_0 down
+  /// experts too, but has no ROCmFP4.
+  bool OkExpertPair(const QwenTensorRef& gate_up, const QwenTensorRef& down,
+                    const std::string& prefix) {
+    const auto fp4 = [](core::GgmlType t) {
+      return t == core::GgmlType::kQ4_0_ROCMFP4 ||
+             t == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+    };
+    if (gate_up.type != down.type && (gate_up.type == core::GgmlType::kQ8_0 ||
+                                      fp4(gate_up.type) || fp4(down.type))) {
+      return Fail(prefix + "ffn_gate_up_exps.weight is " +
+                  std::string(core::ToString(gate_up.type)) +
+                  " and ffn_down_exps.weight is " +
+                  std::string(core::ToString(down.type)) +
+                  ": Q8_0 and ROCmFP4 experts share one type in a layer");
+    }
+    return true;
+  }
+
+  /// Sink and short-conv tap projections: Q8_0 in quantized files, BF16 in
+  /// the stock file (type 30, 2 bytes per value; EncodedSizeBytes already
+  /// sizes BF16 that way, so the storage check below needs no branch).
+  /// LaunchGEMV dispatches both; anything else fails closed naming the
+  /// tensor, its type and what would work.
+  bool OkSinkConv(const QwenTensorRef& ref,
+                  std::initializer_list<std::uint64_t> dims,
+                  std::string_view name) {
+    if (ref.type != core::GgmlType::kQ8_0 &&
+        ref.type != core::GgmlType::kBF16) {
+      return Fail("dense tensor " + std::string(name) + " is " +
+                  std::string(core::ToString(ref.type)) +
+                  "; attn sink/conv projections run as Q8_0 or BF16");
     }
     return Ok(ref, ref.type, dims, name);
   }
@@ -246,6 +286,10 @@ std::optional<Inkling2ModelWeights> Inkling2ModelWeights::LoadFromGguf(
     layer.ffn_gate_up_exps =
         ExtractTensorRef(reader, p + "ffn_gate_up_exps.weight");
     layer.ffn_down_exps = ExtractTensorRef(reader, p + "ffn_down_exps.weight");
+    layer.ffn_gate_up_exps_scale =
+        ExtractTensorRef(reader, p + "ffn_gate_up_exps.scale");
+    layer.ffn_down_exps_scale =
+        ExtractTensorRef(reader, p + "ffn_down_exps.scale");
 
     if (!binder.OkMat(layer.attn_q, {n_embd, attn}, p + "attn_q.weight") ||
         !binder.OkMat(layer.attn_k, {n_embd, kv}, p + "attn_k.weight") ||
@@ -256,8 +300,8 @@ std::optional<Inkling2ModelWeights> Inkling2ModelWeights::LoadFromGguf(
                       p + "attn_gate.weight") ||
         !binder.Ok(layer.attn_q_clip, core::GgmlType::kF32, {head_dim, n_head},
                    p + "attn_q_clip.weight") ||
-        !binder.Ok(layer.attn_sink_proj, core::GgmlType::kQ8_0,
-                   {n_embd, n_head}, p + "attn_sink_proj.weight") ||
+        !binder.OkSinkConv(layer.attn_sink_proj, {n_embd, n_head},
+                           p + "attn_sink_proj.weight") ||
         !binder.OkMat(layer.attn_rel, {n_embd, n_rel * n_head},
                       p + "attn_rel.weight") ||
         !binder.Ok(layer.attn_rel_bias, core::GgmlType::kF32, {n_rel, n_extent},
@@ -285,12 +329,12 @@ std::optional<Inkling2ModelWeights> Inkling2ModelWeights::LoadFromGguf(
                           p + "attn_k_inp_norm.weight") ||
                !binder.Ok(layer.attn_v_inp_norm, core::GgmlType::kF32, {n_embd},
                           p + "attn_v_inp_norm.weight") ||
-               !binder.Ok(layer.attn_k_conv_proj, core::GgmlType::kQ8_0,
-                          {n_embd, n_conv * n_head_kv},
-                          p + "attn_k_conv_proj.weight") ||
-               !binder.Ok(layer.attn_v_conv_proj, core::GgmlType::kQ8_0,
-                          {n_embd, n_conv * n_head_kv},
-                          p + "attn_v_conv_proj.weight")) {
+               !binder.OkSinkConv(layer.attn_k_conv_proj,
+                                  {n_embd, n_conv * n_head_kv},
+                                  p + "attn_k_conv_proj.weight") ||
+               !binder.OkSinkConv(layer.attn_v_conv_proj,
+                                  {n_embd, n_conv * n_head_kv},
+                                  p + "attn_v_conv_proj.weight")) {
       return std::nullopt;
     }
     if (layer.has_block_mix) {
@@ -312,7 +356,17 @@ std::optional<Inkling2ModelWeights> Inkling2ModelWeights::LoadFromGguf(
                          {n_embd, 2 * n_ff_exp, n_expert},
                          p + "ffn_gate_up_exps.weight") ||
         !binder.OkExpert(layer.ffn_down_exps, {n_ff_exp, n_embd, n_expert},
-                         p + "ffn_down_exps.weight")) {
+                         p + "ffn_down_exps.weight") ||
+        !binder.OkExpertPair(layer.ffn_gate_up_exps, layer.ffn_down_exps, p)) {
+      return std::nullopt;
+    }
+    // A stock file's per-expert output scales, when the file carries them.
+    if ((!layer.ffn_gate_up_exps_scale.empty() &&
+         !binder.Ok(layer.ffn_gate_up_exps_scale, core::GgmlType::kF32,
+                    {n_expert}, p + "ffn_gate_up_exps.scale")) ||
+        (!layer.ffn_down_exps_scale.empty() &&
+         !binder.Ok(layer.ffn_down_exps_scale, core::GgmlType::kF32, {n_expert},
+                    p + "ffn_down_exps.scale"))) {
       return std::nullopt;
     }
   }

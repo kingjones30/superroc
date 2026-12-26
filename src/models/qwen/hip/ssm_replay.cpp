@@ -7,6 +7,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/hip/ops/recurrent_rows.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
 
 namespace superroc::hip {
@@ -84,6 +85,9 @@ void QwenGpuArena::SaveState(std::uint32_t valid_context) {
   // accepted positions reuse them and rejected positions are overwritten.
   // The recurrent state is pinned where it is; BeginRecurrentWrite diverts the
   // next pass into the other buffer.
+  if (RecurrentStateLags() && recurrent_log_.position != valid_context)
+    throw std::logic_error("the recurrent log ends at another position");
+  recurrent_log_.begin = recurrent_log_.end = valid_context;
   saved_recurrent_ = live_recurrent_;
   saved_context_ = valid_context;
   replay_last_position_ = valid_context;
@@ -97,6 +101,7 @@ void QwenGpuArena::RestoreState() {
   }
 
   live_recurrent_ = saved_recurrent_;
+  recurrent_log_.position = saved_context_;
   // Verification rewinds to the saved position: the fp16 KV mirror may hold
   // rows of the rejected draft above it, so only the saved prefix stays
   // valid and the next cast must re-convert the rewritten rows.
@@ -130,7 +135,150 @@ void QwenGpuArena::RestoreState() {
   SyncLivePointers();
 }
 
+bool QwenGpuArena::PrepareRecurrentLog() {
+  if (recurrent_log_.learned != nullptr || !RecurrentRowsEnabled() ||
+      config_.lfm2 || config_.ssm_conv_kernel != 4 ||
+      config_.ssm_state_size != 128 || config_.SsmValueSize() != 128 ||
+      config_.SsmLayerCount() == 0 ||
+      policy_.recurrent_state_storage != QwenRecurrentStateStorage::kFp32) {
+    return false;
+  }
+  const std::size_t values =
+      config_.SsmLayerCount() * kRecurrentLogRows *
+      RecurrentLogStride(config_.ssm_group_count, config_.ssm_time_step_rank);
+  RecurrentPlace* place = nullptr;
+  if (hipMalloc(&place, sizeof(*place)) != hipSuccess)
+    return false;
+  recurrent_log_.on_gpu.reset(place);
+  float* learned = nullptr;
+  if (hipMalloc(&learned, values * sizeof(float)) != hipSuccess)
+    return false;
+  recurrent_log_.learned.reset(learned);
+  if (!AllocateSsmReplayLog())
+    return false;
+  DisableSsmReplayCapture();
+  return true;
+}
+
+RecurrentRows QwenGpuArena::LoggedLayer(std::size_t index) const noexcept {
+  const std::size_t heads = config_.ssm_time_step_rank;
+  const std::size_t qkv_size = config_.SsmQkvSize();
+  return {
+      .key_heads = config_.ssm_group_count,
+      .heads = config_.ssm_time_step_rank,
+      .qkv_size = qkv_size,
+      .log_qkv = d_ssm_replay_qkv_ + index * kSsmReplayCapacity * qkv_size,
+      .log_learned = recurrent_log_.learned.get() +
+                     index * kRecurrentLogRows *
+                         RecurrentLogStride(config_.ssm_group_count, heads),
+  };
+}
+
+bool QwenGpuArena::RecurrentStateLags() const noexcept {
+  const auto& at = recurrent_log_.at[live_recurrent_];
+  return at && (at->state_at != recurrent_log_.position ||
+                at->conv_at != recurrent_log_.position);
+}
+
+void QwenGpuArena::SettleRecurrentBuffers(std::uint8_t buffers,
+                                          std::uint32_t position,
+                                          hipStream_t stream) {
+  auto& at = recurrent_log_.at[buffers];
+  if (!at)
+    return;
+  at->position = position;
+  if (at->state_at != position || at->conv_at != position) {
+    const std::size_t conv = config_.SsmQkvSize() * config_.ssm_conv_kernel;
+    const std::size_t state =
+        static_cast<std::size_t>(config_.ssm_time_step_rank) *
+        config_.ssm_state_size * config_.SsmValueSize();
+    for (std::size_t i = 0; i < config_.SsmLayerCount(); ++i) {
+      auto layer = LoggedLayer(i);
+      layer.conv_state = d_ssm_conv_buffers_[buffers] + i * conv;
+      layer.state =
+          static_cast<float*>(d_ssm_deltanet_buffers_[buffers]) + i * state;
+      layer.place = *at;
+      LaunchRecurrentSettle(layer, stream);
+    }
+  }
+  at.reset();
+}
+
+// Goes on in the other buffers, and writes the pinned ones back while the logs
+// still have the rows they lack.
+void QwenGpuArena::MoveOffPinnedState(hipStream_t stream) {
+  const std::uint8_t other = live_recurrent_ ^ 1U;
+  const std::size_t layers = config_.SsmLayerCount();
+  HIP_CHECK(hipMemcpyAsync(
+      d_ssm_conv_buffers_[other], d_ssm_conv_buffers_[live_recurrent_],
+      layers * config_.SsmQkvSize() * config_.ssm_conv_kernel * sizeof(float),
+      hipMemcpyDeviceToDevice, stream));
+  HIP_CHECK(hipMemcpyAsync(
+      d_ssm_deltanet_buffers_[other], d_ssm_deltanet_buffers_[live_recurrent_],
+      layers * config_.ssm_time_step_rank * config_.ssm_state_size *
+          config_.SsmValueSize() * sizeof(float),
+      hipMemcpyDeviceToDevice, stream));
+  recurrent_log_.at[other] = recurrent_log_.at[live_recurrent_];
+  SettleRecurrentBuffers(live_recurrent_, saved_context_, stream);
+  live_recurrent_ = other;
+  SyncLivePointers();
+}
+
+void QwenGpuArena::SettleRecurrentState(hipStream_t stream) {
+  if (!RecurrentStateLags())
+    return;
+  const bool pinned = has_saved_state_ && live_recurrent_ == saved_recurrent_;
+  if (pinned && recurrent_log_.position != saved_context_)
+    MoveOffPinnedState(stream);
+  SettleRecurrentBuffers(live_recurrent_, recurrent_log_.position, stream);
+}
+
+RecurrentLogPass QwenGpuArena::BeginRecurrentLogPass(std::uint32_t position,
+                                                     std::uint32_t rows,
+                                                     hipStream_t stream) {
+  RecurrentLog& log = recurrent_log_;
+  if (!RecurrentStateLags())
+    log.at[live_recurrent_] = RecurrentPlace{position, position, position};
+  else if (log.position != position)
+    throw std::logic_error("the recurrent log ends at another position");
+  // The state moves on where it is, and new rows take the slots of old ones:
+  // for a pinned state only as long as it can still be brought to its position.
+  if (has_saved_state_ && live_recurrent_ == saved_recurrent_ &&
+      (RecurrentStateAt(log.at[live_recurrent_]->state_at, position) >
+           saved_context_ ||
+       position + rows > saved_context_ + kSsmReplayCapacity - 4)) {
+    MoveOffPinnedState(stream);
+  }
+  auto& at = *log.at[live_recurrent_];
+  at.position = position;
+  const RecurrentLogPass pass{
+      .conv = d_ssm_conv_state,
+      .state = static_cast<float*>(d_ssm_deltanet_state),
+      .place = at};
+  at.state_at = RecurrentStateAt(at.state_at, position);
+  if (position < log.begin || position > log.end)
+    log.begin = position;
+  log.end = position + rows;
+  log.position = position + rows;
+  log.last = true;
+  return pass;
+}
+
+bool QwenGpuArena::KeepLoggedRows(std::uint32_t position, std::uint32_t rows) {
+  RecurrentLog& log = recurrent_log_;
+  if (log.begin == log.end || position != log.position ||
+      !CanReplaySsmPosition(position) || position + rows > log.end) {
+    return false;
+  }
+  log.position += rows;
+  return true;
+}
+
 QwenRecurrentStateIo QwenGpuArena::BeginRecurrentWrite() {
+  if (RecurrentStateLags())
+    throw std::logic_error("the recurrent state is behind its log");
+  recurrent_log_.last = false;
+  recurrent_log_.begin = recurrent_log_.end = 0;
   assert(d_ssm_conv_state == d_ssm_conv_buffers_[live_recurrent_] &&
          d_ssm_deltanet_state == d_ssm_deltanet_buffers_[live_recurrent_]);
   source_recurrent_ = live_recurrent_;
@@ -141,6 +289,7 @@ QwenRecurrentStateIo QwenGpuArena::BeginRecurrentWrite() {
     live_recurrent_ ^= 1U;
     SyncLivePointers();
   }
+  recurrent_log_.at[live_recurrent_].reset();
   return {
       .conv_in = d_ssm_conv_buffers_[source_recurrent_],
       .conv_out = d_ssm_conv_buffers_[live_recurrent_],
@@ -150,6 +299,8 @@ QwenRecurrentStateIo QwenGpuArena::BeginRecurrentWrite() {
 }
 
 std::uint64_t QwenGpuArena::RecurrentIoIdentity() const noexcept {
+  if (recurrent_log_.last)
+    return 4U | live_recurrent_;
   return (static_cast<std::uint64_t>(source_recurrent_) << 1U) |
          live_recurrent_;
 }
@@ -205,6 +356,11 @@ void QwenGpuArena::MarkSsmReplayPosition(std::uint32_t position) noexcept {
 }
 
 bool QwenGpuArena::CanReplaySsmPosition(std::uint32_t position) const noexcept {
+  if (const RecurrentLog& log = recurrent_log_; log.begin != log.end) {
+    return has_saved_state_ && log.begin <= saved_context_ &&
+           position >= saved_context_ && position < log.end &&
+           log.end <= saved_context_ + kSsmReplayCapacity - 4;
+  }
   if (!has_saved_state_ || d_ssm_replay_qkv_ == nullptr ||
       replay_captured_positions_ == 0) {
     return false;

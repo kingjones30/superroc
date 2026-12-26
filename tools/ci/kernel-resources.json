@@ -3,7 +3,7 @@
  "default_max_scratch": 0,
  "allow": {
   "_ZL18quantize_mmq_nvfp4PKfPKiPvlllllll": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL27indexer_partial_topk_kernelILj16384ELj256EEvPjPKfjj": {
    "max_scratch": 528
@@ -36,10 +36,10 @@
    "max_scratch": 112
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi104ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi104ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi112ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 12
@@ -48,10 +48,10 @@
    "max_scratch": 40
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi120ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi120ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi128ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 52
@@ -66,10 +66,10 @@
    "max_scratch": 312
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi24ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi24ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi32ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 320
@@ -79,131 +79,131 @@
    "comment": "upstream Q2_K MMQ; ROCm 7.2.4 gives 352 vs 348 on 7.2.3 (pure upstream fails identically)"
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi40ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi40ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi48ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 860
+   "max_scratch": 848
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi48ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 884
+   "max_scratch": 868
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi56ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi56ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi64ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 1204,
    "comment": "upstream Q2_K MMQ; ROCm 7.2.4 gives 1204 vs 1196 on 7.2.3 (pure upstream fails identically)"
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi64ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 1220
+   "max_scratch": 1204
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi72ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi72ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi80ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 2768
+   "max_scratch": 2764
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi80ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 2792
+   "max_scratch": 2788
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi88ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi88ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi8ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi8ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type10ELi96ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 12
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi104ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi104ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi120ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi120ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi24ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi24ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi40ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi40ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi56ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi56ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi72ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi72ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi88ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi88ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi8ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type12ELi8ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi104ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi104ELb0ELb0ELb1EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi104ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi120ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi120ELb0ELb0ELb1EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi120ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi24ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi24ELb0ELb0ELb1EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi24ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi32ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 108
@@ -215,67 +215,67 @@
    "max_scratch": 52
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi40ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi40ELb0ELb0ELb1EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi40ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi56ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi56ELb0ELb0ELb1EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi56ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi72ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi72ELb0ELb0ELb1EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi72ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi88ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi88ELb0ELb0ELb1EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi88ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi8ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi8ELb0ELb0ELb1EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type16ELi8ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi104ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi104ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi120ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi120ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi24ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi24ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi32ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 128
@@ -284,58 +284,58 @@
    "max_scratch": 216
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi40ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi40ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi56ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi56ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi72ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi72ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi88ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi88ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi8ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type39ELi8ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi104ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi104ELb0ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi104ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi104ELb1ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi120ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi120ELb0ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi120ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi120ELb1ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi128ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 16
@@ -350,16 +350,16 @@
    "max_scratch": 8
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi24ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi24ELb0ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi24ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi24ELb1ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi32ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 140
@@ -374,164 +374,71 @@
    "max_scratch": 284
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi40ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi40ELb0ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi40ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi40ELb1ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi56ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi56ELb0ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi56ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi56ELb1ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi72ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi72ELb0ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi72ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi72ELb1ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi88ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi88ELb0ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi88ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi88ELb1ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi8ELb0ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi8ELb0ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi8ELb1ELb0ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZL9mul_mat_qIL9ggml_type8ELi8ELb1ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
-   "max_scratch": 24
-  },
-  "_ZN15superroc_fp4_ks25superroc_fp4_k_moe_down_mEiPKhmPKiPKfPKaS5_PfiiiiiPii": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks29superroc_fp4_k_gemv_verify_mtILi2EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks29superroc_fp4_k_gemv_verify_mtILi3EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks29superroc_fp4_k_gemv_verify_mtILi4EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks29superroc_fp4_k_gemv_verify_mtILi5EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 32
-  },
-  "_ZN15superroc_fp4_ks29superroc_fp4_k_gemv_verify_mtILi6EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks29superroc_fp4_k_gemv_verify_mtILi7EEEviPKhmPKaPKfPfii": {
    "max_scratch": 16
-  },
-  "_ZN15superroc_fp4_ks29superroc_fp4_k_gemv_verify_mtILi8EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 52,
-   "comment": "qwen-ROC decode draft-verify GEMV, batch 2..8; superroc_fp4_gemv_q8.hip"
-  },
-  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi2EEEviPKhmPKaPKfPfiii": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi3EEEviPKhmPKaPKfPfiii": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi4EEEviPKhmPKaPKfPfiii": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi5EEEviPKhmPKaPKfPfiii": {
-   "max_scratch": 32
-  },
-  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi6EEEviPKhmPKaPKfPfiii": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi7EEEviPKhmPKaPKfPfiii": {
-   "max_scratch": 16
-  },
-  "_ZN15superroc_fp4_ks37superroc_fp4_k_gemv_verify_mt_stridedILi8EEEviPKhmPKaPKfPfiii": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi1EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi2EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi3EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi4EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi5EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
-   "max_scratch": 32
-  },
-  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi6EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi7EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
-   "max_scratch": 16
-  },
-  "_ZN15superroc_fp4_ks31superroc_fp4_k_gemv_verify_listILi8EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
-   "max_scratch": 12
-  },
-  "_ZN15superroc_fp4_ks36superroc_fp4_k_moe_gate_up_situ_waveEiPKhmPKiPKaPKfPfffiiiiiPi": {
-   "max_scratch": 12,
-   "comment": "Inkling MoE gate/up SituWave, default rows-per-wave; superroc_fp4_gemv_q8.hip; vgpr 86, spill 0 (private arrays kept in scratch, not a spill)"
-  },
-  "_ZN15superroc_fp4_ks38superroc_fp4_k_moe_gate_up_situ_wave_rILi4EEEviPKhmPKiPKaPKfPfffiiiiiPi": {
-   "max_scratch": 40,
-   "comment": "Inkling MoE gate/up SituWave, rows-per-wave 4 (SUPERROC_FP4_SITU_WAVE_R=4 only, opt-in); superroc_fp4_gemv_q8.hip; vgpr 192, spill 9"
-  },
-  "_ZN15superroc_fp4_ks41superroc_fp4_k_moe_gate_up_situ_wave_foldEiPKhmPKiPKaPKfPfffiiiiiPiPaS8_": {
-   "max_scratch": 12,
-   "comment": "Inkling MoE gate/up SituWave fold (SUPERROC_INK_QFOLD_MOE=1 only, opt-in): the wave kernel that also quantises the block into the MOE_H slot; superroc_fp4_gemv_q8.hip; vgpr 86, spill 0 (private arrays kept in scratch, not a spill)"
-  },
-  "_ZN15superroc_fp4_ks42superroc_fp4_k_moe_gate_up_situ_batch_foldEiPKhmPKiPKaPKfPfffiiiiiPiPaS8_": {
-   "max_scratch": 12,
-   "comment": "Inkling MoE gate/up SituBatch fold (SUPERROC_INK_QFOLD_MOE=1 only, opt-in): batch kernel that also quantises the block from shared memory; superroc_fp4_gemv_q8.hip; vgpr 88, spill 0 (private arrays kept in scratch, not a spill)"
-  },
-  "_ZN15superroc_fp4_ks42superroc_fp4_k_moe_gate_up_situ_union_foldEiPKhmPKiPKaPKfPfffiiiiiiPiPaS8_": {
-   "max_scratch": 12,
-   "comment": "Inkling MoE gate/up SituUnion fold (SUPERROC_INK_QFOLD_MOE=1 only, opt-in): union gate outputs with the wave body, also quantises the block; superroc_fp4_gemv_q8.hip; vgpr 88, spill 0 (private arrays kept in scratch, not a spill)"
   },
   "_ZN8superroc3hip12_GLOBAL__N_122PrefillConvStateKernelEPKfPfjjjj": {
    "max_scratch": 32,
    "comment": "Inkling 2 prefill conv-state update; inkling2_prefill.hip; vgpr 9, spill 0 (private arrays kept in scratch, not a spill)"
   },
-  "_ZN8superroc3hip18Q8KBlockGEMVKernelILj4EEEvPKvNS_4core8GgmlTypeEPKfPfmm": {
-   "max_scratch": 8
-  },
   "_ZN8superroc3hip21EmbeddingLookupKernelEPKvNS_4core8GgmlTypeEjPfm": {
-   "max_scratch": 32,
+   "max_scratch": 28,
    "comment": "qwen decode single-token embedding lookup (also TTS/MTP); embed.hip; ROCm 7.2.4 measures 32 B (was 28)"
   },
   "_ZN8superroc3hip23InkRouterTiledF32KernelILi16ELi16EEEvPKfS3_Pfj": {
@@ -547,132 +454,26 @@
    "comment": "Inkling 2 router GEMM, tiled F32 32 x 16; inkling2_prefill.hip; vgpr 113, spill 0 (private arrays kept in scratch, not a spill)"
   },
   "_ZN8superroc3hip24EmbeddingLookupPtrKernelEPKvNS_4core8GgmlTypeEPKjPfm": {
-   "max_scratch": 32,
+   "max_scratch": 28,
    "comment": "qwen decode single-token embedding lookup, device token id; embed.hip; ROCm 7.2.4 measures 32 B (was 28)"
-  },
-  "_ZN8superroc3hip24Q8KBlockGEMVKernel_2RowsILj4ELNS_4core8GgmlTypeE0EEEvPKvS3_PKfPfmm": {
-   "max_scratch": 8
-  },
-  "_ZN8superroc3hip25FusedQKVProjectionsKernelEPKvNS_4core8GgmlTypeES2_S4_S2_S4_PKfPfS7_S7_mmm": {
-   "max_scratch": 8
-  },
-  "_ZN8superroc3hip30FastFusedSwiGLUGEMVBlockKernelEPKvNS_4core8GgmlTypeES2_S4_PKfPfmm": {
-   "max_scratch": 8
-  },
-  "_ZN8superroc3hip30FusedSSMInputProjectionsKernelEPKvNS_4core8GgmlTypeES2_S4_S2_S4_S2_S4_PKfPfS7_S7_S7_mmmm": {
-   "max_scratch": 8
-  },
-  "_ZN8superroc3hip36Wave32FusedQKVProjectionsKernel_1RowILj4EEEvPKvNS_4core8GgmlTypeES3_S5_S3_S5_PKfPfS8_S8_mmm": {
-   "max_scratch": 8
-  },
-  "_ZN8superroc3hip37Wave32FusedQuantSwiGLUGEMVKernel_1RowILj4EEEvPKvNS_4core8GgmlTypeES3_S5_PKfPfmm": {
-   "max_scratch": 8
-  },
-  "_ZN8superroc3hip38Wave32FusedQuantSwiGLUGEMVKernel_2RowsILj4ELNS_4core8GgmlTypeE0ELS3_0EEEvPKvS3_S5_S3_PKfPfmm": {
-   "max_scratch": 8
-  },
-  "_ZN8superroc3hip41Wave32FusedSSMInputProjectionsKernel_1RowILj4EEEvPKvNS_4core8GgmlTypeES3_S5_S3_S5_S3_S5_PKfPfS8_S8_S8_mmmm": {
-   "max_scratch": 8
   },
   "_ZN8superroc3hip7kernels31dflash_selector_finalize_kernelILj32EEEvPKfPKjS4_PK12hip_bfloat16S9_S6_PjPffS4_SA_SB_jjj": {
    "max_scratch": 528,
    "note": "llama DFlash2 drafter top-k 32 (Nanbeige): 32 candidates per thread; runs once per draft step"
   },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_117GdnRowSplitKernelEPKfS5_S5_PfS6_jjjNS2_13GdnCheckpointE": {
-   "max_scratch": 112,
-   "comment": "upstream Flash-Next prefill GDN row-split (newer than baseline b722a61; pure upstream fails identically)"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 256,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN128 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 146, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 256,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN16 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 75, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 256,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN48 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 92, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 256,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 100, BM128 x BN64 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 100, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 100, BM256 x BN128 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 229, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 100, BM256 x BN16 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 103, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 100, BM256 x BN64 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 151, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 256,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN128 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 146, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 256,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN16 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 75, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 256,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN48 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 92, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 256,
-   "comment": "Inkling gate/up experts, InkSitu epilogue + SituRemap (merged gate/up stack), ROCmFP4 type 101, BM128 x BN64 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 100, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 101, BM256 x BN128 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 229, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 101, BM256 x BN16 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 103, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "qwen-ROC + Inkling gate/up experts, SwiGLU, ROCmFP4 type 101, BM256 x BN64 x BK2 (11-parameter template); qwen38_flash_next/kernels/rocm/kernels.hip.cpp; vgpr 151, spill 0; private arrays kept in scratch, not a spill"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm21Fp4DenseF16GEMMKernelILi256ELi128ELi1ELi4ELi2ELb0ELi1EEEvPKvPK6__halfPfmmm": {
-   "max_scratch": 0,
-   "comment": "ROC Flash-Next + qwen-ROC prefill dense FP4 GEMM; fp4_f16_prefill.hip (spill-free since SPL: a/b/WMMA phase fences)"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm21Fp4DenseF16GEMMKernelILi256ELi128ELi1ELi4ELi2ELb0ELi2EEEvPKvPK6__halfPfmmm": {
-   "max_scratch": 0,
-   "comment": "ROC Flash-Next + qwen-ROC prefill dense FP4 GEMM; fp4_f16_prefill.hip (spill-free since SPL: a/b/WMMA phase fences)"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm21Fp4DenseF16GEMMKernelILi256ELi128ELi1ELi4ELi2ELb1ELi1EEEvPKvPK6__halfPfmmm": {
-   "max_scratch": 0,
-   "comment": "ROC Flash-Next + qwen-ROC prefill dense FP4 GEMM; fp4_f16_prefill.hip (spill-free since SPL: a/b/WMMA phase fences)"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm21Fp4DenseF16GEMMKernelILi256ELi128ELi1ELi4ELi2ELb1ELi2EEEvPKvPK6__halfPfmmm": {
-   "max_scratch": 0,
-   "comment": "ROC Flash-Next + qwen-ROC prefill dense FP4 GEMM; fp4_f16_prefill.hip (spill-free since SPL: a/b/WMMA phase fences)"
-  },
   "_ZN8superroc6models8inkling26vision12_GLOBAL__N_110AttendWmmaEPK6__halfS6_S6_Pfif": {
    "max_scratch": 36,
    "comment": "Inkling 2 vision encoder attention (WMMA); inkling2/vision/encoder.hip; vgpr 192, spill 8"
   },
-  "_ZN8superroc6models9qwen3_asr3hip12_GLOBAL__N_120TextQkNormRoPEKernelILj128EEEvPfS5_S5_PKfS7_mjjjjffS5_S5_jj": {
-   "max_scratch": 8
-  },
   "_ZN8superroc6models9qwen3_asr3hip12_GLOBAL__N_128SegmentedSelfAttentionKernelILb1EEEvPKfS6_S6_PfP12hip_bfloat16mmmm": {
    "max_scratch": 272
-  },
-  "_ZN8superroc6models9qwen3_tts3hip12_GLOBAL__N_124Bfloat16QkNormRoPEKernelILj128EEEvPfS5_S5_PKfS7_mjjjjffS5_S5_jj": {
-   "max_scratch": 8
   },
   "_ZN5ling312_GLOBAL__N_116attn_tile_kernelEPKfPK6__halfS2_Pfiiiiiifll": {
    "max_scratch": 132,
    "comment": "Ling prefill MLA tile attention, LING3_MLA_TILE=1; ling3_mla_tile.hip"
   },
   "_ZN5ling3L22scan_kernel_decode_fmaEPKfS1_S1_S1_S1_PfS2_iiifllllllll": {
-   "max_scratch": 372,
+   "max_scratch": 340,
    "comment": "Ling KDA decode, LING3_KDA_DECODE_VARIANT=fma only (seat default t32); ling3_kda.hip; ROCm 7.2.4 measures 372 B (was 340)"
   },
   "_ZN5ling3L28scan_kernel_decode_t32_fusedEPKfS1_S1_S1_S1_S1_PfS2_S1_PaS2_iiffllllllllll": {
@@ -680,184 +481,184 @@
    "comment": "Ling KDA decode default fused K2 (variant t32); ling3_kda.hip"
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi104ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi104ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi120ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi120ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi24ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi24ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi40ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi40ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi56ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi56ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi72ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi72ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi88ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi88ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi8ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE12ELi8ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi104ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi104ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi120ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi120ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi24ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi24ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi40ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi40ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi56ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi56ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi72ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi72ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi88ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi88ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi8ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE13ELi8ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi104ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi104ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi120ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi120ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi24ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi24ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi40ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi40ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi56ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi56ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi72ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi72ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi88ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi88ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi8ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE7ELi8ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi104ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi104ELb0ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi104ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi104ELb1ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi120ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi120ELb0ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi120ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi120ELb1ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi24ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi24ELb0ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi24ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi24ELb1ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi32ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
    "max_scratch": 116
@@ -872,64 +673,64 @@
    "max_scratch": 248
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi40ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi40ELb0ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi40ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi40ELb1ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi56ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi56ELb0ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi56ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi56ELb1ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi72ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi72ELb0ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi72ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi72ELb1ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi88ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi88ELb0ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi88ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi88ELb1ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi8ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi8ELb0ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi8ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE8ELi8ELb1ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7rocprimROCPRIM_NS6detail17trampoline_kernelINS1_34wrapped_radix_sort_onesweep_configINS0_14default_configEfjEELNS1_11target_archE4294967295EZZNS1_29radix_sort_onesweep_iterationIS4_Lb1EPKfPfPKjPjmNS0_19identity_decomposerENS1_16block_id_wrapperIjLb0EEEEE10hipError_tT1_PNSt15iterator_traitsISI_E10value_typeET2_T3_PNSJ_ISO_E10value_typeET4_T5_PST_SU_PNS1_23onesweep_lookback_stateEbbT6_jjT7_P12ihipStream_tbENKUlT_T0_SI_SN_E_clIS9_SA_SC_SD_EEDaS11_S12_SI_SN_EUlS11_E_NS1_40radix_sort_onesweep_sort_config_selectorEEEvSI_": {
    "max_scratch": 80
@@ -944,160 +745,72 @@
    "max_scratch": 80
   },
   "superroc_fp4_k_moe_group_parallel": {
-   "max_scratch": 20,
+   "max_scratch": 16,
    "comment": "ROC MoE expert grouping per prefill chunk; superroc_fp4_moe_group.hip; ROCm 7.2.4 measures 20 B (was 16)"
   },
   "superroc_fp4_k_moe_group_serial": {
-   "max_scratch": 20,
+   "max_scratch": 16,
    "comment": "ROC MoE expert grouping oracle (SUPERROC_FP4_MOE_GROUP_SERIAL=1); superroc_fp4_moe_group.hip; ROCm 7.2.4 measures 20 B (was 16)"
   },
   "k_moe_group_serial": {
-   "max_scratch": 20,
+   "max_scratch": 16,
    "comment": "Ling MoE expert grouping oracle; ling3_moe_group.hip; ROCm 7.2.4 measures 20 B (was 16)"
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi104ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi104ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi120ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi120ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi24ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi24ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi40ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi40ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi56ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi56ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi72ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi72ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi88ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi88ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi8ELb0ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN7qfn_mmqL9mul_mat_qILNS_9ggml_typeE14ELi8ELb1ELb0ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
-   "max_scratch": 24
+   "max_scratch": 16
   },
   "_ZN4ls3w14k_loader_checkEPiS0_": {
    "max_scratch": 256,
    "comment": "Ling-3 loader self-check kernel; 256 B"
   },
-  "_ZN8superroc3hip12_GLOBAL__N_121InkDepthMixRmsKernelTILj5EEEvNS0_15Inkling2MixArgsEPKfPfS5_jfPaS6_S7_S6_S7_S6_": {
-   "max_scratch": 8,
-   "comment": "Inkling depth-mix decode kernels (SUPERROC_INK_DECODE_KFAST and the rows path); 8 B"
-  },
-  "_ZN8superroc3hip12_GLOBAL__N_123InkDepthMixRmsKernelTKFILj5EEEvNS0_15Inkling2MixArgsEPKfPfS5_jfPaS6_S7_S6_S7_S6_": {
-   "max_scratch": 8,
-   "comment": "Inkling depth-mix decode kernels (SUPERROC_INK_DECODE_KFAST and the rows path); 8 B"
-  },
-  "_ZN8superroc3hip12_GLOBAL__N_124InkDepthMixCopiesKernelTILj5EEEvNS0_15Inkling2MixArgsEPKfPfjjf": {
-   "max_scratch": 8,
-   "comment": "Inkling depth-mix decode kernels (SUPERROC_INK_DECODE_KFAST and the rows path); 8 B"
-  },
-  "_ZN8superroc3hip12_GLOBAL__N_127InkDepthMixRmsKernelTRowsBCILj5EEEvNS0_16Inkling2MixArgs8EPKfPfS5_jfPaS6_S7_S6_S7_S6_": {
-   "max_scratch": 8,
-   "comment": "Inkling depth-mix rows kernels with their arguments by value (SUPERROC_INK_ROWS2 bit 4); 8 B"
-  },
-  "_ZN8superroc3hip12_GLOBAL__N_130InkDepthMixCopiesKernelTRowsBCILj5EEEvNS0_16Inkling2MixArgs8EPKfPfjjf": {
-   "max_scratch": 8,
-   "comment": "Inkling depth-mix rows kernels with their arguments by value (SUPERROC_INK_ROWS2 bit 4); 8 B"
-  },
-  "_ZN8superroc3hip12_GLOBAL__N_125InkDepthMixRmsKernelTRowsILj5EEEvPKNS0_15Inkling2MixArgsEPKfPfS7_jfPaS8_S9_S8_S9_S8_": {
-   "max_scratch": 8,
-   "comment": "Inkling depth-mix decode kernels (SUPERROC_INK_DECODE_KFAST and the rows path); 8 B"
-  },
-  "_ZN8superroc3hip12_GLOBAL__N_128InkDepthMixCopiesKernelTRowsILj5EEEvPKNS0_15Inkling2MixArgsEPKfPfjjf": {
-   "max_scratch": 8,
-   "comment": "Inkling depth-mix decode kernels (SUPERROC_INK_DECODE_KFAST and the rows path); 8 B"
-  },
-  "_ZN8superroc3hip7kernels37dflash_selector_finalize_batch_kernelILj32EEEvPKfPKjS4_PK12hip_bfloat16S9_PjPfS4_SA_SB_NS1_13SelectorBatchEjjjS4_S4_": {
-   "max_scratch": 656,
-   "comment": "DFlash selector, top-k 32, with the optional per-row max / sum-exp outputs of the top-1 probability gate (SUPERROC_DFLASH_P_MIN; null when unset)"
-  },
   "_ZN8superroc6models12_GLOBAL__N_119SamplePartialKernelEPKfiPfPjj": {
    "max_scratch": 528,
    "comment": "Inkling DSpark sampled drafting (SUPERROC_INK_DSPARK_SAMPLED), dspark_gpu.hip"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 264,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
-  },
-  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffm": {
-   "max_scratch": 48,
-   "comment": "Inkling gate/up experts (13-parameter template: adds kPairLdsF16 = false); same scratch as the 12-parameter instantiation"
   },
   "_Z23k_gemv_wide_q8_cta64_swILb0EEviPKhmPKaPKfS5_Pfiif": {
    "max_scratch": 16
@@ -1110,12 +823,6 @@
   },
   "_Z26k_gemv_wide_q8_cta64_pq_adILb1EEviPKhmPKfS3_Pfii": {
    "max_scratch": 12
-  },
-  "_ZN5ling314norm_mb_kernelILi10ELb0EEEvPKfS2_S2_PfS3_ifPaS3_PNS_18Ling3NormMbScratchE": {
-   "max_scratch": 8
-  },
-  "_ZN5ling314norm_mb_kernelILi10ELb1EEEvPKfS2_S2_PfS3_ifPaS3_PNS_18Ling3NormMbScratchE": {
-   "max_scratch": 8
   },
   "_ZN5ling3L13kda_conv_gbl2ILb1EEEvPKfS2_S2_S2_S2_PfS3_S3_S3_S3_S3_S2_S2_S2_S2_S2_ffiiiillllllllllllllllS2_S2_i": {
    "max_scratch": 12
@@ -1133,9 +840,9 @@
    "max_scratch": 784,
    "comment": "Inkling DSpark sampled drafting (SUPERROC_INK_DSPARK_SAMPLED), dspark_gpu.hip"
   },
-  "_ZN8superroc3hip7kernels35dflash_selector_partial_topk_kernelILj32EEEvPKfPfPjjjjjjS5_S5_PKi": {
+  "_ZN8superroc3hip7kernels35dflash_selector_partial_topk_kernelILj32ELj2048EEEvPKfPfPjjjjjjS5_S5_PKi": {
    "max_scratch": 272,
-   "comment": "DFlash selector, top-k 32, with the optional per-row max / sum-exp outputs of the top-1 probability gate (SUPERROC_DFLASH_P_MIN; null when unset)"
+   "comment": "DFlash selector, top-k 32, with the optional per-row max / sum-exp outputs of the top-1 probability gate (SUPERROC_DFLASH_P_MIN; null when unset); the 32 candidates of a lane are an array, not a spill; launched only for a drafter with selector_top_k above 16"
   },
   "_ZN8superroc3hip22QwenVerifyWmmaPartialsILj24ELj4EEEvPKfPK6__halfS6_PfS7_jjjjbPKaS6_S9_S6_": {
    "max_scratch": 140,
@@ -1173,45 +880,245 @@
    "max_scratch": 60,
    "comment": "qwen WMMA causal attention, windowed: kQueryRows 32 x kKeys 16, 32 Q heads / 4 KV heads, head_dim 128, 4 WMMA heads; reached by Flint's windowed layers; src/models/qwen/hip/kernels/attention_wmma.hip; vgpr 256, spill 14"
   },
-  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi1EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 12,
-   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
-  },
-  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi2EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 12,
-   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
-  },
-  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi3EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 12,
-   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
-  },
-  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi4EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 12,
-   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
-  },
-  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi5EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 32,
-   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
-  },
-  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi6EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 20,
-   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 192, spill 2"
-  },
-  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi7EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 16,
-   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
-  },
-  "_ZN15superroc_fp4_ks40superroc_fp4_ls1_k_gemv_verify_two_wavesILi8EEEviPKhmPKaPKfPfii": {
-   "max_scratch": 12,
-   "comment": "FP4 draft-verify GEMV rows 9..16, two waves per block (SUPERROC_VERIFY_WAVE_ROWS=16 only); superroc_fp4_gemv_q8.hip; vgpr 186, spill 0"
-  },
   "_Z20k_moe_group_parallelILb0EEvPKiPKfS1_iiiiiiiPiPfS4_S4_S4_S4_S4_S4_S4_S4_S4_": {
-   "max_scratch": 20,
+   "max_scratch": 16,
    "comment": "Ling MoE expert grouping per prefill chunk; ling3_moe_group.hip; ROCm 7.2.4 measures 20 B (was 16)"
   },
   "_Z20k_moe_group_parallelILb1EEvPKiPKfS1_iiiiiiiPiPfS4_S4_S4_S4_S4_S4_S4_S4_S4_": {
-   "max_scratch": 20,
+   "max_scratch": 16,
    "comment": "Ling MoE expert grouping per prefill chunk; ling3_moe_group.hip; ROCm 7.2.4 measures 20 B (was 16)"
+  },
+  "_ZN5ling314norm_mb_kernelILi10ELb0EEEvPKfS2_S2_PfS3_ifPaS3_": {
+   "max_scratch": 8
+  },
+  "_ZN5ling314norm_mb_kernelILi10ELb1EEEvPKfS2_S2_PfS3_ifPaS3_": {
+   "max_scratch": 8
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_114InkAttnTKernelILi1EEEvPKfPK6__halfS7_S4_S7_S4_PfjjjjjjS4_PS5_": {
+   "max_scratch": 16,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_114InkAttnTKernelILi2EEEvPKfPK6__halfS7_S4_S7_S4_PfjjjjjjS4_PS5_": {
+   "max_scratch": 24,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_114InkAttnTKernelILi3EEEvPKfPK6__halfS7_S4_S7_S4_PfjjjjjjS4_PS5_": {
+   "max_scratch": 28,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_114InkAttnTKernelILi4EEEvPKfPK6__halfS7_S4_S7_S4_PfjjjjjjS4_PS5_": {
+   "max_scratch": 20,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_123InkSlotConvCommitKernelEPfjPKfjjj": {
+   "max_scratch": 32,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi2ELb0EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 116,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi2ELb1EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 116,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi3ELb0EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 112,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi3ELb1EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 112,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi4ELb0EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 112,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi4ELb1EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 112,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi5ELb0EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 104,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi5ELb1EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 108,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi6ELb0EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 104,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi6ELb1EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 108,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi7ELb0EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 100,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi7ELb1EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 108,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi8ELb0EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 100,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip12_GLOBAL__N_144Inkling2DecodeAttentionV6SharedRowsKernelWrFILi8ELb1EEEvPKfjPK6__halfS7_PKaS9_S4_S4_S4_jPfjjSA_jjjjjjjj": {
+   "max_scratch": 108,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip14InkDlcVerifyMtILi2EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip14InkDlcVerifyMtILi3EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip14InkDlcVerifyMtILi4EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip14InkDlcVerifyMtILi5EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 32,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip14InkDlcVerifyMtILi6EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip14InkDlcVerifyMtILi7EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 16,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip14InkDlcVerifyMtILi8EEEviPKhmPKaPKfPfii": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc3hip7kernels37dflash_selector_finalize_batch_kernelILj32EEEvPKfPKjS4_PK12hip_bfloat16S9_PjPfS4_SA_SB_NS1_13SelectorBatchEjjjS4_S4_j": {
+   "max_scratch": 656,
+   "comment": "DFlash selector, top-k 32, with the optional per-row max / sum-exp outputs of the top-1 probability gate (SUPERROC_DFLASH_P_MIN; null when unset)"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 48
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 48
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 48
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 48
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 48
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 48
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm19Fp4SsmF16GemmKernelILi256ELi128ELi2ELi8ELi1ELb0ELb0ELi8192ELi8192ELb0ELb1ELb0ELb1ELj2ELb0EEEvPKvS5_PK6__halfPfmmmPKfS9_jjj": {
+   "max_scratch": 64,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm6pack6312_GLOBAL__N_15Vec71ILj4EEEvPfPKfS8_jS8_P6__halfPvjfS6_S8_S6_": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_111G4qvGroupMtILi2EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_111G4qvGroupMtILi3EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_111G4qvGroupMtILi4EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_111G4qvGroupMtILi5EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 32,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_111G4qvGroupMtILi6EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_111G4qvGroupMtILi7EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 16,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_111G4qvGroupMtILi8EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_113G4qvGroupWideILi1EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_113G4qvGroupWideILi2EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_113G4qvGroupWideILi3EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_113G4qvGroupWideILi4EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_113G4qvGroupWideILi5EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 32,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_113G4qvGroupWideILi6EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_113G4qvGroupWideILi7EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 16,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_113G4qvGroupWideILi8EEEviNS2_13Gemma4QkvDescES5_S5_iPKaPKfi": {
+   "max_scratch": 12,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_116FullDecodeKernelENS3_14FullDecodeArgsE": {
+   "max_scratch": 48,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_116FullVerifyKernelILi4EEEvNS3_14FullVerifyArgsE": {
+   "max_scratch": 80,
+   "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
   }
  }
 }

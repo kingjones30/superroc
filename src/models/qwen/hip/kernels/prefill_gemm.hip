@@ -524,9 +524,18 @@ void LaunchDequantizeToBf16(core::GgmlType type, const void* w,
     }
     return;
   }
-  if (type == core::GgmlType::kIQ3_XXS || type == core::GgmlType::kIQ4_XS) {
+  if (type == core::GgmlType::kIQ3_XXS || type == core::GgmlType::kIQ4_XS ||
+      type == core::GgmlType::kQ4_K || type == core::GgmlType::kQ3_K ||
+      type == core::GgmlType::kIQ4_NL || type == core::GgmlType::kIQ3_S) {
     // Elementwise decoder (QuantBlockElement carries these grids); used by
-    // the North Mini Code stock file's expert gate/up and down tensors.
+    // the North Mini Code stock file's expert gate/up and down tensors and
+    // by stock files that keep some dense projections at Q4_K beside Q8_0
+    // ones (a stock LFM2.5 file's short-convolution projections).
+    // Blocks hold 256 values, except IQ4_NL with 32.
+    if (n_elems % (type == core::GgmlType::kIQ4_NL ? 32U : 256U) != 0) {
+      throw std::runtime_error(
+          "LaunchDequantizeToBf16: element count is not a block multiple");
+    }
     constexpr unsigned int threads = 256;
     const unsigned int grid =
         static_cast<unsigned int>((n_elems + threads - 1) / threads);

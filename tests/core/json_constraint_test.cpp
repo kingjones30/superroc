@@ -12,12 +12,16 @@
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
+#include <random>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <utility>
 
 #include "src/core/sampling.hpp"
+#include "src/models/qwen/chat_template.hpp"
 
 using superroc::json::parse;
 using namespace superroc::sampling;
@@ -1101,6 +1105,25 @@ void TestNativeRequestMaskReuse() {
   // Every new request starts here. Argument masks must not evict this mask
   // and force another full-vocabulary traversal on a warm cache hit.
   assert(binding.Allowed(initial) == first);
+  // Inside a long value the reply moves between a few states. Their masks are
+  // kept too, however many other masks the reply needed before them.
+  state = initial;
+  for (const unsigned char byte : std::string_view(
+           "<tool_call>\n<function=record>\n<parameter=value>\n")) {
+    state = binding.grammar->Advance(state, byte);
+    (void)binding.Allowed(state);
+  }
+  // Two rounds of "text <\n" name the states; every later one reuses them.
+  std::map<char, std::shared_ptr<const std::vector<std::uint8_t>>> masks;
+  for (int round = 0; round < 12; ++round)
+    for (const char byte : std::string_view("a <b\n")) {
+      state = binding.grammar->Advance(state, static_cast<unsigned char>(byte));
+      const auto mask = binding.Allowed(state);
+      if (round < 2)
+        masks[byte] = mask;
+      else
+        assert(mask == masks[byte]);
+    }
 }
 
 void TestReasoningConstraint() {
@@ -1371,6 +1394,24 @@ void TestAutomaticTools() {
           sampler = saved;
           accept("nk>");
         }
+        // A step may begin on the upper part of its rows and reach the call
+        // inside: from there only the complete row decides.
+        auto unpenalized = config;
+        unpenalized.frequency_penalty = 0.0F;
+        SamplerState step(unpenalized);
+        if (thinking) {
+          for (const unsigned char byte : std::string_view("</think>"))
+            step.Accept(byte);
+        }
+        assert(step.PartialLogitSlack().has_value() == (temperature < 1.0F));
+        step.Accept(258);
+        // Inside a call: greedy asks about its best token, a draw goes to the
+        // complete row where the grammar refuses most tokens.
+        assert(step.PartialLogitSlack().has_value() == (temperature == 0.0F));
+        const superroc::sampling::TokenId outside = '!';
+        const float best = 1.0F;
+        assert(!step.Sample(superroc::sampling::PartialLogits{
+            {&outside, 1}, {&best, 1}, 0.0F, logits.size()}));
         auto before_call = sampler;
         sampler.Accept(258);
         assert(sampler.NeedsConstraintMask());
@@ -1658,6 +1699,16 @@ void TestFlintTools() {
                  "<arg_value>/a</arg_value></tool_call>"));
   assert(!Accepts(*thinking_required, "<think>x</think>Done."));
   assert(!Accepts(*thinking_required, "Done."));
+  // A JSON answer has no call: the thought ends at its tag only.
+  const auto object = JsonConstraint::Object();
+  const auto thinking_json = JsonConstraint::WithOptionalReasoning(object);
+  assert(thinking_json->AdmitsReasoning() && !object->AdmitsReasoning());
+  assert(Accepts(*thinking_json, R"({"a":1})"));
+  assert(Accepts(*thinking_json, R"(<think>{ is a brace</think>{"a":1})"));
+  assert(!Accepts(*thinking_json, R"({"a":1}</think>)"));
+  assert(!Accepts(*thinking_json, "<think>a</think>Done."));
+  assert(!Accepts(*thinking_json, "<think>a"));
+  assert(!Accepts(*thinking_json, "Done."));
   // (d) Grammar speed (T4): the (c) grammar with a 259-piece vocabulary,
   // walking the (a) shell call byte by byte.
   const superroc::sampling::ConstraintVocabulary vocabulary(
@@ -1723,7 +1774,8 @@ void TestOpenNativeTools() {
     assert(!Accepts(*grammar, begin + parameter(" value", "x") + end));
     assert(!Accepts(*grammar, begin + parameter("value ", "x") + end));
     assert(!Accepts(*grammar, begin + parameter("", "x") + end));
-    assert(!Accepts(*grammar, begin + parameter("v>evil", "x") + end));
+    // In the Qwen form a second ">" belongs to the value: "evil>\nx\n".
+    assert(Accepts(*grammar, begin + parameter("v>evil", "x") + end) == qwen);
     assert(!Accepts(*grammar, begin + parameter("value", "\xff") + end));
     if (!qwen) {
       const std::string typed =
@@ -2594,6 +2646,485 @@ void TestLlamaCppToolGrammarGoldens() {
   assert(rows == 688 && differences < rows / 5);
 }
 
+void TestLfm2RequiredCall() {
+  // LFM2 (Super Roc): "[" first, offered names, declared keys, typed Python
+  // literals, "]<|tool_call_end|>" last.
+  const std::vector<JsonConstraint::Lfm2Tool> tools = {
+      {"get_weather",
+       parse(R"({"type":"object","properties":{"city":{"type":"string"},)"
+             R"("days":{"type":"integer"},"unit":{"type":"string",)"
+             R"("enum":["c","f"]}},"required":["city"]})")},
+      {"get_time",
+       parse(R"({"type":"object","properties":{"tz":{"type":"string"}}})")},
+      {"ping", parse(R"({"type":"object","properties":{}})")},
+      {"free", parse(R"({"type":"object"})")},
+  };
+  const auto many = JsonConstraint::Lfm2RequiredCall(tools, true);
+  const std::string end = "]<|tool_call_end|>";
+  assert(Accepts(*many, "[get_weather(city='Paris')" + end));
+  assert(
+      Accepts(*many, "[get_weather(city=\"Paris\", days=3, unit='c')" + end));
+  assert(Accepts(*many, "[get_weather(days=-4,unit=\"f\")" + end));
+  assert(Accepts(*many,
+                 "[get_weather(city='it\\'s \\u00e9 Z\xc3\xbcrich'), "
+                 "get_time(tz='UTC')" +
+                     end));
+  assert(Accepts(*many, "[ping()" + end));
+  assert(Accepts(*many, "[get_time()" + end));
+  assert(
+      Accepts(*many, "[free(x={'k': [1, 'two', False, None]}, y=true)" + end));
+  assert(!Accepts(*many, "get_time()" + end));
+  assert(!Accepts(*many, " [get_time()" + end));
+  assert(!Accepts(*many, "[search_web(q='x')" + end));
+  assert(!Accepts(*many, "[get_weather(town='x')" + end));
+  assert(!Accepts(*many, "[get_weather(days='3')" + end));
+  assert(!Accepts(*many, "[get_weather(days=3.5)" + end));
+  assert(!Accepts(*many, "[get_weather(unit='k')" + end));
+  assert(!Accepts(*many, "[ping(a=1)" + end));
+  assert(!Accepts(*many, "[get_time(tz='UTC')] and more"));
+  assert(!Accepts(*many, "[get_time(tz='UTC')"));
+  const auto serial = JsonConstraint::Lfm2RequiredCall(tools, false);
+  assert(Accepts(*serial, "[get_time()" + end));
+  assert(!Accepts(*serial, "[get_time(), ping()" + end));
+  // One offered tool: the grammar alone forces its name.
+  const auto single = JsonConstraint::Lfm2RequiredCall({tools[0]}, true);
+  assert(Accepts(*single, "[get_weather(city='Paris')" + end));
+  assert(Accepts(*single,
+                 "[get_weather(city='Paris'), get_weather(city='Rome')" + end));
+  assert(!Accepts(*single, "[get_time()" + end));
+}
+
+// A model that answers in messages thinks and calls tools freely; only the
+// message to the user is held to the schema, and with it the reply ends.
+// The grammar and the parser read the end of a Qwen call at the same byte:
+// where the parser has a complete call, the reply may end, and the other way
+// round. Otherwise a model writes on behind a call that is over for one of
+// them. Random replies out of tags, line breaks and text, kept while the
+// grammar admits them.
+// Whether the parser, which goes on behind what it gave up, reads a call that
+// ends with the text.
+bool EndsInQwenCall(std::string_view text) {
+  for (std::size_t at = 0;
+       (at = text.find("<tool_call>", at)) != std::string_view::npos;) {
+    const auto scan = superroc::tokenization::ScanQwenToolCall(text.substr(at));
+    if (scan.call && scan.call->complete && scan.call->native)
+      return at + scan.end == text.size();
+    at += scan.progress;
+  }
+  return false;
+}
+
+void TestQwenCallEndsWhereTheParserEndsIt() {
+  using Format = JsonConstraint::ToolFormat;
+  const auto call = [](std::string_view arguments) {
+    return "<tool_call>\n<function=f>\n" + std::string(arguments) +
+           "</function>\n</tool_call>";
+  };
+  const auto text_tool = parse(R"({"type":"object","properties":{
+      "a":{"type":"string"},"b":{"type":"string","maxLength":40},
+      "n":{"type":"integer"}},"required":["a"]})");
+  const std::vector<std::shared_ptr<const JsonConstraint>> parameters = {
+      JsonConstraint::ToolParameters(text_tool, false, Format::kQwen),
+      JsonConstraint::OpenToolParameters(Format::kQwen)};
+  // A text on the line of its tag ends there; so does the call.
+  for (const auto& tool : parameters) {
+    const auto grammar = JsonConstraint::WithTools(nullptr, {{"f", tool}}, true,
+                                                   true, Format::kQwen);
+    for (const std::string_view value :
+         {"Oslo", "", " two words ", "a\nb\n", "</param", "<x></x>", "\"q\"",
+          "no </function> yet"}) {
+      const auto one = "<parameter=a>" + std::string(value) + "</parameter>\n";
+      assert(Accepts(*grammar, call(one)));
+      const auto scan = superroc::tokenization::ScanQwenToolCall(call(one));
+      assert(scan.call && scan.call->complete &&
+             scan.call->parameters.front().value == value);
+      assert(Accepts(*grammar, call(one + "<parameter=b>\nx\n</parameter>\n")));
+    }
+    assert(!Accepts(*grammar,
+                    call("<parameter=a>x</parameter> y\n</parameter>\n")));
+    // On lines of its own a closing tag inside a line is text, as in code.
+    const std::string_view code = "s = \"</parameter>\"\n</parameter> # x";
+    const auto framed =
+        call("<parameter=a>\n" + std::string(code) + "\n</parameter>\n");
+    assert(Accepts(*grammar, framed));
+    const auto scan = superroc::tokenization::ScanQwenToolCall(framed);
+    assert(scan.call && scan.call->complete &&
+           scan.call->parameters.front().value == code);
+  }
+  constexpr std::string_view kPieces[] = {"\n",
+                                          "\r\n",
+                                          "\r",
+                                          " ",
+                                          "x",
+                                          "7",
+                                          "</parameter>",
+                                          "</parameter>",
+                                          "\n</parameter>\n",
+                                          "</function>",
+                                          "</tool_call>",
+                                          "</function>\n</tool_call>",
+                                          "<parameter=a",
+                                          "<parameter=b>",
+                                          "<parameter=n>\n",
+                                          ">",
+                                          "<tool_call>",
+                                          "</para",
+                                          "<function=f>",
+                                          "\n</parameter>"};
+  std::mt19937 generator(20261224);
+  std::size_t complete = 0;
+  std::size_t repaired = 0;
+  for (const auto& tool : parameters) {
+    const auto grammar = JsonConstraint::WithTools(nullptr, {{"f", tool}}, true,
+                                                   true, Format::kQwen);
+    for (int walk = 0; walk < 30000; ++walk) {
+      std::string text;
+      auto state = grammar->Start();
+      const auto push = [&](std::string_view piece) {
+        auto next = state;
+        for (const unsigned char byte : piece) {
+          next = grammar->Advance(next, byte);
+          if (next.empty())
+            return;
+        }
+        state = std::move(next);
+        text += piece;
+      };
+      push("<tool_call>\n<function=f>\n");
+      for (int step = 0; step < 40; ++step) {
+        push(kPieces[generator() % std::size(kPieces)]);
+        const bool done = grammar->Complete(state);
+        const auto scan = superroc::tokenization::ScanQwenToolCall(text);
+        const bool parsed =
+            scan.call && scan.call->complete && scan.end == text.size();
+        // A second call that starts in a value nobody closed is one the parser
+        // repairs; the grammar sees the first call end with it.
+        if ((parsed && !done) || (done && !EndsInQwenCall(text))) {
+          std::cerr << (parsed ? "the grammar goes on behind: "
+                               : "the parser reads no call in: ")
+                    << superroc::json::Value(text).dump() << "\n";
+          std::abort();
+        }
+        repaired += done && !parsed;
+        if (done) {
+          ++complete;
+          break;
+        }
+      }
+    }
+  }
+  assert(complete > 1000 && repaired > 0);
+}
+
+void TestChannelReplies() {
+  const auto schema = JsonConstraint::Compile(
+      parse(R"({"type":"object","properties":{"capital":{"type":"string"}},
+                "required":["capital"],"additionalProperties":false})"),
+      true);
+  const std::string json = R"({"capital":"Paris"})";
+  const std::string next = "<|eom|><|start|>assistant to=";
+  const std::string to_user = next + "user<|message|>";
+  const std::string thought = " to=self<|message|>Paris {or not}.";
+  const std::string call =
+      "lookup<|message|><atem:function_calls></atem:function_calls>";
+  const JsonConstraint::Channels framing{.start = "<|start|>",
+                                         .header = "assistant to=",
+                                         .header_end = "<|message|>",
+                                         .end = "<|eom|>",
+                                         .written = "<|start|>assistant",
+                                         .thought = "self",
+                                         .answer = "user",
+                                         .updates = {},
+                                         .calls = {},
+                                         .call_start = "<atem:"};
+
+  // A thought and an answer that follows a schema.
+  const auto thinking = JsonConstraint::WithChannels(schema, framing);
+  assert(thinking == JsonConstraint::WithChannels(schema, framing));
+  assert(thinking->AdmitsReasoning() && !schema->AdmitsReasoning());
+  assert(Accepts(*thinking, thought + to_user + json));
+  assert(Accepts(*thinking, " to=user<|message|>" + json));
+  assert(Accepts(*thinking,
+                 thought + next + "self<|message|>So." + to_user + json));
+  // The schema holds in the answer, and only a finished answer ends a reply.
+  assert(!Accepts(*thinking, thought + to_user + "Paris"));
+  assert(!Accepts(*thinking, thought + to_user + R"({"capital":1})"));
+  assert(!Accepts(*thinking, thought + to_user + json + json));
+  assert(!Accepts(*thinking, thought));
+  assert(!Accepts(*thinking, thought + "<|eom|>"));
+  assert(!Accepts(*thinking, thought + to_user));
+  // A header names its recipient, one that exists, letter by letter.
+  assert(!Accepts(*thinking, "<|message|>" + json));
+  assert(!Accepts(*thinking, " to= user<|message|>" + json));
+  assert(!Accepts(*thinking, thought + next + call));
+  // A thought budget can be spent before the first header is complete.
+  for (const std::string begun : {"", " ", " to", " to=", " to=se", " to=self"})
+    assert(Accepts(*thinking, begun + to_user + json));
+  // What only looks like the next message is text.
+  assert(Accepts(*thinking, thought + "<|start|>assistant to=x<|eom|><|eom|" +
+                                to_user + json));
+
+  // With tools a call may end the reply, and so may anything else in front of
+  // an answer, as without a grammar.
+  auto channels = framing;
+  channels.calls = {"lookup", "look"};
+  for (const auto& answer : {schema, std::shared_ptr<const JsonConstraint>()}) {
+    const auto tools = JsonConstraint::WithChannels(answer, channels);
+    assert(Accepts(*tools, thought + next + call));
+    assert(Accepts(*tools, " to=" + call + next + call));
+    assert(Accepts(*tools, thought + to_user + json));
+    assert(Accepts(*tools, thought + to_user + "Paris") == !answer);
+    assert(Accepts(*tools, thought));
+    assert(!Accepts(*tools, thought + next + "bash<|message|>ls"));
+    assert(!Accepts(*tools, thought + next + "commentary<|message|>Hm."));
+    // A message to a tool is a call and not words about one.
+    assert(!Accepts(*tools, thought + next + "lookup<|message|>I look."));
+    assert(!Accepts(*tools, thought + next + "lookup<|message|><atem"));
+    assert(Accepts(*tools, thought + next + "look<|message|><atem:"));
+  }
+
+  // Thinking off: the prompt stops after "to=", and no message is a thought.
+  channels.written = "<|start|>assistant to=";
+  channels.thought.clear();
+  const auto off = JsonConstraint::WithChannels(schema, channels);
+  assert(!off->AdmitsReasoning());
+  assert(Accepts(*off, "user<|message|>" + json));
+  assert(!Accepts(*off, "user<|message|>Paris"));
+  assert(Accepts(*off, call));
+  assert(Accepts(*off, call + to_user + json));
+  assert(!Accepts(*off, call + to_user + "Paris"));
+  assert(!Accepts(*off, "self<|message|>Hm."));
+  assert(!Accepts(*off, call + next + "self<|message|>Hm."));
+  assert(!Accepts(*off, to_user + json));
+
+  // A free answer is free to its end, whatever it quotes.
+  channels.updates = {"commentary"};
+  const auto open = JsonConstraint::WithChannels(nullptr, channels);
+  assert(
+      Accepts(*open, "user<|message|>A message starts with <|eom|><|start|>."));
+  assert(Accepts(*open, "user<|message|>"));
+  assert(Accepts(*open, "commentary<|message|>I look." + next + call));
+  assert(!Accepts(
+      *open, "commentary<|message|>I look." + next + "self<|message|>Hm."));
+
+  // A required call: words before it do not end the reply, and the user gets
+  // no message.
+  channels.answer.clear();
+  const auto required = JsonConstraint::WithChannels(nullptr, channels);
+  assert(Accepts(*required, call));
+  assert(Accepts(*required, "commentary<|message|>I look." + next + call));
+  assert(!Accepts(*required, "commentary<|message|>I look."));
+  assert(!Accepts(*required, "user<|message|>I look."));
+  assert(!Accepts(*required, call + to_user + "Done."));
+  channels.written = "<|start|>assistant";
+  channels.thought = "self";
+  const auto required_thinking =
+      JsonConstraint::WithChannels(nullptr, channels);
+  assert(Accepts(*required_thinking, thought + next + call));
+  assert(!Accepts(*required_thinking, thought));
+  assert(!Accepts(*required_thinking, thought + to_user + "Done."));
+
+  // At most one call: the reply ends behind it, and neither the message nor
+  // the reply may end inside it.
+  channels.updates = {};
+  channels.call_end = "</call>";
+  channels.call_close = "</atem>";
+  for (const auto* answer : {"user", ""}) {
+    channels.answer = answer;
+    const auto one = JsonConstraint::WithChannels(nullptr, channels);
+    const std::string head = thought + next + "lookup<|message|><atem:";
+    const std::string first = head + "{<|eom|</cal>}</call></atem>";
+    assert(Accepts(*one, first));
+    for (const std::string more : {"<|eom|>", " ", "<atem:</call></atem>"})
+      assert(!Accepts(*one, first + more));
+    assert(
+        !Accepts(*one, first + next + "look<|message|><atem:</call></atem>"));
+    assert(!Accepts(*one, head + "</call><atem:</call></atem>"));
+    assert(!Accepts(*one, head + "</call>"));
+    assert(!Accepts(*one, head + "{}"));
+    assert(!Accepts(*one, head + "{}<|eom|></call></atem>"));
+    assert(Accepts(*one, thought + to_user + "Done.") == (*answer != '\0'));
+    // Token by token the finished call leaves the stop token only.
+    const std::vector<std::string> steps = {first, "", "", "<|eom|>", "x"};
+    const ConstraintVocabulary words(steps.size(), [&](std::uint32_t id) {
+      return ConstraintVocabulary::Piece{steps[id], id == 1};
+    });
+    const auto done = words.Accept(*one, one->Start(), 0);
+    assert((words.Allowed(*one, done) ==
+            std::vector<std::uint8_t>{0, 1, 1, 0, 0}));
+    assert(words.Allows(*one, done, 1) && !words.Allows(*one, done, 4));
+  }
+  channels.answer.clear();
+  channels.call_end.clear();
+  channels.call_close.clear();
+
+  // The whole header may be up to the model.
+  channels.written = "";
+  assert(Accepts(*JsonConstraint::WithChannels(nullptr, channels),
+                 "<|start|>assistant to=" + call));
+  for (const auto broken : {0, 1, 2}) {
+    auto bad = framing;
+    if (broken == 0)
+      bad.written = "<|start|>user";
+    else if (broken == 1)
+      bad.answer.clear();
+    else
+      bad.end.clear();
+    bool refused = false;
+    try {
+      (void)JsonConstraint::WithChannels(nullptr, bad);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    assert(refused);
+  }
+
+  // Token by token, as the sampler asks.
+  const std::vector<std::string> pieces = {
+      " to",         "=self", "=user",     "<|message|>",
+      "<|eom|>",     "Paris", "<|start|>", "assistant",
+      json,          " ",     "{",         "",
+      "to=self<|me", " to=",  "lookup",    "user",
+      "self",        "bash",  "",          "<atem:"};
+  const auto stop = std::uint32_t{11}, silent = std::uint32_t{18},
+             call_start = std::uint32_t{19};
+  const ConstraintVocabulary vocabulary(pieces.size(), [&](std::uint32_t id) {
+    return ConstraintVocabulary::Piece{pieces[id], id == stop};
+  });
+  const auto walk = [&](const JsonConstraint& grammar,
+                        JsonConstraint::State state,
+                        std::initializer_list<std::uint32_t> tokens) {
+    for (const auto token : tokens) {
+      assert(vocabulary.Allowed(grammar, state)[token] &&
+             vocabulary.Allows(grammar, state, token));
+      state = vocabulary.Accept(grammar, state, token);
+    }
+    return state;
+  };
+  // The stop token follows the finished answer at once and nothing else does.
+  auto state = walk(*thinking, thinking->Start(), {0, 1, 3, 5});
+  assert(!vocabulary.Allowed(*thinking, state)[stop]);
+  state = walk(*thinking, state, {4, 6, 7, 0, 2, 3});
+  auto mask = vocabulary.Allowed(*thinking, state);
+  assert(mask[8] && mask[10] && !mask[5] && !mask[stop] && !mask[4]);
+  mask = vocabulary.Allowed(*thinking, walk(*thinking, state, {8}));
+  for (std::uint32_t token = 0; token < pieces.size(); ++token)
+    assert(static_cast<bool>(mask[token]) == (token == stop));
+  // Behind "to=" only what begins a recipient.
+  mask = vocabulary.Allowed(*off, off->Start());
+  for (std::uint32_t token = 0; token < pieces.size(); ++token)
+    assert(static_cast<bool>(mask[token]) == (token == 14 || token == 15));
+  // Free text masks nothing at all, so the sampler can leave it alone: an
+  // answer, a call, and a thought in front of either.
+  const auto everything = std::vector<std::uint8_t>(pieces.size(), 1);
+  assert(vocabulary.Allowed(*open, walk(*open, open->Start(), {15, 3, 5})) ==
+         everything);
+  assert(vocabulary.Allowed(
+             *open, walk(*open, open->Start(), {14, 3, call_start, silent})) ==
+         everything);
+  // Behind a tool's header only the start of a call.
+  mask = vocabulary.Allowed(*open, walk(*open, open->Start(), {14, 3}));
+  for (std::uint32_t token = 0; token < pieces.size(); ++token)
+    assert(static_cast<bool>(mask[token]) == (token == call_start));
+  auto both = framing;
+  both.calls = {"lookup"};
+  const auto free_thought = JsonConstraint::WithChannels(nullptr, both);
+  assert(vocabulary.Allowed(*free_thought,
+                            walk(*free_thought, free_thought->Start(),
+                                 {0, 1, 3, 5})) == everything);
+  // Not so where a call is still owed.
+  mask = vocabulary.Allowed(
+      *required_thinking,
+      walk(*required_thinking, required_thinking->Start(), {0, 1, 3, 5}));
+  assert(mask[5] && mask[4] && !mask[stop]);
+}
+
+void TestMessageCalls() {
+  using Format = JsonConstraint::ToolFormat;
+  const auto city = JsonConstraint::ToolParameters(
+      parse(R"({"type":"object","properties":{"city":{"type":"string"}},
+                "required":["city"]})"),
+      false, Format::kJson);
+  const std::vector<JsonConstraint::Tool> tools = {{"weather", city},
+                                                   {"rain", city}};
+  const std::string head = "<|message_model|>";
+  const std::string end = "<|end_message|>";
+  const std::string thought = head + "<|content_thinking|>Oslo {\"" + end;
+  const std::string words = head + "<|content_text|>I will look." + end;
+  const auto call = [&](std::string name, std::string arguments) {
+    return head + name + "<|content_invoke_tool_json|>{\"name\":\"" + name +
+           "\",\"args\":" + arguments + "}" + end;
+  };
+  const std::string oslo = call("weather", R"({"city":"Oslo"})");
+  const std::string rain = call("rain", R"({"city":"Lima"})");
+  for (const bool parallel : {false, true}) {
+    const auto required = JsonConstraint::WithTools(
+        nullptr, tools, true, parallel, Format::kInkling2);
+    assert(required->AdmitsReasoning());
+    assert(Accepts(*required, oslo));
+    assert(Accepts(*required, thought + oslo));
+    assert(Accepts(*required, thought + thought + rain));
+    assert(Accepts(*required, oslo + rain) == parallel);
+    // No reply without a call that the parser can read.
+    assert(!Accepts(*required, ""));
+    assert(!Accepts(*required, thought));
+    assert(!Accepts(*required, words));
+    assert(!Accepts(*required, words + oslo));
+    assert(!Accepts(*required, "Oslo."));
+    assert(!Accepts(*required, call("wind", R"({"city":"Oslo"})")));
+    assert(!Accepts(*required, call("weather", R"({"town":"Oslo"})")));
+    assert(!Accepts(*required, call("weather", "{}")));
+    // A header may name another offered tool than the payload, which is the
+    // call the client gets.
+    auto slip = oslo;
+    slip.replace(head.size(), std::string_view("weather").size(), "rain");
+    assert(Accepts(*required, slip) && Accepts(*required, thought + slip));
+    slip.replace(head.size(), std::string_view("rain").size(), "wind");
+    assert(!Accepts(*required, slip));
+    // Behind a call only another call.
+    assert(!Accepts(*required, oslo + thought));
+    assert(!Accepts(*required, oslo + thought + rain));
+    assert(!Accepts(*required, oslo + words));
+  }
+  // The grammar knows the thought byte by byte, however the tag that ends it
+  // is spelled, and takes no tag inside an argument for one.
+  {
+    using Thought = JsonConstraint::Thought;
+    const auto required = JsonConstraint::WithTools(nullptr, tools, true, false,
+                                                    Format::kInkling2);
+    const std::string quoted =
+        call("weather", R"({"city":"<|content_thinking|>)" + end + "\"}");
+    const std::string open = head + "<|content_thinking|>";
+    const std::string all = open + "Oslo <|end_" + end + quoted;
+    const auto inside_to = all.size() - quoted.size();
+    auto state = required->Start();
+    for (std::size_t i = 0; i < all.size(); ++i) {
+      assert(required->ThoughtAt(state) == (i >= open.size() && i < inside_to
+                                                ? Thought::kInside
+                                                : Thought::kOutside));
+      state = required->Advance(state, static_cast<unsigned char>(all[i]));
+      assert(!state.empty());
+    }
+    assert(required->Complete(state));
+  }
+  // The JSON answer behind its own header, a thought or not, or a call.
+  const auto answer = JsonConstraint::Compile(
+      parse(R"({"type":"object","properties":{"capital":{"type":"string"}},
+                "required":["capital"],"additionalProperties":false})"),
+      true);
+  const std::string json = head + "<|content_text|>" + R"({"capital":"Paris"})";
+  for (const auto& offered : {tools, std::vector<JsonConstraint::Tool>{}}) {
+    const auto automatic = JsonConstraint::WithTools(answer, offered, false,
+                                                     false, Format::kInkling2);
+    assert(automatic->AdmitsReasoning());
+    assert(Accepts(*automatic, json) && Accepts(*automatic, thought + json));
+    assert(!Accepts(*automatic, json + json));
+    assert(!Accepts(*automatic, words) && !Accepts(*automatic, thought));
+    assert(Accepts(*automatic, oslo) == !offered.empty());
+    assert(Accepts(*automatic, thought + oslo) == !offered.empty());
+  }
+}
+
 int main(int argc, char** argv) {
   // Batch probes for the independent Python JSON Schema validator. This
   // exercises the production byte matcher without requiring model weights.
@@ -2655,54 +3186,10 @@ int main(int argc, char** argv) {
   TestNativeToolSchemaMatrix();
   TestSelfReferencingToolSchemaCompileIsBounded();
   TestLlamaCppToolGrammarGoldens();
+  TestLfm2RequiredCall();
+  TestQwenCallEndsWhereTheParserEndsIt();
+  TestChannelReplies();
+  TestMessageCalls();
   std::cout << "JSON constraints: language, schema, Unicode and sampler checks "
                "passed\n";
-}
-
-void TestLfm2RequiredCall() {
-  // LFM2 (Super Roc): "[" first, offered names, declared keys, typed Python
-  // literals, "]<|tool_call_end|>" last.
-  const std::vector<JsonConstraint::Lfm2Tool> tools = {
-      {"get_weather",
-       parse(R"({"type":"object","properties":{"city":{"type":"string"},)"
-             R"("days":{"type":"integer"},"unit":{"type":"string",)"
-             R"("enum":["c","f"]}},"required":["city"]})")},
-      {"get_time",
-       parse(R"({"type":"object","properties":{"tz":{"type":"string"}}})")},
-      {"ping", parse(R"({"type":"object","properties":{}})")},
-      {"free", parse(R"({"type":"object"})")},
-  };
-  const auto many = JsonConstraint::Lfm2RequiredCall(tools, true);
-  const std::string end = "]<|tool_call_end|>";
-  assert(Accepts(*many, "[get_weather(city='Paris')" + end));
-  assert(
-      Accepts(*many, "[get_weather(city=\"Paris\", days=3, unit='c')" + end));
-  assert(Accepts(*many, "[get_weather(days=-4,unit=\"f\")" + end));
-  assert(Accepts(*many,
-                 "[get_weather(city='it\\'s \\u00e9 Z\xc3\xbcrich'), "
-                 "get_time(tz='UTC')" +
-                     end));
-  assert(Accepts(*many, "[ping()" + end));
-  assert(Accepts(*many, "[get_time()" + end));
-  assert(
-      Accepts(*many, "[free(x={'k': [1, 'two', False, None]}, y=true)" + end));
-  assert(!Accepts(*many, "get_time()" + end));
-  assert(!Accepts(*many, " [get_time()" + end));
-  assert(!Accepts(*many, "[search_web(q='x')" + end));
-  assert(!Accepts(*many, "[get_weather(town='x')" + end));
-  assert(!Accepts(*many, "[get_weather(days='3')" + end));
-  assert(!Accepts(*many, "[get_weather(days=3.5)" + end));
-  assert(!Accepts(*many, "[get_weather(unit='k')" + end));
-  assert(!Accepts(*many, "[ping(a=1)" + end));
-  assert(!Accepts(*many, "[get_time(tz='UTC')] and more"));
-  assert(!Accepts(*many, "[get_time(tz='UTC')"));
-  const auto serial = JsonConstraint::Lfm2RequiredCall(tools, false);
-  assert(Accepts(*serial, "[get_time()" + end));
-  assert(!Accepts(*serial, "[get_time(), ping()" + end));
-  // One offered tool: the grammar alone forces its name.
-  const auto single = JsonConstraint::Lfm2RequiredCall({tools[0]}, true);
-  assert(Accepts(*single, "[get_weather(city='Paris')" + end));
-  assert(Accepts(*single,
-                 "[get_weather(city='Paris'), get_weather(city='Rome')" + end));
-  assert(!Accepts(*single, "[get_time()" + end));
 }

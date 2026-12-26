@@ -45,6 +45,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptBatch(
   if (prompt_tokens.empty()) {
     return 0;
   }
+  if (compute_logits)
+    last_kept_.Clear();
   replaying_ssm_state_ = false;
   arena_.DisableSsmReplayCapture();
   if (capture_prompt_hidden_) {
@@ -79,17 +81,27 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptBatch(
   const std::size_t chunk_limit = arena_.GetMaxBatch();
 
   tokenization::TokenId next_token = 0;
-  for (std::size_t offset = 0; offset < prompt_tokens.size();
-       offset += chunk_limit) {
-    CheckPrefillCancellation();
-    const std::size_t chunk_size =
-        std::min<std::size_t>(chunk_limit, prompt_tokens.size() - offset);
-    const bool is_last = offset + chunk_size == prompt_tokens.size();
-    next_token =
-        ForwardPromptChunk(prompt_tokens.subspan(offset, chunk_size),
-                           start_pos + static_cast<std::uint32_t>(offset),
-                           compute_logits && is_last);
+  try {
+    for (std::size_t offset = 0; offset < prompt_tokens.size();
+         offset += chunk_limit) {
+      CheckPrefillCancellation();
+      const std::size_t chunk_size =
+          std::min<std::size_t>(chunk_limit, prompt_tokens.size() - offset);
+      const bool is_last = offset + chunk_size == prompt_tokens.size();
+      next_token =
+          ForwardPromptChunk(prompt_tokens.subspan(offset, chunk_size),
+                             start_pos + static_cast<std::uint32_t>(offset),
+                             compute_logits && is_last);
+    }
+  } catch (...) {
+    (void)hipStreamSynchronize(arena_.stream);
+    throw;
   }
+  // The caller may run another session next. Its stream is not ordered behind
+  // this one, but both use the same expert and workspace scratch, so nothing
+  // of this prompt may still be queued. That holds after a cancellation too.
+  if (!compute_logits)
+    HIP_CHECK(hipStreamSynchronize(arena_.stream));
   return next_token;
 }
 

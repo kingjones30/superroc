@@ -1,6 +1,6 @@
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 #include <type_traits>
-#include <rocwmma/rocwmma.hpp>
+#include "src/core/amd/fragment.hpp"
 
 /* Blocked F16 GEMM for the attention output B projection.
  *
@@ -82,16 +82,16 @@ ds4_gemm_f16_wmma_kernel(OutT *__restrict__ out,
     const uint32_t wm = wave % WAVES_M;
     const uint32_t wn = wave / WAVES_M;
 
-    using frag_a = rocwmma::fragment<
-            rocwmma::matrix_a, 16, 16, 16, __half,
-            typename std::conditional<A_ROWMAJOR, rocwmma::row_major,
-                                      rocwmma::col_major>::type>;
-    using frag_b = rocwmma::fragment<rocwmma::matrix_b, 16, 16, 16, __half,
-                                     rocwmma::col_major>;
-    using frag_c = rocwmma::fragment<rocwmma::accumulator, 16, 16, 16, float>;
+    using frag_a = sr_matrix::fragment<
+            sr_matrix::matrix_a, 16, 16, 16, __half,
+            typename std::conditional<A_ROWMAJOR, sr_matrix::row_major,
+                                      sr_matrix::col_major>::type>;
+    using frag_b = sr_matrix::fragment<sr_matrix::matrix_b, 16, 16, 16, __half,
+                                     sr_matrix::col_major>;
+    using frag_c = sr_matrix::fragment<sr_matrix::accumulator, 16, 16, 16, float>;
     frag_c acc[WMF][WNF];
     for (uint32_t i = 0; i < WMF; i++)
-        for (uint32_t j = 0; j < WNF; j++) rocwmma::fill_fragment(acc[i][j], 0.0f);
+        for (uint32_t j = 0; j < WNF; j++) sr_matrix::fill_fragment(acc[i][j], 0.0f);
 
     constexpr uint32_t A_GROUPS = BM * BK / 8u;
     constexpr uint32_t B_GROUPS = BN * BK / 8u;
@@ -122,20 +122,20 @@ ds4_gemm_f16_wmma_kernel(OutT *__restrict__ out,
             for (uint32_t i = 0; i < WMF; i++) {
                 const uint32_t mm = (wm * WMF + i) * 16u;
                 if (A_ROWMAJOR) {
-                    rocwmma::load_matrix_sync(fa[i], &shA[mm * A_PITCH + kk],
+                    sr_matrix::load_matrix_sync(fa[i], &shA[mm * A_PITCH + kk],
                                               A_PITCH);
                 } else {
-                    rocwmma::load_matrix_sync(fa[i], &shA[kk * A_PITCH + mm],
+                    sr_matrix::load_matrix_sync(fa[i], &shA[kk * A_PITCH + mm],
                                               A_PITCH);
                 }
             }
             for (uint32_t j = 0; j < WNF; j++) {
-                rocwmma::load_matrix_sync(
+                sr_matrix::load_matrix_sync(
                         fb[j], &shB[(wn * WNF + j) * 16u * BK + kk], BK);
             }
             for (uint32_t i = 0; i < WMF; i++)
                 for (uint32_t j = 0; j < WNF; j++)
-                    rocwmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+                    sr_matrix::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
         }
         __syncthreads();
     }
@@ -145,9 +145,9 @@ ds4_gemm_f16_wmma_kernel(OutT *__restrict__ out,
             for (uint32_t j = 0; j < WNF; j++) {
                 const uint32_t mo = m0 + (wm * WMF + i) * 16u;
                 const uint32_t no = n0 + (wn * WNF + j) * 16u;
-                rocwmma::store_matrix_sync(
+                sr_matrix::store_matrix_sync(
                         (float *)out + mo + (uint64_t)no * ldc, acc[i][j], ldc,
-                        rocwmma::mem_col_major);
+                        sr_matrix::mem_col_major);
             }
         }
         return;
@@ -158,8 +158,8 @@ ds4_gemm_f16_wmma_kernel(OutT *__restrict__ out,
     const uint32_t lane = tid & 31u;
     for (uint32_t i = 0; i < WMF; i++) {
         for (uint32_t j = 0; j < WNF; j++) {
-            rocwmma::store_matrix_sync(tile, acc[i][j], 16u,
-                                       rocwmma::mem_col_major);
+            sr_matrix::store_matrix_sync(tile, acc[i][j], 16u,
+                                       sr_matrix::mem_col_major);
             const uint32_t mo = m0 + (wm * WMF + i) * 16u;
             const uint32_t no = n0 + (wn * WNF + j) * 16u;
             for (uint32_t e = lane; e < 256u; e += 32u) {

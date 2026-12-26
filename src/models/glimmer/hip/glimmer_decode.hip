@@ -6,13 +6,17 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 #include "src/models/flint/hip/flint_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_attention.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/core/hip/q8_group.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/models/qwen/hip/ops/step_fuse.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
@@ -307,6 +311,73 @@ __global__ void GlimmerBatchedNormRopeKernel(float* __restrict__ heads,
   }
 }
 
+// One wave per (row, head) at head_dim 128. First the per-head RMS norm of
+// LaunchBatchedPerHeadRMSNormWarp: float4 load per lane, sum over the lanes,
+// scaling. Then the rotation of the kernel above on the values still in
+// registers (the float4 of a lane holds two whole pairs).
+__global__ void GlimmerBatchedQkNormRopeKernel(
+    const float* __restrict__ x, const float* __restrict__ weight,
+    float* __restrict__ out, std::size_t total_heads, std::uint32_t count,
+    std::uint32_t rotary_dim, std::uint32_t start_pos, float theta, float eps) {
+  const std::size_t lane = threadIdx.x & 31U;
+  const std::size_t warp =
+      (static_cast<std::size_t>(blockIdx.x) * (blockDim.x >> 5U)) +
+      (threadIdx.x >> 5U);
+  if (warp >= total_heads) {
+    return;
+  }
+  const std::size_t base = warp * 128U + lane * 4U;
+  const float4 v = *reinterpret_cast<const float4*>(x + base);
+  float sum_sq = __fmaf_rn(v.x, v.x, 0.0F);
+  sum_sq = __fmaf_rn(v.y, v.y, sum_sq);
+  sum_sq = __fmaf_rn(v.z, v.z, sum_sq);
+  sum_sq = __fmaf_rn(v.w, v.w, sum_sq);
+#pragma unroll
+  for (unsigned offset = 16; offset > 0; offset >>= 1) {
+    sum_sq += __shfl_xor(sum_sq, offset);
+  }
+  const float inv_rms = rsqrtf(sum_sq * (1.0F / 128.0F) + eps);
+  const std::size_t wbase = lane * 4U;
+  float4 r;
+  if (weight != nullptr) {
+    r.x = (v.x * inv_rms) * weight[wbase];
+    r.y = (v.y * inv_rms) * weight[wbase + 1];
+    r.z = (v.z * inv_rms) * weight[wbase + 2];
+    r.w = (v.w * inv_rms) * weight[wbase + 3];
+  } else {
+    r.x = v.x * inv_rms;
+    r.y = v.y * inv_rms;
+    r.z = v.z * inv_rms;
+    r.w = v.w * inv_rms;
+  }
+  const float pos =
+      static_cast<float>(start_pos + static_cast<std::uint32_t>(warp / count));
+  const std::uint32_t pairs = rotary_dim / 2U;
+#pragma unroll
+  for (std::uint32_t j = 0; j < 2; ++j) {
+    const std::uint32_t i = static_cast<std::uint32_t>(lane * 2U + j);
+    if (i < pairs) {
+      const float freq = powf(theta, (-2.0F * static_cast<float>(i)) /
+                                         static_cast<float>(rotary_dim));
+      const float ang = pos * freq;
+      const float c = cosf(ang);
+      const float s = sinf(ang);
+      if (j == 0) {
+        const float x0 = r.x;
+        const float x1 = r.y;
+        r.x = x0 * c - x1 * s;
+        r.y = x0 * s + x1 * c;
+      } else {
+        const float x0 = r.z;
+        const float x1 = r.w;
+        r.z = x0 * c - x1 * s;
+        r.w = x0 * s + x1 * c;
+      }
+    }
+  }
+  *reinterpret_cast<float4*>(out + base) = r;
+}
+
 __global__ void GlimmerBatchedWriteKvKernel(const float* __restrict__ k,
                                             const float* __restrict__ v,
                                             float* __restrict__ k_cache,
@@ -379,6 +450,28 @@ __global__ void GlimmerAttnGateKernel(float* __restrict__ out,
     return;
   }
   out[idx] *= 1.0F / (1.0F + expf(-gate[idx]));
+}
+
+// The same with the 8-bit copy of the result. `elems` is a multiple of 32.
+__global__ void GlimmerAttnGateCodesKernel(float* __restrict__ out,
+                                           const float* __restrict__ gate,
+                                           std::int8_t* __restrict__ codes,
+                                           float* __restrict__ scales,
+                                           std::size_t elems) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= elems) {
+    return;
+  }
+  const float value = out[idx] * (1.0F / (1.0F + expf(-gate[idx])));
+  out[idx] = value;
+  std::int8_t code[1];
+  float scale[1];
+  Q8Groups({value}, code, scale);
+  codes[idx] = code[0];
+  if (idx % 32 == 0) {
+    scales[idx / 32] = scale[0];
+  }
 }
 
 __global__ void GlimmerScaleSoftcapKernel(float* __restrict__ logits,
@@ -514,6 +607,36 @@ GlimmerLaunchStatus LaunchGlimmerBatchedNormRope(
   return CheckLaunch("glimmer batched norm rope launch failed");
 }
 
+GlimmerLaunchStatus LaunchGlimmerBatchedQkNormRope(
+    const float* x, const float* weight, float* out, std::uint32_t count,
+    std::uint32_t head_dim, std::uint32_t rotary_dim, std::uint32_t start_pos,
+    std::uint32_t batch, float theta, float eps, hipStream_t stream) {
+  if (x == nullptr || out == nullptr || count == 0 || batch == 0 ||
+      head_dim != 128U || rotary_dim == 0 || rotary_dim > head_dim ||
+      (rotary_dim % 2U) != 0 || !(theta > 0.0F) || !(eps >= 0.0F)) {
+    return Bad("glimmer batched qk norm rope refused by host audit");
+  }
+  if (start_pos > static_cast<std::uint32_t>(-1) - (batch - 1U)) {
+    return Bad("glimmer batched qk norm rope position overflow");
+  }
+  std::size_t total_heads = 0;
+  if (!Mul(batch, count, &total_heads) || total_heads == 0) {
+    return Bad("glimmer batched qk norm rope index out of range");
+  }
+  constexpr std::size_t kThreads = 256;
+  const std::size_t warps_per_block = kThreads / 32;
+  const std::size_t grid =
+      (total_heads + warps_per_block - 1) / warps_per_block;
+  if (grid >
+      static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
+    return Bad("glimmer batched qk norm rope grid out of range");
+  }
+  GlimmerBatchedQkNormRopeKernel<<<static_cast<unsigned int>(grid), kThreads, 0,
+                                   stream>>>(x, weight, out, total_heads, count,
+                                             rotary_dim, start_pos, theta, eps);
+  return CheckLaunch("glimmer batched qk norm rope launch failed");
+}
+
 GlimmerLaunchStatus LaunchGlimmerBatchedWriteKv(
     const float* k, const float* v, float* k_cache, float* v_cache,
     std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
@@ -630,8 +753,11 @@ GlimmerLaunchStatus LaunchGlimmerApplyAttnGate(float* out, const float* gate,
 
 GlimmerLaunchStatus LaunchGlimmerBatchedApplyAttnGate(
     float* out, const float* gate, std::uint32_t rows,
-    std::uint32_t num_heads, std::uint32_t head_dim, hipStream_t stream) {
-  if (out == nullptr || rows == 0 || num_heads == 0 || head_dim == 0) {
+    std::uint32_t num_heads, std::uint32_t head_dim, hipStream_t stream,
+    std::int8_t* codes, float* scales) {
+  if (out == nullptr || rows == 0 || num_heads == 0 || head_dim == 0 ||
+      (codes == nullptr) != (scales == nullptr) ||
+      (codes != nullptr && (gate == nullptr || head_dim % 32U != 0U))) {
     return Bad("glimmer batched attention gate refused by host audit");
   }
   if (gate == nullptr) {
@@ -643,7 +769,12 @@ GlimmerLaunchStatus LaunchGlimmerBatchedApplyAttnGate(
     return Bad("glimmer batched attention gate index overflow");
   }
   const std::size_t grid = (elems + kBlock - 1U) / kBlock;
-  GlimmerAttnGateKernel<<<grid, kBlock, 0, stream>>>(out, gate, elems);
+  if (codes != nullptr) {
+    GlimmerAttnGateCodesKernel<<<grid, kBlock, 0, stream>>>(out, gate, codes,
+                                                            scales, elems);
+  } else {
+    GlimmerAttnGateKernel<<<grid, kBlock, 0, stream>>>(out, gate, elems);
+  }
   return CheckLaunch("glimmer batched attention gate launch failed");
 }
 
@@ -667,11 +798,15 @@ bool GlimmerKv8Layer(const models::QwenModelWeights& weights,
          arena.d_lfm2_attn_partial != nullptr;
 }
 
+bool GlimmerKeepsHalfPlane(const QwenGpuArena& arena) {
+  return GlimmerSharedAttnOn() && arena.d_glimmer_kv_f16 != nullptr;
+}
+
 bool GlimmerKv16Layer(const models::QwenModelWeights& weights,
                       std::uint32_t layer, const QwenGpuArena& arena) {
   return GlimmerKv16Enabled() && GlimmerUseSplitK(weights) &&
-         !GlimmerKv8Layer(weights, layer, arena) && GlimmerSharedAttnOn() &&
-         arena.d_glimmer_kv_f16 != nullptr &&
+         !GlimmerKv8Layer(weights, layer, arena) &&
+         GlimmerKeepsHalfPlane(arena) &&
          arena.d_lfm2_attn_partial != nullptr;
 }
 
@@ -724,6 +859,9 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
   LaunchRMSNorm(scratch.decode.hidden.data(), nullptr,
                 scratch.decode.hidden.data(), hidden, config.norm_eps_pre,
                 arena.stream);
+  // The launch that closes a layer also norms and quantises the next layer's
+  // input.
+  bool normed_ready = false;
 
   void* const k_f16 = arena.d_glimmer_kv_f16;
   const std::size_t legacy_plane =
@@ -736,19 +874,27 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
         layer.ffn_post_norm.data == nullptr) {
       throw std::runtime_error("glimmer layer is missing a norm tensor");
     }
-    LaunchRMSNorm(scratch.decode.hidden.data(),
-                  static_cast<const float*>(layer.attn_norm.data),
-                  scratch.decode.normed.data(), hidden, config.norm_eps_pre,
-                  arena.stream);
-    LaunchGEMV(layer.attn_q.data, layer.attn_q.type, scratch.decode.normed.data(),
-               scratch.attention.q.data(), attention, hidden, arena.stream);
-    LaunchGEMV(layer.attn_k.data, layer.attn_k.type, scratch.decode.normed.data(),
-               scratch.attention.k.data(), kv, hidden, arena.stream);
-    LaunchGEMV(layer.attn_v.data, layer.attn_v.type, scratch.decode.normed.data(),
-               scratch.attention.v.data(), kv, hidden, arena.stream);
-    LaunchGEMV(layer.attn_gate.data, layer.attn_gate.type,
-               scratch.decode.normed.data(), scratch.ssm.gate.data(), attention,
-               hidden, arena.stream);
+    if (!normed_ready) {
+      LaunchRMSNorm(scratch.decode.hidden.data(),
+                    static_cast<const float*>(layer.attn_norm.data),
+                    scratch.decode.normed.data(), hidden, config.norm_eps_pre,
+                    arena.stream);
+    }
+    const GemvPart parts[] = {
+        {layer.attn_q.data, layer.attn_q.type, scratch.attention.q.data(),
+         attention},
+        {layer.attn_k.data, layer.attn_k.type, scratch.attention.k.data(), kv},
+        {layer.attn_v.data, layer.attn_v.type, scratch.attention.v.data(), kv},
+        {layer.attn_gate.data, layer.attn_gate.type, scratch.ssm.gate.data(),
+         attention}};
+    if (!LaunchGemvParts(parts, scratch.decode.normed.data(), hidden,
+                         SUPERROC_FP4_Q8_SLOT_ATTN_NORM, arena.stream,
+                         normed_ready)) {
+      for (const GemvPart& part : parts) {
+        LaunchGEMV(part.weights, part.type, scratch.decode.normed.data(),
+                   part.y, part.rows, hidden, arena.stream);
+      }
+    }
     LaunchPerHeadRMSNorm(scratch.attention.q.data(),
                          static_cast<const float*>(layer.attn_q_norm.data),
                          scratch.attention.q.data(), config.num_attention_heads,
@@ -803,11 +949,11 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
                                      : "glimmer int8 kv write failed");
       }
     }
-    // fp16 KV mirror (every layer, switch on): cast this step's own row into
-    // the token-major mirror right after the fp32 write, so decode and
-    // verify can read the half-width plane.
+    // fp16 KV mirror: cast this step's own row into the token-major mirror
+    // right after the fp32 write. Decode and verify read it when kv16_layer
+    // is set; the next prompt reads it whenever the plane is kept.
     const bool kv16_layer = GlimmerKv16Layer(weights, layer_index, arena);
-    if (kv16_layer) {
+    if (GlimmerKeepsHalfPlane(arena)) {
       const auto cast = LaunchGlimmerCastKvRing(
           layer_k, layer_kf16, config.num_key_value_heads, config.head_dim,
           layer_rows, plane, pos, pos + 1U, ring_rows, arena.stream);
@@ -878,30 +1024,61 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
     LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
                scratch.ssm.out.data(), scratch.attention.output.data(), hidden,
                attention, arena.stream);
-    LaunchRMSNorm(scratch.attention.output.data(),
-                  static_cast<const float*>(layer.attn_post_norm.data),
-                  scratch.decode.normed.data(), hidden, config.norm_eps_post,
-                  arena.stream);
-    LaunchResidualAdd(scratch.decode.hidden.data(), scratch.decode.normed.data(),
-                      scratch.decode.hidden.data(), hidden, arena.stream);
-    LaunchRMSNorm(scratch.decode.hidden.data(),
-                  static_cast<const float*>(layer.ffn_norm.data),
-                  scratch.decode.normed.data(), hidden, config.norm_eps_pre,
-                  arena.stream);
-    LaunchFusedSwiGLUGEMV(layer.ffn_gate.data, layer.ffn_gate.type,
-                          layer.ffn_up.data, layer.ffn_up.type,
-                          scratch.decode.normed.data(),
-                          scratch.ffn.activation.data(), intermediate, hidden,
-                          arena.stream);
-    LaunchGEMV(layer.ffn_down.data, layer.ffn_down.type,
-               scratch.ffn.activation.data(), scratch.ffn.out.data(), hidden,
-               intermediate, arena.stream);
-    LaunchRMSNorm(scratch.ffn.out.data(),
-                  static_cast<const float*>(layer.ffn_post_norm.data),
-                  scratch.decode.normed.data(), hidden, config.norm_eps_post,
-                  arena.stream);
-    LaunchResidualAdd(scratch.decode.hidden.data(), scratch.decode.normed.data(),
-                      scratch.decode.hidden.data(), hidden, arena.stream);
+    // hidden += RMSNorm(add), then the norm that the next product reads.
+    const auto close = [&](const float* add, const void* add_weight,
+                           const void* weight, int slot) {
+      if (LaunchResidualNorm({.hidden = scratch.decode.hidden.data(),
+                              .sum = scratch.decode.hidden.data(),
+                              .add = add,
+                              .add_weight =
+                                  static_cast<const float*>(add_weight),
+                              .weight = static_cast<const float*>(weight),
+                              .out = scratch.decode.normed.data(),
+                              .dim = hidden,
+                              .add_eps = config.norm_eps_post,
+                              .eps = config.norm_eps_pre,
+                              .slot = slot},
+                             arena.stream)) {
+        return true;
+      }
+      LaunchRMSNorm(add, static_cast<const float*>(add_weight),
+                    scratch.decode.normed.data(), hidden, config.norm_eps_post,
+                    arena.stream);
+      LaunchResidualAdd(scratch.decode.hidden.data(),
+                        scratch.decode.normed.data(),
+                        scratch.decode.hidden.data(), hidden, arena.stream);
+      return false;
+    };
+    const bool ffn_ready =
+        close(scratch.attention.output.data(), layer.attn_post_norm.data,
+              layer.ffn_norm.data, SUPERROC_FP4_Q8_SLOT_FFN_X);
+    if (!ffn_ready) {
+      LaunchRMSNorm(scratch.decode.hidden.data(),
+                    static_cast<const float*>(layer.ffn_norm.data),
+                    scratch.decode.normed.data(), hidden, config.norm_eps_pre,
+                    arena.stream);
+    }
+    if (!LaunchSwiGluFfn(
+            {layer.ffn_gate.data, layer.ffn_gate.type, nullptr, intermediate},
+            {layer.ffn_up.data, layer.ffn_up.type, nullptr, intermediate},
+            {layer.ffn_down.data, layer.ffn_down.type, scratch.ffn.out.data(),
+             hidden},
+            scratch.decode.normed.data(), hidden, arena.stream, ffn_ready)) {
+      LaunchFusedSwiGLUGEMV(layer.ffn_gate.data, layer.ffn_gate.type,
+                            layer.ffn_up.data, layer.ffn_up.type,
+                            scratch.decode.normed.data(),
+                            scratch.ffn.activation.data(), intermediate, hidden,
+                            arena.stream);
+      LaunchGEMV(layer.ffn_down.data, layer.ffn_down.type,
+                 scratch.ffn.activation.data(), scratch.ffn.out.data(), hidden,
+                 intermediate, arena.stream);
+    }
+    const bool last_layer = layer_index + 1 == config.num_layers;
+    normed_ready = close(
+        scratch.ffn.out.data(), layer.ffn_post_norm.data,
+        last_layer ? weights.output_norm.data
+                   : weights.layers[layer_index + 1].attn_norm.data,
+        last_layer ? -1 : SUPERROC_FP4_Q8_SLOT_ATTN_NORM);
     // DFlash2 target-layer tap, same point as the Flint/Llama decode
     // step (layer output after the FFN residual add).
     if (const auto tap = arena.GetTargetLayerCaptureIndex(layer_index);
@@ -922,10 +1099,15 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
       scratch.decode.sampled_token.empty() || scratch.ffn.out.empty()) {
     throw std::runtime_error("glimmer logit scratch is short");
   }
-  LaunchRMSNorm(scratch.decode.hidden.data(),
-                static_cast<const float*>(weights.output_norm.data),
-                scratch.decode.normed.data(), hidden, config.norm_eps_pre,
-                arena.stream);
+  if (!normed_ready) {
+    LaunchRMSNorm(scratch.decode.hidden.data(),
+                  static_cast<const float*>(weights.output_norm.data),
+                  scratch.decode.normed.data(), hidden, config.norm_eps_pre,
+                  arena.stream);
+  }
+  if (arena.defer_output_head) {
+    return;
+  }
   LaunchGEMV(weights.output.data, weights.output.type,
              scratch.decode.normed.data(), scratch.decode.logits.data(),
              config.vocab_size, hidden, arena.stream);

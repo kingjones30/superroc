@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 
@@ -66,7 +67,7 @@ __global__ __launch_bounds__(128) void FirstConvolution(
 #pragma unroll
     for (int m = 0; m < 3; ++m) {
       const auto sum =
-          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[m], b, Accumulator{});
+          SR_WMMA_BF16(a[m], b, Accumulator{});
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         const int channel =
@@ -125,7 +126,7 @@ __global__ __launch_bounds__(WM * WN * 32) void Convolution(
 #pragma unroll
         for (int m = 0; m < MR; ++m)
           acc[m][n] =
-              __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b, a[m], acc[m][n]);
+              SR_WMMA_BF16(b, a[m], acc[m][n]);
       }
       __builtin_amdgcn_sched_barrier(0);
     }

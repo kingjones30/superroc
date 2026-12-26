@@ -36,20 +36,25 @@ g++ -O3 -DNDEBUG -std=c++17 -pthread -I tools/superroc-quant \
 ## superroc-quant
 
 ```
-superroc-quant [options] in.gguf out.gguf RECIPE [nthreads]
+superroc-quant [options] in.gguf out.gguf [RECIPE] [nthreads]
 superroc-quant census <file.gguf> [--json]
+superroc-quant types <file.gguf>
+superroc-quant verify-manifest <out.gguf> [manifest.json]
 ```
 
 Positional arguments are read in this order: input, output, recipe, thread
-count (`superroc_quant_main.cpp:344-347`; `nthreads` defaults to 1 and is clamped to
-≥ 1 at `:376`). There is **no `--help`**: an unknown option prints
-`unknown option: …` and exits 2 (`:341-342`); with a missing positional it
-prints the usage line and exits 2 (`:350-351`).
+count. When `nthreads` is not given it defaults to
+`std::thread::hardware_concurrency()` (1 when unknown) and is clamped to
+≥ 1; the number used is printed as `threads=N` on stderr. With `--like`,
+RECIPE may be omitted (a lone numeric third positional is threads). There
+is **no `--help`**: an unknown option prints `unknown option: …` and exits
+2; with a missing positional it prints the usage line and exits 2.
 
 | flag | meaning | source |
 |---|---|---|
 | `--allow-requantize` | allow quantizing a tensor whose source type is already quantized (otherwise the source type is kept / the encode throws) | `superroc_quant_main.cpp:286`, used `:705` |
 | `--pure` | put **every** quantizable tensor at the recipe's default type; no k-quant mixtures, no per-class special cases | `:287`, applied `:358-375`, `:659` |
+| `--input-part PART` | the input is still being downloaded to PART: each tensor is read as soon as it is there. Standard input carries one line per step, the number of bytes in PART without a gap, then `ok` when the file is whole, checked and renamed to the input name. Without `ok` the run exits 2 and leaves no output. Needs the input's hash (`--input-sha256`) or `--no-manifest`; not with `--dry-run`, `--rehash`, `--reuse` or a split input | `arriving.hpp` |
 | `--dry-run` | header-only: print the per-tensor `src -> dst` type table and total data bytes from dims × bytes-per-block, write nothing, hash nothing | `:288`, `:786-801`, `:844-848` |
 | `--leave-output-tensor` | keep `output.weight` in its source type (no quantization of the output head) | `:289`, `:567` |
 | `--recipe-file PATH` | load a recipe TOML and **verify** it matches the built-in selection for every class; a mismatch exits 2 | `:290-293`, `:379-435` |
@@ -59,17 +64,26 @@ prints the usage line and exits 2 (`:350-351`).
 | `--protect-allow-unmatched` | a `--protect` rule matching zero tensors prints a notice instead of failing | `:312`, `:664-686` |
 | `--output-tensor-type TYPE` | fork-compatible: type for `output.weight` | `:313-319`, `:627-645` |
 | `--token-embedding-type TYPE` | fork-compatible: type for the token embeddings | `:320-326`, `:627-645` |
-| `--manifest out.json` | write the receipt JSON (see below); with `--dry-run` the `output` field is null | `:327-330`, `:850-968` |
+| `--manifest out.json` | write the receipt JSON (see below); with `--dry-run` the `output` field is null. The manifest is written by default to `OUT.manifest.json`; `--no-manifest` turns it off | |
 | `--imatrix FILE` | imatrix-weighted encode (see below) | `:331-334` |
 | `--prune-layers LIST` | drop `blk.N` tensors for every N in LIST (commas and/or spaces) | `:335-337`, `:451-527` |
-| `--post-pass` | enable the joint scale+code post-pass; **off by default** — on MiMo-9B it lowers the weighted block MSE by construction but raises held-out PPL (7.71 → 8.60), so the default is off | `:339`, `:277-281`, `:440-450` |
-| `--no-post-pass` | force the post-pass off (this is the default; the flag exists so a caller can be explicit) | `:340` |
+| `--post-pass` | enable the joint scale+code post-pass; **off by default** — on MiMo-9B it lowers the weighted block MSE by construction but raises held-out PPL (7.71 → 8.60), so the default is off | |
+| `--no-post-pass` | force the post-pass off (this is the default; the flag exists so a caller can be explicit) | |
+| `--steps 1\|2\|3` | use step set 2 or 3 for the 4-bit types (default 1): every 100 is written as 130 (set 3: 132) and every 101 as 131 (133); set 3 (0 1 2 3 4 5 6 8) is for weights that were trained as whole numbers from -8 to 7 times the scale of their block; also accepted as the recipe-file key `steps`; records `superroc.quant.fp4_steps`; the post-pass is skipped for sets 2 and 3; a file holding two sets exits 2 | |
+| `--input-sha256 FILE` | read `sha256  basename` lines (sha256sum format) and use them for the manifest (`"source": "given"`); listed shards are not hashed | |
+| `--rehash` | ignore `--input-sha256` and the hash cache; hash every shard | |
+| `--like REF` | take every tensor's type from REF (a `.gguf`, header only, or a `.tsv` as printed by `types`); a tensor missing in REF uses the nearest lower `blk.N` donor (printed), else exit 2; `--tensor-type` still wins; RECIPE may be omitted (file type comes from REF, `#file_type` in TSV) | |
+| `--reuse PREV.gguf` | copy tensors from PREV when the encoder, inputs, imatrix, post-pass, adapter, dims, source and target types all match; anything unproven is encoded; prints `reused N tensors, X GB; encoded M`; output is byte-identical to a full build | |
+| `--reuse-manifest FILE` | manifest to use for `--reuse` (default `PREV.gguf.manifest.json`) | |
+| `--no-manifest` | do not write a manifest (default is `OUT.manifest.json`) | |
+| `--provenance KEY=VALUE` | record user provenance as string metadata `superroc.quant.<KEY>` (repeatable, command-line order, after the tool's own `superroc.quant.*` keys); KEY matches `[a-z0-9_.]{1,48}`, VALUE is at most 512 printable ASCII chars; a bad/duplicate key, a bad value, or a collision with a tool-written key (`tool`, `recipe`, `format_version`, `like`, `imatrix.*`, `post_pass`, `output_tensor_type`, `token_embedding_type`, `fp4_steps`, `lora*`) exits 2 naming it; also listed in the manifest under `"provenance"` | |
+| `--sampling KEY=NUMBER` | what the maker recommends for replies (`temp`, `top_k`, `top_p`, `min_p`, `penalty_repeat`, `penalty_last_n`), stored as `general.sampling.<KEY>`; the server follows it when a request sets nothing. A key of the source file stays as it is (repeatable; exit 2 on a bad or repeated key or a number out of range) |
 
 Accepted `--tensor-type` / `--protect` / head-flag values (`TypeNameTable()`,
 `rules.hpp`): `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q5_1` (v0.8; the encoder
 and the recipe's Q5_K shape fallback already knew it, only the CLI table did
 not), `Q5_K`, `Q6_K`, `Q4_0_ROCMFP4` (100), `Q4_0_ROCMFP4_FAST` (101),
-`G4_Q4` (120), `G4_Q4_FAST` (121) — upper and lower case both accepted.
+`G4_Q4` (120), `G4_Q4_FAST` (121), `Q4_0_ROCMFP4_STEPS2` (130), `Q4_0_ROCMFP4_FAST_STEPS2` (131) — upper and lower case both accepted.
 
 Float-to-float destinations (v0.8): the only exact conversions are the two
 widenings `F16 -> F32` and `BF16 -> F32` (the row arrives dequantized to f32,
@@ -180,7 +194,8 @@ Weighted output records provenance so it is reproducible (`:815-830`):
 - `superroc.quant.imatrix.sha256` — sha256 of the exact imatrix file bytes
   (streamed, constant memory: `Sha256File`, `:448`),
 - `superroc.quant.post_pass` — `off` or `joint-scale-code`,
-- `superroc.quant.imatrix.source` — the path given on the command line.
+- `superroc.quant.imatrix.source` — the file name of the matrix (never its folder: the
+  output is published and a path names a machine). The SHA-256 beside it identifies the file.
 
 Every output also carries `superroc.quant.tool` (`superroc-quant 0.8`),
 `superroc.quant.recipe` (the name given) and `superroc.quant.format_version` (1, or 2 for
@@ -189,8 +204,9 @@ the G4 recipes) — `:803-814`. These keys are ignored by llama.cpp-based loader
 
 ### `census` and `--manifest` (v0.5)
 
-`superroc-quant census <file.gguf> [--json]` (`CensusMain`, `:227-250`,
-`census.hpp`) prints the header census without touching tensor payloads:
+`superroc-quant census <file.gguf> [--json]` prints the header census without
+touching tensor payloads. `superroc-quant types <file.gguf>` prints the type
+table `--like` accepts (`#file_type` first, then `name<TAB>TYPE` per tensor):
 arch/name/basename/finetune, tensor count, the `arch.*` hyperparameters (the
 same filter as the reference census script: `block_count|embedding_length|expert
 |hc|ssm|feed_forward|head_count$|indexer|ple`), 2-D+ types overall, 2-D types by
@@ -208,17 +224,38 @@ census never throws on a well-formed header, and the text names the tensors
 it sized that way (`sizes from offset differencing (alignment padding
 included): …`).
 
-`--manifest out.json` writes the receipt JSON on every quantize (`:850-968`):
-tool version, recipe (+ ftype, `pure`, `dry_run`), threads, wall and hash
-seconds, inputs (every shard: path, sha256, bytes), imatrix (path, sha256),
-prune list, post-pass mode, head flags, rules applied (rule, source, kind,
-type, match counts), the per-family OUTPUT type table, and the output (path,
-sha256, bytes, tensor count, data bytes, BPW). Input/output hashes are each
-one sequential streaming pass (`Sha256File`, 64 MiB chunks, constant memory),
-counted in the same pass — never a whole-file read, never a second pass.
-Under `--dry-run` the manifest records input sizes from stat with `sha256`
-null plus a `hash_note` saying the dry-run hashed nothing (dry-run reads
-headers only: no tensor payload reads, no hashing).
+`--manifest out.json` writes the receipt JSON on every quantize (default
+`OUT.manifest.json`; `--no-manifest` disables): tool version, `encoder` id
+(bumped whenever encoder bytes could change), recipe (+ ftype, `pure`,
+`dry_run`), threads, wall and hash seconds plus a `seconds` split
+(`fetch`/`encode`/`write`/`hash` wall seconds; the pipeline stages overlap so
+the parts do not sum to the wall), inputs (every shard: path,
+sha256, bytes, `source`: `given` from `--input-sha256`, `cache` from the
+hash cache, `hashed` freshly, `none` for dry-run), imatrix (path, sha256),
+lora (path, sha256, scale) and like (path, sha256) when given, prune list,
+post-pass mode, head flags, `provenance` (`--provenance` pairs in
+command-line order, `{}` when none was given), `quant_keys` (every
+`superroc.quant.*` header key with its value, for `verify-manifest`), rules
+applied, the per-family OUTPUT type table,
+`tensor_table` (every tensor: name, dims, source, target), and the output.
+Input/output hashes are each one sequential streaming pass (64 MiB chunks,
+constant memory). Under `--dry-run` the manifest records input sizes from
+stat with `sha256` null plus a `hash_note`, unless `--input-sha256`
+explicitly supplied a value (the cache is not consulted on dry runs).
+
+The input-hash cache lives at `$XDG_CACHE_HOME/superroc/quant-hash.json`
+(or `~/.cache/...`), keyed by device, inode, size and mtime in ns;
+`--rehash` ignores both the cache and `--input-sha256`.
+
+`superroc-quant verify-manifest OUT.gguf [MANIFEST]` (default
+`OUT.gguf.manifest.json`) recomputes the output's sha256 and size and compares
+them with the manifest's `output` entry, then checks every `superroc.quant.*`
+key the manifest lists (`quant_keys`, `provenance`, and the legacy top-level
+receipt fields) is in the header with the same value. It exits 0 when
+everything matches and 4 with one line per mismatch (`mismatch
+output.sha256: …`, `mismatch superroc.quant.why: …`); usage and IO errors exit
+2. Without `--provenance` the output bytes are unchanged from the previous
+release (only the manifest gains `seconds`, `provenance` and `quant_keys`).
 
 v0.7: the input shard hashes run as concurrent side streams of the encode
 (one sequential pass per shard, finished before the manifest is written) and
@@ -387,7 +424,11 @@ Four CTest cases, `cpu` label, registered by the top-level `CMakeLists.txt`:
   substring, first-match-wins, `--protect` precedence and the zero-match error
   (+ `--protect-allow-unmatched`), the fork head flags (tied-model no-op,
   `--leave-output-tensor` gating), `--tensor-type-trace`,
-  `census` text/JSON, and `--manifest` (input/output sha re-verified in-test).
+  `census` text/JSON, and `--manifest` (input/output sha re-verified in-test),
+  plus Part FQ1 (default threads, `--input-sha256`/cache/`--rehash`, `--like`/
+  `types`, `--reuse`/manifest/`--no-manifest`) and Part FQ3 (`--provenance`
+  accepted/order/refusals, bytes unchanged without the flag, manifest
+  `provenance`/`seconds`/`quant_keys`, `verify-manifest` pass and fail).
 - **`superroc_quant_failure_test`** (`tests/tools/superroc_quant_failure_test.cpp`,
   v0.9.1) — the pool error callback wakes a waiter on the caller's own cv
   (in-process), and the built binary end to end: (a) `RLIMIT_FSIZE` below the

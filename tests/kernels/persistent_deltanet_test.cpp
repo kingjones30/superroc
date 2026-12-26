@@ -146,12 +146,14 @@ void TestArenaRestoresOnlyMutableRecurrentState() {
 
   Expect(arena.BeginSsmReplayCapture(), "first replay allocation");
   Expect(!arena.CanReplaySsmPosition(4), "empty replay capture");
-  for (std::uint32_t position = 4; position < 20; ++position) {
+  constexpr auto kEnd =
+      4 + static_cast<std::uint32_t>(superroc::hip::kSsmReplayCapacity);
+  for (std::uint32_t position = 4; position < kEnd; ++position) {
     arena.MarkSsmReplayPosition(position);
   }
-  Expect(arena.CanReplaySsmPosition(4), "16-position replay lower bound");
-  Expect(arena.CanReplaySsmPosition(19), "16-position replay upper bound");
-  arena.MarkSsmReplayPosition(20);
+  Expect(arena.CanReplaySsmPosition(4), "replay lower bound");
+  Expect(arena.CanReplaySsmPosition(kEnd - 1), "replay upper bound");
+  arena.MarkSsmReplayPosition(kEnd);
   Expect(!arena.CanReplaySsmPosition(4), "overflowed replay window fallback");
 }
 

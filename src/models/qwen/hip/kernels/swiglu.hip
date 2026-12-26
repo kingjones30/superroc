@@ -13,6 +13,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/gemv_dispatcher.hpp"
+#include "src/models/qwen/hip/ops/step_fuse.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 #include "src/models/qwen/hip/quant_ops.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
@@ -609,8 +610,17 @@ void LaunchFusedSwiGLUGEMV(const void* gate_w, core::GgmlType gate_type,
       RocmFp4SwigluScratchReady(intermediate_size, stream)) {
     float* gate_scratch = nullptr;
     float* up_scratch = nullptr;
-    if (RocmFp4SwigluScratch(intermediate_size, gate_scratch, up_scratch,
-                             stream) &&
+    const bool scratch = RocmFp4SwigluScratch(intermediate_size, gate_scratch,
+                                              up_scratch, stream);
+    const GemvPart pair[] = {{gate_w, gate_type, gate_scratch, intermediate_size},
+                             {up_w, up_type, up_scratch, intermediate_size}};
+    if (scratch && LaunchGemvParts(pair, x, hidden_size,
+                                   SUPERROC_FP4_Q8_SLOT_FFN_X, stream)) {
+      LaunchBatchedSwiGLUActivation(gate_scratch, up_scratch, out, nullptr,
+                                    intermediate_size, stream);
+      return;
+    }
+    if (scratch &&
         PrepareRocmFp4Act(x, hidden_size, SUPERROC_FP4_Q8_SLOT_FFN_X, stream) &&
         TryLaunchRocmFp4GemvSlot(gate_type, gate_w, SUPERROC_FP4_Q8_SLOT_FFN_X,
                                  gate_scratch, intermediate_size, hidden_size,

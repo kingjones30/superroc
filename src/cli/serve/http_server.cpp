@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -46,8 +47,10 @@
 #include "src/cli/serve/audio_asr_api.hpp"
 #include "src/cli/serve/audio_tts_api.hpp"
 #include "src/cli/serve/audio_websocket.hpp"
+#include "src/cli/serve/chat_duplicates.hpp"
 #include "src/cli/serve/environment.hpp"
 #include "src/cli/serve/image_api.hpp"
+#include "src/cli/serve/local_api.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/logprobs_json.hpp"
 #include "src/cli/serve/openai_chat.hpp"
@@ -55,6 +58,8 @@
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/subagent_api.hpp"
+#include "src/cli/serve/team.hpp"
+#include "src/cli/serve/text_tools_api.hpp"
 #include "src/cli/serve/trace.hpp"
 #include "src/cli/serve/tts_service.hpp"
 #include "src/cli/serve/video_api.hpp"
@@ -67,6 +72,42 @@
 #include "src/models/qwen/chat_template.hpp"
 
 namespace superroc::server {
+
+TeamModelRoute RouteTeamModel(json::Value* body,
+                              TextGenerationBackend& backend) {
+  if (body == nullptr)
+    return TeamModelRoute::kPlain;
+  const json::Value* model = body->find("model");
+  if (model == nullptr || !model->is_string())
+    return TeamModelRoute::kPlain;
+  std::string base = model->str();
+  if (!team::StripTeamSuffix(&base))
+    return TeamModelRoute::kPlain;
+  if (!TeamModelEnabled() ||
+      (!AcceptAnyModelName() && base != backend.model_id()))
+    return TeamModelRoute::kUnknown;
+  (*body)["model"] = std::move(base);
+  return TeamModelRoute::kTeam;
+}
+
+json::Value TeamModelEntry(TextGenerationBackend& backend) {
+  json::Value team_model = json::Value::object();
+  team_model["id"] = backend.model_id() + ":team";
+  team_model["object"] = "model";
+  team_model["created"] = static_cast<long long>(std::time(nullptr));
+  team_model["owned_by"] = "superroc";  // Super Roc
+  if (backend.max_context() > 0)
+    team_model["context_length"] =
+        static_cast<std::size_t>(backend.max_context());
+  json::Value modalities = json::Value::array();
+  modalities.push_back("text");
+  if (backend.supports_images())
+    modalities.push_back("image");
+  json::Value architecture = json::Value::object();
+  architecture["input_modalities"] = std::move(modalities);
+  team_model["architecture"] = std::move(architecture);
+  return team_model;
+}
 
 ServerEnvironment CollectServerEnvironment() noexcept {
   ServerEnvironment env;
@@ -293,12 +334,15 @@ bool SendAll(int fd, std::string_view data) {
 // kernel reset it, and the reset discards the reply the client has not read
 // yet, so a size problem is indistinguishable from a crash. Shut the write
 // side down and drain what arrives, bounded, so the answer reaches its
-// reader before the socket is closed.
-void DrainRequestBytes(int fd) {
+// reader before the socket is closed. A client on a slow link reads the answer
+// only when its whole body is out: the wait goes on while bytes arrive, up to
+// `longest`, and ends half a second after the last one.
+void DrainRequestBytes(int fd, std::chrono::milliseconds longest) {
   (void)::shutdown(fd, SHUT_WR);
-  char sink[4096];
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  constexpr std::chrono::milliseconds kQuiet{500};
+  std::array<char, 65536> sink;
+  const auto last = std::chrono::steady_clock::now() + longest;
+  auto deadline = std::min(last, std::chrono::steady_clock::now() + kQuiet);
   while (std::chrono::steady_clock::now() < deadline) {
     pollfd descriptor{.fd = fd, .events = POLLIN, .revents = 0};
     const int ready = ::poll(&descriptor, 1, 50);
@@ -311,9 +355,11 @@ void DrainRequestBytes(int fd) {
       continue;
     if ((descriptor.revents & (POLLERR | POLLNVAL)) != 0)
       break;
-    const auto received = ::recv(fd, sink, sizeof(sink), MSG_DONTWAIT);
+    const auto received = ::recv(fd, sink.data(), sink.size(), MSG_DONTWAIT);
     if (received == 0)
       break;  // The peer stopped sending; nothing more will queue.
+    if (received > 0)
+      deadline = std::min(last, std::chrono::steady_clock::now() + kQuiet);
     if (received < 0) {
       // An empty queue is not an end: a writing client refills it.
       if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
@@ -323,8 +369,9 @@ void DrainRequestBytes(int fd) {
   }
 }
 
+// For the thread that accepts connections: the next client waits meanwhile.
 void CloseAfterReply(int fd) {
-  DrainRequestBytes(fd);
+  DrainRequestBytes(fd, std::chrono::milliseconds(500));
   ::close(fd);
 }
 
@@ -565,7 +612,8 @@ bool IsTracedRoute(const HttpRequest& req) {
   return req.method == "POST" &&
          (req.path == "/v1/completions" || req.path == "/v1/chat/completions" ||
           req.path == "/v1/responses" || req.path == "/v1/messages" ||
-          req.path == "/v1/subagents" || req.path == "/completion");
+          req.path == "/v1/subagents" || req.path == "/v1/orchestrations" ||
+          req.path == "/completion");
 }
 
 // The Messages routes answer Anthropic-shaped errors, including
@@ -877,8 +925,15 @@ bool ReadTextMessages(const json::Value* input,
           *parse_error = std::move(error);
         return false;
       }
+      // A call after a finished text reply and a system item belongs to the
+      // reply that followed the system item. Joining it to the earlier reply
+      // would move the system item behind the call, away from the place it
+      // had in the request that produced the call.
+      const bool next_reply = !deferred.empty() && !messages->empty() &&
+                              !messages->back().content.empty() &&
+                              messages->back().tool_calls.empty();
       if (message.role == tokenization::ChatRole::kAssistant &&
-          !messages->empty() &&
+          !messages->empty() && !next_reply &&
           messages->back().role == tokenization::ChatRole::kAssistant) {
         auto& calls = messages->back().tool_calls;
         calls.insert(calls.end(), message.tool_calls.begin(),
@@ -961,6 +1016,7 @@ bool ReadTextMessages(const json::Value* input,
   }
   for (auto& system : deferred)
     messages->push_back(std::move(system));
+  tokenization::OrderToolResults(messages);
   return true;
 }
 
@@ -978,7 +1034,8 @@ struct CompatibilityAllowances {
   bool stream_options{false};
   bool ignore_eos{false};
   bool response_controls{false};
-  bool thinking{false};
+  /// The thinking settings; ParseReasoningControls reads them.
+  bool reasoning{false};
   bool output_config{false};
   /// Messages tools and tool_choice; Responses uses response_controls.
   bool tools{false};
@@ -1023,46 +1080,47 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
       return InvalidCompatibilityRequest("only '" + field + "=1' is supported");
     }
   }
-  for (const std::string field : {"stream_options",
-                                  "ignore_eos",
-                                  "stop",
-                                  "stop_sequences",
-                                  "logprobs",
-                                  "top_logprobs",
-                                  "suffix",
-                                  "tools",
-                                  "tool_choice",
-                                  "parallel_tool_calls",
-                                  "response_format",
-                                  "output_config",
-                                  "text",
-                                  "reasoning",
-                                  "reasoning_effort",
-                                  "thinking",
-                                  "chat_template_kwargs",
-                                  "previous_response_id",
-                                  "conversation",
-                                  "include",
-                                  "truncation",
-                                  "modalities",
-                                  "audio"}) {
+  for (const std::string field :
+       {"stream_options", "ignore_eos", "stop", "stop_sequences", "logprobs",
+        "top_logprobs", "suffix", "tools", "tool_choice", "parallel_tool_calls",
+        "response_format", "output_config", "text", "previous_response_id",
+        "conversation", "include", "truncation", "modalities", "audio"}) {
     if (field != allowances.stop_field &&
         !(field == "stream_options" && allowances.stream_options) &&
         !(field == "ignore_eos" && allowances.ignore_eos) &&
-        !(field == "thinking" && allowances.thinking) &&
         !(field == "output_config" && allowances.output_config) &&
         !(field == "logprobs" && allowances.logprobs) &&
         !((field == "tools" || field == "tool_choice") && allowances.tools) &&
         body.contains(field) &&
         !(allowances.response_controls &&
-          (field == "text" || field == "reasoning" || field == "tools" ||
-           field == "tool_choice" || field == "parallel_tool_calls" ||
+          (field == "text" || field == "tools" || field == "tool_choice" ||
+           field == "parallel_tool_calls" ||
            // include is a standard Responses field (for example encrypted
            // reasoning); superroc keeps no server-side conversation, so its
            // value is accepted and ignored.
            field == "include"))) {
       return InvalidCompatibilityRequest("request field '" + field +
                                          "' is not supported on this endpoint");
+    }
+  }
+  if (!allowances.reasoning) {
+    // A raw prompt has no template that a thinking setting could act on.
+    for (const std::string field : {"reasoning", "reasoning_effort", "thinking",
+                                    "chat_template_kwargs"}) {
+      if (const auto* value = body.find(field);
+          value != nullptr && !value->is_null())
+        return InvalidCompatibilityRequest(
+            "request field '" + field + "' is not supported on this endpoint");
+    }
+    // These were always let through, and clients send one set of fields to
+    // every endpoint, so they get a line in the log and not an error.
+    for (const std::string_view field : ReasoningFieldNames()) {
+      if (const auto* value = body.find(std::string(field));
+          value != nullptr && !value->is_null())
+        Logger::WarnOnce("reasoning",
+                         "request field '" + std::string(field) +
+                             "' has no effect on a raw prompt; use a chat "
+                             "endpoint to set thinking");
     }
   }
   for (const std::string field : {"max_tokens", "max_completion_tokens",
@@ -1115,6 +1173,8 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     architecture["input_modalities"] = std::move(input_modalities);
     model["architecture"] = std::move(architecture);
     data.push_back(std::move(model));
+    if (TeamModelEnabled())
+      data.push_back(TeamModelEntry(*backend));
   }
   if (video_jobs != nullptr && video_jobs->ready()) {
     json::Value root_model = json::Value::object();
@@ -1514,6 +1574,16 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
                "parse_error");
   }
 
+  // Team mode (`MODEL:team`) runs the lead loop behind the same output.
+  // The compatibility parser below only knows the base model, so strip
+  // the suffix up front; a disabled orchestrator keeps the 404.
+  const TeamModelRoute team_route = RouteTeamModel(&body, b);
+  if (team_route == TeamModelRoute::kUnknown) {
+    return Err(404, "Not Found", "requested model is not loaded",
+               "invalid_request_error", "model_not_found");
+  }
+  const bool team_request = team_route == TeamModelRoute::kTeam;
+
   ChatRequest chat;
   chat.reasoning = b.reasoning_defaults();
   if (auto error = ParseOpenAiResponseControls(body, &chat))
@@ -1523,7 +1593,7 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
   if (auto error = ReadCompatibilityOptions(
           body, b, "max_output_tokens", &max_tokens, &sampling_config,
           chat.reasoning.enabled,
-          {.stream = true, .response_controls = true})) {
+          {.stream = true, .response_controls = true, .reasoning = true})) {
     return std::move(*error);
   }
 
@@ -1548,6 +1618,7 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
 
   chat.messages = std::move(messages);
   chat.client_id = req.client_id;
+  chat.team = team_request;
   return CreateOpenAiResponse(
       req, b, chat, max_tokens, sampling_config,
       body.find("stream") != nullptr && body.find("stream")->as_bool());
@@ -1559,91 +1630,20 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
              "invalid_prompt");
 }
 
-// Messages selects reasoning with thinking.type; adaptive leaves the choice to
-// the server's default. With enabled thinking, budget_tokens caps the
-// reasoning tokens, as llama.cpp does; enabled thinking keeps the server's
-// effort unless output_config.effort sets it.
-// Reasoning is returned for every display, because replayed thinking blocks
-// restore the cached thought.
-std::optional<HttpResponse> ReadThinking(const json::Value& body,
-                                         ReasoningOptions* reasoning) {
-  const auto* thinking = body.find("thinking");
-  if (thinking == nullptr)
-    return {};
-  const auto* type = thinking->is_object() ? thinking->find("type") : nullptr;
-  if (type == nullptr || !type->is_string() ||
-      (type->str() != "enabled" && type->str() != "adaptive" &&
-       type->str() != "disabled"))
-    return InvalidCompatibilityRequest(
-        "'thinking.type' must be enabled, adaptive, or disabled");
-  if (const auto* budget = thinking->find("budget_tokens");
-      budget != nullptr &&
-      (!budget->is_number() || !std::isfinite(budget->as_double()) ||
-       budget->as_double() < 1 ||
-       budget->as_double() > std::numeric_limits<std::int32_t>::max() ||
-       std::floor(budget->as_double()) != budget->as_double()))
-    return InvalidCompatibilityRequest(
-        "'thinking.budget_tokens' must be a positive integer at most "
-        "2147483647");
-  else if (budget != nullptr && type->str() == "enabled")
-    reasoning->budget_tokens = static_cast<std::size_t>(budget->as_double());
-  if (const auto* display = thinking->find("display");
-      display != nullptr &&
-      (!display->is_string() ||
-       (display->str() != "summarized" && display->str() != "omitted" &&
-        display->str() != "updates")))
-    return InvalidCompatibilityRequest(
-        "'thinking.display' must be summarized, omitted, or updates");
-  if (type->str() != "adaptive")
-    reasoning->enabled = type->str() == "enabled";
-  return {};
-}
-
-std::optional<HttpResponse> ReadMessagesOutputConfig(
-    const json::Value& body, ReasoningOptions* options) {
-  const auto* config = body.find("output_config");
-  if (config == nullptr || config->is_null())
-    return {};
-  if (!config->is_object())
-    return InvalidCompatibilityRequest("'output_config' must be an object");
-  for (const auto& [key, value] : config->members()) {
-    if (key != "effort")
-      return InvalidCompatibilityRequest("unsupported output_config member: " +
-                                         key);
-    if (value.is_null())
-      continue;
-    // Anthropic effort does not select thinking, so it never enables it;
-    // formatters apply it only while thinking is on. Anthropic has no minimal
-    // effort.
-    const auto effort = value.is_string() && value.str() != "minimal"
-                            ? ParseReasoningEffortName(value.str())
-                            : std::nullopt;
-    if (!effort.has_value())
-      return InvalidCompatibilityRequest(
-          "'output_config.effort' must be low, medium, high, xhigh, or max");
-    options->effort = effort;
-  }
-  return {};
-}
-
 // The request fields Messages and count_tokens share: sampling and reasoning
 // controls, tools, system text and the turns.
 std::optional<HttpResponse> ReadAnthropicChat(
     const json::Value& body, TextGenerationBackend& b, ChatRequest* chat,
     std::size_t* max_tokens, sampling::SamplingConfig* sampling_config) {
-  chat->reasoning = b.reasoning_defaults();
-  if (body.is_object()) {
-    if (auto error = ReadThinking(body, &chat->reasoning))
-      return error;
-    if (auto error = ReadMessagesOutputConfig(body, &chat->reasoning))
-      return error;
-  }
+  if (auto error = ParseReasoningControls(body, ReasoningFormat::kMessages,
+                                          b.reasoning_defaults(), chat))
+    return error;
   if (auto error =
           ReadCompatibilityOptions(body, b, "max_tokens", max_tokens,
                                    sampling_config, chat->reasoning.enabled,
                                    {.stop_field = "stop_sequences",
                                     .stream = true,
-                                    .thinking = true,
+                                    .reasoning = true,
                                     .output_config = true,
                                     .tools = true})) {
     return error;
@@ -1686,6 +1686,17 @@ HttpResponse AnthropicMessages(const HttpRequest& req,
                         "parse_error");
   }
 
+  // Team mode (`MODEL:team`) runs the lead loop behind the same
+  // output. Strip the suffix up front; a disabled orchestrator keeps
+  // the 404.
+  const TeamModelRoute team_route = RouteTeamModel(&body, b);
+  if (team_route == TeamModelRoute::kUnknown) {
+    return ToAnthropicError(Err(404, "Not Found",
+                                "requested model is not loaded",
+                                "invalid_request_error", "model_not_found"));
+  }
+  const bool team_request = team_route == TeamModelRoute::kTeam;
+
   ChatRequest chat;
   std::size_t max_tokens = 0;
   sampling::SamplingConfig sampling_config;
@@ -1693,6 +1704,7 @@ HttpResponse AnthropicMessages(const HttpRequest& req,
           ReadAnthropicChat(body, b, &chat, &max_tokens, &sampling_config))
     return ToAnthropicError(std::move(*error));
   chat.client_id = req.client_id;
+  chat.team = team_request;
   return CreateAnthropicMessage(
       req, b, chat, max_tokens, sampling_config,
       body.find("stream") != nullptr && body.find("stream")->as_bool());
@@ -1715,6 +1727,13 @@ HttpResponse AnthropicCountTokens(const HttpRequest& req,
                         "parse_error");
   }
 
+  const TeamModelRoute team_route = RouteTeamModel(&body, b);
+  if (team_route == TeamModelRoute::kUnknown) {
+    return ToAnthropicError(Err(404, "Not Found",
+                                "requested model is not loaded",
+                                "invalid_request_error", "model_not_found"));
+  }
+
   ChatRequest chat;
   std::size_t max_tokens = 0;
   sampling::SamplingConfig sampling_config;
@@ -1724,6 +1743,11 @@ HttpResponse AnthropicCountTokens(const HttpRequest& req,
   if (body.find("stream") != nullptr && body.find("stream")->as_bool())
     return AnthropicErr(400, "Bad Request", "'stream' must be false",
                         "invalid_request_error");
+  chat.client_id = req.client_id;
+  if (team_route == TeamModelRoute::kTeam) {
+    if (auto error = MakeTeamLead(req, &chat))
+      return ToAnthropicError(std::move(*error));
+  }
   const auto tokens = b.count_chat_tokens(chat);
   if (!tokens)
     return ToAnthropicError(NotImplemented(req, b));
@@ -1814,6 +1838,28 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
              "invalid_prompt");
 }
 
+/// The file names a recipe's `files` entry reports in /props: the file name
+/// of every piece of the overlay's ';'-separated value, of the one path for
+/// the other variables. Never a folder: a piece without a file name is
+/// dropped.
+std::string RecipeFileNames(const std::string& key, const std::string& value) {
+  const std::vector<std::string> pieces =
+      key == "SUPERROC_TENSOR_OVERLAY" ? superroc::cli::SplitOverlayFiles(value)
+                                       : std::vector<std::string>{value};
+  std::string names;
+  for (const std::string& piece : pieces) {
+    const std::string name = std::filesystem::path(piece).filename().string();
+    if (name.empty()) {
+      continue;
+    }
+    if (!names.empty()) {
+      names += ';';
+    }
+    names += name;
+  }
+  return names;
+}
+
 /// llama-server props for a single-model server: what it runs, so a client
 /// can record which model, build and settings answered it. `?model=` is
 /// accepted and not required, as in llama-server outside router mode. Fields
@@ -1869,6 +1915,16 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
   modalities["video"] = false;
   modalities["audio"] = false;
   resp["modalities"] = std::move(modalities);
+  // Only for a model with levels: a client offers a choice when it sees them.
+  if (const auto levels = b.reasoning_effort_levels(); !levels.empty()) {
+    json::Value names = json::Value::array();
+    for (const std::string& level : levels) {
+      names.push_back(level);
+    }
+    json::Value caps = json::Value::object();
+    caps["reasoning_effort_levels"] = std::move(names);
+    resp["chat_template_caps"] = std::move(caps);
+  }
   // The applied recipe: the recipe file's part, when one is loaded, and the
   // built-in family switches under "family" (--recipe off reports {}).
   json::Value recipe = json::Value::object();
@@ -1884,7 +1940,7 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
       recipe["env"] = std::move(env);
       json::Value files = json::Value::object();
       for (const auto& kv : applied.files) {
-        files[kv.first] = std::filesystem::path(kv.second).filename().string();
+        files[kv.first] = RecipeFileNames(kv.first, kv.second);
       }
       recipe["files"] = std::move(files);
       json::Value file_args = json::Value::object();
@@ -2322,17 +2378,22 @@ HttpServer::HttpServer(std::string host, int port,
        options_.subagents.max_completion_tokens_per_task == 0 ||
        options_.subagents.max_total_completion_tokens == 0 ||
        options_.subagents.max_task_prompt_bytes == 0 ||
-       options_.subagents.max_shared_messages == 0)) {
+       options_.subagents.max_shared_messages == 0 ||
+       options_.subagents.timeout.count() <= 0 ||
+       options_.subagents.max_best_of == 0 ||
+       options_.subagents.max_best_of > 4)) {
     throw std::invalid_argument("subagent limits must be positive");
   }
   if (!options_.api_key.empty()) {
     api_key_hash_ = CredentialHash(options_.api_key);
   }
+  SetTeamSubagentOptions(&options_.subagents);
   register_routes();
 }
 
 HttpServer::~HttpServer() {
   stop();
+  ClearTeamSubagentOptions(&options_.subagents);
   if (listen_fd_ >= 0) {
     ::close(listen_fd_);
   }
@@ -2349,16 +2410,42 @@ void HttpServer::register_routes() {
   }
   // ---- OpenAI ----
   add("POST", "/v1/completions", OpenAiCompletions);
-  add("POST", "/v1/chat/completions", HandleOpenAiChat);
+  if (options_.subagents.enabled) {
+    // n > 1: duplicates of one request in parallel over one read of the
+    // prompt (chat_duplicates.hpp). Everything else is the plain handler.
+    add("POST", "/v1/chat/completions",
+        [subagents = options_.subagents](const HttpRequest& request,
+                                         TextGenerationBackend& backend) {
+          if (WantsChatDuplicates(request.body)) {
+            return HandleChatDuplicates(request, backend, subagents);
+          }
+          return HandleOpenAiChat(request, backend);
+        });
+  } else {
+    add("POST", "/v1/chat/completions", HandleOpenAiChat);
+  }
   add("POST", "/v1/responses", OpenAiResponses);
+  // The /api/* dialect (local_api.hpp): translations in front of the chat
+  // pipeline.
+  add("GET", "/api/version", HandleLocalApiVersion);
+  add("GET", "/api/tags", HandleLocalApiTags);
+  add("GET", "/api/ps", HandleLocalApiPs);
+  add("POST", "/api/show", HandleLocalApiShow);
+  add("POST", "/api/chat", HandleLocalApiChat);
+  add("POST", "/api/generate", HandleLocalApiGenerate);
   add("POST", "/v1/embeddings", NotImplemented);
-  // Opt-in batch endpoint: absent unless the operator enabled it, so
-  // a default server answers it like any other unknown path.
+  // Batch endpoints: absent when --no-orchestrator disables them, so a
+  // disabled server answers them like any other unknown path.
   if (options_.subagents.enabled) {
     add("POST", "/v1/subagents",
         [subagents = options_.subagents](const HttpRequest& request,
                                          TextGenerationBackend& backend) {
           return HandleSubagents(request, backend, subagents);
+        });
+    add("POST", "/v1/orchestrations",
+        [subagents = options_.subagents](const HttpRequest& request,
+                                         TextGenerationBackend& backend) {
+          return HandleOrchestrations(request, backend, subagents);
         });
   }
 
@@ -2372,6 +2459,9 @@ void HttpServer::register_routes() {
   add("POST", "/rerank", NotImplemented);
   add("POST", "/infill", NotImplemented);
   add("POST", "/completion", LlamaCompletion);
+  add("POST", "/tokenize", HandleTokenize);
+  add("POST", "/detokenize", HandleDetokenize);
+  add("POST", "/apply-template", HandleApplyTemplate);
   add("GET", "/props", LlamaProps);
   add("GET", "/slots", LlamaSlots);
   add("GET", "/v1/slots", LlamaSlots);
@@ -2643,6 +2733,26 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       (req.path == "/v1/models" || req.path == "/models")) {
     return ListModels(backend_.get(), video_jobs_.get(), tts_.get(), asr_.get(),
                       images_.get());
+  }
+  if (req.method == "GET" && (req.path.starts_with("/v1/models/") ||
+                              req.path.starts_with("/models/"))) {
+    // One entry of the model list, by id (ids may hold ':' and '/').
+    const std::string id =
+        UrlDecode(req.path.substr(req.path.find("/models/") + 8));
+    const HttpResponse list = ListModels(backend_.get(), video_jobs_.get(),
+                                         tts_.get(), asr_.get(), images_.get());
+    const json::Value all = json::parse(list.body);
+    if (const json::Value* data = all.find("data");
+        data != nullptr && data->is_array()) {
+      for (const json::Value& entry : data->items()) {
+        if (entry.member_str("id") == id) {
+          return {.status = 200, .reason = "OK", .body = entry.dump()};
+        }
+      }
+    }
+    const std::string message = "The model '" + id + "' does not exist";
+    return Err(404, "Not Found", message.c_str(), "invalid_request_error",
+               "model_not_found");
   }
   if (req.path == "/v1/images/generations" || req.path == "/v1/images/edits") {
     if (!images_)
@@ -3021,7 +3131,7 @@ void HttpServer::handle_connection(int client_fd) {
       response_started = true;
       connected = SendAll(client_fd, payload);
       if (unread_request_bytes)
-        DrainRequestBytes(client_fd);
+        DrainRequestBytes(client_fd, std::chrono::seconds(10));
     }
     std::string outcome = connected ? "completed" : "disconnected";
     if (resp.stream_log) {

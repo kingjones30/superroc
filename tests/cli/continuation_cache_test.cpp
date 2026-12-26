@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/snapshot_budget.hpp"
 
 namespace {
 
@@ -605,6 +606,47 @@ void TestByteCapacityEvictsBeforeSnapshotAllocation() {
   Expect(cache.retained_snapshot_bytes() == 12 &&
              cache.reserved_snapshot_bytes() == 0,
          "commit converts the reservation into exact retained bytes");
+}
+
+void TestCopiesHeldByTheDiskWriterStayCharged() {
+  using Tokens = std::vector<superroc::server::ContinuationToken>;
+  for (const bool charge : {false, true}) {
+    std::vector<std::size_t> invalidations(2);
+    std::size_t next_id = 0;
+    superroc::server::ContinuationCache cache(
+        2,
+        [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+        {.restore = [](superroc::server::ContinuationState&,
+                       const superroc::server::ContinuationSnapshot&) {},
+         .capacity_bytes = [] { return 100; },
+         .on_event = {},
+         .room_bytes = {},
+         .charge_removed_copies = charge});
+    // Room for one copy, and a writer that is still busy with the first.
+    std::shared_ptr<const superroc::server::ContinuationSnapshot> writer =
+        std::make_shared<FakeSnapshot>(1, 80);
+    auto first = cache.Acquire(Tokens{1, 2, 3});
+    Expect(first.TryReserveSnapshot(80, 3), "the first copy fits");
+    first.Commit({1, 2, 3}, writer);
+    auto second = cache.Acquire(Tokens{4, 5, 6});
+    const bool while_held = second.TryReserveSnapshot(80, 3);
+    if (!charge) {
+      Expect(while_held, "elsewhere the older copy gives way at once");
+      second.Invalidate();
+      continue;
+    }
+    Expect(!while_held && cache.retained_snapshot_bytes() == 80,
+           "a copy the writer holds is not removed to make room");
+    // The same prompt again replaces its own copy; the replaced one still
+    // counts until the writer is done.
+    auto again = cache.Acquire(Tokens{1, 2, 3});
+    again.Commit({1, 2, 3}, std::make_unique<FakeSnapshot>(2, 10));
+    Expect(!second.TryReserveSnapshot(80, 3), "the replaced copy is charged");
+    writer.reset();
+    Expect(second.TryReserveSnapshot(80, 3),
+           "the memory is free once the writer is done");
+    second.Invalidate();
+  }
 }
 
 void TestConcurrentReservationsCannotOvercommitBudget() {
@@ -1392,7 +1434,9 @@ void TestHostFloorShrinksBelowZero() {
            [&](const superroc::server::SnapshotEvent& e) {
              events.push_back(e);
            },
-       .room_bytes = [&]() -> std::optional<std::int64_t> { return room; }},
+       .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+         return room;
+       }},
       8);
   const auto retain = [&](Tokens tokens, std::size_t bytes) {
     auto lease = cache.Acquire(tokens);
@@ -1420,6 +1464,50 @@ void TestHostFloorShrinksBelowZero() {
   tight.Invalidate();
 }
 
+void TestHostFloorKeepsItsMinimum() {
+  using Tokens = std::vector<superroc::server::ContinuationToken>;
+  constexpr std::uint64_t gib = 1ULL << 30;
+  constexpr std::size_t conversation = 127'000'000;  // 8K tokens
+  constexpr superroc::server::SnapshotFloor floor{.bytes = 20 * gib,
+                                                  .minimum = 501'531'648};
+  std::vector<std::size_t> invalidations(1);
+  std::size_t next_id = 0;
+  std::uint64_t available = 60 * gib;
+  superroc::server::ContinuationCache cache(
+      1, [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+      {.restore = [](superroc::server::ContinuationState&,
+                     const superroc::server::ContinuationSnapshot&) {},
+       .capacity_bytes = [] { return std::size_t{32} << 30; },
+       .on_event = {},
+       .room_bytes = [&](std::size_t retained) -> std::optional<std::int64_t> {
+         return superroc::server::SnapshotRoom(available, floor, retained);
+       }},
+      16);
+  std::uint32_t next = 1;
+  const auto retain = [&] {
+    const Tokens tokens{next, next + 1};
+    next += 2;
+    auto lease = cache.Acquire(tokens);
+    if (!lease.TryReserveSnapshot(conversation, tokens.size()))
+      return false;
+    lease.Commit(tokens, std::make_unique<FakeSnapshot>(1, conversation));
+    return true;
+  };
+  for (int i = 0; i < 8; ++i)
+    Expect(retain(), "60 GiB free: every conversation is kept");
+  Expect(cache.retained_snapshot_bytes() == 8 * conversation,
+         "eight conversations are held");
+  // Another program takes memory while the server runs.
+  available = 6 * gib;
+  Expect(retain() && cache.retained_snapshot_bytes() == 3 * conversation,
+         "6 GiB free under a floor of 20 GiB: three stay, the new one too");
+  Expect(retain() && cache.retained_snapshot_bytes() == 3 * conversation,
+         "and the next one replaces the oldest");
+  available = 3 * gib;
+  Expect(!retain() && cache.retained_snapshot_bytes() == 0,
+         "less than 4 GiB free: nothing is kept");
+}
+
 void TestHostFloorSwapsAtZeroRoom() {
   using superroc::server::SnapshotPurpose;
   using Tokens = std::vector<superroc::server::ContinuationToken>;
@@ -1432,7 +1520,9 @@ void TestHostFloorSwapsAtZeroRoom() {
                      const superroc::server::ContinuationSnapshot&) {},
        .capacity_bytes = [] { return 1024; },
        .on_event = {},
-       .room_bytes = [&]() -> std::optional<std::int64_t> { return room; }});
+       .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+         return room;
+       }});
   {
     auto first = cache.Acquire(Tokens{1, 2});
     Expect(first.TryReserveSnapshot(
@@ -1464,7 +1554,9 @@ void TestHostFloorBoundedUnderParallelLoad() {
                      const superroc::server::ContinuationSnapshot&) {},
        .capacity_bytes = [] { return 1024; },
        .on_event = {},
-       .room_bytes = [&]() -> std::optional<std::int64_t> { return room; }},
+       .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+         return room;
+       }},
       16);
   for (int family = 0; family < 4; ++family) {
     Tokens seed{static_cast<std::uint32_t>(100 + family), 200};
@@ -1508,7 +1600,9 @@ void TestRoomReservationsCannotBothAdmit() {
            [&](const superroc::server::SnapshotEvent& e) {
              events.push_back(e);
            },
-       .room_bytes = [&]() -> std::optional<std::int64_t> { return room; }});
+       .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+         return room;
+       }});
   auto first = cache.Acquire(Tokens{1});
   auto second = cache.Acquire(Tokens{2});
   Expect(first.TryReserveSnapshot(100, 1), "first consumes the room");
@@ -1557,7 +1651,7 @@ void TestUnreadableRoomKeepsMainBehaviour() {
          .room_bytes =
              with_reader
                  ? superroc::server::ContinuationCache::SnapshotRoomBytes(
-                       []() -> std::optional<std::int64_t> {
+                       [](std::size_t) -> std::optional<std::int64_t> {
                          return std::nullopt;
                        })
                  : superroc::server::ContinuationCache::SnapshotRoomBytes{}});
@@ -1617,7 +1711,9 @@ void TestFloorDeficitChargedOnce() {
              [&](const superroc::server::SnapshotEvent& e) {
                events.push_back(e);
              },
-         .room_bytes = [&]() -> std::optional<std::int64_t> { return room; }},
+         .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+           return room;
+         }},
         8);
     for (int copy = 0; copy < retained_copies; ++copy) {
       Tokens seed{static_cast<std::uint32_t>(100 + copy), 200};
@@ -1683,7 +1779,9 @@ void TestAcquireShrinkKeepsRequestOwnCopy() {
            [&](const superroc::server::SnapshotEvent& e) {
              events.push_back(e);
            },
-       .room_bytes = [&]() -> std::optional<std::int64_t> { return room; }},
+       .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+         return room;
+       }},
       8);
   const auto retain = [&](Tokens tokens) {
     auto lease = cache.Acquire(tokens);
@@ -1748,7 +1846,9 @@ void TestAcquireShrinkProtectsBoundaryRestoreSource() {
              [&](const superroc::server::SnapshotEvent& e) {
                events.push_back(e);
              },
-         .room_bytes = [&]() -> std::optional<std::int64_t> { return room; }},
+         .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+           return room;
+         }},
         8);
     const auto retain = [&](Tokens tokens, const Bytes& identity,
                             std::span<const ContinuationInputPrefix> px) {
@@ -1803,7 +1903,9 @@ void TestAcquireShrinkProtectsBoundaryRestoreSource() {
              [&](const superroc::server::SnapshotEvent& e) {
                events.push_back(e);
              },
-         .room_bytes = [&]() -> std::optional<std::int64_t> { return room; }},
+         .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+           return room;
+         }},
         8);
     {
       auto lease = cache.Acquire(mid, {}, complete, {}, true, 0, prefixes);
@@ -1849,6 +1951,7 @@ int main() {
   TestDeeperLearnedBranchPointSupersedesShallower();
   TestRestoredSharedPrefixOutlivesFrozenFrontiers();
   TestByteCapacityEvictsBeforeSnapshotAllocation();
+  TestCopiesHeldByTheDiskWriterStayCharged();
   TestConcurrentReservationsCannotOvercommitBudget();
   TestImpossibleReservationPreservesRetainedEntries();
   TestAbandonedReservationIsReleased();
@@ -1863,6 +1966,7 @@ int main() {
   TestCacheCandidateDetailIsDebugTierOnly();
   TestWaitingAcquireReportsCandidateSkips();
   TestHostFloorShrinksBelowZero();
+  TestHostFloorKeepsItsMinimum();
   TestHostFloorSwapsAtZeroRoom();
   TestHostFloorBoundedUnderParallelLoad();
   TestRoomReservationsCannotBothAdmit();

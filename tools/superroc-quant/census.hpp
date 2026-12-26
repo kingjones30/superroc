@@ -74,6 +74,10 @@ inline std::string CensusTypeName(Type t) {
     case (Type)41: return "Q1_0";
     case (Type)100: return "ROCMFP4";
     case (Type)101: return "ROCMFP4_FAST";
+    case (Type)130: return "ROCMFP4_STEPS2";
+    case (Type)131: return "ROCMFP4_FAST_STEPS2";
+    case (Type)132: return "ROCMFP4_STEPS3";
+    case (Type)133: return "ROCMFP4_FAST_STEPS3";
     case (Type)120: return "G4_Q4";
     case (Type)121: return "G4_Q4_FAST";
   }
@@ -274,6 +278,10 @@ inline std::uint64_t CensusTensorBytes(Type t, const std::vector<std::uint64_t>&
     case (Type)41: be = 256; bb = 36; break;   // Q1_0
     case (Type)100: be = 32; bb = 18; break;   // ROCMFP4
     case (Type)101: be = 32; bb = 17; break;   // ROCMFP4_FAST
+    case (Type)130: be = 32; bb = 18; break;   // ROCMFP4_STEPS2
+    case (Type)131: be = 32; bb = 17; break;   // ROCMFP4_FAST_STEPS2
+    case (Type)132: be = 32; bb = 18; break;   // ROCMFP4_STEPS3
+    case (Type)133: be = 32; bb = 17; break;   // ROCMFP4_FAST_STEPS3
     case (Type)120: be = 32; bb = 18; break;   // G4_Q4
     case (Type)121: be = 32; bb = 17; break;   // G4_Q4_FAST
     default: break;

@@ -1,0 +1,14 @@
+{
+  "schema": "superroc-recipe/1",
+  "model": "Nex-N2.5-mini-Q4_0-ROCmFP4-STRIX_LEAN.gguf",
+  "env": {
+    "SUPERROC_MOE_F16_EXPERTS": "1",
+    "SUPERROC_MOE_F16_MIXERS": "1"
+  },
+  "args": [
+    "--think",
+    "off"
+  ],
+  "context": 65536,
+  "notes": "The model page's serve settings, with the prompt pass in 16-bit floats (experts and mixers). Replies can differ from those without the two switches."
+}

@@ -358,16 +358,52 @@ std::uint16_t ToBf16(float value) {
   return static_cast<std::uint16_t>((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
 }
 
-// The encoder runs its matrices as BF16. A projector stored as F16 or Q8_0
-// (the official Qwen4 projector is Q8_0, with F16 where a row is not a
+// The encoder runs its matrices as BF16. A projector stored as F32, F16 or
+// Q8_0 (the official Qwen4 projector is Q8_0, with F16 where a row is not a
 // multiple of 32) is converted once, on the host, when it is uploaded.
 bool IsConvertedWeightType(core::GgmlType type) {
-  return type == core::GgmlType::kF16 || type == core::GgmlType::kQ8_0;
+  return type == core::GgmlType::kF32 || type == core::GgmlType::kF16 ||
+         type == core::GgmlType::kQ8_0;
+}
+
+// The matrices of the transformer blocks and of the merger.
+bool IsMatrix(const core::GgufTensorInfo& tensor) {
+  return tensor.dimensions.size() == 2 &&
+         tensor.name != "v.position_embd.weight";
+}
+
+// The two halves of the patch embedding: F32, or F16 in an F16 projector.
+bool IsPatchEmbedding(std::string_view name) {
+  return name == "v.patch_embd.weight" || name == "v.patch_embd.weight.1";
+}
+
+std::vector<float> PatchAsFloat(const core::GgufTensorInfo& tensor) {
+  std::vector<float> out(tensor.ElementCount());
+  const auto* in = static_cast<const std::byte*>(tensor.data);
+  if (tensor.type == core::GgmlType::kF32) {
+    std::memcpy(out.data(), in, out.size() * sizeof(float));
+    return out;
+  }
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    std::uint16_t half;
+    std::memcpy(&half, in + 2 * i, sizeof(half));
+    out[i] = quant::Fp16ToFloat(half);
+  }
+  return out;
 }
 
 std::vector<std::uint16_t> WeightAsBf16(const core::GgufTensorInfo& tensor) {
   const std::size_t count = tensor.ElementCount();
   std::vector<std::uint16_t> out(count);
+  if (tensor.type == core::GgmlType::kF32) {
+    const auto* in = static_cast<const std::byte*>(tensor.data);
+    for (std::size_t i = 0; i < count; ++i) {
+      float value;
+      std::memcpy(&value, in + 4 * i, sizeof(value));
+      out[i] = ToBf16(value);
+    }
+    return out;
+  }
   if (tensor.type == core::GgmlType::kF16) {
     const auto* in = static_cast<const std::byte*>(tensor.data);
     for (std::size_t i = 0; i < count; ++i) {
@@ -460,11 +496,15 @@ struct Encoder::Impl {
                              std::initializer_list<std::uint64_t> shape,
                              core::GgmlType type) {
       const auto* tensor = reader->FindTensor(name);
-      // A matrix asked for as BF16 may also be stored as F16 or Q8_0.
+      // A matrix asked for as BF16 may also be stored as F32, F16 or Q8_0, and
+      // the patch embedding as F16.
       if (tensor == nullptr ||
           tensor->dimensions != std::vector<std::uint64_t>(shape) ||
-          (tensor->type != type && !(type == core::GgmlType::kBF16 &&
-                                     IsConvertedWeightType(tensor->type)))) {
+          (tensor->type != type &&
+           !(type == core::GgmlType::kBF16 &&
+             IsConvertedWeightType(tensor->type)) &&
+           !(IsPatchEmbedding(name) &&
+             tensor->type == core::GgmlType::kF16))) {
         throw std::invalid_argument("invalid Qwen vision tensor: " + name);
       }
       const std::size_t bytes =
@@ -545,10 +585,9 @@ struct Encoder::Impl {
         superroc::hip::HipblasLtGemmOptions{.ignore_environment = true});
     PinnedUpload upload(stream);
     for (const auto& tensor : reader->GetTensors()) {
-      if (tensor.name == "v.patch_embd.weight" ||
-          tensor.name == "v.patch_embd.weight.1")
+      if (IsPatchEmbedding(tensor.name))
         continue;
-      if (IsConvertedWeightType(tensor.type)) {
+      if (IsMatrix(tensor) && IsConvertedWeightType(tensor.type)) {
         const std::vector<std::uint16_t> converted = WeightAsBf16(tensor);
         const std::size_t bytes = converted.size() * sizeof(std::uint16_t);
         Allocation buffer = Allocation::Weight(bytes);
@@ -564,10 +603,9 @@ struct Encoder::Impl {
       upload.Copy(buffer.data, tensor.data, bytes);
       weights.emplace(tensor.name, std::move(buffer));
     }
-    const auto* first = static_cast<const float*>(
-        reader->FindTensor("v.patch_embd.weight")->data);
-    const auto* second = static_cast<const float*>(
-        reader->FindTensor("v.patch_embd.weight.1")->data);
+    const auto first = PatchAsFloat(*reader->FindTensor("v.patch_embd.weight"));
+    const auto second =
+        PatchAsFloat(*reader->FindTensor("v.patch_embd.weight.1"));
     std::vector<std::uint16_t> patch(kHidden * kPatchDim);
     for (unsigned h = 0; h < kHidden; ++h) {
       for (unsigned c = 0; c < 3; ++c) {

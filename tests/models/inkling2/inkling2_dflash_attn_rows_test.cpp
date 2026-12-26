@@ -14,6 +14,9 @@
 #include <vector>
 
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -66,7 +69,7 @@ bool Download(std::vector<float>& dst, const float* src) {
 float MaxDiff(const std::vector<float>& a, const std::vector<float>& b) {
   float worst = 0.0F;
   for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
-    worst = std::max(worst, std::fabs(a[i] - b[i]));
+    worst = std::max(worst, OrInf(std::fabs(a[i] - b[i])));
   }
   return worst;
 }
@@ -153,9 +156,12 @@ bool TestRows(std::mt19937& rng, std::uint32_t history_length,
   for (std::uint32_t t = 0; t < kBlock; ++t) {
     float rw = 0.0F, rs = 0.0F, sw = 0.0F;
     for (std::uint32_t i = 0; i < q_dim; ++i) {
-      rw = std::max(rw, std::fabs(wave[t * q_dim + i] - rows[t * q_dim + i]));
-      rs = std::max(rs, std::fabs(split[t * q_dim + i] - rows[t * q_dim + i]));
-      sw = std::max(sw, std::fabs(split[t * q_dim + i] - wave[t * q_dim + i]));
+      rw = std::max(
+          rw, OrInf(std::fabs(wave[t * q_dim + i] - rows[t * q_dim + i])));
+      rs = std::max(
+          rs, OrInf(std::fabs(split[t * q_dim + i] - rows[t * q_dim + i])));
+      sw = std::max(
+          sw, OrInf(std::fabs(split[t * q_dim + i] - wave[t * q_dim + i])));
     }
     if (rw > 1e-6F || rs > 0.0F) {
       std::printf(
@@ -196,7 +202,7 @@ int main() {
     std::printf("iter %d p1k: worst rows-vs-wave %.8f rows-vs-split %.8f\n",
                 iter, w, s);
     worst_wave = std::max(worst_wave, w);
-    worst_split = std::max(worst_split, s);
+    worst_split = std::max(worst_split, OrInf(s));
     // Past the window: ring-truncated history like a 29K prompt.
     if (!TestRows(rng, 3000, 3000, &w, &s)) {
       return 1;
@@ -204,7 +210,7 @@ int main() {
     std::printf("iter %d p3k: worst rows-vs-wave %.8f rows-vs-split %.8f\n",
                 iter, w, s);
     worst_wave = std::max(worst_wave, w);
-    worst_split = std::max(worst_split, s);
+    worst_split = std::max(worst_split, OrInf(s));
   }
   char numbers[256];
   (void)std::snprintf(numbers, sizeof(numbers),

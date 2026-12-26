@@ -6,6 +6,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -391,11 +392,189 @@ void CheckBf16() {
   std::cout << name << " residual combines agree with the F32 combines\n";
 }
 
+/// Block outputs and shared-expert rows handed on as F16: the two combines
+/// and the mixer that rebuilds its norm rows must give the bits they give for
+/// F32 rows of the same values, and the projection's F16 rows must be its F32
+/// rows rounded once.
+void CheckHalfRows() {
+  constexpr std::uint32_t kRows = 300;  // a partial last token tile
+  constexpr std::size_t kBlock = std::size_t{kRows} * kHidden;
+  constexpr std::size_t kDim = std::size_t{kStreams} * kHidden;
+  constexpr std::uint32_t kRank = 256;
+  const std::uint32_t parts = q::HcInjectPartsVec4(kHidden);
+  const std::size_t q8_bytes = q::Q8TiledBytes(kRows, kDim);
+  const auto blocks = [](std::size_t rows, std::size_t cols) {
+    std::vector<std::uint8_t> w(rows * (cols / 32) * 34);
+    std::uint32_t state = 0x5EED5U;
+    for (std::size_t b = 0; b < w.size(); b += 34) {
+      state = state * 1664525U + 1013904223U;
+      const __half scale =
+          __float2half_rn(static_cast<float>(1 + state % 13U) / 8192.0F);
+      std::memcpy(w.data() + b, &scale, sizeof(scale));
+      for (std::size_t i = 0; i < 32; ++i) {
+        state = state * 1664525U + 1013904223U;
+        w[b + 2 + i] = static_cast<std::uint8_t>(
+            static_cast<int>((state >> 8) % 255U) - 127);
+      }
+    }
+    return w;
+  };
+  // F16 values, as halves and as the floats that hold them exactly.
+  struct Rows {
+    HipBuffer<__half> half;
+    HipBuffer<float> wide;
+    Rows(std::size_t count, std::uint32_t seed, float range)
+        : half(count), wide(count) {
+      Upload(&wide, MakeValues(count, seed, range));
+      q::NarrowActivations(wide.get(), half.get(), false, count, nullptr);
+      q::WidenHalfRows(half.get(), wide.get(), count, nullptr);
+    }
+    const float* AsFloats() {
+      return reinterpret_cast<const float*>(half.get());
+    }
+  };
+  Rows block(kBlock, 0xB10C0U, 2.0F);
+  Rows shared(kBlock, 0xDEADBEEFU, 1.0F);
+  Rows expert(kBlock * kSlots, 0x1234ABCDU, 1.0F);
+  Rows low(std::size_t{kRows} * kRank, 0x10AAU, 1.0F);
+  HipBuffer<float> d_res(kRows * kDim), d_gamma(kDim);
+  HipBuffer<float> d_inject(std::size_t{kRows} * kStreams * parts);
+  HipBuffer<float> d_inject_w(kDim * kStreams);
+  HipBuffer<float> d_weights(std::size_t{kRows} * kSlots);
+  HipBuffer<float> d_gate(std::size_t{kRows} * kGateStride);
+  HipBuffer<std::uint8_t> d_up(kDim * (kRank / 32) * 34);
+  Upload(&d_res, MakeValues(kRows * kDim, 0x13579U, 6.0F));
+  Upload(&d_gamma, MakeValues(kDim, 0x98765U, 0.5F, 1.0F));
+  Upload(&d_inject,
+         MakeValues(std::size_t{kRows} * kStreams * parts, 0x24680U, 0.5F));
+  Upload(&d_inject_w, MakeValues(kDim * kStreams, 0xDED1U, 0.1F));
+  Upload(&d_weights,
+         MakeValues(std::size_t{kRows} * kSlots, 0xBADC0FFEU, 0.5F, 0.5F));
+  Upload(&d_gate,
+         MakeValues(std::size_t{kRows} * kGateStride, 0xC0FFEE11U, 3.0F));
+  Upload(&d_up, blocks(kDim, kRank));
+  struct Pass {
+    HipBuffer<std::uint16_t> res;
+    HipBuffer<std::uint8_t> q8, q8_moe;
+    HipBuffer<float> w, inject, rms, rms_moe;
+    HipBuffer<std::uint16_t> mixed, mixed_moe;
+    Pass(std::size_t q8_bytes, std::uint32_t parts)
+        : res(kRows * kDim),
+          q8(q8_bytes),
+          q8_moe(q8_bytes),
+          w(std::size_t{kRows} * kStreams),
+          inject(std::size_t{kRows} * kStreams * parts),
+          rms(std::size_t{kRows} * kStreams),
+          rms_moe(std::size_t{kRows} * kStreams),
+          mixed(kBlock),
+          mixed_moe(kBlock) {}
+  };
+  Pass wide(q8_bytes, parts), half(q8_bytes, parts);
+  for (Pass* const p : {&wide, &half}) {
+    const bool halves = p == &half;
+    CheckHip(hipMemset(p->q8.get(), 0, q8_bytes), "clear Q8");
+    CheckHip(hipMemset(p->q8_moe.get(), 0, q8_bytes), "clear Q8");
+    q::NarrowResidual(d_res.get(), p->res.get(), kRows * kDim, nullptr);
+    if (!q::HcCombineF16Res(
+            p->res.get(), halves ? block.AsFloats() : block.wide.get(),
+            d_inject.get(), parts, d_gamma.get(), nullptr, p->q8.get(), kRows,
+            kHidden, kStreams, kEps, nullptr, p->w.get(), p->inject.get(),
+            d_inject_w.get(), p->rms.get(), halves))
+      throw std::runtime_error("half rows: combine rejected");
+    if (!q::HcMixF16Gemm(d_up.get(), low.half.get(), nullptr, nullptr, nullptr,
+                         reinterpret_cast<__half*>(p->mixed.get()), nullptr,
+                         nullptr, kRows, kHidden, kRank, nullptr,
+                         q::kTokGroupDefault, p->res.get(), p->rms.get(),
+                         d_gamma.get(), halves ? nullptr : block.wide.get(),
+                         p->w.get(), 0, halves ? block.half.get() : nullptr))
+      throw std::runtime_error("half rows: mixer rejected");
+    if (!q::HcCombineMoeF16Res(
+            p->res.get(), expert.half.get(), d_weights.get(),
+            halves ? shared.AsFloats() : shared.wide.get(), d_gate.get(),
+            kGateStride, kSlots, d_inject.get(), parts, d_gamma.get(), nullptr,
+            p->q8_moe.get(), kRows, kHidden, kStreams, kEps, nullptr,
+            halves ? block.AsFloats() : block.wide.get(), p->w.get(),
+            p->inject.get(), d_inject_w.get(), p->rms_moe.get(), halves))
+      throw std::runtime_error("half rows: MoE combine rejected");
+    if (!q::HcMixF16Gemm(d_up.get(), low.half.get(), nullptr, nullptr, nullptr,
+                         reinterpret_cast<__half*>(p->mixed_moe.get()), nullptr,
+                         nullptr, kRows, kHidden, kRank, nullptr,
+                         q::kTokGroupDefault, p->res.get(), p->rms_moe.get(),
+                         d_gamma.get()))
+      throw std::runtime_error("half rows: second mixer rejected");
+  }
+  ExpectBytes(&half.w, &wide.w, "half rows: stream weights");
+  ExpectBytes(&half.rms, &wide.rms, "half rows: inverse RMS");
+  ExpectBytes(&half.q8, &wide.q8, "half rows: Q8 norm");
+  ExpectBytes(&half.mixed, &wide.mixed, "half rows: mixed rows");
+  ExpectBytes(&half.res, &wide.res, "half rows: residual");
+  ExpectBytes(&half.inject, &wide.inject, "half rows: inject partials");
+  ExpectBytes(&half.rms_moe, &wide.rms_moe, "half rows: MoE inverse RMS");
+  ExpectBytes(&half.q8_moe, &wide.q8_moe, "half rows: MoE Q8 norm");
+  ExpectBytes(&half.mixed_moe, &wide.mixed_moe, "half rows: MoE mixed rows");
+  // The projections that write such rows: padded and packed input.
+  for (const std::uint32_t cols : {4096U, 512U}) {
+    const std::uint32_t pitch = cols == 4096U ? cols + 32U : cols;
+    HipBuffer<std::uint8_t> d_w(std::size_t{kHidden} * (cols / 32) * 34);
+    Upload(&d_w, blocks(kHidden, cols));
+    Rows x(std::size_t{kRows} * pitch, 0xACE5U + cols, 1.0F);
+    HipBuffer<float> d_y(kBlock);
+    HipBuffer<std::uint16_t> d_ref(kBlock);
+    HipBuffer<std::uint16_t> d_half(kBlock);
+    if (!q::DenseF16Gemm(d_w.get(), x.half.get(), d_y.get(), kRows, kHidden,
+                         cols, nullptr, pitch) ||
+        !q::DenseF16Gemm(d_w.get(), x.half.get(), nullptr, kRows, kHidden, cols,
+                         nullptr, pitch, q::kTokGroupDefault,
+                         reinterpret_cast<__half*>(d_half.get())))
+      throw std::runtime_error("half rows: projection rejected");
+    q::NarrowActivations(d_y.get(), d_ref.get(), false, kBlock, nullptr);
+    ExpectBytes(&d_half, &d_ref,
+                "half rows: projection from " + std::to_string(cols));
+  }
+  std::cout << "F16 block rows give the bits of F32 rows\n";
+}
+
+/// The wave-per-row norm of 128-wide rows (256 rows and more) against the
+/// block-per-row kernel that short calls take, in place as the caller runs it.
+void CheckNarrowNorm() {
+  constexpr std::uint32_t kRows = 1003;
+  constexpr std::uint32_t kDim = 128;
+  constexpr std::uint32_t kPart = 100;
+  const auto rows = MakeValues(std::size_t{kRows} * kDim, 0x517EU, 3.0F);
+  HipBuffer<float> d_gamma(kDim);
+  HipBuffer<float> d_ref(rows.size());
+  HipBuffer<float> d_act(rows.size());
+  Upload(&d_gamma, MakeValues(kDim, 0x6A77AU, 0.5F, 1.0F));
+  Upload(&d_ref, rows);
+  Upload(&d_act, rows);
+  for (std::uint32_t first = 0; first < kRows; first += kPart) {
+    float* const part = d_ref.get() + std::size_t{first} * kDim;
+    q::RmsNormRows(part, d_gamma.get(), part, std::min(kPart, kRows - first),
+                   kDim, 1, kEps, nullptr);
+  }
+  q::RmsNormRows(d_act.get(), d_gamma.get(), d_act.get(), kRows, kDim, 1, kEps,
+                 nullptr);
+  // The block kernel's compiler may add its eight wave sums in another order.
+  CheckHip(hipDeviceSynchronize(), "synchronize");
+  const auto a = Download(&d_act);
+  const auto e = Download(&d_ref);
+  std::size_t equal = 0;
+  for (std::size_t i = 0; i < e.size(); ++i) {
+    equal += a[i] == e[i] ? 1U : 0U;
+    if (!(std::abs(a[i] - e[i]) <= 4e-7F * std::abs(e[i])))
+      throw std::runtime_error("narrow row norm at " + std::to_string(i));
+  }
+  std::cout << "narrow row norm: " << equal << " of " << e.size()
+            << " equal, the rest within rounding\n";
+}
+
 }  // namespace
 
 int main() {
   try {
     CheckBf16();
+    CheckNarrowNorm();
+    CheckHalfRows();
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

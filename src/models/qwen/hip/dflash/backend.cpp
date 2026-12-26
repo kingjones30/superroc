@@ -342,11 +342,17 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     // and resamples the residual, so the output distribution is unchanged.
     backend->device_target_hidden_ = true;
     backend->cold_append_ = true;
-    // Draft width by expected value (the Inkling DSpark rule) unless
-    // SUPERROC_INK_DFLASH_WIDTH=fixed keeps every drafted slot.
+    // Draft width by price (DFlashPricedWidth) unless
+    // SUPERROC_INK_DFLASH_WIDTH=fixed keeps every drafted slot; "table" is
+    // the DSpark drafter's rule and prices, which several requests in one
+    // pass still use.
     const char* width = ::superroc::core::GetEnv("SUPERROC_INK_DFLASH_WIDTH");
     backend->width_value_ =
         width == nullptr || std::string_view(width) != "fixed";
+    backend->priced_width_ =
+        backend->width_value_ &&
+        (width == nullptr || std::string_view(width) != "table");
+    backend->executor_->SetSampledSlotProbabilities(backend->priced_width_);
     if (backend->width_value_) {
       backend->executor_->SetGreedySlotProbabilities(true);
     }
@@ -468,16 +474,26 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeSampled(
 
 std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
     std::span<const speculative::DraftProposalRequest> requests) {
+  for (const auto& request : requests) {
+    if (auto* backend =
+            dynamic_cast<QwenDFlashGpuDraftBackend*>(request.backend)) {
+      backend->shared_pass_ = requests.size() > 1;
+    }
+  }
   if (requests.size() < 2 || requests.size() > 8)
     return IDraftBackend::ProposeBatch(requests);
   std::array<QwenDFlashGpuDraftBackend*, 8> backends{};
   for (std::size_t index = 0; index < requests.size(); ++index) {
     auto* backend =
         dynamic_cast<QwenDFlashGpuDraftBackend*>(requests[index].backend);
-    // The Inkling rules (cold-append floor, value width) run per request.
+    // The Inkling rules (cold-append floor, value width) and the probability
+    // gate of a greedy draft run per request.
     if (backend == nullptr ||
         &backend->executor_->GetModel() != &executor_->GetModel() ||
-        backend->width_value_ || backend->draft_floor_ != 0)
+        backend->width_value_ || backend->draft_floor_ != 0 ||
+        (requests[index].temperature == 0.0F &&
+         executor_->GetModel().GetDFlashConfig().has_selector &&
+         DsparkEnvFloat("SUPERROC_DFLASH_P_MIN", 0.0F) > 0.0F))
       return IDraftBackend::ProposeBatch(requests);
     backends[index] = backend;
   }
@@ -729,6 +745,19 @@ bool QwenDFlashGpuDraftBackend::AppendTargetContext(
             context.prompt_tokens.size() * context.hidden_size))) {
     return false;
   }
+  if (context.verified_rows && context.skip_tokens == 0) {
+    // As after a round of its own drafts: the next proposal injects them, and
+    // DiscardPendingTargetContext can still drop them, with the rows the same
+    // pass left before them.
+    if (context.same_pass)
+      (void)PendingFeatureCount(position);
+    else
+      InjectPendingFeatures(position);
+    pending_target_features_.insert(pending_target_features_.end(),
+                                    context.prompt_hidden_states.begin(),
+                                    context.prompt_hidden_states.end());
+    return true;
+  }
   InjectPendingFeatures(position);
   // Leading rows below the caller's final window boundary never enter the
   // attention window; advance over them without the projection cost.
@@ -765,6 +794,7 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   if (proposal_active_) {
     throw std::logic_error("DFlash GPU proposal feedback is pending");
   }
+  const bool shared_pass = std::exchange(shared_pass_, false);
   // Calibrated width): same eligibility as the value rule, plus
   // the env gate. WIDTH=fixed keeps every drafted slot, CAL included.
   const bool use_cal = width_cal_ && width_value_ && temperature == 0.0F &&
@@ -854,6 +884,10 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   const bool gate_probability = p_min > 0.0F;
   const bool value_width = width_value_ && temperature == 0.0F &&
                            df_cfg.has_selector && !gate_probability;
+  // By price, greedy or sampled: the certainty of a sampled slot says nothing
+  // about its draw, so the number of checked slots cannot favour a token.
+  const bool priced_width =
+      priced_width_ && df_cfg.has_selector && !gate_probability && !shared_pass;
   // This request decodes alone, so a greedy cycle is eligible for the
   // opt-in trimmed head plus rare-token table when the table fits.
   const bool draft_subset =
@@ -862,7 +896,8 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   const auto draft_t0 = std::chrono::steady_clock::now();
   proposed_tokens_ = executor_->ForwardBlock(
       prompt_tokens.back(), current_pos, count, temperature, sample_uniforms,
-      (gate_confidence || gate_probability || value_width || use_cal)
+      (gate_confidence || gate_probability || value_width || priced_width ||
+       use_cal)
           ? &confidences
           : nullptr,
       temperature > 0.0F ? &proposal.candidate_ids : nullptr,
@@ -874,17 +909,8 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
                                     .count()
                               : 0.0;
 
-  // Keep the prefix up to the first slot below the threshold; an empty prefix
-  // makes the round a plain decode step (SpeculativeVerifier::VerifyStep, the
-  // empty-proposal branch at speculative_verifier.cpp:1328).
-  const auto keep_confident_prefix = [&](float threshold) {
-    std::size_t keep = proposed_tokens_.size();
-    for (std::size_t i = 0; i < confidences.size() && i < keep; ++i) {
-      if (confidences[i] < threshold) {
-        keep = i;
-        break;
-      }
-    }
+  const auto keep_slots = [&](std::size_t keep) {
+    keep = std::min(keep, proposed_tokens_.size());
     proposed_tokens_.resize(keep);
     if (temperature > 0.0F && df_cfg.selector_top_k > 0) {
       const std::size_t width =
@@ -897,6 +923,20 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
       }
     }
   };
+  // Keep the prefix up to the first slot below the threshold; an empty prefix
+  // makes the round a plain decode step (SpeculativeVerifier::VerifyStep, the
+  // empty-proposal branch at speculative_verifier.cpp:1328).
+  const auto keep_confident_prefix = [&](float threshold) {
+    std::size_t keep = proposed_tokens_.size();
+    for (std::size_t i = 0; i < confidences.size() && i < keep; ++i) {
+      if (confidences[i] < threshold) {
+        keep = i;
+        break;
+      }
+    }
+    keep_slots(keep);
+  };
+  priced_round_ = false;
   if (gate_confidence) {
     const float conf_min = DsparkEnvFloat("SUPERROC_DSPARK_CONF_MIN", 0.5F);
     if (conf_min > 0.0F) {
@@ -939,6 +979,24 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
     cal_last_keep_ = n;
     cal_propose_ns_ = CalNowNs();
     cal_round_active_ = true;
+  } else if (priced_width) {
+    DFlashPricedWidth& prices =
+        temperature > 0.0F ? priced_sampled_ : priced_table_;
+    const unsigned bucket = ValueBucketForDepth(current_pos);
+    keep_slots(prices.Choose(confidences, kInklingCheckMs[bucket]));
+    const std::size_t kept =
+        std::min(confidences.size(), proposed_tokens_.size());
+    value_last_p_.assign(
+        confidences.begin(),
+        confidences.begin() + static_cast<std::ptrdiff_t>(kept));
+    priced_position_ = current_pos;
+    priced_round_ = kept != 0;
+    priced_round_sampled_ = temperature > 0.0F;
+    if (kept == 0) {
+      // No feedback follows a round that checks nothing.
+      prices.Observe({}, 0,
+                     kInklingCheckMs[bucket][1] + kInklingDraftMs[bucket]);
+    }
   } else if (value_width) {
     // Verify costs per row count by depth: Flint's own table, else the
     // Inkling DSpark table.
@@ -997,7 +1055,18 @@ void QwenDFlashGpuDraftBackend::AcceptFeedback(
     cal_round_active_ = false;
     cal_propose_ns_ = 0;
   } else if (width_value_) {
-    value_table_.Train(value_last_p_, accepted.size());
+    if (!priced_round_ || !priced_round_sampled_) {
+      value_table_.Train(value_last_p_, accepted.size());
+    }
+    if (priced_round_) {
+      const unsigned bucket = ValueBucketForDepth(priced_position_);
+      const std::size_t rows =
+          std::min<std::size_t>(proposed_tokens_.size() + 1U, 8U);
+      (priced_round_sampled_ ? priced_sampled_ : priced_table_)
+          .Observe(value_last_p_, accepted.size(),
+                   kInklingCheckMs[bucket][rows] + kInklingDraftMs[bucket]);
+      priced_round_ = false;
+    }
     value_last_p_.clear();
   }
   proposal_active_ = false;

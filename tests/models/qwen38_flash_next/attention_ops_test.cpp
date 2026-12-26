@@ -14,6 +14,9 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
@@ -329,6 +332,21 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
       word &= NextRandom(&state) & NextRandom(&state);
     }
   }
+  // A row always has something to attend to: the executor selects a complete
+  // block whenever one exists. A random mask can leave a row without any (its
+  // softmax is then 0 / 0), so such a row gets its first block.
+  for (std::uint32_t t = 0; t < n_tokens; ++t) {
+    const std::uint32_t seen = start_pos + t + 1;
+    bool any = seen % kRatio != 0;
+    for (std::uint32_t b = 0; b < seen / kRatio && !any; ++b) {
+      any = ((mask[static_cast<std::size_t>(t) * mask_words + b / 32] >>
+              (b % 32)) &
+             1U) != 0;
+    }
+    if (!any) {
+      mask[static_cast<std::size_t>(t) * mask_words] |= 1U;
+    }
+  }
   if (bounded) {
     std::fill(mask.begin(), mask.end(), 0);
     for (std::uint32_t t = 0; t < n_tokens; ++t) {
@@ -406,7 +424,8 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
     const auto b = Download(&d_split, q_count);
     double worst = 0.0;
     for (std::size_t i = 0; i < q_count; ++i) {
-      worst = std::max(worst, std::abs(static_cast<double>(a[i] - b[i])));
+      worst =
+          std::max(worst, OrInf(std::abs(static_cast<double>(a[i] - b[i]))));
     }
     std::cout << "  split-key reference worst absolute error " << worst << '\n';
     const auto exact =
@@ -415,8 +434,8 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
     double single_error = 0.0;
     double split_error = 0.0;
     for (std::size_t i = 0; i < q_count; ++i) {
-      single_error = std::max(single_error, std::abs(a[i] - exact[i]));
-      split_error = std::max(split_error, std::abs(b[i] - exact[i]));
+      single_error = std::max(single_error, OrInf(std::abs(a[i] - exact[i])));
+      split_error = std::max(split_error, OrInf(std::abs(b[i] - exact[i])));
     }
     std::cout << "  FP64 worst absolute error single " << single_error
               << " split " << split_error << '\n';
@@ -426,6 +445,52 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
     if (worst > 1e-4) {
       throw std::runtime_error("split-key attention disagrees");
     }
+  }
+  if (masked) {
+    // A pass that crosses the token budget: rows before `dense_below` must
+    // equal the dense launch and the others the masked one, bit for bit, from
+    // the mask, from the ready-made lists and in the last-only form.
+    constexpr std::uint32_t kSplits = 8;
+    const std::uint32_t mid = n_tokens - (n_tokens + 1) / 2;
+    const std::uint32_t capacity = max_blocks;
+    HipBuffer<float> d_partials(static_cast<std::size_t>(n_tokens) * kHeads *
+                                kSplits * (kDim + 2));
+    HipBuffer<std::uint32_t> d_lists(std::size_t{n_tokens} * capacity);
+    HipBuffer<std::uint32_t> d_counts(n_tokens);
+    const auto run = [&](const std::uint32_t* use_mask, bool lists,
+                         std::uint32_t first_row, std::uint32_t dense_below) {
+      HipBuffer<float> d_out(q_count);
+      q::Attention(d_q.get(), d_k.get(), d_v.get(), use_mask, mask_words,
+                   d_out.get(), first_row == 0 ? d_partials.get() : nullptr,
+                   kSplits, n_tokens - first_row, d_pos.get(), kHeads, kKvHeads,
+                   kDim, kRatio, nullptr, lists ? d_lists.get() : nullptr,
+                   lists ? d_counts.get() : nullptr, lists ? capacity : 0,
+                   false, first_row, dense_below);
+      CheckHip(hipDeviceSynchronize(), "rows before the budget");
+      return Download(&d_out, q_count);
+    };
+    const auto check = [&](bool lists, std::uint32_t first_row,
+                           std::uint32_t dense_rows) {
+      const auto crossing =
+          run(mask_ptr, lists, first_row, start_pos + dense_rows);
+      const auto dense = run(nullptr, false, first_row, 0);
+      const auto sparse_rows = run(mask_ptr, lists, first_row, 0);
+      for (std::uint32_t t = first_row; t < n_tokens; ++t) {
+        const std::size_t off = std::size_t{t} * kQWidth;
+        const auto& expected = t < dense_rows ? dense : sparse_rows;
+        if (std::memcmp(crossing.data() + off, expected.data() + off,
+                        kQWidth * sizeof(float)) != 0) {
+          throw std::runtime_error(
+              t < dense_rows ? "a row before the budget is not the dense one"
+                             : "a row past the budget changed");
+        }
+      }
+    };
+    check(false, 0, mid);
+    check(true, 0, mid);
+    if (n_tokens > 16)
+      check(false, n_tokens - 16, n_tokens - 8);
+    std::cout << "  rows before the budget bit-identical to a dense launch\n";
   }
   if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
                               mask_ptr, mask_words, d_wmma.get(), n_tokens,
@@ -489,7 +554,8 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
     if (!std::isfinite(out[i])) {
       throw std::runtime_error("WMMA attention output is not finite");
     }
-    worst = std::max(worst, std::abs(static_cast<double>(ref[i] - out[i])));
+    worst =
+        std::max(worst, OrInf(std::abs(static_cast<double>(ref[i] - out[i]))));
   }
   if (worst > 1e-2) {
     for (std::uint32_t t = 0; t < n_tokens; ++t) {
@@ -498,7 +564,8 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
         for (std::uint32_t d = 0; d < kDim; ++d) {
           const std::size_t i =
               (static_cast<std::size_t>(t) * kHeads + h) * kDim + d;
-          w = std::max(w, std::abs(static_cast<double>(ref[i] - out[i])));
+          w = std::max(w,
+                       OrInf(std::abs(static_cast<double>(ref[i] - out[i]))));
         }
         if (w > 1e-2) {
           std::cout << "  query " << t << " head " << h << " err " << w << '\n';
@@ -611,12 +678,12 @@ void CheckStructured(const char* name, std::uint32_t n_tokens,
       if (!std::isfinite(out[i])) {
         throw std::runtime_error("structured attention output is not finite");
       }
-      error = std::max(error, std::abs(out[i] - exact[i]));
+      error = std::max(error, OrInf(std::abs(out[i] - exact[i])));
     }
     std::cout << (splits == 0 ? " single "
                               : " split" + std::to_string(splits) + " ")
               << error;
-    worst = std::max(worst, error);
+    worst = std::max(worst, OrInf(error));
   }
   std::cout << '\n';
   if (worst > kFp64Limit) {
@@ -716,7 +783,7 @@ void CheckLists(std::uint32_t n_tokens, std::uint32_t start_pos,
       if (!std::isfinite(list[i])) {
         throw std::runtime_error("list attention output is not finite");
       }
-      error = std::max(error, std::abs(list[i] - exact[i]));
+      error = std::max(error, OrInf(std::abs(list[i] - exact[i])));
     }
     std::cout << (splits == 0 ? " single " : " split8 ") << error;
     if (error > kFp64Limit) {
@@ -761,7 +828,7 @@ void CheckChunks(std::uint32_t n, std::uint32_t split) {
     if (a[i] != b[i]) {
       ++differences;
       first = std::min(first, i);
-      max_error = std::max(max_error, std::abs(a[i] - b[i]));
+      max_error = std::max(max_error, OrInf(std::abs(a[i] - b[i])));
     }
   }
   std::cout << "chunk attention n=" << n << " split=" << split

@@ -54,10 +54,12 @@ superroc serve --host 127.0.0.1 --port 8080 llm \
   checked against the model's own next token before it is kept.
 - The overlay is optional (quality table below). For the official Q4_K_M file leave out the overlay line. Leave out
   `--mmproj` for text-only use and the `--speculative` line to run without a drafter.
-- `qwen4exp` accepts only the MTP drafter on the command line (the DFlash2 drafter is added through the recipe below): any other `--speculative` value is refused at load (`Qwen3.8-Flash-Next HTTP
-  models support only MTP speculative decoding (--speculative mtp --mtp-model)`), `--mtp-model` is required with it, at
-  most 7 draft tokens are allowed and `--min-draft-tokens` must stay 1. `--prompt-lookup` is accepted and has no effect:
-  the engine has its own copy drafting.
+- `qwen4exp` accepts the MTP drafter (`--speculative mtp --mtp-model`) and the paired
+  DFlash2+MTP drafters (`--speculative dflash2+mtp --dflash-model --mtp-model`, which sets the
+  recipe's DFlash2 environment with command-line values winning; default 5 draft tokens) on the command line; any other
+  `--speculative` value is refused at load, `--mtp-model` is required with `mtp` and both models with the pair, at
+  most 7 draft tokens are allowed and `--min-draft-tokens` must stay 1. `--prompt-lookup` turns copy drafting on beside
+  `mtp`; beside the pair it is refused at load.
 - Thinking effort follows the Qwen4 chat template: `xhigh`, `high` (default), `low`, `off` (per request
   `reasoning_effort`, or `--think` / `--reasoning-effort` on the server). At the default effort a short creative prompt can
   spend more than 900 tokens thinking; give sampled requests room.
@@ -87,15 +89,19 @@ The official `mtp-Qwen4-35B-A3B-Q8_0.gguf` works in place of the ROCmFP4-head fi
 it generated 4 to 11 % slower after the three prompts below and at the same speed on code. The official Q4_0 MTP file does
 not load (`hc_ffn_down_inject` in Q4_0 is not supported).
 
-For several users at once, serve with `-j 8` and [`eight-sessions.json`](eight-sessions.json), which shares prompt and
-verify passes between sessions. It sets aside memory for eight sessions when it loads, and each request runs slower than
-it would alone (see the table below); for one user, the default recipe is faster:
+For several users at once, add `-j 8` to the same command. After release 0.26.9 the standard recipe is the right one
+for one user and for eight:
 
 ```sh
-superroc serve --host 127.0.0.1 --port 8080 -j 8 llm --recipe /path/to/folder/eight-sessions.json \
+superroc serve --host 127.0.0.1 --port 8080 -j 8 llm --recipe auto \
   -m /path/to/folder/Qwen4-35B-A3B-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf \
-  --served-model-name qwen4-35b-a3b --context 4096
+  --served-model-name qwen4-35b-a3b --context 65536
 ```
+
+The server then sets aside memory for eight sessions when it loads and drafts with the MTP head only; the DFlash2
+drafter works with one session. Each request runs slower than it would alone, all of them together faster (see the table
+below). Releases 0.26.0 to 0.26.9 need [`eight-sessions.json`](eight-sessions.json) in place of the standard recipe for
+several users, with `--context 4096`; the file still works.
 
 ## Memory
 
@@ -132,7 +138,23 @@ The 0.25.0 column is its published setup; with the official MTP file of 2026-12-
 Generation speed depends on how many drafted tokens a reply accepts (1,014 of 1,546 on the coding prompts). With thinking
 off, eight greedy replies of up to 400 tokens were identical with the drafters and without any.
 
-Eight requests at once with `eight-sessions.json` and thinking off, prompts already cached, three bursts each:
+Several requests at once, development version after release 0.26.9 (2026-12-23, ROCm 7.13.0) against the one just before
+the change, the standard recipe with `-j 8`, thinking off, temperature 0, 200 tokens each. All requests share one long
+context that is already cached and ask different things about it. The figures are the tokens of all replies over the time
+until the last one ends:
+
+| requests at once | before | after |
+|---:|---:|---:|
+| 1 | 114 tok/s | 114 tok/s |
+| 2 | 138 tok/s | 149 tok/s |
+| 4 | 168 tok/s | 187 tok/s |
+| 8 | 176 tok/s | 249 tok/s |
+
+The means of three bursts over a document of 8,200 tokens. Every reply was the one the same request gets alone. The total
+depends on how many drafts the text accepts: with a code file as the context, an earlier build of the change gave eight
+requests 207 tok/s where the document gave 239.
+
+Release 0.26.0, eight requests at once with `eight-sessions.json` and thinking off, prompts already cached, three bursts each:
 
 | up to | 0.25.0, `-j 8`, MTP head | 0.26.0, `eight-sessions.json` | replies equal to the same request sent alone |
 |---:|---:|---:|---:|
@@ -198,6 +220,10 @@ applies them); the family has no tuned tier.
 Prompt passes also run the hyper-connection mixer projections on the fused half-precision kernels by default
 (`SUPERROC_FN_PF_HCMIX_2048`). That route is not exact against the separate projections and was checked for quality
 instead; set it to `0` to use the separate projections.
+
+Decode and verify steps of one session find the top tokens with a two-bit copy of the output head and compute only those
+with the real head: the same replies with less memory read per step. `SUPERROC_FN_SPLIT_HEAD=0` turns it off. See
+[Two-stage output head](../qwen3.8-flash-next/README.md#two-stage-output-head).
 
 On a stock K-quant file such as the official Q4_K_M, wide batches run three routes by default that are not
 exact against the slower reference routes and were checked for quality instead: routed experts and dense projections on the

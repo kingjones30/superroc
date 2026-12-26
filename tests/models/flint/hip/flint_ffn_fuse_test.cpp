@@ -30,9 +30,13 @@
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/testing/step_set.hpp"
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   std::cerr << "FAIL flint_ffn_fuse_test built without HIP\n";
   return 1;
 }
@@ -473,6 +477,9 @@ int CheckOproj(const OprojShape& sh) {
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   const int gate = superroc::test::GateHipDevice(
       superroc::test::HipDeviceRequirement::kOptional, "flint_ffn_fuse_test");
   if (gate != 0) {

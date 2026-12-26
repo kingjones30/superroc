@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
 #define LING3_HIP_CHECK(expr)                                                        \
     do {                                                                             \
@@ -356,19 +357,19 @@ void ops_add_rms_norm(const float * a, const float * b, const float * w, float *
 //
 //   * the one-block kernel's per-thread partial s_t (thread t adds
 //     x[t + 256 j]^2 for j = 0..9, in that order) is computed here by lane i
-//     of block m = t % 8, for the leaf t = m + 8 i: the same ten elements, in
-//     index order inside the class, the same FMA chain (pinned), the ten
-//     loads issued together;
+//     of warp m = t % 8 in EVERY block, for the leaf t = m + 8 i: the same ten
+//     elements, in index order inside the class, the same FMA chain (pinned),
+//     the ten loads issued together;
 //   * its tree is block_sum<256>: v1[t] = s[t] + s[t+128], v2[t] =
 //     v1[t] + v1[t+64], ... down to one value. That recursive-halving sum R
 //     satisfies R(S) = R(S_even) + R(S_odd) (S_even / S_odd: the even / odd
 //     leaves in index order), so applied three times R(s[0..255]) =
 //     R(C0..C7) with Cm = R over the leaves t = m (mod 8) in index order.
-//     Each block reduces its 32 leaves with a shuffle butterfly (the same
-//     pairs in the same order as block_sum<32>) into Cm; the eight Cm are
-//     combined by the block_sum<8> tree over the first eight slots of one
-//     shared array; mean and scale are the same two expressions on the same
-//     sum;
+//     Each warp reduces its 32 leaves with a shuffle butterfly (the same
+//     pairs in the same order as block_sum<32>) into Cm; the eight Cm meet in
+//     shared memory and every thread adds them in the order of the
+//     block_sum<8> tree; mean and scale are the same two expressions on the
+//     same sum;
 //   * the outputs are the same per-element expressions on the same xi
 //     (a[i] + b[i] recomputed from the same two loads, (scale * xi) * w[i]),
 //     written by 8 blocks over contiguous 320-element chunks;
@@ -377,40 +378,34 @@ void ops_add_rms_norm(const float * a, const float * b, const float * w, float *
 //     the stored y value of each element, one warp per 32-value block: the
 //     chunk of a block is 10 whole blocks, its warps hold one block each.
 //
-// The eight blocks exchange their partials through one device word and a
-// counter: an arrival, a spin until all eight have arrived, and a second
-// arrival whose last one resets the counter for the next launch. Eight
-// 256-thread blocks are co-resident on any GPU this runs on, so the spin is
-// bounded. One row only, n == 256 * C; anything else is refused on the host.
+// The blocks share nothing: each sums the whole row, which costs a thread the
+// same ten loads as an eighth of it would cost 32 threads. So none waits for
+// another one, however few of them run at once. One row only, n == 256 * C, and
+// no output in the memory of an input, which the other blocks still read;
+// anything else is refused on the host.
 // ---------------------------------------------------------------------------
 #define LING3_NORM_MB_BLOCKS 8
 #define LING3_NORM_MB_THREADS 256
-
-struct Ling3NormMbScratch {
-    float part[LING3_NORM_MB_BLOCKS];
-    int ctr;
-    int pad;
-};
 
 template <int C, bool kAdd>
 __global__ void __launch_bounds__(LING3_NORM_MB_THREADS) norm_mb_kernel(
         const float * __restrict__ a, const float * __restrict__ b,
         const float * __restrict__ w, float * __restrict__ y,
         float * __restrict__ rsum, int n, float eps,
-        int8_t * __restrict__ qs, float * __restrict__ ds,
-        Ling3NormMbScratch * __restrict__ sc) {
+        int8_t * __restrict__ qs, float * __restrict__ ds) {
     constexpr int kB = LING3_NORM_MB_BLOCKS;
-    constexpr int kLeaves = 256 / kB;
-    __shared__ float s_part[kB];
+    constexpr int kLeaves = 32;
+    constexpr int kClasses = 256 / kLeaves;
+    __shared__ float s_part[kClasses];
     const int t = (int) threadIdx.x;
     const int blk = (int) blockIdx.x;
 
-    // Phase 1: the 256 per-thread partials of the one-block kernel, 32 here.
-    // Block m holds the leaves t = m (mod 8): the tree's first five halving
-    // steps (distances 128..8, i.e. index bits 7..3) reduce each residue class
-    // on its own, and its last three (distances 4, 2, 1) combine the classes.
-    if (t < kLeaves) {
-        const int leaf = blk + kB * t;
+    // Phase 1: the 256 per-thread partials of the one-block kernel. Warp m
+    // holds the leaves t = m (mod 8): the tree's first five halving steps
+    // (distances 128..8, i.e. index bits 7..3) reduce each residue class on
+    // its own, and its last three (distances 4, 2, 1) combine the classes.
+    {
+        const int leaf = t / kLeaves + kClasses * (t % kLeaves);
         float av[C];
         float bv[C];
 #pragma unroll
@@ -434,39 +429,33 @@ __global__ void __launch_bounds__(LING3_NORM_MB_THREADS) norm_mb_kernel(
             else                    xi = av[j];
             tmp = fmaf(xi, xi, tmp);
         }
-        // block_sum<kLeaves> over this block's leaves, in leaf order.
+        // block_sum<kLeaves> over this warp's leaves, in leaf order.
 #pragma unroll
         for (int off = kLeaves / 2; off > 0; off >>= 1) {
             tmp += __shfl_down(tmp, off);
         }
-        if (t == 0) {
-            sc->part[blk] = tmp;
+        if (t % kLeaves == 0) {
+            s_part[t / kLeaves] = tmp;
         }
-    }
-    __syncthreads();
-    if (t == 0) {
-        __threadfence();
-        (void) atomicAdd(&sc->ctr, 1);
-        while (__atomic_load_n(&sc->ctr, __ATOMIC_ACQUIRE) < kB) {
-        }
-        __threadfence();
     }
     __syncthreads();
 
-    // Phase 2: block_sum<kB> over the eight partials; the same mean / scale.
-    if (t < kB) {
-        const volatile float * p = sc->part;
-        s_part[t] = p[t];
+    // Phase 2: block_sum<kClasses> over the partials, by every thread. Each
+    // sum is rounded on its own; -ffast-math must not regroup them.
+    float c[kClasses];
+#pragma unroll
+    for (int m = 0; m < kClasses; ++m) {
+        c[m] = s_part[m];
     }
-    __syncthreads();
-    for (int off = kB / 2; off > 0; off >>= 1) {
-        if (t < off) {
-            s_part[t] += s_part[t + off];
+#pragma unroll
+    for (int off = kClasses / 2; off > 0; off >>= 1) {
+#pragma unroll
+        for (int m = 0; m < off; ++m) {
+            c[m] += c[m + off];
+            asm volatile("" : "+v"(c[m]));
         }
-        __syncthreads();
     }
-    const float sum = s_part[0];
-    __syncthreads();
+    const float sum = c[0];
     const float mean  = sum / (float) n;
     const float scale = rsqrtf(mean + eps);
 
@@ -505,42 +494,25 @@ __global__ void __launch_bounds__(LING3_NORM_MB_THREADS) norm_mb_kernel(
             qs[(size_t) kb * 32 + lane] = (int8_t) roundf(v * id_b);
         }
     }
-    // Phase 4: the second arrival; its last one resets the counter. Every
-    // block has passed the first spin, so no later arrival can be missed.
-    if (t == 0) {
-        const int old = atomicAdd(&sc->ctr, 1);
-        if (old == 2 * kB - 1) {
-            (void) atomicExch(&sc->ctr, 0);
-        }
-    }
 }
 
-static Ling3NormMbScratch * g_norm_mb_scratch = nullptr;
-
-static Ling3NormMbScratch * norm_mb_scratch() {
-    if (g_norm_mb_scratch == nullptr) {
-        if (hipMalloc(&g_norm_mb_scratch, sizeof(Ling3NormMbScratch)) != hipSuccess) {
-            g_norm_mb_scratch = nullptr;
-            return nullptr;
-        }
-        (void) hipMemset(g_norm_mb_scratch, 0, sizeof(Ling3NormMbScratch));
-    }
-    return g_norm_mb_scratch;
+// Whether n floats at a and at b share memory.
+static bool norm_mb_overlap(const float * a, const float * b, int n) {
+    const std::less<const float *> before;
+    return b != nullptr && before(a, b + n) && before(b, a + n);
 }
 
 template <int C, bool kAdd>
 static bool norm_mb_launch(const float * a, const float * b, const float * w,
                            float * y, float * rsum, int n, float eps,
                            int8_t * qs, float * ds, hipStream_t stream) {
-    if (n != 256 * C || w == nullptr) {
-        return false;
-    }
-    Ling3NormMbScratch * sc = norm_mb_scratch();
-    if (sc == nullptr) {
+    if (n != 256 * C || w == nullptr || norm_mb_overlap(a, y, n) ||
+        norm_mb_overlap(b, y, n) || norm_mb_overlap(a, rsum, n) ||
+        norm_mb_overlap(b, rsum, n)) {
         return false;
     }
     norm_mb_kernel<C, kAdd><<<dim3(LING3_NORM_MB_BLOCKS), LING3_NORM_MB_THREADS, 0, stream>>>(
-        a, b, w, y, rsum, n, eps, qs, ds, sc);
+        a, b, w, y, rsum, n, eps, qs, ds);
     LING3_HIP_CHECK(hipGetLastError());
     return true;
 }

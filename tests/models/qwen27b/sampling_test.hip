@@ -657,8 +657,8 @@ void TestFullVocabularyQuantiles() {
 }
 
 void TestBatchedArgmaxTiles() {
-  for (const std::size_t vocab : {4095U, 4096U, 4097U, 248323U}) {
-    constexpr std::size_t rows = 8;
+  for (const std::size_t vocab : {4095U, 4096U, 4097U, 248323U, 262144U}) {
+    constexpr std::size_t rows = 16;
     std::vector<float> logits(rows * vocab, -3e35F);
     for (std::size_t row = 0; row < rows; ++row) {
       auto values = std::span(logits).subspan(row * vocab, vocab);
@@ -710,7 +710,7 @@ void TestBatchedArgmaxTiles() {
              "upload tiled argmax fixtures");
     CheckHip(hipMemset(scratch, 0xA5, (scratch_count + 2) * sizeof(float)),
              "poison argmax scratch");
-    for (const std::size_t width : {1U, 2U, 4U, 6U, 8U}) {
+    for (const std::size_t width : {1U, 2U, 3U, 4U, 6U, 8U, 11U, 16U}) {
       superroc::hip::LaunchBatchedGPUArgmax(device_logits, tokens, width, vocab,
                                         {scratch + 1, scratch_count});
       std::vector<std::uint32_t> actual(width);
@@ -719,6 +719,28 @@ void TestBatchedArgmaxTiles() {
                "read tiled argmax");
       Expect(std::equal(actual.begin(), actual.end(), expected.begin()),
              "argmax tiles must preserve finite extrema and lowest-ID ties");
+    }
+    // The one-row form, also on rows that begin anywhere in a 16-byte run.
+    for (std::size_t row = 0; row < rows; ++row) {
+      for (const std::size_t count : {vocab, vocab - 1, std::size_t{1027}}) {
+        std::uint32_t want = superroc::hip::kInvalidSampleToken;
+        float maximum = -INFINITY;
+        for (std::size_t id = 0; id < count; ++id) {
+          const auto value = logits[row * vocab + id];
+          if (std::isfinite(value) && value > maximum) {
+            maximum = value;
+            want = static_cast<std::uint32_t>(id);
+          }
+        }
+        superroc::hip::LaunchGPUArgmax(device_logits + row * vocab, tokens,
+                                       count, {});
+        std::uint32_t got = 0;
+        CheckHip(
+            hipMemcpy(&got, tokens, sizeof(got), hipMemcpyDeviceToHost),
+            "read one-row argmax");
+        Expect(got == want,
+               "one-row argmax finds the lowest index of the largest value");
+      }
     }
     std::uint32_t first = 0, last = 0;
     CheckHip(hipMemcpy(&first, scratch, sizeof(first), hipMemcpyDeviceToHost),

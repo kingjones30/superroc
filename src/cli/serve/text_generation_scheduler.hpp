@@ -42,6 +42,10 @@ struct TextSchedulerPolicy {
   /// Internal bound after which a still-queued stream reports its start, so
   /// transports can keep the connection alive while it waits.
   std::chrono::milliseconds stream_start_delay{std::chrono::seconds(5)};
+  /// Internal cadence of a loop whose requests all wait for a copy. A finished
+  /// copy, an arrival and a cancellation end the wait at once; the timer is for
+  /// what nobody reports, such as a client that hung up.
+  std::chrono::milliseconds parked_poll_interval{1};
   std::size_t max_pending_requests{16};
   std::size_t max_pending_requests_per_client{4};
   std::size_t max_output_bytes_per_request{kDefaultMaxOutputBytes};
@@ -80,16 +84,20 @@ public:
     std::size_t cache_prefix_tokens{0};
     bool stop_at_eos{true};
     std::vector<std::string> stop_sequences;
-    /// Set when the output starts inside a reasoning span: the markers that
-    /// end it. Stop sequences are then matched in the answer only (see
-    /// StopSequenceFilter).
-    std::vector<std::string> stop_reasoning_ends;
+    /// Where the reply can hold a thought. Stop sequences are matched in the
+    /// answer only (see StopSequenceFilter).
+    ReplySpans reply_spans;
+    /// Ends the reply where the client wants it to end (see ChatRequest). Asked
+    /// on the scheduler thread, so that the retained state ends there too.
+    ChatRequest::ReplyEnd reply_end;
     bool return_progress{false};
     /// A warm-up, not a client request: it is left out of the request metrics
     /// and its state is dropped when it finishes. Nothing would restore a
     /// warm-up's checkpoint, and keeping it would make the first prompt after
     /// it move that checkpoint aside before it can start.
     bool warmup{false};
+    /// Fill Result::token_ms.
+    bool token_times{false};
   };
 
   class Request {

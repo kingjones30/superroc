@@ -655,6 +655,8 @@ bool ParseJsonText(std::string_view text, JsonValue* out,
 struct Segment {
   bool control{false};
   std::string text;
+  /// The image behind an [IMG] control; null for every other segment.
+  const ChatMessage::ImagePart* image{nullptr};
 };
 
 void AppendTextSegment(std::vector<Segment>* segments, std::string_view text) {
@@ -709,15 +711,19 @@ bool AppendContent(std::vector<Segment>* segments, const ChatMessage& message,
     }
     return false;
   }
-  std::vector<std::size_t> offsets;
-  offsets.reserve(message.images.size());
+  std::vector<const ChatMessage::ImagePart*> images;
+  images.reserve(message.images.size());
   for (const auto& image : message.images) {
-    offsets.push_back(std::min(image.offset, message.content.size()));
+    images.push_back(&image);
   }
-  std::stable_sort(offsets.begin(), offsets.end());
+  std::stable_sort(images.begin(), images.end(),
+                   [](const auto* left, const auto* right) {
+                     return left->offset < right->offset;
+                   });
   bool separator = *text_state;
   std::size_t position = 0;
-  for (const std::size_t offset : offsets) {
+  for (const ChatMessage::ImagePart* image : images) {
+    const std::size_t offset = std::min(image->offset, message.content.size());
     if (offset > position) {
       if (separator) {
         AppendTextSegment(segments, "\n\n");
@@ -730,6 +736,7 @@ bool AppendContent(std::vector<Segment>* segments, const ChatMessage& message,
     if (!AppendControlSegment(segments, "[IMG]", error_msg)) {
       return false;
     }
+    segments->back().image = image;
     separator = false;
     *text_state = false;
     position = offset;
@@ -835,6 +842,15 @@ bool BuildSegments(std::span<const ChatMessage> messages,
   std::vector<const ChatMessage::ToolCall*> calls;
   std::vector<const ChatMessage*> results;
   const std::size_t count = messages.size();
+  // Without --preserve-thinking only the turn in progress keeps its thoughts.
+  std::size_t thoughts_from = 0;
+  if (!options.chat.preserve_thinking) {
+    for (std::size_t index = 0; index < count; ++index) {
+      if (messages[index].role == ChatRole::kUser) {
+        thoughts_from = index;
+      }
+    }
+  }
   for (std::size_t index = 0; index < count; ++index) {
     const ChatMessage& message = messages[index];
     const std::string_view role = RoleKey(message.role);
@@ -908,11 +924,13 @@ bool BuildSegments(std::span<const ChatMessage> messages,
       continue;
     }
     if (message.role == ChatRole::kAssistant) {
-      if (!message.thought.empty() || options.empty_thought_block) {
+      const std::string_view thought =
+          index < thoughts_from ? std::string_view{} : message.thought;
+      if (!thought.empty() || options.empty_thought_block) {
         if (!AppendControlSegment(segments, "[THINK]", error_msg)) {
           return false;
         }
-        AppendTextSegment(segments, message.thought);
+        AppendTextSegment(segments, thought);
         if (!AppendControlSegment(segments, "[/THINK]", error_msg)) {
           return false;
         }
@@ -1006,19 +1024,7 @@ std::optional<TokenId> NemoChonkControlTokenId(std::string_view text) noexcept {
 }
 
 bool NemoChonkThinkingDisabled(const ReasoningOptions& reasoning) noexcept {
-  if (reasoning.enabled.has_value() && !*reasoning.enabled) {
-    return true;
-  }
-  // A seat launched with --reasoning-effort low expresses its off with the
-  // family's only quiet level: the template has no off value, so a request
-  // that asks for neither thinking nor an effort inherits low and must answer
-  // directly. An explicitly named effort, low included, is an ask, and so is a
-  // reasoning budget, which only has a meaning with thinking on.
-  if (reasoning.budget_tokens.has_value()) {
-    return false;
-  }
-  return !reasoning.request_think_or_effort &&
-         reasoning.effort == ReasoningEffort::kLow;
+  return !reasoning.enabled.value_or(true);
 }
 
 std::span<const TokenId> NemoChonkEmptyThinkPrefill() noexcept {
@@ -1045,6 +1051,8 @@ NemoChonkChatOptions ResolveNemoChonkChatOptions(
     const ReasoningOptions& reasoning, bool add_generation_prompt) noexcept {
   NemoChonkChatOptions options;
   options.chat.add_generation_prompt = add_generation_prompt;
+  options.chat.preserve_thinking =
+      reasoning.preserve_thinking.value_or(options.chat.preserve_thinking);
   // The template has one effort switch and no off value: a request that
   // disables thinking takes its smallest effort ("low"). Otherwise the
   // provider-neutral level maps minimal/low -> low, medium/high -> high,
@@ -1077,6 +1085,10 @@ NemoChonkChatOptions ResolveNemoChonkChatOptions(
   return options;
 }
 
+std::vector<std::string> NemoChonkReasoningEffortLevels() {
+  return {"low", "high", "max"};
+}
+
 std::optional<std::string> NemoChonkRender(
     std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
     const NemoChonkChatOptions& options, std::string* error_msg) {
@@ -1099,7 +1111,10 @@ std::optional<std::string> NemoChonkRender(
 std::optional<std::vector<TokenId>> NemoChonkRenderAndTokenize(
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,
     std::span<const ChatTool> tools, const NemoChonkChatOptions& options,
-    std::string* error_msg) {
+    std::string* error_msg, std::vector<NemoChonkImageMarker>* images) {
+  if (images != nullptr) {
+    images->clear();
+  }
   std::vector<Segment> segments;
   if (!BuildSegments(messages, tools, options, &segments, error_msg)) {
     return std::nullopt;
@@ -1117,6 +1132,9 @@ std::optional<std::vector<TokenId>> NemoChonkRenderAndTokenize(
           *error_msg = "unknown control string " + segment.text;
         }
         return std::nullopt;
+      }
+      if (images != nullptr && segment.image != nullptr) {
+        images->push_back({tokens.size(), segment.image});
       }
       tokens.push_back(*id);
       continue;

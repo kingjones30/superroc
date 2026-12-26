@@ -8,10 +8,15 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
@@ -779,8 +784,8 @@ void TestBatchedSSMConvEquivalence() {
   float max_diff = 0.0F;
   for (std::size_t i = 0; i < res_seq.size(); ++i) {
     const float d = std::abs(res_seq[i] - res_batch[i]);
-    if (d > max_diff)
-      max_diff = d;
+    if (OrInf(d) > max_diff)
+      max_diff = OrInf(d);
   }
   std::cout << "DeltaNet Seq vs Batch max diff: " << max_diff << "\n";
   if (max_diff >= 1e-4F) {
@@ -794,8 +799,8 @@ void TestBatchedSSMConvEquivalence() {
       std::cerr << "BF16 DeltaNet decode produced non-finite output\n";
       std::abort();
     }
-    bf16_output_max_diff =
-        std::max(bf16_output_max_diff, std::abs(res_seq[i] - res_bf16[i]));
+    bf16_output_max_diff = std::max(bf16_output_max_diff,
+                                    OrInf(std::abs(res_seq[i] - res_bf16[i])));
   }
 
   std::vector<float> delta_fp32(delta_size);
@@ -813,7 +818,7 @@ void TestBatchedSSMConvEquivalence() {
       std::abort();
     }
     bf16_state_max_diff =
-        std::max(bf16_state_max_diff, std::abs(delta_fp32[i] - value));
+        std::max(bf16_state_max_diff, OrInf(std::abs(delta_fp32[i] - value)));
   }
   std::cout << "DeltaNet BF16 decode max output diff: " << bf16_output_max_diff
             << " state diff: " << bf16_state_max_diff << "\n";
@@ -1083,8 +1088,9 @@ void TestBatchedSSMRowSplitRecurrenceEquivalence(std::size_t batch) {
         ++non_finite;
         continue;
       }
-      max_abs = std::fmax(max_abs, std::fabs(static_cast<double>(got[i]) -
-                                             static_cast<double>(want[i])));
+      max_abs =
+          std::fmax(max_abs, OrInf(std::fabs(static_cast<double>(got[i]) -
+                                             static_cast<double>(want[i]))));
       magnitude = std::fmax(magnitude, std::fabs(static_cast<double>(want[i])));
     }
     const double rel = (magnitude > 0.0) ? (max_abs / magnitude) : max_abs;
@@ -1113,8 +1119,9 @@ void TestBatchedSSMRowSplitRecurrenceEquivalence(std::size_t batch) {
         ++non_finite;
         continue;
       }
-      max_abs = std::fmax(max_abs, std::fabs(static_cast<double>(got[i]) -
-                                             static_cast<double>(want[i])));
+      max_abs =
+          std::fmax(max_abs, OrInf(std::fabs(static_cast<double>(got[i]) -
+                                             static_cast<double>(want[i]))));
       magnitude = std::fmax(magnitude, std::fabs(static_cast<double>(want[i])));
     }
     const double relative = magnitude > 0.0 ? max_abs / magnitude : max_abs;
@@ -1377,6 +1384,67 @@ void TestBatchedRecurrenceDivergingState(std::size_t batch) {
     compare("diverging row-split recurrence changed the state");
     expect(same_bytes(row_split_output, output.CopyToHost()),
            "diverging row-split recurrence changed the output");
+
+    // Rows saved inside the pass: each holds the bytes of a pass that ended
+    // there, and the pass itself does not change. A BF16 state is rounded at
+    // every saved row, so only its first one compares.
+    std::vector<std::size_t> cuts;
+    for (const std::size_t rows : {std::size_t{1}, batch / 2, batch - 1})
+      if (rows != 0 && rows < batch && (cuts.empty() || rows > cuts.back()))
+        cuts.push_back(rows);
+    if (storage == Storage::kBf16 && cuts.size() > 1)
+      cuts.resize(1);
+    if (cuts.empty())
+      continue;
+    std::vector<std::unique_ptr<DeviceBuffer<float>>> conv_rows;
+    std::vector<std::unique_ptr<DeviceBuffer<std::uint8_t>>> delta_rows;
+    std::vector<superroc::hip::SsmPassCheckpoint> rows;
+    for (const std::size_t cut : cuts) {
+      conv_rows.push_back(
+          std::make_unique<DeviceBuffer<float>>(history.size()));
+      delta_rows.push_back(
+          std::make_unique<DeviceBuffer<std::uint8_t>>(delta_seed.size()));
+      rows.push_back({static_cast<std::uint32_t>(cut), conv_rows.back()->data(),
+                      delta_rows.back()->data()});
+    }
+    const auto run_rows =
+        [&](QwenRecurrentStateIo state, std::size_t count,
+            std::span<const superroc::hip::SsmPassCheckpoint> saved) {
+          superroc::hip::LaunchBatchedSSMConvRecurrenceRowSplit(
+              qkv.data(), weights.data(), state, conv_output.data(),
+              alpha.data(), beta.data(), decay.data(), dt.data(), norm.data(),
+              gate.data(), output.data(), nullptr, kq_scales.data(),
+              alpha_beta.data(), 0, count, qkv_dim, num_key_heads, num_heads,
+              key_dim, val_dim, nullptr, storage, nullptr, saved);
+        };
+    for (const bool pinned : {false, true}) {
+      reseed();
+      run_rows(in_place, batch, {});
+      HIP_CHECK(hipDeviceSynchronize());
+      const auto whole_state = delta_in_place.CopyToHost();
+      const auto whole_conv = conv_in_place.CopyToHost();
+      reseed();
+      run_rows(pinned ? diverging : in_place, batch, rows);
+      HIP_CHECK(hipDeviceSynchronize());
+      expect(same_bytes(whole_conv, pinned ? conv_out.CopyToHost()
+                                           : conv_in_place.CopyToHost()),
+             "a saved row changed the convolution state of the pass");
+      if (storage == Storage::kFp32)
+        expect(same_bytes(whole_state, pinned ? delta_out.CopyToHost()
+                                              : delta_in_place.CopyToHost()) &&
+                   same_bytes(row_split_output, output.CopyToHost()),
+               "a saved row changed the pass");
+      for (std::size_t i = 0; i < cuts.size(); ++i) {
+        reseed();
+        run_rows(in_place, cuts[i], {});
+        HIP_CHECK(hipDeviceSynchronize());
+        expect(same_bytes(conv_in_place.CopyToHost(),
+                          conv_rows[i]->CopyToHost()) &&
+                   same_bytes(delta_in_place.CopyToHost(),
+                              delta_rows[i]->CopyToHost()),
+               "a saved row differs from a pass that ends there");
+      }
+    }
   }
 }
 

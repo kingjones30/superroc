@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -21,15 +22,22 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "src/cli/serve/component_text_cache.hpp"
 #include "src/cli/serve/continuation_disk_store.hpp"
+#include "src/cli/serve/gemma4_snapshot_size.hpp"
+#include "src/cli/serve/longer_prefix_price.hpp"
+#include "src/cli/serve/reasoning_tags.hpp"
 #include "src/core/json.hpp"
+#include "src/models/flint/flint_chat.hpp"
+#include "src/models/ling3/snapshot_size.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
+#include "src/models/raon1/snapshot_size.hpp"
 #include "tests/cache/fake_adapter.hpp"
 
 using superroc::tokenization::kImEnd;
@@ -43,6 +51,7 @@ namespace ct = superroc::cache::testing;
 using superroc::server::ChatRequest;
 using superroc::server::ComponentCacheResources;
 using superroc::server::ComponentCaptureBuffer;
+using superroc::server::PromptPassRows;
 using superroc::server::TextDecodeSelection;
 using superroc::server::TextExecutionPlan;
 using superroc::server::TextExecutionPlanKind;
@@ -146,6 +155,10 @@ const FakeState& RequireFakeState(const TextRunnerState& state) {
 
 class FakeRunner : public TextModelRunner {
 public:
+  ReasoningTags ReasoningBudgetTags() const override {
+    return {"<think>", "</think>", {"</think>"}};
+  }
+
   FakeRunner(std::shared_ptr<FakeStats> stats, std::size_t measured_bytes = 64,
              std::size_t state_capacity_bytes = 256,
              std::size_t retained_snapshot_capacity_bytes = 256)
@@ -204,6 +217,10 @@ public:
       tokens.push_back(static_cast<unsigned char>(value));
     }
     return tokens;
+  }
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
+      std::string_view text) const override {
+    return FakeRunner::Tokenize(text);
   }
 
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
@@ -395,9 +412,66 @@ void TestPromptCountingValidatesCapabilitiesBeforeInference() {
     Expect(rejected,
            "text-only counting rejects images instead of dropping them");
   }
+  // A family that prepares its prompts itself: its text is counted as it is
+  // rendered, and its pictures as they are prepared.
+  class PicturePrompts final : public FakeRunner {
+  public:
+    using FakeRunner::FakeRunner;
+    [[nodiscard]] std::optional<superroc::server::TextPreparedPrompt>
+    PreparePrompt(const ChatRequest& request) const override {
+      ++prepared;
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens)
+        return std::nullopt;
+      for (const auto& message : request.messages)
+        tokens->insert(tokens->end(), 4 * message.images.size(), 7);
+      return superroc::server::TextPreparedPrompt{std::move(*tokens), {}, 0};
+    }
+    mutable int prepared{0};
+  };
+  const PicturePrompts pictures(stats);
+  auto& input = request.messages.front();
+  input.content = "What is this?";
+  Expect(pictures.CountPromptTokens(request) == input.content.size() + 4,
+         "the tokens of a picture count");
+  input.images.clear();
+  Expect(pictures.CountPromptTokens(request) == input.content.size() &&
+             pictures.prepared == 1,
+         "text is counted without preparing a prompt");
   Expect(stats->states_created == 0 && stats->prefill_spans.empty() &&
              stats->advanced_tokens.empty(),
          "counting never creates execution state or runs inference");
+}
+
+void TestThinkingSwitchIsReadFromThePrompt() {
+  class Runner final : public FakeRunner {
+  public:
+    explicit Runner(bool prompt, bool budget)
+        : FakeRunner(std::make_shared<FakeStats>()),
+          prompt_(prompt),
+          budget_(budget) {}
+    [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+        const ChatRequest& request) const override {
+      auto tokens = FakeRunner::RenderAndTokenize(request);
+      if (prompt_ && request.reasoning.enabled == false)
+        tokens->push_back(1);
+      return tokens;
+    }
+    [[nodiscard]] bool ThinkingOffNeedsBudget(
+        const ChatRequest& request) const override {
+      return budget_ && request.reasoning.enabled == false;
+    }
+
+  private:
+    bool prompt_;
+    bool budget_;
+  };
+  Expect(!Runner(false, false).HasThinkingSwitch(),
+         "a template that says the same for both has no switch");
+  Expect(Runner(true, false).HasThinkingSwitch(),
+         "a template that closes the thought has a switch");
+  Expect(Runner(false, true).HasThinkingSwitch(),
+         "a thought the engine keeps closed is a switch");
 }
 
 void TestBoundedPrefillDecodeAndPrefixReuse() {
@@ -601,14 +675,22 @@ public:
   mutable std::vector<bool> armed_during_prefill;
 };
 
-class InPassRunner final : public SnapshotRunner {
+template<typename Base>
+class InPassRunnerOver final : public Base {
 public:
-  using SnapshotRunner::SnapshotRunner;
+  using Base::Base;
+  bool to_disk{false};
   bool fail_after_prefill{false};
+  /// No memory for the copy: the pass runs, and hands none over.
+  bool copy_fails{false};
+  std::size_t widest{64};
+  std::size_t min_rows{0};
   mutable std::size_t through_calls{0};
   TextRunnerDescriptor Descriptor() const override {
-    auto descriptor = SnapshotRunner::Descriptor();
+    auto descriptor = Base::Descriptor();
     descriptor.capabilities.in_pass_checkpoint = true;
+    descriptor.capabilities.in_pass_checkpoint_disk = to_disk;
+    descriptor.capabilities.prompt_min_pass_rows = min_rows;
     return descriptor;
   }
   std::optional<std::size_t> PrefillCheckpointBytes(
@@ -616,7 +698,7 @@ public:
       std::size_t offset, std::size_t budget,
       std::size_t boundary) const override {
     if (boundary <= offset ||
-        boundary >= std::min(prompt.size(), offset + budget))
+        boundary >= std::min(prompt.size(), offset + std::min(budget, widest)))
       return std::nullopt;
     return sizeof(FakeSnapshot);
   }
@@ -627,8 +709,8 @@ public:
       const std::function<std::unique_ptr<TextRunnerSnapshot>()>&)
       const override {
     ++through_calls;
-    if (checkpoint != nullptr) {
-      ++stats_->snapshot_captures;
+    if (checkpoint != nullptr && !copy_fails) {
+      ++this->stats_->snapshot_captures;
       *checkpoint = std::make_unique<FakeSnapshot>(boundary, 0, 90);
     }
     auto step = FakeRunner::Prefill(state, prompt, offset, budget);
@@ -642,6 +724,7 @@ public:
     return step;
   }
 };
+using InPassRunner = InPassRunnerOver<SnapshotRunner>;
 
 void TestInPassStableCheckpoint() {
   auto stats = std::make_shared<FakeStats>();
@@ -710,7 +793,15 @@ struct ComponentFakeState final : TextRunnerState {
 /// leases captured ascending by boundary.
 class ComponentInPassRunner final : public TextModelRunner {
 public:
+  ReasoningTags ReasoningBudgetTags() const override {
+    return {"<think>", "</think>", {"</think>"}};
+  }
+
   mutable ct::FakeAdapter* adapter{};
+  bool no_backing = false;
+  mutable std::size_t backing_requests = 0;
+  mutable std::size_t last_backing_budget = 0;
+  std::size_t component_ceiling = 64ULL << 20;
   bool refuse_pair{false};
   bool refuse_boundary{false};
   bool in_pass_grid{false};
@@ -718,6 +809,8 @@ public:
   std::size_t grid_alignment{128};
   std::size_t grid_limit{4};
   std::size_t pass_rows{16384};
+  /// Keep a copy inside a pass only when that pass ends the prompt.
+  bool reach_prompt_end{false};
   /// Two-row blocks in the fake's pool: 4096 rows unless a test needs more.
   std::size_t row_blocks{2048};
   mutable std::size_t prefill_calls{0};
@@ -728,6 +821,7 @@ public:
   };
   mutable std::vector<GridPass> grid_passes;
   std::size_t canonical_min_pass_rows{0};
+  std::size_t prompt_min_pass_rows{0};
   bool partial_retention{false};
   mutable std::size_t pair_byte_queries{0};
   mutable std::size_t pair_through_calls{0};
@@ -741,20 +835,20 @@ public:
     throw std::logic_error("legacy state must never be constructed");
   }
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
-    return {
-        .model_id = "component-in-pass-fake",
-        .state_abi = "component-in-pass-fake-v1",
-        .max_context = 16384,
-        .capabilities = {.incremental_prefill = true,
-                         .snapshot = true,
-                         .fork = true,
-                         .final_token_advance_required = false,
-                         .prefix_reuse = true,
-                         .in_pass_checkpoint = true,
-                         .in_pass_grid = in_pass_grid,
-                         .partial_prefill_retention = partial_retention,
-                         .canonical_min_pass_rows = canonical_min_pass_rows},
-        .persistence = std::nullopt};
+    return {.model_id = "component-in-pass-fake",
+            .state_abi = "component-in-pass-fake-v1",
+            .max_context = 16384,
+            .capabilities = {.incremental_prefill = true,
+                             .snapshot = true,
+                             .fork = true,
+                             .final_token_advance_required = false,
+                             .prefix_reuse = true,
+                             .in_pass_checkpoint = true,
+                             .in_pass_grid = in_pass_grid,
+                             .partial_prefill_retention = partial_retention,
+                             .canonical_min_pass_rows = canonical_min_pass_rows,
+                             .prompt_min_pass_rows = prompt_min_pass_rows},
+            .persistence = std::nullopt};
   }
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
     return {.resident_weights_bytes = std::nullopt,
@@ -762,7 +856,7 @@ public:
             .per_request_state_bytes = 256,
             .temporary_scratch_bytes = 0,
             .retained_snapshot_capacity_bytes = 16ULL << 20,
-            .retained_snapshot_ceiling_bytes = 64ULL << 20,
+            .retained_snapshot_ceiling_bytes = component_ceiling,
             .requires_device_runtime_lock = false};
   }
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
@@ -771,6 +865,10 @@ public:
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view) const override {
     return {1};
+  }
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
+      std::string_view text) const override {
+    return Tokenize(text);
   }
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest&) const override {
@@ -812,6 +910,16 @@ public:
       return std::make_unique<ct::FakeStream>(true);
     };
     resources->transfer_batch_size = 4;
+    if (no_backing) {
+      resources->commit_backing = [this](std::size_t bytes) {
+        ++backing_requests;
+        last_backing_budget = bytes;
+        throw superroc::server::ComponentBackingTooSmall();
+      };
+      resources->prepare_prefill = [](std::size_t) {
+        throw std::logic_error("unexpected prepare without backing");
+      };
+    }
     // Next fit: a scan from the first block makes a large pool quadratic.
     auto cursor = std::make_shared<std::size_t>(0);
     resources->allocate = [blocks, data,
@@ -875,7 +983,8 @@ public:
                           std::size_t budget) const override {
     auto& s = dynamic_cast<ComponentFakeState&>(state);
     ++prefill_calls;
-    const auto count = std::min({budget, prompt.size() - offset, pass_rows});
+    const auto count = PromptPassRows(prompt.size() - offset, budget, pass_rows,
+                                      prompt_min_pass_rows);
     s.adapter.Append(s.slot, prompt.subspan(offset, count),
                      prompt.subspan(offset, count));
     return {count, offset + count == prompt.size()};
@@ -926,8 +1035,10 @@ public:
       const TextRunnerState&, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t budget,
       std::size_t boundary) const override {
-    const auto end = offset + std::min(budget, prompt.size() - offset);
-    return boundary > offset && boundary < end && end - boundary <= 8
+    const auto end =
+        offset + std::min({budget, prompt.size() - offset, pass_rows});
+    return boundary > offset && boundary < end && end - boundary <= 8 &&
+                   (!reach_prompt_end || end == prompt.size())
                ? std::optional<std::size_t>(1)
                : std::nullopt;
   }
@@ -938,7 +1049,7 @@ public:
       const std::function<std::unique_ptr<TextRunnerSnapshot>()>& capture)
       const override {
     auto& s = dynamic_cast<ComponentFakeState&>(state);
-    const auto count = std::min(budget, prompt.size() - offset);
+    const auto count = std::min({budget, prompt.size() - offset, pass_rows});
     const auto head = prompt.subspan(offset, boundary - offset);
     s.adapter.Append(s.slot, head, head);
     try {
@@ -1082,6 +1193,52 @@ void TestColdCopiesWithFixedCuts() {
   auto next = pool.Acquire({4, 5, 6, 9}, {}, {}, {}, true, 3);
   Expect(next.cached_prompt_tokens() == 3, "stable fallback unavailable");
   next.Invalidate();
+}
+
+void TestComponentBudgetPressure() {
+  auto runner = std::make_shared<ComponentInPassRunner>();
+  runner->component_ceiling = 0;
+  bool refused = false;
+  try {
+    TextRunnerPool pool(runner, 1);
+  } catch (const std::runtime_error& e) {
+    refused = std::string_view(e.what()).find("initial RAM budget 0 bytes") !=
+              std::string_view::npos;
+  }
+  Expect(refused, "zero component ceiling must fail with a useful error");
+  runner->component_ceiling = 4ULL << 20;
+  runner->no_backing = true;
+  bool explicit_refused = false;
+  try {
+    TextRunnerPool fixed(runner, 1, std::nullopt,
+                         {.capacity_bytes = 4ULL << 20});
+  } catch (const superroc::server::ComponentBackingTooSmall&) {
+    explicit_refused = true;
+  }
+  Expect(explicit_refused, "must preserve explicit backing requirement");
+  // The post-slot claim already reflects session allocations. Tighten it
+  // once for the pool, without charging each slot against it a second time.
+  runner = std::make_shared<ComponentInPassRunner>();
+  runner->component_ceiling = 4ULL << 20;
+  runner->no_backing = true;
+  TextRunnerPool pool(runner, 8);
+  Expect(pool.capacity() == 8 && runner->backing_requests == 1 &&
+             runner->last_backing_budget == runner->component_ceiling,
+         "the shared snapshot allowance must be applied once per pool");
+  for (int round = 0; round < 2; ++round) {
+    std::vector<TextRunnerPool::Request> requests;
+    for (int i = 1; i <= 8; ++i) {
+      requests.push_back(pool.Acquire(std::vector<TextRunnerToken>(1024, i), {},
+                                      {}, {}, true, 1016));
+    }
+    for (auto& cold : requests) {
+      Expect(!cold.cached_prompt_tokens(), "unexpected reuse without backing");
+      while (!cold.prefill_complete())
+        (void)cold.Prefill(2048);
+      const auto metrics = cold.Commit();
+      Expect(!metrics.snapshot_bytes, "snapshot published without backing");
+    }
+  }
 }
 
 void TestIndependentColdText() {
@@ -1767,6 +1924,309 @@ void TestCancellationRetainsOnlyCompletedWork() {
   continuation.Invalidate();
 }
 
+// A runner that says so saves the copy taken inside the pass to disk as well,
+// with or without room for it in memory. The others are cut at the boundary.
+void TestInPassCheckpointReachesTheDisk() {
+  using Runner = InPassRunnerOver<PersistentSnapshotRunner>;
+  for (const bool to_disk : {true, false}) {
+    for (const bool room : {true, false}) {
+      const std::string what = std::string(to_disk ? "in-pass" : "cut") +
+                               (room ? ", kept in memory" : ", disk only");
+      TemporaryDirectory directory;
+      const TextRunnerDiskCacheOptions disk_cache{
+          .directory = directory.path(),
+          .capacity_bytes = 4096,
+          .staging_capacity_bytes = 4096,
+      };
+      auto stats = std::make_shared<FakeStats>();
+      {
+        auto runner = std::make_shared<Runner>(
+            stats, "artifact-A", room ? 256 : sizeof(FakeSnapshot) - 1);
+        runner->to_disk = to_disk;
+        TextRunnerPool pool(runner, 1, disk_cache);
+        auto request = pool.Acquire({1, 2, 3, 40, 41}, {}, {}, {}, true, 3);
+        while (!request.prefill_complete())
+          (void)request.Prefill(64);
+        const auto commit = request.Commit();
+        Expect(
+            commit.disk_queued_bytes > 0 && (commit.snapshot_bytes > 0) == room,
+            what + ": the copy goes where there is room");
+        Expect(
+            stats->prefill_spans == (to_disk ? std::vector<std::size_t>{5}
+                                             : std::vector<std::size_t>{3, 2}),
+            what + ": only a cut ends the pass");
+      }
+      auto reader = std::make_shared<Runner>(stats, "artifact-A");
+      TextRunnerPool restarted(reader, 1, disk_cache);
+      auto next =
+          restarted.Acquire({1, 2, 3, 50, 51, 7, 40}, {}, {}, {}, true, 6);
+      Expect(next.cache_disk_hit() && next.cached_prompt_tokens() == 3,
+             what + ": the next turn finds the boundary on disk");
+      next.Invalidate();
+    }
+  }
+}
+
+// A copy that fails inside the pass costs the conversation its saved start,
+// not the reply: the pass ends with the first token, and the room reserved for
+// the copy is free for the next one, in the cache and for the disk.
+void TestAFailedInPassCopyKeepsTheReply() {
+  for (const bool room : {true, false}) {
+    TemporaryDirectory directory;
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<InPassRunnerOver<PersistentSnapshotRunner>>(
+        stats, "artifact-A", room ? 256 : sizeof(FakeSnapshot) - 1);
+    runner->to_disk = true;
+    runner->copy_fails = true;
+    TextRunnerPool pool(runner, 1,
+                        TextRunnerDiskCacheOptions{
+                            .directory = directory.path(),
+                            .capacity_bytes = 4096,
+                            // One file of about 250 bytes at a time.
+                            .staging_capacity_bytes = 300,
+                            .min_checkpoint_step_tokens = 0,
+                        });
+    auto request = pool.Acquire({1, 2, 3, 40, 41}, {}, {}, {}, true, 3);
+    const auto step = request.Prefill(64);
+    Expect(step.consumed_tokens == 5 && step.decode_ready &&
+               stats->snapshot_captures == 0,
+           "the pass ends the prompt without the copy");
+    request.CapturePromptSnapshot();
+    const auto commit = request.Commit();
+    Expect(stats->snapshot_captures == 1 && commit.disk_queued_bytes > 0,
+           "the copy at the prompt end finds the room the failed one had");
+  }
+}
+
+// A runner without component cache that holds every row of a finished pass.
+template<typename Base>
+class StandingRunner final : public Base {
+public:
+  using Base::Base;
+  bool stands{true};
+  /// Rows a pass may hold, and how many saved rows it can stop at.
+  std::size_t pass_rows{512};
+  std::size_t view_limit{64};
+  /// Rows by which the first pass ends before what was claimed for it.
+  std::size_t first_pass_short{0};
+  /// The first pass has no room to keep rows: it ends at the first of them.
+  bool first_pass_without_room{false};
+  bool fixed_cuts{false};
+  mutable std::vector<std::vector<std::size_t>> views;
+
+  [[nodiscard]] std::size_t PromptCheckpointInterval() const override {
+    return 100;
+  }
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    auto descriptor = Base::Descriptor();
+    descriptor.max_context = 1024;
+    descriptor.capabilities.in_pass_grid = stands;
+    descriptor.capabilities.deterministic_prefill_cuts = fixed_cuts;
+    return descriptor;
+  }
+  [[nodiscard]] TextPrefillStep Prefill(TextRunnerState& state,
+                                        std::span<const TextRunnerToken> prompt,
+                                        std::size_t offset,
+                                        std::size_t budget) const override {
+    return Base::Prefill(state, prompt, offset, std::min(budget, pass_rows));
+  }
+  [[nodiscard]] TextModelRunner::PrefillGridClaim PrefillCheckpointGrid(
+      const TextRunnerState&, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget,
+      std::span<const std::size_t> points) const override {
+    TextModelRunner::PrefillGridClaim claim{
+        .rows = std::min({budget, pass_rows, prompt.size() - offset})};
+    while (claim.views < std::min(points.size(), view_limit) &&
+           points[claim.views] < offset + claim.rows)
+      ++claim.views;
+    return claim;
+  }
+  [[nodiscard]] TextPrefillStep PrefillThroughGrid(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget, std::span<const std::size_t> grid,
+      std::size_t boundary_first, std::size_t boundary,
+      const std::function<void(std::size_t)>& capture) const override {
+    Expect(boundary_first == 0 && boundary == 0,
+           "every saved row comes in the grid");
+    if (offset == 0 && first_pass_without_room)
+      return Prefill(state, prompt, offset, grid.front() - offset);
+    if (offset == 0)
+      budget = std::min(budget, pass_rows) - first_pass_short;
+    const auto step = Prefill(state, prompt, offset, budget);
+    auto& fake = RequireFakeState(state);
+    const auto end = std::exchange(fake.position, 0);
+    const auto frontier = std::exchange(fake.frontier, 90);
+    while (!grid.empty() && grid.back() >= end)
+      grid = grid.first(grid.size() - 1);
+    for (const std::size_t row : grid) {
+      fake.position = row;
+      capture(row);
+    }
+    fake.position = end;
+    fake.frontier = frontier;
+    views.emplace_back(grid.begin(), grid.end());
+    return step;
+  }
+};
+
+// The rows a prompt is saved at cost no pass of their own when the runner can
+// go back to a row of a finished pass, and every saved row serves the same
+// later prompts as one the prompt was cut at.
+void TestSavedRowsKeepThePassWhole() {
+  constexpr std::size_t kSize = 700, kStable = 690;
+  const auto prompt_edited_at = [&](std::size_t edit) {
+    std::vector<TextRunnerToken> prompt(kSize);
+    for (std::size_t i = 0; i < kSize; ++i)
+      prompt[i] = static_cast<TextRunnerToken>(1 + i % 50 + (i >= edit));
+    return prompt;
+  };
+  using Views = std::vector<std::vector<std::size_t>>;
+  using Spans = std::vector<std::size_t>;
+  std::vector<Spans> reuse;
+  for (const bool stands : {false, true}) {
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<StandingRunner<SnapshotRunner>>(
+        stats, 64, 256, 64 * sizeof(FakeSnapshot));
+    runner->stands = stands;
+    TextRunnerPool pool(runner, 1);
+    auto request =
+        pool.Acquire(prompt_edited_at(kSize), {}, {}, {}, true, kStable);
+    while (!request.prefill_complete())
+      (void)request.Prefill(kSize);
+    request.Commit();
+    if (stands) {
+      Expect(stats->prefill_spans == Spans{512, 188},
+             "only the pass limit cuts a prompt");
+      Expect(runner->views == Views{{100, 300, 400}, {kStable}},
+             "every planned row is saved behind the pass that holds it");
+    } else {
+      Expect(stats->prefill_spans == Spans{100, 200, 100, 290, 10} &&
+                 runner->views.empty(),
+             "a runner without the capability is cut at every planned row");
+    }
+    auto& rows = reuse.emplace_back();
+    for (const std::size_t edit : {50U, 100U, 299U, 300U, 450U, 690U, 695U}) {
+      auto next =
+          pool.Acquire(prompt_edited_at(edit), {}, {}, {}, true, kStable);
+      rows.push_back(next.cached_prompt_tokens());
+      next.Invalidate();
+    }
+  }
+  Expect(reuse[0] == reuse[1] &&
+             reuse[1] == Spans{0, 100, 100, 300, 400, kStable, kStable},
+         "a row saved behind its pass serves what a cut one serves");
+
+  {
+    // Rows the runner cannot go back to stay cuts, also behind one it can.
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<StandingRunner<SnapshotRunner>>(
+        stats, 64, 256, 64 * sizeof(FakeSnapshot));
+    runner->view_limit = 1;
+    TextRunnerPool pool(runner, 1);
+    auto request =
+        pool.Acquire(prompt_edited_at(kSize), {}, {}, {}, true, kStable);
+    while (!request.prefill_complete())
+      (void)request.Prefill(kSize);
+    Expect(stats->prefill_spans == Spans{300, 390, 10} &&
+               runner->views == Views{{100}, {400}},
+           "a refused row ends the pass before it");
+    request.Commit();
+  }
+  {
+    // A row the pass does not reach after all is saved behind the next one.
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<StandingRunner<SnapshotRunner>>(
+        stats, 64, 256, 64 * sizeof(FakeSnapshot));
+    runner->first_pass_short = 150;
+    TextRunnerPool pool(runner, 1);
+    auto request =
+        pool.Acquire(prompt_edited_at(kSize), {}, {}, {}, true, kStable);
+    while (!request.prefill_complete())
+      (void)request.Prefill(kSize);
+    Expect(stats->prefill_spans == Spans{362, 338} &&
+               runner->views == Views{{100, 300}, {400, kStable}},
+           "a row past the end of its pass stays planned");
+    request.Commit();
+  }
+  {
+    // Without room for the rows the pass ends at the first one. That row is
+    // saved as a cut, the others behind the next pass: none is lost.
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<StandingRunner<SnapshotRunner>>(
+        stats, 64, 256, 64 * sizeof(FakeSnapshot));
+    runner->first_pass_without_room = true;
+    TextRunnerPool pool(runner, 1);
+    auto request =
+        pool.Acquire(prompt_edited_at(kSize), {}, {}, {}, true, kStable);
+    while (!request.prefill_complete())
+      (void)request.Prefill(kSize);
+    Expect(stats->prefill_spans == Spans{100, 512, 88} &&
+               runner->views == Views{{300, 400}, {kStable}},
+           "a pass without room for its rows ends at the first");
+    request.Commit();
+    Spans rows;
+    for (const std::size_t edit : {299U, 300U, 450U, 690U}) {
+      auto next =
+          pool.Acquire(prompt_edited_at(edit), {}, {}, {}, true, kStable);
+      rows.push_back(next.cached_prompt_tokens());
+      next.Invalidate();
+    }
+    Expect(rows == Spans{100, 300, 400, kStable},
+           "every planned row is saved although the first pass had no room");
+  }
+  // A runner whose replies depend on its cuts keeps them when the server has
+  // several sessions, and reads a prompt whole when it has one.
+  for (const std::size_t sessions : {1U, 2U}) {
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<StandingRunner<SnapshotRunner>>(
+        stats, 64, 256, 64 * sizeof(FakeSnapshot));
+    runner->fixed_cuts = true;
+    TextRunnerPool pool(runner, sessions);
+    auto request =
+        pool.Acquire(prompt_edited_at(kSize), {}, {}, {}, true, kStable);
+    while (!request.prefill_complete())
+      (void)request.Prefill(kSize);
+    request.Commit();
+    if (sessions == 1) {
+      Expect(stats->prefill_spans == Spans{512, 188},
+             "one session: only the pass limit cuts a prompt");
+    } else {
+      Expect(stats->prefill_spans == Spans{100, 200, 100, 290, 10} &&
+                 runner->views.empty(),
+             "several sessions: fixed cuts stay where they are");
+    }
+  }
+  {
+    // With a disk store: a turn after a restart starts at the stable row.
+    TemporaryDirectory directory;
+    const TextRunnerDiskCacheOptions disk_cache{
+        .directory = directory.path(),
+        .capacity_bytes = 1U << 20,
+        .staging_capacity_bytes = 1U << 20,
+    };
+    auto stats = std::make_shared<FakeStats>();
+    using Runner = StandingRunner<PersistentSnapshotRunner>;
+    {
+      TextRunnerPool pool(std::make_shared<Runner>(stats, "artifact-A"), 1,
+                          disk_cache);
+      auto request =
+          pool.Acquire(prompt_edited_at(kSize), {}, {}, {}, true, kStable);
+      while (!request.prefill_complete())
+        (void)request.Prefill(kSize);
+      Expect(request.Commit().disk_queued_bytes > 0 &&
+                 stats->prefill_spans == Spans{512, 188},
+             "the disk store does not cut the prompt either");
+    }
+    TextRunnerPool restarted(std::make_shared<Runner>(stats, "artifact-A"), 1,
+                             disk_cache);
+    auto next =
+        restarted.Acquire(prompt_edited_at(695), {}, {}, {}, true, kStable);
+    Expect(next.cache_disk_hit() && next.cached_prompt_tokens() == kStable,
+           "the next turn finds the stable row on disk");
+    next.Invalidate();
+  }
+}
+
 void TestPersistentSnapshotRestoresAcrossPools() {
   TemporaryDirectory directory;
   const TextRunnerDiskCacheOptions disk_cache{
@@ -1820,6 +2280,173 @@ void TestPersistentSnapshotRestoresAcrossPools() {
   Expect(!miss.cache_hit() && !miss.cache_disk_hit(),
          "changed compatibility identity is a cold miss");
   miss.Invalidate();
+}
+
+/// The choice between a copy in memory and a longer one on disk.
+void TestLongerPrefixPrice() {
+  using superroc::server::LongerPrefixPrice;
+  constexpr std::size_t kMemory = 22'528;
+  constexpr std::size_t kDisk = 48'075;
+  constexpr std::size_t kFile = 525'228'266;
+  const auto start = LongerPrefixPrice::Clock::now();
+  LongerPrefixPrice fresh;
+  Expect(fresh.ReadSeconds(kMemory, kDisk, kFile, start) > 1.0,
+         "before any measurement 25,547 tokens pay for half a gigabyte");
+  Expect(fresh.ReadSeconds(kDisk, kDisk, kFile, start) == 0.0 &&
+             fresh.ReadSeconds(kDisk, kMemory, 1, start) == 0.0,
+         "memory wins against an equal or shorter prefix on disk");
+  Expect(fresh.ReadSeconds(kDisk - 100, kDisk, kFile, start) == 0.0,
+         "a hundred tokens do not pay for half a gigabyte");
+
+  LongerPrefixPrice fast_prompt;
+  fast_prompt.NotePrompt(500, 0.001);
+  fast_prompt.NotePrompt(48'000, 0.0);
+  Expect(fast_prompt.ReadSeconds(kMemory, kDisk, kFile, start) > 1.0,
+         "a short prompt says nothing about the rate");
+  fast_prompt.NotePrompt(48'000, 0.48);
+  Expect(fast_prompt.ReadSeconds(kMemory, kDisk, kFile, start) == 0.0,
+         "at 100,000 tokens a second the prompt is the faster way");
+  fast_prompt.NoteRead(kFile, kFile / 10e9, start);
+  Expect(fast_prompt.ReadSeconds(kMemory, kDisk, kFile, start) > 0.0,
+         "a disk measured fast enough turns the choice");
+
+  LongerPrefixPrice slow_disk;
+  slow_disk.NoteRead(4096, 1.0, start);
+  Expect(slow_disk.ReadSeconds(kMemory, kDisk, kFile, start) > 1.0,
+         "a small file says nothing about the rate");
+  slow_disk.NoteRead(kFile, 30.0, start);
+  Expect(slow_disk.ReadSeconds(kMemory, kDisk, kFile, start) == 0.0,
+         "a disk measured slow is not read again for the same tokens");
+  slow_disk.NotePrompt(48'000, 480.0);
+  Expect(slow_disk.ReadSeconds(kMemory, kDisk, kFile, start) > 100.0,
+         "a slow prompt makes even a slow disk worth its read");
+  LongerPrefixPrice late;
+  late.NoteGivenUp(start);
+  Expect(late.ReadSeconds(kMemory, kDisk, kFile, start) == 0.0,
+         "after a read given up the server stays with memory");
+  Expect(late.ReadSeconds(kMemory, kDisk, kFile,
+                          start + std::chrono::minutes(11)) > 1.0,
+         "a disk that was slow once gets another try later");
+}
+
+/// Memory often keeps only an early point of a long conversation while the
+/// disk holds all of it. The hit in memory must not end the search.
+void TestLongerDiskPrefixBeatsAnEarlyPointInMemory() {
+  class RefusingRunner final : public PersistentSnapshotRunner {
+  public:
+    using PersistentSnapshotRunner::PersistentSnapshotRunner;
+    // Long prompts cost time here too, or no read would ever pay.
+    TextPrefillStep Prefill(TextRunnerState& state,
+                            std::span<const TextRunnerToken> prompt,
+                            std::size_t offset,
+                            std::size_t max_input_tokens) const override {
+      if (prompt.size() - offset > 1024)
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      return PersistentSnapshotRunner::Prefill(state, prompt, offset,
+                                               max_input_tokens);
+    }
+    void RestorePersistentSnapshot(
+        TextRunnerState& state,
+        std::span<const std::uint8_t> payload) const override {
+      PersistentSnapshotRunner::RestorePersistentSnapshot(state, payload);
+      ++restores;
+      if (!refuse)
+        return;
+      RequireFakeState(state).position = 7;
+      throw std::runtime_error("injected restore failure");
+    }
+    bool refuse{false};
+    mutable std::size_t restores{0};
+  };
+  constexpr std::size_t kMemory = 22'528;
+  constexpr std::size_t kDisk = 48'075;
+  std::vector<TextRunnerToken> chat(kDisk + 17);
+  for (std::size_t i = 0; i < chat.size(); ++i)
+    chat[i] = static_cast<TextRunnerToken>(1 + i % 50);
+  const auto first = [&chat](std::size_t count) {
+    return std::vector<TextRunnerToken>(chat.begin(), chat.begin() + count);
+  };
+  const auto serve = [](TextRunnerPool& pool,
+                        std::vector<TextRunnerToken> prompt) {
+    auto request = pool.Acquire(std::move(prompt));
+    while (!request.prefill_complete())
+      (void)request.Prefill(65'536);
+    request.Commit();
+  };
+  enum class Disk : std::uint8_t { kLonger, kEqual, kShorter, kBad, kRefused };
+  for (const auto disk : {Disk::kLonger, Disk::kEqual, Disk::kShorter,
+                          Disk::kBad, Disk::kRefused}) {
+    const std::string what = "disk case " + std::to_string(int(disk));
+    TemporaryDirectory directory;
+    TextRunnerDiskCacheOptions options{.directory = directory.path(),
+                                       .capacity_bytes = 1 << 24,
+                                       .staging_capacity_bytes = 1 << 22};
+    if (disk != Disk::kShorter) {
+      TextRunnerPool writer(std::make_shared<PersistentSnapshotRunner>(
+                                std::make_shared<FakeStats>(), "longer",
+                                sizeof(FakeSnapshot) - 1, 65'536),
+                            1, options);
+      serve(writer, first(kDisk));
+    }
+    std::filesystem::path damaged;
+    if (disk == Disk::kBad) {
+      for (const auto& file :
+           std::filesystem::directory_iterator(directory.path())) {
+        if (file.path().extension() != ".kvc" ||
+            file.file_size() < kDisk * sizeof(TextRunnerToken))
+          continue;
+        damaged = file.path();
+        std::fstream bytes(damaged,
+                           std::ios::in | std::ios::out | std::ios::binary);
+        bytes.seekg(-1, std::ios::end);
+        const char last = static_cast<char>(bytes.get());
+        bytes.seekp(-1, std::ios::end);
+        bytes.put(static_cast<char>(last ^ 1));
+      }
+      Expect(!damaged.empty(), what + ": the stored conversation is damaged");
+    }
+    // Memory holds more than the disk only where the disk skips a step.
+    if (disk == Disk::kShorter)
+      options.min_checkpoint_step_tokens = kDisk;
+    auto stats = std::make_shared<FakeStats>();
+    auto runner =
+        std::make_shared<RefusingRunner>(stats, "longer", 4096, 65'536);
+    runner->refuse = disk == Disk::kRefused;
+    TextRunnerPool pool(runner, 1, options);
+    serve(pool, first(kMemory));
+    if (disk == Disk::kEqual || disk == Disk::kShorter)
+      serve(pool, first(kDisk));
+    // Another conversation takes the live state, as it does in a server.
+    serve(pool, {51, 52, 53});
+    // Its file is the last one the writer makes.
+    const auto files = [&directory] {
+      return std::ranges::count_if(
+          std::filesystem::directory_iterator(directory.path()),
+          [](const auto& file) { return file.path().extension() == ".kvc"; });
+    };
+    for (int wait = 0;
+         wait < 2000 && files() < (disk == Disk::kShorter ? 2 : 3); ++wait)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    const bool from_disk = disk == Disk::kLonger;
+    const std::size_t expected =
+        disk == Disk::kBad || disk == Disk::kRefused ? kMemory : kDisk;
+    const std::size_t before = runner->restores;
+    auto next = pool.Acquire(chat);
+    Expect(next.cache_hit() && next.cached_prompt_tokens() == expected &&
+               next.cache_disk_hit() == from_disk,
+           what + ": the longer prefix serves, from memory when it is there");
+    Expect(runner->restores - before ==
+                   (disk == Disk::kLonger || disk == Disk::kRefused ? 1 : 0) &&
+               (damaged.empty() || !std::filesystem::exists(damaged)),
+           what + ": the disk was read where it holds more, and only there");
+    std::size_t read = 0;
+    while (!next.prefill_complete())
+      read += next.Prefill(65'536).consumed_tokens;
+    Expect(read == chat.size() - expected,
+           what + ": the state stands where the request says");
+    next.Commit();
+  }
 }
 
 void TestPromptReuseCanBeDisabledPerRequest() {
@@ -3090,6 +3717,81 @@ void TestSnapshotStartupReportsSelectedLimits() {
          "startup limits describe the claim that selected cache capacity");
 }
 
+// A disk tier nobody gave a size takes it from the model: the runner is asked
+// for a conversation of at most its own context, with a state in hand. A given
+// size stays, and the model is asked only for its whole context, which every
+// load compares with the RAM budget.
+void TestAutomaticDiskCacheIsSizedFromTheModel() {
+  class SizedRunner final : public PersistentSnapshotRunner {
+  public:
+    SizedRunner(std::shared_ptr<FakeStats> stats, std::size_t max_context)
+        : PersistentSnapshotRunner(std::move(stats), "sized", 256,
+                                   max_context) {}
+    std::optional<std::size_t> SavedConversationBytes(
+        std::size_t tokens, const TextRunnerState* state) const override {
+      asked.push_back(tokens);
+      asked_with_state = state != nullptr;
+      return tokens * (std::size_t{64} << 10);
+    }
+    mutable std::vector<std::size_t> asked;
+    mutable bool asked_with_state{false};
+  };
+
+  constexpr std::size_t gib = std::size_t{1} << 30;
+  namespace fs = std::filesystem;
+  const auto root = fs::temp_directory_path() /
+                    ("superroc-disk-size-" + std::to_string(::getpid()));
+  const auto start = [&](std::size_t max_context,
+                         std::optional<std::uint64_t> room) {
+    fs::remove_all(root);
+    auto runner = std::make_shared<SizedRunner>(std::make_shared<FakeStats>(),
+                                                max_context);
+    std::ostringstream startup_log;
+    auto* previous = std::clog.rdbuf(startup_log.rdbuf());
+    {
+      TextRunnerPool pool(runner, 1,
+                          superroc::server::TextRunnerDiskCacheOptions{
+                              .directory = root,
+                              .capacity_bytes = 5 * gib,
+                              .staging_capacity_bytes = std::size_t{1} << 20,
+                              .automatic = true,
+                              .automatic_room_bytes = room});
+    }
+    std::clog.rdbuf(previous);
+    return std::pair(runner, startup_log.str());
+  };
+  const auto capacity = [](std::size_t bytes) {
+    return "event=disk_cache_configured capacity_bytes=" +
+           std::to_string(bytes) + " ";
+  };
+
+  // 24,576 tokens at 64 KiB each are 1.5 GiB, 16 of them 24 GiB.
+  auto [large, large_log] = start(262144, 100 * gib);
+  Expect(large->asked == std::vector<std::size_t>{24576, 262144} &&
+             large->asked_with_state,
+         "the model is asked once for a 24K-token conversation and once for "
+         "its whole context, with a state");
+  Expect(large_log.find(
+             "event=cache_disk_sized bytes=" + std::to_string(24 * gib) +
+             " reason=conversations ") != std::string::npos &&
+             large_log.find(capacity(24 * gib)) != std::string::npos,
+         "the store takes 16 conversations and the start log says so");
+  auto [tight, tight_log] = start(262144, 20 * gib);
+  Expect(tight_log.find(" reason=free_space ") != std::string::npos &&
+             tight_log.find(capacity(20 * gib)) != std::string::npos,
+         "a nearly full disk limits the size");
+  auto [small, small_log] = start(2048, 100 * gib);
+  Expect(small->asked == std::vector<std::size_t>{2048, 2048} &&
+             small_log.find(capacity(8 * gib)) != std::string::npos,
+         "a short context is never asked past its end and keeps 8 GiB");
+  auto [given, given_log] = start(262144, std::nullopt);
+  Expect(given->asked == std::vector<std::size_t>{262144} &&
+             given_log.find("event=cache_disk_sized") == std::string::npos &&
+             given_log.find(capacity(5 * gib)) != std::string::npos,
+         "a given size is used as it is");
+  fs::remove_all(root);
+}
+
 void TestPreparedConstraintVocabularyKeepsGrammarBehavior() {
   // Startup preparation changes when the vocabulary is built, not
   // what it allows: one build, reused by every binding, with the same masks
@@ -3283,6 +3985,1525 @@ void TestFlintToolGrammarStartsInTheAutoPhase() {
   Expect(!accepts("<tool_call>shell<arg_key>cmd</arg_key>"
                   "<arg_value>ls</arg_value></tool_call>Done."),
          "Flint text after a call is refused");
+}
+
+void TestChannelReplies() {
+  // A family that answers in channel messages closes its thought with <|eom|>,
+  // not </think>, and names the recipient of every message.
+  using namespace superroc::tokenization;
+  using superroc::server::TextGenerationBackend;
+  class ChannelRunner final : public FakeRunner {
+  public:
+    ChannelRunner() : FakeRunner(std::make_shared<FakeStats>()) {}
+    superroc::sampling::JsonConstraint::ToolFormat ToolFormat() const override {
+      return superroc::sampling::JsonConstraint::ToolFormat::kQwen;
+    }
+    bool MuseChannelParse() const override { return true; }
+    bool CommentaryChannel() const override { return commentary; }
+    bool TemplateHoldsSchema() const override { return template_holds_schema; }
+    bool UnconstrainedNativeTools() const override { return true; }
+    std::uint32_t VocabularySize() const override { return 256; }
+    TextGenerationBackend::InitialOutputState InitialOutputState(
+        const ChatRequest& request) const override {
+      return request.reasoning.enabled.value_or(true)
+                 ? TextGenerationBackend::InitialOutputState::kReasoning
+                 : TextGenerationBackend::InitialOutputState::kContent;
+    }
+    std::shared_ptr<const superroc::sampling::ConstraintVocabulary>
+    BuildConstraintVocabulary() const override {
+      return std::make_shared<superroc::sampling::ConstraintVocabulary>(
+          256, [](std::uint32_t id) {
+            return superroc::sampling::ConstraintVocabulary::Piece{
+                std::string(1, static_cast<char>(id)), false};
+          });
+    }
+    bool commentary{true};
+    bool template_holds_schema{false};
+  };
+  ChannelRunner runner;
+  // What the server writes of the answer's form goes behind the client's system
+  // message. A template with a place for the schema gets it there instead; the
+  // description, and the wish for any JSON object, have no place in it.
+  for (const bool holds : {false, true}) {
+    for (const bool schema : {false, true}) {
+      for (const bool tools : {false, true}) {
+        for (const std::string description : {"", "Kelvin only."}) {
+          runner.template_holds_schema = holds;
+          ChatRequest request({{ChatRole::kSystem, "Be brief."},
+                               {ChatRole::kUser, "How warm is it?"}});
+          request.response_format =
+              schema
+                  ? superroc::sampling::JsonConstraint::Compile(
+                        superroc::json::parse(
+                            R"({"type":"object","properties":{"t":{)"
+                            R"("type":"integer","description":"K"}},"required":["t"],)"
+                            R"("additionalProperties":false})"),
+                        false)
+                  : superroc::sampling::JsonConstraint::Object();
+          request.response_format_description = description;
+          if (tools)
+            request.tools = {{.name = "look", .parameters_json = "{}"}};
+          superroc::sampling::SamplingConfig sampling;
+          const auto sent = superroc::server::ConstrainChatRequest(
+              request, runner, &sampling);
+          std::string expected = description;
+          if (!holds || !schema) {
+            expected += (description.empty() ? "" : "\n\n") +
+                        request.response_format->prompt();
+            if (tools)
+              expected +=
+                  " The JSON response schema applies to the final "
+                  "answer.";
+          }
+          if (!expected.empty())
+            expected.insert(0, "\n\n");
+          Expect(sent && sent->messages.size() == 2 &&
+                     sent->messages.front().content == "Be brief." &&
+                     sent->messages.front().framing_suffix == expected,
+                 "the instructions for the form of the answer: " +
+                     (sent ? sent->messages.front().framing_suffix
+                           : std::string("none")));
+          Expect(
+              sent &&
+                  sent->response_format->schema() ==
+                      (schema ? R"({"type": "object", "properties": )"
+                                R"({"t": {"type": "integer", )"
+                                R"("description": "K"}}, "required": ["t"], )"
+                                R"("additionalProperties": false})"
+                              : ""),
+              "the schema in the spelling of a template");
+        }
+      }
+    }
+  }
+  runner.template_holds_schema = false;
+  const std::string json = R"({"capital":"Paris"})";
+  const std::string thought = " to=self<|message|>Paris.<|eom|>";
+  const std::string to_user = "<|start|>assistant to=user<|message|>";
+  const std::string call =
+      "get_weather<|message|><atem:function_calls>\n<atem:invoke "
+      "name=\"get_weather\">\n</atem:invoke>\n</atem:function_calls>";
+  // With a response format the schema holds the message to the user, the reply
+  // ends with it, and calls stay possible when tools are offered.
+  for (const bool thinking : {true, false}) {
+    for (const bool tools : {false, true}) {
+      ChatRequest request({{ChatRole::kUser, "Capital of France?"}});
+      request.reasoning.enabled = thinking;
+      request.response_format = superroc::sampling::JsonConstraint::Object();
+      if (tools)
+        request.tools = {
+            {.name = "get_weather",
+             .parameters_json = R"({"type":"object","properties":{}})"}};
+      superroc::sampling::SamplingConfig sampling;
+      const auto constrained =
+          superroc::server::ConstrainChatRequest(request, runner, &sampling);
+      Expect(constrained && sampling.constraint,
+             "a channel reply is held to its response format");
+      const auto& grammar = *sampling.constraint->grammar;
+      const auto accepts = [&](const std::string& text) {
+        auto state = grammar.Start();
+        for (const unsigned char byte : text)
+          state = grammar.Advance(state, byte);
+        return grammar.Complete(state);
+      };
+      // The text behind each prompt: the header is open, or written.
+      const std::string direct = thinking || tools ? " to=user<|message|>" : "";
+      Expect(accepts(direct + json), "the answer may come at once");
+      Expect(!accepts(direct + "Paris"), "the answer follows the schema");
+      Expect(accepts(thought + to_user + json) == thinking,
+             "a thought may come first only with thinking on");
+      Expect(!accepts(thought + to_user + "Paris"),
+             "the schema holds behind a thought too");
+      Expect(!accepts(thought) || tools, "a thought alone is no answer");
+      Expect(accepts((thinking ? thought + "<|start|>assistant" : "") +
+                     " to=" + call) == tools,
+             "a call may end the reply only when tools are offered");
+      Expect(
+          !accepts(" to=commentary<|message|>I look.<|eom|>" + to_user + json),
+          "words in front of the answer would spoil its JSON");
+    }
+  }
+
+  // Without one the grammar only says whom a message may go to, and only where
+  // the model does not settle that in a thought of its own.
+  using Choice = ChatRequest::ToolChoice;
+  const auto grammar_of = [&](bool thinking, Choice choice,
+                              std::optional<std::uint32_t> budget) {
+    ChatRequest request({{ChatRole::kUser, "Weather in Oslo?"}});
+    request.reasoning.enabled = thinking;
+    request.reasoning.budget_tokens = budget;
+    request.tool_choice = choice;
+    request.tools = {
+        {.name = "get_weather",
+         .parameters_json = R"({"type":"object","properties":{}})"}};
+    superroc::sampling::SamplingConfig sampling;
+    Expect(!superroc::server::ConstrainChatRequest(request, runner, &sampling),
+           "the prompt stays as it is");
+    return sampling.constraint ? sampling.constraint->grammar : nullptr;
+  };
+  const auto accepts = [](const auto& grammar, const std::string& text) {
+    auto state = grammar->Start();
+    for (const unsigned char byte : text)
+      state = grammar->Advance(state, byte);
+    return grammar->Complete(state);
+  };
+  const std::string next = "<|start|>assistant to=";
+  const std::string word = " to=commentary<|message|>I look.<|eom|>";
+  Expect(!grammar_of(true, Choice::kAuto, std::nullopt) &&
+             !grammar_of(true, Choice::kNone, 16) &&
+             !grammar_of(false, Choice::kNone, std::nullopt),
+         "a model that thinks as it likes, or has no tools, is left alone");
+  const auto off = grammar_of(false, Choice::kAuto, std::nullopt);
+  Expect(off && accepts(off, " to=user<|message|>Cold.") &&
+             accepts(off, " to=" + call) && accepts(off, word + next + call),
+         "with thinking off the model answers, calls, or says a word first");
+  // Words in a message to a tool are neither a call nor shown to anybody.
+  for (const auto& grammar :
+       {off, grammar_of(false, Choice::kRequired, std::nullopt),
+        grammar_of(true, Choice::kAuto, 16)})
+    Expect(!accepts(grammar, " to=get_weather<|message|>I look it up."),
+           "a message to a tool is a call");
+  Expect(!accepts(off, " to=self<|message|>Hm.") &&
+             !accepts(off, word + next + "self<|message|>Hm.") &&
+             !accepts(off, " to=get_rain<|message|>"),
+         "it neither thinks nor calls a tool that does not exist");
+  const auto must = grammar_of(false, Choice::kRequired, std::nullopt);
+  Expect(
+      must && accepts(must, " to=" + call) && accepts(must, word + next + call),
+      "a required call may have a word in front");
+  Expect(!accepts(must, " to=user<|message|>Cold.") && !accepts(must, word),
+         "a required call cannot become a message to the user");
+  const auto must_thinking = grammar_of(true, Choice::kRequired, std::nullopt);
+  Expect(must_thinking && accepts(must_thinking, thought + next + call) &&
+             !accepts(must_thinking, thought + to_user + "Cold.") &&
+             !accepts(must_thinking, thought),
+         "nor can it behind a thought");
+  const auto budget = grammar_of(true, Choice::kAuto, 16);
+  Expect(budget && accepts(budget, thought + next + call) &&
+             accepts(budget, thought + to_user + "Cold.") &&
+             accepts(budget, "<|eom|>" + to_user + "Cold."),
+         "a budget may close the thought anywhere, a header included");
+  // A client that takes one call at a time: a grammar that holds the messages
+  // ends the reply behind the first call. The switch alone asks for none.
+  const auto one_call = [&](bool thinking, Choice choice) {
+    ChatRequest request({{ChatRole::kUser, "Weather in Oslo and Lima?"}});
+    request.reasoning.enabled = thinking;
+    request.tool_choice = choice;
+    request.parallel_tool_calls = false;
+    request.tools = {
+        {.name = "get_weather",
+         .parameters_json = R"({"type":"object","properties":{}})"}};
+    superroc::sampling::SamplingConfig sampling;
+    Expect(!superroc::server::ConstrainChatRequest(request, runner, &sampling),
+           "the prompt stays as it is for one call");
+    return sampling.constraint ? sampling.constraint->grammar : nullptr;
+  };
+  const std::string two =
+      "get_weather<|message|><atem:function_calls>\n<atem:invoke "
+      "name=\"get_weather\">\n</atem:invoke>\n<atem:invoke "
+      "name=\"get_weather\">\n</atem:invoke>\n</atem:function_calls>";
+  for (const bool thinking : {false, true}) {
+    const std::string before =
+        thinking ? thought + "<|start|>assistant to=" : " to=";
+    for (const auto choice : {Choice::kAuto, Choice::kRequired}) {
+      const auto one = one_call(thinking, choice);
+      if (thinking && choice == Choice::kAuto) {
+        Expect(!one, "a model that thinks and may call writes freely");
+        continue;
+      }
+      Expect(one && accepts(one, before + call), "one call is a whole reply");
+      Expect(!accepts(one, before + call + "<|eom|>" + next + call) &&
+                 !accepts(one, before + two),
+             "a second call is refused, in its own message or in the first");
+      Expect(accepts(one, before + "user<|message|>Cold.") ==
+                 (choice == Choice::kAuto),
+             "an answer without a call stays possible unless one is required");
+    }
+    Expect(!one_call(thinking, Choice::kNone), "no tools, no grammar");
+  }
+  Expect(accepts(off, " to=" + two) &&
+             accepts(off, " to=" + call + "<|eom|>" + next + call),
+         "a client that takes several calls still gets them");
+
+  // The end that a spent budget writes with tools.
+  const std::string cut = superroc::server::GlimmerForcedEndWithTools();
+  Expect(
+      accepts(budget, " to=self<|message|>Hm" + cut + " to=" + call) &&
+          accepts(budget,
+                  " to=self<|message|>Hm" + cut + " to=user<|message|>Cold.") &&
+          accepts(must_thinking, " to=self<|message|>Hm" + cut + " to=" + call),
+      "behind a spent budget the model calls or answers");
+  // A budget of nothing is thinking off, for the prompt as well.
+  ChatRequest nothing({{ChatRole::kUser, "Weather in Oslo?"}});
+  nothing.reasoning.enabled = true;
+  nothing.reasoning.budget_tokens = 0;
+  superroc::sampling::SamplingConfig plain;
+  Expect(!superroc::server::ConstrainChatRequest(nothing, runner, &plain) &&
+             !plain.constraint,
+         "without tools a budget of nothing stays a budget");
+  nothing.tools = {
+      {.name = "get_weather", .parameters_json = R"({"type":"object"})"}};
+  const auto direct =
+      superroc::server::ConstrainChatRequest(nothing, runner, &plain);
+  Expect(direct && direct->reasoning.enabled == false &&
+             !direct->reasoning.budget_tokens && plain.constraint &&
+             !accepts(plain.constraint->grammar, " to=self<|message|>Hm.") &&
+             accepts(plain.constraint->grammar, " to=" + call),
+         "with tools a budget of nothing is thinking off");
+  // With a response format too: the prompt and the grammar follow the same
+  // request.
+  nothing.response_format = superroc::sampling::JsonConstraint::Object();
+  superroc::sampling::SamplingConfig formed;
+  const auto json_direct =
+      superroc::server::ConstrainChatRequest(nothing, runner, &formed);
+  Expect(json_direct && json_direct->reasoning.enabled == false &&
+             !json_direct->reasoning.budget_tokens && formed.constraint &&
+             !accepts(formed.constraint->grammar, " to=self<|message|>Hm.") &&
+             accepts(formed.constraint->grammar, " to=" + call) &&
+             accepts(formed.constraint->grammar, " to=user<|message|>" + json),
+         "with tools and a response format as well");
+  // A function may have the name of a reader of the model's own messages. Only
+  // "self" cannot be called: that message is the thought.
+  const auto called = [&](std::vector<std::string> names, Choice choice) {
+    ChatRequest request({{ChatRole::kUser, "Who is it?"}});
+    for (const auto& name : names)
+      request.tools.push_back({.name = name, .parameters_json = "{}"});
+    request.tool_choice = choice;
+    request.reasoning.enabled = false;
+    superroc::sampling::SamplingConfig config;
+    (void)superroc::server::ConstrainChatRequest(request, runner, &config);
+    return config.constraint->grammar;
+  };
+  for (const std::string name : {"user", "commentary"}) {
+    const std::string to = " to=" + name + "<|message|>";
+    const std::string named = std::string(kGlimmerCallStart) + name + "\">";
+    const auto free = called({name}, Choice::kAuto);
+    const auto must = called({name}, Choice::kRequired);
+    Expect(accepts(free, to + named) && accepts(must, to + named) &&
+               !accepts(must, to + "It is me."),
+           "a function named " + name + " can be called");
+    Expect(name != "user" || accepts(free, to + "It is me."),
+           "and the user can be answered");
+  }
+  const std::string to_self = " to=self<|message|>";
+  Expect(
+      !accepts(called({"self"}, Choice::kAuto), to_self) &&
+          accepts(called({"self"}, Choice::kAuto), " to=user<|message|>Me.") &&
+          !accepts(called({"self", "get_weather"}, Choice::kRequired),
+                   to_self) &&
+          accepts(called({"self", "get_weather"}, Choice::kRequired),
+                  " to=" + call),
+      "a function named self is offered and not called");
+  std::string refusal;
+  try {
+    (void)called({"self"}, Choice::kRequired);
+  } catch (const std::invalid_argument& error) {
+    refusal = error.what();
+  }
+  Expect(refusal.find("'self'") != std::string::npos,
+         "a call of it cannot be required: " + refusal);
+  // Glimmer 1.0 has no such messages.
+  runner.commentary = false;
+  Expect(!accepts(grammar_of(false, Choice::kAuto, std::nullopt),
+                  word + next + call),
+         "a recipient the model's template does not name is refused");
+}
+
+void TestReplySpansFollowTheFamily() {
+  // Where a raw reply holds its thought: the stop sequences and the count of
+  // thinking tokens both read it from here.
+  using namespace superroc::tokenization;
+  using superroc::server::CountThinkingTokens;
+  using superroc::server::ReplySpansFor;
+  using superroc::server::TextGenerationBackend;
+  using State = TextGenerationBackend::InitialOutputState;
+  class FamilyRunner final : public FakeRunner {
+  public:
+    FamilyRunner() : FakeRunner(std::make_shared<FakeStats>()) {}
+    bool MuseChannelParse() const override { return channels; }
+    bool InklingBlockParse() const override { return blocks; }
+    bool Gemma4ChannelParse() const override { return thought_channel; }
+    ReasoningTags ReasoningBudgetTags() const override { return tags; }
+    bool channels{false};
+    bool blocks{false};
+    bool thought_channel{false};
+    ReasoningTags tags{"<think>", "</think>", {"</think>", "<tool_call>"}};
+  };
+  const auto count = [](const FamilyRunner& runner, State state, bool tools,
+                        const std::vector<std::string>& reply) {
+    ChatRequest request({{ChatRole::kUser, "Go."}});
+    if (tools)
+      request.tools = {{.name = "look"}};
+    return CountThinkingTokens(ReplySpansFor(runner, request, state), reply,
+                               [](const std::string& token) { return token; });
+  };
+  FamilyRunner prompt_opens;
+  Expect(count(prompt_opens, State::kReasoning, false,
+               {"a", "b", "</think>", "c"}) == 2,
+         "a thought opened by the prompt is counted up to its end");
+  Expect(count(prompt_opens, State::kReasoning, true,
+               {"a", "<tool_call>", "b"}) == 1,
+         "a call ends the thought");
+  Expect(count(prompt_opens, State::kReasoning, false,
+               {"a", "<tool_call>", "b"}) == 3,
+         "without tools a call tag is text of the thought");
+  Expect(count(prompt_opens, State::kContent, false,
+               {"<think>", "a", "</think>"}) == 0,
+         "with thinking off and closed by the prompt a tag is answer text");
+  FamilyRunner model_opens;
+  model_opens.tags.model_opens = true;
+  for (const auto state : {State::kAuto, State::kContent})
+    Expect(count(model_opens, state, false,
+                 {"<think>", "a", "b", "</think>", "c"}) == 2,
+           "a thought the model opens is counted in every state");
+  Expect(count(model_opens, State::kAuto, false, {"a", "b"}) == 0,
+         "no thought, no thinking tokens");
+  FamilyRunner brackets;
+  brackets.tags = superroc::server::NemoChonkReasoningTags();
+  Expect(count(brackets, State::kContent, false,
+               {"[THINK]", "a", "b", "[/THINK]", "c"}) == 2,
+         "a family with its own tags");
+  FamilyRunner thought_channel;
+  thought_channel.thought_channel = true;
+  thought_channel.tags = superroc::server::Gemma4ReasoningTags();
+  Expect(count(thought_channel, State::kAuto, false,
+               {"<|channel>", "thought", "\n", "a", "<channel|>", "b"}) == 1,
+         "a thought channel the model opens");
+  Expect(count(thought_channel, State::kReasoning, false,
+               {"a", "b", "<channel|>", "c"}) == 2,
+         "a thought channel the prompt opened");
+  FamilyRunner blocks;
+  blocks.blocks = true;
+  Expect(count(blocks, State::kContent, true,
+               {"<|message_model|>", "<|content_thinking|>", "a",
+                "<|end_message|>", "<|message_model|>", "look",
+                "<|content_invoke_tool_json|>", "{}", "<|end_message|>"}) == 1,
+         "a thought block");
+  FamilyRunner channels;
+  channels.channels = true;
+  const std::vector<std::string> thought_and_answer = {
+      " to",         "=self",   "<|message|>",        "a",
+      "b",           "<|eom|>", "<|start|>assistant", " to=user",
+      "<|message|>", "c"};
+  Expect(count(channels, State::kReasoning, false, thought_and_answer) == 2,
+         "a thought message");
+  Expect(
+      count(channels, State::kContent, true, {"user", "<|message|>", "c"}) == 0,
+      "a message to the user after a prompt that ends in its header");
+}
+
+// The tags of a family on the shared chassis, as its runner asks for them.
+superroc::server::TextModelRunner::ReasoningTags ChassisTags(
+    const std::function<void(superroc::core::ModelConfig&)>& set,
+    std::string_view lfm2 = {}, bool nanbeige = false) {
+  superroc::core::ModelConfig config;
+  set(config);
+  const superroc::tokenization::Lfm2TemplateVariant* variant = nullptr;
+  for (const auto& known : superroc::tokenization::kLfm2TemplateVariants)
+    if (known.name == lfm2)
+      variant = &known;
+  Expect(lfm2.empty() || variant != nullptr, "the LFM2 variant exists");
+  return superroc::server::QwenChassisReasoningTags(config, variant, nanbeige);
+}
+
+void TestEveryFamilyEndsItsThought() {
+  // The tags each runner reports, from the function that it calls, against a
+  // reply as its model writes it: two tokens of thought and an answer. Tags of
+  // another family find no end, and the whole reply counts as thought.
+  using namespace superroc::server;
+  using State = TextGenerationBackend::InitialOutputState;
+  namespace tok = superroc::tokenization;
+  class FamilyRunner final : public FakeRunner {
+  public:
+    explicit FamilyRunner(ReasoningTags tags)
+        : FakeRunner(std::make_shared<FakeStats>()), tags_(std::move(tags)) {}
+    bool Gemma4ChannelParse() const override {
+      return tags_.start.starts_with("<|channel>");
+    }
+    bool InklingBlockParse() const override {
+      return tags_.start == "<|content_thinking|>";
+    }
+    bool MuseChannelParse() const override { return !tags_.opener_is_tag; }
+    ReasoningTags ReasoningBudgetTags() const override { return tags_; }
+
+  private:
+    ReasoningTags tags_;
+  };
+  struct Family {
+    std::string name;
+    TextModelRunner::ReasoningTags tags;
+    State state;
+    std::vector<std::string> reply;
+  };
+  const std::vector<std::string> prompt_opened = {"a", "b", "</think>", "c"};
+  const std::vector<std::string> model_opened = {"<think>", "a", "b",
+                                                 "</think>", "c"};
+  const std::vector<Family> families = {
+      {"Qwen", ChassisTags([](auto&) {}), State::kReasoning, prompt_opened},
+      {"Flash-Next", QwenReasoningTags(), State::kReasoning, prompt_opened},
+      {"DeepSeek", DeepSeekReasoningTags(), State::kReasoning, prompt_opened},
+      {"Ling 3", NativeCallReasoningTags("<|tool_call|>"), State::kReasoning,
+       prompt_opened},
+      {"Raon", NativeCallReasoningTags("<tool_call>"), State::kReasoning,
+       prompt_opened},
+      {"Nanbeige", ChassisTags([](auto&) {}, {}, true), State::kReasoning,
+       prompt_opened},
+      {"MiniCPM5", ChassisTags([](auto& config) { config.minicpm5 = true; }),
+       State::kReasoning, prompt_opened},
+      {"LFM2.5 24B", ChassisTags([](auto&) {}, "lfm2.5-24b-a2b"),
+       State::kReasoning, prompt_opened},
+      {"LFM2.5 8B", ChassisTags([](auto&) {}, "lfm2.5-8b-a1b"), State::kAuto,
+       model_opened},
+      {"Flint", ChassisTags([](auto& config) { config.flint = true; }),
+       State::kAuto, model_opened},
+      {"Flint, asked to think",
+       ChassisTags([](auto& config) { config.flint = true; }),
+       State::kReasoning, prompt_opened},
+      {"North",
+       ChassisTags([](auto& config) { config.cohere2moe = true; }),
+       State::kReasoning,
+       {"a", "b", "<|END_THINKING|>", "<|START_TEXT|>", "c"}},
+      {"NemoChonk",
+       NemoChonkReasoningTags(),
+       State::kContent,
+       {"[THINK]", "a", "b", "[/THINK]", "c"}},
+      {"Gemma 4",
+       Gemma4ReasoningTags(),
+       State::kAuto,
+       {"<|channel>", "thought\n", "a", "b", "<channel|>", "c"}},
+      {"Inkling 2",
+       ChassisTags([](auto& config) { config.inkling2 = true; }),
+       State::kContent,
+       {"<|content_thinking|>", "a", "b", "<|end_message|>",
+        "<|message_model|>", "<|content_text|>", "c"}},
+      {"Glimmer",
+       ChassisTags([](auto& config) { config.attention_only = true; }),
+       State::kReasoning,
+       {" to", "=self", "<|message|>", "a", "b", "<|eom|>",
+        "<|start|>assistant", " to=user", "<|message|>", "c"}}};
+  for (const auto& family : families) {
+    const FamilyRunner runner(family.tags);
+    const auto spans = ReplySpansFor(
+        runner, ChatRequest({{tok::ChatRole::kUser, "Go."}}), family.state);
+    const auto count = CountThinkingTokens(
+        spans, family.reply, [](const std::string& token) { return token; });
+    Expect(count == 2, family.name + ": " + std::to_string(count) +
+                           " tokens of thought instead of 2");
+    // The end that a spent budget writes ends the thought too.
+    if (runner.MuseChannelParse())
+      continue;
+    std::vector<std::string> forced(family.reply.begin(),
+                                    std::ranges::find(family.reply, "b") + 1);
+    forced.emplace_back(family.tags.forced_end);
+    forced.emplace_back("c");
+    Expect(
+        CountThinkingTokens(
+            spans, forced, [](const std::string& token) { return token; }) <= 3,
+        family.name + ": the forced end leaves the thought open");
+  }
+}
+
+// A vocabulary of single bytes and a few control tokens, with the thought tags
+// of one family.
+class ThoughtRunner : public FakeRunner {
+public:
+  using Format = superroc::sampling::JsonConstraint::ToolFormat;
+  explicit ThoughtRunner(ReasoningTags tags, Format format = Format::kFlint)
+      : FakeRunner(std::make_shared<FakeStats>()),
+        tags_(std::move(tags)),
+        format_(format) {}
+  static constexpr std::array<std::string_view, 19> kControls{
+      "<think>",
+      "</think>",
+      "<tool_call>",
+      "</tool_call>",
+      "[THINK]",
+      "[/THINK]",
+      "<|channel>",
+      "<channel|>",
+      "<|message_model|>",
+      "<|content_thinking|>",
+      "<|content_text|>",
+      "<|content_invoke_tool_json|>",
+      "<|end_message|>",
+      "<|START_THINKING|>",
+      "<|END_THINKING|>",
+      "<|START_ACTION|>",
+      "<|start|>",
+      "<|message|>",
+      "<|eom|>"};
+  [[nodiscard]] static TextRunnerToken Control(std::string_view text) {
+    const auto found = std::ranges::find(kControls, text);
+    Expect(found != kControls.end(), "the control token exists");
+    return static_cast<TextRunnerToken>(256 + (found - kControls.begin()));
+  }
+  std::vector<TextRunnerToken> Tokenize(std::string_view text) const override {
+    std::vector<TextRunnerToken> tokens;
+    while (!text.empty()) {
+      const auto control = std::ranges::find_if(
+          kControls,
+          [&](std::string_view tag) { return text.starts_with(tag); });
+      if (control != kControls.end()) {
+        tokens.push_back(Control(*control));
+        text.remove_prefix(control->size());
+      } else {
+        tokens.push_back(static_cast<unsigned char>(text.front()));
+        text.remove_prefix(1);
+      }
+    }
+    return tokens;
+  }
+  std::string Decode(std::span<const TextRunnerToken> tokens) const override {
+    std::string text;
+    for (const auto token : tokens)
+      text += Text(token);
+    return text;
+  }
+  std::uint32_t VocabularySize() const override {
+    return 256 + static_cast<std::uint32_t>(kControls.size());
+  }
+  std::shared_ptr<const superroc::sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
+    return std::make_shared<superroc::sampling::ConstraintVocabulary>(
+        VocabularySize(), [](std::uint32_t id) {
+          return superroc::sampling::ConstraintVocabulary::Piece{Text(id),
+                                                                 false};
+        });
+  }
+  ReasoningTags ReasoningBudgetTags() const override { return tags_; }
+  Format ToolFormat() const override { return format_; }
+  superroc::server::TextGenerationBackend::InitialOutputState
+  InitialOutputState(const ChatRequest&) const override {
+    using State = superroc::server::TextGenerationBackend::InitialOutputState;
+    return tags_.model_opens ? State::kAuto : State::kReasoning;
+  }
+
+private:
+  static std::string Text(TextRunnerToken token) {
+    return token < 256 ? std::string(1, static_cast<char>(token))
+                       : std::string(kControls[token - 256]);
+  }
+  ReasoningTags tags_;
+  Format format_;
+};
+
+// The controls of one request, armed as the server arms them, and its reply.
+class ThoughtReply {
+public:
+  ThoughtReply(
+      const ThoughtRunner& runner, const ChatRequest& request,
+      std::string_view prompt,
+      superroc::server::TextGenerationBackend::InitialOutputState initial)
+      : runner_(runner), sampler_({}) {
+    superroc::sampling::SamplingConfig sampling;
+    (void)superroc::server::ConstrainChatRequest(request, runner, &sampling);
+    superroc::server::ArmReasoningControls(runner, request, initial,
+                                           runner.Tokenize(prompt), &sampling);
+    sampler_ = superroc::sampling::SamplerState(std::move(sampling));
+  }
+  // The model wants to write `text`; whatever is forced goes first. Returns
+  // what the reply holds then.
+  const std::string& Write(std::string_view text) {
+    for (const auto token : runner_.Tokenize(text)) {
+      Force();
+      Expect(!sampler_.IsBanned(token), "the model may write " +
+                                            std::string(text) + " behind \"" +
+                                            reply_ + "\"");
+      Take(token);
+    }
+    Force();
+    return reply_;
+  }
+  [[nodiscard]] bool Banned(std::string_view control) const {
+    return sampler_.IsBanned(ThoughtRunner::Control(control));
+  }
+  [[nodiscard]] const superroc::sampling::SamplerState& sampler() const {
+    return sampler_;
+  }
+
+private:
+  void Force() {
+    while (const auto forced = sampler_.ForcedToken())
+      Take(*forced);
+  }
+  void Take(TextRunnerToken token) {
+    sampler_.Accept(token);
+    reply_ += runner_.Decode(std::span(&token, 1));
+  }
+  const ThoughtRunner& runner_;
+  superroc::sampling::SamplerState sampler_;
+  std::string reply_;
+};
+
+ChatRequest ShellRequest(
+    std::optional<bool> thinking, std::optional<std::size_t> budget,
+    ChatRequest::ToolChoice choice = ChatRequest::ToolChoice::kAuto) {
+  using namespace superroc::tokenization;
+  ChatRequest request({{ChatRole::kUser, "List the work directory."}});
+  request.tool_choice = choice;
+  request.reasoning.enabled = thinking;
+  request.reasoning.budget_tokens = budget;
+  request.tools = {
+      {.name = "shell",
+       .parameters_json =
+           R"({"type":"object","properties":{"cmd":{"type":"string"}},)"
+           R"("required":["cmd"],"additionalProperties":false})"}};
+  return request;
+}
+
+// The words that close a thought for the model are neither the user's nor its
+// own: a repetition penalty must not hold the reply's "No" back for them.
+void TestPenaltyDoesNotSeeTheEnginesWords() {
+  // A model that wants to say "No" a little more than "Yes".
+  class Answers final : public ThoughtRunner {
+  public:
+    using ThoughtRunner::ThoughtRunner;
+    TextDecodeSelection SelectNext(
+        TextRunnerState&,
+        superroc::sampling::SamplerState& sampler) const override {
+      std::vector<float> row(VocabularySize(), 0.0F);
+      row['N'] = 20.0F;
+      row['Y'] = 19.5F;
+      const auto token = static_cast<TextRunnerToken>(sampler.Sample(row));
+      return {.token = token, .piece = Decode(std::span(&token, 1))};
+    }
+  };
+  superroc::tokenization::Lfm2TemplateVariant small;
+  small.thinks = true;
+  small.generation_opens_think = false;
+  const std::string words(superroc::tokenization::kClosedThought);
+  superroc::sampling::SamplingConfig sampling;
+  sampling.temperature = 0.0F;
+  sampling.repeat_penalty = 1.05F;
+  for (const auto& tags : {superroc::server::Lfm2ReasoningTags(small),
+                           superroc::server::FlintReasoningTags()}) {
+    TextRunnerPool pool(std::make_shared<Answers>(tags), 1);
+    const auto first = [&](const std::string& prompt) {
+      auto request = pool.Acquire(pool.runner().Tokenize(prompt), sampling);
+      while (!request.Prefill(64).decode_ready) {
+      }
+      const auto token = request.SelectNext().token;
+      request.Invalidate();
+      return static_cast<char>(token);
+    };
+    Expect(first("Is it?<think>") == 'N', "the model's own choice");
+    Expect(first("Is it?<think>" + words + "</think>") == 'N',
+           "and behind the thought that the engine closed");
+    Expect(first("Is it?<think>" + words + "</think>\n") == 'N',
+           "also with a line break behind it");
+    Expect(first("Is it?<think>Now</think>") == 'Y',
+           "a thought that the client wrote counts");
+    Expect(first("Is it?<think>" + words) == 'Y',
+           "and so does one that it left open");
+    Expect(first("Is it? No.<think>" + words + "</think>") == 'Y',
+           "and what stands in front of it");
+  }
+}
+
+using Initial = superroc::server::TextGenerationBackend::InitialOutputState;
+constexpr std::string_view kCall =
+    "<tool_call>shell<arg_key>cmd</arg_key><arg_value>ls</arg_value>"
+    "</tool_call>";
+
+void TestThinkingControlsHoldWithToolsAndJson() {
+  const ThoughtRunner runner(superroc::server::FlintReasoningTags());
+  using Choice = ChatRequest::ToolChoice;
+  const std::string call(kCall);
+  for (const auto choice : {Choice::kAuto, Choice::kRequired}) {
+    ThoughtReply off(runner, ShellRequest(false, {}, choice), "",
+                     Initial::kAuto);
+    Expect(off.Write("<think>") == "<think></think>",
+           "thinking off closes the thought that the tool grammar admits");
+    Expect(off.Banned("<think>") && off.Write(call) == "<think></think>" + call,
+           "the call follows, and no second thought");
+    ThoughtReply direct(runner, ShellRequest(false, {}, choice), "",
+                        Initial::kAuto);
+    Expect(direct.Write(call) == call, "a direct call is not touched");
+    ThoughtReply closed(
+        runner, ShellRequest(false, {}, choice),
+        "<think>" + std::string(superroc::tokenization::kClosedThought) +
+            "</think>",
+        Initial::kAuto);
+    Expect(!closed.sampler().ForcedToken() && closed.Write(call) == call &&
+               closed.Banned("<think>") && closed.Banned("</think>"),
+           "nor is one behind the thought that the prompt closed");
+    ThoughtReply budget(runner, ShellRequest(true, 3, choice), "",
+                        Initial::kAuto);
+    Expect(budget.Write("<think>abc") == "<think>abc</think>",
+           "a budget holds under the tool grammar");
+    Expect(budget.Write(call) == "<think>abc</think>" + call,
+           "and the call follows");
+    ThoughtReply early(runner, ShellRequest(true, 30, choice), "",
+                       Initial::kAuto);
+    Expect(early.Write("<think>a" + call) == "<think>a" + call,
+           "a call ends the thought and nothing is forced into it");
+  }
+  using superroc::server::MayThink;
+  Expect(MayThink(ShellRequest({}, {})) && MayThink(ShellRequest(true, 3)) &&
+             !MayThink(ShellRequest(false, {})) &&
+             !MayThink(ShellRequest(true, 0)),
+         "off and a budget of nothing close the thought in the prompt");
+  // Nothing is written into the text of an answer or into the client's data.
+  ThoughtReply prose(runner, ShellRequest(false, {}), "", Initial::kAuto);
+  Expect(prose.Write("Use the tag") == "Use the tag" &&
+             prose.Banned("<think>") &&
+             prose.sampler().ReasoningBudgetActive() == false,
+         "an answer runs free from its first word");
+  // Only the control token is refused: an answer about the tags spells them.
+  std::string about = prose.Write(" that opens it, ");
+  for (const char letter : std::string("<think>, and ends it, </think>."))
+    about = prose.Write({&letter, 1});
+  Expect(prose.Banned("</think>") &&
+             about ==
+                 "Use the tag that opens it, <think>, and ends it, "
+                 "</think>.",
+         "the tags as words are part of the answer");
+  // JSON: the model gets its opener, the client a thought only if it asked.
+  ChatRequest json({{superroc::tokenization::ChatRole::kUser, "JSON."}});
+  json.response_format = superroc::sampling::JsonConstraint::Object();
+  const std::string object = R"({"tag":"a"})";
+  for (const std::optional<bool> thinking :
+       {std::optional<bool>{false}, std::optional<bool>{}}) {
+    json.reasoning.enabled = thinking;
+    ThoughtReply closed(runner, json, "", Initial::kAuto);
+    Expect(closed.Write("<think>") == "<think></think>" &&
+               closed.Write(object) == "<think></think>" + object,
+           "a thought that nobody asked for is closed before the JSON");
+    ThoughtReply data(runner, json, "", Initial::kAuto);
+    Expect(data.Write(object) == object, "JSON at once is not touched");
+  }
+  json.reasoning.enabled = true;
+  ThoughtReply thinks(runner, json, "", Initial::kAuto);
+  Expect(thinks.Write("<think>abc</think>" + object) ==
+             "<think>abc</think>" + object,
+         "a thought that was asked for comes before the JSON");
+  json.reasoning.enabled.reset();
+  json.reasoning.budget_tokens = 2;
+  ThoughtReply counted(runner, json, "", Initial::kAuto);
+  Expect(counted.Write("<think>ab") == "<think>ab</think>",
+         "a budget asks for one too");
+  json.reasoning.enabled = false;
+  json.reasoning.budget_tokens.reset();
+
+  // A family that writes its thoughts as blocks anywhere in the reply gets no
+  // end forced into data that looks like one.
+  auto blocks = superroc::server::FlintReasoningTags();
+  blocks.leading_only = false;
+  const ThoughtRunner anywhere(blocks, ThoughtRunner::Format::kQwen);
+  ThoughtReply quoted(anywhere, json, "", Initial::kContent);
+  Expect(quoted.Write(R"({"tag":"<think>"})") == R"({"tag":"<think>"})",
+         "a tag inside a JSON string is the client's data");
+}
+
+// Inkling 2 writes its thoughts, its calls and its answer as messages.
+void TestThinkingControlsOfMessages() {
+  class MessageRunner final : public ThoughtRunner {
+  public:
+    MessageRunner() : ThoughtRunner(Tags(), ThoughtRunner::Format::kQwen) {}
+    bool InklingBlockParse() const override { return true; }
+    bool ThinkingOffNeedsBudget(const ChatRequest& request) const override {
+      return !request.reasoning.enabled.value_or(true);
+    }
+    Initial InitialOutputState(const ChatRequest&) const override {
+      return Initial::kContent;
+    }
+
+  private:
+    static ReasoningTags Tags() {
+      superroc::core::ModelConfig config;
+      config.inkling2 = true;
+      return superroc::server::QwenChassisReasoningTags(config, nullptr, false);
+    }
+  };
+  const MessageRunner runner;
+  using Choice = ChatRequest::ToolChoice;
+  const std::string head = "<|message_model|>";
+  const std::string opens = head + "<|content_thinking|>";
+  const std::string end = "<|end_message|>";
+  const std::string call =
+      "shell<|content_invoke_tool_json|>"
+      R"({"name":"shell","args":{"cmd":"ls"}})" +
+      end;
+  const auto refuses = [](ThoughtReply& reply, std::string_view text) {
+    try {
+      reply.Write(text);
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
+  // A required call is held from the first token on.
+  for (const std::optional<bool> thinking :
+       {std::optional<bool>{false}, std::optional<bool>{true}}) {
+    ThoughtReply direct(runner, ShellRequest(thinking, {}, Choice::kRequired),
+                        "", Initial::kContent);
+    Expect(direct.Write(head + call) == head + call,
+           "a required call is not touched");
+    ThoughtReply words(runner, ShellRequest(thinking, {}, Choice::kRequired),
+                       "", Initial::kContent);
+    Expect(refuses(words, head + "<|content_text|>"),
+           "words in the place of a required call are refused");
+  }
+  ThoughtReply off(runner, ShellRequest(false, {}, Choice::kRequired), "",
+                   Initial::kContent);
+  Expect(off.Write(opens) == opens + end + head,
+         "thinking off closes the thought before a required call");
+  Expect(off.Banned("<|content_thinking|>") &&
+             off.Write(call) == opens + end + head + call,
+         "and the call follows");
+  // The tag of a thought inside an argument is the client's data.
+  const std::string quotes =
+      head +
+      "shell<|content_invoke_tool_json|>"
+      R"({"name":"shell","args":{"cmd":"echo <|content_thinking|>abcd"}})" +
+      end;
+  for (const std::optional<std::size_t> limit :
+       {std::optional<std::size_t>{}, std::optional<std::size_t>{3}}) {
+    ThoughtReply data(runner,
+                      ShellRequest(limit.has_value(), limit, Choice::kRequired),
+                      "", Initial::kContent);
+    Expect(data.Write(quotes) == quotes, "a quoted tag opens no thought");
+  }
+  ThoughtReply budget(runner, ShellRequest(true, 3, Choice::kRequired), "",
+                      Initial::kContent);
+  Expect(budget.Write(opens + "abc") == opens + "abc" + end + head &&
+             budget.Write(call) == opens + "abc" + end + head + call,
+         "a budget holds before a required call");
+  ChatRequest untouched = ShellRequest(false, {});
+  superroc::sampling::SamplingConfig sampling;
+  Expect(
+      !superroc::server::ConstrainChatRequest(untouched, runner, &sampling) &&
+          !sampling.constraint,
+      "a reply that may call or not stays free");
+  // JSON: at once, unless the client asked for a thought.
+  ChatRequest json({{superroc::tokenization::ChatRole::kUser, "JSON."}});
+  json.response_format = superroc::sampling::JsonConstraint::Object();
+  const std::string object = R"({"tag":"a"})";
+  ThoughtReply bare(runner, json, "", Initial::kContent);
+  Expect(bare.Write(object) == object, "JSON from the first token");
+  json.reasoning.enabled = true;
+  ThoughtReply thinks(runner, json, "", Initial::kContent);
+  const std::string reply =
+      opens + "abc" + end + head + "<|content_text|>" + object;
+  Expect(thinks.Write(reply) == reply, "a thought and then the JSON");
+  json.reasoning.budget_tokens = 2;
+  ThoughtReply counted(runner, json, "", Initial::kContent);
+  Expect(counted.Write(opens + "ab") == opens + "ab" + end + head,
+         "a budget cuts the thought before the JSON");
+  // JSON or a call: the model writes its own calls. It thinks before them when
+  // the request, or a default of the server, says so, and not by itself.
+  for (const std::optional<bool> thinking :
+       {std::optional<bool>{}, std::optional<bool>{false}}) {
+    auto either = ShellRequest(thinking, {});
+    either.response_format = superroc::sampling::JsonConstraint::Object();
+    ThoughtReply calls(runner, either, "", Initial::kContent);
+    Expect(calls.Write(head + call) == head + call,
+           "a call where the answer would be JSON");
+    ThoughtReply unasked(runner, either, "", Initial::kContent);
+    Expect(unasked.Write(opens) == opens + end + head &&
+               unasked.Write("<|content_text|>" + object) ==
+                   opens + end + head + "<|content_text|>" + object,
+           "a thought that nobody asked for is closed as it opens");
+  }
+  for (auto asked : {ShellRequest(true, {}), ShellRequest({}, 9)}) {
+    asked.response_format = superroc::sampling::JsonConstraint::Object();
+    ThoughtReply thought(runner, asked, "", Initial::kContent);
+    Expect(thought.Write(reply) == reply, "a thought that was asked for stays");
+  }
+  // The end of a thought in ordinary letters ends it for the budget as well.
+  std::string spelled = "ab<";
+  const std::string rest = "|end_message|>";
+  ThoughtReply letters(runner, ShellRequest(true, 30, Choice::kRequired), "",
+                       Initial::kContent);
+  letters.Write(opens + spelled);
+  for (const char letter : rest)
+    letters.Write(std::string_view(&letter, 1));
+  Expect(letters.Write(head + call) == opens + spelled + rest + head + call,
+         "nothing is forced into the call behind it");
+  // An optional argument may stand where the sorted schema of the prompt has
+  // it, at every level.
+  auto read = ShellRequest(false, {}, Choice::kRequired);
+  read.tools = {
+      {.name = "read",
+       .parameters_json =
+           R"({"type":"object","properties":{"path":{"type":"string"},)"
+           R"("offset":{"type":"integer"},"limit":{"type":"integer"},)"
+           R"("in":{"type":"object","properties":{"z":{"type":"integer"},)"
+           R"("a":{"type":"integer"}}}},"required":["path"]})"}};
+  const std::string sorted =
+      head +
+      "read<|content_invoke_tool_json|>"
+      R"({"name":"read","args":{"in":{"a":1,"z":2},"limit":50,"offset":100,)"
+      R"("path":"a"}})" +
+      end;
+  ThoughtReply arguments(runner, read, "", Initial::kContent);
+  Expect(arguments.Write(sorted) == sorted,
+         "arguments in the order the prompt shows");
+}
+
+void TestThinkingControlsOnLaterTurns() {
+  const ThoughtRunner runner(superroc::server::NemoChonkReasoningTags(),
+                             ThoughtRunner::Format::kQwen);
+  using superroc::tokenization::ChatRole;
+  ChatRequest request({{ChatRole::kUser, "And 1003?"}});
+  const std::string history = "Q[THINK]a long old thought[/THINK]No.And 1003?";
+  for (const std::string& prompt : {std::string("Q"), history}) {
+    request.reasoning.enabled.reset();
+    request.reasoning.budget_tokens = 4;
+    ThoughtReply budget(runner, request, prompt, Initial::kContent);
+    Expect(budget.Write("\n[THINK]abcd") == "\n[THINK]abcd[/THINK]",
+           "a budget counts the thought of this turn");
+    ThoughtReply answer(runner, request, prompt, Initial::kContent);
+    Expect(answer.Write("It is not prime.") == "It is not prime.",
+           "a reply without a thought gets no end forced into it");
+    request.reasoning.budget_tokens = 0;
+    ThoughtReply zero(runner, request, prompt, Initial::kContent);
+    Expect(zero.Write("[THINK]") == "[THINK][/THINK]" &&
+               zero.Write("No.") == "[THINK][/THINK]No.",
+           "a budget of zero closes the thought the model opens");
+    request.reasoning.enabled = false;
+    request.reasoning.budget_tokens.reset();
+    ThoughtReply off(runner, request, prompt + "[THINK][/THINK]",
+                     Initial::kContent);
+    Expect(off.Write("[THINK]") == "[THINK][/THINK]",
+           "thinking off holds although the prompt asked for it already");
+  }
+}
+
+// Gemma 4 opens a channel of its own, except behind a tool result, where the
+// template opened it already.
+void TestThinkingControlsOfAChannelHeader() {
+  class ChannelRunner final : public ThoughtRunner {
+  public:
+    ChannelRunner()
+        : ThoughtRunner(superroc::server::Gemma4ReasoningTags(),
+                        Format::kQwen) {}
+    bool ThinksByDefault() const override {
+      return superroc::server::kGemma4ThinksByDefault;
+    }
+  };
+  const ChannelRunner runner;
+  using superroc::tokenization::ChatRole;
+  const std::string open = "<|channel>thought\n";
+  const std::string earlier = open + "old<channel|>No.";
+  ChatRequest turn({{ChatRole::kUser, "Umbrella?"}});
+  ChatRequest result({{ChatRole::kUser, "Umbrella?"},
+                      {ChatRole::kAssistant, ""},
+                      {ChatRole::kTool, "rain"}});
+  const auto reply = [&](const ChatRequest& request, std::string prompt) {
+    return ThoughtReply(runner, request, prompt,
+                        superroc::server::Gemma4InitialOutputState(request));
+  };
+  for (auto* request : {&turn, &result}) {
+    Expect(superroc::server::Gemma4InitialOutputState(*request) ==
+               Initial::kContent,
+           "the template does not think unless it is told to");
+    auto silent = reply(*request, earlier);
+    Expect(silent.Write(open) == open + "<channel|>" &&
+               silent.Write("Yes.") == open + "<channel|>Yes.",
+           "so a thought that nobody asked for is closed as it opens");
+    auto plain = reply(*request, earlier);
+    Expect(plain.Write("Yes.") == "Yes." &&
+               !plain.sampler().ReasoningBudgetActive(),
+           "and an answer runs free from its first word");
+    request->reasoning.enabled = true;
+    request->reasoning.budget_tokens = 2;
+  }
+  Expect(superroc::server::Gemma4InitialOutputState(turn) == Initial::kAuto,
+         "the model decides whether a turn starts with a thought");
+  auto own = reply(turn, earlier);
+  Expect(own.Write(open + "ab") == open + "ab<channel|>" &&
+             own.Banned("<|channel>"),
+         "the header of the thought is not counted");
+  auto answer = reply(turn, earlier);
+  Expect(answer.Write("Yes, take one.") == "Yes, take one.",
+         "an answer without a thought is not cut");
+
+  Expect(
+      superroc::server::Gemma4InitialOutputState(result) == Initial::kReasoning,
+      "behind a tool result the prompt leaves the thought open");
+  auto opened = reply(result, earlier + open);
+  Expect(opened.Write("ab") == "ab<channel|>" && opened.Banned("<|channel>") &&
+             opened.Write("Yes.") == "ab<channel|>Yes.",
+         "it is counted from the start and is the last one");
+
+  result.reasoning.enabled = false;
+  result.reasoning.budget_tokens.reset();
+  auto off = reply(result, earlier);
+  Expect(off.Write(open) == open + "<channel|>",
+         "thinking off closes the thought behind its whole header");
+
+  // A family whose messages name their recipient in ordinary text: with tools
+  // the end leaves the choice of the next one to the model.
+  class Recipients final : public ThoughtRunner {
+  public:
+    Recipients()
+        : ThoughtRunner({.start = " to=self<|content_text|>",
+                         .forced_end = "<|end_message|><|message_model|>"
+                                       " to=user<|content_text|>",
+                         .ends = {"<|end_message|>"},
+                         .model_opens = true,
+                         .opener_is_tag = false,
+                         .message_start = "<|message_model|>"},
+                        Format::kQwen) {}
+    bool UnconstrainedNativeTools() const override { return true; }
+    std::string ReasoningForcedEnd(const ChatRequest& request) const override {
+      return request.tools.empty() ? ThoughtRunner::ReasoningForcedEnd(request)
+                                   : "<|end_message|><|message_model|>";
+    }
+  };
+  const Recipients recipients;
+  const std::string thought = " to=self<|content_text|>ab";
+  const std::string next = "<|end_message|><|message_model|>";
+  const std::string user = " to=user<|content_text|>";
+  auto plain = ShellRequest(true, 2);
+  plain.tools.clear();
+  ThoughtReply to_user(recipients, plain, "", Initial::kReasoning);
+  Expect(to_user.Write(thought) == thought + next + user,
+         "without tools the answer follows");
+  to_user.Write("mail(to = sel");
+  Expect(!to_user.sampler().IsBanned('f') &&
+             !to_user.sampler().ReasoningBanActive(),
+         "the words of a header are free in the text of the answer");
+  to_user.Write("f)<|message_model|> to=sel");
+  Expect(!to_user.sampler().IsBanned('f'),
+         "also behind a quoted start of a message: the text goes on until the "
+         "message ends");
+  to_user.Write(next + " to=sel");
+  Expect(to_user.sampler().IsBanned('f'), "and refused in the next header");
+  // Thinking off as a budget of nothing: the prompt opens the answer.
+  plain.reasoning.budget_tokens = 0;
+  ThoughtReply opened_answer(recipients, plain,
+                             "<|message_model|>" + user + "Mail?" + next + user,
+                             Initial::kContent);
+  opened_answer.Write("mail(to=sel");
+  Expect(!opened_answer.sampler().IsBanned('f'),
+         "also where the prompt wrote the header");
+  ThoughtReply opened_header(recipients, plain,
+                             "<|message_model|>" + user + "Mail?" + next,
+                             Initial::kContent);
+  opened_header.Write(" to=sel");
+  Expect(opened_header.sampler().IsBanned('f'), "but not where it did not");
+
+  ThoughtReply chooses(recipients, ShellRequest(true, 2), "",
+                       Initial::kReasoning);
+  Expect(chooses.Write(thought) == thought + next,
+         "with tools the model names the recipient");
+  chooses.Write(" to=se");
+  Expect(!chooses.sampler().IsBanned('l'), "a word may start like it");
+  chooses.Write("l");
+  Expect(chooses.sampler().IsBanned('f'), "any but itself");
+  chooses.Write("l<|content_text|>(to=sel");
+  Expect(!chooses.sampler().IsBanned('f'), "and the call goes on");
+
+  // The name of an offered tool may begin with the word for the model itself.
+  auto request = ShellRequest(true, 2);
+  request.tools.front().name = "self_check";
+  ThoughtReply named(recipients, request, "", Initial::kReasoning);
+  named.Write(thought);
+  named.Write(" to=sel");
+  Expect(!named.sampler().IsBanned('f'), "its name can be written");
+  named.Write("f");
+  Expect(named.Banned("<|content_text|>"), "the end of the header decides");
+  Expect(named.Write("_check<|content_text|>{}") ==
+             thought + next + " to=self_check<|content_text|>{}",
+         "and the tool is called");
+}
+
+// With tools the grammar knows where the thought ends: at a call the model
+// opens, however many tokens that takes, and not at one it only quotes.
+void TestThinkingBudgetFollowsTheGrammar() {
+  using Format = ThoughtRunner::Format;
+  const TextModelRunner::ReasoningTags tags{
+      .start = "<think>",
+      .forced_end = "</think>",
+      .ends = {"</think>", "<tool_call>"}};
+  const auto request = ShellRequest(true, 24);
+  const ThoughtRunner qwen(tags, Format::kQwen);
+  ThoughtReply quoted(qwen, request, "<think>", Initial::kReasoning);
+  Expect(quoted.Write("The tag `<tool_call>` opens a call.") ==
+             "The tag `<tool_call>` opens a call</think>.",
+         "a tag the thought only quotes does not stop the count");
+
+  // The budget runs out in the middle of the call's header, and again in its
+  // argument: neither gets an end forced into it.
+  const std::string call =
+      "<tool_call>\n<function=shell>\n<parameter=cmd>\n"
+      "ls -la /work\n</parameter>\n</function>\n</tool_call>";
+  for (const std::string& thought :
+       {std::string(20, 'a'), std::string(3, 'a')}) {
+    ThoughtReply reply(qwen, request, "<think>", Initial::kReasoning);
+    Expect(reply.Write(thought + call) == thought + call,
+           "a call without the thought's own end is not cut");
+  }
+
+  // This family's call opens with ordinary text, no control token.
+  const ThoughtRunner spelled({.start = "<think>",
+                               .forced_end = "\n</think>\n\n",
+                               .ends = {"</think>"}},
+                              Format::kMiniCpm5);
+  const std::string function =
+      "plan<function name=\"shell\"><param name=\"cmd\">ls -la /work</param>"
+      "</function>";
+  ThoughtReply direct(spelled, request, "<think>", Initial::kReasoning);
+  Expect(direct.Write(function) == function,
+         "nor one that no control token opens");
+  ThoughtReply spent(spelled, request, "<think>", Initial::kReasoning);
+  Expect(spent.Write(std::string(23, 'a')) ==
+             std::string(23, 'a') + "\n</think>\n\n",
+         "the forced end is written to its last byte");
+}
+
+void TestThoughtEndsAndCloseMessage() {
+  auto tags = superroc::server::FlintReasoningTags();
+  tags.model_opens = false;
+  tags.leading_only = false;
+  const ThoughtRunner prompted(tags, ThoughtRunner::Format::kQwen);
+  using superroc::tokenization::ChatRole;
+  ChatRequest request({{ChatRole::kUser, "Quote the tag."}});
+  request.reasoning.budget_tokens = 4;
+  ThoughtReply plain(prompted, request, "<think>", Initial::kReasoning);
+  Expect(plain.Write("a<tool_call>bc") == "a<tool_call>bc</think>",
+         "without tools a call tag is a word of the thought like any other");
+  request.tools = ShellRequest({}, {}).tools;
+  request.tool_choice = ChatRequest::ToolChoice::kNone;
+  ThoughtReply none(prompted, request, "<think>", Initial::kReasoning);
+  Expect(none.Write("a<tool_call>bc") == "a<tool_call>bc</think>",
+         "the same with tool_choice none");
+
+  // Words in front of the end: the request's, else the family's. They count
+  // inside the budget, one token a letter here.
+  auto family = superroc::server::FlintReasoningTags();
+  family.close_message = "Enough.";
+  const ThoughtRunner runner(family);
+  const auto closes = [&](std::optional<std::string> words, std::size_t budget,
+                          const std::string& text) {
+    request = ChatRequest({{ChatRole::kUser, "Say hello."}});
+    request.reasoning.budget_tokens = budget;
+    request.reasoning.close_message = std::move(words);
+    ThoughtReply reply(runner, request, "", Initial::kAuto);
+    return reply.Write("<think>" + text).substr(7);
+  };
+  Expect(closes({}, 16, "abcdefgh") == "abcdefgh Enough.</think>" &&
+             closes("bye.", 16, "abcdefghijk") == "abcdefghijk bye.</think>",
+         "the thought and the words are as long as the budget");
+  Expect(closes({}, 16, "abcdefg ") == "abcdefg Enough.</think>" &&
+             closes("\nbye.", 16, "abcdefghijk") == "abcdefghijk\nbye.</think>",
+         "one white space stands in front of the words");
+  Expect(closes({}, 9, "a") == "a Enough.</think>" &&
+             closes({}, 8, "abcdefgh") == "abcdefgh</think>",
+         "words that leave no room for a thought are left out");
+  Expect(
+      closes("", 16, std::string(16, 'a')) == std::string(16, 'a') + "</think>",
+      "an empty message switches the family's off");
+  Expect(closes({}, 0, "") == "</think>", "nor has an empty thought");
+  Expect(closes({}, 16, "abc</think>") == "abc</think>",
+         "nor one that the model ends itself");
+  request.reasoning.enabled = false;
+  ThoughtReply off(runner, request, "", Initial::kAuto);
+  Expect(off.Write("<think>") == "<think></think>",
+         "thinking off writes no message");
+
+  // A cut thought ends on a line of its own; one that never began is empty.
+  auto lines = superroc::server::FlintReasoningTags();
+  lines.forced_end = "\n</think>";
+  const ThoughtRunner broken(lines);
+  request = ChatRequest({{ChatRole::kUser, "Say hello."}});
+  request.reasoning.enabled = false;
+  ThoughtReply empty(broken, request, "", Initial::kAuto);
+  Expect(empty.Write("<think>") == "<think></think>",
+         "thinking off leaves no line break as reasoning");
+  request.reasoning.enabled = true;
+  request.reasoning.budget_tokens = 2;
+  ThoughtReply cut(broken, request, "", Initial::kAuto);
+  Expect(cut.Write("<think>a") == "<think>a\n</think>",
+         "a budget cuts on a line of its own, which it counts");
+
+  // Tags that are plain text here: no budget, and a line in the log.
+  const ThoughtRunner foreign(
+      {.start = "<reason>", .forced_end = "</reason>", .ends = {"</reason>"}});
+  Expect(foreign.BuildReasoningBudget(4, {}) == nullptr,
+         "tags without control tokens build no budget");
+  // Only the natural end has to be one token.
+  auto more = superroc::server::FlintReasoningTags();
+  more.ends = {"</think>", "<|other|>"};
+  const auto budget = ThoughtRunner(more).BuildReasoningBudget(4, {});
+  Expect(budget && budget->ends ==
+                       std::vector<TextRunnerToken>{
+                           ThoughtRunner::Control("</think>")},
+         "a call opener of several tokens does not cost the family its budget");
+}
+
+// The answer watch closes a thought as the loop guard does: the words of the
+// close message, then the tag, and the reply behind it is free.
+void TestAnswerWatchOfAFamily() {
+  auto tags = superroc::server::FlintReasoningTags();
+  tags.close_message = "Done.";
+  const ThoughtRunner runner(tags);
+  const auto guard = runner.BuildReasoningLoopGuard(
+      {}, {}, {.message = tags.close_message}, {.times = 2, .gap = 4});
+  Expect(guard && guard->repeats == 0 && guard->answer.times == 2 &&
+             guard->texts && guard->texts->size() == runner.VocabularySize(),
+         "the watch stands without a loop guard and knows the vocabulary");
+  Expect(runner.BuildReasoningLoopGuard({}, {}, {.message = tags.close_message},
+                                        {.times = 3, .gap = 0})
+                 ->texts == guard->texts,
+         "all requests share one table of texts");
+  superroc::sampling::SamplingConfig sampling;
+  sampling.reasoning_loop_guard = guard;
+  sampling.Validate();
+  // What the reply holds once the model wrote `text`, or once the watch ended
+  // the thought.
+  const auto write = [&](std::string_view text) {
+    superroc::sampling::SamplerState sampler(sampling);
+    std::string reply;
+    for (const auto token : runner.Tokenize(text)) {
+      sampler.Accept(token);
+      reply += runner.Decode(std::span(&token, 1));
+      while (const auto forced = sampler.ForcedToken()) {
+        sampler.Accept(*forced);
+        reply += runner.Decode(std::span(&*forced, 1));
+      }
+      if (sampler.AnswerWatchFired())
+        break;
+    }
+    return reply;
+  };
+  Expect(write("<think>so B. thus B. so B.") ==
+             "<think>so B. thus B. Done.</think>",
+         "it closes the thought with the family's words");
+  constexpr std::string_view kAnswers =
+      "<think>so B.</think>so B. thus B. so B.";
+  Expect(write(kAnswers) == kAnswers, "only the thought is read");
+}
+
+// The operator's words stand behind the opener at the end of the prompt, count
+// inside the budget and come back as the beginning of the thought.
+void TestOpeningWords() {
+  using superroc::server::WriteOpeningWords;
+  using superroc::tokenization::ChatRole;
+  const ThoughtRunner runner(superroc::server::QwenReasoningTags(),
+                             ThoughtRunner::Format::kQwen);
+  const auto opened = [&](const ThoughtRunner& family,
+                          const ChatRequest& request, std::string_view prompt,
+                          Initial initial = Initial::kReasoning) {
+    auto tokens = family.Tokenize(prompt);
+    const auto text = WriteOpeningWords(family, request, initial, &tokens);
+    Expect(family.Decode(tokens) == std::string(prompt) + text,
+           "what the reader gets is what the prompt got, and nothing in front "
+           "of it changed");
+    return text;
+  };
+  const std::string prompt = "hi<think>old</think>yes<think>\n";
+  ChatRequest request({{ChatRole::kUser, "Say hello."}});
+  Expect(opened(runner, request, prompt).empty(), "no words by default");
+  request.reasoning.open_message = "In short:";
+  Expect(opened(runner, request, prompt) == "In short:",
+         "the words begin the thought");
+  Expect(opened(runner, request, "hi<think>\nI say").empty(),
+         "a thought that a client began goes on as it is");
+  Expect(opened(runner, request, "hi<think>\n\n</think>").empty(),
+         "one that is closed already is not opened");
+  request.reasoning.open_message = "Short.</think>I will";
+  Expect(opened(runner, request, prompt) == "Short.",
+         "the words cannot end the thought");
+  request.reasoning.open_message = "In short:";
+  request.reasoning.enabled = false;
+  Expect(opened(runner, request, prompt).empty(), "nor with thinking off");
+  request.reasoning.enabled = true;
+  request.reasoning.budget_tokens = 0;
+  Expect(opened(runner, request, prompt).empty(), "nor with a budget of none");
+  request.reasoning.budget_tokens = 11;
+  Expect(opened(runner, request, prompt).empty(),
+         "words that use up the budget are left out");
+  // The line behind the opener, nine letters of the words, two of the thought
+  // and the line in front of the end.
+  request.reasoning.budget_tokens = 13;
+  const auto text = opened(runner, request, prompt);
+  ThoughtReply reply(runner, request, prompt + text, Initial::kReasoning);
+  Expect(text == "In short:" && reply.Write("a") == "a" &&
+             reply.Write("b") == "ab\n</think>",
+         "the words count inside the budget");
+
+  request.reasoning.budget_tokens.reset();
+  const ThoughtRunner flint(superroc::server::FlintReasoningTags());
+  Expect(opened(flint, request, "hi", Initial::kAuto).empty(),
+         "a model that opens its thought itself is left alone");
+  request.messages.back().images.emplace_back();
+  Expect(opened(runner, request, prompt).empty(),
+         "nor does a prompt with pictures change");
+}
+
+// A reply whose beginning is settled gets it from the prompt, and its reader
+// sees it all the same.
+void TestSettledOpening() {
+  using superroc::server::WriteSettledOpening;
+  using superroc::tokenization::ChatRole;
+  struct Settled : ThoughtRunner {
+    using ThoughtRunner::ThoughtRunner;
+    [[nodiscard]] std::string SettledOpening(
+        const ChatRequest& request) const override {
+      return request.reasoning.enabled.value_or(true) ? "" : "<think></think>";
+    }
+  };
+  const Settled runner(superroc::server::QwenReasoningTags());
+  ChatRequest request({{ChatRole::kUser, "Say hello."}});
+  auto tokens = runner.Tokenize("hi");
+  Expect(WriteSettledOpening(runner, request, &tokens).empty() &&
+             runner.Decode(tokens) == "hi",
+         "nothing is settled by default");
+  request.reasoning.enabled = false;
+  Expect(WriteSettledOpening(runner, request, &tokens) == "<think></think>" &&
+             runner.Decode(tokens) == "hi<think></think>",
+         "the prompt ends with the opening, and the reader gets it");
+  request.messages.back().images.emplace_back();
+  Expect(WriteSettledOpening(runner, request, &tokens).empty() &&
+             runner.Decode(tokens) == "hi<think></think>",
+         "a prompt with pictures stays as it is");
+}
+
+// Budgets of 0, 1 and 2 tokens for a model that would think forever: what the
+// reply holds up to the answer, one token a letter. Everything in front of the
+// tag is thought, and it is as long as the budget says.
+void TestSmallBudgetsOfEveryFamily() {
+  using namespace superroc::server;
+  struct Family {
+    std::string name;
+    TextModelRunner::ReasoningTags tags;
+    std::string prompt;
+    /// What the model writes to open its thought; empty where the prompt does.
+    std::string opener;
+    /// Empty where the header of the thought is refused before it is written.
+    std::array<std::string, 3> ends;
+  };
+  const std::array<std::string, 3> tag = {"</think>", "a</think>",
+                                          "aa</think>"};
+  const std::array<std::string, 3> line = {"</think>", "\n</think>",
+                                           "a\n</think>"};
+  const std::array<std::string, 3> lines = {"</think>\n\n", "\n</think>\n\n",
+                                            "a\n</think>\n\n"};
+  const auto none = [](auto&) {};
+  std::vector<Family> families = {
+      {"LFM2.5 8B", ChassisTags(none, "lfm2.5-8b-a1b"), "", "<think>", line},
+      {"Flint", ChassisTags([](auto& c) { c.flint = true; }), "", "<think>",
+       tag},
+      {"NemoChonk",
+       NemoChonkReasoningTags(),
+       "",
+       "[THINK]",
+       {"[/THINK]", "a[/THINK]", "aa[/THINK]"}},
+      {"Gemma 4",
+       Gemma4ReasoningTags(),
+       "",
+       "<|channel>thought\n",
+       {"<channel|>", "a<channel|>", "aa<channel|>"}},
+      {"Gemma 4 behind a tool",
+       Gemma4ReasoningTags(),
+       "<|channel>thought\n",
+       "",
+       {"<channel|>", "a<channel|>", "aa<channel|>"}},
+      {"Inkling 2",
+       ChassisTags([](auto& c) { c.inkling2 = true; }),
+       "<|message_model|>",
+       "<|content_thinking|>",
+       {"<|end_message|><|message_model|>", "a<|end_message|><|message_model|>",
+        "aa<|end_message|><|message_model|>"}},
+      {"Glimmer",
+       ChassisTags([](auto& c) { c.attention_only = true; }),
+       "<|start|>assistant",
+       " to=self<|message|>",
+       {"", "a<|eom|><|start|>assistant to=user<|message|>",
+        "aa<|eom|><|start|>assistant to=user<|message|>"}}};
+  // Where the prompt opens the thought: directly behind the tag, and behind
+  // the line break that some templates write.
+  for (const std::string blank : {"", "\n"}) {
+    families.push_back(
+        {"Qwen", ChassisTags(none), "<think>" + blank, "", line});
+    families.push_back(
+        {"Flash-Next", QwenReasoningTags(), "<think>" + blank, "", line});
+    families.push_back(
+        {"DeepSeek", DeepSeekReasoningTags(), "<think>" + blank, "", tag});
+    families.push_back({"Ling 3", NativeCallReasoningTags("<tool_call>"),
+                        "<think>" + blank, "", tag});
+    families.push_back({"Nanbeige", ChassisTags(none, {}, true),
+                        "<think>" + blank, "", lines});
+    families.push_back({"MiniCPM5",
+                        ChassisTags([](auto& c) { c.minicpm5 = true; }),
+                        "<think>" + blank, "", lines});
+    families.push_back({"LFM2.5 24B", ChassisTags(none, "lfm2.5-24b-a2b"),
+                        "<think>" + blank, "", line});
+    families.push_back(
+        {"North",
+         ChassisTags([](auto& c) { c.cohere2moe = true; }),
+         "<|START_THINKING|>" + blank,
+         "",
+         {"<|END_THINKING|>", "a<|END_THINKING|>", "aa<|END_THINKING|>"}});
+  }
+  for (const auto& family : families)
+    for (std::size_t budget = 0; budget < family.ends.size(); ++budget) {
+      const ThoughtRunner runner(family.tags, ThoughtRunner::Format::kQwen);
+      ChatRequest request({{superroc::tokenization::ChatRole::kUser, "Go."}});
+      request.reasoning.enabled = true;
+      request.reasoning.budget_tokens = budget;
+      ThoughtReply thinks(
+          runner, request, "Go." + family.prompt,
+          family.opener.empty() ? Initial::kReasoning : Initial::kAuto);
+      if (family.ends[budget].empty()) {
+        (void)thinks.Write(" to=sel");
+        Expect(thinks.sampler().IsBanned('f'),
+               family.name + ": a budget of nothing opens no thought");
+        continue;
+      }
+      std::string reply = thinks.Write(family.opener);
+      for (int more = 0; more < 5 && reply.find(family.tags.ends.front()) ==
+                                         std::string::npos;
+           ++more)
+        reply = thinks.Write("a");
+      Expect(reply == family.opener + family.ends[budget],
+             family.name + " with a budget of " + std::to_string(budget) +
+                 ": " + reply);
+    }
+}
+
+// The words may come from a client, and people paste the text that a model's
+// card gives for this, tag and all.
+void TestCloseMessageHoldsNoTags() {
+  const ThoughtRunner runner(superroc::server::QwenReasoningTags(),
+                             ThoughtRunner::Format::kQwen);
+  const auto closes = [&](std::string words, std::size_t budget) {
+    ChatRequest request({{superroc::tokenization::ChatRole::kUser, "Go."}});
+    request.reasoning.budget_tokens = budget;
+    request.reasoning.close_message = std::move(words);
+    ThoughtReply thinks(runner, request, "Go.<think>\n", Initial::kReasoning);
+    std::string reply = thinks.Write("");
+    while (reply.size() < 40 && reply.find("</think>") == std::string::npos)
+      reply = thinks.Write("a");
+    Expect(!thinks.sampler().ForcedToken(), "nothing is left to force");
+    return reply;
+  };
+  Expect(closes("\n\nTime is up.\n</think>\n\n", 16) ==
+             "aa\n\nTime is up.\n</think>",
+         "a pasted end is the family's own, written once");
+  Expect(closes("Done.</think>Yes", 8) == "a Done.\n</think>",
+         "nothing behind it reaches the answer");
+  Expect(closes("</think>", 4) == "aaa\n</think>" &&
+             closes("\n", 4) == "aaa\n</think>",
+         "a tag or a line break alone are no words");
+  Expect(closes("No <tool_call>", 8) == "aaaa No\n</think>",
+         "a call does not begin in a thought");
+  // A control token of no meaning to the thought is spelled in letters.
+  ChatRequest request({{superroc::tokenization::ChatRole::kUser, "Go."}});
+  request.reasoning.budget_tokens = 40;
+  request.reasoning.close_message = "Stop <|end_message|>";
+  superroc::sampling::SamplingConfig sampling;
+  superroc::server::ArmReasoningControls(runner, request, Initial::kReasoning,
+                                         runner.Tokenize("<think>\n"),
+                                         &sampling);
+  Expect(
+      sampling.reasoning_budget &&
+          std::ranges::count_if(sampling.reasoning_budget->forced,
+                                [](auto token) { return token >= 256; }) == 1,
+      "only the end of the thought is a control token");
 }
 
 void TestServerInstructionsAreFraming() {
@@ -3636,6 +5857,166 @@ void TestCanonicalCacheKeepsOnlyPromptState() {
   }
 }
 
+// A runner whose passes of fewer than 128 rows take other kernels
+// (prompt_min_pass_rows): beside other requests a prompt is read in steps, and
+// none of them may be such a short pass that the same prompt does not have
+// when it is read alone.
+void TestStepsLeaveNoShortPass() {
+  using Pass = std::pair<std::size_t, std::size_t>;
+  const auto passes = [](std::size_t minimum, std::size_t tokens,
+                         std::size_t stable, std::size_t warm,
+                         std::size_t budget) {
+    auto runner = std::make_shared<ComponentInPassRunner>();
+    runner->prompt_min_pass_rows = minimum;
+    TextRunnerPool pool(runner, 1);
+    if (warm != 0) {
+      auto first = pool.Acquire(std::vector<TextRunnerToken>(warm, 1), {}, {},
+                                {}, true, warm);
+      while (!first.prefill_complete())
+        (void)first.Prefill(16384);
+      first.Commit();
+    }
+    auto request = pool.Acquire(std::vector<TextRunnerToken>(tokens, 1), {}, {},
+                                {}, true, stable);
+    std::vector<Pass> out;
+    std::size_t at = request.cached_prompt_tokens();
+    while (!request.prefill_complete()) {
+      const std::size_t rows = request.Prefill(budget).consumed_tokens;
+      Expect(rows != 0, "a step reads something");
+      out.emplace_back(at, at + rows);
+      at += rows;
+    }
+    Expect(at == tokens, "the steps read the whole prompt");
+    request.Invalidate();
+    return out;
+  };
+  bool short_without = false;
+  for (const std::size_t warm : {0, 1003}) {
+    for (const std::size_t tokens :
+         {1100, 1536, 1537, 1600, 2070, 2600, 3100, 3199, 3200, 4097}) {
+      for (const std::size_t tail : {0, 7, 40, 200}) {
+        const auto alone = passes(128, tokens, tokens - tail, warm, 16384);
+        for (const std::size_t budget : {64, 128, 512}) {
+          for (const auto& pass :
+               passes(128, tokens, tokens - tail, warm, budget)) {
+            const std::size_t rows = pass.second - pass.first;
+            Expect(rows >= 128 || std::ranges::find(alone, pass) != alone.end(),
+                   "a step leaves no short pass that the lone prompt lacks");
+            Expect(rows < budget + 4 * 128, "a step stays near its budget");
+          }
+        }
+        for (const auto& pass : passes(0, tokens, tokens - tail, warm, 512))
+          short_without |= pass.second - pass.first < 128 &&
+                           std::ranges::find(alone, pass) == alone.end();
+      }
+    }
+  }
+  Expect(short_without, "without the rule some prompt has such a pass");
+}
+
+// The same rule once more: the widest pass can hold the stable boundary and not
+// the prompt end. The few tokens behind the boundary must not become a pass of
+// their own, neither alone nor in steps.
+void TestStableBoundaryLeavesNoShortRest() {
+  const auto passes = [](std::size_t minimum, std::size_t tokens,
+                         std::size_t tail, std::size_t budget) {
+    auto runner = std::make_shared<ComponentInPassRunner>();
+    runner->prompt_min_pass_rows = minimum;
+    runner->pass_rows = 1024;
+    runner->reach_prompt_end = true;
+    TextRunnerPool pool(runner, 1);
+    auto request = pool.Acquire(std::vector<TextRunnerToken>(tokens, 1), {}, {},
+                                {}, true, tokens - tail);
+    std::vector<std::size_t> out;
+    while (!request.prefill_complete())
+      out.push_back(request.Prefill(budget).consumed_tokens);
+    request.Invalidate();
+    return out;
+  };
+  bool short_without = false;
+  for (std::size_t tokens = 1000; tokens < 1200; ++tokens) {
+    for (const std::size_t tail : {2, 3, 4}) {
+      for (const std::size_t budget : {512, 1024, 16384}) {
+        std::size_t read = 0;
+        for (const std::size_t rows : passes(128, tokens, tail, budget)) {
+          Expect(rows >= 128 && rows <= 1024,
+                 "no short pass behind the stable boundary");
+          read += rows;
+        }
+        Expect(read == tokens, "the passes read the whole prompt");
+      }
+      const auto without = passes(0, tokens, tail, 16384);
+      short_without |= without.back() < 128;
+    }
+  }
+  Expect(short_without, "without the rule some prompt has such a pass");
+}
+
+// With the disk cache the rule holds where the runner copies inside a pass for
+// the disk too. Where it cannot, the pass still ends at the boundary.
+void TestStableBoundaryLeavesNoShortRestWithADisk() {
+  for (const bool to_disk : {true, false}) {
+    TemporaryDirectory directory;
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<InPassRunnerOver<PersistentSnapshotRunner>>(
+        stats, "artifact-A");
+    runner->to_disk = to_disk;
+    runner->widest = 16;
+    runner->min_rows = 4;
+    TextRunnerPool pool(runner, 1,
+                        TextRunnerDiskCacheOptions{
+                            .directory = directory.path(),
+                            .capacity_bytes = 4096,
+                            .staging_capacity_bytes = 4096,
+                        });
+    auto request =
+        pool.Acquire(std::vector<TextRunnerToken>(18, 1), {}, {}, {}, true, 16);
+    while (!request.prefill_complete())
+      (void)request.Prefill(64);
+    request.Commit();
+    Expect(stats->prefill_spans == (to_disk ? std::vector<std::size_t>{14, 4}
+                                            : std::vector<std::size_t>{16, 2}),
+           "the tokens behind the boundary are a short pass only for a runner "
+           "that cannot copy inside a pass for the disk");
+  }
+}
+
+// The other side of the same rule: read alone, a prompt a little longer than
+// the widest pass must not end in a short pass that it does not have beside
+// other requests.
+void TestWidestPassLeavesNoShortRest() {
+  const auto passes = [](std::size_t tokens, std::size_t budget,
+                         std::size_t widest, std::size_t minimum) {
+    std::vector<std::size_t> out;
+    for (std::size_t left = tokens; left != 0; left -= out.back()) {
+      out.push_back(PromptPassRows(left, budget, widest, minimum));
+      Expect(out.back() != 0 && out.back() <= std::min(left, widest),
+             "a pass holds something and fits");
+    }
+    return out;
+  };
+  constexpr std::size_t kAlone = std::numeric_limits<std::size_t>::max();
+  for (const std::size_t minimum : {2, 128}) {
+    for (const std::size_t widest : {512, 4096}) {
+      for (std::size_t tokens = minimum; tokens < 3 * widest; ++tokens)
+        for (const std::size_t rows : passes(tokens, kAlone, widest, minimum))
+          Expect(rows >= minimum, "no short pass behind a wide one");
+    }
+  }
+  Expect(passes(4100, kAlone, 4096, 128) == std::vector<std::size_t>{3972, 128},
+         "the wide pass ends earlier");
+  Expect(passes(4100, kAlone, 4096, 0) == std::vector<std::size_t>{4096, 4},
+         "without a limit the pass is as wide as it can be");
+  Expect(
+      passes(8192, kAlone, 4096, 128) == std::vector<std::size_t>{4096, 4096},
+      "full passes stay full");
+  Expect(passes(100, kAlone, 4096, 128) == std::vector<std::size_t>{100},
+         "a short prompt is one short pass");
+  Expect(PromptPassRows(5000, 512, 4096, 128) == 512 &&
+             PromptPassRows(5000, 0, 4096, 128) == 0,
+         "a step budget is kept");
+}
+
 // A runner whose prompt state depends on the cut points
 // (canonical_min_pass_rows): with the canonical cache a prompt is cut and
 // checkpointed only on multiples of 64 rows with that many rows on both
@@ -3808,142 +6189,186 @@ void TestCanonicalCacheCutsOnAllowedRows() {
   }
 }
 
-int main(int argc, char** argv) {
-  if (argc == 2 && std::string_view(argv[1]) == "--independent-cold") {
-    if (::setenv("SUPERROC_COLD_NO_SNAPSHOTS", "1", 1) != 0 ||
-        ::setenv("SUPERROC_TAIL_CAPTURE", "192", 1) != 0)
-      return 2;
-    if (::setenv("SUPERROC_COLD_SKIP_COPIES", "1", 1) != 0)
-      return 2;
-    TestIndependentColdText();
-    TestColdCopiesWithFixedCuts();
-    return 0;
+// A session's bytes grow with the context: 1 GiB fixed plus 48 KiB a token.
+void TestLargestFittingContext() {
+  using superroc::server::LargestFittingContext;
+  constexpr std::size_t kGiB = 1ULL << 30;
+  const auto claim = [](std::uint32_t context) {
+    return kGiB + static_cast<std::size_t>(context) * 48 * 1024;
+  };
+  Expect(LargestFittingContext(128000, 1, 16 * kGiB, claim) == 128000,
+         "the whole context is served when it fits");
+  Expect(LargestFittingContext(128000, 1, claim(128000), claim) == 128000,
+         "the wanted context may fill the memory");
+  for (const std::size_t sessions : {1U, 2U, 4U}) {
+    const std::size_t capacity = 6 * kGiB;
+    const auto context =
+        LargestFittingContext(128000, sessions, capacity, claim);
+    const auto step = std::max(1024U, std::bit_floor(context) / 8);
+    Expect(context >= 2048 && context < 128000 && context % step == 0,
+           "a smaller context is a round number");
+    const std::size_t room = capacity - capacity / 16;
+    Expect(sessions * claim(context) <= room &&
+               sessions * claim(context + step) > room,
+           "it is the largest round one that leaves a sixteenth free");
   }
-  if (argc == 2 && std::string_view(argv[1]) == "--canonical-cache") {
-    // SUPERROC_CANONICAL_CACHE is read once, so arm it before the first
-    // request in this process.
-    if (::setenv("SUPERROC_CANONICAL_CACHE", "1", 1) != 0)
-      return 2;
-    // The late checkpoint is asked for as well: without the cut rule this
-    // makes the component runner capture inside its pass.
-    if (::setenv("SUPERROC_TAIL_CAPTURE", "192", 1) != 0)
-      return 2;
-    TestCanonicalCacheKeepsOnlyPromptState();
-    TestCanonicalCacheCutsOnAllowedRows();
-    return 0;
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--tail-capture") {
-    // Dual in-pass capture: SUPERROC_TAIL_CAPTURE is read
-    // once, so arm it before the first request in this process. This mode
-    // runs the pair plumbing alone; the default invocation (env unset)
-    // asserts the pair is never queried.
-    if (::setenv("SUPERROC_TAIL_CAPTURE", "192", 1) != 0)
-      return 2;
-    TestInPassPairPlumbing();
-    TestGridCheckpointsRideInsideThePass();
-    return 0;
-  }
-  TestLlamaRenderPrompt();
-  TestLlamaIncrementalTextNotExact();
-  TestRawPromptBosRule();
-  TestPromptCountingValidatesCapabilitiesBeforeInference();
-  TestFlintToolGrammarStartsInTheAutoPhase();
-  TestServerInstructionsAreFraming();
-  TestUnconstrainedNativeToolsSkipTheGrammar();
-  TestPreparedConstraintVocabularyKeepsGrammarBehavior();
-  // The cache warning assertion in this binary matches the plain "[WARN]
-  // [cache]" text captured from a redirected sink; a TTY stderr tints it.
-  ::setenv("NO_COLOR", "1", 1);
-  TestInPassStableCheckpoint();
-  TestInPassRefusalKeepsThePassShape();
-  TestInPassFailureRetainsOnlyCompletedCheckpoints();
-  TestInPassPairPlumbing();
-  TestGridCheckpointsRideInsideThePass();
-  TestNewImageGetsAStableCheckpoint();
-  TestGeneratedFrontierForksBeforeMutation();
-  TestGeneratedFrontierPersistsForForks();
-  TestCancellationRetainsOnlyCompletedWork();
-  TestCancelledPrefillRetainsCompletedChunks();
-  TestPromptReuseCanBeDisabledPerRequest();
-  TestStableChatPrefixSurvivesInterruptedFraming();
-  TestWarmChatCheckpointsStopAtTheStableBoundary();
-  TestWarmHitAdvancesTheStableCheckpoint();
-  TestHistoryEditsRestoreIntermediateCheckpoints();
-  TestDeterministicCutsIgnoreSharedPrefixes();
-  TestDeterministicCutsIgnoreDiskSharedPrefixes();
-  TestChatFallbackSurvivesSnapshotBudgetPressure();
-  TestFullChatCheckpointRestoresWithoutSuffixPrefill();
-  TestDiskOnlyCaptureReservesBudgetBeforeCommit();
-  TestDiskPreflightAvoidsUnusableCapture();
-  TestBoundedPrefillDecodeAndPrefixReuse();
-  TestAbandonedRequestRollsBackState();
-  TestRequestBindsAndClearsCancellation();
-  TestBatchedAdvancePreservesIndependentRequests();
-  TestResourceClaimsAreValidatedBeforeAllocation();
-  TestSnapshotForkAndUnsupportedCapabilities();
-  TestSnapshotCacheBranchesOnePrefixIntoIndependentStates();
-  std::ostringstream normal_log;
-  auto* previous = std::clog.rdbuf(normal_log.rdbuf());
-  TestSnapshotRetentionUsesPromptBoundary();
-  std::clog.rdbuf(previous);
-  Expect(normal_log.str().find("action=removed") == std::string::npos &&
-             normal_log.str().find("action=skipped") == std::string::npos,
-         "routine cache replacement stays quiet");
+  Expect(LargestFittingContext(128000, 1, 6 * kGiB, claim) ==
+             LargestFittingContext(128000, 1, 6 * kGiB + (100U << 20), claim),
+         "a little more free memory does not move the context");
+  Expect(LargestFittingContext(128000, 1, kGiB, claim) == 0,
+         "nothing fits below the fixed part");
+  Expect(LargestFittingContext(128000, 1, 0, claim) == 0,
+         "no memory serves no context");
+  Expect(LargestFittingContext(1500, 1, kGiB, claim) == 0,
+         "a short model context has no smaller step");
+}
 
-  std::ostringstream eviction_log;
-  previous = std::clog.rdbuf(eviction_log.rdbuf());
-  TestEntryCapacityEvictionIsLogged();
-  std::clog.rdbuf(previous);
-  Expect(
-      eviction_log.str().find("action=removed") != std::string::npos &&
-          eviction_log.str().find("reason=entry_capacity") != std::string::npos,
-      "evicting a retained prefix for entry capacity is reported");
+void TestPromptCopyBudget() {
+  using superroc::server::PromptCopyBudgetBytes;
+  constexpr std::size_t kGiB = 1ULL << 30;
+  Expect(PromptCopyBudgetBytes(90 * kGiB, 0, 4 * kGiB, false) == 90 * kGiB,
+         "without a limit the free memory is the budget");
+  Expect(PromptCopyBudgetBytes(6 * kGiB, 0, 4 * kGiB, true) == 3 * kGiB,
+         "a dedicated card keeps half free");
+  // 16 GiB card, 5 GiB of weights, a limit of 8 GiB and 7 GiB of sessions:
+  // 4 GiB are free, which is less than the limit, but only 1 GiB is left of it.
+  Expect(PromptCopyBudgetBytes(4 * kGiB, 8 * kGiB, 7 * kGiB, false) == kGiB,
+         "the limit holds when less than the limit is free");
+  Expect(PromptCopyBudgetBytes(4 * kGiB, 8 * kGiB, 7 * kGiB, true) == kGiB / 2,
+         "and on a dedicated card too");
+  Expect(PromptCopyBudgetBytes(4 * kGiB, 8 * kGiB, 9 * kGiB, false) == 1,
+         "sessions above the limit leave nothing for copies");
+  Expect(PromptCopyBudgetBytes(2 * kGiB, 64 * kGiB, kGiB, false) == 2 * kGiB,
+         "free memory still bounds the budget");
+}
 
-  TestSnapshotCacheCapacityIsReportedAtStartup();
-  TestMeminfoAvailableExcludesFreeCma();
-  TestCgroupAvailableCountsReclaimableCache();
-  TestSnapshotStartupReportsSelectedLimits();
-  TestPersistentSnapshotRestoresAcrossPools();
-  TestSharedPrefixIsLearnedAndRestoredAcrossConversations();
-  TestRamLearnsDivergenceBoundaries();
-  TestLearnedBoundarySurvivesExactRepublication();
-  TestCoincidentCacheBoundariesShareOneCopy();
-  TestMeasuredStateIsReconciledWithClaim();
-  TestSnapshotBudgetRefusalDoesNotFailCompletedRequest();
-  std::ostringstream failure_log;
-  previous = std::clog.rdbuf(failure_log.rdbuf());
-  TestSnapshotCaptureFailureReleasesReservationAndKeepsRequestSuccessful();
-  std::clog.rdbuf(previous);
-  Expect(
-      failure_log.str().find("[WARN] [cache]") != std::string::npos &&
-          failure_log.str().find("reason=capture_failure") != std::string::npos,
-      "cache fallback retains an actionable warning");
-  std::cout << "All text model runner tests passed\n";
-  return 0;
+// The pass is the widest that serves the whole context. When none does, a
+// narrower one has to bring a quarter more context.
+void TestFitSession() {
+  using superroc::server::FitSession;
+  constexpr std::array<std::uint32_t, 4> kPasses{4096, 2048, 1024, 512};
+  const auto fit = [&](std::array<std::uint32_t, 4> contexts) {
+    std::size_t asked = 0;
+    return FitSession(128000, kPasses, [&](std::uint32_t pass) {
+      Expect(pass == kPasses.at(asked), "passes are tried widest first");
+      return contexts.at(asked++);
+    });
+  };
+  const auto is = [](superroc::server::SessionFit got, std::uint32_t context,
+                     std::uint32_t pass) {
+    return got.context == context && got.prompt_batch == pass;
+  };
+  Expect(is(fit({128000, 0, 0, 0}), 128000, 4096),
+         "the widest pass stays when the context fits");
+  Expect(is(fit({114688, 128000, 0, 0}), 128000, 2048),
+         "a narrower pass serves the whole context");
+  Expect(is(fit({3072, 28672, 40960, 45056}), 40960, 1024),
+         "a tenth more context is not worth another halving");
+  Expect(is(fit({98304, 106496, 110592, 114688}), 98304, 4096),
+         "a little more context is not worth slower prompts");
+  Expect(is(fit({0, 0, 0, 8192}), 8192, 512),
+         "the narrowest pass may be the only one that fits");
+  Expect(fit({0, 0, 0, 0}).context == 0, "nothing fits");
+
+  // A context the user asked for.
+  const auto asked = [&](std::array<std::uint32_t, 4> contexts,
+                         std::uint32_t tight) {
+    return FitSession(
+        8192, kPasses,
+        [&](std::uint32_t pass) {
+          return contexts.at(static_cast<std::size_t>(
+              std::ranges::find(kPasses, pass) - kPasses.begin()));
+        },
+        [tight](std::uint32_t pass) {
+          Expect(pass == 512, "only the narrowest pass goes without spare");
+          return tight;
+        });
+  };
+  Expect(is(asked({7168, 8192, 8192, 8192}, 8192), 8192, 2048),
+         "a narrower pass with memory to spare comes first");
+  Expect(is(asked({0, 4096, 6144, 7168}, 8192), 8192, 512),
+         "no context that fits is refused");
+  Expect(is(asked({0, 4096, 6144, 7168}, 7680), 6144, 1024),
+         "a context that does not fit names one that does");
 }
 
 namespace {
 
+/// A runner whose prompt copies are allocations of their own, so the
+/// host-memory floor governs them.
+template<typename Base>
+class DeviceCopies : public Base {
+public:
+  using Base::Base;
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    auto descriptor = Base::Descriptor();
+    descriptor.capabilities.snapshot_device_copies = true;
+    return descriptor;
+  }
+};
+
 void TestSnapshotRoomMath() {
   using superroc::server::MeminfoTotalBytes;
   using superroc::server::ResolveSnapshotFloorBytes;
-  using superroc::server::SnapshotRoomBytesFromMeminfo;
+  const auto SnapshotRoomBytesFromMeminfo =
+      [](std::string_view meminfo, superroc::server::SnapshotFloor floor,
+         std::size_t retained = 0) -> std::optional<std::int64_t> {
+    const auto available = superroc::server::MeminfoAvailableBytes(meminfo);
+    if (!available)
+      return std::nullopt;
+    return superroc::server::SnapshotRoom(*available, floor, retained);
+  };
   constexpr std::int64_t kib = 1024;
   Expect(MeminfoTotalBytes("MemTotal:       8000000 kB\n") == 8000000 * kib,
          "MemTotal parses to bytes");
   Expect(!MeminfoTotalBytes("MemAvailable:  8000000 kB\n"),
          "missing MemTotal keeps the caller's fallback");
   Expect(
-      SnapshotRoomBytesFromMeminfo("MemAvailable:  100 kB\n", 0) == 100 * kib,
+      SnapshotRoomBytesFromMeminfo("MemAvailable:  100 kB\n", {}) == 100 * kib,
       "room without a floor is MemAvailable");
-  Expect(SnapshotRoomBytesFromMeminfo(
-             "MemAvailable:  100 kB\nCmaFree:  10 kB\n", 50 * 1024) == 40 * kib,
-         "room subtracts CMA pages and the floor");
-  Expect(SnapshotRoomBytesFromMeminfo("MemAvailable:  100 kB\n", 200 * 1024) ==
-             -100 * kib,
+  Expect(
+      SnapshotRoomBytesFromMeminfo("MemAvailable:  100 kB\nCmaFree:  10 kB\n",
+                                   {.bytes = 50 * 1024}) == 40 * kib,
+      "room subtracts CMA pages and the floor");
+  Expect(SnapshotRoomBytesFromMeminfo("MemAvailable:  100 kB\n",
+                                      {.bytes = 200 * 1024}) == -100 * kib,
          "room goes negative under the floor");
-  Expect(!SnapshotRoomBytesFromMeminfo("MemTotal:  8000000 kB\n", 0),
+  Expect(!SnapshotRoomBytesFromMeminfo("MemTotal:  8000000 kB\n", {}),
          "missing MemAvailable keeps main's behaviour");
+  // A machine with less free memory than the floor keeps the minimum, until
+  // only 4 GiB are free.
+  constexpr superroc::server::SnapshotFloor floor{
+      .bytes = std::size_t{20} << 30, .minimum = std::size_t{500} << 20};
+  constexpr std::int64_t mib = 1 << 20;
+  const auto room = [&](int available_gib, std::size_t retained_mib) {
+    return SnapshotRoomBytesFromMeminfo(
+               "MemAvailable:  " + std::to_string(available_gib << 20) +
+                   " kB\n",
+               floor, retained_mib << 20)
+               .value() /
+           mib;
+  };
+  Expect(room(6, 0) == 500 && room(6, 120) == 380 && room(6, 500) == 0,
+         "6 GiB free under a floor of 20 GiB: the minimum, less what is held");
+  Expect(room(6, 2000) == -1500, "above the minimum the floor takes back");
+  Expect(room(4, 0) == 0 && room(3, 120) == -1024,
+         "4 GiB stay free whatever the minimum");
+  Expect(room(30, 2000) == 10240, "above the floor the minimum does not count");
+  // A copy for the disk alone is written and freed: on the heap it needs only
+  // the last 4 GiB free, in GPU memory it obeys the floor like any other.
+  using superroc::server::DiskCopyFloor;
+  auto heap = floor;
+  heap.heap_copies = true;
+  const auto disk_room = [&](superroc::server::SnapshotFloor copy) {
+    return superroc::server::SnapshotRoom(std::uint64_t{22} << 30,
+                                          DiskCopyFloor(copy), 0) /
+           mib;
+  };
+  Expect(disk_room(heap) == 18 * 1024 && disk_room(floor) == 2 * 1024,
+         "only a heap copy for the disk may go below the floor");
+  heap.bytes = std::size_t{1} << 30;
+  Expect(DiskCopyFloor(heap).bytes == heap.bytes,
+         "a smaller floor stays as it is");
   Expect(!ResolveSnapshotFloorBytes(0), "floor 0 is off");
   Expect(ResolveSnapshotFloorBytes(123) == 123, "explicit floors pass through");
 }
@@ -3951,7 +6376,7 @@ void TestSnapshotRoomMath() {
 void TestSnapshotFloorFlagOptions() {
   {
     auto stats = std::make_shared<FakeStats>();
-    auto runner = std::make_shared<SnapshotRunner>(stats);
+    auto runner = std::make_shared<DeviceCopies<SnapshotRunner>>(stats);
     std::ostringstream startup_log;
     auto* previous = std::clog.rdbuf(startup_log.rdbuf());
     {
@@ -3968,7 +6393,7 @@ void TestSnapshotFloorFlagOptions() {
   }
   if (superroc::server::DefaultSnapshotFloorBytes().has_value()) {
     auto stats = std::make_shared<FakeStats>();
-    auto runner = std::make_shared<SnapshotRunner>(stats);
+    auto runner = std::make_shared<DeviceCopies<SnapshotRunner>>(stats);
     bool refused = false;
     try {
       TextRunnerPool pool(
@@ -3989,14 +6414,13 @@ void TestFloorRefusesDiskCaptureWithoutRamReserve() {
   std::ifstream meminfo("/proc/meminfo");
   std::ostringstream text;
   text << meminfo.rdbuf();
-  const auto available = superroc::server::MeminfoAvailableBytes(text.str());
-  constexpr std::size_t kSnapshot = std::size_t{16} << 20;
-  constexpr std::size_t kRoom = std::size_t{8} << 20;
-  if (!available.has_value() || *available <= kRoom + kSnapshot)
-    return;  // Needs a Linux host with headroom; the boxes qualify.
-  class OversizedSnapshotRunner final : public PersistentSnapshotRunner {
+  const auto total = superroc::server::MeminfoTotalBytes(text.str());
+  if (!total.has_value() || *total == 0)
+    return;  // Needs readable MemTotal.
+  class OversizedSnapshotRunner final
+      : public DeviceCopies<PersistentSnapshotRunner> {
   public:
-    using PersistentSnapshotRunner::PersistentSnapshotRunner;
+    using DeviceCopies<PersistentSnapshotRunner>::DeviceCopies;
     [[nodiscard]] std::size_t SnapshotPayloadBytes(
         const TextRunnerState&) const override {
       return std::size_t{16} << 20;
@@ -4008,8 +6432,8 @@ void TestFloorRefusesDiskCaptureWithoutRamReserve() {
       stats, "artifact-floor", /*retained_snapshot_capacity_bytes=*/
       std::size_t{8} << 30);
   runner->retained_snapshot_ceiling_bytes = std::size_t{8} << 30;
-  // Room ≈ +8 MiB: robustly positive, robustly under the 16 MiB snapshot.
-  const std::size_t floor = *available - kRoom;
+  // No change of the free memory can satisfy a floor of all memory.
+  const auto floor = static_cast<std::size_t>(*total);
   TextRunnerPool pool(runner, 1,
                       TextRunnerDiskCacheOptions{
                           .directory = directory.path(),
@@ -4028,6 +6452,63 @@ void TestFloorRefusesDiskCaptureWithoutRamReserve() {
   Expect(commit.disk_queued_bytes == 0, "nothing is queued for disk");
 }
 
+// Heap copies are freed when they are written, so a conversation without room
+// above the floor is still saved on disk, at the prompt end and at a prefix
+// that another prompt shares.
+void TestFloorLetsHeapCopiesReachTheDisk() {
+  const auto available = superroc::server::SnapshotAvailableBytes(true);
+  if (!available.has_value() || available->Usable() < (std::uint64_t{5} << 30))
+    return;  // Needs a machine that says what is free, and 4 GiB on top.
+  class HeapSnapshotRunner final
+      : public DeviceCopies<PersistentSnapshotRunner> {
+  public:
+    using DeviceCopies<PersistentSnapshotRunner>::DeviceCopies;
+    bool heap{true};
+    [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
+      auto claim = DeviceCopies<PersistentSnapshotRunner>::ResourceClaim();
+      claim.retained_snapshot_heap_copies = heap;
+      return claim;
+    }
+  };
+  std::ifstream meminfo("/proc/meminfo");
+  std::ostringstream text;
+  text << meminfo.rdbuf();
+  // No change of the free memory can satisfy a floor of all memory.
+  const auto floor = static_cast<std::size_t>(
+      superroc::server::MeminfoTotalBytes(text.str()).value());
+  for (const bool heap : {true, false}) {
+    TemporaryDirectory directory;
+    auto stats = std::make_shared<FakeStats>();
+    auto runner =
+        std::make_shared<HeapSnapshotRunner>(stats, "artifact-heap-floor");
+    runner->heap = heap;
+    // Each prompt has a server of its own: the first copy is on the disk then.
+    const auto serve = [&](std::vector<TextRunnerToken> prompt) {
+      TextRunnerPool pool(runner, 1,
+                          TextRunnerDiskCacheOptions{
+                              .directory = directory.path(),
+                              .capacity_bytes = 4096,
+                              .staging_capacity_bytes = 4096,
+                              .shared_prefix_min_tokens = 2,
+                              .min_checkpoint_step_tokens = 0,
+                          },
+                          {.capacity_bytes = 0, .floor_bytes = floor});
+      auto request = pool.Acquire(std::move(prompt));
+      while (!request.prefill_complete())
+        (void)request.Prefill(64);
+      request.CapturePromptSnapshot();
+      return request.Commit();
+    };
+    const auto first = serve({1, 2, 3, 4});
+    Expect(first.snapshot_bytes == 0 && (first.disk_queued_bytes > 0) == heap,
+           "a copy without room above the floor goes to the disk if it is on "
+           "the heap");
+    const auto second = serve({1, 2, 3, 5, 6});
+    Expect(second.shared_prefix_snapshots == (heap ? 1U : 0U),
+           "so does a prefix that two prompts share");
+  }
+}
+
 void TestFloorOffMatchesMainNumbers() {
   // With the floor off the capacity callable takes main's
   // numbers (cgroup included), not the 32 GiB static cap. Claims above any
@@ -4036,7 +6517,7 @@ void TestFloorOffMatchesMainNumbers() {
   if (superroc::server::HostSnapshotCeilingBytes() >= (std::size_t{128} << 30))
     return;
   auto stats = std::make_shared<FakeStats>();
-  auto runner = std::make_shared<SnapshotRunner>(
+  auto runner = std::make_shared<DeviceCopies<SnapshotRunner>>(
       stats, 64, 256,
       /*retained_snapshot_capacity_bytes=*/std::size_t{256} << 30);
   runner->retained_snapshot_ceiling_bytes = std::size_t{128} << 30;
@@ -4077,7 +6558,7 @@ void TestFloorBindingAtLoadWarns() {
   if (!total.has_value() || *total == 0)
     return;  // Needs readable MemTotal; the boxes qualify.
   auto stats = std::make_shared<FakeStats>();
-  auto runner = std::make_shared<SnapshotRunner>(stats);
+  auto runner = std::make_shared<DeviceCopies<SnapshotRunner>>(stats);
   std::ostringstream startup_log;
   auto* previous = std::clog.rdbuf(startup_log.rdbuf());
   {
@@ -4102,6 +6583,641 @@ void TestFloorBindingAtLoadWarns() {
   Expect(output.find("event=snapshot_cache_floor_binds_at_load ", warn + 1) ==
              std::string::npos,
          "the warning fires once");
+}
+
+void TestLoadNamesTheConversationThatDoesNotFit() {
+  class ConversationRunner final : public SnapshotRunner {
+  public:
+    using SnapshotRunner::SnapshotRunner;
+    [[nodiscard]] std::optional<std::size_t> SavedConversationBytes(
+        std::size_t tokens, const TextRunnerState*) const override {
+      return bytes_a_token ? std::optional(tokens * bytes_a_token)
+                           : std::nullopt;
+    }
+    std::size_t bytes_a_token{0};
+  };
+  // The runner's context is 64 tokens, its budget 256 bytes.
+  const auto load = [](std::size_t bytes_a_token, std::size_t capacity,
+                       std::size_t ceiling) {
+    auto runner = std::make_shared<ConversationRunner>(
+        std::make_shared<FakeStats>(), 64, 256,
+        /*retained_snapshot_capacity_bytes=*/256);
+    runner->bytes_a_token = bytes_a_token;
+    runner->retained_snapshot_ceiling_bytes = ceiling;
+    std::ostringstream log;
+    auto* previous = std::clog.rdbuf(log.rdbuf());
+    {
+      TextRunnerPool pool(runner, 1, std::nullopt,
+                          {.capacity_bytes = capacity, .floor_bytes = 0});
+    }
+    std::clog.rdbuf(previous);
+    const auto text = log.str();
+    const auto start = text.find("event=snapshot_cache_small ");
+    if (start == std::string::npos)
+      return std::string{};
+    return std::string(text.find("[WARN]") != std::string::npos ? "WARN "
+                                                                : "INFO ") +
+           text.substr(start, text.find(" available_bytes=", start) - start);
+  };
+  Expect(load(0, 0, 256).empty(), "a runner that cannot tell logs nothing");
+  Expect(load(2, 0, 256).empty(), "two whole conversations fit");
+  Expect(load(3, 0, 256) ==
+             "INFO event=snapshot_cache_small reason=long_context "
+             "context_tokens=64 "
+             "conversation_bytes=192 usable_bytes=256 conversations=1",
+         "one whole conversation fits, not two");
+  Expect(load(5, 0, 1024) ==
+             "WARN event=snapshot_cache_small reason=long_context "
+             "context_tokens=64 "
+             "conversation_bytes=320 usable_bytes=256 conversations=0",
+         "a whole conversation does not fit");
+  Expect(load(5, 1024, 1024).empty(), "an explicit budget makes the room");
+}
+
+void TestLittleFreeMemoryKeepsShortConversations() {
+  using superroc::server::MeasureSnapshotCache;
+  using superroc::server::SnapshotFloor;
+  constexpr std::uint64_t gib = 1ULL << 30;
+  constexpr std::size_t eight = 500'000'000;
+  constexpr SnapshotFloor automatic{.bytes = 20 * gib, .minimum = eight};
+  // A conversation of 8K tokens takes about 130 MB.
+  const auto busy =
+      MeasureSnapshotCache(130'000'000, 32 * gib, automatic, 6 * gib);
+  Expect(
+      busy.usable_bytes == eight && busy.conversations == 3 && busy.below_floor,
+      "6 GiB free under a floor of 20 GiB keep short conversations");
+  const auto roomy =
+      MeasureSnapshotCache(130'000'000, 32 * gib, automatic, 60 * gib);
+  Expect(roomy.usable_bytes == 32 * gib && !roomy.below_floor,
+         "the budget binds where the floor leaves more");
+  const auto full =
+      MeasureSnapshotCache(130'000'000, 32 * gib, automatic, 4 * gib);
+  Expect(full.usable_bytes == 0 && full.conversations == 0,
+         "nothing is kept once only 4 GiB are free");
+  const auto capped =
+      MeasureSnapshotCache(130'000'000, 200'000'000, automatic, 6 * gib);
+  Expect(capped.usable_bytes == 200'000'000,
+         "a smaller --cache-ram-bytes binds the minimum too");
+  const auto chosen = MeasureSnapshotCache(
+      130'000'000, 32 * gib, SnapshotFloor{.bytes = 20 * gib}, 6 * gib);
+  Expect(chosen.usable_bytes == 0 && !chosen.below_floor,
+         "a floor without a minimum empties the cache");
+
+  using superroc::server::kSnapshotMinimumBytes;
+  using superroc::server::SnapshotMinimumBytes;
+  static_assert(SnapshotMinimumBytes(0) == kSnapshotMinimumBytes);
+  static_assert(SnapshotMinimumBytes(740'000'000) == 740'000'000,
+                "one conversation of 8K tokens, when it is larger");
+  static_assert(SnapshotMinimumBytes(740'000'000, 200'000'000) == 200'000'000,
+                "a runner may want less");
+  static_assert(SnapshotMinimumBytes(0, 4 * gib) == 4 * gib, "or more");
+  // A runner that asks for 7.6 GB gets what 4 GiB of free memory leave.
+  constexpr SnapshotFloor large{
+      .bytes = 20 * gib, .minimum = SnapshotMinimumBytes(0, 7'600'000'000)};
+  const auto short_of_memory =
+      MeasureSnapshotCache(130'000'000, 32 * gib, large, 10 * gib);
+  Expect(short_of_memory.usable_bytes == 6 * gib && short_of_memory.below_floor,
+         "10 GiB free: 6 GiB of the 7.6 GB");
+  const auto enough =
+      MeasureSnapshotCache(130'000'000, 32 * gib, large, 40 * gib);
+  Expect(enough.usable_bytes == 20 * gib && !enough.below_floor,
+         "40 GiB free: all that the floor leaves");
+}
+
+// Every kind of runner keeps something below the automatic floor by itself.
+void TestEveryRunnerKeepsAMinimum() {
+  if (!superroc::server::DefaultSnapshotFloorBytes().has_value())
+    return;
+  const auto check = [](const std::string& kind, const auto& runner,
+                        std::size_t floor_option, std::size_t expected) {
+    std::ostringstream log;
+    auto* previous = std::clog.rdbuf(log.rdbuf());
+    {
+      TextRunnerPool pool(runner, 1, std::nullopt,
+                          {.capacity_bytes = 0, .floor_bytes = floor_option});
+    }
+    std::clog.rdbuf(previous);
+    Expect(
+        log.str().find(" minimum_bytes=" + std::to_string(expected) + " ") !=
+            std::string::npos,
+        kind + " keeps " + std::to_string(expected) + " bytes: " + log.str());
+  };
+  constexpr auto automatic =
+      superroc::server::TextRunnerRamCacheOptions::kAutomaticFloorBytes;
+  using superroc::server::kSnapshotMinimumBytes;
+  const auto stats = std::make_shared<FakeStats>();
+  check("a runner that cannot tell its sizes",
+        std::make_shared<DeviceCopies<SnapshotRunner>>(stats), automatic,
+        kSnapshotMinimumBytes);
+  check(
+      "a runner with a disk tier",
+      std::make_shared<DeviceCopies<PersistentSnapshotRunner>>(stats, "kinds"),
+      automatic, kSnapshotMinimumBytes);
+
+  class Sized final : public DeviceCopies<PersistentSnapshotRunner> {
+  public:
+    Sized(std::shared_ptr<FakeStats> stats, std::size_t bytes_a_token,
+          std::size_t wanted)
+        : DeviceCopies<PersistentSnapshotRunner>(std::move(stats), "sized", 256,
+                                                 262144),
+          bytes_a_token_(bytes_a_token),
+          wanted_(wanted) {}
+    std::optional<std::size_t> SavedConversationBytes(
+        std::size_t tokens, const TextRunnerState*) const override {
+      return tokens * bytes_a_token_;
+    }
+    TextRunnerResourceClaim ResourceClaim() const override {
+      auto claim = DeviceCopies<PersistentSnapshotRunner>::ResourceClaim();
+      superroc::server::ClaimHostSnapshots(claim, wanted_);
+      return claim;
+    }
+
+  private:
+    std::size_t bytes_a_token_, wanted_;
+  };
+  check("small conversations", std::make_shared<Sized>(stats, 10240, 0),
+        automatic, kSnapshotMinimumBytes);
+  check("large conversations", std::make_shared<Sized>(stats, 100'000, 0),
+        automatic, 819'200'000);
+  check("a runner that wants less",
+        std::make_shared<Sized>(stats, 100'000, 64'000'000), automatic,
+        64'000'000);
+  check("a runner that wants more",
+        std::make_shared<Sized>(stats, 100'000, 7'600'000'000), automatic,
+        7'600'000'000);
+  check("a floor that the operator chose",
+        std::make_shared<Sized>(stats, 100'000, 0), std::size_t{1} << 30, 0);
+  check("no floor", std::make_shared<Sized>(stats, 100'000, 0), 0, 0);
+}
+
+/// A model whose copies are host buffers, with the geometry of its file.
+struct HostCopyFamily {
+  std::string name;
+  std::function<std::size_t(std::uint32_t)> bytes;
+  /// Tokens of the short conversations that eight copies are counted in.
+  std::uint32_t short_tokens;
+  /// Eight of them: the fixed cache of the versions before.
+  std::size_t fixed_cache;
+  /// A saved conversation of 20,000 tokens.
+  std::size_t long_conversation;
+};
+
+std::vector<HostCopyFamily> HostCopyFamilies() {
+  // Every sixth block attends to the whole context, the others to a window.
+  const auto gemma = [](std::uint32_t blocks, std::uint32_t kv_heads) {
+    superroc::models::gemma4::Config c;
+    c.block_count = blocks;
+    c.vocab_size = 262144;
+    c.sliding_window = 1024;
+    c.key_length = c.value_length = 512;
+    c.key_length_swa = c.value_length_swa = 256;
+    for (std::uint32_t b = 0; b < blocks; ++b) {
+      const bool full = b % 6 == 5;
+      c.head_count_kv.push_back(full ? kv_heads / 4 : kv_heads);
+      c.sliding_window_pattern.push_back(full ? 0 : 1);
+    }
+    return [c](std::uint32_t tokens) {
+      return superroc::server::Gemma4SavedConversationBytes(c, tokens);
+    };
+  };
+  superroc::models::raon1::Config raon;
+  raon.block_count = 25;
+  raon.vocab_size = 259840;
+  raon.num_heads = 40;
+  raon.kda_head_dim = 128;
+  raon.ssm_conv_kernel = 4;
+  raon.kv_lora_rank = 512;
+  raon.rotary_dim = 64;
+  for (std::uint32_t b = 0; b < 25; ++b)
+    raon.head_count_kv.push_back(b % 4 == 3 || b == 24 ? 1 : 0);
+  const auto ling = [](std::uint32_t tokens) {
+    namespace ling3 = superroc::models::ling3;
+    // 42 layers of 32 heads x 128, seven of them with latent rows.
+    constexpr ling3::SnapshotShape shape{
+        .layers = 42,
+        .mla_layers = 7,
+        .fixed_floats = 3 * 3 * 4096 + 32 * 128 * 128,
+        .row_floats = 512 + 64};
+    return ling3::SessionSnapshotBytesAt(
+        ling3::StateSnapshotBytesAt(shape, tokens), 157184, tokens);
+  };
+  return {
+      {"gemma4 26B", gemma(30, 8), 2600, 1912211760, 415564070},
+      {"gemma4 31B", gemma(60, 16), 2600, 7623676320, 1659109940},
+      {"raon1",
+       [raon](std::uint32_t tokens) {
+         return superroc::models::raon1::SnapshotBytesAt(raon, tokens);
+       },
+       2600, 747890432, 374183104},
+      {"ling3", ling, 3200, 1172198336, 417542392},
+  };
+}
+
+/// Claims its cache like the runners of these families.
+class HostCopyRunner final : public DeviceCopies<SnapshotRunner> {
+public:
+  explicit HostCopyRunner(HostCopyFamily family)
+      : DeviceCopies<SnapshotRunner>(std::make_shared<FakeStats>()),
+        family_(std::move(family)) {}
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    auto descriptor = DeviceCopies<SnapshotRunner>::Descriptor();
+    descriptor.max_context = 262144;
+    return descriptor;
+  }
+  [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
+    TextRunnerResourceClaim claim;
+    superroc::server::ClaimHostSnapshots(
+        claim, 8 * family_.bytes(family_.short_tokens));
+    // Not the memory of the machine that runs this test.
+    claim.retained_snapshot_ceiling_bytes = std::size_t{100} << 30;
+    return claim;
+  }
+  [[nodiscard]] std::optional<std::size_t> SavedConversationBytes(
+      std::size_t tokens, const TextRunnerState*) const override {
+    return family_.bytes(static_cast<std::uint32_t>(tokens));
+  }
+
+private:
+  HostCopyFamily family_;
+};
+
+void TestHostCopyFamiliesKeepLongConversations() {
+  using superroc::server::MeasureSnapshotCache;
+  using superroc::server::SnapshotFloor;
+  constexpr std::size_t gib = std::size_t{1} << 30;
+  constexpr auto automatic =
+      superroc::server::TextRunnerRamCacheOptions::kAutomaticMaxBytes;
+  for (const auto& family : HostCopyFamilies()) {
+    const auto name = family.name + ": ";
+    Expect(family.bytes(20000) == family.long_conversation,
+           name + "20,000 tokens take " + std::to_string(family.bytes(20000)));
+    const auto whole = family.bytes(262144);
+    Expect(whole > family.fixed_cache,
+           name + "the fixed cache did not hold one whole context");
+    Expect(MeasureSnapshotCache(whole, automatic,
+                                SnapshotFloor{.bytes = 20 * gib}, 60 * gib)
+                   .conversations >= 2,
+           name + "two whole contexts fit where memory allows");
+
+    const auto load = [&](std::size_t capacity, std::size_t floor) {
+      std::ostringstream log;
+      auto* previous = std::clog.rdbuf(log.rdbuf());
+      {
+        TextRunnerPool pool(std::make_shared<HostCopyRunner>(family), 1,
+                            std::nullopt,
+                            {.capacity_bytes = capacity, .floor_bytes = floor});
+      }
+      std::clog.rdbuf(previous);
+      return log.str();
+    };
+    // --cache-ram-bytes goes above the automatic budget and below the fixed
+    // cache.
+    for (const std::size_t chosen :
+         {std::size_t{0}, 48 * gib, family.fixed_cache / 2})
+      Expect(load(chosen, gib)
+                     .find(" capacity_bytes=" +
+                           std::to_string(chosen == 0 ? automatic : chosen) +
+                           " ") != std::string::npos,
+             name + "--cache-ram-bytes " + std::to_string(chosen));
+    if (!superroc::server::DefaultSnapshotFloorBytes().has_value())
+      continue;
+    Expect(load(0, gib).find(" floor_bytes=" + std::to_string(gib) +
+                             " minimum_bytes=0 ") != std::string::npos,
+           name + "--cache-floor-bytes is kept to the byte");
+    // Little free memory: what the fixed cache held stays, within what is free.
+    // That cache took up to half of the memory that was free at load.
+    Expect(
+        load(0,
+             superroc::server::TextRunnerRamCacheOptions::kAutomaticFloorBytes)
+                .find(" minimum_bytes=" + std::to_string(family.fixed_cache) +
+                      " ") != std::string::npos,
+        name + "the minimum is what the fixed cache held");
+    // The automatic floors of machines with 128 GiB and 64 GiB.
+    for (const std::size_t floor : {20 * gib, 64 * gib / 6})
+      for (const std::size_t available :
+           {4 * gib, 5 * gib, 8 * gib, 10 * gib, 16 * gib, 24 * gib}) {
+        const auto usable =
+            MeasureSnapshotCache(
+                whole, automatic,
+                SnapshotFloor{.bytes = floor, .minimum = family.fixed_cache},
+                available)
+                .usable_bytes;
+        const auto text = name + std::to_string(usable) + " bytes with " +
+                          std::to_string(available) + " free";
+        Expect(usable <= available - 4 * gib, text + " leave 4 GiB");
+        if (available < 8 * gib)
+          Expect(usable == std::min(family.fixed_cache, available - 4 * gib),
+                 text);
+        else
+          Expect(usable >= std::min(family.fixed_cache, available / 2),
+                 text + " are no less than before");
+      }
+  }
+}
+
+// A container may use 24 GiB of a machine with 128 GiB: copies on the heap
+// count against that limit, copies in GPU memory do not.
+void TestHeapCopiesStayBelowAContainerLimit() {
+  namespace fs = std::filesystem;
+  using superroc::server::SnapshotFloor;
+  using superroc::server::SnapshotRoomBytes;
+  using superroc::server::SystemSnapshotCeilingBytes;
+  constexpr std::int64_t gib = std::int64_t{1} << 30;
+  constexpr std::int64_t kib = 1024;
+  const auto root = fs::temp_directory_path() /
+                    ("superroc_container_test_" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  fs::create_directories(root / "group/server");
+  const auto write = [&](const char* name, const std::string& text) {
+    std::ofstream(root / name) << text << "\n";
+  };
+  const superroc::server::HostMemoryFiles files{
+      .meminfo = root / "meminfo",
+      .cgroup_root = root / "group",
+      .cgroup_membership = root / "membership"};
+  write("meminfo", "MemTotal: " + std::to_string(128 * gib / kib) +
+                       " kB\nMemAvailable: " + std::to_string(100 * gib / kib) +
+                       " kB");
+  write("membership", "0::/server");
+  write("group/server/memory.max", std::to_string(24 * gib));
+  write("group/server/memory.current", std::to_string(14 * gib));
+
+  const auto whole_machine = static_cast<std::size_t>(96 * gib);
+  Expect(SystemSnapshotCeilingBytes(false, files) == whole_machine,
+         "GPU copies may use what the machine has free, less 4 GiB");
+  TextRunnerResourceClaim claim;
+  superroc::server::ClaimHostSnapshots(claim, 0, files);
+  Expect(claim.retained_snapshot_ceiling_bytes == 6 * gib,
+         "--cache-ram-bytes stays below what the container has left");
+  Expect(claim.retained_snapshot_heap_copies, "and so does every copy");
+
+  // The automatic floor: a sixth of the machine there, and for heap copies a
+  // sixth of the container's limit in the container.
+  constexpr auto kAutomatic =
+      superroc::server::TextRunnerRamCacheOptions::kAutomaticFloorBytes;
+  const auto automatic = [&](bool heap_copies) {
+    return superroc::server::ResolveSnapshotFloor(kAutomatic, heap_copies,
+                                                  files)
+        .value();
+  };
+  Expect(automatic(false).bytes == static_cast<std::size_t>(20 * gib) &&
+             !automatic(false).container_bytes,
+         "GPU copies: of the machine, 20 GiB at most");
+  Expect(automatic(true).bytes == static_cast<std::size_t>(20 * gib) &&
+             automatic(true).container_bytes == 4 * gib,
+         "heap copies: of the container as well");
+  Expect(SnapshotRoomBytes(automatic(true), 0, files) == 6 * gib,
+         "a container with 10 GiB free has room for more than the minimum");
+  Expect(!superroc::server::ResolveSnapshotFloor(5 * gib, true, files)
+              ->container_bytes,
+         "a floor that the operator chose holds in both");
+  write("group/memory.max", std::to_string(12 * gib));
+  Expect(automatic(true).container_bytes == 2 * gib,
+         "a smaller limit of a parent group counts");
+  write("group/memory.max", "max");
+  // Little is free on the machine itself: its own floor counts, not the small
+  // one of the container.
+  write("meminfo", "MemTotal: " + std::to_string(128 * gib / kib) +
+                       " kB\nMemAvailable: " + std::to_string(10 * gib / kib) +
+                       " kB");
+  write("group/server/memory.max", std::to_string(16 * gib));
+  write("group/server/memory.current", std::to_string(3 * gib));
+  auto busy = automatic(true);
+  Expect(SnapshotRoomBytes(busy, 0, files) == -10 * gib,
+         "a container takes nothing from below the floor of the machine");
+  busy.minimum = 1 * gib;
+  Expect(SnapshotRoomBytes(busy, 0, files) == 1 * gib,
+         "but keeps the minimum there");
+  Expect(SnapshotRoomBytes(superroc::server::DiskCopyFloor(busy), 0, files) ==
+             6 * gib,
+         "a copy for the disk leaves 4 GiB on the machine");
+  write("group/server/memory.current", std::to_string(9 * gib));
+  Expect(SnapshotRoomBytes(superroc::server::DiskCopyFloor(busy), 0, files) ==
+             7 * gib - 16 * gib / 6,
+         "and the smaller floor in the container");
+  write("meminfo", "MemTotal: " + std::to_string(128 * gib / kib) +
+                       " kB\nMemAvailable: " + std::to_string(100 * gib / kib) +
+                       " kB");
+  write("group/server/memory.max", std::to_string(24 * gib));
+  write("group/server/memory.current", std::to_string(14 * gib));
+
+  constexpr std::size_t minimum = 2 * gib;
+  const SnapshotFloor heap{.bytes = static_cast<std::size_t>(5 * gib),
+                           .minimum = minimum,
+                           .heap_copies = true};
+  auto device = heap;
+  device.heap_copies = false;
+  Expect(SnapshotRoomBytes(device, 0, files) == 95 * gib,
+         "room for GPU copies comes from the machine");
+  Expect(SnapshotRoomBytes(heap, 0, files) == 5 * gib,
+         "room for heap copies comes from the container");
+  const auto use = superroc::server::MeasureSnapshotCache(
+      0, superroc::server::TextRunnerRamCacheOptions::kAutomaticMaxBytes, heap,
+      superroc::server::SnapshotAvailableBytes(true, files));
+  Expect(use.usable_bytes == 5 * gib,
+         "the automatic budget holds no more than the container allows");
+
+  // The server grows: the minimum stays, then the last 4 GiB come first.
+  write("group/server/memory.current", std::to_string(18 * gib));
+  Expect(SnapshotRoomBytes(heap, 0, files) == 2 * gib, "the minimum stays");
+  write("group/server/memory.current", std::to_string(19 * gib));
+  Expect(SnapshotRoomBytes(heap, 0, files) == 1 * gib,
+         "the minimum leaves 4 GiB of the container free");
+  write("group/server/memory.current", std::to_string(22 * gib));
+  Expect(SnapshotRoomBytes(heap, 0, files) == -2 * gib,
+         "a full container takes copies back");
+
+  // Without a limit, and with a machine that has less left than the limit.
+  write("group/server/memory.max", "max");
+  Expect(SnapshotRoomBytes(heap, 0, files) == 95 * gib,
+         "no limit: the machine decides");
+  write("group/server/memory.max", std::to_string(24 * gib));
+  write("group/server/memory.current", std::to_string(2 * gib));
+  write("meminfo", "MemAvailable: " + std::to_string(12 * gib / kib) + " kB");
+  Expect(SnapshotRoomBytes(heap, 0, files) == 7 * gib,
+         "the smaller of the two counts");
+  fs::remove_all(root);
+}
+
+void TestSnapshotCopiesOnADedicatedCardIgnoreHostMemory() {
+  // The copies are in the card's memory, so the claim is the only limit:
+  // neither the host's headroom nor a floor may shrink or refuse them.
+  class LocalVramRunner final : public SnapshotRunner {
+  public:
+    using SnapshotRunner::SnapshotRunner;
+    [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = SnapshotRunner::Descriptor();
+      descriptor.capabilities.snapshot_device_copies = true;
+      descriptor.capabilities.snapshot_local_vram = true;
+      return descriptor;
+    }
+  };
+  constexpr std::size_t kClaim = std::size_t{1} << 50;  // above any host
+  const auto stats = std::make_shared<FakeStats>();
+  auto runner = std::make_shared<LocalVramRunner>(
+      stats, 64, 256, /*retained_snapshot_capacity_bytes=*/kClaim);
+  runner->retained_snapshot_ceiling_bytes = kClaim;
+  std::ostringstream log;
+  auto* previous = std::clog.rdbuf(log.rdbuf());
+  {
+    TextRunnerPool pool(
+        runner, 1, std::nullopt,
+        {.capacity_bytes = kClaim / 2, .floor_bytes = std::size_t{1} << 60});
+    auto request = pool.Acquire({1, 2, 3});
+    Expect(static_cast<bool>(request), "request acquires beside a full host");
+    (void)request.Prefill(3);
+    request.CapturePromptSnapshot();
+    Expect(stats->snapshot_captures == 1,
+           "the copy is made whatever the host has free");
+  }
+  std::clog.rdbuf(previous);
+  const auto output = log.str();
+  const auto event = output.find("event=snapshot_cache_configured ");
+  Expect(event != std::string::npos, "startup reports snapshot limits");
+  const auto line = output.substr(event, output.find('\n', event) - event);
+  Expect(line.find("capacity_bytes=" + std::to_string(kClaim / 2) + " ") !=
+             std::string::npos,
+         "host memory does not cap copies in GPU memory");
+  Expect(output.find("reason=copies_in_gpu_memory") != std::string::npos,
+         "an explicit floor names why it does not apply");
+  Expect(output.find("host_floor") == std::string::npos,
+         "no copy is dropped for host memory");
+
+  // Without --cache-ram-bytes the runner's own claim is the limit.
+  const auto automatic_stats = std::make_shared<FakeStats>();
+  auto automatic = std::make_shared<LocalVramRunner>(
+      automatic_stats, 64, 256, /*retained_snapshot_capacity_bytes=*/kClaim);
+  TextRunnerPool pool(
+      automatic, 1, std::nullopt,
+      {.capacity_bytes = 0, .floor_bytes = std::size_t{1} << 60});
+  auto request = pool.Acquire({1, 2, 3});
+  (void)request.Prefill(3);
+  request.CapturePromptSnapshot();
+  Expect(automatic_stats->snapshot_captures == 1,
+         "the automatic limit makes the copy too");
+}
+
+void TestAutomaticDiskCacheGivesWayWithoutBacking() {
+  auto runner = std::make_shared<ComponentInPassRunner>();
+  runner->component_ceiling = 4ULL << 20;
+  runner->no_backing = true;
+  // --cache-disk is automatic by default: it gives way with the RAM cache. A
+  // directory the user named does not.
+  for (const bool automatic : {true, false}) {
+    TemporaryDirectory directory;
+    bool started = false;
+    try {
+      TextRunnerPool with_disk(runner, 1,
+                               TextRunnerDiskCacheOptions{
+                                   .directory = directory.path(),
+                                   .capacity_bytes = std::size_t{8} << 20,
+                                   .staging_capacity_bytes = 1 << 20,
+                                   .min_checkpoint_step_tokens = 0,
+                                   .automatic = automatic,
+                               });
+      started = true;
+    } catch (const superroc::server::ComponentBackingTooSmall&) {
+    }
+    Expect(started == automatic,
+           "only an automatic disk cache gives way without backing");
+  }
+}
+
+void TestNoDiskOnlyCopyOnADedicatedCard() {
+  // A copy that found no room in the cache may still be made for the disk. On
+  // a dedicated card it would take the memory the cache leaves free.
+  class OversizedRunner : public PersistentSnapshotRunner {
+  public:
+    using PersistentSnapshotRunner::PersistentSnapshotRunner;
+    [[nodiscard]] std::size_t SnapshotPayloadBytes(
+        const TextRunnerState&) const override {
+      return std::size_t{1} << 20;
+    }
+  };
+  class OversizedVramRunner final : public OversizedRunner {
+  public:
+    using OversizedRunner::OversizedRunner;
+    [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = OversizedRunner::Descriptor();
+      descriptor.capabilities.snapshot_device_copies = true;
+      descriptor.capabilities.snapshot_local_vram = true;
+      return descriptor;
+    }
+  };
+  const auto captures = [](auto make) {
+    TemporaryDirectory directory;
+    const auto stats = std::make_shared<FakeStats>();
+    auto runner = make(stats);
+    TextRunnerPool pool(runner, 1,
+                        TextRunnerDiskCacheOptions{
+                            .directory = directory.path(),
+                            .capacity_bytes = std::size_t{8} << 20,
+                            .staging_capacity_bytes = std::size_t{4} << 20,
+                            .min_checkpoint_step_tokens = 0,
+                        },
+                        {.capacity_bytes = 0, .floor_bytes = 0});
+    auto request = pool.Acquire({1, 2, 3});
+    (void)request.Prefill(3);
+    request.CapturePromptSnapshot();
+    (void)request.Commit();
+    return stats->snapshot_captures;
+  };
+  static constexpr std::size_t kRoom = std::size_t{1} << 10;
+  Expect(captures([](auto stats) {
+           return std::make_shared<OversizedRunner>(stats, "disk-only", kRoom);
+         }) == 1,
+         "shared memory: a copy without room in the cache still goes to disk");
+  Expect(captures([](auto stats) {
+           return std::make_shared<OversizedVramRunner>(stats, "disk-only",
+                                                        kRoom);
+         }) == 0,
+         "dedicated card: no copy outside the cache's share");
+}
+
+void TestSharedPrefixIsSavedOnADedicatedCard() {
+  // A shared prefix is first seen by the disk cache. A dedicated card makes no
+  // copy for the disk alone, so with room in the cache the prefix is kept
+  // there and written from it.
+  class VramRunner final : public PersistentSnapshotRunner {
+  public:
+    using PersistentSnapshotRunner::PersistentSnapshotRunner;
+    [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = PersistentSnapshotRunner::Descriptor();
+      descriptor.capabilities.snapshot_device_copies = true;
+      descriptor.capabilities.snapshot_local_vram = true;
+      return descriptor;
+    }
+  };
+  TemporaryDirectory directory;
+  const TextRunnerDiskCacheOptions disk_cache{
+      .directory = directory.path(),
+      .capacity_bytes = 8192,
+      .staging_capacity_bytes = 4096,
+      .shared_prefix_min_tokens = 2,
+      .shared_prefix_max_boundaries = 4,
+  };
+  auto runner = std::make_shared<VramRunner>(
+      std::make_shared<FakeStats>(), "artifact-A", std::size_t{1} << 20);
+  {
+    TextRunnerPool pool(runner, 1, disk_cache);
+    auto request = pool.Acquire({7, 7, 7, 1, 2});
+    (void)request.Prefill(8);
+    (void)request.Commit();
+  }
+  {
+    TextRunnerPool pool(runner, 1, disk_cache);
+    auto request = pool.Acquire({7, 7, 7, 3, 4, 5});
+    Expect(request.Prefill(8).consumed_tokens == 3,
+           "dedicated card: prefill stops at the shared prefix");
+    (void)request.Prefill(8);
+    Expect(request.Commit().shared_prefix_snapshots == 1,
+           "dedicated card: the shared prefix is saved where prefill stopped");
+  }
+  TextRunnerPool pool(runner, 1, disk_cache);
+  auto request = pool.Acquire({7, 7, 7, 9});
+  Expect(request.cache_disk_hit() && request.cached_prompt_tokens() == 3,
+         "dedicated card: the next conversation restores the shared prefix");
+  request.Invalidate();
 }
 
 void TestSnapshotFloorNotApplicableToSharedRows() {
@@ -4197,4 +7313,183 @@ void TestSnapshotFloorNotApplicableToSharedRows() {
          "no binding warning without a resolved floor");
 }
 
+// The copy inside the last pass of a prompt. Beside other requests a prompt is
+// read in steps that end anywhere, and a plain session has no token to continue
+// from behind such a step. It keeps the copy there too; if it did not, the
+// prompt would end in another pass than when it is read alone.
+void TestPlainSessionKeepsCopyInsideLastPass() {
+  using superroc::server::CanCheckpointInsidePass;
+  for (const std::size_t position : {0, 1, 512, 1024, 4096}) {
+    for (const bool ready : {false, true}) {
+      Expect(CanCheckpointInsidePass(position, /*with_drafter=*/false, ready),
+             "a plain session keeps the copy behind any step");
+      Expect(CanCheckpointInsidePass(position, /*with_drafter=*/true, ready) ==
+                 (position == 0 || ready),
+             "a drafter needs what the passes before it left");
+    }
+  }
+}
+
 }  // namespace
+
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--independent-cold") {
+    if (::setenv("SUPERROC_COLD_NO_SNAPSHOTS", "1", 1) != 0 ||
+        ::setenv("SUPERROC_TAIL_CAPTURE", "192", 1) != 0)
+      return 2;
+    if (::setenv("SUPERROC_COLD_SKIP_COPIES", "1", 1) != 0)
+      return 2;
+    TestIndependentColdText();
+    TestComponentBudgetPressure();
+    TestColdCopiesWithFixedCuts();
+    return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--canonical-cache") {
+    // SUPERROC_CANONICAL_CACHE is read once, so arm it before the first
+    // request in this process.
+    if (::setenv("SUPERROC_CANONICAL_CACHE", "1", 1) != 0)
+      return 2;
+    // The late checkpoint is asked for as well: without the cut rule this
+    // makes the component runner capture inside its pass.
+    if (::setenv("SUPERROC_TAIL_CAPTURE", "192", 1) != 0)
+      return 2;
+    TestCanonicalCacheKeepsOnlyPromptState();
+    TestCanonicalCacheCutsOnAllowedRows();
+    return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--tail-capture") {
+    // Dual in-pass capture: SUPERROC_TAIL_CAPTURE is read
+    // once, so arm it before the first request in this process. This mode
+    // runs the pair plumbing alone; the default invocation (env unset)
+    // asserts the pair is never queried.
+    if (::setenv("SUPERROC_TAIL_CAPTURE", "192", 1) != 0)
+      return 2;
+    TestInPassPairPlumbing();
+    TestGridCheckpointsRideInsideThePass();
+    return 0;
+  }
+  TestLlamaRenderPrompt();
+  TestLlamaIncrementalTextNotExact();
+  TestRawPromptBosRule();
+  TestPromptCountingValidatesCapabilitiesBeforeInference();
+  TestPlainSessionKeepsCopyInsideLastPass();
+  TestThinkingSwitchIsReadFromThePrompt();
+  TestFlintToolGrammarStartsInTheAutoPhase();
+  TestChannelReplies();
+  TestReplySpansFollowTheFamily();
+  TestEveryFamilyEndsItsThought();
+  TestPenaltyDoesNotSeeTheEnginesWords();
+  TestThinkingControlsHoldWithToolsAndJson();
+  TestThinkingControlsOfMessages();
+  TestThinkingControlsOnLaterTurns();
+  TestThinkingControlsOfAChannelHeader();
+  TestThinkingBudgetFollowsTheGrammar();
+  TestThoughtEndsAndCloseMessage();
+  TestAnswerWatchOfAFamily();
+  TestOpeningWords();
+  TestSettledOpening();
+  TestSmallBudgetsOfEveryFamily();
+  TestCloseMessageHoldsNoTags();
+  TestServerInstructionsAreFraming();
+  TestUnconstrainedNativeToolsSkipTheGrammar();
+  TestPreparedConstraintVocabularyKeepsGrammarBehavior();
+  // The cache warning assertion in this binary matches the plain "[WARN]
+  // [cache]" text captured from a redirected sink; a TTY stderr tints it.
+  ::setenv("NO_COLOR", "1", 1);
+  TestLargestFittingContext();
+  TestPromptCopyBudget();
+  TestFitSession();
+  TestInPassStableCheckpoint();
+  TestInPassRefusalKeepsThePassShape();
+  TestInPassFailureRetainsOnlyCompletedCheckpoints();
+  TestInPassPairPlumbing();
+  TestGridCheckpointsRideInsideThePass();
+  TestNewImageGetsAStableCheckpoint();
+  TestGeneratedFrontierForksBeforeMutation();
+  TestGeneratedFrontierPersistsForForks();
+  TestCancellationRetainsOnlyCompletedWork();
+  TestCancelledPrefillRetainsCompletedChunks();
+  TestPromptReuseCanBeDisabledPerRequest();
+  TestStableChatPrefixSurvivesInterruptedFraming();
+  TestWarmChatCheckpointsStopAtTheStableBoundary();
+  TestWarmHitAdvancesTheStableCheckpoint();
+  TestHistoryEditsRestoreIntermediateCheckpoints();
+  TestDeterministicCutsIgnoreSharedPrefixes();
+  TestDeterministicCutsIgnoreDiskSharedPrefixes();
+  TestChatFallbackSurvivesSnapshotBudgetPressure();
+  TestFullChatCheckpointRestoresWithoutSuffixPrefill();
+  TestDiskOnlyCaptureReservesBudgetBeforeCommit();
+  TestDiskPreflightAvoidsUnusableCapture();
+  TestBoundedPrefillDecodeAndPrefixReuse();
+  TestAbandonedRequestRollsBackState();
+  TestRequestBindsAndClearsCancellation();
+  TestBatchedAdvancePreservesIndependentRequests();
+  TestResourceClaimsAreValidatedBeforeAllocation();
+  TestSnapshotForkAndUnsupportedCapabilities();
+  TestSnapshotCacheBranchesOnePrefixIntoIndependentStates();
+  std::ostringstream normal_log;
+  auto* previous = std::clog.rdbuf(normal_log.rdbuf());
+  TestSnapshotRetentionUsesPromptBoundary();
+  std::clog.rdbuf(previous);
+  Expect(normal_log.str().find("action=removed") == std::string::npos &&
+             normal_log.str().find("action=skipped") == std::string::npos,
+         "routine cache replacement stays quiet");
+
+  std::ostringstream eviction_log;
+  previous = std::clog.rdbuf(eviction_log.rdbuf());
+  TestEntryCapacityEvictionIsLogged();
+  std::clog.rdbuf(previous);
+  Expect(
+      eviction_log.str().find("action=removed") != std::string::npos &&
+          eviction_log.str().find("reason=entry_capacity") != std::string::npos,
+      "evicting a retained prefix for entry capacity is reported");
+
+  TestComponentBudgetPressure();
+  TestSnapshotCacheCapacityIsReportedAtStartup();
+  TestMeminfoAvailableExcludesFreeCma();
+  TestCgroupAvailableCountsReclaimableCache();
+  TestStepsLeaveNoShortPass();
+  TestStableBoundaryLeavesNoShortRest();
+  TestStableBoundaryLeavesNoShortRestWithADisk();
+  TestWidestPassLeavesNoShortRest();
+  TestSnapshotStartupReportsSelectedLimits();
+  TestAutomaticDiskCacheIsSizedFromTheModel();
+  TestPersistentSnapshotRestoresAcrossPools();
+  TestLongerPrefixPrice();
+  TestLongerDiskPrefixBeatsAnEarlyPointInMemory();
+  TestInPassCheckpointReachesTheDisk();
+  TestAFailedInPassCopyKeepsTheReply();
+  TestSavedRowsKeepThePassWhole();
+  TestSharedPrefixIsLearnedAndRestoredAcrossConversations();
+  TestRamLearnsDivergenceBoundaries();
+  TestLearnedBoundarySurvivesExactRepublication();
+  TestCoincidentCacheBoundariesShareOneCopy();
+  TestMeasuredStateIsReconciledWithClaim();
+  TestSnapshotBudgetRefusalDoesNotFailCompletedRequest();
+  std::ostringstream failure_log;
+  previous = std::clog.rdbuf(failure_log.rdbuf());
+  TestSnapshotCaptureFailureReleasesReservationAndKeepsRequestSuccessful();
+  std::clog.rdbuf(previous);
+  Expect(
+      failure_log.str().find("[WARN] [cache]") != std::string::npos &&
+          failure_log.str().find("reason=capture_failure") != std::string::npos,
+      "cache fallback retains an actionable warning");
+  TestSnapshotRoomMath();
+  TestSnapshotFloorFlagOptions();
+  TestFloorRefusesDiskCaptureWithoutRamReserve();
+  TestFloorLetsHeapCopiesReachTheDisk();
+  TestFloorOffMatchesMainNumbers();
+  TestFloorBindingAtLoadWarns();
+  TestLoadNamesTheConversationThatDoesNotFit();
+  TestLittleFreeMemoryKeepsShortConversations();
+  TestEveryRunnerKeepsAMinimum();
+  TestHostCopyFamiliesKeepLongConversations();
+  TestHeapCopiesStayBelowAContainerLimit();
+  TestSnapshotCopiesOnADedicatedCardIgnoreHostMemory();
+  TestNoDiskOnlyCopyOnADedicatedCard();
+  TestSharedPrefixIsSavedOnADedicatedCard();
+  TestAutomaticDiskCacheGivesWayWithoutBacking();
+  TestSnapshotFloorNotApplicableToSharedRows();
+  std::cout << "All text model runner tests passed\n";
+  return 0;
+}

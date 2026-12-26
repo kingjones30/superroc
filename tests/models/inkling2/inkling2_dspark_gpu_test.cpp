@@ -2,6 +2,8 @@
 // forward, on the greedy-slice positions of the recorded taps. Exit 77 when
 // a path is missing.
 
+#include <hip/hip_runtime.h>
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +24,9 @@
 #include "src/models/inkling2/dspark/dspark_forward.hpp"
 #include "src/models/inkling2/dspark/dspark_gpu.hpp"
 #include "src/models/inkling2/dspark/dspark_weights.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -325,6 +330,54 @@ bool RunDrafterStateTests(const superroc::models::InkDsparkWeights& draft,
     report("append_fail", ok, detail);
   }
 
+  // Sessions of one drafter share everything none of them writes. A second one
+  // costs its own caches and buffers only, drafts the same tokens, and goes on
+  // when the first is gone.
+  {
+    using Session = superroc::models::InkDsparkGpuSession;
+    const auto free_mib = [] {
+      std::size_t free_bytes = 0;
+      std::size_t total_bytes = 0;
+      (void)hipMemGetInfo(&free_bytes, &total_bytes);
+      return static_cast<long long>(free_bytes >> 20);
+    };
+    std::vector<float> rows(3U * width);
+    for (std::size_t i = 0; i < rows.size(); ++i)
+      rows[i] = 0.25F + static_cast<float>(i % 23U) * 0.02F;
+    constexpr std::uint32_t kTokens = 7;
+    const auto draft_ids = [&](Session& session) {
+      std::vector<std::uint32_t> ids(kTokens);
+      superroc::models::InkDsparkBlockStats stats;
+      std::string error;
+      double seconds = 0.0;
+      session.Reset();
+      if (!session.InjectRows(0U, 3U, rows.data(), &error) ||
+          !session.DraftBlock(3U, 100U, kTokens, ids.data(), &stats, nullptr,
+                              &seconds, &error))
+        ids.clear();
+      return ids;
+    };
+    const long long before = free_mib();
+    auto first = std::make_unique<Session>(draft, head);
+    const long long after_first = free_mib();
+    auto second = std::make_unique<Session>(draft, head);
+    const long long after_second = free_mib();
+    const auto expected = draft_ids(*first);
+    bool same = !expected.empty() && draft_ids(*second) == expected;
+    first.reset();
+    same = same && draft_ids(*second) == expected;
+    second.reset();
+    Session third(draft, head);
+    same = same && draft_ids(third) == expected;
+    const auto cost = after_first - after_second;
+    report("shared_tables", same && cost < 256,
+           "first session " + std::to_string(before - after_first) +
+               " MiB, second " + std::to_string(cost) + " MiB, same drafts " +
+               (same ? "yes" : "no"));
+    std::cout << "INKDSP session_mib first=" << before - after_first
+              << " second=" << cost << "\n";
+  }
+
   return all_ok;
 }
 
@@ -452,11 +505,11 @@ int main(int argc, char** argv) {
           }
           const double rk = RelL2(row_k, bat_k);
           const double rv = RelL2(row_v, bat_v);
-          if (rk > rel_k) {
-            rel_k = rk;
+          if (OrInf(rk) > rel_k) {
+            rel_k = OrInf(rk);
           }
-          if (rv > rel_v) {
-            rel_v = rv;
+          if (OrInf(rv) > rel_v) {
+            rel_v = OrInf(rv);
           }
           if (!(rk <= 1.0e-4) || !(rv <= 1.0e-4)) {
             cache_ok = false;
@@ -629,8 +682,8 @@ int main(int argc, char** argv) {
         ++id_miss;
       }
       rel_sum += rel;
-      if (rel > rel_max) {
-        rel_max = rel;
+      if (OrInf(rel) > rel_max) {
+        rel_max = OrInf(rel);
       }
       if (future >= kNew) {
         ++full_window;

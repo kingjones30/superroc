@@ -138,7 +138,8 @@ if(ENGINE_ENABLE_HIP)
   # explicitly (see the file).
   set_source_files_properties(${LING3_KERNEL_DIR}/ling3_wmma.hip
     PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
-  foreach(lg3_src ling3_ops.hip ling3_mla.hip ling3_mla_tile.hip ling3_kda.hip ling3_kda_scan2.hip ling3_moe.hip ling3_gemm.hip ling3_wmma.hip ling3_gemv_q8.hip ling3_mla_w2.hip ling3_mla_fw.hip ling3_moe_group.hip)
+  foreach(lg3_src ling3_ops.hip ling3_mla.hip ling3_mla_tile.hip ling3_kda.hip ling3_kda_scan2.hip ling3_moe.hip ling3_gemm.hip ling3_wmma.hip ling3_gemv_q8.hip ling3_mla_w2.hip ling3_mla_fw.hip ling3_moe_group.hip
+      ling3_prefill16.hip ling3_kda_chunk.hip ling3_mla_wide.hip)
     if(EXISTS ${LING3_KERNEL_DIR}/${lg3_src})
       list(APPEND LING3_HIP_SOURCES ${LING3_KERNEL_DIR}/${lg3_src})
     else()
@@ -173,6 +174,11 @@ if(ENGINE_ENABLE_HIP)
     unset(_ling3_gemv_q8_hpp)
     unset(_ling3_have_multi_row)
   endif()
+  # The kernels of the half-precision prompt route use the shared C++20 headers
+  # and plain arithmetic rules: their tests hold them to double precision.
+  set_source_files_properties(${LING3_KERNEL_DIR}/ling3_prefill16.hip
+    ${LING3_KERNEL_DIR}/ling3_kda_chunk.hip ${LING3_KERNEL_DIR}/ling3_mla_wide.hip
+    PROPERTIES COMPILE_OPTIONS "-std=c++20;-fno-fast-math")
   target_include_directories(superroc_ling3 SYSTEM PUBLIC ${LING3_KERNEL_DIR})
   target_compile_options(superroc_ling3 PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O2>
@@ -542,7 +548,8 @@ target_link_libraries(superroc_ling3_gemv_q4q5_test PRIVATE superroc_ling3 ${CMA
 # on an otherwise idle GPU.
 add_executable(superroc_ling3_multiverify_test EXCLUDE_FROM_ALL
   ${PROJECT_SOURCE_DIR}/tools/ling3_multiverify_test.cpp)
-target_link_libraries(superroc_ling3_multiverify_test PRIVATE superroc_ling3 ${CMAKE_DL_LIBS})
+target_link_libraries(superroc_ling3_multiverify_test PRIVATE superroc_ling3
+  superroc_ling3_reference ${CMAKE_DL_LIBS})
 
 # The two-phase argmax, byte-for-byte vs the CPU reference on
 # random rows, crafted ties, all -INF, NaNs, slice-boundary n, and stride rows.

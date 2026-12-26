@@ -7,6 +7,9 @@
 #include <iterator>
 
 #include "src/models/qwen3_tts/hip/synthesis_runtime.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 int main(int argc, char** argv) {
   namespace tts = superroc::models::qwen3_tts;
@@ -83,7 +86,7 @@ int main(int argc, char** argv) {
     const double difference =
         std::abs(static_cast<double>(chunks[i]) - buffered.samples[i]);
     total_error += difference;
-    maximum_error = std::max(maximum_error, difference);
+    maximum_error = std::max(maximum_error, OrInf(difference));
   }
   assert(total_error / chunks.size() < 1e-5 && maximum_error < 1e-4);
   assert(streamed.sample_count == chunks.size());

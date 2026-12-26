@@ -19,6 +19,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
@@ -122,6 +123,28 @@ int main(int argc, char** argv) try {
                 tokens, ms, flops / ms / 1e9,
                 static_cast<unsigned long long>(hash));
   };
+
+  // The embedding layer's BF16 key projection (8192 rows), at the model's
+  // width and one whose rows do not share a 4 KiB pitch, and a projection of
+  // 128 rows, which takes the 128-row tile.
+  for (const auto [m, k] : {std::pair<std::size_t, std::size_t>{8192, 2048},
+                            {8192, 2112},
+                            {128, 2048}}) {
+    auto* w = Upload(Activations(m * k, 61U));
+    auto* x = Upload(Activations(tokens * k, 62U));
+    auto* y = static_cast<float*>(Zeros(tokens * m * sizeof(float)));
+    const double ms = MedianMs(
+        [&] {
+          if (!q::DenseBf16Gemm(w, x, y, tokens, m, k, nullptr, true))
+            throw std::runtime_error("DenseBf16Gemm");
+        },
+        reps);
+    report(m == 128 ? "key128" : (k == 2048 ? "key" : "key+"), ms,
+           2.0 * tokens * m * k, Hash(y, tokens * m * sizeof(float)));
+    CheckHip(hipFree(w), "hipFree");
+    CheckHip(hipFree(x), "hipFree");
+    CheckHip(hipFree(y), "hipFree");
+  }
 
   // Output projection: [tokens][6144] -> [tokens][2560].
   {

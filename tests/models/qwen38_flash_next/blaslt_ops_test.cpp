@@ -1,6 +1,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace {
 
@@ -51,7 +53,10 @@ int main() {
     for (const auto [type, m, k] :
          {std::tuple{HIP_R_16F, 96, 2560}, std::tuple{HIP_R_16F, 513, 2560},
           std::tuple{HIP_R_16F, 33, 96}, std::tuple{HIP_R_16BF, 64, 2560},
-          std::tuple{HIP_R_16BF, 512, 2560}}) {
+          std::tuple{HIP_R_16BF, 512, 2560}, std::tuple{HIP_R_16F, 257, 2048},
+          std::tuple{HIP_R_16F, 64, 2048}, std::tuple{HIP_R_16BF, 128, 2048},
+          std::tuple{HIP_R_16BF, 512, 2048},
+          std::tuple{HIP_R_16BF, 2048, 2048}}) {
       // Prepare before inputs exist, then compare against lazy plan creation
       // in a fresh instance, including ragged shapes after the prepared one.
       Require(warmed->Prepare(type, m, max_n, k, &error), error);
@@ -80,7 +85,7 @@ int main() {
                       hipMemcpyHostToDevice));
       Check(hipMemcpy(b.data, input.data(), input.size() * sizeof(__half),
                       hipMemcpyHostToDevice));
-      if (type == HIP_R_16F && k == 2560) {
+      if (type == HIP_R_16F && k != 96) {
         // Exercise both an unaligned cache boundary and a wide prefill split.
         for (const auto [total, boundary] :
              {std::pair{136, 94}, std::pair{2048, 1025}}) {
@@ -102,6 +107,58 @@ int main() {
           Check(hipMemcpy(split.data(), c.data, split.size() * sizeof(float),
                           hipMemcpyDeviceToHost));
           Require(bulk == split, "projection changed across prefill chunks");
+        }
+      }
+      if (BlasLt::TakesPitch(type, m, k)) {
+        // Padded rows, and the weight rows in pieces of 64 (another tile),
+        // must give the same bits.
+        constexpr int pad = 64;
+        for (const int total : {200, 2048}) {
+          std::vector<std::uint16_t> padded(
+              static_cast<std::size_t>(total) * (k + pad), 0x7E00);
+          for (int t = 0; t < total; ++t)
+            std::copy_n(input.data() + std::size_t(t) * k, k,
+                        padded.data() + std::size_t(t) * (k + pad));
+          Buffer d(padded.size() * sizeof(__half));
+          Check(hipMemcpy(d.data, padded.data(), padded.size() * sizeof(__half),
+                          hipMemcpyHostToDevice));
+          std::vector<float> packed(std::size_t(m) * total);
+          std::vector<float> other(packed.size());
+          const auto run = [&](const void* w, const void* x, int rows,
+                               int pitch, std::vector<float>* out) {
+            Require(warmed->Gemm(w, x, static_cast<float*>(c.data), type, rows,
+                                 total, k, &error, pitch),
+                    error);
+            Check(hipMemcpy(out->data(), c.data,
+                            std::size_t(rows) * total * sizeof(float),
+                            hipMemcpyDeviceToHost));
+          };
+          run(a.data, b.data, m, 0, &packed);
+          run(a.data, d.data, m, k + pad, &other);
+          Require(packed == other, "padded input rows changed the projection");
+          if (type == HIP_R_16BF) {
+            constexpr std::size_t half = sizeof(__half);
+            Buffer w(std::size_t(m) * (k + pad) * half);
+            Check(hipMemset(w.data, 0xFF, std::size_t(m) * (k + pad) * half));
+            Check(hipMemcpy2D(w.data, (k + pad) * half, a.data, k * half,
+                              k * half, m, hipMemcpyDeviceToDevice));
+            Require(superroc::models::qwen38_flash_next::rocm::DenseBf16Gemm(
+                        w.data, d.data, static_cast<float*>(c.data), total, m,
+                        k, nullptr, true, k + pad, k + pad),
+                    "padded weight rows rejected");
+            Check(hipMemcpy(other.data(), c.data, other.size() * sizeof(float),
+                            hipMemcpyDeviceToHost));
+            Require(packed == other, "padded weights changed the projection");
+          }
+          for (int r = 0; type == HIP_R_16BF && r < m; r += 64) {
+            run(static_cast<__half*>(a.data) + std::size_t(r) * k, b.data, 64,
+                0, &other);
+            for (int t = 0; t < total; ++t)
+              Require(std::equal(other.begin() + std::ptrdiff_t(t) * 64,
+                                 other.begin() + std::ptrdiff_t(t + 1) * 64,
+                                 packed.begin() + std::ptrdiff_t(t) * m + r),
+                      "tile height changed the projection");
+          }
         }
       }
       // Vary shape order and use ragged sizes between the calibrated widths.

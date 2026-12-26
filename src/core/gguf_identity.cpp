@@ -71,18 +71,24 @@ int OpenCacheDirectory() {
   std::filesystem::create_directories(path, error);
   if (error)
     return -1;
-  path /= "gguf-sha256-v1";
-  (void)mkdir(path.c_str(), 0700);
-  int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0)
-    return -1;
-  struct stat st{};
-  if (fstat(fd, &st) != 0 || st.st_uid != geteuid() ||
-      (st.st_mode & 0077) != 0) {
+  // A folder of another user (root with a mounted home) or one that others may
+  // write to is not trusted. This user then gets one of its own beside it.
+  for (const std::string& name :
+       {std::string("gguf-sha256-v1"),
+        "gguf-sha256-v1." + std::to_string(geteuid())}) {
+    const auto folder = path / name;
+    (void)mkdir(folder.c_str(), 0700);
+    const int fd =
+        open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+      continue;
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && st.st_uid == geteuid() &&
+        (st.st_mode & 0077) == 0)
+      return fd;
     close(fd);
-    return -1;
   }
-  return fd;
+  return -1;
 }
 
 std::string ReadDigest(int directory, const std::string& key) {
@@ -227,6 +233,10 @@ std::string RegionDigest(const GgufMappedRegion& region) {
 }
 
 }  // namespace
+
+bool GgufIdentityIsKept() {
+  return FileDescriptor(OpenCacheDirectory()).get() >= 0;
+}
 
 std::string GgufIdentityHex(const GgufReader& reader) {
   std::vector<std::string> stamps;

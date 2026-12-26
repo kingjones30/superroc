@@ -17,6 +17,11 @@ public:
   ContinuationAdapter(std::shared_ptr<Model>, core::SessionMode,
                       std::uint32_t context, cache::Identity);
   ~ContinuationAdapter() override;
+  /// Bytes one checkpoint at `tokens` takes: its rows and its private state.
+  [[nodiscard]] static std::size_t CheckpointBytes(const Model&,
+                                                   core::SessionMode,
+                                                   std::uint32_t context,
+                                                   std::uint32_t tokens);
   [[nodiscard]] Session& GetSession(cache::Slot&);
   // Capture synchronously while the coherent boundary is exposed; settle
   // all transfers before the callback returns and the shared arena is reused.

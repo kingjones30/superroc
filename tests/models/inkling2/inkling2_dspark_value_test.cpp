@@ -1,6 +1,8 @@
 // The draft width rule: probability bins, depth buckets and the width with the
 // best expected value, against hand-computed cases.
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 
@@ -17,7 +19,86 @@ void Check(const char* what, bool ok) {
   }
 }
 
+// The prices behind the width: the tables until something is measured, then
+// the measured rounds, whatever one stalled round says.
+void CheckPrices() {
+  using superroc::hip::kValueInitVerify;
+  using superroc::hip::ValuePrices;
+  std::array<superroc::speculative::RoundCosts<8>, 4> costs{};
+  const auto start = ValuePrices(costs, 1, 0);
+  bool same = true;
+  for (int rows = 1; rows <= 8; ++rows)
+    same = same && std::fabs(start[rows] - kValueInitVerify[1][rows]) < 1e-9;
+  Check("prices start at the tables", same);
+  std::uint64_t round = 0;
+  for (int i = 0; i < 40; ++i) {
+    for (std::size_t rows = 1; rows <= 8; ++rows) {
+      const double stall = rows == 5 && (i == 0 || i == 2) ? 9.0 : 1.0;
+      costs[1].Observe(rows, 0.8 * kValueInitVerify[1][rows] * stall, ++round);
+    }
+  }
+  const auto near = [](double a, double b) {
+    return std::fabs(a - b) < 1e-4 * b;
+  };
+  const auto measured = ValuePrices(costs, 1, round);
+  bool ok = true;
+  for (int rows = 1; rows <= 8; ++rows)
+    ok = ok && near(measured[rows], 0.8 * kValueInitVerify[1][rows]);
+  Check("prices follow the rounds, not a stall", ok);
+  // A deeper prompt starts from what this one learned.
+  Check("next depth is scaled",
+        near(ValuePrices(costs, 2, round)[4], 0.8 * kValueInitVerify[2][4]));
+}
+
+// Every width slow for a while, then fine. A width that was not used since then
+// gets a new try, and that try must not make its old price count again.
+void CheckSlowPhase() {
+  using superroc::hip::kValueInitVerify;
+  using superroc::hip::ValuePrices;
+  std::array<superroc::speculative::RoundCosts<8>, 4> costs{};
+  std::uint64_t round = 0;
+  for (int i = 0; i < 12; ++i) {
+    for (std::size_t rows = 1; rows <= 8; ++rows)
+      costs[1].Observe(rows, 3.0 * kValueInitVerify[1][rows], ++round);
+  }
+  // Only widths 2 and 3 run for 80 rounds, then 6 rows get one try.
+  for (int i = 0; i < 80; ++i) {
+    const std::size_t rows = i % 2 == 0 ? 2 : 3;
+    costs[1].Observe(rows, kValueInitVerify[1][rows], ++round);
+  }
+  costs[1].Observe(6, kValueInitVerify[1][6], ++round);
+  const auto prices = ValuePrices(costs, 1, round);
+  bool ok = true;
+  for (int rows = 2; rows <= 8; ++rows) {
+    ok = ok && std::fabs(prices[rows] - kValueInitVerify[1][rows]) <
+                   0.02 * kValueInitVerify[1][rows];
+  }
+  Check("a slow minute is forgotten", ok);
+}
+
 }  // namespace
+
+void CheckProbe() {
+  using superroc::hip::kValueProbeMost;
+  using superroc::hip::ValueProbe;
+  // Drafts that never pay become rare; one that pays brings them back.
+  ValueProbe probe;
+  int drafts = 0;
+  for (int step = 0; step < 100; ++step) {
+    if (probe.Due(1)) {
+      probe.Drafted(-0.1);
+      ++drafts;
+    }
+    ++probe.since;
+  }
+  Check("few drafts while they lose", drafts >= 10 && drafts <= 16);
+  Check("a long wait", !probe.Due(1) || probe.since >= kValueProbeMost);
+  probe.Drafted(0.2);
+  Check("not twice in one step", !probe.Due(1));
+  ++probe.since;
+  Check("a draft that paid ends the wait", probe.Due(1));
+  Check("the caller's own wait holds", !probe.Due(2));
+}
 
 int main() {
   using superroc::hip::ValueBestWidth;
@@ -69,6 +150,9 @@ int main() {
   const auto none = ValueBestWidth(weak1, 7, lam, plain, verify, prob);
   Check("weak first link keeps nothing", none.w == 0U);
   Check("value of a plain step", std::fabs(none.value) < 1e-12);
+  CheckPrices();
+  CheckSlowPhase();
+  CheckProbe();
   if (g_fail != 0) {
     return 1;
   }

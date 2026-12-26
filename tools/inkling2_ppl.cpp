@@ -7,7 +7,7 @@
 // generation takes. With "prompt": batched prompt passes, the path a prompt
 // takes; an n_ctx above one prompt chunk is fed as consecutive passes of one
 // chunk each (the served pass width). With "rowsN"
-// (N = 2..8): after the first token, the chunk is walked N tokens at a time
+// (N = 2..64): after the first token, the chunk is walked N tokens at a time
 // through the verification rows pass (every row committed), the path a
 // drafted reply takes.
 // Usage:
@@ -15,6 +15,8 @@
 //                [prompt | rowsN]
 // INKLING2_PPL_NLL=FILE writes one line per scored token (chunk, position,
 // token, nll) for token-level comparisons between arms.
+// INKLING2_PPL_PROMPT=P (rows leg) reads the first P tokens of a chunk with the
+// prompt pass, as a served request does, and starts the check passes there.
 // INKLING2_PPL_FIRST=P scores positions P..n_ctx-2 of each chunk instead of
 // n_ctx/2.. (prompt leg; a long window scored on its tail only).
 #include <algorithm>
@@ -75,8 +77,8 @@ int main(int argc, char** argv) {
     const int rows_n = (argc > 5 && std::string(argv[5]).rfind("rows", 0) == 0)
                            ? std::stoi(std::string(argv[5]).substr(4))
                            : 0;
-    if (rows_n != 0 && (rows_n < 2 || rows_n > 8)) {
-      throw std::runtime_error("rowsN takes N in 2..8");
+    if (rows_n != 0 && (rows_n < 2 || rows_n > 64)) {
+      throw std::runtime_error("rowsN takes N in 2..64");
     }
     if (n_ctx < 4 || n_chunks_req < 1) {
       throw std::runtime_error("n_ctx must be at least 4 and n_chunks 1");
@@ -216,8 +218,19 @@ int main(int argc, char** argv) {
           }
         }
       } else if (rows_n != 0) {
-        (void)executor->ForwardToken(ids[0], 0, false);
-        for (int pos = 1; pos <= n_ctx - 2; pos += rows_n) {
+        int from = 1;
+        if (const char* p = std::getenv("INKLING2_PPL_PROMPT")) {
+          from = std::max(1, std::min(n_ctx - 2, std::atoi(p)));
+        }
+        if (from == 1) {
+          (void)executor->ForwardToken(ids[0], 0, false);
+        } else {
+          (void)executor->ForwardPromptBatch(
+              std::span<const superroc::tokenization::TokenId>(ids).first(
+                  static_cast<std::size_t>(from)),
+              0, false);
+        }
+        for (int pos = from; pos <= n_ctx - 2; pos += rows_n) {
           const int n = std::min(rows_n, n_ctx - 1 - pos);
           const std::vector<superroc::tokenization::TokenId> cands(
               ids.begin() + pos, ids.begin() + pos + n);
@@ -225,15 +238,27 @@ int main(int argc, char** argv) {
               cands, static_cast<std::uint32_t>(pos), true);
           const std::span<const float> rows_logits =
               executor->GetVerificationLogits();
-          const std::size_t vocab =
+          // The rows are padded; the padding past the vocabulary is minus
+          // infinity by design, so only the real width is scored.
+          const std::size_t stride =
               rows_logits.size() / static_cast<std::size_t>(n);
+          const std::size_t unpadded =
+              executor->GetConfig().vocab_size_unpadded;
+          const std::size_t vocab =
+              unpadded != 0 ? std::min(unpadded, stride) : stride;
           for (int i = 0; i < n; ++i) {
             const int p = pos + i;
             if (p >= first) {
               const double nll =
                   TokenNll(rows_logits.subspan(
-                               static_cast<std::size_t>(i) * vocab, vocab),
+                               static_cast<std::size_t>(i) * stride, vocab),
                            ids[static_cast<std::size_t>(p + 1)]);
+              if (nll_out != nullptr) {
+                std::fprintf(nll_out, "%d %d %u %.6f\n", chunk, p,
+                             static_cast<unsigned>(
+                                 ids[static_cast<std::size_t>(p + 1)]),
+                             nll);
+              }
               sum_nll += nll;
               sum_nll2 += nll * nll;
               ++count;
@@ -252,6 +277,12 @@ int main(int argc, char** argv) {
             const double nll =
                 TokenNll(logits, ids[static_cast<std::size_t>(pos + 1)]);
             ppl_ref.Add(logits, nll);
+            if (nll_out != nullptr) {
+              std::fprintf(nll_out, "%d %d %u %.6f\n", chunk, pos,
+                           static_cast<unsigned>(
+                               ids[static_cast<std::size_t>(pos + 1)]),
+                           nll);
+            }
             sum_nll += nll;
             sum_nll2 += nll * nll;
             ++count;

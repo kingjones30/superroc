@@ -20,8 +20,10 @@
 #include "src/models/glimmer/hip/glimmer_decode.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen/hip/ops/next_rows.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/models/qwen/hip/ops/step_fuse.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 
@@ -179,6 +181,24 @@ bool UseW8A8ForChunk(std::size_t batch) {
   return UseW8A8() && batch <= W8A8MaxBatch();
 }
 
+// The W8A8 branch reads every projection below through the prequantized WMMA
+// kernels, which only take native block-quant types. Gating on one layer's q
+// let a later layer with another type through to a mid-prompt throw, so every
+// projection of every layer must read native before the route switches on.
+bool GlimmerAllProjectionsNative(const models::QwenModelWeights& weights) {
+  for (const auto& layer : weights.layers) {
+    const models::QwenTensorRef* refs[] = {
+        &layer.attn_q, &layer.attn_k,     &layer.attn_v,   &layer.attn_gate,
+        &layer.attn_output, &layer.ffn_gate, &layer.ffn_up, &layer.ffn_down};
+    for (const models::QwenTensorRef* ref : refs) {
+      if (!ref->empty() && !detail::IsNativeWmmaQuant(ref->type)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // The F16 prompt route: activations in F16, ROCmFP4 weights (types 100/101)
 // dequantized to F16 in LDS inside the WMMA GEMM, every other quant type
 // through the stock F16 launcher. Output stays F32, so the residual stream,
@@ -211,9 +231,9 @@ bool UseF16ForChunk(std::size_t batch) {
 }
 
 // Fast prompt path on the F16 route: register-weight FP4 GEMMs
-// (bit-identical results), the SwiGLU epilogue, fused norms and the
-// warp QK norm; SUPERROC_GLIMMER_FAST_PROMPT=0 restores the LDS-staged
-// kernels and separate norm launches.
+// (bit-identical results), the SwiGLU epilogue, fused norms and the warp
+// QK norm (in one pass with the rotation); SUPERROC_GLIMMER_FAST_PROMPT=0
+// restores the LDS-staged kernels and separate norm launches.
 bool FastGemmOn() {
   static const bool on =
       ::superroc::models::glimmer::ResolveProfileBool(
@@ -642,6 +662,13 @@ bool LaunchPostAddNorm(const float* x, const float* w_post, float* hidden,
   return on;
 }
 
+// Rows that read an FP4 weight together. SUPERROC_VERIFY_NO_CHUNK=1 sends more
+// than eight through the per-row loop, for tests.
+[[nodiscard]] bool GlimmerReadsOnceForAllRows(std::size_t rows) {
+  return rows >= 2 && rows <= kGlimmerVerifyRows &&
+         (rows <= 8 || !GlimmerVerifyNoChunk());
+}
+
 bool TryLaunchGlimmerChunkedVerifyM(core::GgmlType type, const void* weights,
                                     const float* input, float* output,
                                     std::size_t batch_size,
@@ -656,7 +683,8 @@ bool TryLaunchGlimmerChunkedVerifyM(core::GgmlType type, const void* weights,
                                   output + row * output_size, output_size,
                                   input_size, stream);
     }
-    const auto m = static_cast<int>(std::min<std::size_t>(8, left));
+    const auto m =
+        static_cast<int>(std::min<std::size_t>(kGlimmerVerifyRows, left));
     if (superroc_fp4_gemv_verify_m(RocmFp4Qtype(type), weights,
                                input + row * input_size,
                                output + row * output_size,
@@ -676,7 +704,7 @@ bool TryLaunchGlimmerVerifyInteger(const models::QwenTensorRef& weight,
                                    std::size_t output_size,
                                    std::size_t input_size,
                                    hipStream_t stream) {
-  if (batch_size >= 2 && batch_size <= 8) {
+  if (GlimmerReadsOnceForAllRows(batch_size)) {
     const int rc = superroc_fp4_gemv_verify_m(
         RocmFp4Qtype(weight.type), weight.data, input, output,
         static_cast<int>(input_size), static_cast<int>(output_size),
@@ -691,7 +719,7 @@ bool TryLaunchGlimmerVerifyInteger(const models::QwenTensorRef& weight,
                    "batch=%zu\n",
                    rc, output_size, input_size, RocmFp4WarmedK(), batch_size);
     }
-  } else if (batch_size > 8 && !GlimmerVerifyNoChunk()) {
+  } else if (batch_size > kGlimmerVerifyRows && !GlimmerVerifyNoChunk()) {
     if (TryLaunchGlimmerChunkedVerifyM(weight.type, weight.data, input, output,
                                        batch_size, output_size, input_size,
                                        stream)) {
@@ -730,11 +758,13 @@ bool GlimmerVerifyQ8ReuseOn() {
   return on;
 }
 
+// `coded`: the Q8 rows of `input` are already there, see MapRocmFp4Rows.
 bool TryLaunchGlimmerVerifyIntegerGroup(
     std::initializer_list<GlimmerVerifyGroupMember> members, const float* input,
-    std::size_t batch_size, std::size_t input_size, hipStream_t stream) {
-  if (GlimmerVerifyQ8ReuseOn() && batch_size >= 2 && batch_size <= 8) {
-    bool first = true;
+    std::size_t batch_size, std::size_t input_size, hipStream_t stream,
+    bool coded = false) {
+  if (GlimmerVerifyQ8ReuseOn() && GlimmerReadsOnceForAllRows(batch_size)) {
+    bool first = !coded;
     bool ok = true;
     for (const auto& member : members) {
       const auto launch =
@@ -762,19 +792,42 @@ bool TryLaunchGlimmerVerifyIntegerGroup(
   return true;
 }
 
+// Block-quantized files other than FP4: these kernels read a weight row once
+// for up to sixteen check rows and keep the one-token kernel's sum order, so
+// every row has decode's bits.
+[[nodiscard]] bool GlimmerSharesQuantRows(core::GgmlType type,
+                                          std::size_t rows) {
+  return rows >= 2 && !IsRocmFp4(type) &&
+         (type == core::GgmlType::kQ8_0 || detail::IsNativeWmmaQuant(type));
+}
+
 // Single projection: decode runs per-tensor LaunchGEMV, which takes the
 // integer path exactly when IsRocmFp4 && RocmFp4ShapeOk. FP4 takes the
-// verify_m integer path above; everything else runs decode's literal per-row
-// call (bit-identical by construction).
+// verify_m integer path above, other block-quantized types the shared read;
+// everything else runs decode's literal per-row call (bit-identical by
+// construction).
 void GlimmerVerifyProjection(const models::QwenTensorRef& weight,
                              const float* input, float* output,
                              std::size_t batch_size, std::size_t output_size,
-                             std::size_t input_size, hipStream_t stream) {
+                             std::size_t input_size, hipStream_t stream,
+                             bool coded = false) {
   if (IsRocmFp4(weight.type) && RocmFp4ShapeOk(output_size, input_size)) {
+    if (coded &&
+        superroc_fp4_gemv_verify_m_xq(
+            RocmFp4Qtype(weight.type), weight.data, input, output,
+            static_cast<int>(input_size), static_cast<int>(output_size),
+            static_cast<int>(batch_size), stream) == SUPERROC_FP4_OK) {
+      return;
+    }
     if (TryLaunchGlimmerVerifyInteger(weight, input, output, batch_size,
                                       output_size, input_size, stream)) {
       return;
     }
+  }
+  if (GlimmerSharesQuantRows(weight.type, batch_size)) {
+    LaunchBatchedQuantGEMMFp32(weight.type, weight.data, input, output,
+                               batch_size, output_size, input_size, stream);
+    return;
   }
   for (std::size_t row = 0; row < batch_size; ++row) {
     LaunchGEMV(weight.data, weight.type, input + (row * input_size),
@@ -785,12 +838,15 @@ void GlimmerVerifyProjection(const models::QwenTensorRef& weight,
 // FFN gate/up: decode runs them through the fused SwiGLU GEMV, which takes
 // the integer path exactly when both are FP4 with an acceptable shape and
 // ready scratch. Both-integer runs the verify_m group + the same batched
-// activation decode uses; anything else runs decode's literal fused call per
-// row (which declines to decode's path exactly as decode would).
-void GlimmerVerifyFfn(const models::QwenLayerWeights& layer,
+// activation decode uses. Two other block-quantized matrices share each weight
+// read, then the same activation; anything else runs decode's literal fused
+// call per row (which declines to decode's path exactly as decode would).
+// `coded`: the Q8 rows of the normed input are already there. True when those
+// of the activation, for the down projection, are there as well.
+bool GlimmerVerifyFfn(const models::QwenLayerWeights& layer,
                       const QwenGpuScratchView& scratch, std::size_t batch_size,
                       std::size_t intermediate_size, std::size_t hidden_size,
-                      hipStream_t stream) {
+                      hipStream_t stream, bool coded = false) {
   const auto& gate = layer.ffn_gate;
   const auto& up = layer.ffn_up;
   if (IsRocmFp4(gate.type) && IsRocmFp4(up.type) &&
@@ -799,12 +855,38 @@ void GlimmerVerifyFfn(const models::QwenLayerWeights& layer,
       TryLaunchGlimmerVerifyIntegerGroup(
           {{&gate, scratch.ffn.gate.data(), intermediate_size},
            {&up, scratch.ffn.up.data(), intermediate_size}},
-          scratch.decode.normed.data(), batch_size, hidden_size, stream)) {
+          scratch.decode.normed.data(), batch_size, hidden_size, stream,
+          coded)) {
+    if (IsRocmFp4(layer.ffn_down.type)) {
+      const auto down = MapRocmFp4Rows(scratch.ffn.activation.data(),
+                                       intermediate_size, batch_size, stream);
+      if (down.codes != nullptr) {
+        LaunchSwiGLUWithCodes(scratch.ffn.gate.data(), scratch.ffn.up.data(),
+                              scratch.ffn.activation.data(), down.codes,
+                              down.scales, batch_size * intermediate_size,
+                              stream);
+        return true;
+      }
+    }
     LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(),
                                   scratch.ffn.up.data(),
                                   scratch.ffn.activation.data(), nullptr,
                                   batch_size * intermediate_size, stream);
-    return;
+    return false;
+  }
+  if (GlimmerSharesQuantRows(gate.type, batch_size) &&
+      GlimmerSharesQuantRows(up.type, batch_size)) {
+    GlimmerVerifyProjection(gate, scratch.decode.normed.data(),
+                            scratch.ffn.gate.data(), batch_size,
+                            intermediate_size, hidden_size, stream);
+    GlimmerVerifyProjection(up, scratch.decode.normed.data(),
+                            scratch.ffn.up.data(), batch_size,
+                            intermediate_size, hidden_size, stream);
+    LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(),
+                                  scratch.ffn.up.data(),
+                                  scratch.ffn.activation.data(), nullptr,
+                                  batch_size * intermediate_size, stream);
+    return false;
   }
   for (std::size_t row = 0; row < batch_size; ++row) {
     LaunchFusedSwiGLUGEMV(gate.data, gate.type, up.data, up.type,
@@ -813,6 +895,21 @@ void GlimmerVerifyFfn(const models::QwenLayerWeights& layer,
                               row * intermediate_size,
                           intermediate_size, hidden_size, stream);
   }
+  return false;
+}
+
+// Whether a check of `rows` rows multiplies in half precision (see
+// kGlimmerHalfRows). It needs the 4-bit types whose kernels keep a row's sums
+// the same whatever the number of rows.
+bool HalfVerify(const models::QwenModelWeights& weights, std::size_t rows) {
+  if (rows < kGlimmerHalfRows || !F16PrefillOn() || weights.layers.empty())
+    return false;
+  return std::ranges::all_of(weights.layers, [](const auto& l) {
+    return IsRocmFp4(l.attn_q.type) && IsRocmFp4(l.attn_k.type) &&
+           IsRocmFp4(l.attn_v.type) && IsRocmFp4(l.attn_gate.type) &&
+           IsRocmFp4(l.attn_output.type) && IsRocmFp4(l.ffn_gate.type) &&
+           IsRocmFp4(l.ffn_up.type) && IsRocmFp4(l.ffn_down.type);
+  });
 }
 
 }  // namespace
@@ -893,9 +990,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
   // previous reader is done, per layer.
   void* act_f16 = arena_.d_scratch_bf16;
   const bool f16 = UseF16ForChunk(batch);
-  const bool w8 =
-      !f16 && UseW8A8ForChunk(batch) && !weights_.layers.empty() &&
-      detail::IsNativeWmmaQuant(weights_.layers.front().attn_q.type);
+  const bool w8 = !f16 && UseW8A8ForChunk(batch) &&
+                  !weights_.layers.empty() &&
+                  GlimmerAllProjectionsNative(weights_);
   if (w8) {
     const std::size_t q_projection = 2 * attention;
     const std::size_t ssm_qkv = config.SsmQkvSize();
@@ -1013,7 +1110,25 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
     // The warp variant reduces in a different order (last-bit diffs);
     // it rides the same fast switch as the GEMM change.
     const bool warp_qk = f16 && FastGemmOn();
-    if (warp_qk) {
+    // On a rotating layer the fast route norms and rotates Q and K in one pass
+    // (the same bytes as the two launches).
+    const bool norm_rope =
+        warp_qk && config.head_dim == 128U && config.LayerUsesRope(layer_index);
+    if (norm_rope) {
+      const auto q_status = LaunchGlimmerBatchedQkNormRope(
+          arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
+          arena_.d_q, config.num_attention_heads, config.head_dim,
+          config.rotary_dim, start_pos, static_cast<std::uint32_t>(batch),
+          config.rope_theta, config.norm_eps_pre, arena_.stream);
+      const auto k_status = LaunchGlimmerBatchedQkNormRope(
+          arena_.d_k, static_cast<const float*>(layer.attn_k_norm.data),
+          arena_.d_k, config.num_key_value_heads, config.head_dim,
+          config.rotary_dim, start_pos, static_cast<std::uint32_t>(batch),
+          config.rope_theta, config.norm_eps_pre, arena_.stream);
+      if (!q_status.ok || !k_status.ok) {
+        throw std::runtime_error(q_status.ok ? k_status.error : q_status.error);
+      }
+    } else if (warp_qk) {
       LaunchBatchedPerHeadRMSNormWarp(
           arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
           arena_.d_q, batch, config.num_attention_heads, config.head_dim,
@@ -1045,7 +1160,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
       prof.pairs_swa += layer_pairs;
       prof.Begin(prof.swa);
     }
-    if (config.LayerUsesRope(layer_index)) {
+    if (!norm_rope && config.LayerUsesRope(layer_index)) {
       const auto q_rope = LaunchGlimmerBatchedNormRope(
           arena_.d_q, config.num_attention_heads, config.head_dim,
           config.rotary_dim, start_pos, static_cast<std::uint32_t>(batch),
@@ -1480,6 +1595,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
   last_verification_rows_ = rows;
   h_verification_hidden_.clear();
   h_verification_logits_.clear();
+  verification_kept_.Clear();
   replaying_ssm_state_ = false;
   arena_.DisableSsmReplayCapture();
   if (rows == 0) {
@@ -1621,9 +1737,8 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                 ? nullptr
                 : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
                                      layer_base + plane);
-        const bool backup_f16 =
-            GlimmerKv16Layer(weights_, l, arena_) && layer_kf16 != nullptr &&
-            layer_vf16 != nullptr;
+        const bool backup_f16 = GlimmerKeepsHalfPlane(arena_) &&
+                                layer_kf16 != nullptr && layer_vf16 != nullptr;
         char* const layer_backup =
             static_cast<char*>(d_glimmer_ring_backup_.get()) +
             ring_descriptors.size() * backup_layer_bytes;
@@ -1679,11 +1794,11 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
   // the split-K kernel reads the position from device memory. Rows'
   // positions (start_pos + r) are layer-independent, so copy them once here
   // (one H2D of rows words) instead of once per row per layer. The buffer
-  // holds 8 words; wider verifies keep the old per-row copy path.
+  // holds kGlimmerVerifyRows words; wider verifies keep the per-row copy path.
   const bool pos_batched =
-      rows <= 8 && arena_.d_glimmer_split_pos != nullptr;
+      rows <= kGlimmerVerifyRows && arena_.d_glimmer_split_pos != nullptr;
   if (pos_batched) {
-    std::uint32_t host_pos[8];
+    std::uint32_t host_pos[kGlimmerVerifyRows];
     for (std::size_t r = 0; r < rows; ++r) {
       host_pos[r] = start_pos + static_cast<std::uint32_t>(r);
     }
@@ -1694,6 +1809,49 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
     }
   }
 
+  // A longer check multiplies in half precision, as a prompt does: its rows
+  // fill the matrix unit's tiles, and 48 of them cost little more than 32.
+  const bool half = HalfVerify(weights_, rows);
+  auto* const act_f16 = arena_.d_scratch_bf16;
+
+  // hidden += RMSNorm(add), then the norm that the next product reads. False =
+  // the second norm is still to do. `coded` says whether the Q8 rows of the
+  // normed ones, for the FP4 matrices of type `next`, came with it.
+  const auto close = [&](const float* add, const void* add_weight,
+                         const void* weight, core::GgmlType next, bool* coded) {
+    const auto q8 = !half && StepFuseEnabled() && HasNextRows(rows, H) &&
+                            IsRocmFp4(next)
+                        ? MapRocmFp4Rows(scratch.decode.normed.data(), H, rows,
+                                         arena_.stream)
+                        : RocmFp4Rows{};
+    *coded = q8.codes != nullptr;
+    if (LaunchResidualNorm(
+            {.hidden = scratch.decode.hidden.data(),
+             .sum = scratch.decode.hidden.data(),
+             .add = add,
+             .add_weight = static_cast<const float*>(add_weight),
+             .weight = static_cast<const float*>(weight),
+             .out = scratch.decode.normed.data(),
+             .dim = H,
+             .add_eps = config.norm_eps_post,
+             .eps = config.norm_eps_pre,
+             .slot = -1,
+             .rows = rows,
+             .codes = q8.codes,
+             .scales = q8.scales},
+            arena_.stream)) {
+      return true;
+    }
+    LaunchBatchedRMSNorm(add, static_cast<const float*>(add_weight),
+                         scratch.decode.normed.data(), nullptr, rows, H,
+                         config.norm_eps_post, arena_.stream);
+    LaunchResidualAdd(scratch.decode.hidden.data(),
+                      scratch.decode.normed.data(),
+                      scratch.decode.hidden.data(), rows * H, arena_.stream);
+    return false;
+  };
+  bool normed_ready = false;
+  bool normed_coded = false;
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {
     const auto& layer = weights_.layers[l];
     if (layer.attn_q_norm.data == nullptr ||
@@ -1703,12 +1861,25 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
       throw std::runtime_error("glimmer layer is missing a norm tensor");
     }
     // one batched launch over the rows (bitwise 0 vs the per-row loop).
-    LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
-                         static_cast<const float*>(layer.attn_norm.data),
-                         scratch.decode.normed.data(), nullptr, rows, H,
-                         config.norm_eps_pre, arena_.stream);
+    if (!normed_ready) {
+      LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                           static_cast<const float*>(layer.attn_norm.data),
+                           scratch.decode.normed.data(), nullptr, rows, H,
+                           config.norm_eps_pre, arena_.stream);
+    }
     // q/k/v/gate share the normed rows: one Q8 quant, four integer matvecs.
-    if (!(IsRocmFp4(layer.attn_q.type) && IsRocmFp4(layer.attn_k.type) &&
+    if (half) {
+      LaunchFloatToFp16(scratch.decode.normed.data(), act_f16, rows * H,
+                        arena_.stream);
+      ProjectF16(arena_, layer.attn_q, act_f16, scratch.attention.q.data(),
+                 rows, attn, H);
+      ProjectF16(arena_, layer.attn_k, act_f16, scratch.attention.k.data(),
+                 rows, kv, H);
+      ProjectF16(arena_, layer.attn_v, act_f16, scratch.attention.v.data(),
+                 rows, kv, H);
+      ProjectF16(arena_, layer.attn_gate, act_f16, scratch.ssm.gate.data(),
+                 rows, attn, H);
+    } else if (!(IsRocmFp4(layer.attn_q.type) && IsRocmFp4(layer.attn_k.type) &&
           IsRocmFp4(layer.attn_v.type) && IsRocmFp4(layer.attn_gate.type) &&
           RocmFp4ShapeOk(attn, H) && RocmFp4ShapeOk(kv, H) &&
           TryLaunchGlimmerVerifyIntegerGroup(
@@ -1716,7 +1887,8 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                {&layer.attn_k, scratch.attention.k.data(), kv},
                {&layer.attn_v, scratch.attention.v.data(), kv},
                {&layer.attn_gate, scratch.ssm.gate.data(), attn}},
-              scratch.decode.normed.data(), rows, H, arena_.stream))) {
+              scratch.decode.normed.data(), rows, H, arena_.stream,
+              normed_coded))) {
       GlimmerVerifyProjection(layer.attn_q, scratch.decode.normed.data(),
                               scratch.attention.q.data(), rows, attn, H,
                               arena_.stream);
@@ -1747,6 +1919,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
     // math as the per-row loop. The int8 shadow has no batched write
     // and stays per row.
     const bool kv8_layer = GlimmerKv8Layer(weights_, l, arena_);
+    bool out_coded = false;  // the Q8 rows of the attention's output
     if (config.LayerUsesRope(l)) {
       const auto rope_q = LaunchGlimmerBatchedNormRope(
           scratch.attention.q.data(), heads, head_dim, rotary_dim, start_pos,
@@ -1790,7 +1963,9 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
             : FlintSplitsSwa();
     if (ring_layer) {
       const bool ring_rows_form =
-          rows >= 2 && rows <= 8 && !kv8_layer && GlimmerVerifyAttnRowsOn() &&
+          rows >= 2 && rows <= kGlimmerVerifyRows &&
+          rows * layer_splits <= kFlintAttnPartialSplits && !kv8_layer &&
+          GlimmerVerifyAttnRowsOn() &&
           GlimmerUseSplitK(weights_) && kv16_layer && pos_batched &&
           arena_.d_lfm2_attn_partial != nullptr &&
           glimmer_ring_backup_valid_ &&
@@ -1831,9 +2006,15 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                                        ? split.error
                                        : "glimmer verify rows attention failed");
         }
+        const auto q8 = !half && IsRocmFp4(layer.attn_output.type)
+                            ? MapRocmFp4Rows(scratch.ssm.out.data(), attn, rows,
+                                             arena_.stream)
+                            : RocmFp4Rows{};
+        out_coded = q8.codes != nullptr;
         const auto gated = LaunchGlimmerBatchedApplyAttnGate(
             scratch.ssm.out.data(), scratch.ssm.gate.data(),
-            static_cast<std::uint32_t>(rows), heads, head_dim, arena_.stream);
+            static_cast<std::uint32_t>(rows), heads, head_dim, arena_.stream,
+            q8.codes, q8.scales);
         if (!gated.ok) {
           throw std::runtime_error(gated.error != nullptr
                                        ? gated.error
@@ -1854,7 +2035,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                                        ? wrote.error
                                        : "glimmer verify kv ring write failed");
         }
-        if (kv16_layer) {
+        if (GlimmerKeepsHalfPlane(arena_)) {
           const auto cast = LaunchGlimmerCastKvRing(
               layer_k, layer_kf16, kv_heads, head_dim, layer_rows, plane, pos,
               pos + 1U, ring_rows, arena_.stream);
@@ -1946,7 +2127,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
           }
         }
       }
-      if (kv16_layer) {
+      if (GlimmerKeepsHalfPlane(arena_)) {
         const auto cast = LaunchGlimmerCastKvRing(
             layer_k, layer_kf16, kv_heads, head_dim, layer_rows, plane,
             start_pos, start_pos + static_cast<std::uint32_t>(rows), 0U,
@@ -1957,7 +2138,10 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                                        : "glimmer verify fp16 kv cast failed");
         }
       }
-      const bool rows_form = rows >= 2 && rows <= 8 && !kv8_layer &&
+      const bool rows_form = rows >= 2 && rows <= kGlimmerVerifyRows &&
+                             (kv16_layer || rows <= 8) &&
+                             rows * layer_splits <= kFlintAttnPartialSplits &&
+                             !kv8_layer &&
                              GlimmerVerifyAttnRowsOn() &&
                              GlimmerUseSplitK(weights_) &&
                              arena_.d_lfm2_attn_partial != nullptr &&
@@ -1984,9 +2168,15 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                                        ? split.error
                                        : "glimmer verify rows attention failed");
         }
+        const auto q8 = !half && IsRocmFp4(layer.attn_output.type)
+                            ? MapRocmFp4Rows(scratch.ssm.out.data(), attn, rows,
+                                             arena_.stream)
+                            : RocmFp4Rows{};
+        out_coded = q8.codes != nullptr;
         const auto gated = LaunchGlimmerBatchedApplyAttnGate(
             scratch.ssm.out.data(), scratch.ssm.gate.data(),
-            static_cast<std::uint32_t>(rows), heads, head_dim, arena_.stream);
+            static_cast<std::uint32_t>(rows), heads, head_dim, arena_.stream,
+            q8.codes, q8.scales);
         if (!gated.ok) {
           throw std::runtime_error(gated.error != nullptr
                                        ? gated.error
@@ -2064,31 +2254,44 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
         }
       }
     }
-    GlimmerVerifyProjection(layer.attn_output, scratch.ssm.out.data(),
-                            scratch.attention.output.data(), rows, H, attn,
-                            arena_.stream);
-    // batched norms (bitwise 0) + one elementwise add over rows*H
-    // (exact: same a[i]+b[i] per element, no reduction).
-    LaunchBatchedRMSNorm(scratch.attention.output.data(),
-                         static_cast<const float*>(layer.attn_post_norm.data),
-                         scratch.decode.normed.data(), nullptr, rows, H,
-                         config.norm_eps_post, arena_.stream);
-    LaunchResidualAdd(scratch.decode.hidden.data(), scratch.decode.normed.data(),
-                      scratch.decode.hidden.data(), rows * H, arena_.stream);
-    LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
-                         static_cast<const float*>(layer.ffn_norm.data),
-                         scratch.decode.normed.data(), nullptr, rows, H,
-                         config.norm_eps_pre, arena_.stream);
-    GlimmerVerifyFfn(layer, scratch, rows, I, H, arena_.stream);
-    GlimmerVerifyProjection(layer.ffn_down, scratch.ffn.activation.data(),
-                            scratch.ffn.out.data(), rows, H, I, arena_.stream);
-    // batched post-norm (bitwise 0) + one elementwise add over rows*H.
-    LaunchBatchedRMSNorm(scratch.ffn.out.data(),
-                         static_cast<const float*>(layer.ffn_post_norm.data),
-                         scratch.decode.normed.data(), nullptr, rows, H,
-                         config.norm_eps_post, arena_.stream);
-    LaunchResidualAdd(scratch.decode.hidden.data(), scratch.decode.normed.data(),
-                      scratch.decode.hidden.data(), rows * H, arena_.stream);
+    if (half) {
+      LaunchFloatToFp16(scratch.ssm.out.data(), act_f16, rows * attn,
+                        arena_.stream);
+      ProjectF16(arena_, layer.attn_output, act_f16,
+                 scratch.attention.output.data(), rows, H, attn);
+    } else {
+      GlimmerVerifyProjection(layer.attn_output, scratch.ssm.out.data(),
+                              scratch.attention.output.data(), rows, H, attn,
+                              arena_.stream, out_coded);
+    }
+    bool ffn_coded = false;
+    if (!close(scratch.attention.output.data(), layer.attn_post_norm.data,
+               layer.ffn_norm.data, layer.ffn_gate.type, &ffn_coded)) {
+      LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                           static_cast<const float*>(layer.ffn_norm.data),
+                           scratch.decode.normed.data(), nullptr, rows, H,
+                           config.norm_eps_pre, arena_.stream);
+    }
+    if (half) {
+      LaunchFloatToFp16(scratch.decode.normed.data(), act_f16, rows * H,
+                        arena_.stream);
+      if (!ProjectFfnFast(arena_, layer, act_f16, arena_.d_ffn_gate,
+                          scratch.ffn.out.data(), rows, I, H)) {
+        throw std::runtime_error("glimmer verify half products declined");
+      }
+    } else {
+      const bool down_coded = GlimmerVerifyFfn(layer, scratch, rows, I, H,
+                                               arena_.stream, ffn_coded);
+      GlimmerVerifyProjection(layer.ffn_down, scratch.ffn.activation.data(),
+                              scratch.ffn.out.data(), rows, H, I,
+                              arena_.stream, down_coded);
+    }
+    const bool more = l + 1 < config.num_layers;
+    const auto* const next = more ? &weights_.layers[l + 1] : nullptr;
+    normed_ready =
+        close(scratch.ffn.out.data(), layer.ffn_post_norm.data,
+              more ? next->attn_norm.data : weights_.output_norm.data,
+              more ? next->attn_q.type : core::GgmlType::kF32, &normed_coded);
     // DFlash2 target-layer tap: the layer output, same point as the decode
     // step. The 2D copy matches the flint/lfm2 capture layout.
     if (capture_prompt_hidden_) {
@@ -2125,19 +2328,50 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
     }
   }
   // one batched launch over the rows (bitwise 0 vs the per-row loop).
-  LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
-                       static_cast<const float*>(weights_.output_norm.data),
-                       scratch.decode.normed.data(), nullptr, rows, H,
-                       config.norm_eps_pre, arena_.stream);
-  GlimmerVerifyProjection(weights_.output, scratch.decode.normed.data(),
-                          logits_buffer, rows, vocab_size, H, arena_.stream);
-  const auto capped = LaunchGlimmerScaleSoftcap(
-      logits_buffer, rows * vocab_size, config.logit_scale,
-      config.final_softcap, arena_.stream);
-  if (!capped.ok) {
-    throw std::runtime_error(capped.error != nullptr
-                                 ? capped.error
-                                 : "glimmer verify softcap failed");
+  if (!normed_ready) {
+    LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
+                         static_cast<const float*>(weights_.output_norm.data),
+                         scratch.decode.normed.data(), nullptr, rows, H,
+                         config.norm_eps_pre, arena_.stream);
+  }
+  // As for the single row, a short copy of the head names the few rows that
+  // can win, and only those are computed in full.
+  const bool two_stage = !capture_logits && WantsTwoStageHead();
+  bool whole_ready = false;
+  if (two_stage) {
+    std::vector<tokenization::TokenId> two_stage_predictions(rows);
+    const HeadPart part{this, rows};
+    if (RunTwoStageHead({&part, 1}, true, scratch.decode.normed.data(),
+                        two_stage_predictions, arena_.stream,
+                        kGlimmerVerifyRows)) {
+      last_hidden_offset_ = (rows - 1) * H;
+      return two_stage_predictions;
+    }
+    if (rows <= static_cast<std::size_t>(split_head::kInputs)) {
+      two_stage_->Whole(scratch.decode.normed.data(), logits_buffer,
+                        arena_.stream, rows);
+      whole_ready = true;
+    }
+  }
+  if (!whole_ready) {
+    if (half && IsRocmFp4(weights_.output.type)) {
+      LaunchFloatToFp16(scratch.decode.normed.data(), act_f16, rows * H,
+                        arena_.stream);
+      ProjectF16(arena_, weights_.output, act_f16, logits_buffer, rows,
+                 vocab_size, H);
+    } else {
+      GlimmerVerifyProjection(weights_.output, scratch.decode.normed.data(),
+                              logits_buffer, rows, vocab_size, H,
+                              arena_.stream);
+    }
+    const auto capped = LaunchGlimmerScaleSoftcap(
+        logits_buffer, rows * vocab_size, config.logit_scale,
+        config.final_softcap, arena_.stream);
+    if (!capped.ok) {
+      throw std::runtime_error(capped.error != nullptr
+                                   ? capped.error
+                                   : "glimmer verify softcap failed");
+    }
   }
   auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
   LaunchBatchedGPUArgmax(logits_buffer, d_out_tokens, rows, vocab_size,
@@ -2217,7 +2451,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
     if (executor == nullptr || executor->model_ != coordinator.model_ ||
         executor->policy_.Fingerprint() != policy ||
         executor->capture_prompt_hidden_ != capture_hidden || !capture_equal ||
-        item.tokens.empty() || item.tokens.size() > 16) {
+        item.tokens.empty() || item.tokens.size() > kGlimmerVerifyRows) {
       throw std::invalid_argument(
           "glimmer verification has incompatible sessions or token counts");
     }
@@ -2327,18 +2561,19 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
   const float rope_theta = config.rope_theta;
 
   // Each session's split-K position words, staged once per item of at most
-  // eight rows (the buffer holds eight words); wider items keep the
-  // per-row copy in the attention loop, as the chunk does.
+  // kGlimmerVerifyRows rows (the buffer holds that many words); wider items
+  // keep the per-row copy in the attention loop, as the chunk does.
   std::array<bool, 8> pos_batched{};
   for (std::size_t index = 0; index < items.size(); ++index) {
     const auto& item = items[index];
     auto& item_arena = item.executor->arena_;
     pos_batched[index] =
-        item.tokens.size() <= 8 && item_arena.d_glimmer_split_pos != nullptr;
+        item.tokens.size() <= kGlimmerVerifyRows &&
+        item_arena.d_glimmer_split_pos != nullptr;
     if (!pos_batched[index]) {
       continue;
     }
-    std::uint32_t host_pos[8];
+    std::uint32_t host_pos[kGlimmerVerifyRows];
     for (std::size_t r = 0; r < item.tokens.size(); ++r) {
       host_pos[r] = item.position + static_cast<std::uint32_t>(r);
     }
@@ -2425,9 +2660,8 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
               ? nullptr
               : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
                                    layer_base + plane);
-      const bool backup_f16 =
-          GlimmerKv16Layer(weights, l, item_arena) &&
-          layer_kf16 != nullptr && layer_vf16 != nullptr;
+      const bool backup_f16 = GlimmerKeepsHalfPlane(item_arena) &&
+                              layer_kf16 != nullptr && layer_vf16 != nullptr;
       char* const layer_backup =
           static_cast<char*>(executor.d_glimmer_ring_backup_.get()) +
           ring_descriptors.size() * backup_layer_bytes;
@@ -2576,7 +2810,9 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
       }
       if (ring_layer) {
         const bool ring_rows_form =
-            count >= 2U && count <= 8U && !kv8_layer[index] &&
+            count >= 2U && count <= kGlimmerVerifyRows &&
+            count * FlintSplitsSwa() <= kFlintAttnPartialSplits &&
+            !kv8_layer[index] &&
             GlimmerVerifyAttnRowsOn() && GlimmerUseSplitK(weights) &&
             kv16_layer[index] && pos_batched[index] &&
             item_arena.d_lfm2_attn_partial != nullptr &&
@@ -2656,7 +2892,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
                       ? wrote.error
                       : "glimmer verify kv ring write failed");
             }
-            if (kv16_layer[index]) {
+            if (GlimmerKeepsHalfPlane(item_arena)) {
               const auto cast = LaunchGlimmerCastKvRing(
                   layer_k, layer_kf16, kv_heads, head_dim, layer_rows, plane,
                   pos, pos + 1U, ring_rows, stream);
@@ -2758,7 +2994,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
           }
         }
       }
-      if (kv16_layer[index]) {
+      if (GlimmerKeepsHalfPlane(item_arena)) {
         const auto cast = LaunchGlimmerCastKvRing(
             layer_k, layer_kf16, kv_heads, head_dim, layer_rows, plane,
             start_pos, start_pos + static_cast<std::uint32_t>(count), 0U,
@@ -2800,14 +3036,16 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
                                    layer_base + plane);
       const bool item_kv8 = kv8_layer[index];
       const bool item_kv16 = kv16_layer[index];
-      const bool verify_sized = count >= 2 && count <= 8 &&
+      const bool verify_sized = count >= 2 && count <= kGlimmerVerifyRows &&
                                 count <= item_arena.GetMaxBatch();
       const std::uint32_t layer_splits =
           window == 0U
               ? (verify_sized && item_kv16 ? FlintSplitsFullKv16()
                                             : FlintSplitsFull())
               : FlintSplitsSwa();
-      const bool rows_form = verify_sized && !item_kv8 &&
+      const bool rows_form = verify_sized && (item_kv16 || count <= 8) &&
+                             count * layer_splits <= kFlintAttnPartialSplits &&
+                             !item_kv8 &&
                              GlimmerVerifyAttnRowsOn() &&
                              GlimmerUseSplitK(weights) &&
                              item_arena.d_lfm2_attn_partial != nullptr &&
@@ -3062,8 +3300,9 @@ void QwenGpuExecutor::RestoreGlimmerRingVerificationBackup(
       static_cast<std::uint64_t>(backup_start) + backup_rows;
   const std::uint64_t committed_abs =
       static_cast<std::uint64_t>(verification_start_pos) + committed_count;
+  // The backup outlives the commit: a request that is cancelled gives up the
+  // rows it had kept, too (AbandonVerification).
   if (backup_kv == 0U || backup_rows == 0U || committed_abs >= backup_end) {
-    glimmer_ring_backup_valid_ = false;
     return;
   }
   const std::uint64_t restore_begin64 =
@@ -3108,9 +3347,8 @@ void QwenGpuExecutor::RestoreGlimmerRingVerificationBackup(
             ? nullptr
             : static_cast<void*>(static_cast<std::uint16_t*>(k_f16) +
                                  layer_base + plane);
-    const bool kv16_layer =
-        layer_kf16 != nullptr && layer_vf16 != nullptr &&
-        GlimmerKv16Layer(weights_, l, arena_);
+    const bool kept_f16 = layer_kf16 != nullptr && layer_vf16 != nullptr &&
+                          GlimmerKeepsHalfPlane(arena_);
     char* const layer_backup =
         static_cast<char*>(d_glimmer_ring_backup_.get()) +
         ring_descriptors.size() * backup_layer_bytes;
@@ -3122,14 +3360,14 @@ void QwenGpuExecutor::RestoreGlimmerRingVerificationBackup(
     GlimmerRingBackupLayer desc{};
     desc.ring_k_f32 = layer_k;
     desc.ring_v_f32 = layer_v;
-    desc.ring_k_f16 = kv16_layer ? layer_kf16 : nullptr;
-    desc.ring_v_f16 = kv16_layer ? layer_vf16 : nullptr;
+    desc.ring_k_f16 = kept_f16 ? layer_kf16 : nullptr;
+    desc.ring_v_f16 = kept_f16 ? layer_vf16 : nullptr;
     desc.backup_k_f32 = backup_k;
     desc.backup_v_f32 = backup_v;
     desc.backup_k_f16 =
-        kv16_layer ? static_cast<void*>(backup_k16) : nullptr;
+        kept_f16 ? static_cast<void*>(backup_k16) : nullptr;
     desc.backup_v_f16 =
-        kv16_layer ? static_cast<void*>(backup_v16) : nullptr;
+        kept_f16 ? static_cast<void*>(backup_v16) : nullptr;
     desc.ring_rows = layer_rows;
     desc.reserved = 0U;
     ring_descriptors.push_back(desc);
@@ -3163,7 +3401,17 @@ void QwenGpuExecutor::RestoreGlimmerRingVerificationBackup(
         restored.error != nullptr ? restored.error
                                   : "glimmer verify ring restore failed");
   }
+}
+
+void QwenGpuExecutor::AbandonVerification(std::uint32_t start_pos) {
+  CheckReset();
+  if (!weights_.config.attention_only)
+    return;
+  RestoreGlimmerRingVerificationBackup(0U, start_pos);
   glimmer_ring_backup_valid_ = false;
+  if (hipStreamSynchronize(arena_.stream) != hipSuccess) {
+    throw std::runtime_error("glimmer ring restore synchronize failed");
+  }
 }
 
 }  // namespace superroc::hip

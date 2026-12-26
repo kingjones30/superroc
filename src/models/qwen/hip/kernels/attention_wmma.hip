@@ -58,6 +58,7 @@
 // at depth 16384; and dropping the V^T row padding to fit three blocks per CU
 // costs more in fragment-read bank conflicts than the occupancy returns.
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -73,6 +74,7 @@
 #include <type_traits>
 
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/models/qwen/hip/detail/attention_prompt_rows.hpp"
 #include "src/models/qwen/hip/detail/kv_q8_store.hpp"
 #include "src/models/qwen/hip/ops/attention.hpp"
 #include "src/core/hip_launch_check.hpp"
@@ -115,7 +117,7 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 // A fragment is 16 contiguous halves = 32 bytes. Reading it element by element
@@ -1475,6 +1477,33 @@ bool LaunchQwenWmmaAttentionImpl(
                 src_offset);
       }
       if (::superroc::hip_check::LaunchFailed()) return false;
+      if constexpr (!kWindowed) {
+        if (lse_out == nullptr && key_begin == 0 && key_limit == 0 &&
+            splits == 1 && fixed_chunk == 0 &&
+            PromptRowsAttentionEnabled() &&
+            PromptRowsAttentionIsFaster(
+                kHq, kHkv, kHeadDimT,
+                static_cast<std::uint32_t>(batch_size))) {
+          PromptRowsArgs args;
+          args.q = q + query_offset;
+          args.gate = gate ? gate + query_offset : nullptr;
+          args.k_packed = packed_k;
+          args.v_packed = packed_v;
+          args.out = out_context + query_offset;
+          args.sinks = sinks ? sinks + first * kGqa : nullptr;
+          args.start_pos = start_pos;
+          args.batch = static_cast<std::uint32_t>(batch_size);
+          args.key_rows = key_rows;
+          args.value_rows = v_rows;
+          args.kv_heads = heads;
+          args.heads = kHq;
+          args.model_kv_heads = kHkv;
+          args.head_dim = kHeadDimT;
+          args.fast_edge = fast_edge;
+          if (!LaunchPromptRowsAttention(args, stream)) return false;
+          continue;
+        }
+      }
       const dim3 group_grid(grid.x, heads * (kGqa / kHeadsPerBlock));
       // The query, gate, output and lse pointers above advance to this
       // group's heads; the sinks index heads from zero inside the launch, so
@@ -1506,6 +1535,35 @@ bool LaunchQwenWmmaAttentionImpl(
           layer_vsc);
   if (::superroc::hip_check::LaunchFailed()) return false;
   return true;
+}
+
+namespace {
+
+template<std::uint32_t kHq, std::uint32_t kHkv, std::uint32_t kHd>
+bool LaunchPackedAs(const PromptRowsArgs& a, hipStream_t stream) {
+  const dim3 grid((a.batch + kWmmaQueryRows - 1U) / kWmmaQueryRows,
+                  a.kv_heads * (kHq / kHkv / kWmmaHeads));
+  WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys, true, kHq, kHkv, kHd, false,
+                      kWmmaHeads>
+      <<<grid, 256, 0, stream>>>(
+          a.q, a.gate, static_cast<const __half*>(a.k_packed),
+          static_cast<const __half*>(a.v_packed), a.out, a.start_pos, a.batch,
+          nullptr, 0, 0, a.sinks, 0, 1, 0, a.fast_edge, false, false, nullptr,
+          nullptr, nullptr, nullptr, a.key_rows);
+  return !::superroc::hip_check::LaunchFailed();
+}
+
+}  // namespace
+
+bool LaunchPackedWmmaAttention(const PromptRowsArgs& a, hipStream_t stream) {
+  const auto is = [&](std::uint32_t hq, std::uint32_t hkv, std::uint32_t hd) {
+    return a.heads == hq && a.model_kv_heads == hkv && a.head_dim == hd;
+  };
+  if (is(24, 4, 256)) return LaunchPackedAs<24, 4, 256>(a, stream);
+  if (is(16, 2, 256)) return LaunchPackedAs<16, 2, 256>(a, stream);
+  if (is(32, 2, 128)) return LaunchPackedAs<32, 2, 128>(a, stream);
+  if (is(32, 4, 128)) return LaunchPackedAs<32, 4, 128>(a, stream);
+  return false;
 }
 
 bool LaunchQwenWmmaAttention(
@@ -1776,18 +1834,21 @@ __global__ void WmmaFoldedDecodeMerge(
 bool FoldedDecodeAttentionOn() {
   static const bool on = [] {
     const char* e = std::getenv("SUPERROC_ATTN_FOLDED");
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
+    return e == nullptr || e[0] != '0';
   }();
   return on;
 }
 
-// Decode and verify attention on the matrix unit for small batches, one block per (fixed key
-// chunk, KV head). The rows of every query head of the GQA group (G heads x R rows <= 64)
-// fold into four 16-row tiles. Keys run in 32-key tiles: S = Q K^T with each tile's two
+// Decode and verify attention on the matrix unit for small batches, one block per KV head and
+// turn. Keys run in 32-key tiles counted from position 0, and the blocks of a KV head take the
+// tiles in turn: together they read the planes from front to back, which the memory serves a
+// quarter to a half faster than a stretch of the keys for each block. The number of turns is
+// fixed, so a key's block does not depend on the length. The rows of every query head of the
+// GQA group (G heads x R rows <= 64) fold into four 16-row tiles: S = Q K^T with each tile's two
 // head-dim halves on two waves (Q stays at 64 VGPRs a lane), the softmax of a row inside one
 // wave, O += P V with each wave owning one row tile and one head-dim half. Barriers wait on LDS
 // only, so the next key tile's loads stay in flight. A row's arithmetic does not depend on
-// which rows share the call (the chunk is fixed), so drafted and plain decoding agree.
+// which rows share the call, so drafted and plain decoding agree.
 namespace {
 constexpr std::uint32_t kVwTileKeys = 32;
 constexpr std::uint32_t kVwKStride = 256 + 8;            // K tile row, halves
@@ -1799,6 +1860,12 @@ __device__ __forceinline__ __attribute__((convergent)) void VwBarrier() {
   asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
   __builtin_amdgcn_s_barrier();
   asm volatile("" ::: "memory");
+}
+
+// `base` + `at` bytes: the offset stays one register, the base a scalar pair.
+template <typename T, typename B>
+__device__ __forceinline__ T VwLoad(const B* base, std::uint32_t at) {
+  return *reinterpret_cast<const T*>(reinterpret_cast<const char*>(base) + at);
 }
 
 // Zeroes the keys at and past n of a 16-key B fragment (n >= 16 keeps them all).
@@ -1813,7 +1880,7 @@ __device__ __forceinline__ v16h VwMaskKeys(v16h v, std::uint32_t n) {
 
 // A row runs here once its own length (position + 1) reaches this; shorter rows stay on the
 // default path.
-constexpr std::uint32_t kVwMinLength = 4096;
+constexpr std::uint32_t kVwMinLength = 1024;
 
 // Research: SUPERROC_ATTN_VW_TRACE=1 prints one stderr line per call, for the first 3000 calls.
 void VwTrace(const char* what, std::uint32_t start_pos, std::size_t rows, std::size_t low, bool ok,
@@ -1831,12 +1898,12 @@ void VwTrace(const char* what, std::uint32_t start_pos, std::size_t rows, std::s
 }
 }  // namespace
 
-template <std::uint32_t kHq, std::uint32_t kHkv>
+template <std::uint32_t kHq, std::uint32_t kHkv, bool kQ8>
 __launch_bounds__(256, 1) __global__
     void QwenVerifyWmmaPartials(const float* __restrict__ q, const __half* __restrict__ k_layer,
                                 const __half* __restrict__ v_layer, float* __restrict__ partials,
                                 float* __restrict__ lse, std::uint32_t start_pos, std::uint32_t rows,
-                                std::uint32_t chunk, std::uint32_t splits, bool q8 = false,
+                                std::uint32_t splits,
                                 const std::int8_t* __restrict__ k_q8_layer = nullptr,
                                 const __half* __restrict__ k_sc_layer = nullptr,
                                 const std::int8_t* __restrict__ v_q8_layer = nullptr,
@@ -1855,11 +1922,13 @@ __launch_bounds__(256, 1) __global__
   const std::uint32_t tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U;
   const std::uint32_t sub = lane & 15U, half_id = lane >> 4U;
   const std::uint32_t rt = wave & 3U, kh = wave >> 2U;  // row tile, head-dim half
-  // The KV heads of one chunk are neighbouring blocks, so a position's whole KV row is read at once.
+  // The KV heads of one split are neighbouring blocks, so a position's whole KV row is read at once.
   const std::uint32_t kv_head = blockIdx.x, split = blockIdx.y;
-  const std::uint32_t context_end = start_pos + rows;
-  const std::uint32_t begin = split * chunk;
-  const std::uint32_t end = min(begin + chunk, context_end);
+  const std::uint32_t begin = split * kVwTileKeys;
+  const std::uint32_t step = splits * kVwTileKeys;
+  const std::uint32_t end = start_pos + rows;
+  // Keys behind the pass are read as its last one; no row counts them.
+  const std::uint32_t last = end - 1U;
   const bool tile_live = rt * 16U < kG * rows;  // wave-uniform
 
   // This lane's row of the tile (lanes 16-31 repeat lanes 0-15, as the A operand wants).
@@ -1867,7 +1936,6 @@ __launch_bounds__(256, 1) __global__
   const std::uint32_t head_in_group = row_local / rows;
   const std::uint32_t batch_row = row_local % rows;
   const bool row_live = head_in_group < kG;
-  const std::uint32_t row_end = min(end, start_pos + batch_row + 1U);
 
   v16h q_frag[8];
   {
@@ -1920,23 +1988,17 @@ __launch_bounds__(256, 1) __global__
     __half ks[2], vs[2];
 #pragma unroll
     for (std::uint32_t n = 0; n < 2U; ++n) {
-      const std::uint32_t idx = tid + n * 256U, key = tile + (idx >> 4U);
-      const std::size_t k_elem =
-          static_cast<std::size_t>(key) * kKvWidth + (idx & 15U) * 16U;
-      const bool live = key < context_end;
-      k_reg[n] = live ? *reinterpret_cast<const uint4*>(k_q8_head + k_elem)
-                      : make_uint4(0U, 0U, 0U, 0U);
-      ks[n] = live ? k_sc_head[k_elem >> 5] : __float2half(0.0F);
+      const std::uint32_t idx = tid + n * 256U, key = min(tile + (idx >> 4U), last);
+      const std::uint32_t k_elem = key * kKvWidth + (idx & 15U) * 16U;
+      k_reg[n] = VwLoad<uint4>(k_q8_head, k_elem);
+      ks[n] = VwLoad<__half>(k_sc_head, k_elem / kQwenQ8BlockSize * 2U);
     }
 #pragma unroll
     for (std::uint32_t j = 0; j < 2U; ++j) {
-      const std::uint32_t key = tile + v_key0_16 + j * 8U;
-      const std::size_t v_elem =
-          static_cast<std::size_t>(key) * kKvWidth + v_dim16;
-      const bool live = key < context_end;
-      v_reg[j] = live ? *reinterpret_cast<const uint4*>(v_q8_head + v_elem)
-                      : make_uint4(0U, 0U, 0U, 0U);
-      vs[j] = live ? v_sc_head[v_elem >> 5] : __float2half(0.0F);
+      const std::uint32_t key = min(tile + v_key0_16 + j * 8U, last);
+      const std::uint32_t v_elem = key * kKvWidth + v_dim16;
+      v_reg[j] = VwLoad<uint4>(v_q8_head, v_elem);
+      vs[j] = VwLoad<__half>(v_sc_head, v_elem / kQwenQ8BlockSize * 2U);
     }
     k_sc2 = __builtin_bit_cast(
         __half2, (static_cast<std::uint32_t>(__half_as_ushort(ks[1])) << 16) |
@@ -1969,29 +2031,24 @@ __launch_bounds__(256, 1) __global__
     v_reg[1] = v0.hi;
   };
   const auto fetch = [&](std::uint32_t tile) {
-    if (q8) {
+    if constexpr (kQ8) {
       fetch_raw(tile);
       dequant();
       return;
     }
 #pragma unroll
     for (std::uint32_t n = 0; n < 4U; ++n) {
-      const std::uint32_t idx = tid + n * 256U, key = tile + (idx >> 5U);
-      k_reg[n] = key < context_end
-                     ? *reinterpret_cast<const uint4*>(k_head + static_cast<std::size_t>(key) * kKvWidth +
-                                                       (idx & 31U) * 8U)
-                     : make_uint4(0U, 0U, 0U, 0U);
+      const std::uint32_t idx = tid + n * 256U, key = min(tile + (idx >> 5U), last);
+      k_reg[n] = VwLoad<uint4>(k_head, (key * kKvWidth + (idx & 31U) * 8U) * 2U);
     }
 #pragma unroll
     for (std::uint32_t j = 0; j < 4U; ++j) {
-      const std::uint32_t key = tile + v_key0 + j * 4U;
-      v_reg[j] = key < context_end
-                     ? *reinterpret_cast<const uint4*>(v_head + static_cast<std::size_t>(key) * kKvWidth + v_dim)
-                     : make_uint4(0U, 0U, 0U, 0U);
+      const std::uint32_t key = min(tile + v_key0 + j * 4U, last);
+      v_reg[j] = VwLoad<uint4>(v_head, (key * kKvWidth + v_dim) * 2U);
     }
   };
   const auto store = [&]() {
-    if (q8) {
+    if constexpr (kQ8) {
 #pragma unroll
       for (std::uint32_t m = 0; m < 4U; ++m) {
         const std::uint32_t idx = tid + (m >> 1U) * 256U;
@@ -2034,26 +2091,20 @@ __launch_bounds__(256, 1) __global__
   // the plain matrix-unit PV in their own loop; the tiles that hold some row's causal edge come
   // last and run the masked PV, so the main loop keeps its register budget.
   // A tile is plain when its last key is at or before the first row's position.
-  const std::uint32_t edge_tile = ((start_pos + 1U) / kVwTileKeys) * kVwTileKeys;
-  const std::uint32_t plain_end = min(end, max(begin, edge_tile));
+  const std::uint32_t plain_end = ((start_pos + 1U) / kVwTileKeys) * kVwTileKeys;
   const auto tile_step = [&](const std::uint32_t tile, auto edge) {
-    if constexpr (decltype(edge)::value) {
-      // An edge tile after the first loads its own keys: no next tile is in flight during the
-      // edge PV, which needs those registers.
-      if (tile != plain_end)
-        fetch(tile);
-    }
-    store();
+    if constexpr (!decltype(edge)::value)
+      store();
     VwBarrier();
     if constexpr (!decltype(edge)::value) {
-      if (tile + kVwTileKeys < end) {
-        if (q8) {
+      if (tile + step < end) {
+        if constexpr (kQ8) {
           // Next tile's 16-byte loads issue here so they stay in flight
           // across this tile's S/softmax/PV below; the dequant of that tile
           // runs after that compute, at the end of this iteration.
-          fetch_raw(tile + kVwTileKeys);
+          fetch_raw(tile + step);
         } else {
-          fetch(tile + kVwTileKeys);
+          fetch(tile + step);
         }
       }
     }
@@ -2088,6 +2139,8 @@ __launch_bounds__(256, 1) __global__
         const float v = s_lds[0][rt][row][key0 + k] + s_lds[1][rt][row][key0 + k];
         sv[k] = key < own_end ? v : -INFINITY;
         tile_max = fmaxf(tile_max, sv[k]);
+        if (k % 4U == 3U)
+          __builtin_amdgcn_sched_barrier(0);
       }
       tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16));
       const float new_max = fmaxf(running_max, tile_max);
@@ -2098,6 +2151,8 @@ __launch_bounds__(256, 1) __global__
         const float p = sv[k] == -INFINITY ? 0.F : __expf(sv[k] - new_max);
         part += p;
         p_lds[rt][row][key0 + k] = static_cast<__half>(p);
+        if (k % 4U == 3U)
+          __builtin_amdgcn_sched_barrier(0);
       }
       running_sum = running_sum * alpha + (part + __shfl_xor(part, 16));
       running_max = new_max;
@@ -2111,6 +2166,7 @@ __launch_bounds__(256, 1) __global__
 #pragma unroll
         for (std::uint32_t t = 0; t < 8U; ++t)
           o_acc[t][i] *= a;
+        __builtin_amdgcn_sched_barrier(0);
       }
       if constexpr (!decltype(edge)::value) {
         // Every row sees every key of this tile.
@@ -2166,20 +2222,29 @@ __launch_bounds__(256, 1) __global__
     if constexpr (!decltype(edge)::value) {
       // Dequantize the prefetched next tile now that this tile's compute has
       // covered the load latency; the next iteration stores it directly.
-      if (q8 && tile + kVwTileKeys < end) {
+      if (kQ8 && tile + step < end) {
         dequant();
       }
     }
   };
   fetch(begin);
   std::uint32_t tile = begin;
-  for (; tile < plain_end; tile += kVwTileKeys)
+  for (; tile < plain_end; tile += step)
     tile_step(tile, std::false_type{});
-  for (; tile < end; tile += kVwTileKeys)
+  // An edge tile's keys are stored before its step: no next tile is in flight during the edge
+  // PV, which needs those registers.
+  if (tile < end)
+    store();
+  for (; tile < end; tile += step) {
     tile_step(tile, std::true_type{});
+    if (tile + step < end) {
+      fetch(tile + step);
+      store();
+    }
+  }
   if (!tile_live)
     return;
-  // --- partials normalised by this chunk's sum, and the chunk's log-sum-exp
+  // --- partials normalised by this split's sum, and the split's log-sum-exp
   const std::size_t split_base = static_cast<std::size_t>(split) * rows * kAttnWidth;
 #pragma unroll
   for (std::uint32_t i = 0; i < 8U; ++i) {
@@ -2198,15 +2263,14 @@ __launch_bounds__(256, 1) __global__
     lse[(static_cast<std::size_t>(kv_head * kG + head_in_group) * rows + batch_row) * splits + split] =
         running_sum > 0.F ? running_max + logf(running_sum) : -INFINITY;
   }
-  (void)row_end;
 }
 
 namespace {
-// Research: SUPERROC_ATTN_VW=1 runs folded decode through QwenVerifyWmmaPartials, with
-// SUPERROC_ATTN_VW_CHUNK keys per block (a multiple of 32, default 1024).
+// SUPERROC_ATTN_VW=0 keeps the kernels from before the tiles in turn: for one row the older
+// one-wave-per-tile kernel from 4,096 keys on (24/4, 16/2 and 16/4), else the default ones.
 bool VerifyWmmaOn() {
   const char* e = std::getenv("SUPERROC_ATTN_VW");
-  return e != nullptr && e[0] == '1';
+  return e == nullptr || e[0] != '0';
 }
 // One partials buffer per stream for VW calls past the caller's scratch (these paths are not
 // graph-captured). Grown only when a larger size is asked for, after the stream is idle.
@@ -2233,11 +2297,9 @@ float* VwScratch(hipStream_t stream, std::size_t elements) {
   }
   return p;
 }
-std::uint32_t VerifyWmmaChunk() {
-  const char* e = std::getenv("SUPERROC_ATTN_VW_CHUNK");
-  const unsigned long v = e != nullptr ? std::strtoul(e, nullptr, 10) : 1024UL;
-  return v >= 32UL && v <= 8192UL && v % 32UL == 0UL ? static_cast<std::uint32_t>(v) : 1024U;
-}
+// Blocks a pass: two for every pair of compute units, each with a tile of 32 keys in work and
+// the next one on its way.
+constexpr std::uint32_t kVwBlocks = 40;
 template <std::uint32_t kHq, std::uint32_t kHkv>
 bool LaunchVerifyWmmaT(const float* q, const float* gate, void* k_cache_f16, void* v_cache_f16, float* out_context,
                        std::uint32_t layer_idx, std::uint32_t start_pos, std::size_t rows,
@@ -2250,21 +2312,17 @@ bool LaunchVerifyWmmaT(const float* q, const float* gate, void* k_cache_f16, voi
   // One launch folds at most 64 rows (G heads x R rows); a longer block runs in pieces, which
   // leaves every row's arithmetic as it is.
   constexpr std::size_t kMaxRows = 64U / kG;
-  if (rows == 0 || start_pos + 1U < kVwMinLength) {
+  // A layer's planes are addressed in 32 bits.
+  if (rows == 0 || start_pos + 1U < kVwMinLength ||
+      static_cast<std::uint64_t>(max_context) * kKvWidth * 2U > UINT32_MAX) {
     return false;
   }
-  const std::uint32_t chunk = VerifyWmmaChunk();
+  constexpr std::uint32_t splits = kVwBlocks / kHkv;
   const std::size_t piece = rows < kMaxRows ? rows : kMaxRows;
-  const std::size_t max_splits = (static_cast<std::size_t>(start_pos) + rows + chunk - 1) / chunk;
-  // The caller's scratch holds 32 splits per row; past ~32K tokens a call needs more and used
-  // to fall back to the split-K kernels (a row's kernel then depended on its block). Such calls
-  // take this stream's own buffer, sized once for the whole context; the kernel, the chunks
-  // and every row's arithmetic are unchanged.
+  // The caller's scratch holds 32 splits per row; a caller with less gets this stream's own.
   float* base = scratch.data();
-  if (scratch.size() < max_splits * piece * kAttnWidth + static_cast<std::size_t>(kHq) * piece * max_splits) {
-    const std::size_t full_splits = (static_cast<std::size_t>(max_context) + chunk - 1) / chunk;
-    base = VwScratch(stream, full_splits * kMaxRows * kAttnWidth +
-                                 static_cast<std::size_t>(kHq) * kMaxRows * full_splits);
+  if (scratch.size() < splits * piece * (kAttnWidth + kHq)) {
+    base = VwScratch(stream, splits * kMaxRows * (kAttnWidth + kHq));
     if (base == nullptr) {
       return false;
     }
@@ -2275,13 +2333,13 @@ bool LaunchVerifyWmmaT(const float* q, const float* gate, void* k_cache_f16, voi
   for (std::size_t done = 0; done < rows; done += kMaxRows) {
     const std::uint32_t n = static_cast<std::uint32_t>(rows - done < kMaxRows ? rows - done : kMaxRows);
     const std::uint32_t first = start_pos + static_cast<std::uint32_t>(done);
-    const std::uint32_t splits = (first + n + chunk - 1) / chunk;
     const std::size_t partial_stride = static_cast<std::size_t>(n) * kAttnWidth;
     float* partials = base;
     float* lse = base + splits * partial_stride;
-    QwenVerifyWmmaPartials<kHq, kHkv><<<dim3(kHkv, splits), 256, 0, stream>>>(
+    const auto kernel = q8 ? QwenVerifyWmmaPartials<kHq, kHkv, true> : QwenVerifyWmmaPartials<kHq, kHkv, false>;
+    kernel<<<dim3(kHkv, splits), 256, 0, stream>>>(
         q + done * kAttnWidth, static_cast<const __half*>(k_cache_f16) + layer_offset,
-        static_cast<const __half*>(v_cache_f16) + layer_offset, partials, lse, first, n, chunk, splits, q8,
+        static_cast<const __half*>(v_cache_f16) + layer_offset, partials, lse, first, n, splits,
         static_cast<const std::int8_t*>(k_cache_i8) + layer_offset,
         static_cast<const __half*>(k_scale_f16) + layer_scale_offset,
         static_cast<const std::int8_t*>(v_cache_i8) + layer_offset,

@@ -27,6 +27,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/models/gemma4/config.hpp"
 #include "src/models/gemma4/weights.hpp"
+#include "tests/testing/arguments.hpp"
 
 namespace gemma4 = superroc::models::gemma4;
 using superroc::core::GgmlType;
@@ -219,6 +220,9 @@ bool BindFile(const std::string& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (!superroc::test::ExpandArguments(argc, argv)) {
+    return 77;
+  }
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s <model.gguf> [<model.gguf> ...]\n",
                  argv[0]);

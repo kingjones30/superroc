@@ -5,6 +5,9 @@
 // (KV prefix + short-conv state) must be byte-equal, the checkpoint row's
 // logits must be byte-equal, and continuing each snapshot with the last 3
 // tokens must give byte-equal logits (and the same greedy tokens).
+// The same behind a first step of 512 tokens that kept nothing, the way a
+// prompt is read beside other requests: [512, 2997) plus SaveSnapshot against
+// [512, 3000) with the checkpoint armed at 2997.
 // usage: lfm2_inpass_checkpoint_test [gguf]  (or LFM2_INPASS_GGUF under ctest)
 // Exit 0 pass, 1 fail, 77 skipped (no file named).
 //
@@ -34,6 +37,7 @@ using Executor = superroc::hip::QwenGpuExecutor;
 constexpr int kSkipped = 77;
 constexpr std::uint32_t kPromptSize = 3000;
 constexpr std::uint32_t kCut = 2997;
+constexpr std::uint32_t kStep = 512;
 
 void Expect(bool condition, const std::string& message) {
   if (!condition) {
@@ -231,8 +235,34 @@ int main(int argc, const char* const* argv) {
               << "," << toks_b[2] << "\n";
     const bool toks_equal = toks_a == toks_b;
 
+    // Behind a step of 512 tokens that ended without a snapshot or a token.
+    const std::span<const Token> first(prompt.data(), kStep);
+    exec_a->Reset();
+    (void)exec_a->ForwardPromptBatch(first, 0, false);
+    (void)exec_a->ForwardPromptBatch(head.subspan(kStep), kStep, true);
+    const auto step_a = exec_a->SaveSnapshot(kCut);
+    exec_b->Reset();
+    (void)exec_b->ForwardPromptBatch(first, 0, false);
+    exec_b->ArmPromptCheckpoint(kCut);
+    (void)exec_b->ForwardPromptBatch(
+        std::span<const Token>(prompt).subspan(kStep), kStep, true);
+    const auto step_b = exec_b->SavePromptCheckpoint();
+    const std::vector<float> step_logits = exec_b->TakePromptCheckpointLogits();
+    exec_b->DisarmPromptCheckpoint();
+    Expect(step_a != nullptr && step_b != nullptr, "snapshot behind a step");
+    std::vector<std::uint8_t> bytes_a(step_a->CompactPayloadBytes());
+    std::vector<std::uint8_t> bytes_b(step_b->CompactPayloadBytes());
+    Expect(step_a->SerializeCompact(bytes_a) == bytes_a.size() &&
+               step_b->SerializeCompact(bytes_b) == bytes_b.size(),
+           "serialize behind a step");
+    const bool step_equal = ByteEqualBytes(bytes_a, bytes_b) &&
+                            ByteEqual(exec_a->CopyLastLogits(), step_logits);
+    std::cout << "behind a step of " << kStep
+              << " tokens: snapshot and logits equal="
+              << (step_equal ? "y" : "n") << "\n";
+
     const bool ok = conv_equal && logits_equal && frontier_equal &&
-                    cont_equal && toks_equal;
+                    cont_equal && toks_equal && step_equal;
     std::cout << (ok ? "LFM2_INPASS_CHECKPOINT PASS\n"
                      : "LFM2_INPASS_CHECKPOINT FAIL\n");
     if (!ok) {

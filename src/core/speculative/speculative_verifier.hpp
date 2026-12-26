@@ -158,6 +158,17 @@ public:
     (void)row;
     return {};
   }
+  /// What the output head read for the last row, or for one verification row,
+  /// when the target computed only the top of that row and can compute the
+  /// rest from this at any later time; empty when the whole row is there.
+  [[nodiscard]] virtual std::span<const float> LastHeadInput() const {
+    return {};
+  }
+  [[nodiscard]] virtual std::span<const float> VerificationHeadInput(
+      std::size_t row) const {
+    (void)row;
+    return {};
+  }
   [[nodiscard]] virtual bool SupportsDeviceResidentSampling() const noexcept {
     return false;
   }
@@ -280,6 +291,8 @@ public:
   [[nodiscard]] virtual std::uint32_t MaxVerificationRows() const noexcept {
     return 8;
   }
+  /// What such a chunk costs, sent along with it.
+  [[nodiscard]] virtual WideCheck WideCheckCost() const noexcept { return {}; }
   [[nodiscard]] virtual tokenization::TokenId GetEosTokenId()
       const noexcept = 0;
   [[nodiscard]] virtual bool IsStopToken(
@@ -373,12 +386,24 @@ public:
   /// One target pass over the rest of the prompt, which holds a cache boundary.
   /// `save_target` runs when the first token is out and returns the target's
   /// frontier at the boundary. The drafter is fed up to the boundary, captured
-  /// into `snapshot` (null: not captured, same feeds), then fed the rest.
+  /// into `snapshot` (null: not captured, same feeds), then fed the rest. A
+  /// copy that fails leaves `snapshot` empty and the pass as it is.
   [[nodiscard]] tokenization::TokenId PromptThrough(
       std::span<const tokenization::TokenId> tokens, std::uint32_t position,
       std::uint32_t boundary, std::uint32_t total_prompt_tokens,
       const std::function<tokenization::TokenId()>& save_target,
       std::unique_ptr<SpeculativeVerifierSnapshot>* snapshot);
+  /// One target pass over `tokens` that stops on the way. After the pass, and
+  /// after the first token is out, the drafter reads the prompt up to each of
+  /// `rows` (absolute, ascending, inside the pass), as if the prompt ended
+  /// there, and `stand` runs; Snapshot() then belongs to that row. `frontier`
+  /// gives the target's token after a row.
+  [[nodiscard]] tokenization::TokenId PromptStandingAt(
+      std::span<const tokenization::TokenId> tokens, std::uint32_t position,
+      bool compute_logits, std::uint32_t total_prompt_tokens,
+      std::span<const std::uint32_t> rows,
+      const std::function<tokenization::TokenId(std::uint32_t)>& frontier,
+      const std::function<void(std::uint32_t)>& stand);
   /// Exact bytes of Snapshot() once PromptThrough has fed the drafter up to
   /// `boundary`. Empty when the drafter cannot say in advance.
   [[nodiscard]] std::optional<std::size_t> SnapshotPayloadBytesAt(
@@ -403,11 +428,26 @@ public:
     std::vector<sampling::CapturedTokenLogprobs> emitted_target_logprobs;
     std::size_t accepted_count{0};
     std::size_t draft_count{0};
+    /// The drafts were copied from the request's own text (prompt lookup).
+    bool copied{false};
+    /// Of these: tokens the request's schema or tool grammar proposed.
+    std::size_t grammar_accepted_count{0};
+    std::size_t grammar_count{0};
     tokenization::TokenId next_token{0};
+    /// The row that chose `next_token`: its logits or, when the target
+    /// computed only the top of it, what its output head read.
     std::vector<float> next_token_logits;
+    std::vector<float> next_token_head_input;
     bool hit_eos{false};
     std::size_t physical_width{1};
   };
+
+  // One target row was already executed. Update this session's DFlash
+  // context before the next call can switch back to speculative execution.
+  StepResult AcceptInklingRow(tokenization::TokenId token,
+                              tokenization::TokenId next, std::uint32_t pos,
+                              std::span<const float> hidden,
+                              std::span<const float> logits, std::size_t width);
 
   struct StepRequest {
     SpeculativeVerifier& verifier;
@@ -469,6 +509,19 @@ public:
 
 private:
   std::function<void(tokenization::TokenId)> target_logits_hook_;
+  /// What the target's last prompt pass left for the drafter: `width` floats
+  /// for each of its rows.
+  struct PromptFeatures {
+    std::span<const float> hidden;
+    std::size_t width{0};
+  };
+  [[nodiscard]] PromptFeatures CapturedPromptFeatures(std::size_t rows);
+  /// Lets the drafter read `part`, the tokens from `at` on, out of a pass that
+  /// began at `position`.
+  void FeedPromptPart(const PromptFeatures& features, std::uint32_t position,
+                      std::span<const tokenization::TokenId> part,
+                      std::uint32_t at, std::uint32_t skip,
+                      tokenization::TokenId first);
   [[nodiscard]] bool IsStopToken(tokenization::TokenId token,
                                  tokenization::TokenId eos_id) const noexcept;
   void ConfigureAdaptiveDraftPolicy();
@@ -483,6 +536,12 @@ private:
   void PrepareProposalVerification(PreparedStep& prepared,
                                    const StepRequest& request,
                                    bool defer_target_only);
+  /// Cuts the draft where the request's grammar refuses it and appends the
+  /// tokens the grammar expects next. False when the step has no draft at all.
+  [[nodiscard]] bool AppendGrammar(PreparedStep& prepared,
+                                   const StepRequest& request) const;
+  void PrepareVerificationRows(PreparedStep& prepared,
+                               const StepRequest& request);
   [[nodiscard]] std::optional<StepResult> ProcessVerificationChunk(
       PreparedStep& prepared, VerificationChunkResult verification,
       sampling::SamplerState& sampler);

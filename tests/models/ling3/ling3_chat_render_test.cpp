@@ -1,10 +1,9 @@
 // LING-3 CHAT RENDER: goldens for the Bailing-V3 renderer. RenderChat is a
 // pure function, so these run without an artifact. The expected prompts are
 // frozen byte for byte so a template change fails here instead of silently
-// changing served prompts. The thinking-off render is the prompt the server
-// sends for a request that sets no reasoning field (the serve default keeps
-// thinking off), and the thinking-on render is what a request that turns
-// thinking on gets.
+// changing served prompts. The thinking-on render is the prompt the server
+// sends for a request that sets no reasoning field, as the model's own template
+// does; the thinking-off render is what a request that turns thinking off gets.
 
 #include <iostream>
 #include <optional>
@@ -68,14 +67,13 @@ int main() {
       Message("user", "What is 2+2?"),
   };
 
-  // (a) A request that sets no reasoning field: the serve default keeps
-  // thinking off, and the generation prompt closes the empty reasoning block
+  // (a) A request that sets no reasoning field: the template thinks.
+  Golden("golden-default", chat, {}, chat::kThinksByDefault,
+         "<role>SYSTEM</role>Be concise.\ndetailed thinking on<|role_e"
+         "nd|><role>HUMAN</role>What is 2+2?<|role_end|><role>ASSISTAN"
+         "T</role>\n<think>");
+  // (b) Thinking off: the generation prompt closes the empty reasoning block,
   // so the model starts in content.
-  Golden("golden-default", chat, {}, false,
-         "<role>SYSTEM</role>Be concise.\ndetailed thinking off<|role_"
-         "end|><role>HUMAN</role>What is 2+2?<|role_end|><role>ASSISTA"
-         "NT</role>\n<think></think>");
-  // (b) Thinking explicitly off: the same bytes as the default.
   Golden("golden-think-off", chat, {}, false,
          "<role>SYSTEM</role>Be concise.\ndetailed thinking off<|role_"
          "end|><role>HUMAN</role>What is 2+2?<|role_end|><role>ASSISTA"
@@ -122,8 +120,8 @@ int main() {
          "summarize.<|role_end|><role>ASSISTANT</role>\n<think></think"
          ">");
 
-  // (e) Thinking on: the system turn says `detailed thinking on` and the
-  // generation prompt opens <think>, so the reply starts in reasoning.
+  // (e) Thinking on: the same bytes as the default. The generation prompt
+  // opens <think>, so the reply starts in reasoning.
   Golden("golden-think-on", chat, {}, true,
          "<role>SYSTEM</role>Be concise.\ndetailed thinking on<|role_e"
          "nd|><role>HUMAN</role>What is 2+2?<|role_end|><role>ASSISTAN"

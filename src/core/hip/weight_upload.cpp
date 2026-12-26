@@ -12,6 +12,8 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <exception>
+#include <memory>
 #include <mutex>
 #include <system_error>
 #include <thread>
@@ -64,6 +66,7 @@ struct WeightUpload::State {
     std::uint64_t offset;
     std::size_t size;
     void* destination;
+    Fill fill;  ///< makes the bytes instead of a read
   };
 
   std::vector<Shard> shards;
@@ -77,6 +80,7 @@ struct WeightUpload::State {
   bool stopping{false};
   std::string failure;
   std::atomic<bool> direct_refused{false};
+  bool keep_cached{false};
 
   ~State() {
     {
@@ -119,7 +123,39 @@ struct WeightUpload::State {
     changed.notify_all();
   }
 
+  static std::string Upload(void* destination, const void* bytes,
+                            std::size_t size, const Slot& slot) {
+    auto status = hipMemcpyAsync(destination, bytes, size,
+                                 hipMemcpyHostToDevice, slot.stream);
+    if (status == hipSuccess) {
+      status = hipStreamSynchronize(slot.stream);
+    }
+    if (status != hipSuccess) {
+      return "weight upload failed: " + std::string(hipGetErrorString(status));
+    }
+    return {};
+  }
+
+  static std::string Pack(const Task& task, const Slot& slot) {
+    try {
+      std::unique_ptr<std::uint8_t[]> large;
+      auto* bytes = static_cast<std::uint8_t*>(slot.buffer);
+      if (task.size > kChunkBytes) {
+        large = std::make_unique_for_overwrite<std::uint8_t[]>(task.size);
+        bytes = large.get();
+      }
+      auto error = task.fill(bytes);
+      return error.empty() ? Upload(task.destination, bytes, task.size, slot)
+                           : error;
+    } catch (const std::exception& e) {
+      return "weight packing failed: " + std::string(e.what());
+    }
+  }
+
   std::string Transfer(const Task& task, Slot& slot) {
+    if (task.fill) {
+      return Pack(task, slot);
+    }
     const auto& shard = shards[task.shard];
     const void* payload = slot.buffer;
     bool read = false;
@@ -151,18 +187,13 @@ struct WeightUpload::State {
         return "shard read failed: " + std::string(std::strerror(errno));
       }
       payload = slot.buffer;
-      (void)::posix_fadvise(shard.fd, static_cast<off_t>(task.offset),
-                            static_cast<off_t>(task.size), POSIX_FADV_DONTNEED);
+      if (!keep_cached) {
+        (void)::posix_fadvise(shard.fd, static_cast<off_t>(task.offset),
+                              static_cast<off_t>(task.size),
+                              POSIX_FADV_DONTNEED);
+      }
     }
-    auto status = hipMemcpyAsync(task.destination, payload, task.size,
-                                 hipMemcpyHostToDevice, slot.stream);
-    if (status == hipSuccess) {
-      status = hipStreamSynchronize(slot.stream);
-    }
-    if (status != hipSuccess) {
-      return "weight upload failed: " + std::string(hipGetErrorString(status));
-    }
-    return {};
+    return Upload(task.destination, payload, task.size, slot);
   }
 
   void Run(Slot& slot) {
@@ -174,7 +205,7 @@ struct WeightUpload::State {
         if (queue.empty()) {
           return;
         }
-        task = queue.front();
+        task = std::move(queue.front());
         queue.pop_front();
         changed.notify_all();
       }
@@ -195,9 +226,11 @@ WeightUpload::WeightUpload() : state_(std::make_unique<State>()) {}
 WeightUpload::~WeightUpload() = default;
 
 std::unique_ptr<WeightUpload> WeightUpload::Create(
-    std::span<const core::GgufMappedRegion> regions, std::string* error) {
+    std::span<const core::GgufMappedRegion> regions, std::string* error,
+    bool keep_cached) {
   std::unique_ptr<WeightUpload> uploader(new WeightUpload());
   auto& s = *uploader->state_;
+  s.keep_cached = keep_cached;
   for (const auto& region : regions) {
     auto& shard = s.shards.emplace_back();
     shard.fd = ::fcntl(region.file_descriptor, F_DUPFD_CLOEXEC, 0);
@@ -209,6 +242,9 @@ std::unique_ptr<WeightUpload> WeightUpload::Create(
       return nullptr;
     }
     shard.size = static_cast<std::uint64_t>(info.st_size);
+    if (keep_cached) {
+      continue;
+    }
     // Reopening the retained descriptor creates an independent O_DIRECT file
     // description without resolving the original, replaceable pathname.
     const auto path = "/proc/self/fd/" + std::to_string(shard.fd);
@@ -255,12 +291,33 @@ bool WeightUpload::Copy(std::uint32_t shard, std::uint64_t offset,
     }
     const auto count = std::min(size - done, kChunkBytes);
     s.queue.push_back(
-        {shard, offset + done, count, static_cast<char*>(device) + done});
+        {shard, offset + done, count, static_cast<char*>(device) + done, {}});
     ++s.pending;
     done += count;
     s.changed.notify_all();
   }
   return s.Status(error);
+}
+
+bool WeightUpload::Build(std::size_t size, void* device, Fill fill,
+                         std::string* error) {
+  auto& s = *state_;
+  std::unique_lock lock(s.mutex);
+  if (size != 0 && (device == nullptr || !fill)) {
+    s.Fail("weight upload has no source or no destination");
+  }
+  s.changed.wait(lock, [&] {
+    return !s.failure.empty() || s.queue.size() < 2 * kReaders;
+  });
+  if (!s.Status(error)) {
+    return false;
+  }
+  if (size != 0) {
+    s.queue.push_back({0, 0, size, device, std::move(fill)});
+    ++s.pending;
+    s.changed.notify_all();
+  }
+  return true;
 }
 
 bool WeightUpload::Finish(std::string* error) {

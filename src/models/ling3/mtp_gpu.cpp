@@ -24,6 +24,7 @@
 #include "src/models/ling3/kernels/ling3_mla.hpp"
 #include "src/models/ling3/kernels/ling3_moe.hpp"
 #include "src/models/ling3/kernels/ling3_ops.hpp"
+#include "src/models/ling3/prompt_pass.hpp"
 #include "src/models/ling3/rocm_backend.hpp"
 #include "src/models/qwen/hip/mtp/mtp_sampled_row.hpp"
 
@@ -204,6 +205,10 @@ struct State {
   /// is reused instead. `attn_scores_rows` is its capacity in cache rows.
   float* attn_scores{nullptr};
   int attn_scores_rows{0};
+  /// Split-K attention partials for the head (SUPERROC_LING3_MTP_SPLITK=1),
+  /// sized for kMlaSplitkMaxSlices slots per head; allocated on first use
+  /// and held in `allocs`.
+  float *sk_q{nullptr}, *sk_m{nullptr}, *sk_l{nullptr}, *sk_acc{nullptr};
 
   float *h_prev{nullptr}, *e_raw{nullptr}, *enorm{nullptr}, *hnorm{nullptr},
       *concat{nullptr}, *cur{nullptr}, *normed{nullptr}, *q{nullptr},
@@ -700,7 +705,7 @@ bool PrimeBatchEnabled() {
   // of the prime_batch branch) runs one full MTP head block per prompt row --
   // five ling3_gemv weight streams, a serial mla_block over the whole prefix
   // (n_pos = pos + 1) and the head's MoE FFN -- and discards its output. With
-  // the default chunk (512, Session::kPrefillChunk) equal to the default prime
+  // the default chunk of the time (512) equal to the default prime
   // budget (512, LING3_MTP_PRIME) every served chunk primed, so a served
   // prompt paid one O(position) head block per token: 1.6K / 14K / 28K-token
   // prompt passes ran 323.9 / 152.5 / ~81 tok/s, and 601.6 / 500.8 / 402.1 with
@@ -717,8 +722,9 @@ bool PrimeBatchEnabled() {
   return on;
 }
 
-bool PrimeBatch(State* st, const std::int32_t* tokens, const float* h_prev,
-                int n, std::uint32_t pos0, std::string* error_msg) {
+static bool PrimeRows(State* st, const std::int32_t* tokens,
+                      const float* h_prev, int n, std::uint32_t pos0,
+                      std::string* error_msg) {
   // Failures are logged ONCE per process -- not once per row, and not once per
   // chunk (a long prompt would otherwise print the same line 27 times).
   static bool logged = false;
@@ -944,6 +950,21 @@ bool PrimeBatch(State* st, const std::int32_t* tokens, const float* h_prev,
     st->anchored = true;
   return true;
 }
+
+// A pass longer than the row workspace goes in pieces, in order: a row reads
+// only its own token and the trunk row before it, so the cache holds the same
+// rows whatever the pieces are.
+bool PrimeBatch(State* st, const std::int32_t* tokens, const float* h_prev,
+                int n, std::uint32_t pos0, std::string* error_msg) {
+  if (n <= kMaxPrimeBatch || tokens == nullptr || h_prev == nullptr)
+    return PrimeRows(st, tokens, h_prev, n, pos0, error_msg);
+  return InPieces(n, kMaxPrimeBatch, [&](int at, int rows) {
+    return PrimeRows(st, tokens + at,
+                     h_prev + static_cast<std::size_t>(at) *
+                                  static_cast<std::size_t>(g.hidden),
+                     rows, pos0 + static_cast<std::uint32_t>(at), error_msg);
+  });
+}
 static bool HeadBlock(State* st, std::int32_t x_next,
                       std::span<const float> h_prev, std::uint32_t pos,
                       std::int32_t* draft_token, std::span<float> h_out,
@@ -1126,9 +1147,50 @@ static bool HeadBlock(State* st, std::int32_t x_next,
   // `st->pos_d` carries the TRUE position (RoPE); `n_pos` is the window row
   // count. mla_block
   // indexes the cache from cache.kv and takes RoPE from pos[].
-  ::ling3::mla_block(ms, msc, mw, cache, in, st->pos_d, n_pos,
-                     ::ling3::make_view(st->k, ms.o_dim(), 1), st->attn_scores,
-                     stream);
+  // SUPERROC_LING3_MTP_SPLITK=1: the head attends with the trunk's split-K
+  // decode attention (one workgroup per slice, the register-fused partial)
+  // instead of mla_block's one workgroup per head. A draft is only a
+  // proposal -- the verify decides every emitted token -- so the head may
+  // round differently; only acceptance can move.
+  static const bool head_splitk = [] {
+    const char* e = std::getenv("SUPERROC_LING3_MTP_SPLITK");
+    return e != nullptr && e[0] == '1';
+  }();
+  bool attended = false;
+  if (head_splitk && n_pos >= 1 &&
+      (n_pos + ::ling3::kMlaSplitkSlice - 1) / ::ling3::kMlaSplitkSlice <=
+          ::ling3::kMlaSplitkMaxSlices) {
+    if (st->sk_q == nullptr) {
+      const std::size_t nhl =
+          static_cast<std::size_t>(ms.n_head) *
+          static_cast<std::size_t>(::ling3::kMlaSplitkMaxSlices);
+      st->sk_q = static_cast<float*>(
+          DevAlloc(static_cast<std::size_t>(ms.n_head) *
+                   static_cast<std::size_t>(ms.kv) * sizeof(float)));
+      st->sk_m = static_cast<float*>(DevAlloc(nhl * sizeof(float)));
+      st->sk_l = static_cast<float*>(DevAlloc(nhl * sizeof(float)));
+      st->sk_acc = static_cast<float*>(
+          DevAlloc(nhl * static_cast<std::size_t>(ms.kv) * sizeof(float)));
+      for (float* p : {st->sk_q, st->sk_m, st->sk_l, st->sk_acc}) {
+        if (p != nullptr)
+          st->allocs.push_back(p);
+      }
+    }
+    if (st->sk_q != nullptr && st->sk_m != nullptr && st->sk_l != nullptr &&
+        st->sk_acc != nullptr) {
+      ::ling3::mla_block_splitk(ms, msc, mw, cache, in, st->pos_d, n_pos,
+                                ::ling3::make_view(st->k, ms.o_dim(), 1),
+                                st->sk_q, st->sk_m, st->sk_l, st->sk_acc,
+                                ::ling3::mla_splitk_slice_auto(n_pos, 120), 2,
+                                stream);
+      attended = true;
+    }
+  }
+  if (!attended) {
+    ::ling3::mla_block(ms, msc, mw, cache, in, st->pos_d, n_pos,
+                       ::ling3::make_view(st->k, ms.o_dim(), 1),
+                       st->attn_scores, stream);
+  }
   ling3_gemv(g.attn_output.type, g.attn_output.d, st->k, st->attn_out,
              ms.o_dim(), g.hidden);
 

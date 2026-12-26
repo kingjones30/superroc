@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "src/models/inkling2/dspark/dspark_value.hpp"
 #include "src/models/qwen/hip/dflash/value_width.hpp"
 
 namespace {
@@ -192,6 +193,60 @@ void TestCalibratedLearning() {
   std::cout << "PASS calibrated learning\n";
 }
 
+// Widths by price: what a slot must bring depends on what the reply earns.
+void TestPricedWidth() {
+  using superroc::hip::DFlashPricedWidth;
+  using superroc::hip::kInklingCheckMs;
+  using superroc::hip::kInklingDraftMs;
+  using superroc::hip::kValueInitVerify;
+  const double* ms = kInklingCheckMs[1];
+  DFlashPricedWidth width;
+  Expect(width.Choose(std::vector<float>(7, 0.9995F), ms) == 7U,
+         "seven sure slots are all checked");
+  Expect(superroc::hip::DFlashValueWidth{}.Choose(
+             std::vector<float>(7, 0.9995F), kValueInitVerify[1]) < 7U,
+         "the other drafter's prices stop short of seven");
+  Expect(width.Choose(std::vector<float>(7, 0.05F), ms) == 0U,
+         "unlikely slots make a plain step");
+  Expect(width.Choose(std::vector<float>{}, ms) == 0U,
+         "no slots is a plain step");
+  // A slot the drafter calls 85 % is right in fewer than half of the cases,
+  // so a doubtful tail is dropped behind sure slots.
+  std::vector<float> tail{0.9995F, 0.9995F, 0.85F, 0.5F, 0.4F, 0.3F, 0.2F};
+  const std::size_t start = width.Choose(tail, ms);
+  Expect(start >= 2U && start <= 3U, "the doubtful tail is not checked");
+  // The same slots in a reply that earns more per ms: fewer pay.
+  DFlashPricedWidth fast;
+  const std::vector<float> sure(7, 0.9995F);
+  for (int round = 0; round < 60; ++round) {
+    fast.Observe(sure, 7, ms[8] + kInklingDraftMs[1]);
+  }
+  Expect(fast.TokensPerMs() > 0.1, "sure rounds raise the reply's speed");
+  Expect(fast.Choose(tail, ms) <= start, "a fast reply is choosier");
+  const double earned = fast.TokensPerMs();
+  fast.StartReply();
+  Expect(fast.TokensPerMs() < earned &&
+             fast.TokensPerMs() == DFlashPricedWidth{}.TokensPerMs(),
+         "a new reply starts from the usual speed");
+  // Slots that are always refused stop being checked, whatever they claim.
+  DFlashPricedWidth burned;
+  for (int round = 0; round < 200; ++round) {
+    burned.Observe(std::vector<float>{0.9995F}, 0, ms[2] + kInklingDraftMs[1]);
+  }
+  Expect(burned.Choose(sure, ms) == 0U, "refused slots go back to plain steps");
+  // Prices rise with every row and with depth.
+  for (unsigned depth = 0; depth < 4; ++depth) {
+    for (unsigned rows = 1; rows < 8; ++rows) {
+      Expect(kInklingCheckMs[depth][rows] < kInklingCheckMs[depth][rows + 1],
+             "one more row costs more");
+      Expect(depth == 0 || kInklingCheckMs[depth - 1][rows] <=
+                               kInklingCheckMs[depth][rows],
+             "more depth costs more");
+    }
+  }
+  std::cout << "PASS priced width\n";
+}
+
 }  // namespace
 
 int main() {
@@ -202,6 +257,7 @@ int main() {
     TestTraining();
     TestCalibratedBins();
     TestCalibratedPriors();
+    TestPricedWidth();
     TestCalibratedDraftCost();
     TestCalibratedLearning();
     return 0;

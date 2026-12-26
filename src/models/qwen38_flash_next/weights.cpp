@@ -35,7 +35,12 @@ struct Format {
     case GgmlType::kQ5_1:
       return {32, 24};
     case GgmlType::kIQ4_NL:
+    case GgmlType::kQ4_0:
       return {32, 18};
+    case GgmlType::kQ4_1:
+      return {32, 20};
+    case GgmlType::kIQ4_XS:
+      return {256, 136};
     case GgmlType::kQ4_K:
       return {256, 144};
     case GgmlType::kQ5_K:
@@ -201,10 +206,10 @@ struct Binder {
       m.down =
           Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, down_types);
     }
-    m.up =
-        Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32,
-             GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
+    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
+               {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
+                GgmlType::kF32, GgmlType::kQ4_0_ROCMFP4,
+                GgmlType::kQ4_0_ROCMFP4_FAST, GgmlType::kQ6_K});
     return m;
   }
 
@@ -220,13 +225,11 @@ struct Binder {
         GgmlType::kQ8_0, GgmlType::kBF16,         GgmlType::kF16,
         GgmlType::kF32,  GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST,
         GgmlType::kQ4_K, GgmlType::kQ5_K,         GgmlType::kQ6_K};
-    const auto experts = {GgmlType::kQ4_K,
-                          GgmlType::kQ5_K,
-                          GgmlType::kQ6_K,
-                          GgmlType::kQ5_1,
-                          GgmlType::kQ8_0,
-                          GgmlType::kQ4_0_ROCMFP4,
-                          GgmlType::kQ4_0_ROCMFP4_FAST};
+    const auto experts = {
+        GgmlType::kQ4_K,         GgmlType::kQ5_K,
+        GgmlType::kQ6_K,         GgmlType::kQ5_1,
+        GgmlType::kQ8_0,         GgmlType::kIQ4_XS,
+        GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -353,12 +356,18 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     }
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
   }
-  // A ROCm-FP4 (FAST) build may store the embedding table as ROCmFP4 too;
-  // the device upload expands it to F32 rows like a Q5_K / Q6_K table.
+  // The device upload expands a block-quantized embedding table to F32 rows
+  // (HostF32Rows), so every format the host decoder reads is accepted here:
+  // stock files store it as a K-quant, IQ4_NL or IQ4_XS, ROCm-FP4 builds as
+  // ROCmFP4.
   const auto embedding = {
-      GgmlType::kQ8_0, GgmlType::kQ6_K,         GgmlType::kQ5_K,
-      GgmlType::kQ4_K, GgmlType::kBF16,         GgmlType::kF16,
-      GgmlType::kF32,  GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
+      GgmlType::kQ8_0,         GgmlType::kQ6_K,
+      GgmlType::kQ5_K,         GgmlType::kQ4_K,
+      GgmlType::kIQ4_NL,       GgmlType::kIQ4_XS,
+      GgmlType::kQ4_0,         GgmlType::kQ4_1,
+      GgmlType::kQ5_0,         GgmlType::kBF16,
+      GgmlType::kF16,          GgmlType::kF32,
+      GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
   w.token_embd =
       b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, embedding);
   // The head may also be stored as ROCmFP4: its decode and prompt readers take

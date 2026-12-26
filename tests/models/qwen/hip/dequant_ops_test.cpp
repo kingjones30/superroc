@@ -11,6 +11,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
@@ -91,7 +95,7 @@ void TestDequantizeQ8KToBf16Equivalence() {
     }
     const float abs_d = std::abs(gpu - ref);
     const float rel_d = abs_d / std::max(1e-3F, std::abs(ref));
-    max_rel = std::max(max_rel, rel_d);
+    max_rel = std::max(max_rel, OrInf(rel_d));
     max_abs = std::max(max_abs, abs_d);
   }
   std::cout << "Q8K dequant (GPU BF16 vs CPU): max_rel=" << max_rel
@@ -120,7 +124,7 @@ static void CheckDequantToBf16(const char* name, const std::vector<float>& ref,
     }
     const float abs_d = std::abs(g - r);
     const float rel_d = abs_d / std::max(1e-3F, std::abs(r));
-    max_rel = std::max(max_rel, rel_d);
+    max_rel = std::max(max_rel, OrInf(rel_d));
     max_abs = std::max(max_abs, abs_d);
   }
   std::cout << name << " dequant (GPU BF16 vs CPU): max_rel=" << max_rel

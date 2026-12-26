@@ -133,7 +133,7 @@ void ReplayConversation(const QwenTokenizer& tok,
     }
     if (!check_frontier)
       continue;
-    const auto frontier = Inkling2StableFrontier(tok, tokens->size());
+    const auto frontier = Inkling2StableFrontier(tok, *tokens);
     if (!frontier.has_value()) {
       Check(false, "frontier known for this tokenizer");
       return;
@@ -299,12 +299,14 @@ int main(int argc, char** argv) {
       "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}";
   const std::vector<ChatTool> tools = {tool};
   const ChatTemplateOptions options = Options("");
+  const ChatTemplateOptions off = Options("none");
 
   // (a) 300 seeded random conversations, replayed turn by turn, with the
-  // frontier check against a real continued render on every prefix.
+  // frontier check against a real continued render on every prefix. Every
+  // second one has thinking off: a closed thought ends its prompts.
   for (int c = 0; c < 300; ++c) {
-    ReplayConversation(*tok, RandomConversation(rng, c, false), tools, options,
-                       true);
+    ReplayConversation(*tok, RandomConversation(rng, c, false), tools,
+                       c % 2 == 0 ? options : off, true);
   }
   const std::uint64_t hits_a = Inkling2IncAdmitHitCount();
   const std::uint64_t mism_a = Inkling2IncAdmitMismatchCount();

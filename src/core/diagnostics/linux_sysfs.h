@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace superroc::diagnostics {
@@ -57,6 +58,10 @@ public:
   [[nodiscard]] std::vector<SysfsGpuDevice> QueryDrmGpuDevices() const;
   // First line of <rocm_root>/.info/version, as installed ROCm records it.
   [[nodiscard]] std::optional<std::string> QueryRocmVersion() const;
+  // The machine's power profile as the firmware interface names it
+  // ("performance", "balanced", "low-power", ...), or "unknown" on a machine
+  // without one. It limits the power the processor may draw.
+  [[nodiscard]] std::string QueryPowerProfile() const;
 
   [[nodiscard]] std::optional<std::string> ReadFile(
       const std::filesystem::path& relative_or_absolute_path) const;
@@ -66,6 +71,10 @@ private:
   std::filesystem::path proc_root_;
   std::filesystem::path rocm_root_;
 };
+
+// One sentence for a user whose power profile costs speed; empty for
+// "performance" and "unknown".
+[[nodiscard]] std::string PowerProfileAdvice(std::string_view profile);
 
 }  // namespace superroc::diagnostics
 

@@ -93,6 +93,9 @@ struct ChatTemplateOptions {
 [[nodiscard]] std::string_view DeepSeekReasoningEffortName(
     ReasoningEffort effort) noexcept;
 
+/// The native levels a request can choose between, weakest first.
+[[nodiscard]] std::vector<std::string> ReasoningEffortLevels();
+
 }  // namespace superroc::models::deepseek_v4_flash
 
 #endif  // SUPERROC_MODELS_DEEPSEEK_V4_FLASH_CHAT_TEMPLATE_HPP_

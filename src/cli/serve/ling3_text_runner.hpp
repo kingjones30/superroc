@@ -7,7 +7,9 @@
 #include <span>
 #include <string>
 
+#include "src/cli/serve/reasoning_tags.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/models/ling3/chat_template.hpp"
 #include "src/models/ling3/engine.hpp"
 #include "src/models/ling3/vision_prompt.hpp"
 
@@ -95,6 +97,9 @@ public:
   /// grammar.
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
   BuildConstraintVocabulary() const override;
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return NativeCallReasoningTags(models::ling3::chat::markers::kToolCallOpen);
+  }
   [[nodiscard]] std::uint32_t VocabularySize() const override;
 
   /// Ling3: without a response_format, GLM-style <arg_key>/<arg_value> calls
@@ -102,6 +107,8 @@ public:
   [[nodiscard]] bool UnconstrainedNativeTools() const override { return true; }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
+      std::string_view text) const override;
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
       std::string_view text) const override;
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override;
@@ -165,6 +172,8 @@ public:
 
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override;
+  [[nodiscard]] std::optional<std::size_t> SavedConversationBytes(
+      std::size_t tokens, const TextRunnerState* state) const override;
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const override;
   void RestoreOrFork(TextRunnerState& state,

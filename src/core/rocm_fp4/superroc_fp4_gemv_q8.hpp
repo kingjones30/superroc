@@ -148,6 +148,27 @@ struct superroc_fp4_q8_0_side {
   float* y;
   int m;
   int k;
+  /// Optional (hidden != null, m == the experts' k): the launch also ends the
+  /// layer, see superroc_fp4_layer_end; *side_done is then 2.
+  float* hidden{nullptr};
+  const float* norm_weight{nullptr};
+  float* normed{nullptr};
+  float eps{0.0F};
+};
+
+/// What ends a mixture layer: the shared expert's Q8_0 down projection
+/// shared_y = A[k][shared_k] . shared_x, then hidden += routed + shared_y and
+/// normed = rmsnorm(hidden) * norm_weight, for every row. Rows lie k (and
+/// shared_k) values apart.
+struct superroc_fp4_layer_end {
+  const void* shared_down;
+  const float* shared_x;
+  float* shared_y;
+  int shared_k;
+  float* hidden;
+  const float* norm_weight;
+  float* normed;
+  float eps;
 };
 
 /// superroc_fp4_expert_ffn_dev_xq that also runs `side` in the grid of its
@@ -178,16 +199,51 @@ int superroc_fp4_expert_ffn_dev_batch(
     int n_used, int n_expert, int k, int n_ff, float limit, float* y,
     hipStream_t stream = nullptr, int quantize_x = 1);
 
+/// The Q8_1 copy of `rows` expert input rows of k values that
+/// superroc_fp4_expert_ffn_rows_end reads: the caller writes it with the loop
+/// of superroc_fp4_quant_q8 before that call. Grows on demand.
+int superroc_fp4_rows_x_map(int rows, int k, int8_t** qs, float** ds,
+                            hipStream_t stream = nullptr);
+
+/// superroc_fp4_expert_ffn_dev_batch and the end of the layer in two launches:
+/// gate, up, SwiGLU and its Q8_1 copy, then the down projections, the residual
+/// add and the next norm. Bit-identical to the separate launches of every row.
+/// Refused with SUPERROC_FP4_ERR_ARG (nothing queued) unless rows is 2..4,
+/// n_ff is 512 and the types are ROCmFP4 with a Q8_0 shared matrix.
+int superroc_fp4_expert_ffn_rows_end(int qtype, const void* gate,
+                                     const void* up, const void* down,
+                                     const int* ids_d, const float* weights_d,
+                                     int rows, int n_used, int n_expert, int k,
+                                     int n_ff, float limit, float* y,
+                                     const struct superroc_fp4_layer_end* end,
+                                     hipStream_t stream = nullptr);
+
+/// What the launches around a verify round of experts already did or will do.
+struct superroc_fp4_moe_round {
+  /// In: the Q8_1 rows of x when an earlier launch wrote them, else null.
+  const int8_t* xq{nullptr};
+  const float* xd{nullptr};
+  /// In: leave the weighted sum over the slots to the caller where the slots
+  /// have outputs of their own.
+  bool keep_parts{false};
+  /// Out: those outputs, k values each: slot s of row r at r * n_used + s, the
+  /// shared expert of row r at rows * n_used + r. Null: `out` holds the sum.
+  const float* parts{nullptr};
+};
+
 /// moefuse: the routed experts and the shared expert of a verify round in one
-/// launch per stage, the shared combine folded into the down launch. Refused
-/// with SUPERROC_FP4_ERR_ARG so the caller falls back to its per-row loop when
-/// the geometry is not covered.
+/// launch per stage, the shared combine folded into the down launch. 2 to 32
+/// rows: up to 8 from one request, more when several requests share a round
+/// (n_expert <= 256 then); each distinct expert is read once per four users.
+/// Refused with SUPERROC_FP4_ERR_ARG so the caller falls back to its per-row
+/// loop when the geometry is not covered.
 int superroc_fp4_expert_ffn_dev_batch_all(
     int qtype, const void* gate, const void* up, const void* down,
     const void* gate_s, const void* up_s, const void* down_s, const float* x,
     const int* ids_d, const float* weights_d, const float* sig_d, int rows,
     int n_used, int n_expert, int k, int n_ff, int n_ff_s, float limit,
-    float* out, hipStream_t stream = nullptr);
+    float* out, hipStream_t stream = nullptr,
+    struct superroc_fp4_moe_round* round = nullptr);
 
 /// Merged gate_up + SITU expert FFN for ONE token (Inkling MoE): `gate_up`
 /// holds 2*n_ff rows per expert (gate rows 0..n_ff-1, up rows n_ff..2*n_ff-1 of
@@ -309,6 +365,18 @@ int superroc_fp4_quant_m(const float* x, int n_tokens, int k,
 int superroc_fp4_quant_to(const float* x, int n_tokens, int k, int8_t* xq,
                           float* xd, hipStream_t stream);
 
+/// Nine to 64 rows of k values quantised into one 16-byte aligned scratch
+/// block of m * (k + k / 8) bytes; xq and xd point into it.
+int superroc_fp4_quant_tiles(const float* x, int m, int k, void* scratch,
+                             hipStream_t stream, const int8_t** xq,
+                             const float** xd);
+
+/// superroc_fp4_gemv_q8_m for nine to 64 columns: one launch that reads each
+/// weight row once. Every column has the bits of an eight-column call.
+int superroc_fp4_gemv_q8_tiles(int qtype, const void* W, const int8_t* xq,
+                               const float* xd, float* y, int k, int n, int m,
+                               hipStream_t stream);
+
 /// Matvec of n rows against m activation columns (m = 1..4), reading each
 /// weight row ONCE for all columns -- llama.cpp's `mul_mat_vec_q` with
 /// ncols_dst <= 8. The activation is quantised to Q8_1 first; y is [m][n]
@@ -367,7 +435,7 @@ int superroc_fp4_q4_gain129(const void* w, const void* wk, const void* wv,
                             const float* x, float* scratch, float* y, float* yk,
                             float* yv, int rows, hipStream_t stream);
 
-/// Two adjacent 8-row tiles, 9–16 active rows. Scratch is 576 floats per row.
+/// Adjacent 8-row tiles, 9–64 active rows. Scratch is 576 floats per row.
 int superroc_fp4_q4_dense129(const void* packed, const float* x, float* scratch,
                              float* yqkv, float* yz, const void* ab,
                              float* alpha_beta, int rows, hipStream_t stream);
@@ -402,7 +470,7 @@ int superroc_fp4_expert_ffn_m(int qtype, const void* gate, const void* up,
 
 /// superroc_fp4_expert_ffn_m on tensors moved by superroc_fp4_group_rows; xq,
 /// xd may hold x quantised already.
-// Internal Qwen4 WIDE65=3, VERIFY83=2 path for 12..24 decode rows.
+// Internal Qwen4 WIDE65=3, VERIFY83=2 path for 9..32 decode rows.
 // hidden and scratch hold rows * 4096 floats each, partial rows * 16384.
 // Returns the routed sum in hidden and one scalar 1 per row in scratch.
 int superroc_fp4_q4_batch_expert128(const void* gate, const void* up,
@@ -411,7 +479,7 @@ int superroc_fp4_q4_batch_expert128(const void* gate, const void* up,
                                     int rows, float* hidden, float* scratch,
                                     float* partial, hipStream_t stream);
 
-/// Qwen4 12..16 rows. All three FAST expert pointers must be aligned
+/// Qwen4 9..16 rows. All three FAST expert pointers must be aligned
 /// and prepacked with contiguous uint4 codes followed by scale bytes.
 int superroc_fp4_q4_batch_panel129(const void* gate, const void* up,
                                    const void* down, const float* x,
@@ -490,7 +558,7 @@ int superroc_fp4_q8_peek(int slot, int8_t* qs_out, float* ds_out, int k);
 /// the capacity is enough. Not safe to call inside a captured graph.
 int superroc_fp4_verify_m_reserve(int total);
 
-/// Matvec of n rows against m = 2..16 token-major activation rows.
+/// Matvec of n rows against m = 2..32 token-major activation rows.
 /// y[t * n + row] matches m calls to superroc_fp4_gemv_fp4 bitwise. Returns
 /// SUPERROC_FP4_ERR_ARG (no allocation) when the reserve is short.
 int superroc_fp4_gemv_verify_m(int qtype, const void* W, const float* x,
@@ -505,6 +573,13 @@ int superroc_fp4_gemv_verify_m(int qtype, const void* W, const float* x,
 int superroc_fp4_gemv_verify_m_xq(int qtype, const void* W, const float* x,
                                   float* y, int k, int n, int m,
                                   hipStream_t stream = nullptr);
+
+/// Where a launch may write the Q8_1 copy of x itself (m = 2..8 rows of k
+/// values, as superroc_fp4_quant_q8 lays them out): *xq and *xd are the set's
+/// own rows, and superroc_fp4_gemv_verify_m_xq takes them as the copy of x from
+/// here on. The caller queues that launch next on the stream.
+int superroc_fp4_verify_xq_map(const float* x, int k, int m, int8_t** xq,
+                               float** xd, hipStream_t stream = nullptr);
 
 /// rows fold: superroc_fp4_gemv_verify_m against a caller-held Q8_1 copy
 /// (xq/k rows of k int8 codes, xd/k rows of k/32 scales, both token-major
@@ -696,6 +771,11 @@ int superroc_fp4_q8_peek_set(int set, int slot, int8_t* qs_out, float* ds_out,
 int superroc_fp4_moe_union_plan_only(const int* ids_d, int rows, int n_used,
                                      int n_expert, int* plan_d, int* rc_d,
                                      hipStream_t stream);
+// The same plan for up to 256 experts, built by all threads at once (more
+// experts take superroc_fp4_moe_union_plan_only).
+int superroc_fp4_moe_union_plan_planes(const int* ids_d, int rows, int n_used,
+                                       int n_expert, int* plan_d, int* rc_d,
+                                       hipStream_t stream);
 int superroc_fp4_moe_union_combine_only(const float* partial,
                                         const float* weights_d, float* y,
                                         int rows, int n_used, int k,

@@ -10,6 +10,8 @@
 // GEMV intercept (decode and verify alike); SUPERROC_VERIFY_DISCARD_WARMUP=1
 // drops the FP4 warm mark after load so every ShapeOk fails. Both must give
 // verify == decode, bit for bit, with no exception.
+// SUPERROC_VERIFY_PROMPT=N compares behind a prompt of N tokens (default 24;
+// the text repeats), where long conversations take kernels of their own.
 // SUPERROC_VERIFY_SMOKE=1 runs the ticket-smoke subset (widths 1,2,8,9, forms
 // at 9, batch N=2); default runs everything.
 #include <algorithm>
@@ -45,7 +47,7 @@ using Model = superroc::hip::QwenGpuModel;
 using Stage = superroc::hip::detail::VerifyDebugStage;
 
 constexpr int kSkipped = 77;
-constexpr std::uint32_t kPromptSize = 24;
+std::uint32_t g_prompt = 24;  // tokens before the rows
 constexpr std::size_t kSuffix = 16;
 
 constexpr std::string_view kText =
@@ -266,6 +268,9 @@ int main(int argc, const char* const* argv) {
       std::cout << "Set SUPERROC_VERIFY_MODEL for verify_equals_decode.\n";
       return kSkipped;
     }
+    if (const char* n = ::superroc::core::GetEnv("SUPERROC_VERIFY_PROMPT")) {
+      g_prompt = static_cast<std::uint32_t>(std::max(1L, std::atol(n)));
+    }
     const bool smoke = EnvOn("SUPERROC_VERIFY_SMOKE");
     const bool force_refuse = EnvOn("SUPERROC_FP4_FORCE_REFUSE");
     const bool discard_warmup = EnvOn("SUPERROC_VERIFY_DISCARD_WARMUP");
@@ -289,7 +294,7 @@ int main(int argc, const char* const* argv) {
     std::cout << "slot sets=" << superroc_fp4_slot_sets_count() << "\n";
     std::vector<std::unique_ptr<Executor>> exec;
     for (std::size_t i = 0; i < kSessions; ++i) {
-      auto e = Executor::Create(shared, &error, 512);
+      auto e = Executor::Create(shared, &error, std::max(512U, g_prompt + 64U));
       Expect(e != nullptr, error);
       exec.push_back(std::move(e));
     }
@@ -312,14 +317,22 @@ int main(int argc, const char* const* argv) {
                    "intercept)\n";
     }
 
-    auto tokens = exec[0]->GetTokenizer().Encode(std::string(kText));
-    Expect(tokens.size() >= kPromptSize + kSuffix,
-           "fixture text tokenizes too short");
-    tokens.resize(kPromptSize + kSuffix);
+    const auto text = exec[0]->GetTokenizer().Encode(std::string(kText));
+    Expect(!text.empty(), "fixture text has no tokens");
+    std::vector<Token> tokens(g_prompt + kSuffix);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      tokens[i] = text[i % text.size()];
+    }
     exec[0]->Reset();
-    (void)exec[0]->ForwardPromptBatch(
-        std::span<const Token>(tokens).first(kPromptSize));
-    auto snapshot = exec[0]->SaveSnapshot(kPromptSize);
+    for (std::uint32_t at = 0; at < g_prompt;) {
+      const std::uint32_t n = std::min<std::uint32_t>(
+          g_prompt - at,
+          static_cast<std::uint32_t>(exec[0]->GetMaxPromptBatch()));
+      (void)exec[0]->ForwardPromptBatch(
+          std::span<const Token>(tokens).subspan(at, n), at);
+      at += n;
+    }
+    auto snapshot = exec[0]->SaveSnapshot(g_prompt);
     Expect(snapshot != nullptr, "snapshot at prompt end");
 
     const bool debug_on = superroc::hip::detail::VerifyDebugEnabled();
@@ -341,9 +354,8 @@ int main(int argc, const char* const* argv) {
       std::vector<Token> decode_pred;
       for (std::size_t i = 0; i < width; ++i) {
         exec[0]->ClearVerifyDebug();
-        const Token pred =
-            exec[0]->ForwardToken(tokens[kPromptSize + i],
-                                  kPromptSize + static_cast<std::uint32_t>(i));
+        const Token pred = exec[0]->ForwardToken(
+            tokens[g_prompt + i], g_prompt + static_cast<std::uint32_t>(i));
         decode_pred.push_back(pred);
         const auto logits = exec[0]->CopyLastLogits();
         decode_logits.emplace_back(logits.begin(), logits.end());
@@ -360,8 +372,8 @@ int main(int argc, const char* const* argv) {
         exec[0]->RestoreSnapshot(*snapshot);
         exec[0]->ClearVerifyDebug();
         const auto verify_pred = exec[0]->ForwardVerificationChunk(
-            std::span<const Token>(tokens).subspan(kPromptSize, width),
-            kPromptSize, true);
+            std::span<const Token>(tokens).subspan(g_prompt, width), g_prompt,
+            true);
         Expect(verify_pred.size() == width, "verification width mismatch");
         verify_pred_all = verify_pred;
         for (std::size_t i = 0; i < width; ++i) {
@@ -379,11 +391,11 @@ int main(int argc, const char* const* argv) {
         exec[1]->ClearVerifyDebug();
         const superroc::hip::QwenGpuVerificationItem items[2] = {
             {exec[0].get(),
-             std::span<const Token>(tokens).subspan(kPromptSize, w1),
-             kPromptSize, true},
+             std::span<const Token>(tokens).subspan(g_prompt, w1), g_prompt,
+             true},
             {exec[1].get(),
-             std::span<const Token>(tokens).subspan(kPromptSize, w2),
-             kPromptSize, true},
+             std::span<const Token>(tokens).subspan(g_prompt, w2), g_prompt,
+             true},
         };
         const auto preds =
             Executor::ForwardVerificationBatch(std::span(items, 2));
@@ -425,9 +437,16 @@ int main(int argc, const char* const* argv) {
       failed = failed || !width_ok;
     }
 
-    // The >8-row integer path in both forms (<=8-row verify_m chunks
-    // vs the per-row loop) must be bit-identical; report both timings
-    // (min of 3 runs each).
+    // The >8-row integer path in both forms (one launch for all rows, or
+    // chunks of eight with SUPERROC_VERIFY_WAVE_ROWS=8, vs the per-row loop)
+    // must be bit-identical; report both timings (min of 3 runs each). On a
+    // dense 4-bit ROCm file the per-row loop reads the weights once per row:
+    // similar times mean that the hook did not switch and one form was
+    // compared with itself.
+    const auto& first_layer = shared->GetWeights().layers.front();
+    const bool forms_differ =
+        !force_refuse && !discard_warmup && !first_layer.is_moe &&
+        superroc::hip::IsRocmFp4(first_layer.ffn_down.type);
     const std::vector<std::size_t> form_widths =
         smoke ? std::vector<std::size_t>{9}
               : std::vector<std::size_t>{9, 12, 16};
@@ -448,11 +467,11 @@ int main(int argc, const char* const* argv) {
           exec[1]->RestoreSnapshot(*snapshot);
           const superroc::hip::QwenGpuVerificationItem items[2] = {
               {exec[0].get(),
-               std::span<const Token>(tokens).subspan(kPromptSize, w1),
-               kPromptSize, true},
+               std::span<const Token>(tokens).subspan(g_prompt, w1), g_prompt,
+               true},
               {exec[1].get(),
-               std::span<const Token>(tokens).subspan(kPromptSize, w2),
-               kPromptSize, true},
+               std::span<const Token>(tokens).subspan(g_prompt, w2), g_prompt,
+               true},
           };
           const auto t0 = std::chrono::steady_clock::now();
           (void)Executor::ForwardVerificationBatch(std::span(items, 2));
@@ -498,6 +517,11 @@ int main(int argc, const char* const* argv) {
       std::cout << "forms width=" << width << " chunked_ms=" << chunked_ms
                 << " perrow_ms=" << perrow_ms << " equal=" << (forms_ok ? 1 : 0)
                 << "\n";
+      if (forms_differ && perrow_ms < 1.5 * chunked_ms) {
+        std::cout << "forms width=" << width
+                  << " SUPERROC_VERIFY_NO_CHUNK had no effect\n";
+        forms_ok = false;
+      }
       failed = failed || !forms_ok;
     }
 
@@ -509,18 +533,17 @@ int main(int argc, const char* const* argv) {
       for (std::size_t i = 0; i < batch_n; ++i) {
         exec[i]->RestoreSnapshot(*snapshot);
         for (std::size_t j = 0; j < i; ++j) {
-          (void)exec[i]->ForwardToken(
-              tokens[kPromptSize + j],
-              kPromptSize + static_cast<std::uint32_t>(j));
+          (void)exec[i]->ForwardToken(tokens[g_prompt + j],
+                                      g_prompt + static_cast<std::uint32_t>(j));
         }
         snaps.push_back(
-            exec[i]->SaveSnapshot(kPromptSize + static_cast<std::uint32_t>(i)));
+            exec[i]->SaveSnapshot(g_prompt + static_cast<std::uint32_t>(i)));
         Expect(snaps.back() != nullptr, "batch session snapshot");
       }
       std::vector<superroc::hip::QwenGpuBatchItem> items;
       for (std::size_t i = 0; i < batch_n; ++i) {
-        items.push_back({exec[i].get(), tokens[kPromptSize + i],
-                         kPromptSize + static_cast<std::uint32_t>(i)});
+        items.push_back({exec[i].get(), tokens[g_prompt + i],
+                         g_prompt + static_cast<std::uint32_t>(i)});
       }
       const auto batch_pred = Executor::ForwardTokenBatch(items);
       Expect(batch_pred.size() == batch_n, "token batch size");
@@ -532,9 +555,8 @@ int main(int argc, const char* const* argv) {
       bool batch_ok = true;
       for (std::size_t i = 0; i < batch_n; ++i) {
         exec[i]->RestoreSnapshot(*snaps[i]);
-        const Token ref =
-            exec[i]->ForwardToken(tokens[kPromptSize + i],
-                                  kPromptSize + static_cast<std::uint32_t>(i));
+        const Token ref = exec[i]->ForwardToken(
+            tokens[g_prompt + i], g_prompt + static_cast<std::uint32_t>(i));
         const auto logits = exec[i]->CopyLastLogits();
         const bool same =
             (ref == batch_pred[i]) && ByteEqual(logits, batch_logits[i]);

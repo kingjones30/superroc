@@ -21,6 +21,9 @@
 #include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -284,13 +287,14 @@ int main(int argc, const char* const* argv) {
       top8_overlap += SetOverlap(Ids(ours_top), Ids(fork_top));
       for (const auto& entry : fork_top) {
         top8_max_abs_diff = std::max<double>(
-            top8_max_abs_diff, std::abs(static_cast<double>(ours[entry.id]) -
-                                        static_cast<double>(fork[entry.id])));
+            top8_max_abs_diff,
+            OrInf(std::abs(static_cast<double>(ours[entry.id]) -
+                           static_cast<double>(fork[entry.id]))));
       }
       for (std::size_t index = 0; index < vocab; ++index) {
         const double diff = std::abs(static_cast<double>(ours[index]) -
                                      static_cast<double>(fork[index]));
-        max_abs_diff = std::max(max_abs_diff, diff);
+        max_abs_diff = std::max(max_abs_diff, OrInf(diff));
         sum_abs_diff += diff;
       }
 

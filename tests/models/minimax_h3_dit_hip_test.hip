@@ -17,12 +17,15 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/env.hpp"
 #include "src/models/minimax_h3/attention.hip.hpp"
 #include "src/models/minimax_h3/dense.hip.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
 #include "src/models/minimax_h3/sha256.hpp"
-#include "src/core/env.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -952,7 +955,7 @@ void CheckNativeAttention(std::uint32_t rows, float query_scale = 1.7F,
         const double delta = ToFloat(actual[index]) - reference;
         error_squared += delta * delta;
         norm_squared += reference * reference;
-        max_error = std::max(max_error, std::abs(delta));
+        max_error = std::max(max_error, OrInf(std::abs(delta)));
         max_reference = std::max(max_reference, std::abs(reference));
       }
     }
@@ -1107,7 +1110,7 @@ Metrics Compare(std::span<const std::uint16_t> got,
     const double delta = got_value - expected_value;
     error_squared += delta * delta;
     expected_squared += expected_value * expected_value;
-    maximum_error = std::max(maximum_error, std::abs(delta));
+    maximum_error = std::max(maximum_error, OrInf(std::abs(delta)));
     maximum_expected = std::max(maximum_expected, std::abs(expected_value));
     if (metrics.first_mismatch == std::numeric_limits<std::size_t>::max() &&
         std::abs(delta) > element_tolerance) {
@@ -1145,12 +1148,13 @@ int CheckReal() {
   const char* golden_value = ::superroc::core::GetEnv("SUPERROC_H3_DIT_GOLDEN");
   if (root_value == nullptr || *root_value == '\0' || golden_value == nullptr ||
       *golden_value == '\0') {
-    std::cout << "SKIP: SUPERROC_H3_MODEL_ROOT or SUPERROC_H3_DIT_GOLDEN unset\n";
+    std::cout
+        << "SKIP: SUPERROC_H3_MODEL_ROOT or SUPERROC_H3_DIT_GOLDEN unset\n";
     return 77;
   }
   std::string error;
-  auto inventory =
-      h3::ModelInventory::Inspect(root_value, SUPERROC_H3_SOURCE_MANIFEST, &error);
+  auto inventory = h3::ModelInventory::Inspect(
+      root_value, SUPERROC_H3_SOURCE_MANIFEST, &error);
   CHECK(inventory.has_value());
   if (!inventory.has_value()) {
     std::cerr << error << '\n';
@@ -1305,8 +1309,8 @@ int ProfileBlock(std::size_t rows, bool row_parallel) {
   }
 
   std::string error;
-  auto inventory =
-      h3::ModelInventory::Inspect(root_value, SUPERROC_H3_SOURCE_MANIFEST, &error);
+  auto inventory = h3::ModelInventory::Inspect(
+      root_value, SUPERROC_H3_SOURCE_MANIFEST, &error);
   CHECK(inventory.has_value());
   if (!inventory.has_value()) {
     std::cerr << error << '\n';
@@ -1342,7 +1346,8 @@ int ProfileBlock(std::size_t rows, bool row_parallel) {
   const auto bytes = std::span<const unsigned char>(
       reinterpret_cast<const unsigned char*>(output.data()),
       output.size() * sizeof(output.front()));
-  if (const char* output_path = ::superroc::core::GetEnv("SUPERROC_H3_DIT_PROFILE_OUTPUT");
+  if (const char* output_path =
+          ::superroc::core::GetEnv("SUPERROC_H3_DIT_PROFILE_OUTPUT");
       output_path != nullptr && *output_path != '\0') {
     std::ofstream output_file(output_path, std::ios::binary);
     output_file.write(

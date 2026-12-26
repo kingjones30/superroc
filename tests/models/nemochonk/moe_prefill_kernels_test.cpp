@@ -29,13 +29,18 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/nemochonk/kernels/rocm/moe.hpp"
 #include "src/models/nemochonk/kernels/rocm/moe_prefill.hpp"
+#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "tests/models/nemochonk/moe_prefill_decode_ref.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace nc = superroc::models::nemochonk::rocm;
 namespace ref = superroc::models::nemochonk::rocm::moe_prefill_test;
@@ -114,7 +119,7 @@ double MaxRelativeError(const std::vector<float>& got,
   for (std::size_t i = 0; i < ref.size(); ++i) {
     const double error =
         std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-    worst = std::max(worst, error / scale);
+    worst = std::max(worst, OrInf(error / scale));
   }
   return worst;
 }
@@ -383,6 +388,40 @@ bool RunRouter(std::uint32_t tokens, std::uint32_t seed) {
                      dref_weights.bytes(), hipMemcpyDeviceToHost),
            "read reference weights");
 
+  // The same decision from a ranking made on the dense panel tile.
+  Stage("router: panel ranking");
+  const std::size_t gate_values =
+      static_cast<std::size_t>(nc::kMoeExperts) * nc::kMoeRouterIn;
+  HipBuffer<std::uint16_t> dpanel(gate_values);
+  std::vector<__half> half(sc.size());
+  std::transform(sc.begin(), sc.end(), half.begin(),
+                 [](float v) { return __float2half_rn(v); });
+  HipBuffer<__half> dhalf(half.size());
+  CheckHip(
+      hipMemcpy(dhalf.get(), half.data(), dhalf.bytes(), hipMemcpyHostToDevice),
+      "copy half activations");
+  CheckHip(hipMemset(dlogits.get(), 0xff, dlogits.bytes()), "clear logits");
+  bool panel_equal =
+      superroc::hip::PackHalfPanel(dgate_f16.get(), dpanel.get(),
+                                   nc::kMoeExperts, nc::kMoeRouterIn) &&
+      superroc::hip::DensePanelGemm(dpanel.get(), dhalf.get(), dlogits.get(),
+                                    tokens, nc::kMoeExperts, nc::kMoeRouterIn,
+                                    nullptr, true) &&
+      nc::MoePrefillTopk(dsc.get(), dgate_f16.get(), dbias.get(), dlogits.get(),
+                         dids.get(), dweights.get(), tokens, nullptr);
+  CheckHip(hipDeviceSynchronize(), "sync panel router");
+  std::vector<std::int32_t> panel_ids(ids.size());
+  std::vector<float> panel_weights(weights.size());
+  CheckHip(hipMemcpy(panel_ids.data(), dids.get(), dids.bytes(),
+                     hipMemcpyDeviceToHost),
+           "read panel ids");
+  CheckHip(hipMemcpy(panel_weights.data(), dweights.get(), dweights.bytes(),
+                     hipMemcpyDeviceToHost),
+           "read panel weights");
+  panel_equal =
+      panel_equal && panel_ids == ids &&
+      std::memcmp(panel_weights.data(), weights.data(), dweights.bytes()) == 0;
+
   const bool sets_equal = ids == ref_ids;
   const double ref_weight_error = MaxRelativeError(weights, ref_weights);
   Stage("router: double oracle");
@@ -408,11 +447,13 @@ bool RunRouter(std::uint32_t tokens, std::uint32_t seed) {
   const double weight_error = MaxRelativeError(weights, oracle_weights);
   std::printf(
       "moe_prefill router tokens=%u: vs decode-f16 router %s; weights rel vs"
-      " ref %.3e; vs double oracle set flips %d weights rel %.3e\n",
+      " ref %.3e; vs double oracle set flips %d weights rel %.3e; panel ranking"
+      " %s\n",
       tokens, sets_equal ? "EQUAL" : "DIFFER", ref_weight_error, set_flips,
-      weight_error);
-  return ref_ran && prefill_ran && sets_equal && ref_weight_error <= 1e-6 &&
-         set_flips == 0 && weight_error <= kRouterTolerance;
+      weight_error, panel_equal ? "SAME BYTES" : "DIFFERS");
+  return ref_ran && prefill_ran && panel_equal && sets_equal &&
+         ref_weight_error <= 1e-6 && set_flips == 0 &&
+         weight_error <= kRouterTolerance;
 }
 
 bool RunPrefill(std::uint32_t tokens, std::uint32_t seed) {
@@ -500,6 +541,81 @@ bool RunPrefill(std::uint32_t tokens, std::uint32_t seed) {
   const double error = MaxRelativeError(gpu, cpu);
   std::printf("moe_prefill tokens=%u: rel %.3e\n", tokens, error);
   return ran && error <= kRoutedTolerance;
+}
+
+/// The expert products with the weights in registers write the bytes of the
+/// form that stages both operands, for every class of block scale (all values
+/// normal halves, some subnormal, all zero), at uneven pair counts, and
+/// nothing behind their outputs.
+bool RunRowsForm(std::uint32_t tokens, std::uint32_t seed) {
+  constexpr std::uint8_t kFill = 0x5A;
+  constexpr std::size_t kGuard = 65536;
+  constexpr std::uint8_t kScales[] = {0,   61,  103, 104, 107, 109, 110,
+                                      111, 112, 113, 114, 128, 130, 132};
+  HipBuffer<std::uint8_t> experts[2] = {
+      HipBuffer<std::uint8_t>(nc::kMoeExperts * nc::kMoeUpExpertBytes),
+      HipBuffer<std::uint8_t>(nc::kMoeExperts * nc::kMoeDownExpertBytes)};
+  for (int part = 0; part < 2; ++part) {
+    std::vector<std::uint32_t> words;
+    FillMxfp4(&words, seed + part, experts[part].bytes());
+    auto* data = reinterpret_cast<std::uint8_t*>(words.data());
+    for (std::size_t b = 0; b < experts[part].bytes() / 17; b += 1 + b % 37)
+      data[b * 17] = kScales[b % std::size(kScales)];
+    CheckHip(hipMemcpy(experts[part].get(), data, experts[part].bytes(),
+                       hipMemcpyHostToDevice),
+             "copy experts");
+  }
+  // Expert 0 serves every token, the next few many, most of the rest one.
+  std::uint32_t state = seed;
+  std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens) *
+                                nc::kMoeTopK);
+  for (std::uint32_t t = 0; t < tokens; ++t)
+    for (std::uint32_t slot = 0; slot < nc::kMoeTopK; ++slot) {
+      const std::uint32_t width = slot == 0 ? 1 : 1U << (slot - 1);
+      ids[t * nc::kMoeTopK + slot] = static_cast<std::int32_t>(
+          slot == 0 ? 0 : width + NextRandom(&state) % width);
+    }
+  const std::vector<float> z = MakeValues(
+      static_cast<std::size_t>(tokens) * nc::kMoeLatent, seed + 6, 0.5f);
+  HipBuffer<float> dz(z.size());
+  HipBuffer<std::int32_t> dids(ids.size());
+  CheckHip(hipMemcpy(dz.get(), z.data(), dz.bytes(), hipMemcpyHostToDevice),
+           "copy z");
+  CheckHip(
+      hipMemcpy(dids.get(), ids.data(), dids.bytes(), hipMemcpyHostToDevice),
+      "copy ids");
+  HipBuffer<std::uint8_t> dwork(nc::MoePrefillWorkBytes(tokens) + kGuard);
+  const nc::MoePrefillWork w = nc::MoePrefillMakeWork(dwork.get(), tokens);
+  if (!nc::MoePrefillSort(dids.get(), tokens, w, nullptr) ||
+      !nc::MoePrefillQuant(dz.get(), w, tokens, nullptr))
+    return false;
+  const std::size_t bytes = static_cast<std::size_t>(
+      dwork.get() + dwork.bytes() - static_cast<const std::uint8_t*>(w.qh));
+  std::vector<std::uint8_t> got[2];
+  for (int rows = 0; rows < 2; ++rows) {
+    CheckHip(hipMemset(w.qh, kFill, bytes), "fill outputs");
+    if (!nc::MoePrefillExpertsUp(experts[0].get(), w, tokens, nullptr, false,
+                                 rows != 0) ||
+        !nc::MoePrefillExpertsDown(experts[1].get(), w, tokens, nullptr, false,
+                                   rows != 0))
+      return false;
+    got[rows].resize(bytes);
+    CheckHip(hipMemcpy(got[rows].data(), w.qh, bytes, hipMemcpyDeviceToHost),
+             "read outputs");
+  }
+  std::size_t differ = 0, zero = 0, filled = 0, behind = 0;
+  for (std::size_t i = 0; i < bytes; ++i) {
+    differ += got[0][i] != got[1][i];
+    zero += got[1][i] == 0;
+    filled += got[1][i] == kFill;
+    behind += i >= bytes - kGuard && got[1][i] != kFill;
+  }
+  std::printf(
+      "moe_prefill weights in registers, tokens=%u: %zu of %zu bytes differ,"
+      " %zu zero, %zu not written, %zu behind the buffer\n",
+      tokens, differ, bytes, zero, filled, behind);
+  // Half the up activations are zero by nature; more would be an empty test.
+  return differ == 0 && behind == 0 && zero < bytes / 10 * 6 && filled < bytes;
 }
 
 /// Determinism gate (SPEC step 7): the same inputs must give bit-identical
@@ -741,16 +857,193 @@ bool RunRealWeights(const char* model_path) {
   return ran && rel <= kRoutedTolerance;
 }
 
+/// Prompt router floor: floor 0 is byte-equal to the call without the new
+/// parameter; floor 0.05 keeps every id and zeroes the slots below the share
+/// of their token's routing weight, leaving the kept weights byte-equal. The
+/// crafted rows give expert 0 about 0.71 of the weight and the next nine about
+/// 0.03, below the floor with room for float rounding on both sides.
+bool RunPromptRouterFloor(std::uint32_t tokens, std::uint32_t seed) {
+  const std::size_t pairs = static_cast<std::size_t>(tokens) * nc::kMoeTopK;
+  std::vector<float> sc(pairs / nc::kMoeTopK * nc::kMoeRouterIn, 1.0f);
+  std::vector<float> gate(
+      static_cast<std::size_t>(nc::kMoeExperts) * nc::kMoeRouterIn, -0.001f);
+  for (std::uint32_t d = 0; d < nc::kMoeRouterIn; ++d) {
+    gate[d] = 0.001f;
+  }
+  std::vector<float> bias(nc::kMoeExperts, 0.0f);
+  HipBuffer<float> d_sc(sc.size());
+  HipBuffer<float> d_gate(gate.size());
+  HipBuffer<float> d_bias(bias.size());
+  HipBuffer<float> d_logits(static_cast<std::size_t>(tokens) * nc::kMoeExperts);
+  HipBuffer<std::uint16_t> d_gate_f16(gate.size());
+  HipBuffer<std::int32_t> d_ids(pairs);
+  HipBuffer<float> d_weights(pairs);
+  CheckHip(
+      hipMemcpy(d_sc.get(), sc.data(), d_sc.bytes(), hipMemcpyHostToDevice),
+      "copy sc");
+  CheckHip(hipMemcpy(d_gate.get(), gate.data(), d_gate.bytes(),
+                     hipMemcpyHostToDevice),
+           "copy gate");
+  CheckHip(hipMemcpy(d_bias.get(), bias.data(), d_bias.bytes(),
+                     hipMemcpyHostToDevice),
+           "copy bias");
+  if (!nc::MoePrefillGateToF16(d_gate.get(), d_gate_f16.get(), nullptr)) {
+    return false;
+  }
+  const auto readback = [&](std::vector<std::int32_t>* ids,
+                            std::vector<float>* weights) {
+    ids->assign(pairs, 0);
+    weights->assign(pairs, 0.0f);
+    CheckHip(hipMemcpy(ids->data(), d_ids.get(), d_ids.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read ids");
+    CheckHip(hipMemcpy(weights->data(), d_weights.get(), d_weights.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read weights");
+  };
+  std::vector<std::int32_t> ids_plain, ids_zero, ids_floor;
+  std::vector<float> w_plain, w_zero, w_floor;
+  Stage("prompt router floor: crafted");
+  if (!nc::MoePrefillRouter(d_sc.get(), d_gate_f16.get(), d_bias.get(),
+                            d_logits.get(), d_ids.get(), d_weights.get(),
+                            tokens, nullptr)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync prompt router plain");
+  readback(&ids_plain, &w_plain);
+  if (!nc::MoePrefillRouter(d_sc.get(), d_gate_f16.get(), d_bias.get(),
+                            d_logits.get(), d_ids.get(), d_weights.get(),
+                            tokens, nullptr, 0.0f)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync prompt router zero");
+  readback(&ids_zero, &w_zero);
+  if (!nc::MoePrefillRouter(d_sc.get(), d_gate_f16.get(), d_bias.get(),
+                            d_logits.get(), d_ids.get(), d_weights.get(),
+                            tokens, nullptr, 0.05f)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync prompt router floor");
+  readback(&ids_floor, &w_floor);
+  for (std::uint32_t t = 0; t < tokens; ++t) {
+    const std::size_t base = static_cast<std::size_t>(t) * nc::kMoeTopK;
+    if (ids_plain[base] != 0 || w_plain[base] == 0.0f) {
+      std::printf("prompt router floor: crafted setup lost expert 0\n");
+      return false;
+    }
+    for (std::uint32_t k = 0; k < nc::kMoeTopK; ++k) {
+      const std::size_t i = base + k;
+      if (ids_zero[i] != ids_plain[i] || w_zero[i] != w_plain[i] ||
+          ids_floor[i] != ids_plain[i]) {
+        std::printf("prompt router floor: crafted id changed\n");
+        return false;
+      }
+      if (k == 0) {
+        if (w_floor[i] != w_plain[i]) {
+          std::printf("prompt router floor: crafted kept weight changed\n");
+          return false;
+        }
+      } else if (w_floor[i] != 0.0f) {
+        std::printf("prompt router floor: crafted slot below the floor kept\n");
+        return false;
+      }
+    }
+  }
+  Stage("prompt router floor: random");
+  sc = MakeValues(static_cast<std::size_t>(tokens) * nc::kMoeRouterIn, seed + 1,
+                  1.0f);
+  gate =
+      MakeValues(static_cast<std::size_t>(nc::kMoeExperts) * nc::kMoeRouterIn,
+                 seed + 2, 0.05f);
+  bias = MakeValues(nc::kMoeExperts, seed + 3, 0.5f);
+  CheckHip(
+      hipMemcpy(d_sc.get(), sc.data(), d_sc.bytes(), hipMemcpyHostToDevice),
+      "copy sc");
+  CheckHip(hipMemcpy(d_gate.get(), gate.data(), d_gate.bytes(),
+                     hipMemcpyHostToDevice),
+           "copy gate");
+  CheckHip(hipMemcpy(d_bias.get(), bias.data(), d_bias.bytes(),
+                     hipMemcpyHostToDevice),
+           "copy bias");
+  if (!nc::MoePrefillGateToF16(d_gate.get(), d_gate_f16.get(), nullptr)) {
+    return false;
+  }
+  if (!nc::MoePrefillRouter(d_sc.get(), d_gate_f16.get(), d_bias.get(),
+                            d_logits.get(), d_ids.get(), d_weights.get(),
+                            tokens, nullptr)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync prompt router plain");
+  readback(&ids_plain, &w_plain);
+  if (!nc::MoePrefillRouter(d_sc.get(), d_gate_f16.get(), d_bias.get(),
+                            d_logits.get(), d_ids.get(), d_weights.get(),
+                            tokens, nullptr, 0.05f)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync prompt router floor");
+  readback(&ids_floor, &w_floor);
+  for (std::size_t i = 0; i < pairs; ++i) {
+    if (ids_floor[i] != ids_plain[i]) {
+      std::printf("prompt router floor: random id changed\n");
+      return false;
+    }
+    if (w_floor[i] == 0.0f) {
+      if (!(w_plain[i] <= 0.05f * nc::kMoeWeightsScale + 1e-6f)) {
+        std::printf("prompt router floor: zeroed slot above the share\n");
+        return false;
+      }
+    } else if (w_floor[i] != w_plain[i] ||
+               !(w_plain[i] >= 0.05f * nc::kMoeWeightsScale - 1e-6f)) {
+      std::printf(
+          "prompt router floor: kept slot changed or below the share\n");
+      return false;
+    }
+  }
+  std::printf("prompt router floor tokens=%u: ok\n", tokens);
+  return true;
+}
+
+/// The bound for skipping experts, as a recipe writes it.
+bool SkipBound() {
+  bool ok = true;
+  for (const auto& [text, want] :
+       {std::pair<const char*, std::uint32_t>{nullptr, 4096},
+        {"2048", 2048},
+        {"512", 512},
+        {"511", 4096},
+        {"65537", 4096},
+        {"2048x", 4096},
+        {"", 4096}}) {
+    const std::uint32_t got = nc::MoePrefillSkipFrom(text);
+    if (got != want)
+      std::printf("skip bound of '%s': %u, %u wanted: FAILED\n",
+                  text ? text : "(none)", got, want);
+    ok = ok && got == want;
+  }
+  return ok;
+}
+
 }  // namespace
+
+static_assert(nc::MoePrefillGridY(1U * nc::kMoeTopK) == 10U);
+static_assert(nc::MoePrefillGridY(16U * nc::kMoeTopK) == 160U);
+static_assert(nc::MoePrefillGridY(40U * nc::kMoeTopK) == 400U);
+static_assert(nc::MoePrefillGridY(128U * nc::kMoeTopK) == 522U);
+static_assert(nc::MoePrefillGridY(512U * nc::kMoeTopK) == 552U);
+static_assert(nc::MoePrefillGridY(4096U * nc::kMoeTopK) == 832U);
 
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
-  bool ok = true;
+  bool ok = SkipBound();
   ok = RunRouter(4096, 0x51ed270bu) && ok;
+  ok = RunRouter(1037, 0x3c6ef372u) && ok;
+  ok = RunPromptRouterFloor(16, 0x1f10a2d1u) && ok;
   ok = RunPrefill(33, 0x7f4a7c15u) && ok;
   ok = RunPrefill(512, 0x2545f491u) && ok;
   ok = RunPrefill(2048, 0x9e3779b9u) && ok;
   ok = RunDeterminism(2048, 0x2f6e2b1u) && ok;
+  for (const std::uint32_t tokens : {1U, 17U, 129U, 1025U, 3378U})
+    ok = RunRowsForm(tokens, 0x6a09e667u + tokens) && ok;
   const char* model_path = argc > 1 ? argv[1] : std::getenv("NEMOCHONK_MODEL");
   if (model_path != nullptr && model_path[0] != '\0') {
     ok = RunRealWeights(model_path) && ok;

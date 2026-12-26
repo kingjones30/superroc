@@ -19,7 +19,10 @@
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
+#include "tests/testing/or_inf.hpp"
 #include "tools/superroc-quant/vendored_quantize.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -181,7 +184,7 @@ int main() {
           const double d = static_cast<double>(got) - ref;
           num += d * d;
           den += static_cast<double>(ref) * ref;
-          worst = std::max(worst, std::fabs(d));
+          worst = std::max(worst, OrInf(std::fabs(d)));
         }
       }
     }

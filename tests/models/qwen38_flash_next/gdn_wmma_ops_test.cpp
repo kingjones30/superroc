@@ -19,6 +19,9 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
@@ -339,7 +342,7 @@ double RowError(const std::vector<float>& reference,
       diff = std::numeric_limits<double>::infinity();
       continue;
     }
-    diff = std::max(diff, std::abs(actual - expected));
+    diff = std::max(diff, OrInf(std::abs(actual - expected)));
   }
   return diff / scale;
 }
@@ -368,7 +371,7 @@ Metrics Measure(const Inputs& in, const std::vector<float>& ref_raw,
       state_diff = std::numeric_limits<double>::infinity();
       continue;
     }
-    state_diff = std::max(state_diff, std::abs(actual - expected));
+    state_diff = std::max(state_diff, OrInf(std::abs(actual - expected)));
   }
   if (state_scale > 0.0) {
     metrics.state_rel = state_diff / state_scale;
@@ -527,8 +530,9 @@ void BitProperties(hipStream_t stream) {
     double cap_err = 0.0;
     double cap_max = 0.0;
     for (std::size_t k = 0; k < state_count; ++k) {
-      cap_err = std::max(cap_err, std::abs(static_cast<double>(captured[k]) -
-                                           boundary_state[i][k]));
+      cap_err =
+          std::max(cap_err, OrInf(std::abs(static_cast<double>(captured[k]) -
+                                           boundary_state[i][k])));
       cap_max = std::max(cap_max,
                          std::abs(static_cast<double>(boundary_state[i][k])));
     }
@@ -546,8 +550,8 @@ void BitProperties(hipStream_t stream) {
           std::abs(static_cast<double>(captured[k]) - boundary_state[i][k]);
       cap_ref = std::max(cap_ref,
                          std::abs(static_cast<double>(boundary_state[i][k])));
-      if (d > cap_diff)
-        cap_diff = d;
+      if (OrInf(d) > cap_diff)
+        cap_diff = OrInf(d);
       if (std::memcmp(&captured[k], &boundary_state[i][k], 4) != 0)
         ++cap_count;
     }
@@ -587,7 +591,8 @@ void BitProperties(hipStream_t stream) {
     double err = 0.0;
     double mag = 0.0;
     for (std::size_t k = 0; k < state_count; ++k) {
-      err = std::max(err, std::abs(static_cast<double>(got[k]) - want[k]));
+      err =
+          std::max(err, OrInf(std::abs(static_cast<double>(got[k]) - want[k])));
       mag = std::max(mag, std::abs(static_cast<double>(want[k])));
     }
     return std::isfinite(err) && err <= 1e-6 * mag;
@@ -701,6 +706,81 @@ int RunBench(hipStream_t stream) {
   return g_failures == 0 ? 0 : 1;
 }
 
+// The epilogue done inside the matrix recurrence against the separate launch:
+// same F16 rows (packed or padded) up to rounding, same state and checkpoint.
+void EpilogueCase(std::uint32_t v_heads, std::uint32_t n, std::uint32_t pad,
+                  hipStream_t stream) {
+  const Inputs in = MakeInputs(v_heads, n, false);
+  const std::size_t row = static_cast<std::size_t>(v_heads) * kDim;
+  const std::size_t stride = row + pad;
+  ReferenceBuffers separate(in);
+  ReferenceBuffers fused(in);
+  HipBuffer<float> saved(in.state.size());
+  HipBuffer<float> saved_fused(in.state.size());
+  HipBuffer<__half> want(static_cast<std::size_t>(n) * row);
+  HipBuffer<__half> got(static_cast<std::size_t>(n) * stride);
+  CheckHip(hipMemset(got.get(), 0xA5, got.bytes()), "poison rows");
+  ResetState(&separate.state, in.state);
+  ResetState(&fused.state, in.state);
+  const std::uint32_t mark = n - 5;
+  const auto run = [&](ReferenceBuffers& b, __half* half, float* save) {
+    q::GatedDeltaNet(
+        b.qkv.get(), in.channels, b.z.get(), row, b.alpha_beta.get(),
+        b.conv_w.get(), b.a.get(), b.dt.get(), b.norm_w.get(),
+        b.conv_state.get(), b.conv_scratch.get(), b.qn.get(), b.kn.get(),
+        b.raw.get(), b.state.get(), b.out.get(), nullptr, {}, {}, in.n, kKHeads,
+        v_heads, kDim, kKernel, true, true, kEps, stream, half,
+        q::GdnCheckpoint{save, nullptr, mark}, half != nullptr ? stride : 0);
+  };
+  run(separate, nullptr, saved.get());
+  q::NarrowActivations(separate.out.get(), want.get(), false,
+                       static_cast<std::size_t>(n) * row, stream);
+  run(fused, got.get(), saved_fused.get());
+  CheckHip(hipStreamSynchronize(stream), "epilogue synchronization");
+  const auto bytes = [](void* data, std::size_t count) {
+    std::vector<std::byte> host(count);
+    CheckHip(hipMemcpy(host.data(), data, count, hipMemcpyDeviceToHost),
+             "epilogue download");
+    return host;
+  };
+  const auto a = bytes(want.get(), want.bytes());
+  const auto b = bytes(got.get(), got.bytes());
+  // Both launches evaluate one expression, but the compiler may order its
+  // products differently: allow the last F16 bit, on few elements.
+  std::size_t rounded = 0;
+  std::size_t wrong = 0;
+  const auto code = [](const std::vector<std::byte>& rows, std::size_t at) {
+    std::int16_t bits = 0;
+    std::memcpy(&bits, &rows[at * 2], sizeof(bits));
+    return bits < 0 ? -(bits & 0x7FFF) : static_cast<int>(bits);
+  };
+  for (std::size_t t = 0; t < n; ++t)
+    for (std::size_t i = 0; i < row; ++i) {
+      const int steps =
+          std::abs(code(a, t * row + i) - code(b, t * stride + i));
+      rounded += steps == 1 ? 1U : 0U;
+      wrong += steps > 1 ? 1U : 0U;
+    }
+  const std::size_t state_bytes = in.state.size() * sizeof(float);
+  const bool state = bytes(separate.state.get(), state_bytes) ==
+                     bytes(fused.state.get(), state_bytes);
+  const bool checkpoint =
+      bytes(saved.get(), state_bytes) == bytes(saved_fused.get(), state_bytes);
+  std::printf(
+      "GDNW-EPILOGUE vh=%u n=%u pad=%u rounded=%zu wrong=%zu state=%d "
+      "mark=%d\n",
+      v_heads, n, pad, rounded, wrong, state ? 1 : 0, checkpoint ? 1 : 0);
+  if (wrong != 0 || rounded * 1000 > n * row || !state || !checkpoint)
+    ++g_failures;
+}
+
+int RunEpilogue(hipStream_t stream) {
+  for (const std::uint32_t v_heads : {32U, 48U})
+    for (const std::uint32_t n : {64U, 71U, 1000U, 2048U})
+      EpilogueCase(v_heads, n, n % 2U == 0 ? 32U : 0U, stream);
+  return g_failures == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -708,7 +788,14 @@ int main(int argc, char** argv) {
     hipStream_t stream = nullptr;
     CheckHip(hipStreamCreate(&stream), "stream");
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
-    const int status = bench ? RunBench(stream) : RunDefault(stream);
+    // The recurrence form of GatedDeltaNet is read once per process: the
+    // row-split form is the reference of the default run, the matrix form
+    // is what the epilogue run needs.
+    const bool epilogue = argc > 1 && std::strcmp(argv[1], "--epilogue") == 0;
+    (void)setenv("SUPERROC_FN_GDN_WMMA", epilogue ? "1" : "0", 1);
+    const int status = bench      ? RunBench(stream)
+                       : epilogue ? RunEpilogue(stream)
+                                  : RunDefault(stream);
     CheckHip(hipStreamDestroy(stream), "free stream");
     return status;
   } catch (const std::exception& error) {

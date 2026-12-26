@@ -1,6 +1,8 @@
 #ifndef SUPERROC_SERVER_TEXT_MODEL_RUNNER_HPP_
 #define SUPERROC_SERVER_TEXT_MODEL_RUNNER_HPP_
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -19,8 +21,11 @@
 #include "src/cache/adapter.hpp"
 #include "src/cache/ledger.hpp"
 #include "src/cli/serve/continuation_cache.hpp"
+#include "src/cli/serve/reply_spans.hpp"
+#include "src/cli/serve/snapshot_budget.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_publication_wait.hpp"
+#include "src/core/host_memory.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/text/content_spans.hpp"
 
@@ -62,7 +67,7 @@ struct TextRunnerRamCacheOptions {
   /// on top of either choice.
   std::size_t capacity_bytes{0};
   /// Host RAM the cache always leaves free. kAutomaticFloorBytes selects
-  /// min(20 GiB, MemTotal/6); 0 disables the floor (static cap only).
+  /// DefaultSnapshotFloorBytes; 0 disables the floor (static cap only).
   std::size_t floor_bytes{kAutomaticFloorBytes};
 };
 
@@ -88,47 +93,54 @@ struct TextRunnerDiskCacheOptions {
   /// runner without persistence (or a cache directory owned by another
   /// server) warns and continues in RAM instead of failing the load.
   bool automatic{false};
+  /// Set when nobody chose capacity_bytes: the pool then sizes the tier from
+  /// the loaded model (SizeCacheDisk), up to this many bytes.
+  std::optional<std::uint64_t> automatic_room_bytes{};
 };
 
-/// MemAvailable from /proc/meminfo text minus CmaFree, in bytes. Free CMA
-/// pages count as available but only hold movable pages, not GPU
-/// allocations; the kernel's KHO scratch area can make that several GiB.
-/// Nullopt when MemAvailable is missing.
-[[nodiscard]] std::optional<std::uint64_t> MeminfoAvailableBytes(
-    std::string_view meminfo);
-/// MemTotal from /proc/meminfo text, in bytes. Nullopt when missing.
-[[nodiscard]] std::optional<std::uint64_t> MeminfoTotalBytes(
-    std::string_view meminfo);
-/// Default host floor: min(20 GiB, MemTotal/6). Nullopt when unreadable.
-[[nodiscard]] std::optional<std::size_t> DefaultSnapshotFloorBytes();
+using core::CgroupAvailableBytes;
+using core::HostAvailableBytes;
+using core::MeminfoAvailableBytes;
+using core::MeminfoTotalBytes;
+/// The files that tell how much host memory is free. Tests name their own.
+struct HostMemoryFiles {
+  std::filesystem::path meminfo{"/proc/meminfo"};
+  std::filesystem::path cgroup_root{"/sys/fs/cgroup"};
+  std::filesystem::path cgroup_membership{"/proc/self/cgroup"};
+};
+/// Default host floor: a sixth of the machine's memory, 20 GiB at most. Nullopt
+/// when unreadable.
+[[nodiscard]] std::optional<std::size_t> DefaultSnapshotFloorBytes(
+    const HostMemoryFiles& files = {});
 /// Resolves a floor option: 0 is off (nullopt), automatic is the default,
 /// explicit values pass through. Above-MemTotal values are refused by the pool.
 [[nodiscard]] std::optional<std::size_t> ResolveSnapshotFloorBytes(
-    std::size_t floor_option);
-/// Signed room above the floor from meminfo text: MemAvailable - CmaFree -
-/// floor. Nullopt when MemAvailable is missing.
-[[nodiscard]] std::optional<std::int64_t> SnapshotRoomBytesFromMeminfo(
-    std::string_view meminfo, std::size_t floor_bytes);
-/// Live room above the floor. Nullopt when meminfo is unreadable: callers
-/// keep main's behaviour. The one room function for load and live use.
+    std::size_t floor_option, const HostMemoryFiles& files = {});
+/// The same with the floor of the container: copies on the heap count against
+/// the control group, and the automatic floor leaves a sixth of what the group
+/// may use free there, as it does on the machine.
+[[nodiscard]] std::optional<SnapshotFloor> ResolveSnapshotFloor(
+    std::size_t floor_option, bool heap_copies,
+    const HostMemoryFiles& files = {});
+/// Free host memory: MemAvailable - CmaFree, and for copies on the heap also
+/// what the control group still allows (see SnapshotFloor::heap_copies).
+/// Nullopt when MemAvailable is missing.
+[[nodiscard]] std::optional<FreeHostMemory> SnapshotAvailableBytes(
+    bool heap_copies, const HostMemoryFiles& files = {});
+/// Bytes that saved conversations may take on top of the `retained` ones they
+/// hold, with the memory that is free now; negative when they have to give some
+/// back. Nullopt when meminfo is unreadable: callers keep main's behaviour. The
+/// one room function for load and live use.
 [[nodiscard]] std::optional<std::int64_t> SnapshotRoomBytes(
-    std::size_t floor_bytes);
-/// Most an explicit --cache-ram-bytes may claim on system memory (no cgroup
-/// term): available host RAM minus kHostSnapshotHeadroomBytes.
-[[nodiscard]] std::size_t SystemSnapshotCeilingBytes();
-/// `host_available` bounded by every cgroup v2 memory limit from the process's
-/// cgroup (named in `membership_text`, the /proc/self/cgroup contents) up to
-/// `root`. Inactive file pages in memory.stat are reclaimable page cache and
-/// are not counted as used; without that line, memory.current is used as is.
-[[nodiscard]] std::uint64_t CgroupAvailableBytes(
-    const std::filesystem::path& root, std::string_view membership_text,
-    std::uint64_t host_available);
+    SnapshotFloor floor, std::size_t retained = 0,
+    const HostMemoryFiles& files = {});
+/// Most an explicit --cache-ram-bytes may claim: SnapshotAvailableBytes minus
+/// kHostSnapshotHeadroomBytes.
+[[nodiscard]] std::size_t SystemSnapshotCeilingBytes(
+    bool heap_copies = false, const HostMemoryFiles& files = {});
 /// Automatic snapshot budget: half the host RAM available after loading
 /// (excluding free CMA pages), after cgroup limits. Disk staging only.
 [[nodiscard]] std::size_t HostSnapshotBudgetBytes();
-/// RAM always left to the OS and other processes by an explicit cache limit.
-inline constexpr std::uint64_t kHostSnapshotHeadroomBytes = std::uint64_t{4}
-                                                            << 30;
 /// Most an explicit --cache-ram-bytes may claim: available host RAM minus
 /// kHostSnapshotHeadroomBytes. Fallback when system memory is unreadable.
 [[nodiscard]] std::size_t HostSnapshotCeilingBytes();
@@ -153,25 +165,43 @@ struct TextRunnerCapabilities {
   /// the scheduler never subdivides its steps for other sessions or active
   /// decoders. Default false: every other family keeps bounded prefill.
   bool deterministic_prefill_cuts{false};
+  /// Tokens of one prompt step while another session may arrive: a request
+  /// that comes in during a step waits for its end. Pick the shortest step
+  /// that keeps a lone long prompt within a hundredth of its full speed. Zero
+  /// leaves the step to the runner.
+  std::size_t shared_prefill_step{0};
   bool snapshot{false};
   bool fork{false};
   bool final_token_advance_required{true};
   bool incremental_text_is_exact{false};
   bool multi_token_decode{false};
+  /// Drafts come from the request's own text alone (prompt lookup): there is no
+  /// drafter model whose silence would mean anything.
+  bool drafts_only_from_text{false};
   bool batched_multi_token_decode{false};
   /// Zero means no physical-width limit.
   std::size_t batched_multi_token_decode_max_width{0};
   bool prefix_reuse{true};
   bool in_pass_checkpoint{false};
+  /// The in-pass copy may go to the disk store too. False: with a disk store
+  /// the prompt is cut at the stable boundary.
+  bool in_pass_checkpoint_disk{false};
   /// The planner's grid checkpoints ride inside prompt passes: the runner's
   /// profile default (mtp_defaults.hpp) with the SUPERROC_CACHE_INPASS_GRID
-  /// override applied. False keeps every grid point a pass end.
+  /// override applied. A runner without component cache says here that it
+  /// keeps every saved row inside a pass, grid, shared and stable alike
+  /// (PrefillThroughGrid). False keeps every grid point a pass end.
   bool in_pass_grid{false};
-  /// Prompt copies are standalone device allocations: evicting one returns
-  /// its memory to the box, so the host-memory floor may govern retention.
+  /// Prompt copies are standalone allocations, on the device or in host
+  /// memory: evicting one returns its memory to the box, so the host-memory
+  /// floor may govern retention.
   /// Runners whose copies share session rows leave this false and keep
   /// main's static budget whatever --cache-floor-bytes says.
   bool snapshot_device_copies{false};
+  /// Prompt copies live in the memory of a dedicated card: host memory neither
+  /// limits them nor comes back when one is evicted. The resource claim alone
+  /// bounds them.
+  bool snapshot_local_vram{false};
   /// A completed prefill step leaves a consistent state, so a cancelled
   /// request can keep it as a live prefix for a superseding request.
   bool partial_prefill_retention{false};
@@ -182,6 +212,12 @@ struct TextRunnerCapabilities {
   /// and checkpoints such a runner's prompts only at those points. Read for
   /// component-cache runners only.
   std::size_t canonical_min_pass_rows{0};
+  /// Prompt passes of fewer rows take other kernels, which round differently.
+  /// The pool then lets the budget of a step stretch, by less than this many
+  /// rows per cut, instead of leaving such a pass before the next cut or the
+  /// prompt end: a prompt gets the same kernels alone and beside other
+  /// requests. Zero: no such limit.
+  std::size_t prompt_min_pass_rows{0};
 };
 
 /// Model-owned compatibility identity for restart-safe snapshots.
@@ -233,13 +269,96 @@ struct TextRunnerResourceClaim {
   /// Most an explicit RAM-cache limit may claim. Missing means the automatic
   /// retained_snapshot_capacity_bytes is also the ceiling.
   std::optional<std::size_t> retained_snapshot_ceiling_bytes;
+  /// Retained snapshots that the automatic memory floor leaves in place, for a
+  /// runner that needs more or less than the default (SnapshotMinimumBytes).
+  /// Zero is the default.
+  std::size_t retained_snapshot_minimum_bytes{0};
+  /// Retained snapshots are heap memory (SnapshotFloor::heap_copies).
+  bool retained_snapshot_heap_copies{false};
   bool requires_device_runtime_lock{false};
 };
+
+/// The snapshot part of the claim for a runner whose saved conversations are
+/// heap buffers of their own (snapshot_device_copies): free memory limits them,
+/// and so does the memory limit of a container. `minimum_bytes` is what stays
+/// when little of it is free, zero the default.
+void ClaimHostSnapshots(TextRunnerResourceClaim& claim,
+                        std::size_t minimum_bytes = 0,
+                        const HostMemoryFiles& files = {});
+
+/// The largest round context, up to `wanted`, whose claim for `sessions`
+/// sessions fits into `capacity` bytes; 0 when 2,048 tokens do not fit. `claim`
+/// is the bytes of one session at a context and must not shrink as the context
+/// grows. `wanted` itself may fill the capacity; a smaller context leaves 1/16
+/// of it free for buffers the claim does not name. Round means a multiple of an
+/// eighth of the power of two below it (at least 1,024): saved conversations
+/// belong to one context, so a restart with slightly different free memory has
+/// to arrive at the same one.
+[[nodiscard]] std::uint32_t LargestFittingContext(
+    std::uint32_t wanted, std::size_t sessions, std::size_t capacity,
+    const std::function<std::size_t(std::uint32_t)>& claim);
+
+/// GPU memory that saved prompt copies may take, at least 1. `free_bytes` is
+/// free now, `limit_bytes` (0: none) the most that sessions and copies may use
+/// together, `session_bytes` what all sessions claim. On a dedicated card there
+/// is no other memory to fall back on, so half stays free for later buffers and
+/// for other programs.
+[[nodiscard]] std::size_t PromptCopyBudgetBytes(std::size_t free_bytes,
+                                                std::size_t limit_bytes,
+                                                std::size_t session_bytes,
+                                                bool dedicated_card);
+
+/// The tokens one prompt pass reads and the context it leaves room for.
+struct SessionFit {
+  std::uint32_t context{0};
+  std::uint32_t prompt_batch{0};
+};
+
+/// The widest of `passes` (widest first) that serves the whole `wanted`
+/// context; when none does, the one with the longest context. A narrower pass
+/// reads long prompts more slowly, so it has to bring a quarter more context
+/// than the wider one. `context` is the largest context at a pass, with some
+/// memory to spare; `tight`, when given, the same with none. The narrowest pass
+/// serves a `wanted` that fits only `tight`.
+[[nodiscard]] SessionFit FitSession(
+    std::uint32_t wanted, std::span<const std::uint32_t> passes,
+    const std::function<std::uint32_t(std::uint32_t)>& context,
+    const std::function<std::uint32_t(std::uint32_t)>& tight = {});
+
+/// GPU memory in words: "3.1 GiB of 15.9 GiB is free".
+[[nodiscard]] std::string MemoryShare(std::size_t free_bytes,
+                                      std::size_t total_bytes);
 
 struct TextRunnerMeasuredResources {
   std::optional<std::size_t> per_request_state_bytes;
   std::optional<std::size_t> temporary_scratch_bytes;
 };
+
+/// Rows of the next prompt pass: what is left before the next cut, at most the
+/// step's budget and the widest pass. A prompt a little longer than the widest
+/// pass must not end in a pass of fewer than `min_rows` rows (see
+/// prompt_min_pass_rows) that the same prompt does not have when it is read in
+/// smaller steps, so the wide pass then ends that much earlier.
+[[nodiscard]] constexpr std::size_t PromptPassRows(
+    std::size_t remaining, std::size_t budget, std::size_t widest,
+    std::size_t min_rows) noexcept {
+  const std::size_t rows = std::min({remaining, budget, widest});
+  if (rows == widest && rows < remaining && remaining - rows < min_rows &&
+      widest >= 2 * min_rows)
+    return remaining - min_rows;
+  return rows;
+}
+
+/// Whether the last pass of a prompt, from `position` on, can keep a copy of
+/// the state inside itself. A session with a drafter continues from the token
+/// and the rows that the passes before it left. A plain session needs only its
+/// state, also behind a step that ended in the middle of the prompt: refused
+/// there, the prompt would be cut at the copy beside other requests and not
+/// when it is read alone.
+[[nodiscard]] constexpr bool CanCheckpointInsidePass(
+    std::size_t position, bool with_drafter, bool drafter_ready) noexcept {
+  return position == 0 || !with_drafter || drafter_ready;
+}
 
 struct TextPrefillStep {
   std::size_t consumed_tokens{0};
@@ -274,12 +393,31 @@ struct TextDecodeStep {
   /// Of draft_tokens: proposals copied from the context (prompt lookup).
   std::size_t lookup_tokens{0};
   std::size_t lookup_accepted_tokens{0};
+  /// Of draft_tokens: text a schema or a tool grammar fixes.
+  std::size_t grammar_tokens{0};
+  std::size_t grammar_accepted_tokens{0};
   bool stop{false};
   /// Execution actually used for this request, including model-owned subgroup
   /// dispatch. A runner's advertised maximum is not evidence of batching.
   TextExecutionPlan execution_plan{};
   std::exception_ptr failure{};
 };
+
+/// Fills the step's draft counters from one verification round. Copied drafts
+/// count as drafts and as prompt lookup, and the text a grammar added after
+/// them as drafts and as grammar text.
+template<typename Round>
+void CountDraftRound(TextDecodeStep& step, const Round& round) {
+  step.draft_rounds = round.draft_count > 0 ? 1 : 0;
+  step.draft_tokens = round.draft_count;
+  step.draft_accepted_tokens = round.accepted_count;
+  step.grammar_tokens = round.grammar_count;
+  step.grammar_accepted_tokens = round.grammar_accepted_count;
+  step.lookup_tokens =
+      round.copied ? round.draft_count - round.grammar_count : 0;
+  step.lookup_accepted_tokens =
+      round.copied ? round.accepted_count - round.grammar_accepted_count : 0;
+}
 
 /// Model-private state driven only through TextModelRunner work units.
 class TextRunnerState : public ContinuationState {
@@ -374,6 +512,9 @@ struct TextRunnerDecode {
   std::reference_wrapper<TextRunnerState> state;
   std::size_t max_tokens{0};
   std::reference_wrapper<sampling::SamplerState> sampler;
+  /// The request goes on after a step that emits `max_tokens`: the scheduler
+  /// cut this step short of what is left of the request.
+  bool capped{false};
 };
 
 /// Coarse text-model adapter used by cache, scheduling, and HTTP layers.
@@ -415,43 +556,132 @@ public:
   /// propagate to the caller.
   std::size_t PrepareConstraintVocabulary() const;
 
-  /// Reasoning tags for a token budget, as llama.cpp's chat format for the
-  /// model defines them: `forced_end` is emitted once the budget is spent and
-  /// any of `ends` closes reasoning early.
+  /// How the model writes a thought, as llama.cpp's chat format for the model
+  /// defines it: `forced_end` is emitted once a budget is spent and any of
+  /// `ends` closes the thought early. The first of them is its natural end,
+  /// the others open a tool call.
   struct ReasoningTags {
+    /// One control token, or a header of several tokens where the model opens
+    /// its thought itself.
     std::string_view start;
     std::string_view forced_end;
     std::vector<std::string_view> ends;
+    /// The model opens its thought itself. The prompt does not, except on turns
+    /// where the template leaves one open.
+    bool model_opens{false};
+    /// A thought counts only as the first thing of a reply; later tags are
+    /// text. See sampling::ReasoningOpening.
+    bool leading_only{false};
+    /// `start` begins with a control token that opens nothing else.
+    bool opener_is_tag{true};
+    /// Where it is a header of words instead: the control token that every
+    /// message begins with. The last token of `start` ends every header, and
+    /// the thought's end every message.
+    std::string_view message_start;
+    /// Words in front of the forced end of a thought that a limit or the loop
+    /// guard cuts, for a model that would go on thinking in its answer.
+    std::string_view close_message;
   };
-  [[nodiscard]] virtual ReasoningTags ReasoningBudgetTags() const {
-    return {"<think>", "</think>", {"</think>"}};
-  }
+  /// Every runner names its own (reasoning_tags.hpp has them all). There is no
+  /// default: a family that took over another's tags would count its whole
+  /// reply as thought and find no stop sequence in the answer.
+  [[nodiscard]] virtual ReasoningTags ReasoningBudgetTags() const = 0;
   /// Zero when the vocabulary cannot be enumerated.
   [[nodiscard]] virtual std::uint32_t VocabularySize() const { return 0; }
-  /// A budget for a prompt that opens reasoning, or null when the tags are not
-  /// single tokens in this vocabulary.
+  /// What a request changes in how its thought is closed.
+  struct ReasoningClose {
+    /// Words in front of the forced end, inside the limit. Empty for none.
+    std::string_view message;
+    /// The limit of the request, for a loop guard beside it: where it has no
+    /// room for the words, the guard writes none either.
+    std::optional<std::size_t> budget;
+    /// The request offers tools, so a tool call ends the thought as well.
+    bool tool_calls{true};
+    /// The forced end of this request; empty for the family's own.
+    std::string end;
+    /// The offered tools. The name of one may begin with the word that makes a
+    /// message header a thought's.
+    std::span<const tokenization::ChatTool> tools;
+  };
+  /// The forced end of a request. A family overrides this where the end also
+  /// decides how the reply goes on. An end that leaves the next header to the
+  /// model is safe: the sampler refuses the one of a further thought.
+  [[nodiscard]] virtual std::string ReasoningForcedEnd(
+      const ChatRequest& request) const {
+    (void)request;
+    return std::string(ReasoningBudgetTags().forced_end);
+  }
+  /// A budget for one reply, or null when the tags are not control tokens of
+  /// this vocabulary. Reasoning the prompt opened is counted from there; where
+  /// the model opens it, from behind the opener it writes.
   [[nodiscard]] std::shared_ptr<const sampling::ReasoningBudget>
   BuildReasoningBudget(std::size_t tokens,
-                       std::span<const TextRunnerToken> prompt) const;
-  /// A loop guard for a request that opens reasoning, armed from
-  /// `SUPERROC_REASONING_LOOP_GUARD` periods, or null when the tags are not
-  /// single tokens in this vocabulary. The guard scans only generated tokens,
-  /// so unlike the budget it needs no prompt tail.
+                       std::span<const TextRunnerToken> prompt,
+                       const ReasoningClose& close) const;
+  [[nodiscard]] std::shared_ptr<const sampling::ReasoningBudget>
+  BuildReasoningBudget(std::size_t tokens,
+                       std::span<const TextRunnerToken> prompt) const {
+    return BuildReasoningBudget(tokens, prompt, ReasoningClose{});
+  }
+  /// Whether the family's template thinks when nobody says a word about it.
+  [[nodiscard]] virtual bool ThinksByDefault() const { return true; }
+  /// The request turns thinking off, by itself or by the family's default. A
+  /// family with more ways to say so than the switch overrides this.
+  [[nodiscard]] virtual bool ThinkingTurnedOff(
+      const ChatRequest& request) const {
+    return !request.reasoning.enabled.value_or(ThinksByDefault());
+  }
+  /// One rule for every family whose model opens its thought itself: the
+  /// prompt can only ask it not to, so thinking off is a budget of nothing as
+  /// well. The model may still write the opener, the thought is closed there,
+  /// and no other can open. An opener of ordinary words is left to the prompt
+  /// and the grammar: watching for one would slow down every reply.
+  [[nodiscard]] virtual bool ThinkingOffNeedsBudget(
+      const ChatRequest& request) const {
+    const auto tags = ReasoningBudgetTags();
+    return tags.model_opens && tags.opener_is_tag && ThinkingTurnedOff(request);
+  }
+  /// A loop guard for a request that may think, armed from
+  /// `SUPERROC_REASONING_LOOP_GUARD` periods, from the rule of
+  /// `SUPERROC_REASONING_ANSWER_WATCH`, or from both; what is not wanted stays
+  /// zero. Null when the tags are not control tokens of this vocabulary. The
+  /// guard scans only generated tokens; the prompt tells it whether the thought
+  /// is open already.
   [[nodiscard]] std::shared_ptr<const sampling::ReasoningLoopGuard>
-  BuildReasoningLoopGuard(sampling::ReasoningLoopGuardPeriods periods) const;
-  /// A word ban for a request that opens reasoning, armed from
+  BuildReasoningLoopGuard(sampling::ReasoningLoopGuardPeriods periods,
+                          std::span<const TextRunnerToken> prompt,
+                          const ReasoningClose& close,
+                          sampling::ReasoningAnswerRule answer = {}) const;
+  [[nodiscard]] std::shared_ptr<const sampling::ReasoningLoopGuard>
+  BuildReasoningLoopGuard(sampling::ReasoningLoopGuardPeriods periods) const {
+    return BuildReasoningLoopGuard(periods, {}, ReasoningClose{});
+  }
+  /// The tokens of `words` for the beginning of a thought that the end of
+  /// `prompt` just opened. Empty where it did not, where a client wrote into
+  /// the thought already, and where the words would use up `budget`. They end
+  /// where one of the family's tags begins, so that they cannot close anything.
+  [[nodiscard]] std::vector<TextRunnerToken> OpeningWords(
+      std::string_view words, std::span<const TextRunnerToken> prompt,
+      std::optional<std::size_t> budget) const;
+  /// How the reply to `request` begins whatever the model reads, as text with
+  /// the family's control tokens; empty where that is not settled. The prompt
+  /// then ends with it, and the model writes the answer from its first token.
+  [[nodiscard]] virtual std::string SettledOpening(
+      const ChatRequest& /*request*/) const {
+    return {};
+  }
+  /// A word ban for a request that may think, armed from
   /// `SUPERROC_REASONING_BAN`, or null when the variable is unset/empty, when
-  /// no word matches any vocabulary token, or when the tags are not single
-  /// tokens in this vocabulary. Built once per process and logged at startup.
+  /// no word matches any vocabulary token, or when the tags are not control
+  /// tokens of this vocabulary. The word table is built once per process and
+  /// logged at startup.
   [[nodiscard]] std::shared_ptr<const sampling::ReasoningWordBan>
-  BuildReasoningWordBan() const;
-  /// The closing-message tokens emitted before the forced reasoning end when
-  /// `SUPERROC_REASONING_CLOSE_MESSAGE` (or `--reasoning-close-message`) is
-  /// set, tokenized once per process with the normal tokenizer. Empty when
-  /// unset, so callers prepend nothing.
-  [[nodiscard]] const std::vector<TextRunnerToken>&
-  ReasoningCloseMessageTokens() const;
-
+  BuildReasoningWordBan(std::span<const TextRunnerToken> prompt = {},
+                        bool tool_calls = true) const;
+  /// What a repetition penalty sees of `prompt`: all of it but the thought that
+  /// the engine closed with words of its own (tokenization::kClosedThought).
+  [[nodiscard]] std::vector<TextRunnerToken> PenaltyHistory(
+      std::span<const TextRunnerToken> prompt) const;
   [[nodiscard]] virtual std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const = 0;
   /// The BOS id a RAW prompt (no chat template) has to start with, or nullopt
@@ -470,6 +700,10 @@ public:
   /// never reach here.
   [[nodiscard]] std::vector<TextRunnerToken> TokenizeRawPrompt(
       std::string_view text) const;
+  /// Tokenizes text that stands inside a reply: no start-of-text token in
+  /// front, and a control token that it spells stays text.
+  [[nodiscard]] virtual std::vector<TextRunnerToken> TokenizeText(
+      std::string_view text) const = 0;
   /// Tokenizes control text such as `</think>` as the template renders it.
   [[nodiscard]] virtual std::vector<TextRunnerToken> TokenizeControl(
       std::string_view text) const {
@@ -489,17 +723,15 @@ public:
       return std::nullopt;
     return TextPreparedPrompt{std::move(*tokens), {}};
   }
-  /// Size a prompt without execution-context admission or inference. Image
-  /// runners override this to include their model's visual token expansion.
-  [[nodiscard]] virtual std::optional<std::size_t> CountPromptTokens(
-      const ChatRequest& request) const {
-    // Use the text-only preparation here, including its capability check,
-    // without constructing a derived runner's cache metadata.
-    const auto prompt = TextModelRunner::PreparePrompt(request);
-    if (!prompt)
-      return std::nullopt;
-    return prompt->tokens.size();
-  }
+  /// Size a prompt without execution-context admission or inference. Not
+  /// virtual: a text prompt is what RenderAndTokenize renders, whatever the
+  /// family, and a count made any other way has been wrong before.
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const ChatRequest& request) const;
+  /// The same for a request with pictures. Override it where PreparePrompt
+  /// encodes them or refuses a prompt longer than the context.
+  [[nodiscard]] virtual std::optional<std::size_t> CountImagePromptTokens(
+      const ChatRequest& request) const;
   /// Installs this request's fixed sampling policy before its prompt runs.
   /// Runners with request-local speculative state use it to skip drafter
   /// upkeep a request can never consume. Called at the start of every prefill
@@ -519,8 +751,24 @@ public:
   InitialOutputState(const ChatRequest&) const {
     return TextGenerationBackend::InitialOutputState::kAuto;
   }
+  /// The reasoning_effort levels the model's own template tells apart, weakest
+  /// first. Empty for a model that only switches thinking on and off.
+  [[nodiscard]] virtual std::vector<std::string> ReasoningEffortLevels() const {
+    return {};
+  }
+  /// Whether a request can turn the model's thinking on and off: the prompt
+  /// says something else for the two, or the engine keeps a thought from
+  /// opening.
+  [[nodiscard]] bool HasThinkingSwitch() const;
   /// Muse Glimmer channel parse (to=self / to=user / tool), not <think>.
   [[nodiscard]] virtual bool MuseChannelParse() const { return false; }
+  /// Whether such a model also writes to `commentary`: words for the user in
+  /// front of a call (Glimmer 1.5).
+  [[nodiscard]] virtual bool CommentaryChannel() const { return false; }
+  /// Whether the model's template has a place of its own for the schema of the
+  /// answer. The runner then hands it over with the template's options, and it
+  /// is not written as an instruction too.
+  [[nodiscard]] virtual bool TemplateHoldsSchema() const { return false; }
   /// Gemma 4 thought channel parse (<|channel>thought ... <channel|>), not
   /// <think>.
   [[nodiscard]] virtual bool Gemma4ChannelParse() const { return false; }
@@ -592,6 +840,14 @@ public:
   /// permitting scalar fallback. Throw on any failure after mutation.
   [[nodiscard]] virtual bool TryPrefillCold(
       std::span<const TextRunnerColdInput>) const {
+    return false;
+  }
+  /// Slow work the prompt pass from `offset` needs first, such as encoding a
+  /// picture, in slices of a tenth of a second or so. True when it worked: the
+  /// scheduler gives the other requests a turn and asks again. False when the
+  /// pass can run. The state stays at `offset`.
+  [[nodiscard]] virtual bool PreparePrefill(TextRunnerState&,
+                                            std::size_t /*offset*/) const {
     return false;
   }
   /// Processes at most max_input_tokens, yielding after one model-owned
@@ -678,6 +934,11 @@ public:
   /// the pair's `boundary_first` (P) and `boundary` (S). `capture` is invoked
   /// synchronously once per frozen view, ascending, while it is readable; an
   /// exception it throws drops that copy, never the pass.
+  /// A runner without component cache gets every row in `grid`. While its
+  /// `capture` runs, the state is the one a pass that ended at that row would
+  /// have left: CheckpointPosition, SnapshotPayloadBytes and the snapshot
+  /// calls answer for that row. A row that the pass does not reach after all
+  /// is left out.
   [[nodiscard]] virtual TextPrefillStep PrefillThroughGrid(
       TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
       std::size_t, std::span<const std::size_t>, std::size_t, std::size_t,
@@ -687,6 +948,17 @@ public:
   [[nodiscard]] virtual TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const = 0;
   virtual void Advance(TextRunnerState& state, TextRunnerToken token) const = 0;
+  /// Advance over `token`, which `sampler` has accepted, and over the text its
+  /// schema or tool grammar fixes after it as far as the model confirms that
+  /// text. Returns the confirmed tokens after `token`, at most `max_tokens`,
+  /// each drawn as SelectNext would have drawn it. `sampler` keeps the history
+  /// it came with; its next draw continues from the last confirmed token. A
+  /// runner that cannot verify several rows only advances.
+  [[nodiscard]] virtual TextDecodeStep AdvanceThroughGrammar(
+      TextRunnerState& state, TextRunnerToken token, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const;
+  /// `max_tokens` is all that is left of the request: a step that emits that
+  /// many is its last one.
   [[nodiscard]] virtual TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const;
@@ -698,6 +970,17 @@ public:
   /// Retain a safe executed frontier when cancellation interrupts publication
   /// of a completed speculative block. Called with cancellation checks cleared.
   virtual void PrepareCancellation(TextRunnerState&) const {}
+  /// Called on the thread that runs the model, right before another thread
+  /// copies `state` while this one serves other requests: finishes what the
+  /// copy reads and only this thread may compute. The copy is skipped when it
+  /// throws.
+  virtual void PrepareBackgroundCopy(TextRunnerState&) const {}
+  /// Called on the thread that runs the model while no request is there, after
+  /// a turn: gets ready what the next one would wait for, such as memory for
+  /// its saved states. Without `room` it gives such memory back. Ends early
+  /// when `stop` says that a request came.
+  virtual void PrepareNextTurn(bool /*room*/,
+                               const std::function<bool()>& /*stop*/) const {}
   enum class DeviceProbeStatus { kUsable, kPending, kLost };
   /// Submit or poll one private device probe without waiting. Called only by
   /// the scheduler between work units. Pending work is reused, never queued
@@ -716,6 +999,15 @@ public:
   /// advertise the corresponding capabilities.
   [[nodiscard]] virtual std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const;
+  /// Bytes one saved conversation of `tokens` tokens takes, at most the
+  /// descriptor's context. Sizes the automatic disk tier, so it need not match
+  /// a later capture to the byte. `state` is any state of this runner, or null
+  /// when none exists yet (component-cache runners). Nullopt when the runner
+  /// cannot tell.
+  [[nodiscard]] virtual std::optional<std::size_t> SavedConversationBytes(
+      std::size_t, const TextRunnerState*) const {
+    return std::nullopt;
+  }
   /// May run on a capture worker while this state is frozen. Must not mutate
   /// shared execution scratch; other sessions may execute concurrently.
   [[nodiscard]] virtual std::unique_ptr<TextRunnerSnapshot> Snapshot(
@@ -760,11 +1052,44 @@ private:
       constraint_vocabulary_;
   mutable std::vector<std::shared_ptr<const sampling::TokenConstraint>>
       constraints_;
+  /// A thought of this family in tokens, for one prompt.
+  struct ThoughtTokens {
+    std::vector<TextRunnerToken> forced;
+    /// `forced` behind white space, where words stand in it.
+    std::vector<TextRunnerToken> forced_spaced;
+    /// Tokens of the forced end that are still thought: words and white space.
+    /// They count inside the limit.
+    std::size_t reserve{0};
+    std::vector<TextRunnerToken> ends;
+    /// What the prompt already holds of an open thought, white space alone
+    /// not counted.
+    std::vector<TextRunnerToken> prompt;
+    /// The prompt ends in a thought that nothing closed.
+    bool open{false};
+    sampling::ReasoningOpening opening;
+  };
+  [[nodiscard]] std::optional<ThoughtTokens> ThoughtOf(
+      std::span<const TextRunnerToken> prompt,
+      const ReasoningClose& close) const;
+  /// Requires constraint_mutex_.
+  void BuildTokenTables() const;
+  /// The text of every token, built once when the answer watch first needs it.
+  /// Requires constraint_mutex_.
+  [[nodiscard]] std::shared_ptr<const sampling::TokenTexts> SharedTokenTexts()
+      const;
+  [[nodiscard]] std::shared_ptr<const sampling::ReasoningOpening::Header>
+  HeaderOf(std::span<const TextRunnerToken> start, TextRunnerToken end) const;
+  /// Indexed by token: its text ends inside a UTF-8 character.
   mutable std::shared_ptr<const std::vector<bool>> partial_utf8_;
-  mutable std::shared_ptr<const sampling::ReasoningWordBan> word_ban_;
+  /// Indexed by token: white space only, and white space at the end.
+  mutable std::shared_ptr<const std::vector<bool>> blank_;
+  mutable std::shared_ptr<const std::vector<bool>> ends_blank_;
+  mutable std::shared_ptr<const sampling::TokenTexts> token_texts_;
+  mutable std::shared_ptr<const sampling::ReasoningOpening::Header> header_;
+  mutable std::vector<bool> banned_words_;
+  mutable std::array<std::shared_ptr<const sampling::ReasoningWordBan>, 4>
+      word_bans_;
   mutable bool word_ban_built_{false};
-  mutable std::vector<TextRunnerToken> close_message_tokens_;
-  mutable bool close_message_built_{false};
 };
 
 /// Process-wide `SUPERROC_REASONING_LOOP_GUARD` periods, parsed once.
@@ -774,18 +1099,42 @@ private:
 [[nodiscard]] std::optional<sampling::ReasoningLoopGuardPeriods>
 SharedReasoningLoopGuardPeriods();
 
-/// Overrides the `SUPERROC_REASONING_CLOSE_MESSAGE` variable with the
-/// `--reasoning-close-message` flag value (the flag wins). Call once at
-/// server startup when the flag is set; otherwise the variable is read.
-void SetSharedReasoningCloseMessage(std::string text);
-
-/// The process-wide reasoning closing message: the flag value when set, else
-/// `SUPERROC_REASONING_CLOSE_MESSAGE`, or empty when neither is set (off).
-[[nodiscard]] std::string SharedReasoningCloseMessageText();
+/// The same for the rule of `SUPERROC_REASONING_ANSWER_WATCH`.
+[[nodiscard]] std::optional<sampling::ReasoningAnswerRule>
+SharedReasoningAnswerRule();
 
 /// Process-wide `SUPERROC_REASONING_BAN` words, split on commas once.
 /// Empty when the variable is unset or empty (the ban is off).
 [[nodiscard]] std::vector<std::string> SharedReasoningWordBanWords();
+
+/// Arms everything that keeps a request's thought in bounds: thinking off, the
+/// token budget, the operator's loop guard and word ban. `prompt` is the
+/// rendered prompt, `initial` what the runner says about the start of the
+/// reply; the request's grammar must be in `sampling` already.
+void ArmReasoningControls(const TextModelRunner& runner,
+                          const ChatRequest& request,
+                          TextGenerationBackend::InitialOutputState initial,
+                          std::span<const TextRunnerToken> prompt,
+                          sampling::SamplingConfig* sampling);
+
+/// Puts the operator's opening words (`--reasoning-open-message`) behind the
+/// thought that the end of `prompt` opened, and returns them as the reader of
+/// the reply has to see them: in front of it. They stand behind everything that
+/// a cache keeps of the conversation. Nothing happens with thinking off, with a
+/// budget of nothing or too small for them, beside pictures, and where a client
+/// began the thought; a model that opens its thought itself is reported once.
+/// Call this before `ArmReasoningControls`, which counts them inside a budget.
+[[nodiscard]] std::string WriteOpeningWords(
+    const TextModelRunner& runner, const ChatRequest& request,
+    TextGenerationBackend::InitialOutputState initial,
+    std::vector<TextRunnerToken>* prompt);
+
+/// Puts `SettledOpening` behind everything that a cache keeps of the prompt and
+/// returns it for the reader of the reply. Not beside pictures. Call this
+/// before `ArmReasoningControls`, which looks for thoughts in the prompt.
+[[nodiscard]] std::string WriteSettledOpening(
+    const TextModelRunner& runner, const ChatRequest& request,
+    std::vector<TextRunnerToken>* prompt);
 
 /// Bounded pool of opaque runner states with exact-prefix continuation reuse.
 class TextRunnerPool {
@@ -808,6 +1157,9 @@ public:
       /// In-pass captures dropped because their reservation was refused;
       /// the pass still ran through the planned row.
       std::size_t dropped_in_pass_captures{0};
+      /// The tokens of the state that stays live after this text request, for
+      /// SaveFrontier. Empty when it cannot be copied.
+      std::vector<TextRunnerToken> live_frontier;
     };
 
     Request();
@@ -837,6 +1189,11 @@ public:
     /// Generated reasoning tokens accepted when the loop was found; valid
     /// only when `loop_guard_fired()`.
     [[nodiscard]] std::size_t loop_guard_reasoning_tokens() const noexcept;
+    /// The answer watch ended the thought of this request; the tokens above
+    /// count for it as well.
+    [[nodiscard]] bool answer_watch_fired() const noexcept;
+    /// A spent reasoning budget ended the thought of this request.
+    [[nodiscard]] bool reasoning_budget_fired() const noexcept;
     [[nodiscard]] std::optional<ComponentCacheMetrics> component_cache_metrics()
         const;
     [[nodiscard]] std::size_t prompt_tokens() const noexcept;
@@ -867,9 +1224,14 @@ public:
     static constexpr std::size_t kSharedPrefixMinTokens = 512;
 
     void PrepareBatchExecution();
+    /// TextModelRunner::PreparePrefill for the next prompt step.
+    [[nodiscard]] bool PreparePrefill();
     [[nodiscard]] TextPrefillStep Prefill(std::size_t max_input_tokens);
     [[nodiscard]] TextDecodeSelection SelectNext();
     void Advance();
+    /// Advance, and verify the text the request's grammar fixes next in the
+    /// same pass. The step holds the tokens confirmed after the pending one.
+    [[nodiscard]] TextDecodeStep AdvanceThroughGrammar(std::size_t max_tokens);
     [[nodiscard]] TextDecodeStep DecodeStep(std::size_t max_tokens);
 
     /// Publishes a reusable continuation boundary.
@@ -891,6 +1253,9 @@ public:
     /// the runner can say so. The hook may only preview and publish.
     void SetPromptLogitsHook(std::function<void()> hook);
     void CapturePromptSnapshot();
+    /// Called on the copy's own thread when a copy made beside other work is
+    /// done; SnapshotPending() is false from then on.
+    void SetSnapshotHook(std::function<void()> hook);
     /// Starts capture and polls completion without blocking other sessions.
     [[nodiscard]] bool PreparePromptSnapshot();
     [[nodiscard]] bool SnapshotPending() const;
@@ -919,9 +1284,12 @@ public:
   [[nodiscard]] std::size_t capacity() const noexcept;
   [[nodiscard]] TextExecutionPlan SelectDecodePlan(
       std::size_t ready_requests) const;
+  /// `remaining` holds what is left of each request where `max_tokens` cuts
+  /// the step shorter; empty means that every budget is all that is left.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<Request*> requests, std::span<const std::size_t> max_tokens,
-      const TextExecutionPlan& plan);
+      const TextExecutionPlan& plan,
+      std::span<const std::size_t> remaining = {});
   [[nodiscard]] bool TryPrefillCold(std::span<Request*> requests);
   std::vector<std::exception_ptr> AdvanceBatch(std::span<Request*> requests,
                                                const TextExecutionPlan& plan);
@@ -934,6 +1302,12 @@ public:
       bool stop_at_eos = true);
   [[nodiscard]] Request Acquire(std::vector<TextRunnerToken> prompt,
                                 const CancellationCheck& is_cancelled = {});
+  /// Copies the live state that ends with `frontier`, as the next turn of its
+  /// conversation has to before it reads on. For the time between two turns.
+  /// False when that state is no longer live or the copy was refused.
+  bool SaveFrontier(std::vector<TextRunnerToken> frontier);
+  /// Lets the runner get ready for the next turn (TextModelRunner).
+  void PrepareNextTurn(const std::function<bool()>& stop);
   /// Longest RAM-retained prefix of prompt that Acquire could reuse, without
   /// leasing a state. An upper bound: Acquire may still prefer a shorter one.
   [[nodiscard]] std::size_t CachedPrefixTokens(
@@ -956,6 +1330,12 @@ private:
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
     std::optional<sampling::JsonConstraint::ToolFormat>* tool_format = nullptr);
+
+/// How the reply to `request` marks thought and answer. `initial` is where the
+/// prompt leaves off.
+[[nodiscard]] ReplySpans ReplySpansFor(
+    const TextModelRunner& runner, const ChatRequest& request,
+    TextGenerationBackend::InitialOutputState initial);
 
 /// LLAMA: render a llama chat prompt by concatenating message content
 /// and framing_suffix (which carries structured-output instructions, as the

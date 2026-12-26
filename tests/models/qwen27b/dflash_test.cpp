@@ -300,6 +300,10 @@ void TestConcurrentBlocks(
       QwenDFlashGpuExecutor::EstimateMemoryUsage(*draft_model, 128);
   const auto batch_memory =
       QwenDFlashGpuExecutor::EstimateMemoryUsage(*draft_model, 128, 8);
+  // The estimate holds room for the tail rows of a trimmed draft head, which
+  // these executors do not have.
+  const std::size_t tail = std::size_t{config.block_size} *
+                           draft_model->GetConfig().vocab_size * sizeof(float);
   for (std::size_t index = 0; index < executors.size(); ++index) {
     executors[index] = QwenDFlashGpuExecutor::Create(draft_model, 128, &error);
     Expect(executors[index] != nullptr, error);
@@ -312,7 +316,7 @@ void TestConcurrentBlocks(
                 << serial_memory.temporary_scratch_bytes << "\n";
     }
     Expect(memory.request_state_bytes == serial_memory.request_state_bytes &&
-               memory.temporary_scratch_bytes ==
+               memory.temporary_scratch_bytes + tail ==
                    serial_memory.temporary_scratch_bytes,
            "draft memory estimate matches allocated state and scalar scratch"
            " (state " +
@@ -369,7 +373,7 @@ void TestConcurrentBlocks(
              "every context normalization and K/V projection was checked");
       Expect(context_payload(*executors[index]) == context_payloads[index],
              "shared context preserves each complete private KV cache");
-      Expect(executors[index]->GetMemoryUsage().TotalBytes() ==
+      Expect(executors[index]->GetMemoryUsage().TotalBytes() + tail ==
                  serial_memory.TotalBytes(),
              "shared context reuses existing scalar scratch");
     }
@@ -425,13 +429,13 @@ void TestConcurrentBlocks(
       const auto memory = requests.front().executor->GetMemoryUsage();
       Expect(
           memory.request_state_bytes == serial_memory.request_state_bytes &&
-              memory.temporary_scratch_bytes >
+              memory.temporary_scratch_bytes + tail >
                   serial_memory.temporary_scratch_bytes &&
               memory.temporary_scratch_bytes <=
                   batch_memory.temporary_scratch_bytes,
           "concurrent draft workspace is counted within its admission bound");
       if (full_block && width == 8)
-        Expect(memory.TotalBytes() == batch_memory.TotalBytes(),
+        Expect(memory.TotalBytes() + tail == batch_memory.TotalBytes(),
                "full concurrent draft memory matches its admission estimate");
       for (std::size_t row = 0; row < width; ++row) {
         const auto index = order[row];
@@ -935,6 +939,67 @@ int main(int argc, const char* const* argv) {
         restored->Propose(continued_prompt, continued_prompt.size(), 4);
     Expect(restarted.tokens == uninterrupted.tokens,
            "DFlash persistent restore preserves exact draft proposals");
+
+    // A copied round hands over its rows in one append. A cancelled request
+    // drops them like those of a drafted round and drafts as if they had never
+    // come.
+    auto copied = superroc::hip::QwenDFlashGpuDraftBackend::Create(
+        dflash_model, config, &error);
+    Expect(copied != nullptr, error);
+    copied->RestorePersistentSnapshot(payload);
+    const std::vector<superroc::tokenization::TokenId> copied_tokens{4, 5};
+    std::vector<float> copied_features(pending_features);
+    copied_features.insert(copied_features.end(), pending_features.rbegin(),
+                           pending_features.rend());
+    Expect(copied->AppendTargetContext({.prompt_tokens = copied_tokens,
+                                        .prompt_hidden_states = copied_features,
+                                        .hidden_size = feature_width,
+                                        .first_token = 6,
+                                        .verified_rows = true},
+                                       4),
+           "append the rows of a copied round");
+    Expect(copied->TargetContextPosition() == 6,
+           "the rows of a copied round count as history");
+    copied->DiscardPendingTargetContext(4);
+    Expect(
+        copied->Propose(continued_prompt, continued_prompt.size(), 4).tokens ==
+            uninterrupted.tokens,
+        "a cancelled copied round leaves the draft where it was");
+
+    // A round of its own drafts, and in the same pass a token that a grammar
+    // fixed after them: a cancelled request drops the rows of both.
+    const auto one_round = [&](bool fixed_token) {
+      auto drafter = superroc::hip::QwenDFlashGpuDraftBackend::Create(
+          dflash_model, config, &error);
+      Expect(drafter != nullptr, error);
+      drafter->RestorePersistentSnapshot(payload);
+      const auto drafts =
+          drafter->Propose(continued_prompt, continued_prompt.size(), 4).tokens;
+      Expect(!drafts.empty(), "the round has a draft to accept");
+      drafter->UpdateTargetHidden(pending_features);
+      drafter->UpdateTargetHidden(pending_features);
+      drafter->AcceptFeedback(std::span(drafts).first(1), 7);
+      if (fixed_token) {
+        const std::vector<superroc::tokenization::TokenId> fixed{7};
+        Expect(drafter->AppendTargetContext(
+                   {.prompt_tokens = fixed,
+                    .prompt_hidden_states = pending_features,
+                    .hidden_size = feature_width,
+                    .first_token = 8,
+                    .verified_rows = true,
+                    .same_pass = true},
+                   6),
+               "append the row of a fixed token");
+        Expect(drafter->TargetContextPosition() == 7,
+               "the row of a fixed token counts as history");
+      }
+      drafter->DiscardPendingTargetContext(4);
+      return drafter->Propose(continued_prompt, continued_prompt.size(), 4)
+          .tokens;
+    };
+    Expect(
+        one_round(true) == one_round(false),
+        "a cancelled round leaves the draft where it was, fixed text or not");
     backend->AcceptFeedback(
         {}, uninterrupted.tokens.empty() ? 0 : uninterrupted.tokens.front());
     restored->AcceptFeedback(

@@ -32,6 +32,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
@@ -68,8 +72,9 @@ void Compare(const char* label, const std::vector<float>& got,
       ++non_finite;
       continue;
     }
-    max_abs = std::fmax(max_abs, std::fabs(static_cast<double>(got[i]) -
-                                           static_cast<double>(want[i])));
+    max_abs =
+        std::fmax(max_abs, OrInf(std::fabs(static_cast<double>(got[i]) -
+                                           static_cast<double>(want[i]))));
     magnitude = std::fmax(magnitude, std::fabs(static_cast<double>(want[i])));
   }
   const double rel = (magnitude > 0.0) ? (max_abs / magnitude) : max_abs;

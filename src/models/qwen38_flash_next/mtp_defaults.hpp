@@ -45,9 +45,89 @@ inline bool MtpFlagEnabled(const char* env) {
   return env && env[0] == '1' && env[1] == '\0';
 }
 
+/// Whether greedy requests with a presence, frequency or repeat penalty may
+/// draft over the small head like other greedy requests: yes, unless
+/// LFN_MTP_SUBSET_PENALTIES is 0.
+inline bool MtpSmallHeadWithPenalties(const char* env) {
+  return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+/// SUPERROC_FN_BATCH_CONTEXT: requests whose longest context, in tokens, is at
+/// this limit or past it plan each round's drafts from measured costs instead
+/// of the shared plan below, and keep the usual draft gate. Without a whole
+/// number in `env` plan "2" has no limit; every other plan, and none, keeps the
+/// 4,096 tokens it always had.
+inline std::uint32_t MtpSharedDraftContext(const char* env,
+                                           std::string_view plan) {
+  constexpr std::uint32_t kNoLimit = 0xffffffffU;
+  if (env == nullptr || *env == '\0' ||
+      std::string_view(env).find_first_not_of("0123456789") !=
+          std::string_view::npos)
+    return plan == "2" ? kNoLimit : 4096;
+  const auto value = std::strtoull(env, nullptr, 10);
+  return static_cast<std::uint32_t>(
+      std::min<unsigned long long>(value, kNoLimit));
+}
+
+/// The shared draft plan: SUPERROC_FN_BATCH_ONE when set, else "2" where a
+/// check pass reads each expert once for all requests, and none elsewhere.
+inline std::string_view MtpSharedDraftPlan(const char* env, bool reads_once) {
+  return env != nullptr ? env : reads_once ? "2" : "";
+}
+
+/// Whether requests with random sampling and no seed follow the common draft
+/// lengths: SUPERROC_FN_BATCH_SAMPLED when set, else with plan "2" alone.
+inline bool MtpPlansSampled(const char* env, std::string_view plan) {
+  return env != nullptr ? MtpFlagEnabled(env) : plan == "2";
+}
+
+/// Whether a request lets the batch choose its draft length. The length decides
+/// how many random draws a sampled request takes, and a seeded reply must not
+/// depend on the requests beside it.
+inline bool MtpJoinsSharedPlan(bool random, std::int64_t seed,
+                               bool plans_sampled) {
+  return !random || (seed < 0 && plans_sampled);
+}
+
+/// Whether a request's own steps take text its grammar fixes into the draft. A
+/// step shared with other requests does not, and a round with such text takes
+/// other random draws. So a seeded reply goes without it on a model that is
+/// open for several requests, alone as well as beside another one.
+inline bool MtpDraftsGrammar(bool random, std::int64_t seed,
+                             std::uint32_t concurrency) {
+  return !random || seed < 0 || concurrency < 2;
+}
+
+/// Drafts per request when requests share a check pass. Plan "1": one each
+/// from four requests up. Plan "2": what fits the eight-row tiles of the expert
+/// kernels, one tile for two requests and two tiles for more, and at least one
+/// each. 0 leaves the choice to the measured costs. A draft the head doubts
+/// still ends its chain early, and none is longer than `limit`, the model's
+/// draft-token setting.
+inline std::uint32_t MtpSharedDrafts(std::string_view plan,
+                                     std::size_t requests,
+                                     std::uint32_t limit) {
+  if (plan == "1")
+    return requests >= 4 ? std::min<std::uint32_t>(1, limit) : 0;
+  if (plan != "2" || requests < 2)
+    return 0;
+  const std::size_t rows = requests == 2 ? 8 : 16;
+  const auto filled = static_cast<std::uint32_t>(rows / requests) - 1;
+  return std::min(std::max<std::uint32_t>(1, filled), limit);
+}
+
 inline bool MtpSingleGreedy(bool enabled, bool greedy,
                             std::uint32_t occupancy) {
   return enabled && greedy && occupancy == 1;
+}
+
+// The rule that prices drafts with measured round times serves a request that
+// decodes alone. The lengths it picks depend on the clock, and a sampled reply
+// depends on them through its draws: a request with a seed keeps the lengths
+// that repeat.
+constexpr bool MtpPricedByClock(bool sampled, std::int64_t seed,
+                                std::uint32_t occupancy) {
+  return occupancy == 1 && (!sampled || seed < 0);
 }
 
 inline bool MtpAdaptiveEnabled(const char* value) {

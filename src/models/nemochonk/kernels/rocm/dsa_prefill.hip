@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include <cstdlib>
 #include "src/models/nemochonk/kernels/rocm/dsa_compact.hpp"
 #include "src/models/nemochonk/kernels/rocm/dsa_prefill.hpp"
@@ -27,7 +28,7 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f WmmaF16(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 /// The fragment's 16 halves = two 8-half LDS chunks; the chunk positions
@@ -965,6 +966,41 @@ bool DsaPrefillIndexerTopk(const float* scores, std::int32_t* index_out,
         scores, index_out, count_out, tokens, start_pos, context);
   }
   return Launched(hipGetLastError());
+}
+
+bool DsaPrefillIndexerSelect(const float* q_index, const float* weights,
+                             const __half* key_cache, float* work,
+                             std::size_t room, std::int32_t* index_out,
+                             std::int32_t* count_out, std::uint32_t tokens,
+                             std::uint32_t start_pos, std::uint32_t context,
+                             hipStream_t stream, bool topk_only) {
+  if (context == 0 || room / context < kIdxBlockTokens) {
+    return false;
+  }
+  const auto fit =
+      static_cast<std::uint32_t>(std::min<std::size_t>(room / context, tokens) /
+                                 kIdxBlockTokens * kIdxBlockTokens);
+  const std::uint32_t rows = fit == 0 ? tokens : fit;
+  for (std::uint32_t at = 0; at < tokens;) {
+    const std::uint32_t n = std::min(rows, tokens - at);
+    const std::uint32_t start = start_pos + at;
+    // Keys after the block's last row are never read. The top-k step wants
+    // more keys than it keeps.
+    const std::uint32_t seen =
+        std::min(context, std::max(start + n, kDsaTopK + 1));
+    if (!DsaPrefillIndexerScores(
+            q_index + static_cast<std::size_t>(at) * kDsaIndexerHeads *
+                          kDsaIndexerDim,
+            weights + static_cast<std::size_t>(at) * kDsaIndexerHeads,
+            key_cache, work, n, start, seen, stream, topk_only) ||
+        !DsaPrefillIndexerTopk(
+            work, index_out + static_cast<std::size_t>(at) * kDsaTopK,
+            count_out + at, n, start, seen, stream)) {
+      return false;
+    }
+    at += n;
+  }
+  return true;
 }
 
 bool DsaPrefillAttentionSparse(

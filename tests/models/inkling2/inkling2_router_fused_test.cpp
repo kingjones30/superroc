@@ -24,6 +24,9 @@
 #include "src/models/inkling2/hip/inkling2_kernels.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -173,7 +176,7 @@ void CheckCase(const char* name, const std::vector<float>& x,
       const double rel =
           abs / std::max(std::fabs(static_cast<double>(w_ref[u])), 1.0e-12);
       max_abs = std::max(max_abs, abs);
-      max_rel = std::max(max_rel, rel);
+      max_rel = std::max(max_rel, OrInf(rel));
       if (w_ref[u] != w_fused[u]) {
         ++bit_bad;
       }
@@ -441,8 +444,8 @@ int main() {
             abs /
             std::max(std::fabs(static_cast<double>(call.w_ref[u])), 1.0e-12);
         max_abs = std::max(max_abs, abs);
-        max_rel = std::max(max_rel, rel);
-        per_rel[tag] = std::max(per_rel[tag], rel);
+        max_rel = std::max(max_rel, OrInf(rel));
+        per_rel[tag] = std::max(per_rel[tag], OrInf(rel));
         if (call.w_ref[u] != call.w_fused[u]) {
           ++bit_bad;
         }

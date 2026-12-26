@@ -13,6 +13,9 @@
 //  * Cost. 10,000 launches of each form on one row, timed with HIP events,
 //    printed as microseconds per block tail (attention tail and feed-forward
 //    tail, unfused against fused).
+//  * Prompt chunks. 1 to 2,048 rows through the two rows launches and
+//    through the nine launches they replace in the prompt pass, compared bit
+//    for bit, with the time of both at 2,048 rows.
 //
 // Exit 0 = all checks passed, 1 = a check failed, 77 = no GPU.
 
@@ -33,6 +36,8 @@
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/gemma4/hip/gemma4_ops.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "tests/testing/guarded_alloc.hpp"
+#include "tests/testing/step_set.hpp"
 
 namespace {
 
@@ -67,17 +72,15 @@ bool HipOk(hipError_t e, const char* what) {
 template<typename T>
 class DeviceBuffer {
 public:
-  explicit DeviceBuffer(std::size_t count) : count_(count) {
-    if (hipMalloc(&ptr_, std::max<std::size_t>(count, 1) * sizeof(T)) !=
-        hipSuccess) {
-      ptr_ = nullptr;
+  explicit DeviceBuffer(std::size_t count)
+      : ptr_(superroc::test::GuardedAlloc(std::max<std::size_t>(count, 1) *
+                                          sizeof(T))),
+        count_(count) {
+    if (ptr_ == nullptr) {
+      Check(false, "device buffer");
     }
   }
-  ~DeviceBuffer() {
-    if (ptr_ != nullptr) {
-      (void)hipFree(ptr_);
-    }
-  }
+  ~DeviceBuffer() { Free(); }
   DeviceBuffer(const DeviceBuffer&) = delete;
   DeviceBuffer& operator=(const DeviceBuffer&) = delete;
   DeviceBuffer(DeviceBuffer&& other) noexcept
@@ -87,9 +90,7 @@ public:
   }
   DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
     if (this != &other) {
-      if (ptr_ != nullptr) {
-        (void)hipFree(ptr_);
-      }
+      Free();
       ptr_ = other.ptr_;
       count_ = other.count_;
       other.ptr_ = nullptr;
@@ -112,6 +113,13 @@ public:
   }
 
 private:
+  void Free() {
+    if (ptr_ != nullptr && !superroc::test::GuardedFree(ptr_)) {
+      Check(false, "a kernel wrote outside a buffer of " +
+                       std::to_string(count_ * sizeof(T)) + " bytes");
+    }
+  }
+
   void* ptr_{nullptr};
   std::size_t count_{0};
 };
@@ -497,6 +505,137 @@ void TestCost() {
               kTimedLaunches, kDim);
 }
 
+/// The areas around a test buffer must notice one changed byte on either side.
+void TestGuards() {
+  for (const bool behind : {false, true}) {
+    auto* const p =
+        static_cast<std::uint8_t*>(superroc::test::GuardedAlloc(100));
+    Check(p != nullptr && hipMemset(p, 1, 100) == hipSuccess, "guard buffer");
+    if (p == nullptr) {
+      return;
+    }
+    Check(hipMemset(behind ? p + 100 : p - 1, 1, 1) == hipSuccess,
+          "guard write");
+    Check(!superroc::test::GuardedFree(p),
+          behind ? "a write behind the buffer is found"
+                 : "a write in front of the buffer is found");
+  }
+}
+
+/// The tails of a whole prompt chunk: two launches against the launches they
+/// replace, bit for bit, and what both take.
+void TestPromptTails(std::uint32_t rows, bool timed) {
+  const std::size_t n = static_cast<std::size_t>(rows) * kDim;
+  const Row weights = MakeRow(500 + rows, false);
+  std::vector<float> o(n);
+  std::vector<float> x(n);
+  std::vector<float> moe(n);
+  std::vector<float> dense(n);
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    // 64 different rows in turn, each at its own scale.
+    const Row row = MakeRow(700 + r % 64, false);
+    const float s = 1.0F + 0.001F * static_cast<float>(r);
+    for (std::size_t i = 0; i < kDim; ++i) {
+      const std::size_t at = static_cast<std::size_t>(r) * kDim + i;
+      o[at] = row.o[i] * s;
+      x[at] = row.x[i];
+      moe[at] = row.o[kDim - 1 - i] * 0.25F;
+      dense[at] = row.x[kDim - 1 - i] * s;
+    }
+  }
+  Buffers w;
+  DeviceBuffer<float> d_o(n);
+  DeviceBuffer<float> d_x(n);
+  DeviceBuffer<float> d_moe(n);
+  DeviceBuffer<float> d_dense(n);
+  if (!w.valid() || !UploadRow(weights, w) || !d_o.Upload(o) ||
+      !d_x.Upload(x) || !d_moe.Upload(moe) || !d_dense.Upload(dense)) {
+    Check(false, "prompt tail buffers");
+    return;
+  }
+  struct Out {
+    explicit Out(std::size_t count)
+        : attn(count),
+          m(count),
+          router(count),
+          moe_in(count),
+          x(count),
+          t1(count),
+          t2(count),
+          t3(count) {}
+    DeviceBuffer<float> attn, m, router, moe_in, x, t1, t2, t3;
+  };
+  Out ref(n);
+  Out got(n);
+  const float router_s = 1.0F / std::sqrt(static_cast<float>(kDim));
+  const auto separate = [&] {
+    hipops::LaunchBatchedRMSNorm(d_o.get(), w.w_post_attn.get(), ref.t1.get(),
+                                 nullptr, rows, kDim, kEps, nullptr);
+    hipops::LaunchBatchedResidualAdd(ref.t1.get(), d_x.get(), ref.attn.get(),
+                                     rows, kDim, nullptr);
+    hipops::LaunchBatchedRMSNorm(ref.attn.get(), w.w_ffn_norm.get(),
+                                 ref.m.get(), nullptr, rows, kDim, kEps,
+                                 nullptr);
+    (void)gpu::Gemma4RouterInput(ref.attn.get(), w.w_router.get(), router_s,
+                                 kEps, kDim, rows, ref.router.get(), nullptr);
+    hipops::LaunchBatchedRMSNorm(ref.attn.get(), w.w_pre_ffw2.get(),
+                                 ref.moe_in.get(), nullptr, rows, kDim, kEps,
+                                 nullptr);
+    hipops::LaunchBatchedRMSNorm(d_moe.get(), w.w_post_ffw2.get(), ref.t1.get(),
+                                 nullptr, rows, kDim, kEps, nullptr);
+    hipops::LaunchBatchedResidualAdd(d_dense.get(), ref.t1.get(), ref.t2.get(),
+                                     rows, kDim, nullptr);
+    hipops::LaunchBatchedRMSNorm(ref.t2.get(), w.w_post_ffw.get(), ref.t3.get(),
+                                 nullptr, rows, kDim, kEps, nullptr);
+    (void)gpu::Gemma4AddScale(ref.t3.get(), ref.attn.get(), w.layer_scale.get(),
+                              n, ref.x.get(), nullptr);
+  };
+  const auto fused = [&] {
+    (void)gpu::Gemma4AttnTailRows(d_o.get(), d_x.get(), w.w_post_attn.get(),
+                                  w.w_ffn_norm.get(), w.w_router.get(),
+                                  router_s, w.w_pre_ffw2.get(), kEps, kDim,
+                                  rows, nullptr, got.attn.get(), got.m.get(),
+                                  got.router.get(), got.moe_in.get(), nullptr);
+    (void)gpu::Gemma4FfnTailRows(d_moe.get(), d_dense.get(), got.attn.get(),
+                                 w.w_post_ffw2.get(), w.w_post_ffw.get(),
+                                 w.layer_scale.get(), kEps, kDim, rows, nullptr,
+                                 nullptr, nullptr, got.x.get(), nullptr);
+  };
+  separate();
+  fused();
+  if (!HipOk(hipDeviceSynchronize(), "prompt tails")) {
+    return;
+  }
+  const std::string tag = "prompt tails rows=" + std::to_string(rows) + " ";
+  std::vector<float> a;
+  std::vector<float> b;
+  const auto same = [&](DeviceBuffer<float>& r, DeviceBuffer<float>& g,
+                        const char* what) {
+    if (!r.Download(a) || !g.Download(b)) {
+      Check(false, tag + what + " download");
+      return;
+    }
+    const auto live = std::count_if(a.begin(), a.end(), [](float v) {
+      return std::isfinite(v) && v != 0.0F;
+    });
+    Check(static_cast<std::size_t>(live) * 10 > n * 9,
+          tag + what + " has finite, nonzero values");
+    CheckSameBits(tag + what, a, b);
+  };
+  same(ref.attn, got.attn, "after attention");
+  same(ref.m, got.m, "dense input");
+  same(ref.router, got.router, "router input");
+  same(ref.moe_in, got.moe_in, "expert input");
+  same(ref.x, got.x, "layer output");
+  if (timed) {
+    const double us9 = TimeUs(separate, 200);
+    const double us2 = TimeUs(fused, 200);
+    std::printf(
+        "prompt tails of %u rows: %.1f us in nine launches, %.1f us in two\n",
+        rows, us9, us2);
+  }
+}
+
 /// Grouped q/k/v verify against three separate verify_m_xq launches.
 /// Activations are random floats; both sides quantise them to Q8_1 with the
 /// same per-32 recipe, then the grouped launch's y is compared byte for byte.
@@ -688,15 +827,23 @@ void TestArgumentChecks() {
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
     std::printf("SKIP no HIP device\n");
     return 77;
   }
   TestArgumentChecks();
+  TestGuards();
   TestBitIdentity();
   TestQkvGroup();
   TestCost();
+  TestPromptTails(1, false);
+  TestPromptTails(17, false);
+  TestPromptTails(1000, false);
+  TestPromptTails(2048, true);
   std::printf("RESULT %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }

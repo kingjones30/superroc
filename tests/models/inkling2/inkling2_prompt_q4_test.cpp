@@ -26,6 +26,9 @@
 #include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -178,8 +181,8 @@ void DumpSlot(superroc::hip::QwenGpuExecutor* executor,
     const float* b = dump_d.data() + static_cast<std::size_t>(s) * dim;
     double norm_b = 0.0;
     const double rel_l2 = RelL2(a, b, count, &norm_b);
-    if (rel_l2 > max_rel) {
-      max_rel = rel_l2;
+    if (OrInf(rel_l2) > max_rel) {
+      max_rel = OrInf(rel_l2);
       max_stage = s;
     }
     std::cout << "  stage " << s << " " << kStageNames[s] << " count=" << count

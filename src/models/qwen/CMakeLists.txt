@@ -44,17 +44,20 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/glimmer/vision/device_input.hip  # GLIMMER vision
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/glimmer/hip/glimmer_decode.hip  # GLIMMER
+    ${PROJECT_SOURCE_DIR}/src/models/glimmer/hip/glimmer_split_head.hip  # GLIMMER
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_kernels.hip  # LFM2
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_decode.hip  # LFM2
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_prefill.hip  # LFM2
     ${PROJECT_SOURCE_DIR}/src/models/flint/hip/flint_decode.hip
     ${PROJECT_SOURCE_DIR}/src/models/flint/hip/flint_attention.hip
+    ${PROJECT_SOURCE_DIR}/src/models/flint/hip/flint_matrix_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/flint/hip/flint_prefill.hip
     ${PROJECT_SOURCE_DIR}/src/models/llama/hip/llama_rope.hip
     ${PROJECT_SOURCE_DIR}/src/models/llama/hip/llama_decode.hip
     ${PROJECT_SOURCE_DIR}/src/models/llama/hip/llama_prefill.hip
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_prefill_attention.hip  # LFM2
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_prefill_attention_wmma.hip  # LFM2
+    ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_prompt_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_attention.hip  # LFM2
     ${PROJECT_SOURCE_DIR}/src/models/glimmer/hip/glimmer_prefill.hip  # GLIMMER
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/batched_ssm.hip
@@ -63,10 +66,12 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_fp16.hip
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/q8_lane_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_int4.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_wave64.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/small_batch_wave64.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/small_batch_quant16_wave64.hip
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/next_rows.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_norm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_residual.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_rope.hip
@@ -80,11 +85,13 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/rope.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/sample.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/norm.hip
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/step_fuse.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/gemv.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/gemv_quant.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/fused.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/qkv.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm.hip
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/recurrent_rows.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm_decode_recurrence.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm_recurrence.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm_row_split.hip
@@ -95,9 +102,12 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_decode_graph.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_tile.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_wmma.hip
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_prompt_rows.hip
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/attention_prompt_rows_cache.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/hipblas_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/hipblaslt_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/dflash_kernels.hip
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/dflash_matrix_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/arena.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/batched_decode.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/decode.cpp
@@ -105,6 +115,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/executor.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/fp4_warmup.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/model_loader.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/two_stage_head.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/prefill.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/prefill_chunk.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/ssm_replay.cpp
@@ -146,6 +157,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_wmma.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp4_f16_prefill.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_moe_group.hip
+    ${PROJECT_SOURCE_DIR}/src/core/hip/prompt_router.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_route.hip  # KAT:
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_ffn.hip  # KAT:
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_prefill.hip  # KAT:
@@ -154,6 +166,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemv_q8.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_moe_group.hip
+    ${PROJECT_SOURCE_DIR}/src/core/hip/prompt_router.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_route.hip  # KAT:
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_ffn.hip  # KAT:
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_prefill.hip  # KAT:

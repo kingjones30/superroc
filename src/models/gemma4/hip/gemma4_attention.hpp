@@ -56,12 +56,13 @@ Gemma4Status Gemma4AttnSlidingDecode(const float* q, const Gemma4RingView& ring,
 
 /// n_rows query rows at positions pos0 .. (3.4). The chunk's K/V rows are
 /// already in the ring (written before the queries run). q, out
-/// [n][q_heads][256].
+/// [n][q_heads][256]. `lean`: queries, keys and weights are rounded to one half
+/// each instead of a pair, for about half the products.
 Gemma4Status Gemma4AttnSlidingPrefill(const float* q,
                                       const Gemma4RingView& ring,
                                       std::uint32_t pos0, std::uint32_t n_rows,
                                       std::uint32_t q_heads, float* out,
-                                      hipStream_t stream);
+                                      hipStream_t stream, bool lean = false);
 
 /// One query row at position `pos` over plane rows 0 .. pos (3.5). For each
 /// key t: k = rope_t(f32(vhat_t) * k_norm) with `rope` (running-product
@@ -110,21 +111,22 @@ std::size_t Gemma4AttnFullPrefillScratchBytes(std::uint32_t n_keys,
 
 /// n_rows query rows at positions pos0 .., causal (3.5). Runs on the matrix
 /// units; q_heads must be 8 per KV head. With 16-byte-aligned `scratch` of
-/// `scratch_bytes` bytes for pos0 + n_rows keys and 1 <= rot_pairs <= 256,
-/// the pass forms the rotated part of K once into the scratch first and reads
-/// the score operands directly from memory; otherwise it forms K during the
-/// pass, and the rows are the same either way.
+/// `scratch_bytes` bytes for pos0 + n_rows keys and 49 .. 64 rotating pairs
+/// (both model sizes have 64), the pass forms the rotated part of K once into
+/// the scratch first and reads each cache row once per four prompt rows;
+/// otherwise it forms K where it reads it. The output has the same bits either
+/// way. `lean` as in Gemma4AttnSlidingPrefill.
 Gemma4Status Gemma4AttnFullPrefill(
     const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
     const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,
     std::uint32_t q_heads, float* out, void* scratch, std::size_t scratch_bytes,
-    std::uint32_t rot_pairs, hipStream_t stream);
+    std::uint32_t rot_pairs, hipStream_t stream, bool lean = false);
 
 /// Same pass without pre-formed K (forms K on read).
 Gemma4Status Gemma4AttnFullPrefill(
     const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
     const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,
-    std::uint32_t q_heads, float* out, hipStream_t stream);
+    std::uint32_t q_heads, float* out, hipStream_t stream, bool lean = false);
 
 }  // namespace superroc::models::gemma4::gpu
 

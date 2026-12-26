@@ -38,13 +38,38 @@ public:
   // Native reasoning can consume any nonempty token without '<' while neither
   // reasoning terminator has a pending prefix. Other lexemes must opt out.
   virtual bool PlainReasoning(std::string_view) const { return false; }
+  // The bytes are a thought's, up to one of its ends.
+  virtual bool IsReasoning() const { return false; }
+  // Optional whitespace between JSON tokens.
+  virtual bool Layout() const { return false; }
+  // Text up to a delimiter, as native tool parameters have it.
+  virtual bool Raw() const { return false; }
+  // In front of a value that may begin on the line of its tag: the line break
+  // the template puts there. Empty elsewhere.
+  virtual std::string_view LikelyStart(std::string_view) const { return {}; }
+  // The rest of the delimiter that ends this value, once `state` holds enough
+  // of it that the value may be over. Empty elsewhere. The bytes read so far
+  // may still belong to the value.
+  virtual std::string_view LikelyEnd(std::string_view) const { return {}; }
   virtual bool AcceptValue(const json::Value& value) const {
     return Check(value.dump()).complete;
   }
   static std::shared_ptr<const JsonSchemaLexeme> String(
       const json::Value& schema);
+  /// How a raw text stands between its tags.
+  enum class RawPlace {
+    /// Up to its delimiter; every byte is text.
+    kPlain,
+    /// Behind a tag and its line break. A line break in front of the closing
+    /// tag belongs to the tags as well.
+    kOwnLines,
+    /// On the line of its opening tag: it does not begin with a line break.
+    kSameLine,
+  };
+  /// Text that holds none of `delimiters`.
   static std::shared_ptr<const JsonSchemaLexeme> RawString(
-      const json::Value& schema, std::string delimiter);
+      const json::Value& schema, std::vector<std::string> delimiters,
+      RawPlace place = RawPlace::kPlain);
   static std::shared_ptr<const JsonSchemaLexeme> Number(
       const json::Value& schema, bool integer);
   static std::shared_ptr<const JsonSchemaLexeme> Whitespace();

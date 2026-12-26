@@ -165,8 +165,10 @@ bool DFlashBridge::Append(std::span<const float> features,
                           std::uint32_t position, std::uint32_t rows,
                           std::string* error) {
   try {
-    // InjectDeviceRows checks committed position, bounds and feature width.
-    if (executor_->InjectDeviceRows(features, position, rows))
+    // Checks committed position and feature width; projected before the next
+    // proposal.
+    if (position >= origin_ &&
+        executor_->StageDeviceRows(features, position - origin_, rows))
       return true;
     return Fail(error, "DFlash target rows are out of sync or the wrong size");
   } catch (const std::exception& ex) {
@@ -187,8 +189,13 @@ bool DFlashBridge::AppendBatch(std::span<const BatchAppendRow> rows,
               std::size_t{row.rows} *
                   row.bridge->executor_->GetTargetFeaturesSize())
         return Fail(error, "DFlash append batch has an invalid feature span");
-      requests[i] = {
-          row.bridge->executor_.get(), row.features, row.position, {}};
+      if (row.position < row.bridge->origin_ ||
+          !row.bridge->executor_->FlushStagedRows())
+        return Fail(error, "DFlash staged rows are out of sync");
+      requests[i] = {row.bridge->executor_.get(),
+                     row.features,
+                     row.position - row.bridge->origin_,
+                     {}};
     }
     hip::QwenDFlashGpuExecutor::InjectDeviceRowsBatch(
         std::span(requests).first(rows.size()));
@@ -207,9 +214,11 @@ bool DFlashBridge::Propose(std::int32_t anchor, std::uint32_t position,
   if (!drafts)
     return Fail(error, "DFlash proposal needs an output vector");
   drafts->clear();
-  if (anchor < 0 || position != executor_->GetInjectedContextLength())
-    return Fail(error, "DFlash anchor or committed position is invalid");
   try {
+    if (!executor_->FlushStagedRows())
+      return Fail(error, "DFlash staged rows are out of sync");
+    if (anchor < 0 || position != Committed())
+      return Fail(error, "DFlash anchor or committed position is invalid");
     // ForwardBlock caps the requested width at both block_size - 1 and
     // remaining context - 1. Its return vector already excludes the anchor.
     if (const char* cap = core::GetEnv("SUPERROC_FN_DFLASH_DEPTH")) {
@@ -225,7 +234,7 @@ bool DFlashBridge::Propose(std::int32_t anchor, std::uint32_t position,
     executor_->SetGreedyPathShare(path_share);
     executor_->SetBias84(seen, bias);
     auto ids = executor_->ForwardBlock(
-        static_cast<std::uint32_t>(anchor), position, limit, 0.F, {},
+        static_cast<std::uint32_t>(anchor), position - origin_, limit, 0.F, {},
         (price || path_share) ? &confidence : nullptr);
     if (path_share && confidence.size() == ids.size()) {
       const auto keep = mode75 && state ? state->Select(confidence, mode75)
@@ -284,7 +293,8 @@ bool DFlashBridge::ProposeBatch(std::span<const BatchRow> rows,
       if (!row.bridge || row.bridge->weights_ != model || !row.drafts ||
           !row.limit || row.anchor < 0 ||
           static_cast<std::uint32_t>(row.anchor) >= vocab ||
-          row.position != row.bridge->executor_->GetInjectedContextLength())
+          !row.bridge->executor_->FlushStagedRows() ||
+          row.position != row.bridge->Committed())
         return Fail(error, "DFlash batch row has an invalid model or position");
       for (std::size_t j = 0; j < i; ++j) {
         if (row.bridge == rows[j].bridge || row.drafts == rows[j].drafts)
@@ -293,7 +303,7 @@ bool DFlashBridge::ProposeBatch(std::span<const BatchRow> rows,
       auto& request = requests[i];
       request.executor = row.bridge->executor_.get();
       request.anchor = static_cast<std::uint32_t>(row.anchor);
-      request.position = row.position;
+      request.position = row.position - row.bridge->origin_;
       request.draft_count = std::min(row.limit, limit);
       request.compact_greedy = true;
       request.path_shares = row.path_share ? &confidence[i] : nullptr;
@@ -307,7 +317,7 @@ bool DFlashBridge::ProposeBatch(std::span<const BatchRow> rows,
       return Fail(error, "DFlash batch returned a different number of rows");
     for (std::size_t i = 0; i < rows.size(); ++i) {
       const auto& proposal = proposals[i];
-      if (proposal.start_pos != rows[i].position ||
+      if (proposal.start_pos != rows[i].position - rows[i].bridge->origin_ ||
           proposal.tokens.size() > requests[i].draft_count ||
           (rows[i].path_share &&
            confidence[i].size() != proposal.tokens.size()) ||
@@ -344,6 +354,16 @@ void DFlashBridge::ConfigureDraftVocab(
 
 void DFlashBridge::Reset() noexcept {
   executor_->Reset();
+  origin_ = 0;
+}
+
+void DFlashBridge::StartAt(std::uint32_t position) noexcept {
+  executor_->Reset();
+  origin_ = position;
+}
+
+std::uint32_t DFlashBridge::Committed() const noexcept {
+  return origin_ + executor_->GetInjectedContextLength();
 }
 
 }  // namespace superroc::models::qwen38_flash_next

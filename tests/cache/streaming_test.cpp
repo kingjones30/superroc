@@ -4,6 +4,8 @@
 #include <array>
 #include <barrier>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -729,6 +731,39 @@ void BusyModelYieldIsBounded() {
   assert(ledger.Snapshot().persistence_pinned_bytes == 0);
   assert(disk.Open({1}));
 }
+// A pool without a free stream is no reason to delete stored checkpoints: the
+// save waits for one, and fails alone when none comes.
+void NoFreeStreamNeverReclaims(bool one_comes) {
+  Directory dir;
+  ResourceLedger ledger{{1 << 22, 1 << 21, 16, 8192}};
+  DiskStore disk(ledger, dir.path, 1 << 20);
+  std::atomic<unsigned> asked{};
+  StreamedStore streams(ledger, disk, 16, Allocate, [&] {
+    // The second piece finds the pool empty for a moment, or for good.
+    const auto call = ++asked;
+    return call > 1 && (!one_comes || call < 6) ? nullptr : Lease();
+  });
+  Fixture fixture(ledger);
+  std::atomic<unsigned> reclaims{};
+  PersistenceQueue queue(
+      ledger, streams, 2, 8192, [] { return true; }, {},
+      [&](auto&&...) {
+        ++reclaims;
+        return reclaims < 3;
+      });
+  assert(queue.TrySubmit(
+      PersistenceJob(ledger, Id(100), fixture.manifest, fixture.Sources())));
+  queue.Drain();
+  if (reclaims != 0 || queue.Stats().completed != one_comes ||
+      bool(disk.Open({1})) != one_comes) {
+    std::fprintf(stderr,
+                 "FAIL a save without a free stream (%s): %u reclaims, %llu "
+                 "saved\n",
+                 one_comes ? "one comes" : "none comes", reclaims.load(),
+                 static_cast<unsigned long long>(queue.Stats().completed));
+    std::exit(1);
+  }
+}
 void NewestPendingFrontierSurvives() {
   for (const bool learned : {false, true}) {
     for (const bool pin_failure : {false, true}) {
@@ -1090,6 +1125,8 @@ int main() {
   CancelRestore();
   QueueBoundsAndYield();
   BusyModelYieldIsBounded();
+  NoFreeStreamNeverReclaims(true);
+  NoFreeStreamNeverReclaims(false);
   NewestPendingFrontierSurvives();
   FirstPendingAnchorSurvivesCoalescing();
   AdmissionFailures();

@@ -25,13 +25,13 @@ struct PreparedPrompt;
 
 /// Batched-prefill knobs (read once per process):
 ///   LING3_PREFILL_BATCH=0  disables batching (token-at-a-time, the old path)
-///   LING3_PREFILL_CHUNK=N  tokens per ForwardBatch call, clamped to [1,
-///   PrefillChunkMax()]
+///   LING3_PREFILL_CHUNK=N  tokens per ForwardBatch call (default
+///   kPromptPassTokens, 512), clamped to [1, PrefillChunkMax()]
 bool PrefillBatchEnabled();
 std::uint32_t PrefillBatchChunk();
 
-/// The upper bound of LING3_PREFILL_CHUNK: Session::kPrefillChunk unless
-/// SUPERROC_LING3_CHUNK_MAX=<n> raises it (clamped to [1, 8192]). Read once
+/// The upper bound of LING3_PREFILL_CHUNK: kPromptPassBound, 2,048, unless
+/// SUPERROC_LING3_CHUNK_MAX=<n> moves it (clamped to [1, 8192]). Read once
 /// per process; the ROCm backend sizes every chunk-scratch buffer from the
 /// same value (rocm_backend.cpp BatchChunkCap), so a larger chunk costs
 /// memory in proportion -- the MoE slot buffers and the per-chunk hidden
@@ -110,12 +110,8 @@ public:
   }
   [[nodiscard]] std::size_t AllocatedBytes() const noexcept;
 
-  /// How many tokens one Prefill call may consume by default. Batched
-  /// prefill runs chunks of up to this many tokens in one pass per layer
-  /// (ForwardBatch); the effective chunk is min(PrefillChunkMax(),
-  /// LING3_PREFILL_CHUNK), where SUPERROC_LING3_CHUNK_MAX may raise the
-  /// bound above this default.
-  /// LING3_PREFILL_BATCH=0 caps prefill back to token-at-a-time.
+  /// How many tokens one Prefill call may consume on the token-at-a-time path
+  /// (LING3_PREFILL_BATCH=0). The batched path takes PrefillBatchChunk().
   static constexpr std::uint32_t kPrefillChunk = 512;
 
   /// One speculative decode step.
@@ -176,10 +172,9 @@ public:
   /// `last_chunk` says whether this call ends the prompt (true by default, so
   /// a single call behaves as it always did). A prompt longer than the chunk
   /// is a loop of these calls and only the last one's logits are ever read --
-  /// the next chunk's overwrite them -- so with SUPERROC_LING3_HEAD_LAST=1 an
-  /// interior chunk (last_chunk = false) skips the LM head and leaves
-  /// logits_ empty; the per-row hidden the MTP head primes from is produced
-  /// either way. Without the switch the flag changes nothing.
+  /// the next chunk's overwrite them -- so on the ROCm backend an interior
+  /// chunk (last_chunk = false) skips the LM head and leaves logits_ empty;
+  /// the per-row hidden the MTP head primes from is produced either way.
   [[nodiscard]] bool EvaluateBatch(std::span<const std::int32_t> tokens,
                                    std::string* error_msg = nullptr,
                                    bool last_chunk = true);

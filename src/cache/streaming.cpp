@@ -66,6 +66,13 @@ private:
   RowPin pin_;
   Completion completion_;
 };
+// How long a piece waits for a transfer stream before its transfer fails.
+constexpr auto kStreamWait = std::chrono::seconds(1);
+// What Write charges for its own lists while a publication runs.
+std::size_t WriteMetadata(std::size_t sources) {
+  return Add(128, Multiply(sources, sizeof(DiskWriteSource) +
+                                        sizeof(PersistencePin) + 64));
+}
 void CheckStop(std::stop_token stop) {
   if (stop.stop_requested())
     throw Cancelled();
@@ -326,13 +333,20 @@ struct StreamedStore::Impl {
     CheckStop(stop);
     return guard;
   }
-  std::unique_ptr<Stream> Lease(TransferTiming& timing) {
+  // Captures of running requests can hold every stream for a moment. That is
+  // not a full budget: no stored checkpoint is in the way, so it must not
+  // surface as ResourceExhausted, which evicts one.
+  std::unique_ptr<Stream> Lease(TransferTiming& timing, std::stop_token stop) {
     const auto start = Clock::now();
-    auto stream = lease();
-    timing.stream_acquire_ns += Elapsed(start);
-    if (!stream)
-      throw ResourceExhausted();
-    return stream;
+    Finally observation{[&] { timing.stream_acquire_ns += Elapsed(start); }};
+    for (;;) {
+      if (auto stream = lease())
+        return stream;
+      if (Clock::now() - start > kStreamWait)
+        throw std::runtime_error("no transfer stream is free");
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      CheckStop(stop);
+    }
   }
 };
 StreamedStore::StreamedStore(ResourceLedger& ledger, DiskStore& disk,
@@ -386,10 +400,8 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
     if (!allocation_recorded)
       timing.allocator_ns += Elapsed(start);
   }};
-  auto reservation = impl_->ledger->Reserve(
-      ResourceCategory::kMetadata,
-      Add(128, Multiply(sources.size(), sizeof(DiskWriteSource) +
-                                            sizeof(PersistencePin) + 64)));
+  auto reservation = impl_->ledger->Reserve(ResourceCategory::kMetadata,
+                                            WriteMetadata(sources.size()));
   std::optional<std::unique_lock<std::timed_mutex>> piece_lock;
   DiskStagingAccess access{
       [&] {
@@ -421,7 +433,7 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
     writes.push_back({source.private_file_, source.file_, source.bytes_,
                       [&, source_ptr = &source](auto offset, auto piece) {
                         CheckStop(stop);
-                        auto stream = impl_->Lease(timing);
+                        auto stream = impl_->Lease(timing, stop);
                         Settle(
                             source_ptr->copy_(
                                 offset, std::as_writable_bytes(piece), *stream),
@@ -508,7 +520,7 @@ bool StreamedStore::Restore(
         if (!staged)
           return;
         CheckStop(stop);
-        auto stream = impl_->Lease(timing);
+        auto stream = impl_->Lease(timing, stop);
         Settle(
             adapter.CopyRowsIn(slot, c.descriptor.id,
                                first - staged / c.descriptor.row_bytes, first,
@@ -543,7 +555,7 @@ bool StreamedStore::Restore(
                 CheckStop(stop);
                 if (collect)
                   return;
-                auto stream = impl_->Lease(timing);
+                auto stream = impl_->Lease(timing, stop);
                 auto completion =
                     private_state ? adapter.LoadPrivatePiece(
                                         slot, c.descriptor.id, offset,
@@ -629,7 +641,7 @@ struct PersistenceQueue::Impl {
   std::size_t max_bytes;
   std::function<bool()> idle;
   std::function<void(CheckpointId, bool)> completed;
-  std::function<bool(const DiskManifest&)> reclaim;
+  Reclaim reclaim;
   std::chrono::milliseconds yield_limit;
   mutable std::mutex mutex;
   std::mutex stop_mutex;
@@ -642,8 +654,7 @@ struct PersistenceQueue::Impl {
   std::jthread worker;
   Impl(ResourceReservation reservation, StreamedStore& streams,
        std::size_t depth, std::size_t bytes, std::function<bool()> model_idle,
-       std::function<void(CheckpointId, bool)> on_completed,
-       std::function<bool(const DiskManifest&)> on_reclaim,
+       std::function<void(CheckpointId, bool)> on_completed, Reclaim on_reclaim,
        std::chrono::milliseconds limit)
       : metadata(reservation.Convert()),
         store(&streams),
@@ -685,9 +696,14 @@ struct PersistenceQueue::Impl {
                          timing, stop, idle_or_late);
             succeeded = true;
             break;
-          } catch (const DiskCapacityExhausted&) {
+          } catch (const ResourceExhausted&) {
+            // The disk budget is full, or the RAM budget that also holds the
+            // descriptions of stored checkpoints. Evicting one frees both.
             try {
-              if (reclaim && reclaim(active->manifest_))
+              if (reclaim && reclaim(active->manifest_,
+                                     Add(WriteMetadata(active->sources_.size()),
+                                         DiskStore::PublicationMetadataBytes(
+                                             active->manifest_))))
                 continue;
             } catch (...) {
             }
@@ -722,8 +738,7 @@ struct PersistenceQueue::Impl {
 PersistenceQueue::PersistenceQueue(
     ResourceLedger& ledger, StreamedStore& store, std::size_t depth,
     std::size_t bytes, std::function<bool()> model_idle,
-    std::function<void(CheckpointId, bool)> completed,
-    std::function<bool(const DiskManifest&)> reclaim,
+    std::function<void(CheckpointId, bool)> completed, Reclaim reclaim,
     std::chrono::milliseconds yield_limit)
     : impl_(std::make_unique<Impl>(
           ledger.Reserve(ResourceCategory::kMetadata,

@@ -185,6 +185,34 @@ void TestFileDigestCache() {
     std::ofstream(entry.path()) << "broken";
   }
   Expect(read() == Identity(bytes), "malformed cached digest is recomputed");
+
+  // A folder that is not ours alone (a mounted home of another user) is left
+  // as it is, and the digest goes into one of our own beside it.
+  const auto own =
+      root / "superroc" / ("gguf-sha256-v1." + std::to_string(geteuid()));
+  Expect(!std::filesystem::exists(own), "no second folder while one serves");
+  Expect(superroc::core::GgufIdentityIsKept(), "a private folder is used");
+  std::filesystem::remove_all(cache);
+  std::filesystem::create_directory(cache);
+  Expect(chmod(cache.c_str(), 0755) == 0, "open the folder to others");
+  Expect(read() == Identity(bytes), "digest without the usual folder");
+  Expect(std::filesystem::is_empty(cache), "a shared folder is not written");
+  Expect(std::filesystem::exists(own) &&
+             std::distance(std::filesystem::directory_iterator(own),
+                           std::filesystem::directory_iterator{}) == 1,
+         "the digest is kept in a folder of our own");
+  Expect(superroc::core::GgufIdentityIsKept(), "the own folder is used");
+  // Proof that the kept digest is what the next start reads.
+  const std::string planted(64, 'a');
+  for (const auto& entry : std::filesystem::directory_iterator(own))
+    std::ofstream(entry.path()) << planted << '\n';
+  Expect(read() != Identity(bytes), "the next start reads the kept digest");
+  std::filesystem::remove_all(own);
+  Expect(chmod((root / "superroc").c_str(), 0500) == 0, "close the parent");
+  if (geteuid() != 0)
+    Expect(!superroc::core::GgufIdentityIsKept(), "nowhere to keep a digest");
+  Expect(read() == Identity(bytes), "digest without any folder");
+  Expect(chmod((root / "superroc").c_str(), 0700) == 0, "open the parent");
   if (had_cache)
     setenv("XDG_CACHE_HOME", saved_cache.c_str(), 1);
   else

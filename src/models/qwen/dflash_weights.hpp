@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -79,6 +80,11 @@ struct QwenDFlashConfig {
   bool has_selector{false};
   bool has_confidence_head{false};
   bool sample_from_anchor{false};
+  /// The drafter was trained on the raw rows of the token table, also when its
+  /// target normalizes them. No file says so in a key of its own; the trainer
+  /// that keeps a raw table is the one that also drafts from the anchor row
+  /// (`dflash.sample_from_anchor`) or taps the embedding row (layer 0).
+  bool raw_token_rows{false};
   std::uint32_t markov_rank{0};
 
   /// Width of one encoder input row: one target-layer state per tap. Equal to
@@ -106,6 +112,14 @@ struct QwenDFlashConfig {
 struct QwenDFlashLayerWeights {
   models::QwenLayerWeights transformer;
 
+  /// Draft-only 4-bit copies of the three feed-forward projections
+  /// (Q4_0_ROCMFP4_FAST), built at load from the Q8_0 weights when
+  /// SUPERROC_DFLASH_BLOCK4=1; empty otherwise. They only steer draft
+  /// proposals, so the target's emitted tokens cannot change.
+  models::QwenTensorRef ffn_gate_block4;
+  models::QwenTensorRef ffn_up_block4;
+  models::QwenTensorRef ffn_down_block4;
+
   /// [hidden_size, conv_kernel_size, 2]
   models::QwenTensorRef attention_conv_base;
   models::QwenTensorRef ffn_conv_base;
@@ -128,9 +142,15 @@ struct QwenDFlashWeights {
   // Shared / tied target embeddings and LM head
   models::QwenTensorRef token_embedding;
   /// Optional F32 [hidden] RMSNorm applied to every embedded block row (the
-  /// anchor and the masks). Present when the target normalizes its token
-  /// embedding (Inkling 2); the drafter file then carries the target's copy.
+  /// anchor and the masks) when the target normalizes its token embedding
+  /// (Inkling 2). It is the target's norm: some drafter files carry a copy,
+  /// others expect the engine to take it from the target.
   models::QwenTensorRef embedding_norm;
+  /// Set by BindInklingTarget: the file carries no copy and does not ask for
+  /// raw rows, so the target's own norm belongs in `embedding_norm`.
+  bool embedding_norm_from_target{false};
+  /// SUPERROC_DFLASH_TOKEN_ROWS (raw or target) chose the rows, not the file.
+  bool token_rows_by_switch{false};
   models::QwenTensorRef output_norm;
   models::QwenTensorRef output;
   /// Draft-only low-precision copy of `output` for the shortlist head route
@@ -138,6 +158,13 @@ struct QwenDFlashWeights {
   /// empty otherwise). It only ranks rows: shortlisted candidates are
   /// rescored against `output` before any probability is formed.
   models::QwenTensorRef output_shortlist;
+
+  /// Owned Q8_0 copies of the shared target tables when the target file
+  /// stores them in a low-precision word type (IQ4_NL, IQ4_XS, Q4_0, Q4_1,
+  /// Q5_0). Each buffer backs the ref of the same name above; empty when
+  /// that table needed no conversion.
+  std::shared_ptr<std::vector<std::uint8_t>> shared_target_token_q8_0;
+  std::shared_ptr<std::vector<std::uint8_t>> shared_target_output_q8_0;
 
   // Draft transformer decoder layers and layer-local dynamic convolutions.
   std::vector<QwenDFlashLayerWeights> layers;
@@ -173,9 +200,10 @@ struct QwenDFlashWeights {
   /// LoopSlotCount() is the final-norm row), the trainer's state N, so the
   /// stored ids apply unchanged. The draft scores the real (unpadded)
   /// vocabulary, the leading rows of the target's padded embedding and head;
-  /// it must be a selector drafter that windows every layer, carries the
-  /// target's embedding norm, reads target states as wide as the target's
-  /// hidden size and caps its selector after the correction (or not at all).
+  /// it must be a selector drafter that windows every layer, reads target
+  /// states as wide as the target's hidden size and caps its selector after
+  /// the correction (or not at all). It also settles which embedding norm the
+  /// block rows get: the file's copy, the target's, or none.
   [[nodiscard]] bool BindInklingTarget(const core::ModelConfig& target,
                                        std::string* error_msg = nullptr);
 };

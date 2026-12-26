@@ -13,6 +13,8 @@
 #include <string_view>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
 namespace qwen3_asr = superroc::models::qwen3_asr;
 
 namespace {
@@ -167,7 +169,9 @@ int main() {
     const float error = actual.values[index] - expected[index];
     squared_error += static_cast<double>(error) * error;
     squared_reference += static_cast<double>(expected[index]) * expected[index];
-    maximum_error = std::max(maximum_error, std::abs(error));
+    // A NaN difference must fail the gate, not read as zero.
+    maximum_error =
+        std::max(maximum_error, superroc::test::OrInf(std::abs(error)));
   }
   const double relative_l2 = std::sqrt(squared_error / squared_reference);
   const double cosine = Cosine(actual.values, expected);

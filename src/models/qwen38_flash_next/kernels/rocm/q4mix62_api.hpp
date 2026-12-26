@@ -17,4 +17,13 @@ bool Q4Norm62(float* res, const float* block, const float* inject,
               const float* gamma, float* xn, void* q8, float eps,
               const float* shared_out, const float* gate, bool moe, unsigned n,
               hipStream_t stream);
-}
+/// Q4Norm62 with the eight-slot MoE epilogue formed in registers:
+/// `down` is [n][8][2048], `weights` is [n][8], and the gated shared
+/// expert (`shared_out`, sigmoid of gate[t * gate_stride]) is added as
+/// MoeEpilogueKernel writes it. Returns false without launching
+/// outside 1..8 rows or on null pointers.
+bool Q4Norm62Moe8(float* res, const float* down, const float* weights,
+                  const float* inject, const float* gamma, float* xn, void* q8,
+                  float eps, const float* shared_out, const float* gate,
+                  std::uint32_t gate_stride, unsigned n, hipStream_t stream);
+}  // namespace superroc::models::qwen38_flash_next::rocm

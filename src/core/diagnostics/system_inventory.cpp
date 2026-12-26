@@ -3,6 +3,8 @@
 #include <iomanip>
 #include <sstream>
 
+#include "src/core/amd/target.hpp"
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 #endif
@@ -57,8 +59,8 @@ std::string CppStandardString() {
 
 std::uint32_t ComputeUnitsFromMultiprocessorCount(
     std::string_view architecture, std::uint32_t multiprocessor_count) {
-  const bool wgp_mode =
-      architecture.starts_with("gfx11") || architecture == "gfx1201";
+  const bool wgp_mode = architecture.starts_with("gfx11") ||
+                        architecture == "gfx1201" || architecture == "gfx1200";
   return wgp_mode ? multiprocessor_count * 2U : multiprocessor_count;
 }
 
@@ -104,6 +106,8 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs,
             ? std::string("/opt/rocm/.info/version")
             : inv.toolchain.source + " + /opt/rocm/.info/version";
   }
+
+  inv.power_profile = sysfs.QueryPowerProfile();
 
   inv.toolchain.cxx_compiler = CompilerVersionString();
   inv.toolchain.cpp_standard = CppStandardString();
@@ -156,13 +160,12 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs,
             prop.gcnArchName,
             static_cast<std::uint32_t>(prop.multiProcessorCount));
 
-        // Normalize architecture to gfx1151
+        // HIP appends optional feature flags after a colon.
         const std::string_view raw_view(prop.gcnArchName);
-        if (raw_view.find("gfx1151") != std::string_view::npos) {
-          inv.gpu.architecture = "gfx1151";
-          inv.gpu.availability = "available";
+        inv.gpu.architecture = amd::Base(raw_view);
+        if (amd::Matches(raw_view)) {
+          inv.gpu.availability = amd::kPreview ? "experimental" : "available";
         } else {
-          inv.gpu.architecture = prop.gcnArchName;
           inv.gpu.availability = "unsupported architecture";
         }
         inv.gpu.source = inv.gpu.source == "unknown"
@@ -184,6 +187,7 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs,
 std::string SystemInventory::ToJson() const {
   std::ostringstream oss;
   oss << "{\n";
+  oss << "  \"powerProfile\": \"" << EscapeJsonStr(power_profile) << "\",\n";
 
   // CPU
   oss << "  \"cpu\": {\n";
@@ -284,6 +288,7 @@ std::string SystemInventory::ToHuman() const {
   oss << "GPU Model           : " << gpu.name << " [" << gpu.architecture
       << ", " << count_or_unknown(gpu.compute_units) << " CUs] ("
       << gpu.availability << ")\n";
+  oss << "Power Profile       : " << power_profile << "\n";
   oss << "Linux Kernel        : " << toolchain.kernel_release << "\n";
   oss << "ROCm Version        : " << toolchain.rocm_version << "\n";
 

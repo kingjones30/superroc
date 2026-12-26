@@ -15,6 +15,9 @@
 
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -127,8 +130,8 @@ void RunCase(std::uint32_t tokens, std::uint32_t hidden,
   }
   float worst_res = 0.0F, worst_out = 0.0F;
   for (std::size_t i = 0; i < total; ++i) {
-    worst_res = std::max(worst_res, std::fabs(res_a[i] - res_b[i]));
-    worst_out = std::max(worst_out, std::fabs(out_a[i] - out_b[i]));
+    worst_res = std::max(worst_res, OrInf(std::fabs(res_a[i] - res_b[i])));
+    worst_out = std::max(worst_out, OrInf(std::fabs(out_a[i] - out_b[i])));
   }
   char nums[256];
   std::snprintf(nums, sizeof(nums),

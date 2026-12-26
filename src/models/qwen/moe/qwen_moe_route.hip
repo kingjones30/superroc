@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "src/core/hip/matrix_rows.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_moe_group.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_route.hpp"
 
@@ -22,7 +23,7 @@ constexpr int kThreads = 256;
 // it measured 1093.02 us/call (~1.92 GB/s). This version splits the work into
 // two kernels:
 //
-//   1. QwenMoeRouteLogitsKernel -- one CTA per expert row, 256 threads
+//   1. QwenMoeRouteLogitsRowsKernel -- one CTA per expert row, 256 threads
 //      striding the row, so a warp's loads are 32 consecutive floats
 //      (coalesced). Each thread accumulates its strided partial serially in
 //      ascending i, then a fixed binary tree reduces the 256 partials. Both
@@ -58,48 +59,27 @@ constexpr int kThreads = 256;
 //     kernel's early return covers a whole wave (tok is wave-uniform).
 // ---------------------------------------------------------------------------
 
-__global__ void QwenMoeRouteLogitsKernel(const float* __restrict__ x,
-                                         const float* __restrict__ gate, int k,
-                                         int n_expert,
-                                         float* __restrict__ logits_out) {
-  __shared__ float red[kThreads];
-  const int e = static_cast<int>(blockIdx.x);
-  if (e >= n_expert) {
-    return;  // block-uniform: the whole CTA exits before any barrier
-  }
-  const float* row = gate + (static_cast<size_t>(e) * static_cast<size_t>(k));
-  const int t = static_cast<int>(threadIdx.x);
-  float acc = 0.0F;
-  for (int i = t; i < k; i += kThreads) {
-    acc += row[i] * x[i];
-  }
-  red[t] = acc;
-  __syncthreads();
-  for (int s = kThreads / 2; s > 0; s >>= 1) {
-    if (t < s) {
-      red[t] += red[t + s];
-    }
-    __syncthreads();
-  }
-  if (t == 0) {
-    logits_out[e] = red[0];
-  }
-}
-
-// Super Roc QVB: up to kMaxRouteRows token rows per block against one gate
-// row, so the router is read once for all rows. Per row the strided
-// accumulation and the fixed tree are exactly QwenMoeRouteLogitsKernel's, so
-// each logit is bit-identical to a one-row call. With shexp_gate set, block
-// n_expert computes each row's shared-expert gate exactly as
+// The dot of a gate row with up to kMaxRouteRows token rows, by a block per
+// gate row: the router is read once for all rows. Thread t adds up the
+// elements t, t + 256, ... in ascending order; the 256 partials then meet in a
+// fixed tree, t with t + 128 first, neighbours last. So a logit has the same
+// bits whatever rows are beside it. A thread issues the reads of eight elements
+// before it uses them, and the tree takes one barrier: wave 0 gathers the eight
+// waves' partials from group memory in the tree's order and does the last five
+// steps in registers.
+//
+// With shexp_gate set, block n_expert computes each row's shared-expert gate as
 // QwenMoeShexpSigmoidKernel does (same dot order, tree and sigmoid), so that
 // launch goes away too.
 constexpr int kMaxRouteRows = 4;
+constexpr int kAhead = 8;  // elements read before the first is used
 
 template <int M>
 __global__ void QwenMoeRouteLogitsRowsKernel(
     const float* __restrict__ x, const float* __restrict__ gate, int k,
     int n_expert, float* __restrict__ logits_out,
     const float* __restrict__ shexp_gate, float* __restrict__ sig_out) {
+  using superroc::hip::matrix_rows::Neighbour;
   __shared__ float red[M][kThreads];
   const int e = static_cast<int>(blockIdx.x);
   const bool shexp = e == n_expert;
@@ -115,7 +95,28 @@ __global__ void QwenMoeRouteLogitsRowsKernel(
   for (int r = 0; r < M; ++r) {
     acc[r] = 0.0F;
   }
-  for (int i = t; i < k; i += kThreads) {
+  int i = t;
+  for (; i + (kAhead - 1) * kThreads < k; i += kAhead * kThreads) {
+    float w[kAhead];
+    float v[M][kAhead];
+#pragma unroll
+    for (int a = 0; a < kAhead; ++a) {
+      w[a] = row[i + a * kThreads];
+#pragma unroll
+      for (int r = 0; r < M; ++r) {
+        v[r][a] = x[static_cast<size_t>(r) * static_cast<size_t>(k) + i +
+                    a * kThreads];
+      }
+    }
+#pragma unroll
+    for (int a = 0; a < kAhead; ++a) {
+#pragma unroll
+      for (int r = 0; r < M; ++r) {
+        acc[r] += w[a] * v[r][a];
+      }
+    }
+  }
+  for (; i < k; i += kThreads) {
     const float w = row[i];
 #pragma unroll
     for (int r = 0; r < M; ++r) {
@@ -127,23 +128,26 @@ __global__ void QwenMoeRouteLogitsRowsKernel(
     red[r][t] = acc[r];
   }
   __syncthreads();
-  for (int s = kThreads / 2; s > 0; s >>= 1) {
-    if (t < s) {
-#pragma unroll
-      for (int r = 0; r < M; ++r) {
-        red[r][t] += red[r][t + s];
-      }
-    }
-    __syncthreads();
+  if (t >= 32) {
+    return;
   }
-  if (t == 0) {
 #pragma unroll
-    for (int r = 0; r < M; ++r) {
+  for (int r = 0; r < M; ++r) {
+    // Steps 128, 64 and 32: waves w and w + 4, then w and w + 2, then 0 and 1.
+    const float* p = red[r] + t;
+    float sum = ((p[0] + p[128]) + (p[64] + p[192])) +
+                ((p[32] + p[160]) + (p[96] + p[224]));
+    sum += Neighbour<16>(sum);
+    sum += Neighbour<8>(sum);
+    sum += Neighbour<4>(sum);
+    sum += Neighbour<2>(sum);
+    sum += Neighbour<1>(sum);
+    if (t == 0) {
       if (shexp) {
-        sig_out[r] = 1.0F / (1.0F + expf(-red[r][0]));
+        sig_out[r] = 1.0F / (1.0F + expf(-sum));
       } else {
         logits_out[static_cast<size_t>(r) * static_cast<size_t>(n_expert) +
-                   static_cast<size_t>(e)] = red[r][0];
+                   static_cast<size_t>(e)] = sum;
       }
     }
   }
@@ -302,8 +306,8 @@ int LaunchQwenMoeRoute(const float* x, const float* gate, int k, int n_expert,
   if (stale != hipSuccess) {
     std::fprintf(stderr, "LKAT route stale %s\n", hipGetErrorString(stale));
   }
-  QwenMoeRouteLogitsKernel<<<n_expert, kThreads, 0, stream>>>(x, gate, k,
-                                                              n_expert, logits);
+  QwenMoeRouteLogitsRowsKernel<1><<<n_expert, kThreads, 0, stream>>>(
+      x, gate, k, n_expert, logits, nullptr, nullptr);
   QwenMoeRouteHeadKernel<<<1, kHeadLanes, 0, stream>>>(logits, n_expert,
                                                        n_used, std::max(n_used, n_select), ids, weights);
   const hipError_t err = hipGetLastError();

@@ -23,6 +23,19 @@
 // reference.
 //
 //   ling3_ppl <model.gguf> <text-file> [chunks=4] [ctx=512] [--step N]
+//             [--pass N[,N...]] [--turn]
+//
+// Several texts, joined by commas in place of <text-file>, give `chunks`
+// windows each on the one loaded model and a TEXT line with the perplexity of
+// each.
+//
+// --turn puts every window into the model's own turn: its first tokens are the
+// chat form around a short request and the text is the reply. The scored half
+// is text either way.
+//
+// --skip N leaves out the first N windows of every text. --nll FILE writes one
+// line per scored token: pass, window, position, token, negative log
+// probability; two runs are compared position by position with it.
 //
 // --step N scores the first N windows through the single-token Step path: each
 // window's tokens are fed one at a time (the server's decode path), and the
@@ -30,10 +43,15 @@
 // batch path below is the default and is unchanged; the two share the window
 // and scoring rule, so the only difference is how the forward pass runs.
 //
+// --pass N,... reads every window in passes of N tokens, as the server reads a
+// prompt, and scores all windows once per entry on the one loaded model
+// (default: a window is one pass).
+//
 // Exit: 0 ok, 2 load failed (error printed verbatim), 3 tokenization too
 // short, 4 a forward pass failed. Result lines are prefixed so a log grep
 // finds them.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +59,10 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <numeric>
+#include <ranges>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -99,7 +121,8 @@ int main(int argc, char** argv) {
   std::setbuf(stdout, nullptr);
   if (argc < 3) {
     std::printf(
-        "usage: %s <model.gguf> <text-file> [chunks=4] [ctx=512] [--step N]\n",
+        "usage: %s <model.gguf> <text-file> [chunks=4] [ctx=512] [--step N] "
+        "[--pass N[,N...]] [--turn] [--skip N] [--nll FILE]\n",
         argv[0]);
     return 64;
   }
@@ -108,6 +131,10 @@ int main(int argc, char** argv) {
   int chunks = 4;
   int ctx = 512;
   int step_windows = 0;
+  bool in_turn = false;
+  int skip = 0;
+  const char* nll_path = nullptr;
+  std::vector<int> passes;
   {
     std::vector<const char*> positional;
     for (int i = 3; i < argc; ++i) {
@@ -121,6 +148,23 @@ int main(int argc, char** argv) {
           std::printf("BAD_ARGS: --step %d (needs >= 1)\n", step_windows);
           return 64;
         }
+      } else if (std::strcmp(argv[i], "--pass") == 0 && i + 1 < argc) {
+        for (const char* at = argv[++i]; *at != '\0';) {
+          char* end = nullptr;
+          const long rows = std::strtol(at, &end, 10);
+          if (end == at || rows < 1 || (*end != '\0' && *end != ',')) {
+            std::printf("BAD_ARGS: --pass %s\n", argv[i]);
+            return 64;
+          }
+          passes.push_back(static_cast<int>(rows));
+          at = *end == ',' ? end + 1 : end;
+        }
+      } else if (std::strcmp(argv[i], "--turn") == 0) {
+        in_turn = true;
+      } else if (std::strcmp(argv[i], "--skip") == 0 && i + 1 < argc) {
+        skip = std::max(0, std::atoi(argv[++i]));
+      } else if (std::strcmp(argv[i], "--nll") == 0 && i + 1 < argc) {
+        nll_path = argv[++i];
       } else {
         positional.push_back(argv[i]);
       }
@@ -137,11 +181,17 @@ int main(int argc, char** argv) {
   }
 
   // Read before the model load so an unreadable file fails cheaply.
-  bool file_ok = false;
-  const std::string text = ReadFile(text_path, &file_ok);
-  if (!file_ok) {
-    std::printf("TEXT_FAIL: cannot read %s\n", text_path);
-    return 3;
+  std::vector<std::string> names;
+  std::vector<std::string> texts;
+  for (const std::string paths = text_path;
+       const auto part : std::views::split(paths, ',')) {
+    names.emplace_back(part.begin(), part.end());
+    bool file_ok = false;
+    texts.push_back(ReadFile(names.back().c_str(), &file_ok));
+    if (!file_ok) {
+      std::printf("TEXT_FAIL: cannot read %s\n", names.back().c_str());
+      return 3;
+    }
   }
 
   // BatchBufs allocates the chunk-sized all-position logits buffer only when
@@ -167,39 +217,59 @@ int main(int argc, char** argv) {
       c.num_layers, c.nextn_layers, c.hidden_size, vocab,
       static_cast<double>(model->ResidentBytes()) / (1u << 30));
 
-  // Exact reference tokenization: add_bos=false, parse_special=false.
-  const std::vector<std::int32_t> tokens = model->tokenizer().Encode(
-      text, /*add_bos=*/false, /*parse_special=*/false);
-  std::printf(
-      "TOKENIZE: %zu tokens, %zu bytes, add_bos=0 parse_special=0, hash=%08x\n",
-      tokens.size(), text.size(), TokenIdHash(tokens));
-  std::printf("TOKEN_IDS_HEAD:");
-  for (std::size_t i = 0; i < tokens.size() && i < 16; ++i) {
-    std::printf(" %d", tokens[i]);
-  }
-  std::printf("\nTOKEN_IDS_TAIL:");
-  for (std::size_t i = tokens.size() > 4 ? tokens.size() - 4 : 0;
-       i < tokens.size(); ++i) {
-    std::printf(" %d", tokens[i]);
-  }
-  std::printf("\n");
-
-  // perplexity.cpp refuses a file shorter than two windows.
-  if (tokens.size() <
-      static_cast<std::size_t>(2) * static_cast<std::size_t>(ctx)) {
-    std::printf("TEXT_SHORT: %zu tokens < 2*ctx=%d\n", tokens.size(), 2 * ctx);
-    return 3;
-  }
-  const int n_chunk_max =
-      static_cast<int>(tokens.size() / static_cast<std::size_t>(ctx));
+  // Exact reference tokenization: add_bos=false, parse_special=false. Of each
+  // text the whole windows that are scored are kept, one text after the other.
   const int wanted = step_windows > 0 ? step_windows : chunks;
-  const int n_chunk = wanted < n_chunk_max ? wanted : n_chunk_max;
+  std::vector<std::int32_t> tokens;
+  std::vector<int> windows;
+  for (std::size_t t = 0; t < texts.size(); ++t) {
+    const std::vector<std::int32_t> ids = model->tokenizer().Encode(
+        texts[t], /*add_bos=*/false, /*parse_special=*/false);
+    std::printf("TOKENIZE %s: %zu tokens, %zu bytes, hash=%08x\n",
+                names[t].c_str(), ids.size(), texts[t].size(),
+                TokenIdHash(ids));
+    // perplexity.cpp refuses a file shorter than two windows.
+    if (ids.size() / 2 < static_cast<std::size_t>(ctx)) {
+      std::printf("TEXT_SHORT: %zu tokens < 2*ctx=%d\n", ids.size(), 2 * ctx);
+      return 3;
+    }
+    const int whole =
+        static_cast<int>(ids.size() / static_cast<std::size_t>(ctx));
+    if (skip >= whole) {
+      std::printf("TEXT_SHORT: %d windows, %d left out\n", whole, skip);
+      return 3;
+    }
+    windows.push_back(std::min(wanted, whole - skip));
+    const auto from = ids.begin() + static_cast<std::ptrdiff_t>(skip) * ctx;
+    tokens.insert(tokens.end(), from,
+                  from + static_cast<std::ptrdiff_t>(windows.back()) * ctx);
+  }
+  const int n_chunk = std::accumulate(windows.begin(), windows.end(), 0);
   const int first = ctx / 2;
   const int scored_per_chunk = ctx - 1 - first;
-  std::printf("MODE %s\n", step_windows > 0 ? "step" : "batch");
-  std::printf("WINDOWS: %d of max %d, ctx=%d, first=%d, scored_per_window=%d\n",
-              n_chunk, n_chunk_max, ctx, first, scored_per_chunk);
+  std::vector<std::int32_t> turn;
+  if (in_turn) {
+    turn = model->tokenizer().Encode(
+        "<role>SYSTEM</role>\ndetailed thinking off<|role_end|>"
+        "<role>HUMAN</role>Write the text.<|role_end|>"
+        "<role>ASSISTANT</role>\n<think></think>",
+        /*add_bos=*/false, /*parse_special=*/true);
+    if (turn.size() >= static_cast<std::size_t>(first)) {
+      std::printf("BAD_ARGS: ctx=%d is too short for --turn\n", ctx);
+      return 64;
+    }
+  }
+  std::printf("MODE %s, %zu tokens of chat form\n",
+              step_windows > 0 ? "step" : "batch", turn.size());
+  std::printf("WINDOWS: %d, ctx=%d, first=%d, scored_per_window=%d\n", n_chunk,
+              ctx, first, scored_per_chunk);
 
+  std::unique_ptr<std::FILE, int (*)(std::FILE*)> nll_file(
+      nll_path != nullptr ? std::fopen(nll_path, "w") : nullptr, &std::fclose);
+  if (nll_path != nullptr && nll_file == nullptr) {
+    std::printf("NLL_FAIL: cannot write %s\n", nll_path);
+    return 3;
+  }
   std::string serr;
   void* state = model->NewState(&serr);
   if (state == nullptr) {
@@ -211,61 +281,96 @@ int main(int argc, char** argv) {
   std::vector<float> logits(static_cast<std::size_t>(ctx) * vocab);
   // The Step path needs one position's logits at a time.
   std::vector<float> step_logits(vocab);
-  double nll = 0.0;
-  std::int64_t count = 0;
-  for (int i = 0; i < n_chunk; ++i) {
-    const std::size_t start =
-        static_cast<std::size_t>(i) * static_cast<std::size_t>(ctx);
-    const std::int32_t* window = tokens.data() + start;
+  if (passes.empty() || step_windows > 0)
+    passes.assign(1, ctx);
+  for (const int pass : passes) {
+    std::printf("PASS %d\n", pass);
+    double nll = 0.0;
+    std::int64_t count = 0;
+    std::vector<double> window_nll;
+    for (int i = 0; i < n_chunk; ++i) {
+      const std::size_t start =
+          static_cast<std::size_t>(i) * static_cast<std::size_t>(ctx);
+      std::vector<std::int32_t> ids(
+          tokens.begin() + static_cast<std::ptrdiff_t>(start),
+          tokens.begin() + static_cast<std::ptrdiff_t>(start) + ctx);
+      std::copy(turn.begin(), turn.end(), ids.begin());
+      const std::int32_t* window = ids.data();
 
-    model->ResetState(state);
-    double win_nll = 0.0;
-    if (step_windows > 0) {
-      // Single-token Step path: the server's decode arithmetic. Position j's
-      // logits are produced by feeding window token j; the scored terms are
-      // the same first+1 .. ctx-1 as the batch path.
-      for (int j = 0; j < ctx; ++j) {
-        if (!model->Step(window[j], state, step_logits, &serr)) {
-          std::printf("STEP_FAIL at %d pos %d (start %zu): %s\n", i, j, start,
-                      serr.c_str());
-          model->DestroyState(state);
-          return 4;
+      model->ResetState(state);
+      double win_nll = 0.0;
+      if (step_windows > 0) {
+        // Single-token Step path: the server's decode arithmetic. Position j's
+        // logits are produced by feeding window token j; the scored terms are
+        // the same first+1 .. ctx-1 as the batch path.
+        for (int j = 0; j < ctx; ++j) {
+          if (!model->Step(window[j], state, step_logits, &serr)) {
+            std::printf("STEP_FAIL at %d pos %d (start %zu): %s\n", i, j, start,
+                        serr.c_str());
+            model->DestroyState(state);
+            return 4;
+          }
+          if (j >= first && j < ctx - 1) {
+            const double one = RowNll(step_logits.data(), vocab, window[j + 1]);
+            win_nll += one;
+            if (nll_file != nullptr)
+              std::fprintf(nll_file.get(), "0 %d %d %d %.9g\n", i, j,
+                           window[j + 1], one);
+          }
         }
-        if (j >= first && j < ctx - 1) {
-          win_nll += RowNll(step_logits.data(), vocab, window[j + 1]);
+        std::printf(
+            "WINDOW %d: start %zu first_id %d last_id %d logit_rows %d "
+            "(step)\n",
+            i, start, window[0], window[ctx - 1], ctx);
+      } else {
+        for (int at = 0; at < ctx; at += pass) {
+          const int rows = std::min(pass, ctx - at);
+          if (!model->StepBatch(
+                  window + at, rows, state,
+                  std::span<float>(
+                      logits.data() + static_cast<std::size_t>(at) * vocab,
+                      static_cast<std::size_t>(rows) * vocab),
+                  {}, {}, &serr)) {
+            std::printf("WINDOW_FAIL at %d (start %zu + %d): %s\n", i, start,
+                        at, serr.c_str());
+            model->DestroyState(state);
+            return 4;
+          }
         }
-      }
-      std::printf(
-          "WINDOW %d: start %zu first_id %d last_id %d logit_rows %d (step)\n",
-          i, start, window[0], window[ctx - 1], ctx);
-    } else {
-      if (!model->StepBatch(window, ctx, state, logits, {}, {}, &serr)) {
-        std::printf("WINDOW_FAIL at %d (start %zu): %s\n", i, start,
-                    serr.c_str());
-        model->DestroyState(state);
-        return 4;
-      }
 
-      std::printf("WINDOW %d: start %zu first_id %d last_id %d logit_rows %d\n",
-                  i, start, window[0], window[ctx - 1], ctx);
-      for (int j = first; j < ctx - 1; ++j) {
-        // Logits at position j predict token j+1; perplexity.cpp scores
-        // tokens first+1 .. n_ctx-1, i.e. exactly these terms.
-        const float* row = logits.data() + static_cast<std::size_t>(j) * vocab;
-        win_nll += RowNll(row, vocab, window[j + 1]);
+        std::printf(
+            "WINDOW %d: start %zu first_id %d last_id %d logit_rows %d\n", i,
+            start, window[0], window[ctx - 1], ctx);
+        for (int j = first; j < ctx - 1; ++j) {
+          // Logits at position j predict token j+1; perplexity.cpp scores
+          // tokens first+1 .. n_ctx-1, i.e. exactly these terms.
+          const float* row =
+              logits.data() + static_cast<std::size_t>(j) * vocab;
+          const double one = RowNll(row, vocab, window[j + 1]);
+          win_nll += one;
+          if (nll_file != nullptr)
+            std::fprintf(nll_file.get(), "%d %d %d %d %.9g\n", pass, i, j,
+                         window[j + 1], one);
+        }
       }
+      nll += win_nll;
+      window_nll.push_back(win_nll);
+      count += scored_per_chunk;
+      std::printf("CHUNK %d PPL %.4f  window_scored %d  cumulative PPL %.4f\n",
+                  i, std::exp(win_nll / scored_per_chunk), scored_per_chunk,
+                  std::exp(nll / static_cast<double>(count)));
     }
-    nll += win_nll;
-    count += scored_per_chunk;
-    std::printf("CHUNK %d PPL %.4f  window_scored %d  cumulative PPL %.4f\n", i,
-                std::exp(win_nll / scored_per_chunk), scored_per_chunk,
-                std::exp(nll / static_cast<double>(count)));
+    for (std::size_t t = 0, at = 0; t < windows.size();
+         at += static_cast<std::size_t>(windows[t++])) {
+      const auto from = window_nll.begin() + static_cast<std::ptrdiff_t>(at);
+      std::printf("TEXT %s PPL %.5f\n", names[t].c_str(),
+                  std::exp(std::accumulate(from, from + windows[t], 0.0) /
+                           (scored_per_chunk * windows[t])));
+    }
+    std::printf("PPL %.4f\n", std::exp(nll / static_cast<double>(count)));
+    std::printf("SCORED %lld\n", static_cast<long long>(count));
   }
   model->DestroyState(state);
-
-  const double ppl = std::exp(nll / static_cast<double>(count));
-  std::printf("PPL %.4f\n", ppl);
-  std::printf("SCORED %lld\n", static_cast<long long>(count));
   std::printf("TOKENS %zu\n", tokens.size());
   return 0;
 }

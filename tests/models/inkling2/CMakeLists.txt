@@ -31,6 +31,12 @@ add_inkling2_cpu_test(inkling2_bind_test
   tests/models/inkling2/inkling2_bind_test.cpp)
 set_tests_properties(inkling2_bind_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# CPU bind of a tiny synthetic two-layer file with the stock expert mix
+# (NVFP4 and Q5_K gate/up, NVFP4 and Q8_0 down, one F32 scale per expert
+# tensor): binds every tensor once with the stock types.
+add_inkling2_cpu_test(inkling2_stock_bind_test
+  tests/models/inkling2/stock_bind_test.cpp)
+
 # Incremental admission self-check for the Inkling template: verify mode
 # against the full path, and the frontier without a second render
 # (SUPERROC_INK_GGUF for the vocabulary).
@@ -255,13 +261,18 @@ if (ENGINE_ENABLE_HIP)
     LABELS "hip;gpu;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
   # The armed mid-prompt checkpoint fires and restores exactly.
-  # Env (set by the run, not here): argv <gguf> <prompt-text> <N> <arm>.
+  # argv: <gguf> <prompt-text> <N> <arm>. The first case ends inside a prompt
+  # pass, the second one lies behind the 1024-row local window.
   add_executable(inkling2_checkpoint_test
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_checkpoint_test.cpp)
   target_link_libraries(inkling2_checkpoint_test PRIVATE
     superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
-  add_test(NAME inkling2_checkpoint_test COMMAND inkling2_checkpoint_test)
-  set_tests_properties(inkling2_checkpoint_test PROPERTIES
+  add_test(NAME inkling2_checkpoint_test COMMAND inkling2_checkpoint_test
+    "$SUPERROC_INK_GGUF" "$SUPERROC_INK_PPL_TEXT" 300 173)
+  add_test(NAME inkling2_checkpoint_window_test COMMAND inkling2_checkpoint_test
+    "$SUPERROC_INK_GGUF" "$SUPERROC_INK_PPL_TEXT" 1300 1100)
+  set_tests_properties(inkling2_checkpoint_test inkling2_checkpoint_window_test
+    PROPERTIES
     LABELS "hip;gpu;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
   # One decode token at SUPERROC_INK_PROFILE (default 512). Skips without
@@ -272,7 +283,7 @@ if (ENGINE_ENABLE_HIP)
     superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
   add_test(NAME inkling2_profile_token COMMAND inkling2_profile_token)
   set_tests_properties(inkling2_profile_token PROPERTIES
-    LABELS "hip;gpu;models;inkling2;external-model"
+    LABELS "bench;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
   # Fused control chain and fused norm/mix chains vs the current kernels.
   add_executable(inkling2_ctrl_fused_test
@@ -301,7 +312,7 @@ if (ENGINE_ENABLE_HIP)
     COMMAND inkling2_prefill_consistency_test)
   set_tests_properties(inkling2_prefill_consistency_test PROPERTIES
     LABELS "hip;gpu;models;inkling2;external-model"
-    SKIP_RETURN_CODE 77)
+    SKIP_RETURN_CODE 77 TIMEOUT 600)
   # Dumps the last-row logits of one prompt pass for byte-for-byte A/B of
   # prompt-pass engine variants (PROBE_OUT, PROBE_N).
   add_executable(moe_prefill_logits_probe EXCLUDE_FROM_ALL
@@ -315,7 +326,7 @@ if (ENGINE_ENABLE_HIP)
     superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
   add_test(NAME inkling2_prompt_bench_test COMMAND inkling2_prompt_bench_test)
   set_tests_properties(inkling2_prompt_bench_test PROPERTIES
-    LABELS "hip;gpu;models;inkling2;external-model"
+    LABELS "bench;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
   # Prompt-pass expert tile split. One profile per size.
   add_executable(inkling2_expert_q10_test
@@ -353,7 +364,7 @@ if (ENGINE_ENABLE_HIP)
   add_test(NAME inkling2_verify_curve_test
     COMMAND inkling2_verify_curve_test)
   set_tests_properties(inkling2_verify_curve_test PROPERTIES
-    LABELS "hip;gpu;models;inkling2;external-model"
+    LABELS "bench;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
   # BF16-shadow decode (fused control + router GEMV) bit-identical to
   # F32; fixed-seed random inputs, no model file needed.
@@ -569,7 +580,7 @@ if (ENGINE_ENABLE_HIP)
     superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
   add_test(NAME inkling2_proj_bench_test COMMAND inkling2_proj_bench_test)
   set_tests_properties(inkling2_proj_bench_test PROPERTIES
-    LABELS "hip;gpu;models;inkling2;external-model"
+    LABELS "bench;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
   # INKPF: standalone prefill-attention test (prefill, decode F16 and KvWrite F16 against the decode oracle).
   add_executable(inkling2_prefill_attention_test
@@ -596,7 +607,7 @@ if (ENGINE_ENABLE_HIP)
   add_test(NAME inkling2_attn_group_bench
     COMMAND inkling2_attn_group_bench)
   set_tests_properties(inkling2_attn_group_bench PROPERTIES
-    LABELS "hip;gpu;models;inkling2"
+    LABELS "bench;models;inkling2"
     SKIP_RETURN_CODE 77)
   # Wall-clock cost of one verification pass by row count (bench, no CTest
   # entry; needs the model file).
@@ -615,7 +626,8 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_verify_rows_test.cpp)
   target_link_libraries(inkling2_verify_rows_test PRIVATE
     superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
-  add_test(NAME inkling2_verify_rows_test COMMAND inkling2_verify_rows_test)
+  add_test(NAME inkling2_verify_rows_test COMMAND inkling2_verify_rows_test
+    "$SUPERROC_INK_GGUF" "$SUPERROC_INK_PPL_TEXT")
   set_tests_properties(inkling2_verify_rows_test PROPERTIES
     LABELS "hip;gpu;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
@@ -637,8 +649,15 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_verify_rounds_partial_test.cpp)
   target_link_libraries(inkling2_verify_rounds_partial_test PRIVATE
     superroc_core superroc_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
-  add_test(NAME inkling2_verify_rounds_partial_test COMMAND inkling2_verify_rounds_partial_test)
-  set_tests_properties(inkling2_verify_rounds_partial_test PROPERTIES
+  add_test(NAME inkling2_verify_rounds_partial_test
+    COMMAND inkling2_verify_rounds_partial_test
+    "$SUPERROC_INK_GGUF" "$SUPERROC_INK_PPL_TEXT" 2047)
+  # The same with one launch per row (SUPERROC_INK_ROWS_MULTI=0).
+  add_test(NAME inkling2_verify_rounds_partial_single_test
+    COMMAND inkling2_verify_rounds_partial_test
+    "$SUPERROC_INK_GGUF" "$SUPERROC_INK_PPL_TEXT" 0)
+  set_tests_properties(inkling2_verify_rounds_partial_test
+    inkling2_verify_rounds_partial_single_test PROPERTIES
     LABELS "hip;gpu;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
   # Fused attention kernels vs the separate launches, bit for bit.
@@ -646,6 +665,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_attn_fused_test.cpp
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_kernels.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_decode_attention.hip
+    ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_full_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_prefill_attention.hip)
   target_link_libraries(inkling2_attn_fused_test PRIVATE hip::host)
   target_compile_definitions(inkling2_attn_fused_test PRIVATE
@@ -692,6 +712,8 @@ if (ENGINE_ENABLE_HIP)
     COMMAND inkling2_attn_edge_test edge_ref.bin)
   set_tests_properties(inkling2_attn_edge_test PROPERTIES
     LABELS "hip;gpu;models;inkling2"
+    # Without this the comparison of the block with single rows is left out.
+    ENVIRONMENT "SUPERROC_INK_ATTN_EDGE=mma"
     SKIP_RETURN_CODE 77)
   # Default prefill attention vs SUPERROC_INK_ATTN_FA=1.
   add_executable(inkling2_attn_fa_test
@@ -706,11 +728,28 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(inkling2_attn_fa_test PROPERTIES
     LABELS "hip;gpu;models;inkling2"
     SKIP_RETURN_CODE 77)
+  # The one-pass attention of the reply steps against its formula, and a row
+  # alone against the row in a pass (no model file).
+  add_executable(inkling2_full_attention_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_full_attention_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_kernels.hip
+    ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_decode_attention.hip
+    ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_full_attention.hip
+    ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_prefill_attention.hip)
+  target_link_libraries(inkling2_full_attention_test PRIVATE hip::host)
+  target_compile_definitions(inkling2_full_attention_test PRIVATE
+    ENGINE_ENABLE_HIP=1)
+  add_test(NAME inkling2_full_attention_test
+    COMMAND inkling2_full_attention_test)
+  set_tests_properties(inkling2_full_attention_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
   # Split-K decode attention (V2) against the V1 oracle.
   add_executable(inkling2_decode_attention_test
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_decode_attention_test.cpp
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_kernels.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_decode_attention.hip
+    ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_full_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_prefill_attention.hip)
   target_link_libraries(inkling2_decode_attention_test PRIVATE hip::host)
   target_compile_definitions(inkling2_decode_attention_test PRIVATE
@@ -726,6 +765,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dattn_s2_test.cpp
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_kernels.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_decode_attention.hip
+    ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_full_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_prefill_attention.hip)
   target_link_libraries(inkling2_dattn_s2_test PRIVATE hip::host)
   target_compile_definitions(inkling2_dattn_s2_test PRIVATE
@@ -741,6 +781,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_dattn_q1_bench.cpp
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_kernels.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_decode_attention.hip
+    ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_full_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_prefill_attention.hip)
   target_link_libraries(inkling2_dattn_q1_bench PRIVATE hip::host)
   target_compile_definitions(inkling2_dattn_q1_bench PRIVATE
@@ -748,7 +789,7 @@ if (ENGINE_ENABLE_HIP)
   add_test(NAME inkling2_dattn_q1_bench
     COMMAND inkling2_dattn_q1_bench)
   set_tests_properties(inkling2_dattn_q1_bench PROPERTIES
-    LABELS "hip;gpu;models;inkling2"
+    LABELS "bench;models;inkling2"
     SKIP_RETURN_CODE 77)
   # End-to-end gate for V5 at depth (PPL20K + long greedy + speed).
   # Env (set by the run, not here): SUPERROC_INK_GGUF, SUPERROC_INK_PPL_TEXT,
@@ -760,7 +801,7 @@ if (ENGINE_ENABLE_HIP)
   add_test(NAME inkling2_depth_test COMMAND inkling2_depth_test)
   set_tests_properties(inkling2_depth_test PROPERTIES
     LABELS "hip;gpu;models;inkling2;external-model"
-    SKIP_RETURN_CODE 77)
+    SKIP_RETURN_CODE 77 TIMEOUT 1200)
 
   # Projector embeddings against the V1 dump of the test image.
   add_executable(inkling2_vision_test
@@ -779,7 +820,7 @@ if (ENGINE_ENABLE_HIP)
     superroc_core hip::host roc::hipblas roc::rocblas)
   add_test(NAME inkling2_vision_time COMMAND inkling2_vision_time)
   set_tests_properties(inkling2_vision_time PROPERTIES
-    LABELS "hip;gpu;models;inkling2;external-model"
+    LABELS "bench;models;inkling2;external-model"
     SKIP_RETURN_CODE 77)
 
   # Image rows through the text model, greedy reply, text PPL.

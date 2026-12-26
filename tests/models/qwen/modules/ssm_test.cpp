@@ -30,7 +30,10 @@
 #include "src/models/qwen/modules/modules.hpp"
 #include "src/models/qwen/state.hpp"
 #include "tests/models/qwen/support/synthetic_weights.hpp"
+#include "tests/testing/or_inf.hpp"
 #include "tests/testing/test_common.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -309,7 +312,7 @@ float MaxAbsDiff(std::span<const float> a, std::span<const float> b) {
   Check(a.size() == b.size(), "SSM comparison size mismatch");
   float m = 0.0F;
   for (std::size_t i = 0; i < a.size(); ++i) {
-    m = std::max(m, std::abs(a[i] - b[i]));
+    m = std::max(m, OrInf(std::abs(a[i] - b[i])));
   }
   return m;
 }

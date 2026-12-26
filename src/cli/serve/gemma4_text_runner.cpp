@@ -3,10 +3,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -15,12 +20,21 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/gemma4_messages.hpp"
+#include "src/cli/serve/gemma4_snapshot_size.hpp"
+#include "src/cli/serve/logging.hpp"
 #include "src/core/canonical.hpp"
+#include "src/core/env.hpp"
 #include "src/core/gguf_identity.hpp"
+#include "src/core/hip/state_memory.hpp"
 #include "src/core/json.hpp"
 #include "src/models/gemma4/chat_template.hpp"
+#include "src/models/gemma4/constraint.hpp"
+#include "src/models/gemma4/copy_check.hpp"
+#include "src/models/gemma4/draft_draw.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen/hip/mtp/kat_mtp_pmin.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 namespace superroc::server {
@@ -71,6 +85,20 @@ std::size_t CheckedAdd(std::size_t left, std::size_t right) {
   return left > std::numeric_limits<std::size_t>::max() - right
              ? std::numeric_limits<std::size_t>::max()
              : left + right;
+}
+
+/// After how many steps the chain of the MTP drafter looks at its proposal and
+/// ends when it is under the gate: the ones behind it would not be verified.
+/// SUPERROC_G4_DRAFT_LOOK: unset = after every step, 0 = never (every chain
+/// runs to its full length), N = after the first N.
+std::uint32_t DraftLooks() {
+  static const std::uint32_t looks = [] {
+    const char* env = core::GetEnv("SUPERROC_G4_DRAFT_LOOK");
+    return env == nullptr
+               ? std::numeric_limits<std::uint32_t>::max()
+               : static_cast<std::uint32_t>(std::strtoul(env, nullptr, 10));
+  }();
+  return looks;
 }
 
 bool IsSha256Hex(std::string_view value) {
@@ -136,41 +164,12 @@ std::vector<std::uint8_t> Gemma4CompatibilityIdentity(
 /// snapshot boundary rounds down to the same multiple.
 constexpr std::uint32_t kGemma4PrefillChunk = 2048;
 
-/// The engine's snapshot size at position P (the engine keeps the same
-/// formula beside its SaveSnapshot in gemma4_engine.cpp): header, then per
-/// full block the V-hat rows 0..P-1, then per sliding block the K and V rows
-/// of positions max(0, P - window + 1) floored to 16 .. P - 1, F16 as stored.
-std::size_t Gemma4SnapshotBytes(const models::gemma4::Config& c,
-                                std::uint32_t p) {
-  // SnapshotHeader is six uint32 words (magic, layout version, position,
-  // ring rows, window, block count), then one pattern byte and two uint32
-  // words per block.
-  const std::size_t header = sizeof(std::uint32_t) * 6 +
-                             (1 + 2 * sizeof(std::uint32_t)) * c.block_count;
-  const std::uint32_t raw =
-      p + 1 > c.sliding_window ? p + 1 - c.sliding_window : 0;
-  const std::uint32_t first = raw & ~std::uint32_t{15};
-  std::size_t bytes = header;
-  for (std::uint32_t b = 0; b < c.block_count; ++b) {
-    const std::size_t row = 2ULL * c.HeadCountKv(b) * c.HeadDim(b);
-    bytes += c.IsFull(b) ? row * p : 2 * row * (p - first);
-  }
-  return bytes;
-}
-
-std::string ToGemmaRoleName(tokenization::ChatRole role) {
-  switch (role) {
-    case tokenization::ChatRole::kSystem:
-    case tokenization::ChatRole::kDeveloper:
-      return "system";
-    case tokenization::ChatRole::kUser:
-      return "user";
-    case tokenization::ChatRole::kAssistant:
-      return "assistant";
-    case tokenization::ChatRole::kTool:
-      return "tool";
-  }
-  return "user";
+/// Where a prompt step from `offset` ends: after one chunk at most.
+std::size_t ChunkEnd(std::span<const TextRunnerToken> prompt,
+                     std::size_t offset, std::size_t max_input_tokens) {
+  return std::min(
+      prompt.size(),
+      offset + std::min<std::size_t>(max_input_tokens, kGemma4PrefillChunk));
 }
 
 }  // namespace
@@ -189,6 +188,7 @@ void Gemma4RunnerState::Invalidate() noexcept {
   }
   // The reset cleared the verify hidden rows the drafted chain reads.
   pending_ = PendingFrontier{};
+  kept_ = {};
   cycle_start_ = std::nullopt;
 }
 
@@ -246,11 +246,14 @@ Gemma4TextRunner::Gemma4TextRunner(
     std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
     std::string model_name, std::uint32_t max_context,
     std::string artifact_fingerprint, std::string draft_artifact_fingerprint,
-    std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash)
+    std::shared_ptr<hip::QwenDFlashGpuDraftBackend> dflash, float draft_p_min,
+    bool copies)
     : engine_(std::move(engine)),
       drafter_(std::move(drafter)),
       max_draft_tokens_(std::min(max_draft_tokens,
-                                 models::gemma4::gpu::Engine::kVerifyRows - 1)),
+                                 models::gemma4::gpu::Engine::kStepRows - 1)),
+      draft_p_min_(draft_p_min),
+      copies_(copies),
       tokenizer_(std::move(tokenizer)),
       model_name_(std::move(model_name)),
       max_context_(max_context != 0 &&
@@ -258,6 +261,11 @@ Gemma4TextRunner::Gemma4TextRunner(
                        ? max_context
                        : engine_->config().context_length),
       dflash_(std::move(dflash)) {
+  if (dflash_ != nullptr) {
+    dflash_context_.emplace(
+        dflash_->TargetHistoryCapacity(),
+        dflash_->TargetHiddenLayerIds().size() * engine_->config().hidden_size);
+  }
   // The template's tool-RESULT opener is a control marker: generation ends
   // there, like an end-of-turn token (see IsStop).
   if (const auto special =
@@ -284,6 +292,10 @@ Gemma4TextRunner::Gemma4TextRunner(
 
 Gemma4TextRunner::~Gemma4TextRunner() = default;
 
+bool Gemma4TextRunner::RoutesExperts() const noexcept {
+  return engine_->config().expert_count != 0;
+}
+
 TextRunnerDescriptor Gemma4TextRunner::Descriptor() const {
   TextRunnerDescriptor d;
   d.model_id = model_name_;
@@ -296,13 +308,20 @@ TextRunnerDescriptor Gemma4TextRunner::Descriptor() const {
   // prefills only the new tokens.
   d.capabilities.snapshot = true;
   d.capabilities.fork = true;
+  // Every copy is a host buffer of its own: dropping one frees its memory.
+  d.capabilities.snapshot_device_copies = true;
   // A finished turn keeps the live engine state (rings and planes) and the
   // next turn prefills only the tokens past the shared prefix.
   d.capabilities.prefix_reuse = true;
-  // With a drafter the runner's decode step publishes a whole drafted cycle
+  // The stable boundary is saved behind the pass that runs over it, for the
+  // disk too. The canonical cache promises a restored state the passes of a
+  // cold run and keeps the boundary between two chunks.
+  d.capabilities.in_pass_checkpoint = !core::CanonicalCacheOn();
+  d.capabilities.in_pass_checkpoint_disk = !core::CanonicalCacheOn();
+  // With drafts the runner's decode step publishes a whole drafted cycle
   // per call, so the scheduler must take the multi-token decode path. Plain
   // serving stays on the one-token path.
-  d.capabilities.multi_token_decode = drafter_ != nullptr || dflash_ != nullptr;
+  d.capabilities.multi_token_decode = Drafts();
   // QwenTokenizer::Decode is the exact concatenation of the per-token pieces
   // this runner publishes (DecodeTokenCopy), the same pieces the template
   // joins, so the incremental stream is exact and stop sequences can match
@@ -344,12 +363,10 @@ TextRunnerResourceClaim Gemma4TextRunner::ResourceClaim() const {
   c.state_capacity_bytes = std::nullopt;
   c.per_request_state_bytes = std::nullopt;
   c.temporary_scratch_bytes = std::nullopt;
-  // Eight snapshots at a 2,600-token prompt (the seat follow-up probe): each
-  // is the ring rows and the V-hat plane rows the engine reports plus the
-  // frontier logits the snapshot carries.
-  c.retained_snapshot_capacity_bytes =
-      8 * (Gemma4SnapshotBytes(engine_->config(), /*position=*/2600) +
-           engine_->config().vocab_size * sizeof(float));
+  // The copies are host buffers of their own, so free memory limits them. With
+  // little of it, eight conversations of 2,600 tokens stay.
+  ClaimHostSnapshots(c,
+                     8 * Gemma4SavedConversationBytes(engine_->config(), 2600));
   c.requires_device_runtime_lock = true;
   return c;
 }
@@ -360,9 +377,22 @@ std::vector<TextExecutionPlan> Gemma4TextRunner::SupportedPlans() const {
   return plans;
 }
 
+std::shared_ptr<const sampling::ConstraintVocabulary>
+Gemma4TextRunner::BuildConstraintVocabulary() const {
+  return std::make_shared<const sampling::ConstraintVocabulary>(
+      tokenizer_->GetVocabSize(), [this](std::uint32_t id) {
+        return models::gemma4::ConstraintPiece(*tokenizer_, id);
+      });
+}
+
 std::vector<TextRunnerToken> Gemma4TextRunner::Tokenize(
     std::string_view text) const {
   return tokenizer_->Encode(text);
+}
+
+std::vector<TextRunnerToken> Gemma4TextRunner::TokenizeText(
+    std::string_view text) const {
+  return tokenizer_->Encode(text, {.parse_special_tokens = false});
 }
 
 std::optional<TextRunnerToken> Gemma4TextRunner::RawPromptBos() const {
@@ -378,49 +408,13 @@ std::optional<std::vector<TextRunnerToken>> Gemma4TextRunner::RenderAndTokenize(
   // throws: the chat path must answer a malformed request with HTTP 400, not
   // with an empty 200 (the nullopt this function used to return for tools
   // read as "empty prompt" and the request was answered with no run at all).
-  std::vector<gchat::Message> messages;
-  messages.reserve(request.messages.size());
-  for (const auto& m : request.messages) {
-    gchat::Message out;
-    out.role = ToGemmaRoleName(m.role);
-    out.content = superroc::json::Value(m.content);
-    out.reasoning = m.thought;
-    out.tool_calls.reserve(m.tool_calls.size());
-    for (const auto& c : m.tool_calls) {
-      gchat::ToolCall call;
-      call.name = c.name;
-      // The template renders an object argument key by key (keys sorted).
-      // A string argument arrives as its raw text (is_string, the HTTP
-      // layer keeps strings verbatim), a typed one as its JSON text from
-      // the request parse.
-      auto arguments = superroc::json::Value::object();
-      for (const auto& a : c.arguments) {
-        if (a.is_string) {
-          arguments[a.name] = superroc::json::Value(a.value);
-          continue;
-        }
-        superroc::json::Value value;
-        try {
-          value = superroc::json::parse(a.value);
-        } catch (const std::exception& error) {
-          throw std::invalid_argument(
-              "tool call argument '" + a.name +
-              "' is not valid JSON: " + std::string(error.what()));
-        }
-        arguments[a.name] =
-            value.is_null() ? superroc::json::Value(a.value) : std::move(value);
-      }
-      call.arguments = std::move(arguments);
-      out.tool_calls.push_back(std::move(call));
-    }
-    messages.push_back(std::move(out));
-  }
+  const std::vector<gchat::Message> messages =
+      ToGemmaMessages(request.messages);
 
   gchat::RenderOptions options;
   options.add_generation_prompt = true;
-  // The artifact template's default is thinking off; the request's
-  // enable_thinking (chat_template_kwargs) overrides it.
-  options.enable_thinking = request.reasoning.enabled.value_or(false);
+  options.enable_thinking =
+      request.reasoning.enabled.value_or(ThinksByDefault());
   options.tools.reserve(request.tools.size());
   for (const auto& tool : request.tools) {
     if (!tool.definition_json.empty()) {
@@ -487,13 +481,15 @@ std::optional<TextPreparedPrompt> Gemma4TextRunner::PreparePrompt(
   // Stable frontier like the Qwen text path: the template appends messages
   // only, so a follow-up that rewrites the assistant framing (for example by
   // dropping the reasoning) diverges exactly where the continued render
-  // does. Rounding to a multiple of the prefill chunk lets a restored state
-  // continue with a cold run's own chunk sequence, but a boundary below one
-  // chunk would round to zero — no retained fallback, and a first turn whose
-  // only persisted checkpoint is the complete prompt's assistant framing,
-  // which a continued conversation can never exact-prefix-match. Keep the
-  // unrounded boundary when the rounded one is zero; the disk tier's
-  // shared-prefix boundaries restore at the same unrounded positions.
+  // does. It is saved behind the pass that runs over it (PrefillThrough), so
+  // the prompt runs in the chunks it always had. With the canonical cache a
+  // restored state has to continue with a cold run's own chunks, so the
+  // boundary rounds down to the end of one there. Below one chunk that would
+  // be zero — no retained fallback, and a first turn whose only persisted
+  // checkpoint is the complete prompt's assistant framing, which a continued
+  // conversation can never exact-prefix-match — so that cache cuts the prompt
+  // at the boundary itself; the disk tier's shared-prefix boundaries restore
+  // at the same unrounded positions.
   auto continuation = request;
   continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
   if (const auto continued = RenderAndTokenize(continuation)) {
@@ -504,7 +500,8 @@ std::optional<TextPreparedPrompt> Gemma4TextRunner::PreparePrompt(
         prepared.tokens.begin());
     const std::size_t aligned =
         stable / kGemma4PrefillChunk * kGemma4PrefillChunk;
-    prepared.cache_prefix_tokens = aligned != 0 ? aligned : stable;
+    prepared.cache_prefix_tokens =
+        core::CanonicalCacheOn() && aligned != 0 ? aligned : stable;
   }
   return prepared;
 }
@@ -516,13 +513,7 @@ std::string Gemma4TextRunner::Decode(
 
 TextGenerationBackend::InitialOutputState Gemma4TextRunner::InitialOutputState(
     const ChatRequest& request) const {
-  // Thinking on leaves the channel open in the render, so the model's first
-  // bytes are `<|channel>thought\n` reasoning content. Thinking off closes
-  // an empty thought block in the prompt itself and the reply starts as
-  // content.
-  return request.reasoning.enabled.value_or(false)
-             ? TextGenerationBackend::InitialOutputState::kReasoning
-             : TextGenerationBackend::InitialOutputState::kContent;
+  return Gemma4InitialOutputState(request);
 }
 
 std::unique_ptr<TextRunnerState> Gemma4TextRunner::CreateState() const {
@@ -536,15 +527,65 @@ std::unique_ptr<TextRunnerState> Gemma4TextRunner::CreateState() const {
   ++states_created_;
   std::vector<float> logits(engine_->config().vocab_size);
   std::vector<float> verify_logits(
-      (drafter_ != nullptr || dflash_ != nullptr)
+      Drafts()
           ? static_cast<std::size_t>(models::gemma4::gpu::Engine::kVerifyRows) *
                 engine_->config().vocab_size
           : std::size_t{0});
-  auto state = std::make_unique<Gemma4RunnerState>(engine_, std::move(logits),
-                                                   std::move(verify_logits));
+  auto state = std::make_unique<Gemma4RunnerState>(
+      engine_, std::move(logits), std::move(verify_logits),
+      copies_ ? std::make_unique<CopyDrafts>(
+                    speculative::MakeNumberedSource(*tokenizer_),
+                    models::gemma4::CopyRows(),
+                    models::gemma4::CopyCheckCost(
+                        engine_->config().expert_count != 0,
+                        models::gemma4::CopyRows()))
+              : nullptr);
   state->engine().Reset();
   state->set_position(0);
   return state;
+}
+
+std::optional<std::size_t> Gemma4TextRunner::PrefillCheckpointBytes(
+    const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+    std::size_t offset, std::size_t max_input_tokens,
+    std::size_t boundary) const {
+  const std::size_t end = ChunkEnd(prompt, offset, max_input_tokens);
+  if (core::CanonicalCacheOn() || boundary >= end ||
+      !RequireGemma4State(state).engine().PromptChunkHolds(
+          static_cast<std::uint32_t>(offset), static_cast<std::uint32_t>(end),
+          static_cast<std::uint32_t>(boundary))) {
+    return std::nullopt;
+  }
+  return SavedConversationBytes(boundary, nullptr);
+}
+
+TextPrefillStep Gemma4TextRunner::PrefillThrough(
+    TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+    std::size_t offset, std::size_t max_input_tokens, std::size_t boundary,
+    std::unique_ptr<TextRunnerSnapshot>* checkpoint,
+    const std::function<std::unique_ptr<TextRunnerSnapshot>()>&) const {
+  auto step = Prefill(state, prompt, offset, max_input_tokens);
+  if (checkpoint == nullptr) {
+    return step;
+  }
+  const auto started = std::chrono::steady_clock::now();
+  models::gemma4::gpu::StateCopy snap;
+  std::vector<float> logits(engine_->config().vocab_size);
+  std::string error;
+  if (RequireGemma4State(state).engine().SaveSnapshotBehind(
+          static_cast<std::uint32_t>(boundary), snap, logits, &error)) {
+    *checkpoint = std::make_unique<Gemma4RunnerSnapshot>(
+        engine_, std::move(snap), static_cast<std::uint32_t>(boundary),
+        std::move(logits));
+  } else {
+    // The reply does not need the copy; the pool counts it as missing.
+    Logger::Warn("cache", "event=gemma4_snapshot_behind_failed tokens=" +
+                              std::to_string(boundary) + " what=" + error);
+  }
+  step.checkpoint_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  return step;
 }
 
 TextPrefillStep Gemma4TextRunner::Prefill(
@@ -557,6 +598,7 @@ TextPrefillStep Gemma4TextRunner::Prefill(
   // cycle marker belong to the previous request's decode steps.
   s.ClearPending();
   s.set_cycle_start(std::nullopt);
+  s.kept() = {};
 
   if (offset == 0) {
     engine.Reset();
@@ -570,27 +612,31 @@ TextPrefillStep Gemma4TextRunner::Prefill(
     }
     if (dflash_ != nullptr) {
       // A fresh prefill rebuilds the DFlash drafter's history from the
-      // prompt's captured taps; the buffers stay armed across requests
-      // (per-request hipMalloc of ~200 MB would dominate small prompts).
-      dflash_committed_.clear();
-      dflash_prompt_taps_.clear();
+      // prompt's captured taps.
       dflash_armed_ = false;
       dflash_->Reset();
-      std::string error;
-      if (!engine.EnableTapCapture(dflash_->TargetHiddenLayerIds(), &error)) {
-        throw std::runtime_error("gemma4 tap capture failed: " + error);
-      }
     }
   } else if (offset != s.position() || offset != engine.Position()) {
     throw std::logic_error(
         "gemma4: prefill offset does not match the session position");
   }
+  if (dflash_ != nullptr) {
+    // Before a restored prompt too: it may be this process's first. The
+    // buffers stay armed across requests (a hipMalloc of ~200 MB per request
+    // would dominate small prompts).
+    std::string error;
+    if (!engine.EnableTapCapture(dflash_->TargetHiddenLayerIds(), &error)) {
+      throw std::runtime_error("gemma4 tap capture failed: " + error);
+    }
+  }
 
-  const std::size_t end = std::min(prompt.size(), offset + max_input_tokens);
+  // One engine chunk per step: the passes are the ones a longer step would
+  // run, a request that arrives waits for one of them instead of the whole
+  // prompt, and the engine keeps the tap rows of its last chunk only.
+  const std::size_t end = ChunkEnd(prompt, offset, max_input_tokens);
   // Decode-ready only at the prompt frontier: the scheduler requires
   // decode_ready == (offset + consumed == prompt.size()).
   const bool frontier = end == prompt.size() && end > offset;
-  const bool taps_armed = dflash_ != nullptr && !engine.TapLayers().empty();
   if (end > offset) {
     std::vector<std::int32_t> tokens;
     tokens.reserve(end - offset);
@@ -604,48 +650,22 @@ TextPrefillStep Gemma4TextRunner::Prefill(
                         frontier ? s.logits().data() : nullptr, &error)) {
       throw std::runtime_error("gemma4 prefill failed: " + error);
     }
-    dflash_committed_.insert(
-        dflash_committed_.end(),
-        prompt.begin() + static_cast<std::ptrdiff_t>(offset),
-        prompt.begin() + static_cast<std::ptrdiff_t>(end));
-    if (taps_armed) {
-      const std::size_t width =
-          engine.TapLayers().size() * engine.config().hidden_size;
-      const std::uint32_t rows = engine.PromptTapRows();
-      if (rows != 0) {
-        dflash_prompt_taps_.resize(dflash_prompt_taps_.size() +
-                                   static_cast<std::size_t>(rows) * width);
-        if (!engine.CopyPromptTaps(
-                std::span<float>(dflash_prompt_taps_.data() +
-                                     dflash_prompt_taps_.size() -
-                                     static_cast<std::size_t>(rows) * width,
-                                 static_cast<std::size_t>(rows) * width),
-                &error)) {
-          throw std::runtime_error("gemma4 prompt tap copy failed: " + error);
-        }
-      }
-      if (frontier && !dflash_armed_ &&
-          dflash_committed_.size() == engine.Position()) {
-        // One prime per fresh prompt: the backend consumes the whole
-        // prompt's taps (its window skips the leading rows itself).
-        const std::uint32_t capacity = dflash_->TargetHistoryCapacity();
-        const std::uint32_t position =
-            static_cast<std::uint32_t>(dflash_committed_.size());
-        const speculative::DraftTargetContext context{
-            .prompt_tokens = dflash_committed_,
-            .prompt_hidden_states = dflash_prompt_taps_,
-            .hidden_size = width,
-            .first_token = 0,
-            .skip_tokens = position > capacity ? position - capacity : 0,
-            .hidden_device = nullptr,
-        };
-        if (!dflash_->PrimeTargetContext(context)) {
-          throw std::runtime_error("gemma4 DFlash prompt prime failed");
-        }
-        dflash_armed_ = true;
-      }
+    if (drafter_ != nullptr) {
+      drafter_->NoteContext(tokens);
+    }
+    if (dflash_ != nullptr) {
+      // A drafter that cannot follow costs this reply its drafts, nothing
+      // else: every token is the target's own.
+      dflash_armed_ =
+          dflash_context_->Read(*dflash_, dflash_armed_, prompt, offset, end,
+                                [&](std::size_t row, std::span<float> rows) {
+                                  return engine.CopyPromptTaps(row, rows);
+                                });
     }
     s.set_position(engine.Position());
+    if (frontier && s.copies() != nullptr) {
+      s.copies()->Start(prompt);
+    }
     if (frontier) {
       // The scheduler arms this hook for multi-token runners so the first
       // token publishes inside the step that ends the prompt (its draft
@@ -671,7 +691,21 @@ TextDecodeSelection Gemma4TextRunner::SelectNext(
   if (logits.empty()) {
     throw std::runtime_error("gemma4: SelectNext with no logits");
   }
-  const auto token = static_cast<TextRunnerToken>(sampler.Sample(logits));
+  std::optional<sampling::TokenId> decided;
+  if (s.kept().complete) {
+    if (!sampler.logprobs_enabled()) {
+      decided = sampler.Sample(s.kept().View());
+    }
+    if (!decided) {
+      std::string error;
+      if (!s.engine().StepLogits(logits.data(), &error)) {
+        throw std::runtime_error("gemma4 step logits failed: " + error);
+      }
+      s.kept() = {};
+    }
+  }
+  const auto token =
+      static_cast<TextRunnerToken>(decided ? *decided : sampler.Sample(logits));
   if (IsStop(s, token)) {
     return TextDecodeSelection{true, 0, {}};
   }
@@ -714,8 +748,15 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
     throw std::invalid_argument(
         "text runner decode step budget must be at least one token");
   }
-  if (drafter_ == nullptr && dflash_ == nullptr) {
-    return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+  if (!Drafts()) {
+    auto selection = SelectNext(state, sampler);
+    TextDecodeStep plain;
+    plain.stop = selection.stop;
+    if (!selection.stop) {
+      Step(state, selection.token, sampler.PartialLogitSlack());
+      plain.selections.push_back(std::move(selection));
+    }
+    return plain;
   }
   Gemma4RunnerState& s = RequireGemma4State(state);
   const std::size_t vocab = engine_->config().vocab_size;
@@ -755,11 +796,6 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
     pending.logprobs = capture_for(row, token);
     pending.chain_row = chain_row;
     pending.chain_live = true;
-    // The next cycle samples from the row after this token: accept it here,
-    // on the working copy, exactly when plain serving would have accepted it
-    // (before that sample), so penalized requests stay on the plain-path
-    // distributions.
-    working.Accept(token);
   };
 
   TextDecodeStep step;
@@ -785,6 +821,10 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
       step.stop = true;
       return step;
     }
+    // The last cycle published nothing of it, so the pool's sampler does not
+    // know this token yet: the rows after it must see it in the history and
+    // in the thought's phase, as plain serving would.
+    working.Accept(frontier);
   } else {
     const auto logits = s.logits();
     if (logits.empty()) {
@@ -800,15 +840,28 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
     }
     frontier_logprobs = capture_for(logits, frontier);
     working.Accept(frontier);
+    // Right behind a prompt the drafter goes on from the prompt's last row.
+    static const bool from_prompt = [] {
+      const char* env = core::GetEnv("SUPERROC_G4_DRAFT_FROM_PROMPT");
+      return env == nullptr || std::string_view(env) != "0";
+    }();
+    if (from_prompt) {
+      chain_hidden = s.engine().PromptHidden();
+    }
   }
 
-  // 2) Draft the proposals for the rows after the frontier. MTP drafts a
-  // chain from the pre-output-norm hidden row of the verify row that
-  // produced the pending frontier; the first cycle after a prefill, a
-  // restore or a plain decode step has no such row and runs undrafted.
+  // 2) Draft the proposals for the rows after the frontier. Where the reply
+  // repeats the conversation they are copied from there, which costs nothing
+  // and reaches further than a drafter; the drafter gets its turn otherwise.
+  // Every drafter goes on from the rows the target verified, whoever proposed
+  // them.
+  // MTP drafts a chain from the pre-output-norm hidden row of the verify row
+  // that produced the pending frontier, or of the prompt's last row; the first
+  // cycle after a restore or a plain decode step has no such row and runs
+  // undrafted.
   // DFlash2 proposes a whole block from the drafter's diffusion over the
   // target's captured taps (fed per committed row below); a restore
-  // disarms it until the next fresh prefill re-primes it.
+  // disarms it until the prompt step after it re-primes it.
   // AUTO (both drafters loaded): every request starts on DFlash2 and, once
   // the state's draft_auto rule fired, the rest of the request drafts with
   // MTP (an MTP cycle without a live chain row runs undrafted; DFlash2
@@ -819,8 +872,23 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
   bool mtp_cycle = false;
   std::int32_t drafts[models::gemma4::gpu::Engine::kVerifyRows - 1];
   std::uint32_t depth = 0;
-  if (mtp_turn && chain_hidden != nullptr && max_tokens >= 2 &&
-      s.engine().DrafterView(&view)) {
+  bool copied = false;
+  bool draws = false;
+  std::vector<models::gemma4::DraftRow> draw_rows;
+  if (s.copies() != nullptr) {
+    const auto copy =
+        s.copies()->Propose(frontier, s.engine().Position(),
+                            static_cast<std::uint32_t>(std::min<std::size_t>(
+                                max_tokens - 1, std::size(drafts))),
+                            working.config().uses_random_sampling());
+    std::ranges::copy(copy, drafts);
+    depth = static_cast<std::uint32_t>(copy.size());
+    copied = depth != 0;
+  }
+  if (copied) {
+    // The rows are verified below like any other proposal.
+  } else if (mtp_turn && chain_hidden != nullptr && max_tokens >= 2 &&
+             s.engine().DrafterView(&view)) {
     mtp_cycle = true;
     std::string error;
     depth = std::min<std::uint32_t>(max_draft_tokens_,
@@ -831,16 +899,51 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
       depth = std::min<std::uint32_t>(depth,
                                       Gemma4DraftAutoSwitch::kMtpDraftTokens);
     }
+    float probability[models::gemma4::gpu::Engine::kVerifyRows - 1];
+    std::uint32_t drafted = 0;
+    draws = !auto_both && models::gemma4::DrawsDrafts(working.config()) &&
+            !working.NeedsConstraintMask() && !working.logprobs_enabled() &&
+            !working.config().penalties_enabled();
+    std::function<std::int32_t(std::span<const float>,
+                               std::span<const std::uint32_t>)>
+        draw_fn;
+    const std::function<std::int32_t(
+        std::span<const float>, std::span<const std::uint32_t>)>* draw_ptr =
+        nullptr;
+    if (draws) {
+      draw_rows.clear();
+      draw_rows.reserve(depth);
+      const float temperature = working.config().temperature;
+      draw_fn = [&](std::span<const float> scores,
+                    std::span<const std::uint32_t> map) -> std::int32_t {
+        draw_rows.push_back(models::gemma4::DrawDraft(
+            scores, map, temperature, working.mutable_rng_state()));
+        return draw_rows.back().token;
+      };
+      draw_ptr = &draw_fn;
+    }
     if (!drafter_->Draft(view, static_cast<std::int32_t>(frontier),
                          chain_hidden, s.engine().Position(), depth, drafts,
-                         s.engine().Stream(), &error)) {
+                         s.engine().Stream(), &error,
+                         draws || draft_p_min_ > 0.0F ? probability : nullptr,
+                         draft_p_min_, &drafted, DraftLooks(), draw_ptr)) {
       // The chain misses one cycle and continues undrafted: the replies stay
       // exact, only the pace drops back to plain decode arithmetic.
       depth = 0;
+      draws = false;
+      draw_rows.clear();
+    } else if (draws) {
+      // A drawn token is never thrown away for its own probability.
+      depth = drafted;
+    } else if (draft_p_min_ > 0.0F) {
+      // A drafted token costs a verification row, far more than its draft
+      // step: the ones from the first unsure proposal on are not verified.
+      depth = static_cast<std::uint32_t>(
+          hip::MtpConfidentPrefix({probability, drafted}, draft_p_min_));
     }
   } else if (dflash_ != nullptr && !mtp_turn && dflash_armed_ &&
-             max_tokens >= 2 && !dflash_committed_.empty() &&
-             dflash_committed_.size() == s.engine().Position()) {
+             max_tokens >= 2 &&
+             dflash_context_->tokens().size() == s.engine().Position()) {
     const std::uint32_t budget = std::min<std::uint32_t>(
         max_draft_tokens_, static_cast<std::uint32_t>(max_tokens - 1));
     if (budget != 0) {
@@ -851,19 +954,19 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
       // the sampled verify below accepts rows row-by-row, so sampled
       // requests keep the plain-path distributions exactly like the MTP
       // chain's greedy drafts do.
-      const std::size_t suffix_begin =
-          dflash_committed_.size() > 63 ? dflash_committed_.size() - 63 : 0;
-      std::vector<tokenization::TokenId> anchor_span(
-          dflash_committed_.begin() + static_cast<std::ptrdiff_t>(suffix_begin),
-          dflash_committed_.end());
+      const auto committed = dflash_context_->tokens();
+      const auto suffix =
+          committed.last(std::min<std::size_t>(committed.size(), 63));
+      std::vector<tokenization::TokenId> anchor_span(suffix.begin(),
+                                                     suffix.end());
       anchor_span.push_back(static_cast<tokenization::TokenId>(frontier));
       try {
         const auto proposal =
             dflash_->Propose(anchor_span, s.engine().Position(), budget);
         depth = std::min<std::uint32_t>(
             static_cast<std::uint32_t>(proposal.tokens.size()),
-            static_cast<std::uint32_t>(
-                models::gemma4::gpu::Engine::kVerifyRows - 1));
+            static_cast<std::uint32_t>(models::gemma4::gpu::Engine::kStepRows -
+                                       1));
         for (std::uint32_t i = 0; i < depth; ++i) {
           drafts[i] = static_cast<std::int32_t>(proposal.tokens[i]);
         }
@@ -892,13 +995,61 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
   for (std::uint32_t i = 0; i < depth; ++i) {
     rows_in[i + 1] = drafts[i];
   }
+  // The logits come to the host only for a request that computes with them. A
+  // greedy one takes the device's argmax, row by row as long as the sampler
+  // says that it is the token: a budget, a guard or a ban can divert any row,
+  // and that row is fetched then.
   auto* row_logits = s.verify_logits().data();
+  static const bool ids_only = [] {
+    const char* env = core::GetEnv("SUPERROC_G4_VERIFY_IDS");
+    return env == nullptr || std::string_view(env) != "0";
+  }();
+  const auto& request = working.config();
+  const bool computes =
+      request.temperature != 0.0F || request.penalties_enabled();
+  // A constrained request takes no device shortcut: the argmax is the best
+  // token of the whole row, and the grammar may refuse it. Every row comes to
+  // the host and the sampler picks through its mask, one row at a time (the
+  // Qwen executor's SampleVerificationLogits does the same).
+  const bool constrained = working.NeedsConstraintMask();
+  // With the two-stage head such a request gets each row's tokens near the
+  // best one. It asks for the whole row when they do not decide its token.
+  const auto slack = !constrained && s.engine().HasTwoStageHead() && ids_only
+                         ? working.PartialLogitSlack()
+                         : std::optional<float>{};
+  std::vector<sampling::PartialLogitRow> kept_rows;
+  const bool host_rows = constrained || !ids_only ||
+                         working.logprobs_enabled() || (computes && !slack);
   std::string verify_error;
   s.set_cycle_start(s.engine().Position());
-  if (!s.engine().Verify(rows_in, depth + 1, argmax, row_logits,
-                         &verify_error)) {
+  if (!s.engine().Verify(rows_in, depth + 1, argmax,
+                         host_rows ? row_logits : nullptr, &verify_error, slack,
+                         computes ? &kept_rows : nullptr)) {
     throw std::runtime_error("gemma4 drafted verify failed: " + verify_error);
   }
+  const auto logits_of = [&](std::uint32_t row) {
+    return std::span<float>(row_logits + row * vocab, vocab);
+  };
+  const auto token_of = [&](std::uint32_t row) {
+    if (constrained) {
+      return static_cast<TextRunnerToken>(working.Sample(logits_of(row)));
+    }
+    const std::int32_t best = argmax[row];
+    if (!host_rows && best >= 0 &&
+        working.CanSelectArgmax(static_cast<sampling::TokenId>(best), false)) {
+      return static_cast<TextRunnerToken>(best);
+    }
+    if (row < kept_rows.size() && kept_rows[row].complete) {
+      if (const auto token = working.Sample(kept_rows[row].View())) {
+        return static_cast<TextRunnerToken>(*token);
+      }
+    }
+    if (!host_rows && !s.engine().CopyVerifyLogits(row, logits_of(row).data(),
+                                                   &verify_error)) {
+      throw std::runtime_error("gemma4 drafted verify failed: " + verify_error);
+    }
+    return static_cast<TextRunnerToken>(working.Sample(logits_of(row)));
+  };
 
   // 4) Walk the rows: each row's token is what plain serving would publish;
   // a row continues the chain only when its token equals the proposal fed to
@@ -915,9 +1066,54 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
   // the kept rows' argmax values.
   std::int32_t observed[models::gemma4::gpu::Engine::kVerifyRows];
   std::uint32_t observed_count = 0;
+  if (draws && draw_rows.size() < depth) {
+    throw std::runtime_error("gemma4 drafted verify failed: draw rows missing");
+  }
   while (walked < depth) {
-    const auto row = std::span<const float>(row_logits + walked * vocab, vocab);
-    const auto token = static_cast<TextRunnerToken>(working.Sample(row));
+    std::span<const float> row = logits_of(walked);
+    TextRunnerToken token = 0;
+    bool draw_accepted = false;
+    if (draws) {
+      // The drawn proposal's accept by p/q: the target's filtered
+      // distribution of this row, one accept uniform, and on rejection a
+      // residual draw. A rejection ends the chain even when the residual
+      // happens to equal the draft.
+      std::optional<sampling::SamplingDistribution> kept_dist;
+      if (walked < kept_rows.size() && kept_rows[walked].complete) {
+        kept_dist = working.Distribution(kept_rows[walked].View());
+      }
+      sampling::SamplingDistribution distribution;
+      if (kept_dist.has_value()) {
+        distribution = *kept_dist;
+        row = logits_of(walked);
+      } else {
+        const std::span<float> full = logits_of(walked);
+        if (!host_rows &&
+            !s.engine().CopyVerifyLogits(walked, full.data(), &verify_error)) {
+          throw std::runtime_error("gemma4 drafted verify failed: " +
+                                   verify_error);
+        }
+        distribution = working.Distribution(
+            std::span<const float>(full.data(), full.size()));
+        row = full;
+      }
+      const auto draft_token = static_cast<sampling::TokenId>(drafts[walked]);
+      const float q = draw_rows[walked].q;
+      if (working.Uniform() * q < distribution.probability(draft_token)) {
+        token = static_cast<TextRunnerToken>(draft_token);
+        draw_accepted = true;
+      } else {
+        token = static_cast<TextRunnerToken>(distribution.SampleResidual(
+            std::span<const sampling::TokenId>(draw_rows[walked].ids.data(),
+                                               draw_rows[walked].ids.size()),
+            std::span<const float>(draw_rows[walked].probs.data(),
+                                   draw_rows[walked].probs.size()),
+            working.mutable_rng_state()));
+        draw_accepted = false;
+      }
+    } else {
+      token = token_of(walked);
+    }
     if (IsStop(s, token)) {
       // The stop token is published by no selection and committed by no row:
       // rows 0..walked stay (their inputs are the published tokens), the
@@ -935,7 +1131,10 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
       observed[observed_count++] = static_cast<std::int32_t>(token);
       break;
     }
-    if (token == static_cast<TextRunnerToken>(drafts[walked])) {
+    const bool confirmed_here =
+        draws ? draw_accepted
+              : token == static_cast<TextRunnerToken>(drafts[walked]);
+    if (confirmed_here) {
       // Confirmed proposal: published here, committed as the next row's
       // input by keeping that row.
       step.selections.push_back(make_selection(row, token, std::nullopt));
@@ -954,9 +1153,8 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
   }
   if (!stopped && !pending.valid && walked == depth) {
     // Every proposal confirmed: row depth's own token is the next frontier.
-    const auto row = std::span<const float>(
-        row_logits + static_cast<std::size_t>(depth) * vocab, vocab);
-    const auto token = static_cast<TextRunnerToken>(working.Sample(row));
+    const std::span<const float> row = logits_of(depth);
+    const auto token = token_of(depth);
     if (IsStop(s, token)) {
       // The row's own token is the stop: like the walk's stop case, publish
       // and commit nothing more (the committed rows end at the published
@@ -991,33 +1189,45 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
     // and the committed-token span must match the retained engine position.
     // AUTO: cycles after the switch leave the backend alone (no active
     // proposal; the bookkeeping would only trip its refuse path).
-    FeedDFlashTaps(state, 0, kept);
-    try {
-      // The proposal stays active until the feedback, armed or not.
-      std::vector<tokenization::TokenId> accepted(drafts, drafts + confirmed);
-      dflash_->AcceptFeedback(
-          accepted, pending.valid
-                        ? static_cast<tokenization::TokenId>(pending.token)
-                        : tokenization::TokenId{0});
-    } catch (const std::exception& error) {
-      static std::atomic<bool> reported{false};
-      if (!reported.exchange(true)) {
-        std::fprintf(stderr,
-                     "gemma4 dflash: proposal feedback refused (%s); "
-                     "drafting disarms\n",
-                     error.what());
+    // Without a proposal there is nothing to report, and a drafter that does
+    // not follow this reply takes no rows.
+    if (dflash_armed_) {
+      FeedDFlashTaps(state, 0, kept);
+    }
+    if (depth != 0 && !copied) {
+      try {
+        // The proposal stays active until the feedback, armed or not.
+        std::vector<tokenization::TokenId> accepted(drafts, drafts + confirmed);
+        dflash_->AcceptFeedback(
+            accepted, pending.valid
+                          ? static_cast<tokenization::TokenId>(pending.token)
+                          : tokenization::TokenId{0});
+      } catch (const std::exception& error) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true)) {
+          std::fprintf(stderr,
+                       "gemma4 dflash: proposal feedback refused (%s); "
+                       "drafting disarms\n",
+                       error.what());
+        }
+        dflash_armed_ = false;
       }
-      dflash_armed_ = false;
     }
-    dflash_committed_.push_back(frontier);
+    dflash_context_->Commit(frontier);
     for (std::uint32_t i = 1; i < kept; ++i) {
-      dflash_committed_.push_back(static_cast<TextRunnerToken>(drafts[i - 1]));
+      dflash_context_->Commit(static_cast<TextRunnerToken>(drafts[i - 1]));
     }
+  }
+  if (s.copies() != nullptr) {
+    s.copies()->Commit(frontier, std::span<const std::int32_t>(drafts, depth),
+                       kept - 1);
   }
   step.draft_rounds = depth > 0 ? 1 : 0;
   step.draft_tokens = depth;
   step.draft_accepted_tokens = confirmed;
-  if (auto_both) {
+  step.lookup_tokens = copied ? depth : 0;
+  step.lookup_accepted_tokens = copied ? confirmed : 0;
+  if (auto_both && !copied) {
     // AUTO bookkeeping after the cycle: the rolling mean of accepted
     // tokens per cycle over the last 8 cycles, MTP for the rest of the
     // request when it drops below 2.5. One log line per switch.
@@ -1062,10 +1272,15 @@ void Gemma4TextRunner::PrepareCancellation(TextRunnerState& state) const {
 
 void Gemma4TextRunner::Advance(TextRunnerState& state,
                                TextRunnerToken token) const {
+  Step(state, token, std::nullopt);
+}
+
+void Gemma4TextRunner::Step(TextRunnerState& state, TextRunnerToken token,
+                            std::optional<float> slack) const {
   Gemma4RunnerState& s = RequireGemma4State(state);
   std::string error;
   if (!s.engine().DecodeStep(static_cast<std::int32_t>(token),
-                             s.logits().data(), &error)) {
+                             s.logits().data(), &error, slack, &s.kept())) {
     throw std::runtime_error("gemma4 advance failed: " + error);
   }
   s.set_position(s.engine().Position());
@@ -1073,7 +1288,7 @@ void Gemma4TextRunner::Advance(TextRunnerState& state,
     // A plain decode step is a committed row like a verify row: the
     // drafter reads its captured taps (the single-row block path captured
     // them into verify row 0).
-    dflash_committed_.push_back(token);
+    dflash_context_->Commit(token);
     if (dflash_armed_) {
       FeedDFlashTaps(state, 0, 1);
     }
@@ -1094,19 +1309,34 @@ std::size_t Gemma4TextRunner::SnapshotPayloadBytes(
          RequireGemma4State(state).logits().size() * sizeof(float);
 }
 
+std::optional<std::size_t> Gemma4TextRunner::SavedConversationBytes(
+    std::size_t tokens, const TextRunnerState*) const {
+  return Gemma4SavedConversationBytes(engine_->config(),
+                                      static_cast<std::uint32_t>(tokens));
+}
+
 std::unique_ptr<TextRunnerSnapshot> Gemma4TextRunner::Snapshot(
     const TextRunnerState& state) const {
   auto& s = RequireGemma4State(state);
   auto& engine = s.engine();
-  std::vector<std::uint8_t> bytes;
   std::string error;
-  if (!engine.SaveSnapshot(bytes, &error)) {
+  // A step through the two-stage head left the whole row to its readers, and
+  // whoever restores this state is one.
+  std::vector<float> logits(s.logits().begin(), s.logits().end());
+  if (s.kept().complete && !engine.StepLogits(logits.data(), &error)) {
     throw std::runtime_error("gemma4 snapshot failed: " + error);
   }
-  const auto logits = s.logits();
+  models::gemma4::gpu::StateCopy snap;
+  if (!engine.SaveSnapshot(snap, &error)) {
+    throw std::runtime_error("gemma4 snapshot failed: " + error);
+  }
   return std::make_unique<Gemma4RunnerSnapshot>(
-      engine_, std::move(bytes), engine.Position(),
-      std::vector<float>(logits.begin(), logits.end()));
+      engine_, std::move(snap), engine.Position(), std::move(logits));
+}
+
+void Gemma4TextRunner::PrepareNextTurn(
+    bool room, const std::function<bool()>& stop) const {
+  ::superroc::core::hip::StateMemory::Shared().Refill(room, stop);
 }
 
 void Gemma4TextRunner::RestoreOrFork(TextRunnerState& state,
@@ -1115,25 +1345,22 @@ void Gemma4TextRunner::RestoreOrFork(TextRunnerState& state,
       dynamic_cast<const Gemma4RunnerSnapshot*>(&snapshot);
   if (gemma_snapshot == nullptr ||
       gemma_snapshot->engine.get() != engine_.get() ||
-      gemma_snapshot->bytes.empty() ||
+      gemma_snapshot->state.size() == 0 ||
       gemma_snapshot->logits.size() != engine_->config().vocab_size) {
     throw std::invalid_argument(
         "gemma4 snapshot does not belong to this model");
   }
   auto& restored = RequireGemma4State(state);
   std::string error;
-  if (!restored.engine().RestoreSnapshot(gemma_snapshot->bytes, &error)) {
+  if (!restored.engine().RestoreSnapshot(gemma_snapshot->state, &error)) {
     throw std::runtime_error("gemma4 snapshot restore failed: " + error);
   }
   if (dflash_ != nullptr) {
-    // The DFlash drafter's history is request state, not snapshot payload:
-    // the restored engine is ahead of it, so this request runs undrafted
-    // and the next fresh prefill re-primes the backend.
+    // The DFlash drafter's history is request state, not snapshot payload.
+    // The prompt step that follows primes it again (Gemma4DraftContext); a
+    // restore that covers the whole prompt has none and runs undrafted.
     dflash_->Reset();
     dflash_armed_ = false;
-    if (dflash_committed_.size() > restored.engine().Position()) {
-      dflash_committed_.resize(restored.engine().Position());
-    }
   }
   // The frontier logits ride with the state: a restore that covers the whole
   // prompt is decode-ready without a prefill step, and its first token
@@ -1141,6 +1368,7 @@ void Gemma4TextRunner::RestoreOrFork(TextRunnerState& state,
   // at the prompt frontier they are exact.
   const auto& logits = gemma_snapshot->logits;
   std::copy(logits.begin(), logits.end(), restored.logits().begin());
+  restored.kept() = {};
   // A restored engine has no verify hidden rows, so the drafted chain
   // restarts undrafted from this request's first decode step; the drafter's
   // window restarts with the request, like the engine reset above.
@@ -1155,6 +1383,17 @@ void Gemma4TextRunner::RestoreOrFork(TextRunnerState& state,
   restored.set_position(restored.engine().Position());
 }
 
+void Gemma4TextRunner::PreparePrefixReuse(
+    TextRunnerState& state, std::span<const TextRunnerToken> prefix) const {
+  if (drafter_ != nullptr) {
+    drafter_->NoteContext(
+        std::vector<std::int32_t>(prefix.begin(), prefix.end()));
+  }
+  if (auto* copies = RequireGemma4State(state).copies()) {
+    copies->Start(prefix);
+  }
+}
+
 std::size_t Gemma4TextRunner::PersistentSnapshotPayloadBytes(
     const TextRunnerSnapshot& snapshot) const {
   const auto* gemma_snapshot =
@@ -1162,14 +1401,14 @@ std::size_t Gemma4TextRunner::PersistentSnapshotPayloadBytes(
   const std::size_t vocab = engine_->config().vocab_size;
   if (gemma_snapshot == nullptr ||
       gemma_snapshot->engine.get() != engine_.get() ||
-      gemma_snapshot->bytes.empty() || gemma_snapshot->position == 0 ||
+      gemma_snapshot->state.size() == 0 || gemma_snapshot->position == 0 ||
       gemma_snapshot->logits.size() != vocab ||
-      gemma_snapshot->bytes.size() !=
+      gemma_snapshot->state.size() !=
           Gemma4SnapshotBytes(engine_->config(), gemma_snapshot->position)) {
     throw std::invalid_argument(
         "gemma4 persistent snapshot does not belong to this runner");
   }
-  const std::size_t engine_bytes = gemma_snapshot->bytes.size();
+  const std::size_t engine_bytes = gemma_snapshot->state.size();
   const std::size_t logits_bytes =
       gemma_snapshot->logits.size() * sizeof(float);
   return CheckedAdd(
@@ -1187,7 +1426,7 @@ std::size_t Gemma4TextRunner::SerializePersistentSnapshot(
     throw std::invalid_argument(
         "gemma4 persistent snapshot destination size is invalid");
   }
-  const std::size_t engine_bytes = gemma_snapshot->bytes.size();
+  const std::size_t engine_bytes = gemma_snapshot->state.size();
   const std::size_t logits_bytes =
       gemma_snapshot->logits.size() * sizeof(float);
   // Zero first so the reserved words stay zero without clearing the large
@@ -1209,8 +1448,19 @@ std::size_t Gemma4TextRunner::SerializePersistentSnapshot(
   PutU32(destination, 52, kGemma4PersistentLogitsFlag);
   const std::size_t logits_offset =
       CheckedAdd(kGemma4PersistentSnapshotHeaderBytes, engine_bytes);
-  std::memcpy(destination.data() + kGemma4PersistentSnapshotHeaderBytes,
-              gemma_snapshot->bytes.data(), engine_bytes);
+  // The disk thread may not share the serve thread's device.
+  if (gemma_snapshot->state.device >= 0 &&
+      hipSetDevice(gemma_snapshot->state.device) != hipSuccess) {
+    throw std::runtime_error("gemma4 persistent snapshot device failed");
+  }
+  std::string copy_error;
+  if (!gemma_snapshot->state.CopyTo(
+          destination.subspan(kGemma4PersistentSnapshotHeaderBytes,
+                              engine_bytes),
+          &copy_error)) {
+    throw std::runtime_error("gemma4 persistent snapshot copy failed: " +
+                             copy_error);
+  }
   std::memcpy(destination.data() + logits_offset, gemma_snapshot->logits.data(),
               logits_bytes);
   return destination.size();
@@ -1263,12 +1513,21 @@ void Gemma4TextRunner::RestorePersistentSnapshot(
   // The engine snapshot bytes ride verbatim; RestoreOrFork runs the engine's
   // own geometry validation, restores the frontier logits, clears the drafted
   // cycle's markers and repositions the state, exactly like a RAM restore.
+  const auto& c = engine_->config();
+  const std::size_t head_bytes =
+      sizeof(std::uint32_t) * 6 +
+      (1 + 2 * sizeof(std::uint32_t)) * c.block_count;
+  models::gemma4::gpu::StateCopy restored_state;
+  std::string copy_error;
+  if (!models::gemma4::gpu::StateCopy::FromBytes(
+          payload.subspan(engine_offset, engine_bytes), head_bytes,
+          &restored_state, &copy_error)) {
+    throw std::runtime_error("gemma4 persistent snapshot restore failed: " +
+                             copy_error);
+  }
   const Gemma4RunnerSnapshot restored_snapshot(
-      engine_,
-      std::vector<std::uint8_t>(
-          payload.begin() + static_cast<std::ptrdiff_t>(engine_offset),
-          payload.begin() + static_cast<std::ptrdiff_t>(logits_offset)),
-      static_cast<std::uint32_t>(position), std::move(frontier_logits));
+      engine_, std::move(restored_state), static_cast<std::uint32_t>(position),
+      std::move(frontier_logits));
   RestoreOrFork(state, restored_snapshot);
 }
 

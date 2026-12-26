@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "src/models/ling3/kernels/ling3_mla.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace {
 
@@ -206,17 +207,23 @@ int main() {
     for (int i = 0; i < o_dim; ++i) {
       const double d = std::fabs(static_cast<double>(out_split[i]) -
                                  static_cast<double>(out_serial[i]));
-      max_abs = std::max(max_abs, d);
+      // A NaN difference must fail the gate, not read as zero.
+      max_abs = std::max(max_abs, superroc::test::OrInf(d));
       ref_max =
           std::max(ref_max, std::fabs(static_cast<double>(out_serial[i])));
     }
     const double max_rel = ref_max > 0.0 ? max_abs / ref_max : 0.0;
+    const bool close = max_rel <= 1e-4;
+    if (!close) {
+      ++g_fail;
+    }
     const bool identical = std::memcmp(out_split.data(), out_split2.data(),
                                        out_split.size() * sizeof(float)) == 0;
     std::printf(
         "SPLITK_VS_SERIAL n_pos %d slice %d k_slices %d max_abs %.9e "
-        "max_rel %.9e ref_max %.9e\n",
-        n_pos, slice, k_slices, max_abs, max_rel, ref_max);
+        "max_rel %.9e ref_max %.9e %s\n",
+        n_pos, slice, k_slices, max_abs, max_rel, ref_max,
+        close ? "PASS" : "FAIL");
     std::printf("SPLITK_DETERMINISM n_pos %d identical %s\n", n_pos,
                 identical ? "yes" : "no");
     if (!identical) {

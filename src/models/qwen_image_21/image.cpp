@@ -258,7 +258,7 @@ void ValidateRequest(const Request& request) {
   }
   if (pixels > core::kMaxImagePixels)
     throw std::invalid_argument(
-        "reference images exceed 32 megapixels combined");
+        "reference images exceed 67 megapixels combined");
 }
 
 std::vector<float> FlowSigmas(int steps, int image_tokens) {

@@ -183,7 +183,13 @@ std::optional<NemoChonkConfig> ParseNemoChonkConfig(
   Reader r{gguf, error_msg, true, 0};
   NemoChonkConfig c;
   c.block_count = r.U32("block_count");
-  c.nextn_predict_layers = r.U32("nextn_predict_layers");
+  // A file without an MTP block carries no nextn key at all; a missing key
+  // means zero prediction blocks, so the whole file is trunk.
+  if (gguf.FindMetadata(Reader::Key("nextn_predict_layers")) == nullptr) {
+    c.nextn_predict_layers = 0;
+  } else {
+    c.nextn_predict_layers = r.U32("nextn_predict_layers");
+  }
   c.context_length = r.U32("context_length");
   c.hidden_size = r.U32("embedding_length");
   c.vocab_size = r.U32("vocab_size");

@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include <cstdlib>
 // NemoChonk GDP layer, ROCm kernels: one fused front end (causal conv +
 // SiLU, q/k normalisation, the beta/gate scalars) writing packed planes,
@@ -14,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <type_traits>
 
 namespace superroc::models::nemochonk::rocm {
 namespace {
@@ -81,6 +83,19 @@ __device__ __forceinline__ float4 LoadRow4(const float* x, const float* state_in
   return *reinterpret_cast<const float4*>(p);
 }
 
+// Four halves as floats: one 8-byte load (the element offset is a multiple
+// of four, so it stays 8-byte aligned), then convert before any arithmetic.
+__device__ __forceinline__ float4 LoadHalf4(const __half* p) {
+  const uint2 packed = *reinterpret_cast<const uint2*>(p);
+  return float4{
+      __half2float(__ushort_as_half(static_cast<std::uint16_t>(packed.x))),
+      __half2float(
+          __ushort_as_half(static_cast<std::uint16_t>(packed.x >> 16))),
+      __half2float(__ushort_as_half(static_cast<std::uint16_t>(packed.y))),
+      __half2float(
+          __ushort_as_half(static_cast<std::uint16_t>(packed.y >> 16)))};
+}
+
 __device__ __forceinline__ uint2 PackHalves(float a, float b, float c, float d) {
   uint2 r;
   r.x = static_cast<unsigned>(
@@ -106,8 +121,8 @@ constexpr int kPrepTileTokens = 512;  // per block: 8 waves x 64 tokens
 constexpr int kPrepSpan = kPrepTileTokens / 8;
 constexpr int kPrepGroups = 132;  // 24 q + 72 k + 36 v head pairs
 
-template<bool Planar>
-__global__ void GdpConvPrepKernel(const float* __restrict__ x,
+template<bool Planar, typename XElem = float>
+__global__ void GdpConvPrepKernel(const XElem* __restrict__ x,
                                   const float* __restrict__ weight,
                                   const float* __restrict__ state_in,
                                   const float* __restrict__ beta_in,
@@ -187,12 +202,20 @@ __global__ void GdpConvPrepKernel(const float* __restrict__ x,
 
   const int in_lane = xoff + 4 * lane;
   auto read = [&](int t) {
-    if constexpr (Planar) {
-      if (t >= 0)
-        return *reinterpret_cast<const float4*>(
-            x + GdpPlaneOffset(in_lane, tokens, t));
+    if (t < 0) {
+      // History rows are the F32 convolution state in either element type.
+      return LoadRow4(reinterpret_cast<const float*>(x), state_in, t, in_lane);
     }
-    return LoadRow4(x, state_in, t, in_lane);
+    if constexpr (std::is_same_v<XElem, __half>) {
+      const std::size_t at =
+          Planar ? GdpPlaneOffset(in_lane, tokens, t)
+                 : static_cast<std::size_t>(t) * kGdpChannels + in_lane;
+      return LoadHalf4(x + at);
+    } else if constexpr (Planar) {
+      return *reinterpret_cast<const float4*>(
+          x + GdpPlaneOffset(in_lane, tokens, t));
+    }
+    return LoadRow4(reinterpret_cast<const float*>(x), state_in, t, in_lane);
   };
   float4 win[kGdpConvStateRows] = {read(t0-3), read(t0-2), read(t0-1)};
   for (int i = 0; i < kPrepSpan; ++i) {
@@ -248,8 +271,8 @@ __global__ void GdpConvPrepKernel(const float* __restrict__ x,
 
 /// Carries the last three inputs into the conv state. In-place safe: a row is
 /// read before any row it would overwrite needs it.
-template<bool Planar = false>
-__global__ void GdpConvStateKernel(const float* x, const float* state_in,
+template<bool Planar = false, typename XElem = float>
+__global__ void GdpConvStateKernel(const XElem* x, const float* state_in,
                                    float* state_out, std::uint32_t tokens) {
   const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= static_cast<std::uint32_t>(kGdpChannels)) {
@@ -258,10 +281,22 @@ __global__ void GdpConvStateKernel(const float* x, const float* state_in,
 #pragma unroll
   for (int r = 0; r < kGdpConvStateRows; ++r) {
     const int ti = static_cast<int>(tokens) - kGdpConvStateRows + r;
-    state_out[r * kGdpChannels + c] =
-        ti >= 0 ? x[Planar ? GdpPlaneOffset(c, tokens, ti) :
-                    static_cast<std::size_t>(ti) * kGdpChannels + c]
-                : state_in[(ti + kGdpConvStateRows) * kGdpChannels + c];
+    // The saved state stays F32: a half input converts on the way in.
+    float value;
+    if (ti >= 0) {
+      const std::size_t at = Planar ? GdpPlaneOffset(c, tokens, ti)
+                                    : static_cast<std::size_t>(ti) *
+                                              kGdpChannels +
+                                          c;
+      if constexpr (std::is_same_v<XElem, __half>) {
+        value = __half2float(x[at]);
+      } else {
+        value = x[at];
+      }
+    } else {
+      value = state_in[(ti + kGdpConvStateRows) * kGdpChannels + c];
+    }
+    state_out[r * kGdpChannels + c] = value;
   }
 }
 
@@ -549,10 +584,10 @@ __global__ __launch_bounds__(256) void GdpVerifyTwo(
 }
 
 /// One warp per (token, head) row of 64 value dims: gate, RMSNorm over the
-/// row, then the per-channel scale.
+/// row, then the per-channel scale. `half` stores halves at `out`.
 __global__ void GdpEpilogueKernel(const float* o, const float* gate,
                                   const float* norm_w, float* out,
-                                  std::uint32_t rows) {
+                                  std::uint32_t rows, bool half) {
   const std::uint32_t row =
       blockIdx.x * (blockDim.x / kWarpSize) + threadIdx.x / kWarpSize;
   if (row >= rows) {
@@ -574,12 +609,20 @@ __global__ void GdpEpilogueKernel(const float* o, const float* gate,
     sum += value[r] * value[r];
   }
   const float scale = rsqrtf(WaveSum(sum) / kGdpValueDim + 1e-5f);
-  float* dst =
-      out + static_cast<std::size_t>(t) * kGdpGateWidth + h * kGdpValueDim;
+  const std::size_t at =
+      static_cast<std::size_t>(t) * kGdpGateWidth + h * kGdpValueDim;
 #pragma unroll
   for (int r = 0; r < kPerLane; ++r) {
     const int j = r * kWarpSize + lane;
-    dst[j] = value[r] * scale * norm_w[h * kGdpValueDim + j];
+    float v = value[r] * scale * norm_w[h * kGdpValueDim + j];
+    if (half) {
+      // A float first, as in the row with a cast after it: one instruction
+      // that multiplies and casts rounds once and moves the last bit.
+      asm volatile("" : "+v"(v));
+      reinterpret_cast<__half*>(out)[at + j] = __float2half_rn(v);
+    } else {
+      out[at + j] = v;
+    }
   }
 }
 
@@ -611,19 +654,29 @@ void GdpPlanePrepLauncher(const float* x, const float* weight,
                          const float* alpha_in, const float* dt_b,
                          const float* ssm_a, __half* packed, float* state_out,
                          float* beta_out, float* g_out, int tokens,
-                         hipStream_t stream) {
+                         hipStream_t stream, bool x_half) {
   if (tokens <= 0) {
     return;
   }
   constexpr unsigned kThreads = 256;
   const unsigned tiles =
       (static_cast<unsigned>(tokens) + kPrepTileTokens - 1) / kPrepTileTokens;
-  GdpConvPrepKernel<true><<<dim3(kPrepGroups, tiles), kThreads, 0, stream>>>(
-      x, weight, state_in, beta_in, alpha_in, dt_b, ssm_a, packed, beta_out,
-      g_out, static_cast<std::uint32_t>(tokens));
   const unsigned blocks = (kGdpChannels + kThreads - 1) / kThreads;
-  GdpConvStateKernel<true><<<blocks, kThreads, 0, stream>>>(
-      x, state_in, state_out, static_cast<std::uint32_t>(tokens));
+  if (x_half) {
+    const auto* xh = reinterpret_cast<const __half*>(x);
+    GdpConvPrepKernel<true, __half>
+        <<<dim3(kPrepGroups, tiles), kThreads, 0, stream>>>(
+            xh, weight, state_in, beta_in, alpha_in, dt_b, ssm_a, packed,
+            beta_out, g_out, static_cast<std::uint32_t>(tokens));
+    GdpConvStateKernel<true, __half><<<blocks, kThreads, 0, stream>>>(
+        xh, state_in, state_out, static_cast<std::uint32_t>(tokens));
+  } else {
+    GdpConvPrepKernel<true><<<dim3(kPrepGroups, tiles), kThreads, 0, stream>>>(
+        x, weight, state_in, beta_in, alpha_in, dt_b, ssm_a, packed, beta_out,
+        g_out, static_cast<std::uint32_t>(tokens));
+    GdpConvStateKernel<true><<<blocks, kThreads, 0, stream>>>(
+        x, state_in, state_out, static_cast<std::uint32_t>(tokens));
+  }
   CheckLaunch("GdpConvPrep");
 }
 
@@ -886,9 +939,9 @@ void GdpRecurrentLauncher(const float* mixed, const float* beta, const float* g,
   CheckLaunch("GdpRecurrent");
 }
 
-void GdpEpilogueLauncher(const float* o, const float* gate,
-                         const float* norm_w, float* out, int tokens,
-                         hipStream_t stream) {
+void GdpEpilogueLauncher(const float* o, const float* gate, const float* norm_w,
+                         float* out, int tokens, hipStream_t stream,
+                         bool half) {
   if (tokens <= 0) {
     return;
   }
@@ -896,7 +949,7 @@ void GdpEpilogueLauncher(const float* o, const float* gate,
   const unsigned rows = static_cast<unsigned>(tokens) * kGdpHeads;
   const unsigned warps_per_block = kThreads / kWarpSize;
   GdpEpilogueKernel<<<(rows + warps_per_block - 1) / warps_per_block, kThreads,
-                      0, stream>>>(o, gate, norm_w, out, rows);
+                      0, stream>>>(o, gate, norm_w, out, rows, half);
   CheckLaunch("GdpEpilogue");
 }
 
@@ -934,7 +987,7 @@ using v4f = float __attribute__((ext_vector_type(4)));
 using v4u = unsigned __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ v8f ChunkWmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 // An empty volatile asm that reads and writes v, so the value keeps its

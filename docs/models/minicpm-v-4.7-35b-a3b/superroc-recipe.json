@@ -1,0 +1,14 @@
+{
+  "schema": "superroc-recipe/1",
+  "model": "MiniCPM-V-4.7-35B-A3B-ROCmFP4-LEAN-Q6K-trunk.gguf",
+  "env": {
+    "SUPERROC_MOE_F16_EXPERTS": "1",
+    "SUPERROC_MOE_F16_MIXERS": "1"
+  },
+  "args": [
+    "--think",
+    "off"
+  ],
+  "context": 32768,
+  "notes": "The model page's serve settings, with the prompt pass in 16-bit floats (experts and mixers). Replies can differ from those without the two switches."
+}

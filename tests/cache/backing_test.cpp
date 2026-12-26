@@ -825,17 +825,28 @@ void AcquireAllocationFailure() {
   first.reset();
   assert(pool.TryAcquire());
 }
+// The store takes its memory from the GPU driver by default, see
+// BackingFromDriver() in committed_backing.cpp. Those pages are the driver's:
+// the kernel neither moves them nor lets a program ask for their layout.
+bool DriverPages() {
+  const char* choice = std::getenv("SUPERROC_BACKING_GTT");
+  const char* runtime = std::getenv("HSA_USERPTR_FOR_PAGED_MEM");
+  return (choice == nullptr || std::strcmp(choice, "0") != 0) &&
+         runtime != nullptr && std::strcmp(runtime, "0") == 0;
+}
 // The backing's page layout follows whether it holds a long-term pin: pinned,
 // ordinary pages that are opted out of huge pages; unpinned, huge pages.
 void CheckBackingPages(std::span<std::byte> data, bool pinned) {
   constexpr std::size_t huge = 2ULL << 20;
   assert(data.size() >= 2 * huge);
+  assert(std::all_of(data.begin(), data.end(),
+                     [](std::byte b) { return b == std::byte{}; }));
+  if (DriverPages())
+    return;
   std::vector<unsigned char> resident(data.size() / 4096);
   assert(mincore(data.data(), data.size(), resident.data()) == 0);
   assert(std::all_of(resident.begin(), resident.end(),
                      [](unsigned char page) { return page & 1; }));
-  assert(std::all_of(data.begin(), data.end(),
-                     [](std::byte b) { return b == std::byte{}; }));
   const auto start = reinterpret_cast<std::uintptr_t>(data.data());
   const auto aligned = (start + huge - 1) & ~(huge - 1);
   assert(aligned + huge <= start + data.size());
@@ -1065,8 +1076,10 @@ int main(int argc, char** argv) {
   AcquireAllocationFailure();
   BorrowedPoolLifetime();
   BasePageBacking();
-  LongTermPagePins();
-  PopulationFailure();
+  if (!DriverPages()) {
+    LongTermPagePins();
+    PopulationFailure();
+  }
   LargeBacking();
   std::puts(
       "PASS: precommitted and on-demand blocks, accounting, racing "

@@ -25,6 +25,7 @@
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
+#include "tests/testing/step_set.hpp"
 
 namespace {
 
@@ -438,6 +439,9 @@ void CheckMoe(const char* what, const qfn::LayerWeights& l,
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s ROC.gguf\n", argv[0]);
     return 2;

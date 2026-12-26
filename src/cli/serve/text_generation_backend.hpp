@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -120,10 +121,22 @@ struct ChatRequest {
   /// identity.
   bool return_progress{false};
   std::vector<std::string> stop_sequences;
+  /// Reads the pieces of a reply while the model writes them, and returns true
+  /// where the reply is over although the model would write on.
+  using ReplyEnd = std::function<bool(std::string_view piece)>;
+  /// Makes the reader of one reply in the format its generation reports
+  /// (GenerationRequest::ToolFormat). The chat layer sets it for a client that
+  /// takes one tool call at a time: the reply is over behind the first call.
+  /// A backend that does not ask it generates more than the client gets.
+  std::function<ReplyEnd(std::optional<sampling::JsonConstraint::ToolFormat>)>
+      reply_end;
   std::shared_ptr<const sampling::JsonConstraint> response_format;
   std::string response_format_description;
   /// Private dispatch hint. It does not change the rendered prompt.
   bool subagent{false};
+  /// Team lead mode (`MODEL:team`): the chat layer adds the `delegate` tool
+  /// and runs workers. Never set on a worker; does not change scheduling.
+  bool team{false};
   std::size_t output_budget{0};
 };
 
@@ -182,10 +195,12 @@ public:
     sampling::SamplingConfig sampling;
     sampling::TextModelPreset model{sampling::TextModelPreset::kUnspecified};
     sampling::SamplingOverrides supplied{sampling::SamplingOverrides::All()};
+    sampling::FileSampling file;
 
     [[nodiscard]] sampling::SamplingConfig Resolve(
         std::optional<bool> thinking) const {
-      return sampling::ResolveTextSampling(model, thinking, sampling, supplied);
+      return sampling::ResolveTextSampling(model, thinking, sampling, supplied,
+                                           file);
     }
   };
 
@@ -224,12 +239,22 @@ public:
     /// The reasoning loop guard fired on this request and forced the reasoning
     /// end; also carried on the request's `event=completed` log line.
     bool loop_guard_fired{false};
+    /// The same for the answer watch (`SUPERROC_REASONING_ANSWER_WATCH`), and
+    /// for a reasoning budget that was spent.
+    bool answer_watch_fired{false};
+    bool reasoning_budget_fired{false};
+    /// Milliseconds from the first token to each one, for the thought log only:
+    /// empty unless the request asked for them.
+    std::vector<float> token_ms;
     /// Number of speculative verification rounds actually executed.
     std::size_t draft_rounds{0};
     std::size_t draft_tokens{0};
     std::size_t draft_accepted_tokens{0};
     std::size_t lookup_tokens{0};
     std::size_t lookup_accepted_tokens{0};
+    /// Of draft_tokens: text fixed by a schema or a tool grammar.
+    std::size_t grammar_tokens{0};
+    std::size_t grammar_accepted_tokens{0};
     /// Hashed n-gram embedding rows gathered for this request, split by how
     /// each was served.
     std::size_t ngram_rows{0};
@@ -274,6 +299,9 @@ public:
     std::size_t cache_checkpoint_tokens{0};
     FinishReason finish_reason{FinishReason::kStop};
     std::string stop_sequence;
+    /// ChatRequest::reply_end ended the generation, a normal stop. The last
+    /// token may hold text behind the end of the reply.
+    bool reply_ended{false};
     bool incremental_prefill_supported{false};
     bool cache_hit{false};
     bool cache_disk_hit{false};
@@ -344,6 +372,15 @@ public:
   [[nodiscard]] virtual ReasoningOptions reasoning_defaults() const {
     return {};
   }
+  /// The reasoning_effort levels that change what the loaded model is told,
+  /// weakest first. Every other accepted level is mapped onto one of them.
+  /// Empty when the model has no levels.
+  [[nodiscard]] virtual std::vector<std::string> reasoning_effort_levels()
+      const {
+    return {};
+  }
+  /// Whether a request can turn the loaded model's thinking on and off.
+  [[nodiscard]] virtual bool has_thinking_switch() const { return false; }
   /// The loaded tokenizer's control tokens, or null when it owns none. The
   /// parser treats a pipe-wrapped spelling as call framing only when this trie
   /// knows it; every other lookalike stays literal argument data (#383).
@@ -370,6 +407,22 @@ public:
   ///  thinking block and <tool_call> XML, so it is parsed by the family's
   /// reader after generation with no grammar.
   [[nodiscard]] virtual bool nemochonk_parse() const { return false; }
+
+  /// Whether the replies to a request think, as the log says it: "on" and
+  /// "off", or "auto" where the model opens its thoughts itself. The families
+  /// whose replies are read block by block report every reply as content, a
+  /// thought included.
+  [[nodiscard]] std::string_view thinking_status(
+      const ChatRequest& request) const {
+    const auto state = initial_output_state(request);
+    if (state == InitialOutputState::kReasoning)
+      return "on";
+    const bool blocks = inkling_block_parse() || nemochonk_parse();
+    return state == InitialOutputState::kAuto ||
+                   (blocks && request.reasoning.enabled.value_or(true))
+               ? "auto"
+               : "off";
+  }
 
   /// One-line summary of the configured speculative draft backend, surfaced
   /// in /health (e.g. "mtp depth=1 p_min=0.50 sampled_requests=no_draft").
@@ -441,6 +494,28 @@ public:
   /// Prompt tokens a chat request would use after template rendering, without
   /// generating. Empty when the backend cannot tell.
   [[nodiscard]] virtual std::optional<std::size_t> count_chat_tokens(
+      const ChatRequest&) const {
+    return std::nullopt;
+  }
+
+  /// Token ids of raw text. `add_special` adds what a raw prompt starts with
+  /// (the BOS the model's file asks for). Empty when the backend cannot tell.
+  [[nodiscard]] virtual std::optional<std::vector<std::uint32_t>> tokenize(
+      std::string_view, bool /*add_special*/) const {
+    return std::nullopt;
+  }
+
+  /// Text of token ids. Empty when the backend cannot tell or an id is
+  /// outside the vocabulary.
+  [[nodiscard]] virtual std::optional<std::string> detokenize(
+      std::span<const std::uint32_t>) const {
+    return std::nullopt;
+  }
+
+  /// The prompt text a chat request renders to: the model's template applied
+  /// to its messages and tools, as generation would prepare it, without
+  /// generating. Empty when the backend cannot tell.
+  [[nodiscard]] virtual std::optional<std::string> render_chat_prompt(
       const ChatRequest&) const {
     return std::nullopt;
   }

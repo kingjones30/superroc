@@ -264,16 +264,19 @@ void TestGoldenReasoningAndToolLoop() {
          "\n<|im_start|>assistant\n<think>\n");
 }
 
-// The template refuses a system turn that is not first.
-void TestLateSystemRefused() {
+// The template refuses a system turn that is not first. Agent clients send
+// them, so each becomes a system turn where it was sent.
+void TestLateSystemStaysInPlace() {
   const std::vector<ChatMessage> messages = {
       ChatMessage(ChatRole::kUser, "hi"),
       ChatMessage(ChatRole::kSystem, "late")};
   std::string error;
   const auto got = NanbeigeRender(messages, {}, ThinkingOn(), &error);
-  Expect(!got.has_value(), "late system message must be refused");
-  Expect(error == "System message must be at the beginning.",
-         "late system refusal message: " + error);
+  Expect(got.has_value(), "late system message: " + error);
+  Expect(got && got->ends_with("<|im_start|>user\nhi<|im_end|>\n"
+                               "<|im_start|>system\nlate<|im_end|>\n"
+                               "<|im_start|>assistant\n<think>\n"),
+         "late system message is a turn in place");
 }
 
 // --- Detection -------------------------------------------------------------
@@ -323,6 +326,38 @@ bool Detection(const std::vector<std::pair<std::string, std::string>>& entries,
   return IsNanbeigeChat(*reader);
 }
 
+// The state behind a prompt is stored whole, so it serves the next turn only
+// when that turn begins with all of the prompt. The prompt ends in the start
+// of a thought. The reply behind it may come back with its thought, without
+// it, or have it dropped by the template. The vocabulary has no token for more
+// than one line break, so the same text is the same tokens.
+void TestNextTurnRepeatsThePrompt() {
+  for (const bool thinking : {true, false})
+    for (const bool preserve : {true, false})
+      for (const std::string thought : {"", "I look it up."})
+        for (const bool tool : {true, false}) {
+          ChatTemplateOptions options;
+          options.enable_thinking = thinking;
+          options.preserve_thinking = preserve;
+          std::vector<ChatMessage> messages{ChatMessage(ChatRole::kUser, "?")};
+          for (int turn = 0; turn < 3; ++turn) {
+            const auto prompt = NanbeigeRender(messages, {}, options);
+            ChatMessage reply(ChatRole::kAssistant, "Two.");
+            if (thinking)
+              reply.thought = thought;
+            messages.push_back(reply);
+            messages.emplace_back(tool ? ChatRole::kTool : ChatRole::kUser,
+                                  "Three?");
+            const auto next = NanbeigeRender(messages, {}, options);
+            Expect(prompt && next, "both turns render");
+            Expect(next->starts_with(*prompt),
+                   "turn " + std::to_string(turn) + " with thinking " +
+                       (thinking ? "on" : "off") +
+                       " stands at the beginning of the next one");
+          }
+        }
+}
+
 void TestDetection() {
   std::string error;
   std::string nanbeige_template =
@@ -350,11 +385,12 @@ void TestDetection() {
 
 int main() {
   TestPlain();
+  TestNextTurnRepeatsThePrompt();
   TestSystem();
   TestTools();
   TestThinkingOff();
   TestGoldenReasoningAndToolLoop();
-  TestLateSystemRefused();
+  TestLateSystemStaysInPlace();
   TestDetection();
   std::cout << "PASS nanbeige_chat_render_test\n";
   return 0;

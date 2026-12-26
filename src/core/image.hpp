@@ -13,7 +13,7 @@
 namespace superroc::core {
 
 inline constexpr std::size_t kMaxEncodedImageBytes = 20 * 1024 * 1024;
-inline constexpr std::size_t kMaxImagePixels = 32 * 1024 * 1024;
+inline constexpr std::size_t kMaxImagePixels = 64 * 1024 * 1024;
 
 struct Image {
   std::uint32_t width{0};
@@ -22,8 +22,25 @@ struct Image {
   std::vector<std::uint8_t> pixels;
 };
 
+struct ImageSize {
+  std::uint32_t width{0};
+  std::uint32_t height{0};
+};
+
+/// The size DecodeImage returns, read from the headers of the file. No pixel
+/// is decompressed, so a small file cannot cost memory or time beyond its own
+/// bytes. Refuses another format, too many pixels and a file that was cut
+/// off; damage inside the compressed data shows only when it is decoded.
+[[nodiscard]] ImageSize ReadImageSize(std::span<const std::uint8_t> bytes);
+
+/// What becomes of a transparent PNG or WebP. Each vision family follows its
+/// own reference: the colour under a transparent pixel is either used as it
+/// is, or blended over white with 8-bit rounding.
+enum class AlphaMode : std::uint8_t { kDrop, kWhite };
+
 /// PNG, JPEG and WebP. Decoding checks dimensions before allocating pixels.
-[[nodiscard]] Image DecodeImage(std::span<const std::uint8_t> bytes);
+[[nodiscard]] Image DecodeImage(std::span<const std::uint8_t> bytes,
+                                AlphaMode alpha = AlphaMode::kDrop);
 [[nodiscard]] std::vector<std::uint8_t> ReadImageFile(
     const std::filesystem::path& path);
 /// Shared across all messages of one HTTP request.

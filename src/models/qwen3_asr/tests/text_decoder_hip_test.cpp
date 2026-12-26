@@ -21,6 +21,7 @@
 #include "src/models/qwen3_asr/hip/text_ops.hpp"
 #include "src/models/qwen3_asr/prompt.hpp"
 #include "src/models/qwen3_asr/tokenizer.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace qwen3_asr_hip = superroc::models::qwen3_asr::hip;
 namespace qwen3_asr = superroc::models::qwen3_asr;
@@ -277,8 +278,10 @@ Quality Compare(std::span<const float> actual,
     actual_squared += left * left;
     reference_squared += right * right;
     error_squared += difference * difference;
-    maximum_error =
-        std::max(maximum_error, static_cast<float>(std::abs(difference)));
+    // A NaN difference must fail the gate, not read as zero.
+    maximum_error = std::max(
+        maximum_error,
+        superroc::test::OrInf(static_cast<float>(std::abs(difference))));
   }
   return {
       .cosine = dot / std::sqrt(actual_squared * reference_squared),

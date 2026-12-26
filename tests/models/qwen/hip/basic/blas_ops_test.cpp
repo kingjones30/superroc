@@ -10,6 +10,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
@@ -128,7 +132,7 @@ void TestGpuGEMV() {
 
     float max_diff = 0.0F;
     for (std::size_t m = 0; m < M; ++m) {
-      max_diff = std::max(max_diff, std::abs(h_y[m] - h_y_ref[m]));
+      max_diff = std::max(max_diff, OrInf(std::abs(h_y[m] - h_y_ref[m])));
     }
     std::cout << "Shape M=" << M << " K=" << K << " max diff=" << max_diff
               << " y[0]=" << h_y[0] << " ref[0]=" << h_y_ref[0] << "\n";
@@ -187,6 +191,80 @@ void TestBatchedGEMM() {
   HIP_CHECK(hipFree(d_A));
   HIP_CHECK(hipFree(d_X));
   HIP_CHECK(hipFree(d_Y));
+}
+
+// From 8,192 inputs on, the one-row BF16 product runs on 256 or 512 lanes
+// (gemm_route.hpp) while several rows keep 32: another order of addition, so
+// the two differ in the last bits by design. No published file has a BF16
+// matrix that wide. When this test finds them equal, the shape belongs into
+// TestExactBf16SmallBatchGEMM.
+void TestWideBf16RowsDifferByDesign() {
+  constexpr std::size_t kRows = 8;
+  constexpr std::size_t kM = 5120;
+  constexpr std::size_t kK = 17408;
+  std::vector<std::uint16_t> weights(kM * kK);
+  std::vector<float> input(kRows * kK);
+  std::uint32_t seed = 0x2545F491U;
+  const auto random = [&seed] {
+    seed = (seed * 1664525U) + 1013904223U;
+    return (static_cast<float>(seed >> 8U) / 8388608.0F) - 1.0F;
+  };
+  for (auto& value : weights) {
+    value = superroc::test::FloatToBf16Bits(random());
+  }
+  for (auto& value : input) {
+    value = random();
+  }
+  void* d_weights = nullptr;
+  float* d_input = nullptr;
+  float* d_rows = nullptr;
+  float* d_alone = nullptr;
+  HIP_CHECK(hipMalloc(&d_weights, weights.size() * sizeof(std::uint16_t)));
+  HIP_CHECK(hipMalloc(&d_input, input.size() * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_rows, kRows * kM * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_alone, kRows * kM * sizeof(float)));
+  HIP_CHECK(hipMemcpy(d_weights, weights.data(),
+                      weights.size() * sizeof(std::uint16_t),
+                      hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(d_input, input.data(), input.size() * sizeof(float),
+                      hipMemcpyHostToDevice));
+  superroc::hip::LaunchExactBf16GEMMFp32SmallBatch(d_weights, d_input, d_rows,
+                                                   kRows, kM, kK);
+  for (std::size_t row = 0; row < kRows; ++row) {
+    superroc::hip::LaunchGEMV(d_weights, superroc::core::GgmlType::kBF16,
+                              d_input + (row * kK), d_alone + (row * kM), kM,
+                              kK);
+  }
+  HIP_CHECK(hipDeviceSynchronize());
+  std::vector<float> rows(kRows * kM);
+  std::vector<float> alone(kRows * kM);
+  HIP_CHECK(hipMemcpy(rows.data(), d_rows, rows.size() * sizeof(float),
+                      hipMemcpyDeviceToHost));
+  HIP_CHECK(hipMemcpy(alone.data(), d_alone, alone.size() * sizeof(float),
+                      hipMemcpyDeviceToHost));
+  std::size_t other = 0;
+  float largest = 0.0F;
+  double square = 0.0;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    superroc::test::Expect(std::isfinite(rows[i]) && std::isfinite(alone[i]),
+                           "wide BF16 product is not finite");
+    other += rows[i] != alone[i] ? 1U : 0U;
+    largest = std::max(largest, OrInf(std::abs(rows[i] - alone[i])));
+    square += static_cast<double>(alone[i]) * alone[i];
+  }
+  const double rms = std::sqrt(square / static_cast<double>(rows.size()));
+  std::cout << "wide BF16 rows: " << other << " of " << rows.size()
+            << " values differ from the row alone, largest difference "
+            << largest << ", value size " << rms << " (by design)\n";
+  superroc::test::Expect(largest <= 1e-5 * rms,
+                         "wide BF16 rows differ by more than rounding");
+  superroc::test::Expect(other > 0,
+                         "wide BF16 rows now equal the row alone: move this "
+                         "shape to TestExactBf16SmallBatchGEMM");
+  HIP_CHECK(hipFree(d_weights));
+  HIP_CHECK(hipFree(d_input));
+  HIP_CHECK(hipFree(d_rows));
+  HIP_CHECK(hipFree(d_alone));
 }
 
 void TestExactBf16SmallBatchGEMM(std::size_t batch, std::size_t M = 65,
@@ -426,6 +504,7 @@ int main() {
     TestExactBf16SmallBatchGEMM(batch, 1024, 5120);
   TestExactBf16SmallBatchGEMM(135, 5120, 6144);
   TestExactBf16SmallBatchGEMM(135, 12288, 5120);
+  TestWideBf16RowsDifferByDesign();
   TestHipblasGEMM();
   TestHipblasLtGEMM();
   std::cout << "Qwen dense GEMM and BLAS ops test passed on gfx1151.\n";

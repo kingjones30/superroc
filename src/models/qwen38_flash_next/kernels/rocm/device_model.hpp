@@ -118,7 +118,7 @@ public:
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-      std::string* error_msg = nullptr);
+      std::string* error_msg = nullptr, bool keep_file_cached = false);
 
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
@@ -126,11 +126,14 @@ public:
   /// The leading draft_head() rows the MTP draft head scores in place (see
   /// draft_vocab.hpp); empty when the draft projects the full vocabulary.
   const DeviceTensor& draft_output() const noexcept { return draft_output_; }
-  /// The head every draft read projects through: the trunk head, unless
-  /// SUPERROC_FN_DRAFT_HEAD=sidecar keeps the MTP file's own output.weight
-  /// when it carries one. Verify and prefill logits always read output().
+  /// The head every draft read projects through: the trunk head, or the MTP
+  /// file's own output.weight when that is smaller (DraftsReadSidecar).
+  /// Verify and prefill logits always read output().
   const DeviceTensor& draft_head() const noexcept {
-    return (mtp_output_.empty() || !DraftHeadSidecar()) ? output_ : mtp_output_;
+    return drafts_read_sidecar_ ? mtp_output_ : output_;
+  }
+  [[nodiscard]] bool drafts_read_sidecar() const noexcept {
+    return drafts_read_sidecar_;
   }
   /// Special tokens above the prefix: the first rows of each session's
   /// draft table.
@@ -165,9 +168,15 @@ public:
   const DeviceTensor& compact_proj() const noexcept { return compact_proj_; }
   const DeviceTensor& compact_head() const noexcept { return compact_head_; }
   [[nodiscard]] std::size_t resident_bytes() const noexcept { return bytes_; }
-  /// Widest K among the BF16/F16 matrices (activation staging for hipBLAS).
+  /// Widest K a prompt route of the target reads as F16 rows. It does not
+  /// depend on the drafter's file (staging_limits.hpp).
   [[nodiscard]] std::size_t max_half_cols() const noexcept {
     return max_half_cols_;
+  }
+  /// Widest K among the BF16/F16 matrices, the drafter's included: the row
+  /// width of the F16 staging buffer.
+  [[nodiscard]] std::size_t half_buffer_cols() const noexcept {
+    return half_buffer_cols_;
   }
   /// Widest K among the Q8_0 matrices (decode activation quantization).
   [[nodiscard]] std::size_t max_q8_cols() const noexcept {
@@ -189,12 +198,14 @@ private:
   DeviceLayer mtp_;
   DeviceTensor mtp_token_embd_;
   DeviceTensor mtp_output_;
+  bool drafts_read_sidecar_{false};
   DeviceTensor compact_proj_;
   DeviceTensor compact_head_;
   bool has_mtp_{false};
   std::vector<void*> allocations_;
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
+  std::size_t half_buffer_cols_{1};
   std::size_t max_q8_cols_{32};
 };
 

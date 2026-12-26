@@ -58,17 +58,25 @@ same session replayed with reuse broken reprocessed 9.3x the tokens and took
 ```mermaid
 flowchart LR
   REQ[Request] --> MEM{In-memory cache}
-  MEM -->|exact prefix hit| USE[Reuse live state<br/>or restore a snapshot]
-  MEM -->|miss| DISK{Disk store<br/>optional}
-  DISK -->|hit| USE
-  DISK -->|miss| COLD[No reuse]
+  MEM -->|the whole chat is there| USE[Reuse live state<br/>or restore a snapshot]
+  MEM -->|miss, or only a shorter prefix| DISK{Disk store<br/>holds more?}
+  DISK -->|yes, and it is faster| USE
+  DISK -->|no, prefix in memory| USE
+  DISK -->|no, nothing in memory| COLD[No reuse]
   USE --> SUF[Prefill only the new suffix]
   COLD --> ALL[Prefill the whole prompt]
 ```
 
-The in-memory tier is always on. The disk tier is opt-in, adds restart safety,
-and can additionally *learn* boundaries between conversations that merely share
-a prefix.
+The in-memory tier is always on. The disk tier is on by default
+(`--cache-disk off` turns it off), adds restart safety, and can additionally
+*learn* boundaries between conversations that merely share a prefix.
+
+Memory often keeps only an early point of a long conversation while the disk
+holds all of it. The disk copy is then read when that takes at most three
+quarters of the time the missing tokens would, both at the speeds this server
+has measured so far. A read that turns out slower is given up, and the prefix in
+memory serves; for ten minutes after that the disk is asked only where memory
+has nothing.
 
 ## Finding reuse
 
@@ -281,7 +289,7 @@ still lose reuse; this is not unlimited retention.
 The actual selected limits are reported at startup:
 
 ```text
-event=snapshot_cache_configured sessions=1 snapshot_entries=128 capacity_bytes=34359738368 automatic_bytes=34359738368 max_bytes=42949672960 floor_bytes=21474836480 room_bytes=25769803776 basis=system_memory
+event=snapshot_cache_configured sessions=1 snapshot_entries=128 capacity_bytes=34359738368 automatic_bytes=34359738368 max_bytes=42949672960 floor_bytes=21474836480 minimum_bytes=501531648 room_bytes=25769803776 basis=system_memory
 ```
 
 ## Invariants
@@ -349,9 +357,9 @@ captured; RAM-retained snapshots and their captures in progress share the RAM bu
 
 | Limit | Default | Set by |
 | --- | --- | --- |
-| Retained snapshot bytes, RAM | 32 GiB static cap, or an explicit value up to the available host RAM minus 4 GiB; on top of either, for the model families the floor governs (see below), the cache only uses memory while the box keeps the floor free; 27B also checks HIP free memory | `--cache-ram-bytes`, `--cache-floor-bytes` |
+| Retained snapshot bytes, RAM | 32 GiB static cap, or an explicit value up to the available host RAM minus 4 GiB; on top of either, for the model families the floor governs (see below), the cache only uses memory while the box keeps the floor free; 27B also checks HIP free memory. On a dedicated card the copies of dense and MoE Qwen, LFM2, Muse Glimmer, Flint, Llama and Inkling 2 models live in GPU memory and take at most half of what the sessions leave there; host RAM does not limit them, and a copy that does not fit is not made for the disk either | `--cache-ram-bytes`, `--cache-floor-bytes` |
 | RAM checkpoint records | 128, independent of `--sessions` | internal safety limit |
-| Disk bytes | 8 GiB, on by default: an automatic per-model directory under the user cache dir, right-sized to the free space | `--cache-disk-bytes` |
+| Disk bytes | On by default, in an automatic per-model directory under the user cache dir: room for 16 checkpoints of 24K tokens each of the loaded model, at least 8 GiB, at most 32 GiB, and at most a quarter of the free space. 8 GiB with an explicit directory | `--cache-disk-bytes` |
 | Disk staging bytes | smaller of `MemAvailable / 8` and the disk budget | `--cache-disk-staging-bytes` |
 
 `--cache-ram-bytes 0` selects automatic sizing. Zero does not disable reuse.
@@ -380,15 +388,40 @@ disk staging and Qwen's separate CPU image-preprocessing cache (up to 128 MiB
 of retained encoded/RGB vectors plus bounded metadata). It also excludes temporary
 host buffers used to save checkpoints to disk; this is not a limit on total
 server memory.
+NemoChonk's execution state can grow after the start when less than 32 GB of
+memory would have stayed free: by 4.8 GB in each session at its first prompt
+pass above 4,096 tokens, and it keeps that size (see
+[its page](models/nemochonk-nano-95b-a7b/README.md#memory)).
 
 The 32 GiB automatic cap limits default growth on a lightly loaded machine.
-It leaves room for several 27B histories: two 3.7 GB checkpoints per history
-would consume about 30 GB for four conversations, before optional copies.
+It leaves room for many 27B histories: a checkpoint of 10,061 tokens takes
+0.86 GB on Qwen3.8-27B (ROCmFP4 file), so nineteen conversations of that length
+with two checkpoints each take about 33 GB, before optional copies.
 The 128-record safety limit bounds metadata and lookup work without requiring
 more execution sessions. Neither guarantees a conversation count: roughly,
 divide the byte budget by the retained checkpoint bytes per conversation.
 For example, 8 GiB holds at most eight sets of two 512 MiB checkpoints, or
 two sets of two 2 GiB checkpoints, before extra copies and in-flight captures.
+The automatic disk tier does this sum for the loaded model (see
+[The disk tier](#the-disk-tier)); the RAM budget does not.
+
+On a small or busy machine the automatic floor can leave nothing for the cache.
+It then keeps a minimum all the same: 0.5 GB, or one conversation of 8,192
+tokens when that is larger, as long as 4 GiB stay free (`minimum_bytes` in the
+startup line). This holds while the server runs too, when another program takes
+memory. The server logs `event=snapshot_cache_small` when it starts that way. A
+floor given with `--cache-floor-bytes` is kept to the byte, without a minimum.
+Gemma 4 (1.9 GB for 26B, 7.6 GB for 31B), Raon 1 (0.75 GB) and Ling 3 (1.2 GB)
+have a larger minimum.
+
+Snapshots of NemoChonk, Gemma 4, Raon 1 and Ling 3 are ordinary process memory,
+so the memory limit of a container covers them. For these models free memory is
+the smaller of `MemAvailable` and what the control group still allows, for the
+most that `--cache-ram-bytes` may claim. Before every copy each of the two is
+checked against a floor of its own: a sixth of the machine's memory stays free on
+the machine, a sixth of the group's limit in the group, 20 GiB at most. A copy
+that finds no room above the floor and only goes to disk is still made while
+4 GiB stay free on the machine, or less when the floor is smaller.
 
 Increasing context or sessions reduces the memory left after loading,
 exactly when snapshots grow. On Flash-Next with `--sessions 2` at 262144
@@ -409,13 +442,24 @@ keep more deep conversations:
 
 
 Snapshot size scales with retained tokens and differs sharply between models:
-roughly 0.5 GB at 5k tokens on Flash-Next, and 3.7 GB at 24k tokens on
-Qwen3.8-27B **(measured)**. Automatic disk staging therefore has no fixed cap:
+roughly 0.5 GB at 5k tokens on Flash-Next, and 0.86 GB at 10,061 tokens on
+Qwen3.8-27B (ROCmFP4 file) **(measured)**. The 27B file starts at 0.16 GB for 16
+tokens **(measured)** and grows by about 70 KB per token, which makes about
+1.9 GB at 24,576 tokens and 18 GB at 262,144 **(calculated)**. A NemoChonk
+snapshot is 0.69 GB at 63,835 tokens **(measured)** and 2.7 GB at 262,144
+**(calculated)**, in host memory that the floor governs. Automatic disk
+staging therefore has no fixed cap:
 it follows available RAM and the disk budget, so `--cache-disk` keeps 27B
-checkpoints at moderate depth without an explicit limit.
+checkpoints at moderate depth without an explicit limit. The automatic disk
+budget follows the snapshot size too: a fixed 8 GiB holds nine of the
+10,061-token checkpoints **(measured)**.
 
 RAM eviction follows the checkpoint priorities above. Disk eviction remains
 global least-recently-used, without conversation or rebuild-cost awareness.
+
+A capture evicts nothing when it could not fit even with every other checkpoint
+gone, because disk writes still read their storage or because it shares rows with
+them (Flash-Next family). It goes straight to disk, or is refused.
 
 ### Flash-Next budgets
 
@@ -485,12 +529,39 @@ still applies.
 ## The disk tier
 
 `--cache-disk` is on by default: `auto` picks a per-model directory under the
-user cache dir, 8 GiB, right-sized down to the free space and 0700, and falls
-back to RAM only with a warning when the directory is unwritable, read-only
-or too small. `--cache-disk off` turns the tier off; an explicit
-`--cache-disk DIR` keeps the strict behaviour (the tier survives restarts). A
-checkpoint written before a restart restored a 24,866-token prompt in 1.8 s
-against about 50 s for a cold prefill **(measured)**.
+user cache dir, 0700, and falls back to RAM only with a warning when the
+directory is unwritable, read-only or too small. `--cache-disk off` turns the
+tier off; an explicit `--cache-disk DIR` keeps the strict behaviour (the tier
+survives restarts). A checkpoint written before a restart restored a
+24,866-token prompt in 1.8 s against about 50 s for a cold prefill
+**(measured)**.
+
+Without `--cache-disk-bytes` the automatic tier takes its size from the model,
+once it is loaded: what one checkpoint of a 24K-token conversation takes, times
+16, but at least 8 GiB and at most 32 GiB. A model with a shorter context is
+asked at its own context. A conversation that grows over many turns saves more
+than one checkpoint, so this is not a promise about the number of chats. Above
+8 GiB the size takes at most a
+quarter of the free space, and never the last of it: a tenth of the filesystem
+stays free, at least 10 GiB and at most 32 GiB. The files the directory already
+holds count as free, so a restart does not shrink a cache that has filled. One
+start line tells the size and the reason:
+
+```
+event=cache_disk_sized bytes=N reason=conversations conversation_bytes=N conversation_tokens=24576 conversations=16 room_bytes=N
+```
+
+`reason` is `conversations` (the sum above), `least` or `most` (the 8 and
+32 GiB ends), `free_space` (the disk allows no more), or `size_unknown` (8 GiB:
+DeepSeek cannot tell its checkpoint size in advance). `--cache-disk-bytes N`
+sets the budget by hand and always wins.
+
+Each model has its own directory and its own budget, and nothing removes the
+directory of a model you no longer serve. They are named after the model below
+`~/.cache/superroc/kvcache/` (`$XDG_CACHE_HOME/superroc/kvcache/` when that is
+set): `du -sh ~/.cache/superroc/kvcache/*` shows what each one takes, and
+`rm -r ~/.cache/superroc/kvcache/NAME` removes one while no server runs that
+model.
 
 A Flash-Next checkpoint is thousands of files: 157K tokens are 4.45 GB in
 18,672 files, mostly 256 KiB. Four helper threads hint the files ahead of the
@@ -516,6 +587,18 @@ exempt, because they sit close to a deeper entry by construction. On a
 Qwen3.8-27B functional run this cut disk writes from 31 to 5 and written bytes
 from 6.97 GiB to 1.37 GiB **(measured)**.
 
+**Rows that are on disk are not written again (Flash-Next family).** A
+checkpoint adds the 256-row files past those of the stored checkpoint it
+extends, its private state and its partial tails. That holds while the
+conversation stays in its slot, after it was restored from RAM, and after it
+was restored from disk, also by a later server process: the restored
+conversation goes on under the lineage of the stored checkpoint and refers to
+its files. Only one uninterrupted execution shares files; equal tokens alone
+never do. A write that waits in the queue holds in RAM the new rows only, and
+keeps the files it refers to from being evicted until it is published. Where
+`--cache-disk-bytes` cannot hold both checkpoints, the write keeps every row
+instead, may evict the older checkpoint, and writes a whole one.
+
 The trade-off is what a disk-only restore resumes from. After a restart, or
 once RAM evicted the conversation, a request restores the nearest stored entry
 and re-prefills up to 2048 tokens plus its own turn, instead of resuming
@@ -530,6 +613,13 @@ the same history"). Plain continuation from RAM is unaffected.
 Disk entries are evicted by global LRU on last access, so one active run whose
 checkpoints are all recent will displace every other conversation in age order
 **(measured)**.
+
+Each stored checkpoint also takes RAM for its tokens and its list of files,
+from the part of `--cache-ram-bytes` that is reserved for metadata. When a write
+finds that part full, the oldest stored checkpoints leave until it fits, as when
+the disk budget is full. A large disk budget beside a small RAM budget is
+therefore not used up. A conversation too long to fit even then is not saved,
+and the stored ones stay.
 
 ## What invalidates reuse
 
@@ -557,6 +647,15 @@ versus not, which reuse identically and interoperate within one conversation.
 `cache_prompt: false` on `/v1/chat/completions`, `/v1/responses`,
 `/v1/completions` or `/completion` bypasses lookup for a single request. The
 result can still populate the cache. `null` keeps the default, `true`.
+
+## Earlier replies with thinking off
+
+With thinking off, several model families answer behind a thought that the server
+closes at the end of the prompt. Earlier turns are written with the same closed
+thought, so the next prompt continues exactly where the last reply ended and the
+reply is not read again. This holds for Flint, Inkling 2, Gemma 4 and, with tools,
+Muse Glimmer; the other families' own templates do it already.
+`SUPERROC_KEEP_CLOSED_THOUGHT=0` writes earlier turns as the model's template does.
 
 ## The same reply for the same history
 
@@ -705,6 +804,21 @@ multiple of 128 rows from the pass start; any other one still ends it. The
 attention queries are grouped as if the pass had ended there, so the reply
 and the stored bytes do not change.
 
+Flint, Flint 1.1, North Mini Code and MiniCPM5 need no copy during the pass:
+their saved state is the attention rows up to a position, and those stay in
+place. The prompt runs in whole passes, and when the first token is out the
+session is saved at each position the pass went over: the checkpoints above,
+the start that another chat shares and the end of the conversation. The reply
+is the one of a prompt without saved positions, and a stored prefix no longer
+depends on where the prompt was cut. `SUPERROC_INPASS_CHECKPOINT=0` ends a
+pass at every saved position again.
+
+Qwen3.8 9B and 27B and the Qwen MoE models carry a running state through the
+prompt. The pass copies it at each saved position and goes on from the same
+bytes, so the copy changes nothing in the pass. Until the prompt is read, each
+position inside the pass takes 159 MB for that on the 27B and 67 MB on a 35B
+MoE model.
+
 [Reproducibility](REPRODUCIBILITY.md) has the two tools that run the
 36-turn and growing-prompt checks against any OpenAI-compatible server.
 
@@ -724,14 +838,17 @@ and the stored bytes do not change.
 | `schema=component-cache-v1 event=persistence_refused reason=min_step` | A captured checkpoint is too close to an existing publication; includes `checkpoint_id` and `tokens` |
 | `event=snapshot action=removed reason=entry_capacity` | a retained prefix was evicted because every entry was taken |
 | `event=snapshot action=skipped reason=entry_capacity` | no checkpoint record could be replaced safely for this capture |
-| `event=snapshot action=skipped reason=byte_capacity` | a checkpoint did not fit the RAM budget |
+| `event=snapshot action=skipped reason=byte_capacity` | a checkpoint did not fit the RAM budget; `bytes` is its size, `capacity_bytes` the budget |
 | `event=snapshot reason=host_floor` | a checkpoint was refused, or a retained copy evicted, to keep the host floor free |
 | `event=snapshot_cache_floor_binds_at_load` | the box started with no room above the floor: the cache cannot grow |
+| `event=snapshot_cache_small` | at startup: a conversation that fills the whole context does not fit into the cache (`WARN`, `conversations=0`) or fits only once (`INFO`). `reason=low_memory`: the floor leaves too little, so the cache keeps only its minimum. `reason=long_context`: the budget is small for this context. Longer conversations are read again from an earlier checkpoint on every turn: free some memory, change the options that the line names, or serve a shorter context |
 | `event=snapshot_cache_floor_not_applicable` | an explicit floor on a runner whose copies share session rows: the floor does not apply, main's static budget holds |
 | `event=disk_cache action=removed reason=lru` | a disk entry was evicted to stay inside `--cache-disk-bytes` |
 | `event=disk_cache action=skipped reason=staging_capacity` | a checkpoint exceeded `--cache-disk-staging-bytes` and was never written |
+| `event=disk_cache action=miss reason=slower_than_reading_the_prompt` | the disk held a longer prefix than memory, but reading it was given up after `given_up_after_ms`; without that field (debug log) it was not read at all |
 | `event=disk_cache action=skipped reason=min_step` | a checkpoint was less than 2048 tokens past a stored prefix; RAM still retains it |
-| `event=cache_disk_configured mode=<auto\|dir\|off>` | the startup resolution of `--cache-disk`: the mode, the directory, the byte budget and the reason (`ok`, `off`, `unwritable`, `read_only`, `low_space`) |
+| `event=cache_disk_configured mode=<auto\|dir\|off>` | the startup resolution of `--cache-disk`: the mode, the directory, the byte budget and the reason (`ok`, `off`, `unwritable`, `read_only`, `low_space`). `bytes=from_model room_bytes=N` means that nobody gave a budget: it follows the load, up to N |
+| `event=cache_disk_sized` | the budget the automatic disk tier took from the loaded model, and why; see [The disk tier](#the-disk-tier) |
 | `event=cache_disk_auto action=ram_only` | the automatic tier fell back to RAM with `reason=` `unwritable`, `read_only`, `low_space` (at startup), `no_disk_tier` (the family has no disk tier) or `owned_by_other_server` (another server owns the directory) |
 
 Per-request outcomes appear in the completion log and in `usage.superroc`:

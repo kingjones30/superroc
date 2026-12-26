@@ -51,6 +51,16 @@ int ling3_route(const float* x, const float* gate, const float* bias, int k,
                 float w_scale, int norm_w, int* ids, float* weights,
                 hipStream_t stream = nullptr);
 
+/// ling3_route's selection (the same sorting network, so the same order among
+/// equal scores) over ready logits [n_tokens][n_expert], for the rows whose
+/// rc_out[t] is `mark`; every other row stays as it is. ids and weights are
+/// [n_tokens][n_used].
+int ling3_route_fast_marked(const float* bias, int n_tokens, int n_expert,
+                            int n_used, int n_groups, int n_group_used,
+                            float w_scale, int norm_w, int* ids, float* weights,
+                            const float* logits, int* rc_out, int mark,
+                            hipStream_t stream = nullptr);
+
 /// ling3_route as ONE launch: the logits kernel, and the block that finishes
 /// last runs k_route_fast's body on the logits in its tail (the same
 /// comparators, the same bitonic network; the two sorts take their

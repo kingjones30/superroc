@@ -31,7 +31,13 @@ nix develop -c ctest --preset cpu-sanitizer --output-on-failure
 Preset definitions, build options and repository mechanics are in
 [development](DEVELOPMENT.md). Formatting and the Python
 documentation/dependency checks run on the editing host without building SuperROC;
-their entrypoints are in `tools/ci/`.
+their entrypoints are in `tools/ci/`. `tools/ci/check-tests-called.py` fails when a
+test function or test program is written but nothing starts it, when a test has none of the
+labels `cpu`, `gpu`, `hip` and `bench`, or when no test sets a `SUPERROC_TEST_*` mode;
+`tools/ci/tests-allowed.txt` lists the exceptions with their reasons.
+`tools/ci/check-async-streams.py` fails when an asynchronous copy does not name its stream,
+`tools/ci/check-nan-blind.py` when a test keeps its largest error in a way that drops NaN.
+Programs labelled `bench` print times and check nothing.
 
 Selection by preset: `gpu-fast` excludes `slow` and `external-model` tests,
 `deepseek-gpu` and `qwen-gpu-kernel-oracle` select model/device suites, and
@@ -77,6 +83,16 @@ Qwen27B also checks exact restoration after cancellation between layers.
 Use the [HTTP continuation check](SERVER.md#hip-execution)
 for cancellation, thinking controls and disk restart.
 
+For NemoChonk image changes, `nemochonk_vision_prompt_test` (CPU) covers sizes,
+pixels and the prompt, `nemochonk_vision_input_test` and
+`nemochonk_vision_rows_test` (GPU and projector) the encoder in slices, the
+placement of its rows and their values. Then run both live checks with `MODEL
+PROJECTOR --superroc PROGRAM` on a machine with the model:
+[vision_server_check.py](../tests/models/nemochonk/vision_server_check.py) for
+the answers, with the conversation cache, a restart and the drafter, and
+[vision_load_check.py](../tests/models/nemochonk/vision_load_check.py) for
+memory, the streams of other users, the stall timeout and a failing picture.
+
 ## Text API functional tests
 
 Use [tests/functional/](../tests/functional/README.md) for live API regression
@@ -84,6 +100,38 @@ checks. Its single runner starts a private server and covers SDK transports,
 sampling defaults/overrides, tools, thinking, images, concurrent isolation,
 cancellation and RAM/disk replay. Select focused suites and the affected
 AR/speculative model modes; full model runs stay outside hosted CI.
+
+### Thinking control
+
+A change to a chat template, a grammar, the thinking budget, a request parser
+or a reply writer needs a live check on every model family it can reach. Unit
+tests cannot show what a model does after its thought is cut. Use one server
+per family, temperature 0 and one short request per case:
+
+- off, on, no wish; budgets 0, 16 and 64; budget on a second turn with the
+  earlier thought sent back;
+- off and budget with tools (a call is right, no call is right, a call is
+  required, the turn after a tool result), and with a JSON answer; offer several
+  tools as well as one, and count needless calls like missing ones;
+- a stop string that the thought holds, `max_tokens` inside the thought, an
+  answer that quotes a thinking tag;
+- the same requests as a stream, on `/v1/responses` and on `/v1/messages`;
+- every spelling of a wish: it works, is refused or is named in the log, never
+  dropped in silence; a request that says both on and off is off.
+
+Pass means: no thought and no tag when thinking is off; thought and answer in
+their own fields when it is on; at most the budget's tokens of thought, counted
+with `/tokenize`, and a real answer behind it, not more thinking. Report a wrong
+answer apart from a thinking fault, and give each budget case a control without
+a budget. A model that opens its thought itself may choose not to think.
+
+### Prompt counts
+
+A new model family or chat template needs one live run of the suite
+`messages-count-tokens`, and of `messages-image-counts` when it reads pictures.
+Clients trim their history by `/v1/messages/count_tokens`, so it must give the
+`input_tokens` of the same request, with tools, with a system text and with
+thinking on and off.
 
 ## Match validation to the change
 
@@ -139,6 +187,32 @@ Preserve the failing input and add a focused reproducer before fixing it.
 Pin sampling controls, seeds, cache history, and batching when testing replay.
 Run longer multi-turn cases when session reuse or EOS handling changes.
 Do not average away numerical mismatches or classify device failures as passes.
+
+### A prompt as the server reads it
+
+A test of a model's prompt pass must run what a server runs: the family's
+cache form (`ApplyFamilyExecutionPolicy`), the switches of the start line
+(`RunFamilyRecipe`) and the server's pass length. Other kernels run at other
+lengths, over another cache or without the switches; a test of those does not
+see a fault in the served ones.
+
+`tests/testing/prompt_pass.hpp` holds the shared check. The reference reads
+the prompt one token at a time over the full-precision cache. The served pass
+is compared with it at the end of the prompt and behind the first eight
+tokens after it, where a K/V row or a convolution that was not carried over
+shows. The measure is the divergence between the two distributions, and the
+limit applies to the median over at least eight prompts: reduced precision
+can move a single close choice, a broken kernel moves them all.
+
+`raon1_prompt_pass_test` and `raon1_prompt_pass_tuned_test` do this for one
+start line each, because a process reads its switches once. A tuned start line
+can change the decode step too, so two prompts are also compared with the step
+of a plain start, from a process of its own.
+
+Set the limit of a new family by breaking its kernels on purpose: at least
+the attention, a state that is not carried over, and one product of the
+feed-forward or expert part. The limit belongs between the whole kernels and
+the weakest of these faults.
 
 ## Performance evidence
 

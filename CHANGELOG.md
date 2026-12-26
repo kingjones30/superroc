@@ -6,6 +6,1325 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-26
+
+### Added
+
+- **4-bit weights with better rounding.** `superroc-quant --steps 2` and `--steps 3` write the ROCmFP4 types with two
+  more sets of step values (file types 130, 131 and 132, 133), at the same size and on the same kernels. Together with
+  8-bit shared experts and statistics-guided rounding, the mean divergence from the full-precision model falls from
+  0.115 to 0.064 for Qwen4 35B (20 windows, 10,240 positions) and from 0.027 to 0.016 for Qwen3.8 27B (10,249
+  positions). **Releases before 0.27.0 cannot read these files.** Files with the types 100 and 101 work as before.
+- With thinking off, Flint, Inkling 2, Gemma 4 and Muse Glimmer (with tools) no longer read their last
+  reply again at the next turn: earlier turns are written with the closed thought the reply was
+  generated behind. `SUPERROC_KEEP_CLOSED_THOUGHT=0` writes them as the model's template does.
+- `superroc-quant --sampling KEY=NUMBER` writes the maker's recommended sampling (`temp`, `top_k`, `top_p`,
+  `min_p`, `penalty_repeat`, `penalty_last_n`) into the file, where the server finds it when a request
+  sets nothing. `build_model.py` takes the values from the maker's `generation_config.json` and
+  shows them in the plan. What the source file says itself stays.
+- `SUPERROC_REASONING_ANSWER_WATCH=<times>:<gap>` (off by default) ends a thought once it stated the same
+  answer, a letter A to J or a whole number, `times` times in a row at least `gap` characters apart. The end
+  is forced like the loop guard's, greedy requests stay on the fast path until then, and the completed line
+  of a reply says `answer_watch_fired=0|1`.
+- `--reasoning-open-message TEXT` and `SUPERROC_REASONING_OPEN_MESSAGE` (off by default) put words of the
+  operator at the beginning of every thought. They stand at the end of the prompt, so the cached
+  conversation in front of them stays valid, and come back as the first part of the reasoning text. For
+  models whose prompt opens the thought.
+- `SUPERROC_THINK_LOG=<absolute path>` (off by default) writes one JSON line for every finished reply that
+  held a thought: counts, the controls in force, what ended the thought and the thought itself. The file
+  holds the content of conversations and is created readable by its owner only.
+- NemoChonk reads images. Start it with its projector (`--mmproj mmproj-...gguf`; BF16, F16 or
+  F32) and send PNG, JPEG or WebP pictures in Chat Completions, Responses or Messages requests:
+  several per request, in earlier turns, in tool results, with or without thinking. Pictures use
+  up to 1540 pixels on the longest edge (3,080 prompt tokens at most); `"detail": "low"` uses 560
+  (420 tokens). A picture that was read before comes from the conversation cache, in memory and
+  after a restart. Without a projector the model stays text only and says so. Other users'
+  replies go on while a picture is read, and one picture at a time is decoded: counting the
+  tokens of 1,400 pictures of 1540 x 1540 pixels takes 8 MB of memory.
+- Copying from files that the prompt shows with line numbers, the way coding agents read them.
+  Qwen4 35B rewriting a file in a 1,536-token reply (`--recipe tuned`, MTP head with `-d 2`,
+  thinking off, one request, Ryzen AI Max+ 395): 175 to 229 tok/s at temperature 0 and 138 to
+  217 tok/s at 0.6, with the same reply. `SUPERROC_LOOKUP_NUMBERED=0` turns it off.
+- Inkling 2 Mini with its DFlash2 drafter and several users, off by default:
+  `SUPERROC_INK_BATCH_SESSIONS=1 SUPERROC_INK_AUTO_ROWS=2` lets two or more sessions write
+  together and goes back to drafting when one is left. Short greedy chats on a Ryzen AI Max+ 395:
+  71 tok/s in total with three users and 81 with four, against 57 and 56 one after another; the
+  first token of the slowest user comes after 0.29 s instead of 0.85 s with four. All 25 replies
+  equal those of the same requests alone. With `--recipe tuned` it acts up to 1,024 tokens of
+  conversation.
+- Requests with a temperature copy from their prompt beside a draft model too; until now only
+  greedy ones did. The sampling stays exact. Agents-A1 at temperature 0.6 (MTP head,
+  `--prompt-lookup`, thinking off, one request, 500 tokens, three seeds, Ryzen AI Max+ 395):
+  rewriting a file 121 to 218 tok/s, edits to it 115 to 165; summary, field list, new code and
+  prose within 0.5 %. Flint 1.1 with its DFlash2 drafter, same test: rewriting 66 to 73 tok/s,
+  the others 0 to 2 % faster. `SUPERROC_LOOKUP_SAMPLED=0` turns it off.
+- Stock GGUF files from other publishers run in the same engine, in the mixes publishers ship:
+  Q3_K to Q6_K, Q8_0, IQ4_NL, IQ4_XS and IQ3_S for dense projections, Q4_K, Q5_K, Q6_K, Q8_0 and
+  IQ4_XS for routed experts. Covered so far: LFM2.5, Flint, Qwen4, NemoChonk and Inkling files.
+  `SUPERROC_STOCK_EXPERTS=0` switches the shared expert path off.
+  In replies of stock Flint, NemoChonk and Inkling files, and for the IQ4_XS gate and up experts
+  of Qwen4 files, the expert kernels read only the routed rows: timed alone, a mixture layer of a
+  single token takes about a third to two fifths less time with Q4_K, Q5_K, Q6_K and MXFP4
+  weights than with padded row lists, with the same values. Replies of LFM2.5 files and of other
+  Qwen4 files keep the kernels they had. `SUPERROC_STOCK_EXPERTS_FORMS=0` goes back to the padded
+  lists.
+- Stock Qwen4 files can draft with a block drafter and the draft head together
+  (`--speculative dflash2+mtp`), choosing the drafter round by round.
+- `superroc diagnose`, the header of `superroc bench` and the server's start log name the
+  machine's power profile, with one sentence of advice when it is not `performance`.
+- Qwen4 and Qwen3.8-Flash-Next find the top tokens of a step with a two-bit copy of the output
+  head and compute only those with the real head, for greedy and sampled requests, one at a time:
+  with a drafter about 4 to 8 % faster on Qwen4 and 1 to 3 % on Flash-Next, without one about 8 %
+  on Qwen4 and 5 % on Flash-Next, with the same replies.
+  `SUPERROC_FN_SPLIT_HEAD=0` turns it off.
+- `--companions auto|off`: a model's drafter and image tower load with it when they sit
+  beside the model file.
+- Team mode: a model name ending in `:team` lets the model hand parallel parts of its reply to
+  workers on the same server and continue with their results. Any OpenAI, Responses or
+  Anthropic client can use it without a new integration.
+- `POST /v1/orchestrations`: plans of tasks with a shared context, dependencies, references to
+  earlier results, best-of selection and streaming events. A task waits for the results that its
+  text names, and `"references": false` keeps the braces of somebody else's text as they are.
+- `examples/orchestrator`: five programs to start from, for curl, Python with and without the
+  OpenAI client, JavaScript, and a small agent that reviews a folder.
+- `n` on `POST /v1/chat/completions` (2 to 8): duplicates of one request run in parallel over a
+  single read of the prompt, buffered or streamed with one choice index per duplicate. On a
+  Ryzen AI Max+ 395 with the published Qwen4 35B file, four duplicates over an 8,200-token
+  context take 7.0 s, the same as four separate requests, with 24,654 of the 32,892 prompt
+  tokens read once and shared. Not together with tools, `logprobs` or `:team`.
+- The `/api/*` dialect many local-model clients speak: `GET /api/version`, `/api/tags`,
+  `/api/ps`, `POST /api/show`, `/api/chat`, `/api/generate` (newline-delimited JSON, sampling
+  under `options`, tool-call arguments as objects, `format`, `think`). Each route is a
+  translation in front of the chat pipeline.
+- `POST /tokenize`, `/detokenize` and `/apply-template`: the served model's tokenizer and chat
+  template over HTTP, with no generation. The prompt `/apply-template` returns tokenizes to
+  the prompt-token count a real request reports.
+- `GET /v1/models/{id}`: one entry of the model list by id, 404 `model_not_found` otherwise.
+- `--strict-warmup`: the server exits when its warm-up generation fails instead of reporting
+  ready.
+- Model factory (`tools/factory/build_model.py`, [guide](docs/FACTORY.md)): one command takes
+  a model link to a quantized, verified and packaged folder with a one-page review. It reads
+  families from data files, fetches at a pinned revision, converts original weights, compares
+  the result tensor by tensor with the published file, runs a smoke test, and writes the
+  record the release checks read. Two LFM2.5 models (one from original weights, one from a
+  GGUF) take 54 s together on a 32-thread machine and are identical to the published files.
+  `drafter-check` reports when a newer drafter, draft head or projector is upstream.
+  `tune.py` measures a model's best drafter setting and puts it into the packaged recipe.
+- `superroc-quant` 0.10: exact vectorized scale search (AVX2 and AVX-512, bit-identical to the
+  scalar path), `--like FILE` to copy a file's types, `--reuse PREV` to keep unchanged
+  tensors, `--input-sha256`, `--provenance KEY=VALUE`, `verify-manifest`, `types`, `--lora`.
+- Quality lab (`tools/quality/`, [guide](docs/QUALITY.md)): measures what each tensor class
+  costs at each type and chooses the types for a size. On a 0.8B test model the automatic
+  recipes have lower divergence from the full-precision model than the hand recipes at every
+  size tried, on held-out text (for example 0.089 against 0.173 at the STRIX size).
+- Preview builds for eight more AMD GPU targets ([notes](docs/AMD-PREVIEW.md)). Only gfx1151
+  was tested on hardware.
+- Model factory: a model that takes images is ready for review only with a packaged image projector
+  and a check on the running server that three pictures in a row are answered correctly, the third
+  the same as the first. The smoke test loads the packaged projector by itself, and a projector that
+  another repository publishes now goes into the package. Where there is no projector, or the engine
+  loads none for the architecture, `plan` refuses before the download; `plan --text-only` (or
+  `OWNER/NAME --text-only` in a batch list) builds the model without image input, and the verdict,
+  the package's README and the records say so. Eight family records name their projector now: Ornith
+  1.5 9B and 35B, BTL-4, Ling 3.0 Flash VL, MiMo-V2.6 9B, Qwen3.8-27B and its uncensored build, and
+  Muse Glimmer 30B Uncensored.
+- Text that a response schema or a tool grammar already fixes joins the draft
+  ([details](docs/SERVER.md)): property names, punctuation, the rest of an enum value and the
+  tags of a tool call follow the drafter's own tokens, or stand alone on a model without a
+  drafter, and the model verifies them like any draft. On a Ryzen AI Max+ 395, schema and
+  tool-call replies take 24 % less time on KAT-Coder V2.5 with its draft head. On Qwen4 35B with
+  its head they take 23 % less at two drafts per pass, 5 % less at seven, and 8 % less where the
+  engine picks the length (`--recipe tuned`). Replies made of long strings gain least (1 to
+  6 %). Greedy replies are the same. It covers the Qwen, KAT-Coder, Flint, Muse Glimmer,
+  Inkling 2 and LFM2.5 models, not Ling 3, NemoChonk, Raon 1, Gemma 4 and DeepSeek V4 Flash.
+  `SUPERROC_GRAMMAR_DRAFT=0` switches it off.
+- A log line, once per server, when a loaded drafter offers nothing or is never right in the first 256 tokens:
+  `event=drafter_without_effect`. Replies stay correct with a drafter file that does not fit its model, so until now it
+  showed only as a slow server.
+- When the larger piece would leave less than 4 GiB of memory free, NemoChonk reads long prompts in
+  passes of 4,096 tokens and says so once in the log; before, such a prompt failed.
+  `SUPERROC_NEMO_WORK_MIB` sets a limit by hand.
+- `SUPERROC_QWEN_SPLIT_HEAD=1`: the output head in two stages also for LFM, Muse Glimmer and the
+  Llama forms, for one user and for several. Those keep the whole head by default.
+- One line at the end of a server's log says how many passes of a two-stage output head were
+  undecided and taken by the whole head. `SUPERROC_SPLIT_HEAD_CHECK=1` compares every pass with the
+  whole head.
+
+### Changed
+
+- Replies of Qwen4 35B and Flash-Next: on gfx1151 a checking pass goes to the GPU as one command list instead of one
+  packet per launch. Measured with the published recipes and fixed drafts at 4,000 tokens: Qwen4 97 to 104 tok/s
+  (prose) and 163 to 178 tok/s (code), Flash-Next 60 to 62 and 93 to 97, the same tokens. `SUPERROC_DIRECT_PM4=0`
+  keeps the packets.
+- Prompts of files with Q8_0 matrices (Flint 1.1): the products run on a kernel that keeps the weights in registers,
+  with the same bits as before. `SUPERROC_Q8_LANE=0` keeps the earlier kernels.
+- Gemma 4 31B reads prompts of 500 tokens and more 5 to 7 % faster with 4-bit files, same bits: four
+  blocks of tokens share each weight block. 4,082 tokens of the trained 4-bit file 8,422 -> 7,880 ms
+  (Radeon 8060S, ROCm 7.13), of the plain one 8,810 -> 8,230 ms (ROCm 7.2.4).
+- NemoChonk writes 1.8 % faster (78.4 -> 79.8 tok/s, twelve prompts at a fixed draft length, Ryzen AI
+  Max+ 395): a check of three tokens decodes each weight of the vocabulary once for all of them. Same
+  bits; `SUPERROC_NEMO_HEAD267=0` keeps the older kernel. Prompt passes launch no empty expert groups.
+- Gemma 4 checks up to 47 copied tokens in one pass, which runs as a prompt does. Rewriting a file of 900
+  tokens with the trained 4-bit files, greedy, same texts: 26B 258 -> 588 tok/s, 31B 124 -> 187 tok/s
+  (Radeon 8060S, ROCm 7.13). `SUPERROC_G4_COPY_ROWS` from 8 to 48 lowers the length.
+- Qwen3.8-27B and other dense Qwen3.5-type models check up to 47 copied tokens in one pass, multiplied in
+  half precision as a prompt is. The 27B with new 4-bit weights rewrites a file of 900 tokens at 212 tok/s
+  instead of 159, at 199 instead of 151 with a function added, and at 179 instead of 147 through a file tool
+  (Radeon 8060S, ROCm 7.2.4, greedy, same texts). `SUPERROC_QWEN_COPY_ROWS` from 8 to 48 lowers the length.
+- Inkling 2 no longer copies its whole attention window to save the state behind a turn: the rows are read
+  where they are. Every turn starts about 20 ms sooner (Radeon 8060S).
+- Flash-Next and Qwen4 multiply their 8-bit mixing matrices with smaller tiles in passes of 2 to 64 tokens, same
+  bits: 53 us instead of 130 for 37 tokens, and the first word of a short turn of Flash-Next comes 7 ms sooner
+  (Radeon 8060S). `SUPERROC_FN_W8A8_SMALL=0` keeps the wide tiles.
+- Muse Glimmer checks up to 47 copied tokens in one pass, multiplied in half precision as a prompt is.
+  Muse Glimmer 1.5 rewrites a file of 900 tokens at 287 tok/s instead of 215, at 286 instead of 205 with a
+  function added, and at 172 instead of 148 through a file tool (Radeon 8060S, ROCm 7.2.4, greedy, same
+  texts). `SUPERROC_GLIMMER_COPY_ROWS` from 8 to 48 lowers the length.
+- Passes of 2 to 128 tokens read the 4-bit matrices of Muse Glimmer 1.5, Gemma 4 31B and Qwen3.8 27B row by
+  row, neighbouring blocks together: same bits, 15 to 45 % less time for a matrix. The first word after a
+  short turn, Radeon 8060S, ROCm 7.2.4: Muse Glimmer 1.5 with 13 / 42 new tokens 196 / 197 -> 93 / 109 ms,
+  the 27B with 16 tokens 229 -> 133 ms. Rewriting a file: Gemma 4 31B (trained 4-bit file,
+  ROCm 7.13) 191 -> 247 tok/s, the 27B 221 -> 247. The shapes of NemoChonk, Inkling 2, Flint 1.1, Qwen4 and
+  Flash-Next take the same kernels where they are faster: 3 to 5 ms a turn of up to 20 tokens, whose time is
+  mostly reading experts. `SUPERROC_FP4_SHORT_ROWS=0` keeps the older kernels.
+- Messages that did not change since the last turn are not turned into tokens again: the server keeps the
+  tokens of long stretches of text in memory, 32 MB by default. In a conversation of 41,000 tokens Gemma 4
+  26B writes its first word 72 ms earlier: 230 -> 158 ms after a turn of 96 new tokens, 373 -> 302 after 323
+  (Radeon 8060S, ROCm 7.2.4). Models with a faster tokenizer gain a few milliseconds. `SUPERROC_TOKEN_MEMO_MB`
+  sets the size, 0 keeps nothing.
+- NemoChonk, Gemma 4 and Muse Glimmer no longer copy the whole conversation when they save its state at a
+  turn: the rows that did not change are shared between the saved states, which also take less memory
+  (Muse Glimmer 169 MB instead of 948 for one more turn at 30,000 tokens). A turn of 60 new tokens and a
+  reply of 12 in a conversation of 32,000 tokens, Radeon 8060S, ROCm 7.13: NemoChonk 376 -> 306 ms, Gemma 4 26B
+  404 -> 352, Gemma 4 31B 1,349 -> 1,163; Muse Glimmer 1.5 with 85 new tokens at 30,000, ROCm 7.2.4: 948 ->
+  905. `SUPERROC_NEMO_SHARE_PREFIX=0`, `SUPERROC_G4_SHARE_PREFIX=0` and `SUPERROC_GLIMMER_SHARE_PREFIX=0` copy
+  everything as before.
+- Gemma 4 with its draft head has drafts from the first pass behind a prompt; it used to write the second token
+  without. Sixteen short turns, Radeon 8060S, ROCm 7.2.4, greedy: the 26B 342 -> 330 ms a turn, the
+  31B 1,301 -> 1,261. `SUPERROC_G4_DRAFT_FROM_PROMPT=0` goes back.
+- What a new turn needs before it reads its first token is made right after the reply before it, while the
+  server is idle: the copy of the conversation's state it goes on from, and the memory for the copies it will
+  make itself. In conversations of 20,000 to 24,000 tokens, Radeon 8060S, ROCm 7.2.4, the first word after 78 to
+  95 new tokens: Flint 1.1 171 -> 155 ms, Inkling 2 200 -> 186, Qwen3.8 27B 368 -> 343, Qwen4 and Flash-Next
+  2 ms. Whole turns with a short reply: Gemma 4 26B 468 -> 439 ms, Inkling 2 576 -> 563, the 27B 903 -> 887.
+  `SUPERROC_IDLE_CHECKPOINT=0` makes the copy when the turn comes, as before; `SUPERROC_STATE_SPARE_MB` bounds
+  the memory kept ready (3072 by default, 0 keeps none).
+- NemoChonk and Gemma 4 no longer copy the whole conversation when they save its state at a turn: the rows
+  that did not change are shared between the saved states, which also take less memory. A turn of 60 new
+  tokens and a reply of 12 in a conversation of 32,000 tokens, Radeon 8060S, ROCm 7.13: NemoChonk 376 -> 306 ms,
+  Gemma 4 26B 404 -> 352, Gemma 4 31B 1,349 -> 1,163. `SUPERROC_NEMO_SHARE_PREFIX=0` and
+  `SUPERROC_G4_SHARE_PREFIX=0` copy everything as before.
+- Gemma 4 with its draft head: a request that samples (the model's own setting) draws its drafts from
+  the draft head's distribution and keeps each by probability, instead of proposing the likeliest
+  token. The reply follows the same distribution. 31B, trained 4-bit file, eight mixed replies in two
+  pairs: 24.1 -> 25.0 tok/s. `SUPERROC_G4_DRAFT_DRAW=0` proposes as before.
+- Short turns of an agent wait less with 4-bit files of Gemma 4, Muse Glimmer and Inkling 2: up to
+  128 new tokens the prompt pass takes narrower blocks, which fill the whole GPU, and every pass below
+  512 tokens leaves out empty token places. Same bits. Radeon 8060S: Gemma 4 31B (trained 4-bit file,
+  ROCm 7.13) 78 new tokens 403 -> 249 ms, 123 tokens 390 -> 285 ms; Muse Glimmer 1.5 (ROCm 7.2.4) 80
+  tokens 228 -> 177 ms, 278 tokens 552 -> 487 ms. `SUPERROC_FP4_DENSE_SHORT=0` keeps the wide blocks.
+- Gemma 4 answers `response_format` (`json_object` and `json_schema`) like the other families, which
+  refused with "model does not support structured output" before. The vocabulary is the Gemma
+  tokenizer's: a piece with the word mark shows a space, a `<0xNN>` token its byte, and the control and
+  picture tokens hold no text, so a schema is satisfied by reply text alone; the thought channel keeps
+  its markers, so the schema holds the reply from the first token with thinking off and from behind
+  `<channel|>` with it on. Tool calls stay free text and are parsed after generation. A drafted server
+  copies the scores of every verify row for such a request and takes the masked choice; other requests
+  keep the argmax fast path.
+- Text that a reply copies from its conversation, an edited file above all, is checked in longer passes: up
+  to 128 tokens for Qwen4-35B-A3B, 47 for Inkling 2 Mini, Flint, NemoChonk, Gemma 4, Qwen3.8-27B and the
+  other dense Qwen3.5-type models, 31 for Muse Glimmer, 15 for Qwen3.5-type mixtures, where it was 7. A copy
+  goes that far once it has held long enough to pay for the pass, and every token is still verified.
+  A long copy that breaks at an edited place goes on behind it. NemoChonk copies from its conversation too,
+  and the 35B mixtures do so without a drafter as well (`--no-prompt-lookup` turns copies off).
+- Gemma 4 with 4-bit weights checks drafted and copied tokens with one read of the dense feed-forward for
+  up to 16 tokens, and its single steps use the same kernels: a checked token has the bits of a single
+  step. The last bits of a score differ from earlier releases. `GEMMA4_DENSE_PATH=expert` brings the
+  kernels of before back.
+- Files whose dense 27B layers keep two scales per block in `ffn_gate` and `ffn_up` read prompts on the
+  half-precision route like all others: 600 instead of 380 tokens/s for prompts of 2K and 8K tokens, with
+  the same loss (KL to the BF16 weights 0.01585 and 0.01600 over 10,249 tokens).
+  `SUPERROC_QWEN_FP4_F16_PREFILL=1` keeps the route of before for such files.
+- Tool calls and schema replies use the two-stage output head too. A grammar used to send every step
+  to the complete head: all 248,000 scores of the row computed and copied to the host. In the text of
+  an argument the grammar refuses few tokens, so the top of the row decides as before the call; a row
+  that it leaves open, and names and tags where most tokens are refused, still take the complete
+  head. Replies are the same, draws included. Models: Qwen3.8 27B and Flash-Next, Qwen4 and the
+  others with a two-stage head and a tool grammar.
+- Gemma 4 and NemoChonk: a streamed tool call is sent while the model writes it, name first, as for
+  the other families. Until now the whole call arrived at once when it was complete, which for a long
+  file meant seconds without a sign of life. It needs the template's own call token at the start;
+  text that only spells the same letters is still read when the reply is complete.
+- NemoChonk: a tool call stays one when the model writes text behind it; that text is the answer's.
+  It made the whole call text before. `[TOOL_CALLS]` inside a string of the arguments is data.
+- Models are served with the sampling their file recommends (`general.sampling.*`: temperature,
+  top-k, top-p, min-p, repetition penalty) when neither the server's flags nor the request name one.
+  Until now only the Qwen 3.8, Qwen4, DeepSeek, Ling and Raon families had defaults of their own;
+  Gemma 4, Muse Glimmer, Flint, NemoChonk, Inkling 2, KAT-Coder and others were served greedy, and an
+  agent that sends no temperature could get the same wrong file again and again. `--temperature 0`
+  brings the old behavior back. Sampled replies keep fewer drafted tokens, so they are written
+  somewhat slower than greedy ones. `bench` stays greedy.
+- Long prompts of the 35B mixtures (KAT-Coder V2.5, Agents-A1, Cyber, Ornith) are read with
+  less waiting for memory. The router scores all experts for the rows
+  of a prompt on the matrix unit, 0.67 instead of 2.0 ms per layer for 3,671 rows, and the groups of
+  the large half-precision products each start at columns of their own, so that together they read
+  from all channels of the memory instead of one. The GPU is busy 7 to 8 % less for that prompt with
+  KAT-Coder V2.5 on a Ryzen AI Max+ 395. The router's factors enter at half precision: on 4,092
+  tokens each the loss is as before (perplexity 13.53 against 13.52 on prose, 1.759 against 1.760 on code).
+  Prompts under 384 rows keep the router of before. `SUPERROC_ROUTE_MATRIX=0` keeps it for all.
+- The models on the Qwen runtime (Qwen3.8 27B, the 35B mixtures, KAT, Agnes, BTL-4) no longer write
+  their recurrent state back with every pass. A pass reads the state once and adds what the rows
+  since then changed from a log; the state is written at every eighth position, and drafted rows
+  that were dropped cost nothing, where they had cost a replay. The recurrent part of a layer takes
+  18 instead of 38 microseconds for three rows and 26 instead of 54 for eight. More checks per second
+  with their drafters, five texts each, greedy, one request, Ryzen AI Max+ 395: Ornith 35B,
+  KAT-Coder V2.5 and Agents-A1 5 %, Cyber, Qwen3.8 27B 4 %, BTL-4 and Agnes 3 to 4 %, Oxcoder 2 %.
+  A reply has the same bits with and without a drafter, as before. Against earlier versions the last
+  bits of a sum differ, so replies can differ in their wording; the loss on 3,066 tokens of prose and
+  of code stays the same, and moving one factor by its last bit changes it as much. The new log takes
+  20 MB for a 35B mixture and 42 MB for the 27B. `SUPERROC_RECURRENT_ROWS=0` keeps the state of
+  before.
+- Qwen4 and Qwen3.8-Flash-Next keep their recurrent state behind the same log. A pass of one, two
+  and four rows over the same text takes 4, 3 and 2 % less time with Qwen4 35B (13.7, 15.9 and
+  19.2 ms) and 2, 3 and 1 % less with Flash-Next (28.7, 33.3 and 46.2 ms) on a Ryzen AI Max+ 395,
+  and dropped drafts no longer cost a replay of the kept rows. Drafted rows and single steps give
+  the same bits, alone and in a group of requests. The copies to roll back to are gone: a drafting
+  session of 4,096 tokens takes 222 instead of 276 MB with Qwen4 and 316 instead of 413 MB with
+  Flash-Next. The loss on 1,000 tokens of text is 2.153 against 2.151 (Qwen4) and on 500 tokens
+  2.416 against 2.434 (Flash-Next); reading the end of the prompt in single steps moves it as much.
+- A check of drafted tokens starts fewer, larger steps on the GPU between the matrices of these
+  models: adding a layer's result, the norm of the next one and its 8-bit copy are one step for all
+  rows, with the experts' weighted sum in a mixture. The router of a mixture reads a third faster
+  per row. The replies stay the same. KAT-Coder V2.5 5 %, Agents-A1 and Cyber 4 %, Ornith 35B 3 %,
+  Qwen3.8 27B and Oxcoder 1 % more tok/s, measured as above. `SUPERROC_NEXT_ROWS=0` keeps the steps
+  apart.
+- The models on the Qwen runtime read their output head in two stages, as Flint and Inkling did
+  already: a copy with 2.6 bits per weight finds the few tokens that can matter, and only those are
+  computed from the head itself. Drafts of an MTP head use the same copy. The replies stay the same.
+  KAT-Coder V2.5 with its MTP head, eight texts, greedy, one request, Ryzen AI Max+ 395, ROCm
+  7.2.4: 9 to 13 % more tok/s, 117.3 instead of 104.5 in a short chat. The first stage itself is up
+  to twice as fast, for every model that has it: 0.79 instead of 1.25 ms for four rows of a head
+  with 248,320 x 2,048 weights. `SUPERROC_QWEN_SPLIT_HEAD=0` reads the whole head for every token,
+  `SUPERROC_MTP_SPLIT_HEAD=0` for the drafted ones. The copy takes 2.6 bits per weight of the head
+  (160 MiB here); a model without room for it runs with the whole head as before.
+- Flint and Muse Glimmer reply faster, most of all in long conversations: a reply step and the
+  check of drafted tokens read a layer's keys and values once for all rows, from front to back, on
+  the matrix unit, in the layers that see everything and in those with a window. Flint 1.1 with its
+  DFlash2 drafter: 32.8 instead of 25.5 steps per second behind 35,897 tokens of code, 42.5 instead
+  of 35.4 behind 27,420 tokens of prose, 11 to 12 % more behind 3 to 4 thousand tokens and 3 to 6 %
+  more in short chats. Muse Glimmer 1.5 30B (85 W): 40.8 instead of 36.8 tok/s behind 36,145 tokens
+  of code, 4 to 6 % more steps per second behind 3 to 4 thousand tokens. Ryzen AI Max+ 395, ROCm
+  7.2.4, one request, greedy, with the drafter's part below. The queries enter at half precision:
+  replies can differ in their wording. `SUPERROC_FLINT_ATTN_MATRIX=0` keeps the kernels of before.
+- DFlash2 drafters run their attention on the matrix unit: 1.8 times faster for 5 drafted tokens
+  and 2.5 to 3 times for 8, behind 2,047 tokens. Inkling 2 Mini, `--recipe tuned`, greedy, 85 W:
+  replies behind 3,685 / 5,080 tokens at 60.1 / 97.2 instead of 55.4 / 86.6 tok/s. Qwen3.8 27B,
+  whose own pass is much longer, gains less than 1 %. `SUPERROC_DFLASH_ATTN_MATRIX=0` keeps the
+  kernels of before.
+- Inkling 2 replies faster in long conversations: the full-attention layers read the keys and
+  values of all drafted rows in one pass on the matrix unit, from front to back. Inkling 2 Mini
+  with `--recipe tuned` and its DFlash2 drafter, one request, greedy, Ryzen AI Max+ 395 at 85 W,
+  ROCm 7.2.4: replies behind 3,685 / 5,080 / 31,350 / 43,357 tokens at 58.8 / 90.3 / 51.1 / 77.5
+  tok/s instead of 56.2 / 86.8 / 43.6 / 62.9. The attention output differs from exact arithmetic
+  as little as before; replies can differ in their wording. `SUPERROC_INK_FULL_ONEPASS=0` keeps
+  the kernels of before.
+- The models on the Qwen runtime (Qwen3.8 27B, the 35B mixtures, KAT, the 9B and 122B models)
+  reply faster from 1,024 tokens of conversation on: the attention of drafted rows runs on the
+  matrix unit and reads the cache from front to back. Qwen3.8 27B with its DFlash2 drafter behind
+  43,443 tokens of code: 37.8 instead of 33.1 tok/s, with the same tokens per step (Ryzen AI
+  Max+ 395, ROCm 7.2.4, one request, greedy). KAT-Coder V2.5 with its MTP head runs 6 % more steps
+  per second behind 31,271 tokens and 11 % more behind 43,443 (85 W). The queries enter at half
+  precision: replies can differ in their wording. `SUPERROC_ATTN_FOLDED=0` keeps the kernels of
+  before. `SUPERROC_ATTN_VW_CHUNK` is gone.
+- Gemma 4 with its drafter and 8-bit attention matrices: a step that checks several drafted tokens
+  reads those matrices once. It read them again for every token.
+- Gemma 4 replies faster in long conversations: the global attention layers check all drafted rows
+  in one pass on the matrix unit. Its drafter's short list of words also takes in rare words of
+  the conversation. Gemma 4 26B with its MTP drafter, one request, greedy, Ryzen AI Max+ 395, ROCm
+  7.13: replies behind 4K tokens of prose and code at 79.0 and 103.7 instead of 69.7 and 93.8
+  tok/s, behind 32K at 73.2 and 86.7 instead of 50.4 and 65.1, short questions about 3 % faster.
+  `SUPERROC_G4_SPLIT_ATTENTION=0` keeps the attention kernels of before.
+- Qwen3.8-Flash-Next: the MTP head reads a prompt in one wide pass by default, as Qwen4 already
+  did with its recipe. Prompts read up to 2.6 % faster and long conversations start their reply
+  sooner; `SUPERROC_FN_MTP_WIDE=0` goes back.
+- Saved states of long conversations share their rows by default. A saved state copies only the
+  attention rows written since the one before it, and a later turn that continues where the model
+  stands copies none. Until now every saved state copied the whole conversation, two of them
+  between the first and the second token of a reply. This holds for the families on the Qwen
+  runtime (Qwen3.8 27B, the 35B mixtures, KAT, Flint, Inkling 2, LFM2.5 and others). Flint 1.1
+  with its DFlash2 drafter, a conversation of 38,498 tokens of which 38,351 are kept, one request,
+  greedy, Ryzen AI Max+ 395: the first token of the next turn after 0.23 s instead of 0.48 s, and a
+  48-token reply at 56 instead of 43 tok/s, with the same text. `SUPERROC_CACHE_DELTA=0` and
+  `SUPERROC_CACHE_RESTORE_SKIP=0` go back to whole copies.
+- `/v1/subagents` and `/v1/orchestrations`: tasks without `max_tokens` share the total token limit
+  instead of taking 4,096 tokens each. More than four such tasks were refused with
+  `token_budget_exceeded` at the default limits; sixteen now get 1,024 tokens each. A server
+  started with `-n` above 4,096 no longer refuses every task that names no limit.
+- Qwen4's prompt attention keeps each row in one wave from its scores to its output, with the same
+  results bit for bit; batches under 64 rows stay as they were. Qwen4 35B on a Ryzen AI Max+ 395
+  with `--recipe tuned`, one request, no draft model: a prompt of 36,587 tokens at 3,637 instead
+  of 3,570 tok/s, one of 96,398 at 3,482 instead of 3,429. `SUPERROC_FN_ATTN_ROWS=0` turns it off.
+- Prompts on Qwen4 files with 4-bit ROCm weights read about 2 % faster, with the same replies
+  (published Qwen4 35B file, prompts of 1,989 and 7,939 tokens, no drafts, Ryzen AI Max+ 395): the
+  widest matrix kernels hold the weights in registers instead of passing them through group
+  memory. `SUPERROC_FP4_LANE_GEMM=0` keeps the kernels of before.
+- Prompts on Qwen3.8-Flash-Next read 0.5 to 1.0 % faster, with the same replies (published file
+  with its recipe, prompts of 2,027, 3,929 and 8,504 tokens, no drafts, Ryzen AI Max+ 395, ROCm
+  7.13; at 36,000 tokens the difference is within the noise of the measurement): the kernel that
+  adds the result of the attention and state layers to the residual keeps its rows in registers
+  instead of passing them through group memory. `SUPERROC_FN_PF_COMBINE_2560=0` keeps the kernel
+  of before.
+- Qwen4 files with 4-bit ROCm weights take 1.4 GiB less memory: the server no longer keeps an
+  expanded second copy of 30 weight matrices, because the kernels above are as fast without it.
+  A recipe file saved from an earlier release still asks for the copy; take the new one to save
+  the memory.
+- Flint reads prompts 6 to 8 % faster, with the same replies and log-probabilities: the small steps
+  between the matrix products (residuals, norms, rotation, the sum of the experts, the cache rows)
+  are part of their neighbours, and activations go from kernel to kernel at half width. Flint 1.1
+  with `--recipe tuned`, no drafts, Ryzen AI Max+ 395 at 85 W, ROCm 7.2.4: prompts of 1,966 / 7,916
+  / 31,516 tokens at 3,606 / 3,387 / 2,655 tok/s, before 3,366 / 3,179 / 2,465.
+  `SUPERROC_FLINT_PF_FUSE=0` together with `SUPERROC_FLINT_TRAFFIC=0` goes back.
+- Flint's long prompts read faster: the full-attention layers run in larger blocks that read each
+  key and value once for twice as many prompt rows, with the same results bit for bit. Flint 1.1
+  on a Ryzen AI Max+ 395 with `--recipe tuned`, one request, mean of three starts: a prompt of
+  33,237 tokens at 2,443 instead of 2,296 tok/s, one of 69,707 at 1,834 instead of 1,647, one of
+  5,421 unchanged. `SUPERROC_ATTN_ROWS=0` turns it off.
+- Long prompts read faster where full attention does much of the work: each row of a prompt now
+  stays in one wave from its scores to its output, with the same results bit for bit. It serves
+  Qwen3.8-27B, the 2048-wide 35B models (Agents-A1, KAT-Coder, MiniCPM-V, Ornith 35B) and
+  Glimmer. On a Ryzen AI Max+ 395 with `--recipe tuned`, a prompt of about 37,000 tokens reads at
+  2,108 instead of 2,038 tok/s on MiniCPM-V 4.7 35B and at 535 instead of 526 on Qwen3.8-27B; at
+  7,400 tokens the gain is 1 % or less. Replies are the same. `SUPERROC_ATTN_ROWS=0` turns it off.
+- Requests that run at the same time on a model with a draft head share more work: they draft
+  in step and read the output head once, with `--prompt-lookup` too. On files with 4-bit ROCm
+  experts the check pass reads each routed expert once for up to 32 rows instead of 8; K-quant
+  experts are still read once per 8. The 4-bit ROCm projections of dense and 2048-wide models
+  and a dense draft head are read once for all requests as well. With `--recipe tuned`, the MTP
+  head and thinking off on a Ryzen AI Max+ 395, four requests at once generate 192 tok/s together
+  on Agents-A1 instead of 143 and eight 225 instead of 155 (256-token replies); on Qwen3.8-27B
+  four generate 60 instead of 48 and eight 68 instead of 54 (96-token replies). Replies are
+  unchanged. `SUPERROC_MTP_BATCH_DRAFT=0`, `SUPERROC_MOE_VERIFY_ROWS=8`,
+  `SUPERROC_VERIFY_WAVE_ROWS=8`, `SUPERROC_VERIFY_WIDE_ROWS=0` and `SUPERROC_MTP_SHARED_FFN=0`
+  restore the old steps.
+- 2048-wide models with 4-bit ROCm experts (Agents-A1, KAT-Coder and others) read each expert of
+  a check pass in file order. With this and a shorter draft step, Agents-A1 alone generates
+  118 tok/s with its MTP head instead of 110, with the same replies.
+- Qwen4-35B-A3B serves several requests at once with its standard recipe; `eight-sessions.json`
+  is no longer needed. A check pass reads every weight once for all requests, their attention
+  runs in one launch per step, and each request drafts what fills whole tiles of eight rows. With
+  the published ROCmFP4 file and `-j 8` on a Ryzen AI Max+ 395 (one 8,200-token context for all,
+  200 tokens each, greedy, thinking off), eight requests generate 249 tok/s in total (176 before),
+  four 187 (168) and two 149 (138); one alone stays at 114. Greedy replies are the ones each
+  request gets alone.
+  [Every switch](docs/recipes.md) has a value that restores the old step.
+- The batch routes `POST /v1/subagents` and `POST /v1/orchestrations` and the `NAME:team` model
+  entry are on by default; `/v1/subagents` needed `--enable-subagents` before.
+  `--no-orchestrator` removes the routes. The limits per request are unchanged.
+- MTP drafting on `qwen35moe` models (Agents-A1, KAT-Coder, Cyber-Tiel, Ornith 35B and others)
+  drafts up to 3 tokens by default (7 before) and stops at a token the head gives less than 0.50.
+  On a Ryzen AI Max+ 395 the default generates 17 to 31 % faster on prose and code, 10 to 31 %
+  while reasoning, and about 35 % faster with four requests at once; greedy replies are the same.
+  `--draft-tokens` and `SUPERROC_MTP_PMIN` still set both.
+- Gemma 4 with its MTP file stops a draft chain at a token the head is not sure of (lengths and
+  gates below) and scores the 32,768 most common vocabulary rows in a draft step instead of all
+  262,144. With up to 3 tokens on the 26B and 4 on the 31B (7 before), on a Ryzen AI Max+ 395, the 26B
+  generates 29 to 42 % faster than before by default (87 against 61 tok/s over prose, code,
+  reasoning and a 5,000-token prompt); the old default was slower than no drafter on prose and
+  on the long prompt. The 31B goes from 23.8 to 27.1 tok/s in the median of twelve prompts: prose
+  15 %, code 5 % and a 5,000-token prompt 19 % faster, reasoning level. Two of the twelve got
+  slower, one code prompt by 7 % and one reasoning prompt by 3 %. Greedy replies are the same.
+  `--draft-tokens`, `SUPERROC_MTP_PMIN` and `SUPERROC_G4_DRAFT_SHORTLIST=0` still set them. The
+  draft length belongs to the identity of a saved conversation, so the ones on disk from the old
+  default are read again once.
+- The automatic disk cache is sized from the loaded model instead of a fixed 8 GiB: room for
+  16 checkpoints of 24K tokens, at least 8 and at most 32 GiB, and at most a quarter of the
+  free space. On Qwen3.8-27B 8 GiB hold nine chats of 10,061 tokens. The start line
+  `event=cache_disk_sized` tells the size and the reason. What the cache already holds counts
+  as its own room at a restart.
+- Qwen4-35B-A3B starts faster. The packed copies of the weights are built on 16 threads beside the
+  upload, and the model file stays in the page cache for the next start when there is room for it
+  twice and 28 GiB more. On a Ryzen AI Max+ 395 with 128 GB a start takes 10.1 s with the file on
+  the disk (15.4 before) and 4.5 to 5.6 s when it was started before (15.0). The cached file gives
+  way to a growing prompt cache (`SUPERROC_LOAD_CACHE`, docs/SERVER.md).
+- LFM2.5 reads long prompts faster: a new attention kernel for the prompt pass takes the place of
+  the scalar one, and of the first matrix-unit one under `--recipe tuned`. On a Ryzen AI Max+ 395
+  with a plain start, the 1.2B file reads 8K / 32K tokens at 6,800 / 6,070 tok/s (4,860 / 2,480
+  before) and the 8B-A1B file at 4,720 / 4,340 (3,590 / 2,130 before); with `--recipe tuned` the
+  1.2B file reads 32K at 7,990 (6,460 before). On a second machine of the same chip a 57,600-token
+  request is answered in 10.9 s (36.8 before) and a 103,100-token one in 22.6 s (107 before). Greedy
+  replies can differ in wording: the weights are rounded to half precision. Over 4,096 positions of
+  four texts the mean distance (KL divergence) from the full-precision cache is 5.8e-5 for the 1.2B
+  file (5.8e-5 with the scalar kernel), 2.6e-4 for the 2.6B (1.5e-4; 1.3e-4 for both without the one
+  position where they differ most) and 9.7e-3 for the 8B-A1B (9.1e-3): no difference beyond the
+  noise of the measurement in any of the three. For the 24B-A2B file, over 8,192 positions of eight
+  texts, it is 1.2e-2 (1.3e-2 with the scalar kernel). The two mixtures were also asked for the next
+  token of the text itself, at 16,384 positions: where only one of the two kernels had it as its
+  first choice, it was the new one 275 times and the scalar one 317 times (p = 0.09). The first four
+  texts gave 128 and 163 (p = 0.05); four more, read to decide the question, 147 and 154 (p = 0.73).
+  A loss is not shown; a few tenths of a point are not excluded. For scale: until the change further
+  down that gives every pass the same kernels, reading the same full-precision cache in passes of
+  512 instead of 4,096 tokens moved the three files by 6.0e-4, 1.1e-3 and 1.6e-2. The attention of a
+  token does not depend on where the prompt is cut into passes. `SUPERROC_LFM2_ATTN2=0` keeps the
+  older kernels, and `SUPERROC_LFM2_PF_WMMA=0` alone still asks for the scalar one.
+- LFM2.5 with `--recipe tuned`: prompt passes of more than 2,048 tokens are 8 to 11 % faster, with
+  the same logits bit for bit. The half-precision activations are written once, by the norm itself.
+  On a Ryzen AI Max+ 395 the 1.2B file reads 4K / 8K / 32K tokens at 10,040 / 9,690 / 8,180 tok/s
+  (9,170 / 8,760 / 7,540 before). A file whose attention or feed-forward weights mix ROCmFP4 with
+  another type reads the mixed blocks without these kernels and says so at load; until now such a
+  block read rows of the wrong format. No published LFM2.5 file has one.
+- LFM2.5 files in ROCmFP4 read short and middle prompts faster, without a recipe: every prompt pass,
+  whatever its length, runs its dense projections on the half-precision matrix kernels, and passes
+  of 128 tokens and more run the routed experts there too. Until now that took `--recipe tuned` and
+  passes of more than 2,048 tokens (experts: 1,024). One pass on a Ryzen AI Max+ 395 (ROCm 7.13),
+  against `--recipe tuned` before: 512 tokens at 10,120 tok/s with the 1.2B file (7,690 before) and
+  6,860 with the 8B-A1B (3,790); 2,048 tokens at 10,330 (8,080) and 7,920 (7,210); 4,096 tokens as
+  before to 2 % faster. Against a plain start before, 4,096 tokens too: 10,550 (6,910) and 8,350
+  (4,820). A pass of 64 tokens or fewer takes longer: 17 instead of 12 ms on the 1.2B file, 41
+  instead of 38 ms on the 8B-A1B. Over 65,504 positions of eight texts the perplexity of the 8B-A1B
+  file is 0.9995 times the one before on average, and between 0.993 and 1.004 times it on a single
+  text. What a prompt pass computes for a token no longer depends on the length of the pass: with
+  passes of 512 and of 4,096 tokens the logits of the 1.2B, 2.6B, 8B-A1B and 24B-A2B files are the
+  same bits. Passes of fewer than 128 tokens still run other expert kernels on the two mixtures, and
+  the server no longer leaves such a rest behind the widest pass.
+  `SUPERROC_LFM2_PF_F16DENSE=0` takes 8-bit activations and the grouped experts instead, also at any
+  length.
+- LFM2.5 files in K-quant formats read long prompts faster: they keep their 8-bit activations in
+  passes of more than 2,048 tokens. A 1.2B test file in Q4_K, converted from the ROCmFP4 one, reads
+  4,096 tokens at 9,750 tok/s (6,950 before) and 12,000 at 9,320 (6,650) in `superroc bench` on a
+  Ryzen AI Max+ 395 (ROCm 7.2.4); over 4,094 positions of each of four texts its perplexity is 0.998
+  to 1.002 times the one with 16-bit activations, and with a published Q4_K_M file 0.995 to 1.003
+  times over eight texts (the mean is 1.000). Every attention or feed-forward block chooses for
+  itself, so a few weights in Q8_0 or F16 no longer take the rest of the file off these kernels.
+  Blocks with Q8_0 weights keep 16-bit activations: 8-bit ones would nearly double their speed on
+  short prompts, but cost 0.2 % of perplexity on average, and up to 0.6 %, over eight texts with a
+  published Q8_0 file. `GLIMMER_W8A8_MAX_BATCH=2048` brings the old limit back.
+- Routed experts in 16-bit floats (Qwen MoE and LFM2.5 files): when the values of a token are too
+  large even for the smallest scale, only that token goes to the grouped kernels. Until now its
+  whole pass did, so the results of its neighbours depended on it. In 60,000 tokens of five files no
+  token needed it.
+- Prompts on seven published ROCmFP4 files are read with the routed experts in 16-bit floats by
+  default: KAT-Coder V2.5 Dev, its abliterated version, Cyber-Tiel Coder and Agents-A1 (of the last
+  three the files with 8-bit draft tensors), Nex-N2.5-mini (STRIX_LEAN), MiniCPM-V 4.7 35B
+  (LEAN-Q6K-trunk) and Ornith 1.5 35B (LEAN-v1); all but Ornith with the mixers in 16-bit floats
+  too. On a Ryzen AI Max+ 395 (ROCm 7.2.4) the first five read prompts of about 3,000 tokens at
+  3,220 to 3,290 instead of 1,880 to 1,890 tokens per second and of about 11,000 at 2,960 to 3,020
+  instead of 1,840 to 1,870. MiniCPM-V reads them at 2,730 instead of 1,930 and 2,580 instead of
+  1,900, and Ornith about a third faster. The perplexity of the prompt pass is at most 0.4 % higher
+  on each of three texts, but a greedy reply can differ. The pass needs less memory: 257 instead of
+  582 MB of scratch for 4,096-token passes. Other `qwen35moe` files keep the pass they had.
+  `--recipe family` keeps the old pass for these as well, and `SUPERROC_MOE_F16_EXPERTS=0` or
+  `SUPERROC_MOE_F16_MIXERS=0` turns one half off. A conversation saved with the other pass is read
+  again once. A file is recognized by its storage layout and by the model names in its header:
+  another model that is only stored alike keeps its pass, and the log says
+  how to turn the faster one on (`--recipe tuned`).
+- A prompt read with the 16-bit experts gets the same prompt passes whether or not other requests
+  run. Steps of 512 tokens beside a running reply could leave a last pass under 128 rows, which
+  takes other kernels, so a greedy reply could differ from the one the same request gets alone.
+- With `SUPERROC_CANONICAL_CACHE=1` a Qwen mixture of experts reads every prompt pass on one expert
+  route. The 16-bit experts take passes of 128 rows and more only, so a short turn and the same
+  text read in one request could end in different replies.
+- A kernel launch that the GPU runtime refuses during a dense Qwen step fails the request. For some
+  widths the engine tried the same launch again without end and the server crashed.
+- Prompt processing on 2048-wide models is faster, stock files included: the prompt projection
+  is fused with its convolution, and K-quant expert tiles no longer compute unused tails.
+- The 4-bit generation kernels that ran out of registers at several rows no longer park values in
+  memory: the attention output of the 2560-wide models and the packed output of the 2048-wide ones.
+- Qwen4 35B generates faster with the same replies: with its draft head 96.4 to 98.8 tokens per
+  second in prose and 142.9 to 145.0 in code on a Ryzen AI Max+ 395, and without a drafter 77.0
+  instead of 70.8 (eight replies of 120 tokens, two starts each). A step of one to four tokens
+  loads the weights of the shared input projection before it uses them (`SUPERROC_Q4_DENSE_ROWS4=0`
+  goes back), the router and the shared expert run as one launch (`SUPERROC_Q4_SHARED20=0` goes
+  back), and a step of one token reads its experts with the kernels of two and three.
+- Generation on 2048-wide models launches three pairs of steps as one each, and recorded
+  generation passes run straight on a GPU queue.
+- A card that does not match the build is refused only when a GPU is needed, so `--help`, CPU
+  runs and the evaluation client work on a machine without one.
+
+- With several clients, a free session goes to the client address with the fewest running
+  requests. Clients took turns before, whatever they already held.
+- A server with several sessions can read a long prompt in shorter steps while nothing else
+  runs, so that a request arriving meanwhile starts sooner: `SUPERROC_SHARED_PREFILL_STEP=N`.
+- Qwen4 files with 8-bit experts read prompts about 20 % faster: on a Ryzen AI Max+ 395 a 44 GB file
+  with 24 layers of 8-bit gate and up experts goes from 2,990 to 3,590 tok/s at 2,048 tokens and from
+  3,140 to 3,810 at 8,192. Perplexity on two texts is 0.999 and 1.003 times the value before; replies
+  can be worded differently. `SUPERROC_FN_Q8_EXPERT_TILES=0` keeps the old pass.
+- The prompt tiles for BF16 weights and one optional 64-token tile no longer keep values in
+  memory in builds made with ROCm 7.2.4 (up to 47 registers did not fit before). Results are
+  unchanged.
+- Inkling 2 Mini reads prompts faster with `--recipe tuned`: +1.6 % at 2,200 tokens, +2.5 % at
+  8,000 to 10,000 and +5 % at 34,000 (2,076 to 2,181 tok/s), measured on a Ryzen AI Max+ 395 with a
+  ROCm 7.2.4 build, old and new kernel in turns on the same texts. The attention kernel needs
+  7 to 29 % less time: it kept values in memory in 7.2.4 builds, and with 7.2.4 and 7.13 it used so
+  many registers that only half of its groups could run at once. Replies are identical.
+- Gemma 4 writes replies about 2 % faster without a drafter: 60.2 to 61.3 tok/s with the 26B model
+  in a ROCm 7.2.4 build on a Ryzen AI Max+ 395, old and new kernels in turns on 16 replies, all
+  texts equal. The attention kernels of a decode step and of a pass over drafted tokens no longer
+  keep values in memory and need 8 to 30 % less time.
+- A greedy reply under a response schema takes the model's best token as it is when the schema
+  admits it, instead of building a mask for every token, and in a pass that verifies a draft
+  without copying the logits of such tokens. The replies are the same; on Qwen4 35B with its
+  draft head a pass takes about 2.5 ms less.
+  `SUPERROC_JSON_ARGMAX=0` returns to the masks.
+- Drafts on Qwen4 and Qwen3.8-Flash-Next read the smaller of the two output heads when the MTP file has
+  one of its own; until now they always read the model's. That is faster with a 4-bit head in the MTP
+  file; files whose own head is the larger one run as before, and replies do not change. The start log
+  names the head; `SUPERROC_FN_DRAFT_HEAD=trunk` keeps the model's.
+- A mixture-of-experts file on the `qwen35moe` architecture that carries its own MTP block (Cyber-Tiel,
+  KAT-Coder, Agents-A1, Ornith 35B and others) drafts with it when no speculative option is given, if the
+  block is stored in Q8_0. Until now it needed `--speculative mtp`. Cyber-Tiel 35B on a Ryzen
+  AI Max+ 395 (ROCm 7.2.4, temperature 0.7, two starts each): text 76.7 to 94.2 tok/s, code 76.7 to 123.6,
+  two requests at once 108.9 to 144.6 together, four 154.3 to 189.4; KAT-Coder text 76.6 to 102.0, code
+  76.6 to 117.1, two requests 99.4 to 147.1, four 148.7 to 193.9; the same replies; 0.9 GB more GPU
+  memory. `--speculative off` serves without the drafter.
+- A drafter that the server chose by itself gives way: if the context fits into the GPU memory only
+  without it, the server starts without it and says so. The same holds for the block of a dense file.
+- Copies from the session's own text go along with a draft model without `--prompt-lookup`: for
+  Qwen3.8-27B and the other Qwen3.5-type models, the 35B mixtures, LFM2.5, Flint, Nanbeige, Muse
+  Glimmer and Inkling 2 Mini. `--no-prompt-lookup` turns them off. One request on a Ryzen AI Max+ 395,
+  temperature 0, thinking off, one run each: editing a file 74.5 to 82.1 tok/s on Muse Glimmer 1.5 and
+  101.2 to 118.8 on Inkling 2 Mini, quoting a passage 72.8 to 76.9 and 109.8 to 119.6; essay, new code
+  and chat the same speed; every reply the same.
+- A copy goes on with a pattern that the text already shows twice in full (table rules, zeros,
+  repeated rows) instead of ending with the text. `SUPERROC_LOOKUP_PERIODIC=0` turns it off.
+- Pictures may have up to 67 megapixels (33.5 before) for every model that reads images, so the
+  48 and 50 megapixel photos of phones are read. Decoding one takes 740 MB of memory at most.
+  The reference pictures of an image edit share the same limit.
+- Finding the best token of a greedy step takes 8 instead of 118 microseconds over 262,144 scores and 3
+  instead of 19 over 32,768 (the launch timed alone on a Ryzen AI Max+ 395, ROCm 7.2.4). The same token,
+  also between equal scores. All families that pick tokens on the GPU use it.
+- Chat Completions answers a request that names no model with the loaded one, as Responses, Messages
+  and Completions do. It was refused with 400 `missing_model`. A wrong name is still refused.
+- Ling 3 computes the output values of a prompt only in its last pass; the passes before it left
+  theirs unread. Replies, saved conversations and restored ones are the same.
+- A DFlash-2 drafter for Inkling 2 that carries no copy of the model's embedding norm gets the model's own. Such files
+  drafted nothing that was kept: 50.7 instead of 37.7 tokens per second over nine texts with a third-party drafter
+  file. Files with a copy draft as before. The start prints which token rows a drafter gets, and
+  `SUPERROC_DFLASH_TOKEN_ROWS=raw` or `=target` overrules the choice.
+- Gemma 4, Raon 1 and Ling 3 keep long conversations in RAM. The cache in RAM had a fixed size: a
+  conversation of more than 166,000 tokens on Gemma 4, 43,000 on Raon 1 or 67,000 on Ling 3 never
+  fitted, and a few short ones pushed out a long one that did. Without the disk cache its next turn
+  was then read again, from its start or an early point. The cache now takes up to 32 GiB of free
+  memory and keeps at least the old amount as long as 4 GiB stay free. `--cache-ram-bytes` and
+  `--cache-floor-bytes` work for Raon 1 and Ling 3, which ignored them, and `--cache-ram-bytes` can
+  also raise the size on Gemma 4. For these models and NemoChonk the cache in RAM stays below the
+  memory limit of a container and leaves a sixth of it free there, beside the floor on the machine.
+- Gemma 4: the next turn of a long chat reads only what is new. The saved prompt was cut down to a
+  multiple of 2,048 tokens, so every turn read up to 2,047 tokens of the chat again.
+- Qwen3.8 9B and 27B, the Qwen MoE models, Flint, Flint 1.1, North Mini Code and MiniCPM5 read a
+  prompt in one piece, up to 4,096 tokens at a time. Each place that the conversation cache saves
+  ended a pass, and the tokens behind it ran as a short, slower one. The same places are now saved
+  after the first token is out. On Qwen3.8 27B with the disk cache the first token comes after 645
+  instead of 781 ms at 300 tokens, 1.52 instead of 1.69 s at 1,000 and 3.74 instead of 4.03 s at
+  2,400 (Ryzen AI Max+ 395, ROCm 7.2.4, medians). A reply after a saved place is now the one of a
+  prompt read in one piece; it could differ in its rounding. `SUPERROC_INPASS_CHECKPOINT=0` cuts the
+  prompt as before.
+- LFM2.5 and Inkling 2 Mini no longer read the last tokens of a prompt in a pass of their own when
+  the conversation cache writes to disk, which it does by default. The state near the end of the
+  chat is copied inside the last pass, as it already was without the disk.
+- Several users: a long prompt is no longer read in steps of 512 tokens because another long
+  prompt waits for a copy of its own state. The short steps stay where somebody waits for a token.
+- Gemma 4 reads a prompt of up to 2,048 tokens in one pass. Its last few tokens were a pass of
+  their own, so that the chat could be saved in front of them. The first token of a new chat comes
+  after 221 instead of 295 ms at 300 tokens and after 556 instead of 671 ms at 1,000 (26B, Ryzen
+  AI Max+ 395, ROCm 7.2.4, disk cache on, medians).
+- ROCmFP4 models check nine or more tokens in one pass faster, with the same results: Muse Glimmer
+  1.5 takes 135 instead of 182 ms for 16 tokens at a depth of 4,096. Qwen3.8 27B with its DFlash2
+  drafter and two users together writes code at 76.5 instead of 63.3 tok/s and prose at 42.9
+  instead of 42.1 (Ryzen AI Max+ 395, ROCm 7.2.4). `SUPERROC_FP4_CHECK_TILES=0` turns it off.
+- Muse Glimmer copies a repeated passage 15 tokens at a time once the first seven were right; it
+  copied seven. Muse Glimmer 1.5 writing 128 tokens that stand in its prompt: 86.7 to 105.2 tok/s
+  after 4,000 tokens of prose and 69.0 to 105.2 after code, with the same replies. Eight short chats
+  are 2 % faster on average (`--recipe tuned`, DFlash2 drafter, temperature 0, one request, Ryzen AI
+  Max+ 395, ROCm 7.2.4). Requests that share a pass still copy seven. `SUPERROC_LOOKUP_DEPTH=7`
+  keeps it at seven for all.
+- **Gemma 4 with its drafter copies what a reply repeats.** Where the reply repeats the
+  conversation, up to seven tokens per step come from there instead of the draft model. Gemma 4 26B
+  A4B rewriting, renaming and filling in given text: 110 to 133 tok/s before, 166 to 178 now. It also
+  reads the chosen tokens from the GPU instead of the scores of the whole vocabulary: prose 70 and 72
+  to 72 and 74 tok/s, code 90 and 106 to 94 and 110. All eight replies are the same as before
+  (temperature 0, short prompts, one request, Ryzen AI Max+ 395, ROCm 7.2.4). `--no-prompt-lookup`
+  turns the copies off.
+- Inkling 2 Mini checks drafted tokens faster: the parts of an activation that nine lanes read at once no longer lie in
+  the same bank of shared memory, and up to four rows share one read of an expert's down weights (two before). In a
+  kernel test the routed experts of a pass over 8 rows take 33.6 ms instead of 41.8, over 4 rows 23.4 instead of 26.1;
+  a plain step is unchanged. All outputs are the same bytes.
+- Inkling 2 Mini with its DFlash2 drafter, one greedy request: the number of drafted tokens checked per round follows
+  the measured time of each further row and the measured accept rates of this drafter. Before, it used the prices of the
+  other drafter and never checked more than five of seven. Together with the faster expert reads, on Ryzen AI Max+ 395
+  with the published command, two rounds: prose after a prompt of 3,718 tokens 46 -> 52 tok/s, code after 5,113 tokens
+  72 -> 80, eight chat prompts 66 -> 73 on average, none slower. `SUPERROC_INK_DFLASH_WIDTH=table` brings the older rule
+  back. Several requests at a time keep the older rule.
+- Inkling 2 Mini with its DFlash2 drafter, one sampled request (temperature above 0): only as many drafted tokens are
+  checked per round as pay for themselves, or none; before, all seven were checked every round, which on text that is
+  hard to guess was slower than no drafter. At temperature 1 on Ryzen AI Max+ 395, one run: prose after a prompt of
+  3,718 tokens 32 -> 47 tok/s (45 without a drafter), code after 5,113 tokens 43 -> 72, eight chat prompts 55 -> 66 on
+  average (48 without). The choice is made from the drafter's certainty before a token is drawn, so the distribution of
+  the replies stays the model's own.
+- NemoChonk prompts, builds with ROCm 7.13 or 10.2 only: the expert matrix products take 14 to 16 %
+  less GPU time and a whole prompt of 2,100 to 28,700 tokens 2 to 5 % less, with the same replies
+  (one request, Ryzen AI Max+ 395). The newer compiler (LLVM 23) copied the running sums at every
+  skipped block and used so many registers that half as many work groups ran at once. The release
+  package is built with ROCm 7.2.4, whose compiler does not do that: it gains nothing from this
+  change and keeps the same machine code.
+- NemoChonk takes the working memory of its prompt passes in two steps instead of growing with every
+  longer prompt: 1.7 GiB for each session when the model loads, 6.2 GiB from its first prompt pass
+  above 4,096 tokens on (the log says which). Growing stopped the GPU for about 80 to 110 ms in the
+  first longer prompts after a start; now at most the first prompt above 4,096 tokens pays for a step.
+  The key scores of the sparse attention are worked out in blocks of rows, so this memory no longer
+  grows with the context.
+  A machine that keeps 32 GiB free beside it gets the larger piece when the server starts, so the
+  first long prompt no longer waits for it: a first prompt of 5,257 tokens on the 95B model takes
+  1.88 s, like the later ones, instead of 2.49 s (Ryzen AI Max+ 395, one request).
+- NemoChonk prompts of 2,100 to 28,700 tokens give their first token 8 to 14 % sooner with the
+  release package (ROCm 7.2.4) and 13 to 20 % sooner in builds with ROCm 7.13. The replies are the
+  same, probabilities included (six requests
+  at temperature 0, two starts each, the model's recipe, Ryzen AI Max+ 395; measured together with
+  the changes to the expert products and the working memory). The fast form of the dense projections
+  now serves prompts of any length from 1,024 tokens, not only multiples of 256; the router uses it
+  too; and rows that are only read as half-precision numbers are written that way at once.
+- Gemma 4 26B: the routed experts of a prompt pass run in kernels built for its two matrix sizes,
+  and the lists of rows per expert are formed by all threads of a block instead of one. Same
+  values. The speed is part of the entry on Gemma 4 prompts below.
+- Gemma 4: the attention of the full layers rotates the keys of a prompt chunk once and reads them
+  formed; the small steps between the layers of the 26B run in two launches instead of nine; the
+  whole prompt pass runs on one GPU queue, with one conversion of its input for queries, keys and
+  values. Same values. `SUPERROC_G4_PROMPT_TAILS=0` and `SUPERROC_G4_PROMPT_QUEUE=0` go back to
+  the separate steps and to two queues.
+- Gemma 4 reads prompts on half-precision activations by default, the routed experts of the 26B
+  included. Prompt speed on a Ryzen AI Max+ 395 (published ROCMFP4 files, one request, a fresh
+  prose prompt, two rounds in swapped order, tok/s), together with the two entries above:
+  26B 2,049 tokens 1,749 to 3,058, 8,193 tokens 1,620 to 2,660, 32,001 tokens 1,175 to 1,877;
+  31B 2,049 tokens 222 to 458, 6,001 tokens 217 to 448. Replies can differ from those of earlier
+  versions, since the activations are rounded less. The memory for it (161 MB on the 26B, 88 MB
+  on the 31B) is taken at the load and named in the log; where it is missing the server starts
+  all the same and stays on 8-bit activations. `SUPERROC_G4_F16_PROMPT=0` goes back to them.
+  Conversations that an earlier version saved to disk are read anew once.
+- The attention of a Gemma 4 prompt pass computes with one half-precision number each for queries,
+  keys and weights instead of two, at half the products. Same tests as in the entry above: 26B
+  3,187 tok/s at 2,049 tokens, 2,845 at 8,193 and 2,150 at 32,001; 31B 465 at 2,049 and 463 at
+  6,001. Perplexity of six texts inside a model turn on the 26B (2,047 scored tokens each), against
+  the 8-bit prompt pass of before: 0.999 times on average. `SUPERROC_G4_LEAN_ATTENTION=0` brings
+  the second number back.
+- Ling 3.2 air reads long prompts three to four times as fast: 2,127 tokens per second instead of
+  607 on a prompt of 2,063 tokens, 2,325 instead of 551 on 8,192. With `--recipe tuned` the
+  published file takes 2,048 tokens per pass, on half-precision rows and the matrix cores. Two
+  sessions at once wait less, too: the longest wait for a first token while a long prompt is read
+  fell from 1.14 to 0.88 seconds. The server needs about 1.5 GiB more memory. Perplexity stays
+  where it was (ratio 0.997 and 1.002 over two sets of texts); replies can differ in wording. Other
+  files of this model keep the earlier route; `LING3_PREFILL_CHUNK=512 SUPERROC_LING3_PF16=0`
+  brings it back for this one.
+- Ling 3.2 air drafts one token ahead with the model's own draft layer when the server is started
+  without speculative options, the published file is loaded and no picture projector is. The replies
+  are the same; code comes 9 to 18 % faster, prose 4 to 9 %. The draft layer needs 3.5 GiB of memory
+  and takes 2 to 7 % of the prompt speed. `--speculative off` turns it off. The check of the drafted
+  tokens shares its work between the rows of a pass, which is what makes drafting pay for this
+  model; `SUPERROC_LING3_VERIFY_MT=0` keeps the earlier check.
+- Qwen4 and Flash-Next: past 2,048 cached rows, each attention layer picks the blocks it reads in
+  fewer launches. The index entry of the new rows (query projection norm, rotary, store, pool) is
+  one launch instead of four, the marks and lists one instead of two, and they work in memory of
+  their own, so they no longer hold up the rest of the layer. Greedy replies are the same. On a
+  Ryzen AI Max+ 395 with prompts of 3,700 to 4,000 tokens (one code, one prose), Qwen4 35B writes
+  0.8 to 0.9 % faster without drafts (73.95 to 74.58 and 74.21 to 74.82 tok/s) and 0.7 to 0.8 %
+  faster with its published recipe at a fixed draft length (156.5 to 157.8 and 103.0 to 103.7);
+  Flash-Next without drafts gains 0.4 and 1.1 % (39.53 to 39.70 and 39.02 to 39.44). Shorter
+  contexts do not change. `SUPERROC_FN_NARROW_SELECT=0` keeps the older launches.
+- Models of the Qwen 3.5/3.6 35B kind write a little faster with a drafter: +2 % on code and about
+  +1 % on prose, with the same replies. The step that sorts the chosen experts of a check pass took
+  7 to 64 microseconds in each layer, more with each drafted token, and now takes 2.4 at most.
+- Gemma 4 26B writes a little faster with its drafter: +2 % on code and about +1 % on prose, with
+  the same replies. It is the same step of the check pass as for the 35B models.
+- Gemma 4, Flint 1.1 and Inkling 2 find the top tokens of a step with a two-bit copy of the output
+  head and compute only those with the real head, as Qwen4 does. With their drafters, seven short
+  chats and two texts of 4,000 tokens, the same replies: Gemma 4 26B +2.8 %, Flint 1.1 +3.0 %,
+  Inkling 2 Mini +3.5 % (`--recipe tuned`, temperature 0, one request, Ryzen AI Max+ 395, ROCm 7.2.4).
+  Requests that need every value (log probabilities, frequency and repeat penalties, grammar masks,
+  top-p without top-k) take the whole head. `SUPERROC_G4_SPLIT_HEAD=0` and
+  `SUPERROC_QWEN_SPLIT_HEAD=0` turn it off.
+- Checking 9 to 32 drafted or copied tokens, or a step for 9 to 32 users, multiplies ROCmFP4 weights
+  on the matrix unit, with the same bits: 16 tokens on Muse Glimmer 1.5 take 96 instead of 146 ms
+  behind 4,096 tokens and 119 instead of 166 ms behind 32,768 (Ryzen AI Max+ 395, ROCm 7.2.4).
+  `SUPERROC_FP4_CHECK_MATRIX=0` turns it off.
+- The one-token step of dense ROCmFP4 models runs merged launches, and tall weight matrices are read
+  in tiles, with the same replies. Without a drafter: Muse Glimmer 1.5 13.9 to 15.1 tok/s, Qwen3.8 27B
+  14.1 to 14.8, Gemma 4 31B 10.5 to 10.8 (128 tokens behind 2,500 to 2,800, temperature 0, one
+  request, Ryzen AI Max+ 395, ROCm 7.2.4). `SUPERROC_STEP_FUSE=0` and `SUPERROC_FP4_TALL=0` turn
+  them off.
+- The norms of one to 64 rows keep the row in registers instead of reading it twice, for every model
+  whose width is a multiple of 256: 2.6 instead of 8 microseconds at 6,656 values, same bits.
+  `SUPERROC_HELD_NORM=0` turns it off.
+- Flint and Flint 1.1 check two to four drafted tokens with the merged launches of the one-token
+  step (`SUPERROC_FLINT_ROWS_FUSED`), and their query, key and value projections finish each head as
+  soon as its values are there (`SUPERROC_FLINT_QKV_HEADS`). Every weight is read once for all rows
+  and every logit keeps its bytes. Both are on in the tuned recipe.
+- Qwen4 and Qwen3.8-Flash-Next files with ROCmFP4 weights read prompts faster, with the same replies
+  and log probabilities. The half-precision rows that the prompt kernels gather lie 128 or 256 bytes
+  further apart than their width; rows exactly 4, 5 or 8 KiB apart meet in a few memory channels and
+  wait for each other. Qwen4 35B, prompts of 2,048 / 8,192 / 32,768 tokens: 4,255 / 4,290 / 4,283 to
+  4,398 / 4,599 / 4,428 tok/s with ROCm 7.13; about 2 % with the release package (ROCm 7.2.4).
+  `SUPERROC_FN_HALF_PITCH=0` packs the rows as before.
+- NemoChonk prompts: the matrix products of the routed experts keep the weights in registers, decoded
+  once for two products, from 1,536 prompt rows on (first half) and 3,584 (second half), with the same
+  bytes. The first half takes 13 to 14 % less time at 2,048 and 4,096 rows (ROCm 7.13).
+- NemoChonk with the published ROCmFP4 files makes `--draft-tokens` drafts in every round, because two
+  drafts pay on every kind of text there; docs/recipes.md has the switches that the published recipe
+  sets on top.
+- Gemma 4's draft model stops at the first token it is unsure of, instead of drafting every chain to
+  its full length and dropping the rest. The same tokens are checked, so the replies stay the same.
+  `SUPERROC_G4_DRAFT_LOOK=0` drafts the whole chain again.
+- Inkling 2 with its DSpark drafter waits longer after each draft that did not pay, up to eight plain
+  steps; one that paid ends the wait.
+- Flash-Next with `SUPERROC_SPEC_CTRL=1` (the tuned recipe sets it) prices the length of its drafts by the
+  clock for sampled requests too, not for greedy ones only. It serves a request that decodes alone; one
+  with a seed keeps the lengths that repeat.
+- The first word of a short turn comes sooner on Qwen3.8 27B, Flint and the 35B mixtures. A prompt pass whose
+  last 256-token tile is only partly filled spreads its work over the whole GPU, and passes of 2 to 127
+  tokens take the half-precision kernels too, which before began at 128. On a Strix Halo 76 new tokens of the
+  27B are read in 241 ms instead of 402, 101 new tokens of Flint 1.1 in 120 ms instead of 176, and an answer
+  of a tool with 10 to 30 new tokens starts after 45 to 72 ms instead of 90 to 129 on Flint 1.1, after 148 to
+  156 ms instead of 203 to 223 on the 27B, after 76 ms instead of 113 (12 tokens) on Flash-Next.
+  `SUPERROC_F16_MIN_ROWS=128` and `SUPERROC_MOE_F16_ROWS=128` give the old limits back.
+- Inkling 2 with thinking off and without tools starts its answer with the first token it writes. Until now it
+  opened a thought every time and the engine closed it, five tokens that nobody saw. The prompt now ends with
+  them, so `prompt_tokens` is five higher and `completion_tokens` five lower for the same answer.
+- Gemma 4 drafts longer chains and stops them earlier: up to 5 tokens with a gate of 0.70 on the 26B (3 and
+  0.50 at first), 7 and 0.65 on the 31B (4 and 0.40), when `--draft-tokens` is not given. Greedy replies of the
+  26B come 6 % faster than with 2 tokens and a gate of 0.50, sampled ones 2 %.
+
+### Fixed
+
+- Inkling 2 Mini calls tools with thinking off. It used to say that it had no such tool in every second
+  request; its prompt now ends in a short closed thought when tools are on offer. A reasoning budget of 0
+  counts as thinking off for it as well.
+- A reply that writes a file inside a tool call copies unchanged lines from the prompt although line ends and
+  quotes are escaped there: one 1,200-token file went from 99 to 174 tok/s on NemoChonk, one of 1,700
+  tokens from 105 to 255 on Inkling 2 Mini. The text does not change. `SUPERROC_LOOKUP_ESCAPED=0` turns it off.
+- NemoChonk copies drafts from the conversation where a reply repeats it, as the other families do: up
+  to seven tokens in one check pass. `--no-prompt-lookup` turns it off.
+- NemoChonk: where a reply opens a tool call, the engine lets it write the name of an offered tool only.
+  In 5 of 288 calls the model put another word there (`function_calls`, `functionget_weather?`)
+  and the call was lost in the answer. Arguments and everything else are written as freely and as fast
+  as before. `SUPERROC_NEMO_CALL_NAMES=0` turns it off. A name with `function.` or `functions.` in
+  front, from any source, is read as that call.
+- Flint: a request that asks for thinking by name (`enable_thinking`, `reasoning_effort` and the
+  like) always gets it. The prompt opens the thought then; the model alone left the opening tag
+  out before many math problems and thought in the visible answer. Requests that say nothing about
+  thinking are unchanged.
+- Streamed orchestrations send the end of a task, with its result, when it ends. Until now all of
+  them came after the last task, behind the text of the final reply. Each result now stands in
+  front of everything that is made from it.
+- `/v1/orchestrations` and `/v1/subagents`: a task that used up its `max_tokens` before the first
+  word of its text, mostly on a thought, is `failed` with the code `no_text` instead of completed
+  with an empty text. The same holds when the context was full before that, and the message names
+  which of the two it was. Its thought, finish reason and usage are still in the result, and tasks
+  that wait for it are skipped. With `best_of` such a candidate is never the best one. Chat with
+  `n` above one is unchanged: the choice has `finish_reason: "length"`.
+- `{{id}}` is replaced only in what a plan writes for one task. Braces in the shared `messages`, and
+  in the conversation of a `NAME:team` request, stay as they are.
+- `POST /v1/messages/count_tokens` gives the `input_tokens` of the same Messages request for
+  every model family. Glimmer and LFM2 chats were counted with another family's chat template, so
+  a client that trims or compacts by the count decided on a wrong number. Ling requests with a
+  picture are counted instead of refused, and `NAME:team` is counted instead of answered with
+  404: its count is the first prompt of the lead, the tool for handing over tasks included.
+- `parallel_tool_calls: false` (Messages: `disable_parallel_tool_use: true`) and a named function
+  give at most one call with every model, streamed and buffered. Glimmer, Gemma 4, Ling, North
+  Mini Code, NemoChonk and Raon could return several, LFM2 and Inkling too when the model was
+  free to call or answer. The model now stops behind its first complete call, so it writes no
+  second one that the client would not get, `usage` does not count one, and the next turn
+  continues from the call instead of reading the conversation again from an earlier point. With
+  such a call the finish reason is `tool_calls`, also when the token limit fell behind it. LFM2 is
+  the exception where it writes several calls in one list: it stops behind the list, the calls after
+  the first are left out, and `usage` counts them.
+- NemoChonk and Gemma 4: a second call that the token limit cut, in its arguments or in its name,
+  is no longer shown as text beside the complete first one.
+- NemoChonk: a call of a tool that the request does not offer stays in the answer as text, as with
+  the other models. It was dropped without a word.
+- An answer that shows a call in quotation marks and then makes one keeps all of its text in a
+  streamed reply. Ling, Raon and NemoChonk lost what followed the opening mark.
+- LFM2.5: text that the model writes behind a call reaches a streamed reply too. A call that the
+  answer only shows, in backticks or in a code block, stays text as with the other models; it was
+  cut out of the answer and returned as a call. A buffered reply keeps the line break in front of
+  a call, as the streamed one does.
+- Models that run without a draft model and with `--cache-disk off`: a prompt of 513 to 2,048
+  tokens read beside other requests no longer ends in an extra pass of its last few tokens. The
+  server keeps a copy of the conversation shortly before the end of a prompt. For a prompt read
+  alone, the copy is taken inside the last pass; beside other requests the prompt was cut there,
+  and the short pass rounded differently. The log probabilities of the first token were up to 0.27
+  (OxCoder 9B) and 0.22 (KAT-Coder) away from those of the same prompt read alone, and are now
+  equal: prompts of 699 to 7,496 tokens beside two requests at temperature 0. With the disk cache,
+  the default, a prompt is cut at the copy in both cases, as before. What can still differ beside
+  other requests is in docs/SERVER.md.
+- A thinking setting works under the names clients use, on Chat Completions, Messages and
+  Responses alike. `reasoning`, `enable_thinking`, `think`, `thinking_budget`,
+  `thinking.budget_tokens` on Chat, the token limits on Messages and `thinking` or `thinking_option`
+  in `chat_template_kwargs` were dropped without a word, so a model thought after an "off" or
+  without its limit. A field that only looks like a thinking setting is named in the log. See
+  [reasoning controls](docs/SERVER.md#reasoning-controls).
+- Thinking fields that contradict each other no longer refuse a request: off wins, else the
+  endpoint's own field, and one log line names the two and the choice. `reasoning_effort` "high"
+  beside `enable_thinking: false` was a 400, on Inkling 2 a `reasoning_strength` beside it was a
+  thought, and Qwen4 refused it. A `reasoning_strength` of `none`, `off` or zero turns thinking off
+  on every model; on Qwen4 it was refused.
+- A field with the value null counts as not sent. `thinking: null` was a 400.
+- A request wins over the server's `reasoning_strength` on every endpoint and model. On Messages and
+  Responses, Inkling 2 kept the server's level when a client said on, off or named an effort; Qwen4
+  answered an off with an error, and Qwen4 and Muse Glimmer ignored the request's effort.
+- `--chat-template-kwargs '{"enable_thinking": false}'` turns thinking off. The server read only
+  `reasoning_strength` from that flag and ignored `enable_thinking`, `reasoning_effort` and
+  `preserve_thinking`. A flag of its own wins over a key there, and the log names a key that does not
+  count or that the server does not read.
+- `/v1/subagents`, `/v1/orchestrations` and chat with `n` above one read the same thinking fields. A
+  task's wish wins over the request's under any name: before, a request `reasoning_effort` and a
+  task `enable_thinking` were a conflict that failed the task, a task's own `chat_template_kwargs`
+  dropped the request's off, and `n: 2` ignored every name but five. A wrong value is a 400 before
+  any task runs.
+- A thinking flag on the command line wins over a recipe's under another name. `--think off` beside
+  a recipe with `--reasoning-effort low` stopped the start.
+- NemoChonk thinks when a Messages or Responses request names a low effort, and when the server is
+  started with `--think on --reasoning-effort low`. Both were taken for thinking off.
+- Ling 3 thinks unless a request or `--think off` says otherwise, as its own chat template and its
+  model card do. The server left thinking off when nobody asked for it, and a thinking budget
+  without a switch did nothing.
+- `/api/chat` and `/api/generate` read every thinking field, not only `think`, and `/api/chat` keeps
+  the `thinking` of an earlier assistant message, which it dropped. `/api/show` lists `thinking`.
+- `superroc prompt` and `superroc chat` follow a Qwen4 file's own effort levels. The model got the
+  Qwen3.8 instruction instead of "Reasoning effort is set to high.", and with an image
+  `--reasoning-effort medium` ended in an error.
+- The log says at the start when the loaded model's thinking cannot be turned on or off.
+- The start line `event=defaults` says `thinking=auto` for Inkling 2 and NemoChonk, which open their
+  thoughts themselves. It said `off`, although both think unless they are told not to.
+- A streamed thought has no white space at its ends where the same reply without streaming has none.
+  On the models that write think tags `reasoning_content` began or ended with blank lines.
+- Flint and MiniCPM5: every prompt route fills the half-width and 8-bit copies of the cache that
+  `SUPERROC_FLINT_KV16_DECODE=1` and the 8-bit switch read. With those switches and some prompt
+  routes the reply was nonsense; the defaults were not affected.
+- Flint: the switch values `SUPERROC_FLINT_SIDE=1` and `moe` are gone. They ran library matrix
+  products on two queues at once, which could change results from run to run. A server started
+  with one says so in its log and runs `1` as `attn`, the default, and `moe` as `0`.
+- Glimmer with `SUPERROC_GLIMMER_KV16=0`, `SUPERROC_GLIMMER_KV8_FULL=1` or
+  `SUPERROC_GLIMMER_SPLITK=0`: the prompt of a second turn no longer reads half-width cache rows
+  that the reply before had not written. The second turn now reads the same as a prompt read cold.
+- Inkling with a block drafter and two or more requests at once: a check pass waits for the last
+  reads of its features of every request, not only of one.
+- DFlash2 drafters with `SUPERROC_DFLASH_SHORTLIST=2`, `SUPERROC_DFLASH_RADIX=0` and a shortlist cap
+  of 128 or more: the short list of one draft row could be overwritten while the next row was moved
+  up. Rows now move one after another.
+- The counters of prompt-lookup copies (`superroc_spec_lookup_tokens_total` and
+  `superroc_spec_lookup_accepted_tokens_total` on `/metrics`, `lookup_n` and `lookup_n_accepted`
+  in a reply's `timings`, and the request log) work for every model that takes `--prompt-lookup`.
+  They stayed at 0 except on Qwen3.8 Flash Next and Qwen4, although the copies were made.
+  Ling 3 counts its drafting rounds too; they stayed at 0 beside drafts that were counted.
+- Flint: thinking off and `reasoning_budget_tokens` hold with tools too. A request that offered
+  tools got a full thought back whatever it asked for. With thinking off, or a budget of 0, the
+  prompt ends in the closed thought "No thinking needed.": behind an empty one the model did its
+  thinking in the answer, up to a stray `</think>`.
+- Inkling 2: a request that turns thinking off gets no thought; 0.26.9 thought all the same.
+  Without a thought this model announces a tool call and does not make it: agents that send
+  thinking off need `reasoning_effort` `minimal`, or `tool_choice` `required`.
+- NemoChonk: a request with a `reasoning_budget_tokens` gets its answer in `content` when the
+  model answers without a thought, and its direct tool calls. They came back as reasoning, cut at
+  the budget, and the tool call was lost. The budget now counts the thought the model opens, on
+  every turn of a chat, and thinking off holds when the model opens a thought all the same.
+- NemoChonk: the effort `low` thinks, shortly, whoever asks for it: `--reasoning-effort low` and
+  Responses or Messages requests with a low effort turned thinking off. Servers that used it for
+  that need `--think off`. `preserve_thinking: false` leaves out the thoughts of earlier turns; it
+  did nothing.
+- Gemma 4: `reasoning_budget_tokens` and `--reasoning-budget` work; they did nothing. With thinking
+  on, an answer or a tool call without a thought is an answer or a tool call: it came back as
+  reasoning with empty `content`, and the call was lost. Thinking off, which is this model's
+  default, also holds on the turn after a tool result.
+- Gemma 4 with a drafter and a repetition, presence or frequency penalty: the first token of a
+  drafted step was missing from the history the penalty reads.
+- Muse Glimmer with thinking off and tools calls a tool when the question needs one, and answers the
+  others. It called a tool for every question, "Say hello in French" too, or repeated the question.
+  `tool_choice` `required` or a named tool ended in error 502; the reply is now a call to an offered
+  tool, or to the named one. After a spent `reasoning_budget_tokens` the model can still call a
+  tool: the cut had always opened the answer. A budget of 0 with tools is thinking off.
+- Muse Glimmer: with thinking off the "Reasoning strength" line of the prompt is the template's own,
+  whatever level the request or `--reasoning-effort` names. It had said "low" (8 on Glimmer 1.5),
+  which made the plain answers of 1.5 longer and not better. A chat that names no level keeps its
+  stored conversation when thinking is turned off in the middle of it.
+- Muse Glimmer: a call of a function named `user` or `commentary` comes back as a call. The model
+  writes its answer and its progress text to these names too, so the call came back as text, and a
+  required one as error 502. A `tool_choice` that asks for a function named `self` is refused.
+- Muse Glimmer with thinking off and tools: the next turn of a chat reads only what is new. The
+  saved prompt ended in tokens the history spells differently, so a turn after a tool result read
+  the whole conversation again, or all behind the last mark at 2,048 tokens.
+- Muse Glimmer 1.5 reads a tool result whose call is no longer in the history, as every other model
+  does. A client that drops old messages got an error. Muse Glimmer 1.0 names such a result by its
+  call's id, as the model's own template does; it wrote no name.
+- Muse Glimmer: `reasoning_budget_tokens` ends the thought and an answer or a tool call follows. The
+  count began before the message's header, so a small budget cut the header, and a call that came
+  without a thought was cut like one.
+- LFM2.5 8B-A1B and 1.2B Thinking: thinking off holds when the model opens a thought all the same.
+  The thought came back in `content`. With thinking off the prompt ends in the closed thought "No
+  thinking needed.": behind an empty one 8B-A1B left out most of the tool calls a question needed.
+  Of 40 questions that need a tool it called one for 15 to 22 before and for 36 now; of 40 that need
+  none, one got a call, as before (two boxes, temperature 0).
+- `response_format`: the schema of the answer, with the descriptions of its fields, and the request
+  for JSON reach Flint, Muse Glimmer 1.0 and 1.5, LFM2, MiniCPM5, Inkling 2, Ling 3 and Raon 1. Their
+  prompts left both out: the reply had the right fields, but the model filled them without having seen
+  what they mean. Muse Glimmer 1.0 also lost its default system text and the date with a
+  `response_format` and no system message.
+- Flint and the small LFM2.5 models with a `response_format`: with thinking on the model thinks first
+  and the JSON follows; the format left no room for a thought. With thinking off, or no word on it,
+  the reply is the JSON alone as before, but the model may open its thought, which is closed at
+  once: with its opening tag refused, Flint wrote damaged keys.
+- Inkling 2: a required or named tool call is held to a call of an offered tool with the arguments
+  it declares, from the first token on. With thinking off the model said that it would call and
+  ended there, and the request failed with a 502.
+- Inkling 2: with `response_format` the model thinks before the JSON when the request or the
+  server's flags ask for it, and beside a JSON answer it can call the offered tools; it had no way
+  to write a call. A streamed JSON answer keeps the model's own message tags inside its strings;
+  they were cut out as framing.
+- Inkling 2: a tool call whose argument quotes the model's own end tag, such as a file with a chat
+  template, is read whole. It was cut at the tag and came back as text, or as an error 502 where the
+  call was required.
+- LFM2.5 with thinking off no longer sends a line break as reasoning.
+- Gemma 4: a streamed answer no longer begins or ends in blank lines that the whole reply leaves out.
+  With `logprobs`, the token of a blank behind a thought was reported with the first word of the
+  answer; such tokens are left out with their text.
+- LFM2.5 (24B, 8B): a row of tool calls whose thoughts the client sends back is read once. Each step
+  read every earlier call of the question again, because the stored prompt ended in front of the
+  first one.
+- Nanbeige: `reasoning_budget_tokens` works on the published GGUF files; it did nothing.
+- A thinking budget with tools: a call that the model writes without closing its thought first is
+  complete. DeepSeek, MiniCPM5, Nanbeige, Raon and Ling had the end of the thought written into
+  it. Without tools, a `<tool_call>` that a thought only mentions no longer ends the budget.
+- Ling 3: the call that a tool result belongs to is part of the prompt of the next turn. It was
+  missing.
+- Flint, NemoChonk and Gemma 4: a reply that starts with its answer cannot open a thought later,
+  so no thinking tag is left in the text, and none is forced into it by a budget.
+- Thinking off or a budget that a model's vocabulary cannot carry out is a warning in the server
+  log (`event=reasoning_control_unavailable`). It was dropped without a word.
+- `SUPERROC_REASONING_LOOP_GUARD` and `SUPERROC_REASONING_BAN` also work for models that open their
+  thought themselves (Flint, Inkling, NemoChonk, Gemma 4 and the small LFM2.5 models).
+- The closing message of `SUPERROC_REASONING_CLOSE_MESSAGE` is no longer written into a reply with
+  thinking off.
+- Muse Glimmer: an answer or a call that quotes the start of a message to the model itself no longer
+  counts as a further thought for a reasoning budget, the loop guard and the word ban. A spent budget
+  cut the quote.
+- Gemma 4: a thought that a reasoning budget cuts ends with the words "I have enough. My answer:".
+  Without them 26B went on thinking in its answer after 6 of 26 cuts at temperature 0, with them
+  after 2.
+  `reasoning_budget_message` in a request or `--reasoning-close-message` sets other words, for any
+  model; an empty string writes none.
+- The words of `--reasoning-close-message` count inside the budget, and so does the line break in
+  front of `</think>`: a thought was longer than its budget by them, on LFM2.5 by one token without
+  any words. They stand behind a space where the thought ends in a word. A budget that has no room
+  for them writes none.
+- Two or more requests at once on a 35B mixture file with K-quant experts from another publisher
+  (UD-Q4_K_XL and the like): a part of a long prompt returned while its last layers were still
+  queued, and the next step of another request wrote over the memory they read. Requests could
+  fail with "logit distribution contains no finite values" or crash the GPU. A part of a prompt
+  now ends when its work is done, after a cancellation too. The same wait closes the gap for
+  Inkling with `--recipe tuned`. One request at a time was safe,
+  and files with 4-bit ROCm experts were never seen to fail.
+- Ling 3.0 and 3.2 with their recipe: the norm of a generated token no longer has eight work groups
+  wait for one another. The values were right, but beside another program running groups could spin
+  for ones that had not started yet, and with less than one work group processor for the process
+  they could spin for ever. Same results bit for bit.
+- NemoChonk keeps long conversations in memory. Its cache in memory had a fixed size of 0.5 GB,
+  too small for one conversation of more than 40,000 to 45,000 tokens, and ignored
+  `--cache-ram-bytes` and `--cache-floor-bytes`. It now takes up to 32 GiB of free memory, like
+  that of other models, and both options work. What it changes when two long chats take turns:
+  with the disk cache, the default, one of two chats of 48,000 tokens read 25,600 of them again on
+  every further turn, because an early copy in memory went before the whole one on disk; the other
+  came from disk. Now every further turn of two chats of 64,000 tokens reads only what is new.
+  With `--cache-disk off` the same 25,600 tokens were read again; now a further question about a
+  document of 63,800 tokens reads 350.
+- The conversation cache no longer empties itself on a small or busy machine. Where less than the
+  default floor (20 GiB or a sixth of the memory) was free, dense and mixture models kept no
+  copies: only a turn that continued the last reply was read from there, every other one from its
+  start. They now keep at least 0.5 GB, or one conversation of 8,192 tokens when that is larger,
+  as long as 4 GiB stay free. A floor given with `--cache-floor-bytes` is kept exactly. At startup
+  the server says when it runs this way, and when a conversation that fills the context does not
+  fit into the cache twice.
+- Qwen3.8 Flash Next and Qwen4 with their MTP head and two or more requests at once: beside
+  another program on the GPU, a draft step could overwrite part of its own input. Such a step
+  proposed wrong drafts. All releases since 0.20.0 have this fault. The kernels now refuse a
+  launch whose output lies in its input.
+- Gemma 4 with a block drafter (`--speculative dflash2`) answers the second turn of a chat, an
+  edited message and another chat with the same start. These requests failed with "gemma4 DFlash
+  prompt prime failed" as soon as a part of the prompt came from the cache, and kept failing when
+  they were sent again. The drafter now also drafts in such turns. A turn whose whole prompt comes
+  from the cache, or a long chat restored after another one, runs without the block drafter.
+- Gemma 4 with a block drafter keeps only the part of a prompt that the drafter can still read,
+  2,048 tokens and about 220 MB on the 31B. It kept about 100 KB for every token of the prompt
+  and never gave them back.
+- The disk cache no longer deletes stored conversations for a save that fails all the same: one
+  whose description does not fit into the RAM set aside for it even alone, and one that finds
+  no free transfer stream. The second waits for a stream now and is saved.
+- Gemma 4 reads a tool result after the name of its tool when a system or developer message was
+  sent between the call and the result. It read `unknown` there, in a turn that did not end.
+- Qwen3.8 with `--preserve-thinking off` keeps the reasoning of the first reply when the history
+  starts with that reply and has no user message.
+- Model factory: READY FOR REVIEW counts only a test of the very files in the package. The smoke
+  test and the drafter measurement write down the hashes of what they served, and a rebuilt or
+  changed model, projector or drafter needs a new test. The check command gets the packaged file, so
+  a model in parts is tested as it ships.
+- Model factory: `batch.json` lists only the builds that are ready, an older one is set aside, and
+  `batch` with a check command exits 0 only when all of them are.
+- Model factory: a fine-tune is published under its own name instead of its base model's, and two
+  models of one name in a batch no longer share a work folder.
+- Model factory: the plan in use is kept in the work folder, so a plan file elsewhere no longer
+  drops the image check.
+- Model factory: families whose file name repeated the model's name (Ornith 1.5 and six others)
+  give it once, and the family of a model without one of its own is the one with the nearest name.
+- Model factory: a quantizer or importance matrix that is replaced while the source downloads makes
+  the build again instead of recording the new file for the old one's work.
+- Every start of the server drafts at the same pace. The tuned tier chooses the length of a draft
+  from measured times, and one slow round at the start could shut a length out until the server
+  ended: the same Qwen4 35B file gave 114 to 124 tok/s from start to start. The price of a length
+  is now the middle one of its last nine rounds without the first, and a length that was not used
+  for a while is tried again. Nine starts, `--recipe tuned`, MTP head, three replies of up to 300
+  tokens at temperature 0, thinking off, one request, Ryzen AI Max+ 395: 122 to 125 tok/s, and 117
+  with a fixed draft policy (`SUPERROC_SPEC_CTRL=0`); the texts are the same. After a
+  slow minute (another program on the machine) a length that is tried again starts without its old
+  prices. The same rules now hold for Flash-Next, for Inkling 2 with its DSpark drafter and for the
+  draft length of several requests at once. NemoChonk's choice of one or two drafts
+  (`SUPERROC_NEMO_ADAPT=1`, off by default) has a rule of its own: a slow round counts there for
+  twice the usual one at most.
+- `--request-timeout-ms` no longer turns off the shared prompt passes and the short-request
+  order of a server with several sessions. The limit gave every request a deadline, and requests
+  with a deadline stay out of both.
+- Gemma 4 and Raon 1 read a long prompt in a few steps that nothing could interrupt, each many
+  passes long. A request that arrives, or a cancellation, now waits for one pass: 2,048 tokens
+  on Gemma 4 and 512 on Raon 1.
+- A cancelled request and a finished prompt copy wake an idle server at once instead of at its
+  next look, up to a millisecond later.
+- A request that ends on a stop string, or whose client goes away, right after a copied draft
+  keeps its conversation cache with a DFlash2 drafter. The next turn read its whole prompt again.
+- Restoring a saved conversation on a model with window attention clears the old rows in the
+  session's own queue. The clear ran beside it before and nothing waited for it.
+- On a dedicated card, the saved prompt copies of dense and MoE Qwen, LFM2, Muse Glimmer, Flint,
+  Llama and Inkling 2 models are limited by GPU memory only. Low system memory no longer drops
+  them or stops new ones, and no copy outside that limit is made for the disk cache. A copy the
+  disk cache is still writing counts against the limit until it is done.
+- When the memory left for saved prompts is smaller than one storage block, Flash-Next and
+  Qwen4-35B-A3B start without saved prompts in the default setup too. The automatic disk cache
+  stopped them before.
+- The model factory quantizes a GGUF source while it is still being downloaded, and hashes every
+  file as it arrives. A build of a 5.4 GB source up to its verify stage took 27.4 s instead of
+  31.3 s, with the same bytes. A piece of a download that breaks off goes on behind its last
+  chunk instead of starting again.
+- Conversation cache on disk (Flash-Next family): a conversation that was restored from disk or
+  from RAM writes only its new rows. The first save after a server restart wrote the whole
+  conversation again: 26.6K tokens of Qwen4-35B-A3B wrote 748 MB, now 136 MB. Saving no longer
+  stops for good when the RAM set aside for the list of stored checkpoints is full, and a
+  capture that cannot fit in RAM no longer pushes out every other saved prompt first.
+- The model factory knows LFM2.5-24B-A2B, Gemma 4 26B and 31B, and Ornith 1.5 35B. A link to
+  one of the first three, or to a fine-tune of them, was refused. `family-from --file` names the
+  reference file in a repository with more than one.
+- The model factory takes a GGUF source that its publisher cut into parts
+  (`-00001-of-00002.gguf`), as the hub's file size limit forces for most full-precision files
+  above 50 GB. It was refused before. Planning reads the headers of several files side by side:
+  a repository with two 48 GB files took 9 s and takes 2 s.
+- The model factory compares the whole tokenizer, chat template and architecture values of a
+  build with its source. It looked at the first 8 entries of a list before, and at nothing
+  when the header was larger than 16 MiB.
+- Replies of LFM2.5-1.2B-Instruct and LFM2-24B-A2B no longer start with a broken word when the
+  request turns thinking off (`enable_thinking: false`). These models never think, and the engine
+  put an empty think block in front of the reply. LFM2.5-1.2B-Thinking carries the same chat
+  template as the Instruct model and keeps the block; its name tells them apart. The factory's
+  smoke test now fails on broken characters.
+- `--mmproj off` starts Qwen3.8-27B, Flash-Next and Qwen4-35B-A3B without the image file they find
+  beside the model. The Lemonade launcher passes it for `--no-mmproj`, and hands a model over to
+  the stock server when Super Roc does not read images for it, instead of failing at load.
+- Qwen image files stored as F16 or F32, such as `mmproj-F16.gguf`, load. Only BF16 and Q8_0 did.
+- The memory estimate that picks the context counts the buffers of expert models and stops
+  counting caches that Inkling 2 and the draft head never allocate, so both serve a longer
+  context on the same card.
+- When a context does not fit into the GPU memory, prompts are read in smaller passes first
+  (down to 512 tokens instead of 4096), which frees most of the working memory. A shorter
+  context, or the error for an explicit `--context`, comes only after that. The estimate now
+  counts all buffers of a draft model and those a session allocates with its first long prompt.
+- Inkling 2 sessions share one copy of the block drafter's weights, and the drafter reads the
+  vocabulary matrices the model already holds: 5.4 GiB less GPU memory with 4 sessions and
+  0.7 GiB with one.
+- Inkling 2 with a drafter keeps 31 MB per session for checking drafts instead of 245 MB, and Flint
+  no longer allocates 64 MB per prompt pass that only stock files need.
+- A server started without `--context` on a GPU that cannot hold the model's whole native
+  context serves the largest context that fits and logs it, instead of stopping with
+  "request-state claim exceeds state capacity". When nothing fits, or an explicit
+  `--context` does not, the error names the free memory and a context that does. The load
+  log now shows free GPU memory at each phase, and `SUPERROC_SESSION_MEMORY_MIB` caps what
+  the sessions may use on a shared card.
+- `--cache-disk-bytes` works with the automatic cache directory. It was ignored without a
+  word, and the cache took 8 GiB.
+- LFM2.5: `reasoning_budget_tokens` is honored. The budget was counted against a tool-call tag
+  these models do not have, so it was dropped without a word.
+- Lemonade: models no longer move to the stock server because of the flags the current release
+  adds (`--no-kv-unified` for parallel requests, sampler and template defaults per
+  architecture); a hand-over is one log line that names the flag, and `/props` lists a
+  model's thinking levels.
+- Inkling 2: thinking off is off, and `reasoning_budget_tokens` is honored. The template only
+  lowers the effort, and the model went on thinking at the lowest level; budgets were ignored
+  because the model opens its thoughts itself.
+- A reasoning budget no longer keeps a greedy-only drafter off: it drafts up to the forced end
+  and goes on behind it. The replies are the same.
+- `SUPERROC_REASONING_LOOP_GUARD`: a guard that fired inside a drafted step lost its forced end
+  and the model went on looping. The step now ends where the guard fires, as without a drafter.
+- `SUPERROC_REASONING_BAN` in a batch: words stayed banned for the first tokens of the answer
+  when the reasoning ended between two chunks of a drafted step.
+- DeepSeek V4 Flash with DSpark: a token left over from a sampled step could be sent twice when
+  greedy steps ran in between.
+- The quantizer takes a type table with file type 100 (`--like` without a recipe).
+- Stock Flint files: the shared down projection now runs for stock experts, and the expert
+  lists stay alive until they are on the device.
+- Stock LFM2.5 files that mix Q4_K with Q8_0 dense projections take the right prompt path.
+- The shared stock-expert path scales rows by powers of two, so half precision cannot
+  overflow on large activations.
+- A restored conversation restarts the block drafter.
+- A system or developer message in the middle of a chat, such as an agent's reminder, stays where
+  the client sent it on the Qwen3.5 to Qwen3.8 family (KAT-Coder, Flash-Next, Cyber-Tiel and others).
+  It moved to the top of the prompt before, so the server read the whole chat again and the model
+  often ignored it. KAT-Coder with a 20,000-token chat on a Ryzen AI Max+ 395, thinking off: the
+  turn that adds a reminder reads 42 tokens instead of 20,148 and answers after 0.19 s instead of
+  8.8 s. Of 180 test reminders it follows 158 instead of 73, Flash-Next 68 of 80 instead of 35.
+- System and developer messages at any place work on every model family. MiniCPM5 left developer
+  messages out of the prompt without a word, Inkling 2 refused them, LFM2.5 refused a later one
+  and Nanbeige a later system message; clients such as Codex send both. A developer message
+  counts as a system message where a model has no developer role, and a later one stays in its
+  place. Muse Glimmer repeated the whole tool list with every later system message; it does not
+  any more.
+- Results of parallel tool calls reach the model in the order of the calls, on the Chat,
+  Responses and Messages APIs. Most chat templates write a result without its id, so a client
+  that sent results in the order its tools finished had them read as each other's: with two
+  tools and swapped results KAT-Coder and Qwen3.8-27B gave 0 of 24 correct answers.
+- Gemma 4 reads every tool result after the name of its tool; results came without a name
+  (`unknown`) before. A result whose call is missing from the history now reaches the model
+  instead of being dropped.
+- North keeps the text a reply wrote beside its tool call.
+- Qwen3.8 and Ornith answer a chat that has no user message, such as a system message alone;
+  such a request was refused.
+- `--speculative off` works with a recipe that names a second drafter, as the published Qwen4 recipe
+  does. The server stopped with an error before.
+- Tool calls in the Qwen format: a value that closes on its last line
+  (`<parameter=city>`, line break, `Oslo</parameter>`) or stands on the line of its tag ends there.
+  The call never ended before: the rest of the reply became part of the value until `max_tokens`, and
+  the client got no call. Models trained on several call formats write it when a sentence comes before
+  the call. A value that holds `</parameter>` inside a line, as code can, is kept whole.
+- Replies under a grammar (tool calls, JSON): the list of allowed tokens is reused through a long
+  value. The cache dropped the one it needed next, so a long tool argument built the list again
+  several times per line.
+- Responses: a tool call that follows a text reply and a developer item no longer joins that reply.
+  The developer item keeps its place when the next request repeats the history.
+- Flash-Next and Qwen4: when a drafted step crosses the first 2,048 tokens of a conversation, its
+  tokens before that point are computed exactly like tokens decoded one at a time. The sparse
+  attention started for the whole step before, so the reply could depend on where the drafted
+  steps fell.
+- Flash-Next and Qwen4: a drafter file with 16-bit mixers no longer changes how the model itself
+  reads a prompt. Qwen4 took another route for its attention output with such a drafter, and its
+  replies differed from those without a drafter.
+- Flash-Next and Qwen4: a reply that ends at its token limit leaves the same stored conversation with
+  and without a drafter. A drafted last step stored one token more, so the next turn went on from
+  another place and could be worded differently.
+- Flint, and 35B Qwen expert models with `SUPERROC_MOE_F16_EXPERTS=1`: when a token's values pass the
+  half-precision range, only that token is computed again with a larger scale. The whole prompt
+  pass was before, so a token's result could depend on which tokens shared its pass.
+- Muse Glimmer with a response format and thinking on: the answer follows the schema and the reply
+  ends with it. It ran on until `max_tokens`, nothing held it to the schema, and a buffered reply had
+  an empty `content` with everything, control tags included, in `reasoning_content`.
+- Muse Glimmer with thinking off, tools and a response format in one request: the answer follows the
+  schema, and `content` no longer begins with `<|start|>assistant to=user<|message|>`.
+- Muse Glimmer with a small thinking budget: the reply holds the answer only. The buffered one began
+  with control tags, or was empty when tools were offered, and a streamed one began with a piece of a
+  header such as ` to=`.
+- Muse Glimmer with thinking off no longer shows a thought that the model writes later in the reply,
+  after a tool call or a first answer.
+- Muse Glimmer: text that the model writes for the user before a tool call ("One moment.") reaches the
+  client. It was dropped whenever tools were offered. It is a paragraph of its own in `content`.
+- NemoChonk: a reply that begins with the end of an empty thought no longer shows `[/THINK]`.
+- Stop strings no longer end a reply inside the thought when the model opens the thought itself, as
+  Flint, Inkling and Muse Glimmer do. A stop such as a blank line or a full stop left the answer
+  empty. A stop string also no longer matches the tags around a thought.
+- Stop strings and thinking counts: a tool-call tag that the model only mentions while thinking no
+  longer counts as the end of the thought when the request offers no tools.
+- Chat Completions say how many tokens were thinking, in
+  `usage.completion_tokens_details.reasoning_tokens`, and Messages in
+  `usage.output_tokens_details.thinking_tokens`. Neither said it before. Team and `n` above 1 replies
+  sum it over all runs.
+- The thinking count is right for every model family. Responses reported 0 for families whose model
+  opens the thought itself, and the whole reply for families that do not close it with `</think>`.
+- Orchestrations with `best_of`: the judge picks a candidate again when the model thinks. It spent
+  its 8 tokens on a thought, so candidate 1 always won and was reported as chosen. The judge now runs
+  with thinking off, without the task's response format and stop strings, and with 32 tokens.
+- Chat Completions with `n` above 1 and `stream`, and streamed orchestrations: the thought reaches the
+  client while it is written, as `reasoning_content` and as the new event `task.reasoning_delta`. It
+  was billed and dropped, and the stream stayed silent until the answer began.
+- Streamed orchestrations end with the same reply as buffered ones. A task that was cancelled or ran
+  into the deadline after its first text was reported as completed, with the text cut and no tokens
+  counted; a task refused before its first text said `generation_failed` instead of `queue_full`,
+  `context_length_exceeded` or `invalid_prompt`. Chat with `n` above 1 streams through the same code.
+- A task that the deadline of an orchestration stops while it writes has the code
+  `deadline_exceeded`. It said `cancelled` and "request cancelled", as if the client had left.
+- Chat Completions with `n` above 1 takes `{{name}}` in a message as text, as `n: 1` does. It was a
+  400 `bad_reference`. The chunks of such a stream carry `created`.
+- Orchestrations: a task's `system` is added to a shared system message given as text parts. It
+  replaced the parts. It is also added to a shared `developer` message, which is the same turn, where
+  it was put in front of it as a second one.
+- Orchestrations with `best_of`: candidates and the judge count against `max_concurrency`. Four tasks
+  with `best_of` 4 and a limit of 4 ran 16 generations at once. On a server with more `--sessions`
+  than the limit such a plan now takes longer; `--subagents-max-concurrency` raises the limit. A
+  limit below `best_of` no longer means one candidate at a time.
+- Orchestrations with `best_of` say in the new field `judged` whether the judge chose. A judge that
+  failed, ran into the deadline or named no candidate left candidate 1 "chosen", as if it had been
+  judged, and so did a "10" when there were four candidates. A task whose client left while the
+  judge ran was reported as completed; it is cancelled now.
+- Muse Glimmer past 2,048 tokens of conversation with a drafter: when a client hung up, the tokens of
+  the last drafted step stayed in the attention window in place of older ones, and the next request
+  went on from there. They are taken back now.
+- WebP photos are turned the way their EXIF orientation says, like JPEG and PNG.
+- `--companions auto` no longer picks a Q8_0 projector for NemoChonk, which reads BF16, F16 and
+  F32 only.
+- The model factory's picture check reads the last four colour words of a reply, so a model that
+  reasons aloud before a right answer passes.
+- The 4-bit prompt route's start line said "prefill int4: on" as soon as its file was read, also for a model whose
+  weights the file could not serve: nothing ran on the route then. The line now ends with the number of products of a
+  prompt pass that take the route, or says "off" with the reason, for example that a scale file (`SUPERROC_INT4_SIGMA`)
+  rounds ROCmFP4 weights only.
+- A client on a slow connection reads the 413 when its request is too large. The server waited half a second for the
+  rest of the body and then closed, so a longer upload saw a reset connection instead of the answer. It now waits
+  while bytes arrive, up to ten seconds.
+- When memory runs out while the state of a chat is copied inside the last prompt pass, the reply
+  goes on and only the copy is left out. The request failed before.
+- Copying from the prompt stays in the passage it is in. In a text with many similar parts it lost
+  its place or jumped to another part and had to start again. The figures for Muse Glimmer above
+  include this; Qwen4 and Flash-Next use the same search.
+- **Starts in a container with a mounted home** keep the digest of the model file. The cache folder
+  belonged to another user there, so every start with the disk cache read the whole file again (8 s
+  for a 15 GB file that was in memory already, more from the disk).
+- **Gemma 4: a cancelled prompt ends inside its pass.** The engine went on with up to 2,048 tokens
+  nobody waited for. A short request to Gemma 4 31B behind a 4,000-token prompt cancelled after half
+  a second now takes 0.8 s; it took 9.5 s (0.6 s on an idle server; Ryzen AI Max+ 395, ROCm 7.13).
+- Qwen4 35B: about one prompt length in ten ended with a pass of 64 to 70 tokens, because two saved
+  places were too close to share the last pass. The earlier one now moves back by 64 tokens.
+- **A long chat that memory holds only in part is taken from the disk.** Any hit in memory, however
+  short, ended the search, so the longer copy on disk was never used and the rest of the chat was
+  read again on every turn. The disk copy is now read where that is faster than reading the missing
+  tokens, by what this server has measured; a read that turns out slow is given up.
+- Ling 3.2 air and Ling 3.0 flash VL place pictures as the model was trained: rows and columns are
+  counted from the middle of the picture, a picture takes one position of the text, and height
+  and width share the first 24 of the 32 rotary pairs, every other one each. Until now all three
+  were different, so replies about pictures can change; replies without a picture do not.
+  Conversations saved by an earlier version are read again once.
+- Inkling 2: a file whose experts change their weight type from block to block (4-bit blocks, then
+  Q8_0 blocks) gave wrong answers with the tuned recipe. In the prompt pass a Q8_0 block took over
+  partial results of the 4-bit block before it. A block whose two expert matrices have different
+  packed types is now refused instead of read wrong. The published ROCmFP4 file has one type
+  throughout and was not affected.
+- Gemma 4 with a DFlash2 drafter follows `--draft-policy fixed`: every round then drafts the full
+  `--draft-tokens`. Until now the option was accepted and the drafts stayed adaptive. A
+  `--draft-tokens` above what the drafter can give in one round is named once at the start as
+  `draft_limit_reduced`, with the limit that is used; before, it was shortened without a word.
+- Matrix-core kernels on RDNA 4 built for waves of 64 lanes put transposed values into the right registers
+  again; waves of 32 were right. `tools/amd/check-matrix.sh gfx1201` runs both GPU probes without building
+  the engine.
+- Stock Inkling 2 files whose gate and up experts are NVFP4 or Q5_K may keep Q8_0 down experts again. A layer
+  that pairs Q8_0 or ROCmFP4 with another type is still refused.
+- A saved conversation of the 35B mixtures records which prompt pass wrote it, so a server with the
+  half-precision expert pass no longer continues one the grouped pass saved.
+
 ## [0.26.9] - 2026-12-21
 
 ### Changed

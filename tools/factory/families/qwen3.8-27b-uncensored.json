@@ -1,0 +1,62 @@
+{
+  "schema": "superroc-family/1",
+  "name": "qwen3.8-27b-uncensored",
+  "arch": "qwen35",
+  "match": {
+    "arch": "qwen35",
+    "hparams": {
+      "block_count": 64,
+      "embedding_length": 5120,
+      "feed_forward_length": 17408,
+      "head_count": 24
+    }
+  },
+  "types": "qwen3.8-27b-uncensored.types.tsv",
+  "reference": {
+    "repo": "kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF",
+    "rev": "7e38bed3910bd861221ae5ad03517145996f433c",
+    "file": "Qwen3.8-27B-Uncensored-ROCmFP4-STRIX_LEAN.gguf",
+    "sha256": "29fc4f40c3d21b7f993e724c7dbb8f2d27905f12a0967de006348c2f27c198c6",
+    "tensors": 851,
+    "size": 14591211808
+  },
+  "source": {
+    "repo": null,
+    "file_type": null,
+    "file": null
+  },
+  "imatrix": {
+    "policy": "none",
+    "repo": null,
+    "rev": null,
+    "file": null,
+    "sha256": null
+  },
+  "mtp": {
+    "repo": "kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF",
+    "file": "mtp-Qwen3.8-27B-Q4_0.gguf",
+    "ship": true,
+    "rev": "7e38bed3910bd861221ae5ad03517145996f433c",
+    "sha256": "051a1764cff8c4f3ee6ae8b00593a0364c7539c67fa50ffc58f3f96509fca38e",
+    "size": 1680271648,
+    "policy": "sidecar"
+  },
+  "drafter": {
+    "ship": false
+  },
+  "mmproj": {
+    "ship": true,
+    "repo": "kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF",
+    "file": "mmproj-Qwen3.8-27B-Q8_0.gguf",
+    "rev": "7e38bed3910bd861221ae5ad03517145996f433c",
+    "sha256": "2e968a6af97ce35d8971890b257b9b7edabf20ad91450501fa53162a19ee33eb",
+    "size": 629247008
+  },
+  "file_pattern": "{title}-ROCmFP4-STRIX_LEAN.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "skeleton from family-from"
+}

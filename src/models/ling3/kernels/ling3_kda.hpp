@@ -33,6 +33,7 @@
 #ifndef LING3_KDA_HPP
 #define LING3_KDA_HPP
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -300,6 +301,32 @@ void kda_forward_scratch(const KdaShape& sh, const KdaScalars& sc,
                          const KdaState& st, const View& out, void* scratch,
                          size_t scratch_bytes, hipStream_t stream,
                          int8_t* wo_qs = nullptr, float* wo_ds = nullptr);
+
+/// Raw projections of one sequence in F16, [n_tokens][d_inner] each; beta
+/// [n_tokens][n_head] stays F32.
+struct KdaHalfInputs {
+  const __half* q{nullptr};
+  const __half* k{nullptr};
+  const __half* v{nullptr};
+  const __half* f{nullptr};
+  const __half* g2{nullptr};
+  const float* beta{nullptr};
+  int n_tokens{0};
+};
+
+/// The whole block of a prompt pass in one launch (ling3_kda_chunk.hip):
+/// chunks of 16 tokens, matrix products with F16 inputs and F32 sums, the
+/// state in F32. `out` is the gated output [n_tokens][d_inner] in F16. The
+/// recurrence is the same as kda_forward's; the rounding is not. Contiguous
+/// inputs of one sequence, at least three tokens, head_dim 128, d_conv 4 and
+/// the plain gate sign; anything else returns false without a launch.
+bool kda_forward_chunked(const KdaShape& sh, const KdaScalars& sc,
+                         const KdaWeights& w, const KdaInputs& in,
+                         const KdaState& st, __half* out, hipStream_t stream);
+/// The same over F16 projections.
+bool kda_forward_chunked(const KdaShape& sh, const KdaScalars& sc,
+                         const KdaWeights& w, const KdaHalfInputs& in,
+                         const KdaState& st, __half* out, hipStream_t stream);
 
 // True when a decode call (n_tokens == n_seqs == 1) would take both fused
 // kernels: the t32 decode variant, K1's and K2's shape checks. The decode

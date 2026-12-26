@@ -75,10 +75,20 @@ void TestFfnModuleMatchesOracle() {
   assert(max_abs > 1e-6F);
 }
 
+void TestFirstExpertLayerSkipsDenseLeadLayers() {
+  std::vector<QwenLayerWeights> layers(4);
+  assert(superroc::models::FirstExpertLayer(layers) == nullptr);
+  layers[2].is_moe = layers[3].is_moe = true;
+  assert(superroc::models::FirstExpertLayer(layers) == &layers[2]);
+  layers[0].is_moe = true;
+  assert(superroc::models::FirstExpertLayer(layers) == layers.data());
+}
+
 }  // namespace
 
 int main() {
   TestFfnModuleMatchesOracle();
+  TestFirstExpertLayerSkipsDenseLeadLayers();
   std::cout << "All Qwen L1 ffn module tests passed.\n";
   return 0;
 }

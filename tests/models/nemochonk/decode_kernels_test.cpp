@@ -21,6 +21,9 @@
 #include "src/models/nemochonk/kernels/rocm/decode.hpp"
 #include "src/models/nemochonk/kernels/rocm/gdp.hpp"
 #include "src/models/nemochonk/kernels/rocm/moe.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace rocm = superroc::models::nemochonk::rocm;
 
@@ -280,7 +283,7 @@ double MaxRelativeError(const std::vector<float>& got,
   double worst = 0.0;
   for (std::size_t i = 0; i < got.size(); ++i) {
     const double error = std::abs(static_cast<double>(got[i]) - want[i]);
-    worst = std::max(worst, error / std::max(1e-3, std::abs(want[i])));
+    worst = std::max(worst, OrInf(error / std::max(1e-3, std::abs(want[i]))));
   }
   return worst;
 }
@@ -295,7 +298,8 @@ double MaxRelativeError(const std::vector<float>& got,
     const double error =
         std::abs(static_cast<double>(got[i]) - static_cast<double>(want[i]));
     worst = std::max(
-        worst, error / std::max(1e-3, std::abs(static_cast<double>(want[i]))));
+        worst,
+        OrInf(error / std::max(1e-3, std::abs(static_cast<double>(want[i])))));
   }
   return worst;
 }
@@ -318,7 +322,8 @@ double NormRowWorst(const std::vector<float>& got,
       diff2 += d * d;
       ref2 += c * c;
     }
-    worst = std::max(worst, std::sqrt(diff2) / std::max(std::sqrt(ref2), 1e-6));
+    worst = std::max(worst,
+                     OrInf(std::sqrt(diff2) / std::max(std::sqrt(ref2), 1e-6)));
   }
   return worst;
 }
@@ -493,17 +498,202 @@ bool RunRouterCase(std::uint32_t seed) {
   return ok;
 }
 
+/// Router floor on the decode path: floor 0 is byte-equal to the call
+/// without the new parameters, and floor 0.05 matches MoeRouter with floor
+/// 0.05 on the same inputs, for one row (decode) and two to four rows
+/// (verify), with and without leave_out. The crafted rows give expert 0
+/// about 0.71 of the weight and the next nine about 0.03, below the floor
+/// with room for float rounding on both sides; the tied experts compare
+/// equal in every arithmetic, so the f16 verify picks agree exactly.
+bool RunRouterFloorCase(std::uint32_t seed) {
+  constexpr unsigned kRows = 4;
+  std::vector<float> sc(kRows * rocm::kMoeRouterIn, 1.0f);
+  std::vector<float> gate(
+      static_cast<std::size_t>(rocm::kMoeExperts) * rocm::kMoeRouterIn,
+      -0.001f);
+  for (std::uint32_t d = 0; d < rocm::kMoeRouterIn; ++d) {
+    gate[d] = 0.001f;
+  }
+  std::vector<float> bias(rocm::kMoeExperts, 0.0f);
+  HipBuffer<float> d_sc(sc.size());
+  HipBuffer<float> d_gate(gate.size());
+  HipBuffer<float> d_bias(bias.size());
+  HipBuffer<__half> d_gate16(gate.size());
+  HipBuffer<float> d_scores(2 * kRows * rocm::kMoeExperts);
+  HipBuffer<std::int32_t> d_got(kRows * rocm::kMoeTopK);
+  HipBuffer<std::int32_t> d_ref(kRows * rocm::kMoeTopK);
+  HipBuffer<float> d_got_w(kRows * rocm::kMoeTopK);
+  HipBuffer<float> d_ref_w(kRows * rocm::kMoeTopK);
+  d_sc.Upload(sc);
+  d_gate.Upload(gate);
+  d_bias.Upload(bias);
+  if (!rocm::RouterToFp16(d_gate.get(), d_gate16.get(), gate.size(), nullptr)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync router floor fp16");
+  for (unsigned n : {1u, 2u, 3u, 4u}) {
+    for (bool leave_out : {false, true}) {
+      const std::size_t count = static_cast<std::size_t>(n) * rocm::kMoeTopK;
+      // Floor 0 matches the call without the new parameters byte for byte.
+      const bool ran_plain =
+          n == 1 ? rocm::MoeRouterDecode(d_sc.get(), d_gate.get(), nullptr,
+                                         d_bias.get(), d_ref.get(),
+                                         d_ref_w.get(), nullptr)
+                 : rocm::MoeRouterVerify(
+                       d_sc.get(), d_gate.get(), d_gate16.get(), d_bias.get(),
+                       d_ref.get(), d_ref_w.get(), d_scores.get(), n, nullptr);
+      const bool ran_zero =
+          n == 1
+              ? rocm::MoeRouterDecode(d_sc.get(), d_gate.get(), nullptr,
+                                      d_bias.get(), d_got.get(), d_got_w.get(),
+                                      nullptr, 0.0f, false)
+              : rocm::MoeRouterVerify(d_sc.get(), d_gate.get(), d_gate16.get(),
+                                      d_bias.get(), d_got.get(), d_got_w.get(),
+                                      d_scores.get(), n, nullptr, 0.0f, false);
+      if (!ran_plain || !ran_zero) {
+        return false;
+      }
+      CheckHip(hipDeviceSynchronize(), "sync router floor zero");
+      const std::vector<std::int32_t> plain_ids = d_ref.Download();
+      const std::vector<std::int32_t> zero_ids = d_got.Download();
+      const std::vector<float> plain_w = d_ref_w.Download();
+      const std::vector<float> zero_w = d_got_w.Download();
+      for (std::size_t i = 0; i < count; ++i) {
+        if (zero_ids[i] != plain_ids[i] ||
+            std::memcmp(&zero_w[i], &plain_w[i], sizeof(float)) != 0) {
+          std::printf("router floor n=%u: floor 0 differs from no floor\n", n);
+          return false;
+        }
+      }
+      // Floor 0.05 matches the generic router with floor 0.05.
+      if (!rocm::MoeRouter(d_sc.get(), d_gate.get(), d_bias.get(), d_ref.get(),
+                           d_ref_w.get(), n, nullptr, 0.05f, leave_out)) {
+        return false;
+      }
+      const bool ran =
+          n == 1
+              ? rocm::MoeRouterDecode(d_sc.get(), d_gate.get(), nullptr,
+                                      d_bias.get(), d_got.get(), d_got_w.get(),
+                                      nullptr, 0.05f, leave_out)
+              : rocm::MoeRouterVerify(d_sc.get(), d_gate.get(), d_gate16.get(),
+                                      d_bias.get(), d_got.get(), d_got_w.get(),
+                                      d_scores.get(), n, nullptr, 0.05f,
+                                      leave_out);
+      if (!ran) {
+        return false;
+      }
+      CheckHip(hipDeviceSynchronize(), "sync router floor compare");
+      const std::vector<std::int32_t> got = d_got.Download();
+      const std::vector<std::int32_t> ref = d_ref.Download();
+      const std::vector<float> got_w = d_got_w.Download();
+      const std::vector<float> ref_w = d_ref_w.Download();
+      for (std::size_t i = 0; i < count; ++i) {
+        if (got[i] != ref[i]) {
+          std::printf("router floor n=%u leave=%d: id differs\n", n,
+                      leave_out ? 1 : 0);
+          return false;
+        }
+      }
+      if (n == 1) {
+        // The exact f32 score pass matches bit for bit.
+        for (std::size_t i = 0; i < count; ++i) {
+          if (std::memcmp(&got_w[i], &ref_w[i], sizeof(float)) != 0) {
+            std::printf("router floor n=1 leave=%d: weight differs\n",
+                        leave_out ? 1 : 0);
+            return false;
+          }
+        }
+      } else {
+        // The f16 score pass stays close; floored slots read exactly 0.
+        double worst = 0.0;
+        for (unsigned row = 0; row < n; ++row) {
+          const std::size_t base =
+              static_cast<std::size_t>(row) * rocm::kMoeTopK;
+          if (got_w[base] == 0.0f) {
+            std::printf("router floor n=%u: heaviest slot dropped\n", n);
+            return false;
+          }
+          for (unsigned k = 1; k < rocm::kMoeTopK; ++k) {
+            if (got_w[base + k] != 0.0f) {
+              std::printf("router floor n=%u: slot below the floor kept\n", n);
+              return false;
+            }
+          }
+          for (unsigned k = 0; k < rocm::kMoeTopK; ++k) {
+            const double error = std::abs(static_cast<double>(got_w[base + k]) -
+                                          static_cast<double>(ref_w[base + k]));
+            worst = std::max(
+                worst,
+                OrInf(error / std::max(1e-3, std::abs(static_cast<double>(
+                                                 ref_w[base + k])))));
+          }
+        }
+        if (!(worst <= 2e-3)) {
+          std::printf("router floor n=%u: weight error %.3e\n", n, worst);
+          return false;
+        }
+      }
+      std::printf("router floor n=%u leave=%d ok\n", n, leave_out ? 1 : 0);
+    }
+  }
+  // One random row on the exact f32 path matches bit for bit.
+  std::mt19937 rng(seed);
+  std::normal_distribution<double> normal(0.0, 1.0);
+  std::vector<float> rsc(rocm::kMoeRouterIn);
+  std::vector<float> rgate(static_cast<std::size_t>(rocm::kMoeExperts) *
+                           rocm::kMoeRouterIn);
+  std::vector<float> rbias(rocm::kMoeExperts);
+  for (auto& v : rsc)
+    v = static_cast<float>(normal(rng));
+  for (auto& v : rgate)
+    v = static_cast<float>(normal(rng) * 0.05);
+  for (auto& v : rbias)
+    v = static_cast<float>(normal(rng) * 0.02);
+  HipBuffer<float> d_rsc(rsc.size());
+  HipBuffer<float> d_rgate(rgate.size());
+  HipBuffer<float> d_rbias(rbias.size());
+  HipBuffer<std::int32_t> d_rids(rocm::kMoeTopK);
+  HipBuffer<std::int32_t> d_rrids(rocm::kMoeTopK);
+  HipBuffer<float> d_rw(rocm::kMoeTopK);
+  HipBuffer<float> d_rrw(rocm::kMoeTopK);
+  d_rsc.Upload(rsc);
+  d_rgate.Upload(rgate);
+  d_rbias.Upload(rbias);
+  for (bool leave_out : {false, true}) {
+    if (!rocm::MoeRouter(d_rsc.get(), d_rgate.get(), d_rbias.get(),
+                         d_rrids.get(), d_rrw.get(), 1, nullptr, 0.05f,
+                         leave_out)) {
+      return false;
+    }
+    if (!rocm::MoeRouterDecode(d_rsc.get(), d_rgate.get(), nullptr,
+                               d_rbias.get(), d_rids.get(), d_rw.get(), nullptr,
+                               0.05f, leave_out)) {
+      return false;
+    }
+    CheckHip(hipDeviceSynchronize(), "sync router floor random");
+    if (d_rids.Download() != d_rrids.Download() ||
+        std::memcmp(d_rw.Download().data(), d_rrw.Download().data(),
+                    rocm::kMoeTopK * sizeof(float)) != 0) {
+      std::printf("router floor random leave=%d: differs from MoeRouter\n",
+                  leave_out ? 1 : 0);
+      return false;
+    }
+  }
+  std::printf("router floor random ok\n");
+  return true;
+}
+
 // Compare each candidate against the single-row path. The second row
-// reverses the near-tie winner and the third has unrelated activations.
+// reverses the near-tie winner, the others have unrelated activations.
 bool CheckVerifyRows(const std::vector<float>& sc, const float* gate,
                      const __half* gate16, const float* bias) {
-  for (unsigned n : {2U, 3U}) {
+  for (unsigned n : {2U, 3U, 4U}) {
     std::vector<float> input(sc.size() * n);
     for (std::size_t i = 0; i < sc.size(); ++i) {
       input[i] = sc[i];
       input[sc.size() + i] = -sc[i];
-      if (n == 3)
-        input[2 * sc.size() + i] = sc[(i + 47) % sc.size()];
+      for (unsigned row = 2; row < n; ++row)
+        input[row * sc.size() + i] = sc[(i + (47 * (row - 1))) % sc.size()];
     }
     const unsigned count = n * rocm::kMoeTopK;
     HipBuffer<float> rows(input.size()), scores(2 * n * rocm::kMoeExperts);
@@ -580,8 +770,8 @@ bool RunRouterFp16Case(std::uint32_t seed) {
   const bool ids_same = ids_ref == ids_new;
   double max_w = 0.0;
   for (std::size_t k = 0; k < w_ref.size(); ++k) {
-    max_w =
-        std::max(max_w, static_cast<double>(std::fabs(w_ref[k] - w_new[k])));
+    max_w = std::max(
+        max_w, OrInf(static_cast<double>(std::fabs(w_ref[k] - w_new[k]))));
   }
   const bool w_close = max_w <= 2e-3;
   const bool ok =
@@ -680,6 +870,7 @@ int main() {
     pass = RunCase(3, 0x9E3779B9u) && pass;
     pass = RunRouterCase(0x13579BDFu) && pass;
     pass = RunRouterCase(0x2468ACE0u) && pass;
+    pass = RunRouterFloorCase(0x1F10A2u) && pass;
     pass = RunRouterFp16Case(0x13579BDFu) && pass;
     pass = RunRouterFp16Case(0x2468ACE0u) && pass;
     pass = RunRouterFp16NearTieCase(0x0BADF00Du) && pass;

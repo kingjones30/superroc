@@ -32,6 +32,7 @@
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/cli/serve/asr_service.hpp"
+#include "src/cli/serve/bundle.hpp"
 #include "src/cli/serve/cache_disk_auto.hpp"
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/image_api.hpp"
@@ -42,7 +43,9 @@
 #include "src/cli/serve/recipe.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
+#include "src/core/diagnostics/linux_sysfs.h"
 #include "src/core/json.hpp"
+#include "src/core/reasoning_fields.hpp"
 #include "src/core/speculative/draft_route.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -50,6 +53,7 @@
 
 #include "src/core/hip/host_allocations.hpp"
 #endif
+#include "src/cli/serve/thought_log.hpp"
 #include "src/cli/serve/trace.hpp"
 #include "src/cli/serve/tts_service.hpp"
 #include "src/cli/serve/video_jobs.hpp"
@@ -206,28 +210,6 @@ void ShutdownAfterDeviceLoss() {
                     std::to_string(kDeviceLostExitStatus) +
                     " timeout_s=" + std::to_string(kShutdownTimeout.count()));
   (void)std::raise(SIGTERM);
-}
-
-std::optional<ReasoningEffort> ParseReasoningEffort(std::string_view value) {
-  if (value == "minimal") {
-    return ReasoningEffort::kMinimal;
-  }
-  if (value == "low") {
-    return ReasoningEffort::kLow;
-  }
-  if (value == "medium") {
-    return ReasoningEffort::kMedium;
-  }
-  if (value == "high") {
-    return ReasoningEffort::kHigh;
-  }
-  if (value == "xhigh") {
-    return ReasoningEffort::kXHigh;
-  }
-  if (value == "max") {
-    return ReasoningEffort::kMax;
-  }
-  return std::nullopt;
 }
 
 // Server-level options are accepted on either side of the modality
@@ -425,46 +407,6 @@ bool BuildVoicePresets(
     }
   }
   return true;
-}
-
-std::optional<ReasoningOptions> ResolveReasoningDefaults(
-    std::string_view mode, std::string_view effort, std::string_view preserve,
-    std::string* error) {
-  ReasoningOptions options;
-  if (mode == "on") {
-    options.enabled = true;
-  } else if (mode == "off") {
-    options.enabled = false;
-  } else if (mode != "auto") {
-    *error = "--think must be on, off, or auto";
-    return std::nullopt;
-  }
-
-  if (effort != "auto") {
-    const auto parsed = ParseReasoningEffort(effort);
-    if (!parsed.has_value()) {
-      *error =
-          "--reasoning-effort must be auto, minimal, low, medium, high, "
-          "xhigh, or max";
-      return std::nullopt;
-    }
-    if (options.enabled == false) {
-      *error = "--reasoning-effort cannot be set while --think is off";
-      return std::nullopt;
-    }
-    options.enabled = true;
-    options.effort = parsed;
-  }
-
-  if (preserve == "on") {
-    options.preserve_thinking = true;
-  } else if (preserve == "off") {
-    options.preserve_thinking = false;
-  } else if (preserve != "auto") {
-    *error = "--preserve-thinking must be on, off, or auto";
-    return std::nullopt;
-  }
-  return options;
 }
 
 struct SpeechOptions {
@@ -701,6 +643,7 @@ void PrintServeHelp(std::string_view program_name,
     std::string preserve_thinking = "auto";
     std::string chat_template_kwargs;
     std::int64_t reasoning_budget = -1;
+    std::string companions_setting;
     std::string speculative_backend;
     std::string dflash_model_path;
     std::string draft_policy;
@@ -742,7 +685,8 @@ void PrintServeHelp(std::string_view program_name,
     parser.AddOption("-m", "--model", "PATH",
                      "Path to GGUF model file (required)", "Model", &model);
     parser.AddOption("", "--mmproj", "PATH",
-                     "Qwen BF16 vision sidecar (auto-discovered beside model)",
+                     "BF16 vision sidecar; some models find it beside the "
+                     "model, off: start without images",
                      "Model", &vision_model_path);
     parser.AddOption("", "--served-model-name", "ID",
                      "Model identifier exposed by the OpenAI API", "Model",
@@ -765,8 +709,13 @@ void PrintServeHelp(std::string_view program_name,
                      "family's quality-gated ones), auto (also load "
                      "superroc-recipe.json beside -m), a recipe file path, "
                      "or off (default: family, for a file whose storage "
-                     "layout the switches were checked with)",
+                     "layout the switches were checked with; tuned, for a "
+                     "model that passed with them, see docs/recipes.md)",
                      "Model", &recipe_setting);
+    parser.AddOption("", "--companions", "auto|off",
+                     "Drafter and tower beside the model: auto (default for "
+                     "loom-gguf:), off (default for a plain path)",
+                     "Model", &companions_setting);
     RegisterSamplingOptions(parser, &sampling_config, "Sampling Defaults", true,
                             true);
 
@@ -784,7 +733,9 @@ void PrintServeHelp(std::string_view program_name,
                      "Reasoning Defaults", &preserve_thinking);
     parser.AddOption(
         "", "--chat-template-kwargs", "JSON",
-        "Default chat template kwargs. Glimmer reads reasoning_strength.",
+        "Default thinking settings by their template names: enable_thinking, "
+        "reasoning_effort, reasoning_strength, thinking_budget, "
+        "preserve_thinking",
         "Reasoning Defaults", &chat_template_kwargs);
     parser.AddOption(
         "", "--reasoning-budget", "N",
@@ -794,10 +745,16 @@ void PrintServeHelp(std::string_view program_name,
     std::string unused_close_message;
     parser.AddOption(
         "", "--reasoning-close-message", "TEXT",
-        "Message emitted before the forced </think> when the reasoning "
-        "budget or loop guard fires (default: unset; wins over "
-        "SUPERROC_REASONING_CLOSE_MESSAGE)",
+        "Words written in front of the forced </think> when the reasoning "
+        "budget or loop guard fires; empty for none (default: the model's; "
+        "wins over SUPERROC_REASONING_CLOSE_MESSAGE)",
         "Reasoning Defaults", &unused_close_message);
+    std::string unused_open_message;
+    parser.AddOption(
+        "", "--reasoning-open-message", "TEXT",
+        "Words at the very beginning of every thought, for models whose prompt "
+        "opens it (default: none; wins over SUPERROC_REASONING_OPEN_MESSAGE)",
+        "Reasoning Defaults", &unused_open_message);
 
     // Speculative & Hardware
     parser.AddOption("", "--speculative", "MODE",
@@ -877,15 +834,18 @@ void PrintServeHelp(std::string_view program_name,
     parser.AddOption(
         "", "--cache-floor-bytes", "N",
         "Host RAM the RAM cache always leaves free (default: auto: smaller "
-        "of 20 GiB and MemTotal/6; 0 disables the floor)",
+        "of 20 GiB and MemTotal/6; 0 disables the floor). By default the last "
+        "4 GiB stay with the system, even when the cache then keeps less",
         "Cache", &cache_floor_bytes);
     parser.AddOption("", "--cache-disk", "DIR",
                      "Conversation cache on disk: auto (default: per-model "
-                     "directory under the user cache dir, 8 GiB, falls back "
-                     "to RAM only with a warning), off, or DIR",
+                     "directory under the user cache dir, falls back to RAM "
+                     "only with a warning), off, or DIR",
                      "Cache", &cache_disk_directory);
     parser.AddOption("", "--cache-disk-bytes", "N",
-                     "Retained disk-cache byte budget (default: " +
+                     "Retained disk-cache byte budget (default: with auto, "
+                     "room for 16 conversations of 24K tokens, 8 to 32 GiB, "
+                     "at most a quarter of the free space; with DIR, " +
                          std::to_string(cache_disk_bytes) + ")",
                      "Cache", &cache_disk_bytes);
     parser.AddOption(
@@ -910,11 +870,13 @@ void PrintServeHelp(std::string_view program_name,
     parser.AddOption("", "--trace", "PATH", kTraceHelp, "Logging", &trace_path);
     bool subagents_help = false;
     std::size_t subagents_help_value = 0;
-    parser.AddFlag(
-        "", "--enable-subagents",
-        "Enable POST /v1/subagents: bounded batches of independent tasks "
-        "over a shared context (default: off; see docs/API-SUBAGENTS.md)",
-        "Subagents", &subagents_help);
+    parser.AddFlag("", "--enable-subagents",
+                   "Accepted for compatibility; batch routes are on by default "
+                   "(see docs/API-SUBAGENTS.md, docs/ORCHESTRATOR.md)",
+                   "Subagents", &subagents_help);
+    parser.AddFlag("", "--no-orchestrator",
+                   "Remove POST /v1/subagents and POST /v1/orchestrations",
+                   "Subagents", &subagents_help);
     parser.AddOption("", "--subagents-max-tasks", "N",
                      "Maximum tasks per subagent request (default: 16)",
                      "Subagents", &subagents_help_value);
@@ -1425,7 +1387,9 @@ int RunServe(std::span<const char* const> args) {
     std::string preserve_thinking = "auto";
     std::string chat_template_kwargs;
     std::int64_t reasoning_budget = -1;
-    std::string reasoning_close_message;
+    std::optional<std::string> reasoning_close_message;
+    std::optional<std::string> reasoning_open_message;
+    std::string companions_setting;
     std::string speculative_backend;
     std::string dflash_model_path;
     std::string draft_policy;
@@ -1458,7 +1422,9 @@ int RunServe(std::span<const char* const> args) {
     bool log_progress = false;
     bool accept_any_model_name = false;
     bool no_warmup = false;
+    bool strict_warmup = false;
     bool prompt_lookup = false;
+    bool no_prompt_lookup = false;
     std::string trace_path;
 
     superroc::cli::ArgParser llm_parser(
@@ -1466,10 +1432,10 @@ int RunServe(std::span<const char* const> args) {
         "Start the OpenAI/Anthropic-compatible text LLM HTTP server.");
     llm_parser.AddOption("-m", "--model", "PATH",
                          "Path to GGUF model file (required)", "Model", &model);
-    llm_parser.AddOption(
-        "", "--mmproj", "PATH",
-        "Qwen BF16 vision sidecar (auto-discovered beside model)", "Model",
-        &vision_model_path);
+    llm_parser.AddOption("", "--mmproj", "PATH",
+                         "BF16 vision sidecar; some models find it beside the "
+                         "model, off: start without images",
+                         "Model", &vision_model_path);
     llm_parser.AddOption("", "--served-model-name", "ID",
                          "Model identifier exposed by the OpenAI API", "Model",
                          &served_model_name);
@@ -1484,8 +1450,14 @@ int RunServe(std::span<const char* const> args) {
                          "the family's quality-gated ones), auto (also load "
                          "superroc-recipe.json beside -m), a recipe file "
                          "path, or off (default: family, for a file whose "
-                         "storage layout the switches were checked with)",
+                         "storage layout the switches were checked with; "
+                         "tuned, for a model that passed with them, see "
+                         "docs/recipes.md)",
                          "Model", &recipe_setting);
+    llm_parser.AddOption("", "--companions", "auto|off",
+                         "Drafter and tower beside the model: auto (default "
+                         "for loom-gguf:), off (default for a plain path)",
+                         "Model", &companions_setting);
     llm_parser.AddOption(
         "-n", "--max-tokens", "N",
         "Default new-token limit (default: -1 = until EOS or context full)",
@@ -1506,19 +1478,34 @@ int RunServe(std::span<const char* const> args) {
     // Same JSON object as the fork's --chat-template-kwargs.
     llm_parser.AddOption(
         "", "--chat-template-kwargs", "JSON",
-        "Default chat template kwargs. Glimmer reads reasoning_strength.",
+        "Default thinking settings by their template names: enable_thinking, "
+        "reasoning_effort, reasoning_strength, thinking_budget, "
+        "preserve_thinking",
         "Reasoning Defaults", &chat_template_kwargs);
     llm_parser.AddOption(
         "", "--reasoning-budget", "N",
         "Reasoning tokens before </think> is forced: -1 unlimited, 0 none "
         "(default: -1)",
         "Reasoning Defaults", &reasoning_budget);
-    llm_parser.AddOption(
+    llm_parser.AddCustomOption(
         "", "--reasoning-close-message", "TEXT",
-        "Message emitted before the forced </think> when the reasoning "
-        "budget or loop guard fires (default: unset; wins over "
-        "SUPERROC_REASONING_CLOSE_MESSAGE)",
-        "Reasoning Defaults", &reasoning_close_message);
+        "Words written in front of the forced </think> when the reasoning "
+        "budget or loop guard fires; empty for none (default: the model's; "
+        "wins over SUPERROC_REASONING_CLOSE_MESSAGE)",
+        "Reasoning Defaults",
+        [&](std::string_view, std::string_view value, std::string*) {
+          reasoning_close_message = std::string(value);
+          return true;
+        });
+    llm_parser.AddCustomOption(
+        "", "--reasoning-open-message", "TEXT",
+        "Words at the very beginning of every thought, for models whose prompt "
+        "opens it (default: none; wins over SUPERROC_REASONING_OPEN_MESSAGE)",
+        "Reasoning Defaults",
+        [&](std::string_view, std::string_view value, std::string*) {
+          reasoning_open_message = std::string(value);
+          return true;
+        });
     llm_parser.AddOption("", "--speculative", "MODE",
                          "HTTP draft backend: dspark, dflash2, dflash2+dspark, "
                          "dflash2+mtp, mtp, or off "
@@ -1560,9 +1547,12 @@ int RunServe(std::span<const char* const> args) {
         "Speculative", &draft_max_context);
     llm_parser.AddFlag(
         "", "--prompt-lookup",
-        "Copy draft tokens from the session's own text when it repeats "
-        "(Qwen sessions)",
+        "Copy draft tokens from the session's own text when it repeats; on "
+        "by default beside a draft model (Qwen and Gemma 4 sessions)",
         "Speculative", &prompt_lookup);
+    llm_parser.AddFlag("", "--no-prompt-lookup",
+                       "Draft with the draft model only", "Speculative",
+                       &no_prompt_lookup);
     llm_parser.AddOption(
         "", "--prefill-chunk", "N",
         "Maximum prompt tokens between active decode rounds (default: 512)",
@@ -1604,17 +1594,21 @@ int RunServe(std::span<const char* const> args) {
     llm_parser.AddOption(
         "", "--cache-floor-bytes", "N",
         "Host RAM the RAM cache always leaves free (default: auto: smaller "
-        "of 20 GiB and MemTotal/6; 0 disables the floor)",
+        "of 20 GiB and MemTotal/6; 0 disables the floor). By default the last "
+        "4 GiB stay with the system, even when the cache then keeps less",
         "Cache", &cache_floor_bytes);
     llm_parser.AddOption("", "--cache-disk", "DIR",
                          "Conversation cache on disk: auto (default: per-model "
-                         "directory under the user cache dir, 8 GiB, falls "
-                         "back to RAM only with a warning), off, or DIR",
+                         "directory under the user cache dir, falls back to "
+                         "RAM only with a warning), off, or DIR",
                          "Cache", &cache_disk_directory);
-    llm_parser.AddOption("", "--cache-disk-bytes", "N",
-                         "Retained disk-cache byte budget (default: " +
-                             std::to_string(cache_disk_bytes) + ")",
-                         "Cache", &cache_disk_bytes);
+    llm_parser.AddOption(
+        "", "--cache-disk-bytes", "N",
+        "Retained disk-cache byte budget (default: with auto, room for 16 "
+        "conversations of 24K tokens, 8 to 32 GiB, at most a quarter of the "
+        "free space; with DIR, " +
+            std::to_string(cache_disk_bytes) + ")",
+        "Cache", &cache_disk_bytes);
     llm_parser.AddOption(
         "", "--cache-disk-staging-bytes", "N",
         "Flash-Next: pinned disk transfer buffer allocated at startup within "
@@ -1626,6 +1620,11 @@ int RunServe(std::span<const char* const> args) {
                        "Skip the short generation run at load that takes the "
                        "first-use costs off the first request",
                        "Model", &no_warmup);
+    llm_parser.AddFlag("", "--strict-warmup",
+                       "Exit with an error when the warm-up generation fails, "
+                       "so a model that cannot answer is never reported ready "
+                       "(default: log a warning and serve)",
+                       "Model", &strict_warmup);
     llm_parser.AddFlag("", "--log-progress",
                        "Log live prefill and decode progress (needs "
                        "--log-level=info or debug)",
@@ -1637,11 +1636,15 @@ int RunServe(std::span<const char* const> args) {
                        "Model", &accept_any_model_name);
     llm_parser.AddOption("", "--trace", "PATH", kTraceHelp, "Logging",
                          &trace_path);
+    bool no_orchestrator = false;
     llm_parser.AddFlag(
         "", "--enable-subagents",
-        "Enable POST /v1/subagents: bounded batches of independent tasks "
-        "over a shared context (default: off; see docs/API-SUBAGENTS.md)",
+        "Accepted for compatibility; batch routes are on by default "
+        "(see docs/API-SUBAGENTS.md, docs/ORCHESTRATOR.md)",
         "Subagents", &subagents.enabled);
+    llm_parser.AddFlag("", "--no-orchestrator",
+                       "Remove POST /v1/subagents and POST /v1/orchestrations",
+                       "Subagents", &no_orchestrator);
     llm_parser.AddOption("", "--subagents-max-tasks", "N",
                          "Maximum tasks per subagent request (default: 16)",
                          "Subagents", &subagents.max_tasks);
@@ -1663,6 +1666,7 @@ int RunServe(std::span<const char* const> args) {
     // argv. The early pre-scan in main() already exported the env/files; the
     // setenv below is idempotent (overwrite=0) and the flags merge here.
     std::vector<std::string> recipe_owned;
+    std::vector<std::string> bundle_owned;
     std::vector<const char*> recipe_argv(sub_args.begin(), sub_args.end());
     {
       std::vector<std::string> raw;
@@ -1776,6 +1780,95 @@ int RunServe(std::span<const char* const> args) {
       }
       SetAppliedRecipe(std::move(applied));
     }
+    // Bundle: after the recipe merge and before parsing. A loom-gguf:
+    // package loads its target plus the bundled drafter and tower by
+    // default; a plain path loads the target alone unless asked.
+    {
+      std::vector<std::string> brow;
+      brow.reserve(recipe_argv.size());
+      for (const char* a : recipe_argv) {
+        brow.emplace_back(a == nullptr ? "" : a);
+      }
+      const std::optional<std::string> bundle_model =
+          ScanRawOption(brow, {"-m", "--model"});
+      if (bundle_model.has_value() && !bundle_model->empty()) {
+        const std::optional<std::string> companions_opt =
+            ScanRawOption(brow, {"--companions"});
+        std::string bundle_err;
+        const bool bundle_auto =
+            BundleCompanionsAuto(*bundle_model, companions_opt, &bundle_err);
+        if (!bundle_err.empty()) {
+          std::cerr << "Error: " << bundle_err << "\n";
+          return 2;
+        }
+        std::string find_err;
+        Bundle bundle = FindBundle(*bundle_model, &find_err);
+        if (!find_err.empty()) {
+          std::cerr << "[bundle] " << find_err << "\n";
+        } else {
+          const bool has_drafter = ScanRawPresent(
+              brow, {"--speculative", "--dflash-model", "--dspark-model",
+                     "--mtp-model", "-d", "--draft-tokens"});
+          const bool has_tower = ScanRawPresent(brow, {"--mmproj"});
+          const Bundle full = bundle;
+          FilterBundleForUserFlags(&bundle, has_drafter, has_tower);
+          if (!bundle_auto) {
+            if (!has_drafter &&
+                (!full.mtp_model.empty() || !full.dflash_model.empty())) {
+              const std::string hint = BundleHint(full);
+              if (!hint.empty())
+                std::cerr << "[bundle] " << hint << "\n";
+            }
+          } else {
+            std::string target_path = BundleTargetPath(*bundle_model);
+            if (target_path.empty())
+              target_path = *bundle_model;
+            std::cerr << "[bundle] target " << target_path << "\n";
+            if (!bundle.mtp_model.empty() && !bundle.dflash_model.empty()) {
+              std::cerr << "[bundle] drafter " << bundle.dflash_model << "\n";
+              std::cerr << "[bundle] drafter " << bundle.mtp_model << "\n";
+            } else if (!bundle.mtp_model.empty())
+              std::cerr << "[bundle] drafter " << bundle.mtp_model << "\n";
+            else if (!bundle.dflash_model.empty())
+              std::cerr << "[bundle] drafter " << bundle.dflash_model << "\n";
+            else
+              std::cerr << "[bundle] drafter none\n";
+            if (!bundle.mmproj.empty())
+              std::cerr << "[bundle] tower " << bundle.mmproj << "\n";
+            else
+              std::cerr << "[bundle] tower none\n";
+            for (const std::string& note : bundle.notes) {
+              std::cerr << "[bundle] " << note << "\n";
+            }
+            if (!bundle.mtp_model.empty() && !bundle.dflash_model.empty()) {
+              bundle_owned.push_back("--speculative");
+              bundle_owned.push_back("dflash2+mtp");
+              bundle_owned.push_back("--dflash-model");
+              bundle_owned.push_back(bundle.dflash_model);
+              bundle_owned.push_back("--mtp-model");
+              bundle_owned.push_back(bundle.mtp_model);
+            } else if (!bundle.mtp_model.empty()) {
+              bundle_owned.push_back("--speculative");
+              bundle_owned.push_back("mtp");
+              bundle_owned.push_back("--mtp-model");
+              bundle_owned.push_back(bundle.mtp_model);
+            } else if (!bundle.dflash_model.empty()) {
+              bundle_owned.push_back("--speculative");
+              bundle_owned.push_back("dflash2");
+              bundle_owned.push_back("--dflash-model");
+              bundle_owned.push_back(bundle.dflash_model);
+            }
+            if (!bundle.mmproj.empty()) {
+              bundle_owned.push_back("--mmproj");
+              bundle_owned.push_back(bundle.mmproj);
+            }
+            for (const std::string& tok : bundle_owned) {
+              recipe_argv.push_back(tok.c_str());
+            }
+          }
+        }
+      }
+    }
     if (!llm_parser.Parse(recipe_argv, &parse_err)) {
       std::cerr << "Error: " << parse_err << "\n";
       PrintServeHelp("superroc", "llm");
@@ -1812,9 +1905,14 @@ int RunServe(std::span<const char* const> args) {
                            "event=trace_enabled path=" + trace_path +
                                " content=prompts,generated_text,replies");
     }
+    if (no_orchestrator) {
+      subagents.enabled = false;
+    }
     if (subagents.max_tasks == 0 || subagents.max_concurrency == 0 ||
         subagents.max_completion_tokens_per_task == 0 ||
-        subagents.max_total_completion_tokens == 0) {
+        subagents.max_total_completion_tokens == 0 ||
+        subagents.timeout.count() <= 0 || subagents.max_best_of == 0 ||
+        subagents.max_best_of > 4) {
       std::cerr << "Error: subagent limits must be positive\n";
       return 2;
     }
@@ -1857,44 +1955,31 @@ int RunServe(std::span<const char* const> args) {
       std::cerr << "Error: speculative draft limits are invalid\n";
       return 2;
     }
-    auto reasoning_defaults = ResolveReasoningDefaults(
-        reasoning_mode, reasoning_effort, preserve_thinking, &parse_err);
+    // The flags win over the variables.
+    if (!reasoning_close_message)
+      if (const char* text =
+              ::superroc::core::GetEnv("SUPERROC_REASONING_CLOSE_MESSAGE"))
+        reasoning_close_message = text;
+    if (!reasoning_open_message)
+      if (const char* text =
+              ::superroc::core::GetEnv("SUPERROC_REASONING_OPEN_MESSAGE"))
+        reasoning_open_message = text;
+    std::vector<std::string> reasoning_notes;
+    const auto reasoning_defaults =
+        ResolveReasoningFlags({.think = reasoning_mode,
+                               .effort = reasoning_effort,
+                               .preserve = preserve_thinking,
+                               .budget = reasoning_budget,
+                               .close_message = reasoning_close_message,
+                               .open_message = reasoning_open_message,
+                               .template_kwargs = chat_template_kwargs},
+                              &reasoning_notes, &parse_err);
     if (!reasoning_defaults.has_value()) {
       std::cerr << "Error: " << parse_err << "\n";
       return 2;
     }
-    if (!chat_template_kwargs.empty()) {
-      try {
-        const json::Value kwargs = json::parse(chat_template_kwargs);
-        if (!kwargs.is_object()) {
-          std::cerr << "Error: --chat-template-kwargs must be a JSON object\n";
-          return 2;
-        }
-        if (const json::Value* strength = kwargs.find("reasoning_strength")) {
-          if (!strength->is_string() || strength->get_str().empty()) {
-            std::cerr << "Error: chat template reasoning_strength must be a "
-                         "non-empty string\n";
-            return 2;
-          }
-          reasoning_defaults->reasoning_strength = strength->get_str();
-        }
-      } catch (const std::exception& exception) {
-        std::cerr << "Error: --chat-template-kwargs: " << exception.what()
-                  << "\n";
-        return 2;
-      }
-    }
-    if (reasoning_budget < -1) {
-      std::cerr << "Error: --reasoning-budget must be -1 or nonnegative\n";
-      return 2;
-    }
-    if (reasoning_budget >= 0)
-      reasoning_defaults->budget_tokens =
-          static_cast<std::size_t>(reasoning_budget);
-    // The flag wins over the variable; an empty flag leaves the variable in
-    // force.
-    if (!reasoning_close_message.empty())
-      server::SetSharedReasoningCloseMessage(reasoning_close_message);
+    for (const std::string& note : reasoning_notes)
+      server::Logger::Warn("reasoning", note);
 
     server::TextSpeculativeConfig speculative_config;
     if (speculative_backend.empty() && !dspark_model_path.empty()) {
@@ -1953,7 +2038,7 @@ int RunServe(std::span<const char* const> args) {
                         ? std::optional<std::string>(cache_disk_home)
                         : std::nullopt,
             .requested_bytes = cache_disk_bytes,
-            .bytes_supplied = llm_parser.WasSupplied("cache-disk-bytes")},
+            .bytes_supplied = llm_parser.WasSupplied("--cache-disk-bytes")},
         server::ProbeCacheDiskDirectory);
     const bool cache_disk_active = cache_disk.enabled;
     // Set when the requested setup has no disk tier: the automatic tier then
@@ -1965,7 +2050,12 @@ int RunServe(std::span<const char* const> args) {
                                      ? "auto"
                                      : (cache_disk.enabled ? "dir" : "off")) +
                      " dir=" + cache_disk.directory +
-                     " bytes=" + std::to_string(cache_disk.bytes) +
+                     // Without a given budget event=cache_disk_sized follows
+                     // the load.
+                     (cache_disk.room_bytes
+                          ? " bytes=from_model room_bytes=" +
+                                std::to_string(*cache_disk.room_bytes)
+                          : " bytes=" + std::to_string(cache_disk.bytes)) +
                      " reason=" + cache_disk.reason);
     if (cache_disk.automatic && !cache_disk.enabled) {
       server::Logger::Warn(
@@ -1985,7 +2075,7 @@ int RunServe(std::span<const char* const> args) {
                      "and --dspark-model paths and no --mtp-model\n";
         return 2;
       }
-      if (prompt_lookup || cache_disk_explicit_dir) {
+      if ((prompt_lookup && !no_prompt_lookup) || cache_disk_explicit_dir) {
         std::cerr << "Error: dflash2+dspark does not support --prompt-lookup "
                      "or --cache-disk\n";
         return 2;
@@ -2040,13 +2130,21 @@ int RunServe(std::span<const char* const> args) {
             : std::string{};
     speculative_config.max_draft_tokens =
         static_cast<std::uint32_t>(draft_tokens);
+    if (speculative_config.backend ==
+            server::TextSpeculativeBackend::kDFlash2Mtp &&
+        !llm_parser.WasSupplied("--draft-tokens")) {
+      speculative_config.max_draft_tokens = 5;
+    }
     speculative_config.default_draft_tokens =
         !llm_parser.WasSupplied("--draft-tokens");
     speculative_config.min_draft_tokens =
         static_cast<std::uint32_t>(min_draft_tokens);
     speculative_config.draft_max_context =
         static_cast<std::uint32_t>(draft_max_context);
-    speculative_config.prompt_lookup = prompt_lookup;
+    // The off switch also turns off what a recipe asks for.
+    speculative_config.prompt_lookup = prompt_lookup && !no_prompt_lookup;
+    speculative_config.default_prompt_lookup =
+        !prompt_lookup && !no_prompt_lookup;
     // SUPERROC_G4_DRAFT_AUTO=1 (gemma4 only): both drafters, per-request
     // DFlash2 -> MTP switch in the runner. Exactly "1" turns it on; anything
     // else leaves it off. With --speculative dflash2 the MTP sidecar is
@@ -2074,9 +2172,22 @@ int RunServe(std::span<const char* const> args) {
       // Fail fast on a malformed guard setting instead of failing the first
       // reasoning request; the parsed periods are read once and reused.
       (void)server::SharedReasoningLoopGuardPeriods();
+      (void)server::SharedReasoningAnswerRule();
     } catch (const std::exception& error) {
       std::cerr << "Error: " << error.what() << '\n';
       return 2;
+    }
+    // A thought log that cannot be written never keeps the server from
+    // starting.
+    if (const char* path = ::superroc::core::GetEnv("SUPERROC_THINK_LOG");
+        path != nullptr && *path != '\0') {
+      if (const auto reason = server::ThoughtLog::Open(path))
+        server::Logger::Warn("think_log",
+                             "event=think_log_unavailable reason=" + *reason);
+      else
+        server::Logger::Info("think_log",
+                             "event=think_log_open: thoughts and answers of "
+                             "all conversations are written to it");
     }
     std::string err;
     ModelLoadLog load_log("text", model);
@@ -2119,6 +2230,7 @@ int RunServe(std::span<const char* const> args) {
             .model_artifact_fingerprint = {},
             .automatic = cache_disk_active && cache_disk.automatic &&
                          !cache_disk_ram_only_family,
+            .automatic_room_bytes = cache_disk.room_bytes,
         },
         vision_model_path,
         server::TextRunnerRamCacheOptions{.capacity_bytes = cache_ram_bytes,
@@ -2126,6 +2238,19 @@ int RunServe(std::span<const char* const> args) {
     loading.stop();
     if (!load_ok) {
       std::cerr << "Error loading model '" << model << "': " << err << "\n";
+      if (!bundle_owned.empty()) {
+        std::string flag = "--companions";
+        for (const std::string& tok : bundle_owned) {
+          if (tok == "--mtp-model" || tok == "--dflash-model" ||
+              tok == "--mmproj") {
+            flag = tok;
+            break;
+          }
+        }
+        std::cerr << "[bundle] " << flag
+                  << " from --companions auto rejected at load; "
+                     "--companions off loads the model alone\n";
+      }
       return 1;
     }
     PinRuntimeMemory("load");
@@ -2137,6 +2262,10 @@ int RunServe(std::span<const char* const> args) {
         max_tokens < 0 ? 0 : static_cast<std::size_t>(max_tokens),
         sampling_config, SamplingOptionsSupplied(llm_parser));
     backend->set_reasoning_defaults(*reasoning_defaults);
+    if (!backend->has_thinking_switch())
+      server::Logger::Info("reasoning",
+                           "the loaded model's thinking cannot be turned on or "
+                           "off; thinking settings have no effect");
     // Build (and log) the reasoning word-ban token set and closing message
     // before serving, so process start carries the per-word token counts.
     backend->WarmReasoningCaches();
@@ -2158,6 +2287,12 @@ int RunServe(std::span<const char* const> args) {
                           .count()));
         }
       } catch (const std::exception& exception) {
+        if (strict_warmup) {
+          server::Logger::Error(
+              "loader",
+              std::string("event=warmup_failed strict=1 ") + exception.what());
+          return 1;
+        }
         server::Logger::Warn(
             "loader", std::string("event=warmup_failed ") + exception.what());
       }
@@ -2203,28 +2338,21 @@ int RunServe(std::span<const char* const> args) {
     const auto effective_sampling =
         backend->sampling_defaults().Resolve(reasoning_defaults->enabled);
     server::ChatRequest default_request;
-    default_request.reasoning = *reasoning_defaults;
-    const auto initial_output = backend->initial_output_state(default_request);
+    ApplyReasoningDefaults(*reasoning_defaults, &default_request.reasoning);
     std::ostringstream sampling_log;
-    sampling_log
-        << "event=defaults thinking="
-        << (initial_output == server::TextGenerationBackend::
-                                  InitialOutputState::kReasoning
-                ? "on"
-            : initial_output ==
-                    server::TextGenerationBackend::InitialOutputState::kContent
-                ? "off"
-                : "auto")
-        << " temperature=" << effective_sampling.temperature
-        << " top_k=" << effective_sampling.top_k
-        << " top_p=" << effective_sampling.top_p
-        << " min_p=" << effective_sampling.min_p
-        << " min_keep=" << effective_sampling.min_keep
-        << " seed=" << effective_sampling.seed
-        << " repeat_penalty=" << effective_sampling.repeat_penalty
-        << " repeat_last_n=" << effective_sampling.repeat_last_n
-        << " frequency_penalty=" << effective_sampling.frequency_penalty
-        << " presence_penalty=" << effective_sampling.presence_penalty;
+    sampling_log << "event=defaults thinking="
+                 << backend->thinking_status(default_request)
+                 << " temperature=" << effective_sampling.temperature
+                 << " top_k=" << effective_sampling.top_k
+                 << " top_p=" << effective_sampling.top_p
+                 << " min_p=" << effective_sampling.min_p
+                 << " min_keep=" << effective_sampling.min_keep
+                 << " seed=" << effective_sampling.seed
+                 << " repeat_penalty=" << effective_sampling.repeat_penalty
+                 << " repeat_last_n=" << effective_sampling.repeat_last_n
+                 << " frequency_penalty="
+                 << effective_sampling.frequency_penalty
+                 << " presence_penalty=" << effective_sampling.presence_penalty;
     server::Logger::Info("sampling", sampling_log.str());
     // With no speculative option the backend may have picked the model
     // file's own MTP block; its status says so.
@@ -2256,6 +2384,13 @@ int RunServe(std::span<const char* const> args) {
         ((cache_disk_active && !cache_disk_ram_only_family) ? "enabled"
                                                             : "off"));
   }
+
+  // The profile at the start; it can change while the server runs.
+  const auto power_profile = diagnostics::LinuxSysfs().QueryPowerProfile();
+  server::Logger::Info("serve", "event=power_profile profile=" + power_profile);
+  if (const auto advice = diagnostics::PowerProfileAdvice(power_profile);
+      !advice.empty())
+    server::Logger::Info("serve", advice);
 
   // One line when the KFD CWSR rule fails: the GPU can hang under concurrent
   // wavefront pressure until the sysfs topology reports the expected sizes.

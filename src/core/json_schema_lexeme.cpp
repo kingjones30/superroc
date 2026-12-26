@@ -210,6 +210,7 @@ public:
     return {count + 1 < 32, true};
   }
   bool CacheTransitions() const override { return true; }
+  bool Layout() const override { return true; }
 };
 
 class NumberLexeme final : public JsonSchemaLexeme {
@@ -750,14 +751,53 @@ private:
 // literal data. The enclosing grammar supplies the parameter delimiter.
 class RawStringLexeme final : public JsonSchemaLexeme {
 public:
-  RawStringLexeme(const json::Value& schema, std::string delimiter)
-      : string_(JsonSchemaLexeme::String(schema)),
-        delimiter_(std::move(delimiter)),
-        can_close_(delimiter_.size(), true) {
-    for (std::size_t matched = 1; matched < delimiter_.size(); ++matched) {
-      const auto suffix = delimiter_.substr(0, matched) + delimiter_;
-      can_close_[matched] = suffix.find(delimiter_) == matched;
+  RawStringLexeme(const json::Value& schema,
+                  const std::vector<std::string>& delimiters, RawPlace place)
+      : string_(JsonSchemaLexeme::String(schema)), place_(place) {
+    // One state per prefix of a delimiter: the longest one the text ends with.
+    std::vector<std::string> prefixes{""};
+    for (const auto& delimiter : delimiters)
+      for (std::size_t size = 1; size <= delimiter.size(); ++size)
+        if (auto prefix = delimiter.substr(0, size);
+            std::ranges::find(prefixes, prefix) == prefixes.end())
+          prefixes.push_back(std::move(prefix));
+    if (prefixes.size() > 256)
+      Invalid("raw text has too many delimiter bytes");
+    const auto state_of = [&](std::string_view text) {
+      while (true) {
+        const auto found = std::ranges::find(prefixes, text);
+        if (found != prefixes.end())
+          return static_cast<unsigned char>(found - prefixes.begin());
+        text.remove_prefix(1);
+      }
+    };
+    next_.resize(prefixes.size());
+    const std::string& close = delimiters.front();
+    for (std::size_t state = 0; state < prefixes.size(); ++state) {
+      const auto& prefix = prefixes[state];
+      for (unsigned byte = 0; byte < 256; ++byte)
+        next_[state][byte] = state_of(prefix + static_cast<char>(byte));
+      ended_.push_back(std::ranges::any_of(
+          delimiters, [&](const auto& end) { return prefix.ends_with(end); }));
+      // The first delimiter must begin after the value, not inside a trailing
+      // prefix, or the value and the parser disagree about its end.
+      can_close_.push_back(place == RawPlace::kOwnLines ||
+                           (prefix + close).find(close) == prefix.size());
+      breaks_.push_back(prefix.ends_with('\n'));
+      // The value may be over once a delimiter has reached its "</". One on
+      // lines of its own ends with a tag at the start of a line; a "</" inside
+      // a line, which markup is full of, is no sign of the end there.
+      const auto end = std::ranges::find_if(delimiters, [&](const auto& text) {
+        const auto tag = text.find("</");
+        return tag != std::string::npos &&
+               (tag != 0 || place != RawPlace::kOwnLines) &&
+               prefix.size() >= tag + 2 && text.starts_with(prefix);
+      });
+      rest_.push_back(end == delimiters.end() ? ""
+                                              : end->substr(prefix.size()));
     }
+    if (place == RawPlace::kOwnLines)
+      first_ = state_of("\n");
   }
   bool CacheTransitions() const override { return true; }
   void CanonicalMaskState(std::string& state,
@@ -767,6 +807,14 @@ public:
     auto inner = state.substr(1);
     string_->CanonicalMaskState(inner, token_bytes);
     state.replace(1, std::string::npos, inner);
+  }
+  bool Raw() const override { return true; }
+  std::string_view LikelyStart(std::string_view state) const override {
+    return state.empty() && place_ == RawPlace::kSameLine ? "\n" : "";
+  }
+  std::string_view LikelyEnd(std::string_view state) const override {
+    return rest_[state.empty() ? first_
+                               : static_cast<unsigned char>(state.front())];
   }
   Match Check(std::string_view bytes) const override {
     std::string state;
@@ -779,49 +827,59 @@ public:
     return result;
   }
   Match Advance(std::string& encoded, unsigned char byte) const override {
-    auto state = encoded.empty() ? std::string() : encoded.substr(1);
-    std::string suffix(delimiter_.substr(
-        0, encoded.empty() ? 0 : static_cast<unsigned char>(encoded.front())));
-    suffix += static_cast<char>(byte);
-    auto matched = std::min(suffix.size(), delimiter_.size());
-    while (matched && !suffix.ends_with(delimiter_.substr(0, matched)))
-      --matched;
-    if (matched == delimiter_.size())
+    const bool first = encoded.empty();
+    if (first && place_ == RawPlace::kSameLine &&
+        (byte == '\n' || byte == '\r'))
       return {};
+    const unsigned char before =
+        first ? first_ : static_cast<unsigned char>(encoded.front());
+    const unsigned char matched = next_[before][byte];
+    if (ended_[matched])
+      return {};
+    auto state = first ? std::string() : encoded.substr(1);
     if (state.empty())
       string_->Advance(state, '"');
-    Match result;
-    if (byte == '"' || byte == '\\') {
-      result = string_->Advance(state, '\\');
-      if (result.prefix)
-        result = string_->Advance(state, byte);
-    } else if (byte < 0x20) {
-      constexpr char hex[] = "0123456789abcdef";
-      for (const unsigned char part :
-           std::string{'\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 15]}) {
-        result = string_->Advance(state, part);
-        if (!result.prefix)
-          return {};
-      }
-    } else {
-      result = string_->Advance(state, byte);
-    }
-    if (!result.prefix)
+    // On lines of its own a line break is text only when more text follows.
+    const bool own_lines = place_ == RawPlace::kOwnLines;
+    if (own_lines && !first && breaks_[before] && !Feed(state, '\n').prefix)
+      return {};
+    if (!(own_lines && byte == '\n') && !Feed(state, byte).prefix)
       return {};
     auto closing = state;
     encoded.assign(1, static_cast<char>(matched));
     encoded += state;
-    // The first delimiter must begin after the value, not inside a trailing
-    // prefix. For "\n</parameter>\n", a value ending in "\n</parameter>"
-    // would otherwise admit duplicated closers and disagree with the parser.
     return {true,
             can_close_[matched] && string_->Advance(closing, '"').complete};
   }
 
 private:
+  // Feeds one literal byte as JSON string content.
+  Match Feed(std::string& state, unsigned char byte) const {
+    if (byte == '"' || byte == '\\') {
+      const auto result = string_->Advance(state, '\\');
+      return result.prefix ? string_->Advance(state, byte) : result;
+    }
+    if (byte >= 0x20)
+      return string_->Advance(state, byte);
+    constexpr char hex[] = "0123456789abcdef";
+    Match result;
+    for (const unsigned char part :
+         std::string{'\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 15]}) {
+      result = string_->Advance(state, part);
+      if (!result.prefix)
+        break;
+    }
+    return result;
+  }
+
   std::shared_ptr<const JsonSchemaLexeme> string_;
-  std::string delimiter_;
+  RawPlace place_;
+  std::vector<std::array<unsigned char, 256>> next_;
+  std::vector<bool> ended_;
   std::vector<bool> can_close_;
+  std::vector<bool> breaks_;
+  std::vector<std::string> rest_;
+  unsigned char first_{0};
 };
 
 // Native calls can start before </think>. Keep literal marker mentions and
@@ -842,6 +900,7 @@ public:
     }
   }
   bool CacheTransitions() const override { return true; }
+  bool IsReasoning() const override { return true; }
   bool PlainReasoning(std::string_view encoded) const override {
     Scan state{};
     if (!encoded.empty())
@@ -949,8 +1008,9 @@ std::shared_ptr<const JsonSchemaLexeme> JsonSchemaLexeme::String(
   return std::make_shared<StringLexeme>(schema);
 }
 std::shared_ptr<const JsonSchemaLexeme> JsonSchemaLexeme::RawString(
-    const json::Value& schema, std::string delimiter) {
-  return std::make_shared<RawStringLexeme>(schema, std::move(delimiter));
+    const json::Value& schema, std::vector<std::string> delimiters,
+    RawPlace place) {
+  return std::make_shared<RawStringLexeme>(schema, delimiters, place);
 }
 std::shared_ptr<const JsonSchemaLexeme> JsonSchemaLexeme::Whitespace() {
   static const auto whitespace = std::make_shared<WhitespaceLexeme>();

@@ -10,6 +10,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
@@ -105,7 +109,7 @@ void TestQ8KBlockGEMVEquivalence() {
     const float abs_diff = std::abs(y_gpu[m] - y_dequant_ref[m]);
     const float rel_diff =
         abs_diff / std::max(1e-4F, std::abs(y_dequant_ref[m]));
-    primary_max_rel = std::max(primary_max_rel, rel_diff);
+    primary_max_rel = std::max(primary_max_rel, OrInf(rel_diff));
     primary_max_abs = std::max(primary_max_abs, abs_diff);
   }
 
@@ -410,7 +414,7 @@ void TestQ8_0BlockGEMVEquivalence() {
     const float abs_diff = std::abs(y_gpu[m] - y_dequant_ref[m]);
     const float rel_diff =
         abs_diff / std::max(1e-4F, std::abs(y_dequant_ref[m]));
-    primary_max_rel = std::max(primary_max_rel, rel_diff);
+    primary_max_rel = std::max(primary_max_rel, OrInf(rel_diff));
     primary_max_abs = std::max(primary_max_abs, abs_diff);
   }
 

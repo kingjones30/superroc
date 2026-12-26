@@ -16,6 +16,10 @@
 #include <iostream>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
@@ -130,8 +134,9 @@ void Compare(const char* label, const std::vector<float>& got,
       std::cerr << label << ": non-finite output at " << i << "\n";
       std::abort();
     }
-    max_abs = std::fmax(max_abs, std::fabs(static_cast<double>(got[i]) -
-                                           static_cast<double>(want[i])));
+    max_abs =
+        std::fmax(max_abs, OrInf(std::fabs(static_cast<double>(got[i]) -
+                                           static_cast<double>(want[i]))));
     scale = std::fmax(scale, std::fabs(static_cast<double>(want[i])));
   }
   const double rel = (scale > 0.0) ? (max_abs / scale) : max_abs;
@@ -270,12 +275,13 @@ void RunCase(std::size_t batch, std::size_t m, std::size_t k, bool dual) {
     int worst_code = 0;
     double worst_scale = 0.0;
     for (std::size_t i = 0; i < ref_q.size(); ++i) {
-      worst_code = std::max(worst_code, std::abs(static_cast<int>(x_q[i]) -
-                                                 static_cast<int>(ref_q[i])));
+      worst_code =
+          std::max(worst_code, OrInf(std::abs(static_cast<int>(x_q[i]) -
+                                              static_cast<int>(ref_q[i]))));
     }
     for (std::size_t i = 0; i < ref_scale.size(); ++i) {
       worst_scale =
-          std::fmax(worst_scale, std::fabs(x_scale[i] - ref_scale[i]));
+          std::fmax(worst_scale, OrInf(std::fabs(x_scale[i] - ref_scale[i])));
     }
     std::cout << "  quantizer: max_code_delta=" << worst_code
               << " max_scale_delta=" << worst_scale << "\n";

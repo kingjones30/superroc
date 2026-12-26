@@ -25,7 +25,9 @@ namespace superroc::speculative {
 /// otherwise. Verification decides every token, so output is unchanged.
 class LookupDraftBackend final : public IDraftBackend {
 public:
-  explicit LookupDraftBackend(std::unique_ptr<IDraftBackend> inner)
+  /// `numbered` also copies from files the prompt shows with line numbers.
+  explicit LookupDraftBackend(std::unique_ptr<IDraftBackend> inner,
+                              std::unique_ptr<NumberedSource> numbered = {})
       : inner_(std::move(inner)),
         name_(inner_ != nullptr ? "PromptLookup+" + std::string(inner_->Name())
                                 : std::string("PromptLookup")) {
@@ -41,11 +43,15 @@ public:
                          models::qwen38_flash_next::PromptLookup::kMaxMatch)));
     trace_ = ::superroc::core::GetEnv("SUPERROC_LOOKUP_TRACE") != nullptr;
     if (const char* e = ::superroc::core::GetEnv("SUPERROC_LOOKUP_BATCH");
-        e && std::string_view(e) == "1")
-      batch_ = true;
+        e && std::string_view(e) == "0")
+      batch_ = false;
     if (const char* e = ::superroc::core::GetEnv("SUPERROC_LOOKUP_PERIODIC");
-        e && std::string_view(e) == "1")
-      periodic_ = true;
+        e && std::string_view(e) == "0")
+      periodic_ = false;
+    if (const char* e = ::superroc::core::GetEnv("SUPERROC_LOOKUP_SAMPLED");
+        e && std::string_view(e) == "0")
+      sampled_ = false;
+    lookup_.UseNumberedSource(std::move(numbered));
   }
   ~LookupDraftBackend() override {
     if (trace_)
@@ -84,12 +90,16 @@ public:
     else
       depth_ = wide_cap_;
   }
+  void SetWideCheck(const WideCheck& check) noexcept override {
+    wide_check_ = check;
+  }
+  void SetAloneInPass(bool alone) noexcept override { alone_ = alone; }
   [[nodiscard]] bool ProposalBypassesAdaptiveLength() const noexcept override {
     return copying_ ||
            (inner_ != nullptr && inner_->ProposalBypassesAdaptiveLength());
   }
   [[nodiscard]] std::uint32_t LastProposerChild() const noexcept override {
-    return copying_ ? 2U
+    return copying_ ? kLookupProposer
                     : (inner_ != nullptr ? inner_->LastProposerChild() : 0U);
   }
 
@@ -99,13 +109,6 @@ public:
     copying_ = false;
     if (auto copied = TryCopy(prompt_tokens, current_pos, max_tokens))
       return std::move(*copied);
-    // Back-off (wide targets only): TryCopy proposes nothing while backing
-    // off, and the inner drafter stays skipped exactly as before.
-    if (WidePolicy() && backing_off_ && current_pos < backoff_end_) {
-      DraftProposal empty;
-      empty.start_pos = current_pos;
-      return empty;
-    }
     if (inner_ != nullptr)
       return inner_->Propose(prompt_tokens, current_pos,
                              std::min(max_tokens, neural_limit_));
@@ -132,16 +135,22 @@ public:
       if (self == nullptr)
         throw std::invalid_argument("lookup draft batch mixes backends");
       self->copying_ = false;
-      if (requests[i].temperature <= 0.0F) {
+      // The rules of Propose and ProposeSampled: a request drafts the same
+      // alone and in a batch.
+      const bool random = requests[i].temperature > 0.0F;
+      const bool strict = random && self->inner_ != nullptr;
+      if (!strict || self->sampled_) {
         if (auto copied =
                 self->TryCopy(requests[i].tokens, requests[i].position,
-                              requests[i].max_tokens)) {
-          out[i] = std::move(*copied);
+                              requests[i].max_tokens, strict)) {
+          out[i] = random ? OneHot(std::move(*copied)) : std::move(*copied);
           continue;
         }
       }
       if (self->inner_ == nullptr) {
         out[i].start_pos = requests[i].position;
+        if (random)
+          out[i] = OneHot(std::move(out[i]));
         continue;
       }
       DraftProposalRequest request = requests[i];
@@ -169,23 +178,29 @@ public:
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state) override {
-    (void)temperature;
-    (void)rng_state;
-    if (inner_ == nullptr) {
-      // No inner drafter: the copy proposal is already a deterministic
-      // sample, so report it as a one-hot draft (q = 1 for the copied
-      // token). The verifier's accept/residual rule is then exactly
-      // lossless sampling. No RNG is consumed: the proposal is fixed.
-      DraftProposal proposal = Propose(prompt_tokens, current_pos, max_tokens);
-      proposal.candidate_ids = proposal.tokens;
-      proposal.candidate_probabilities.assign(proposal.tokens.size(), 1.0F);
-      proposal.candidates_per_token = 1;
-      return proposal;
-    }
+    if (inner_ == nullptr)
+      return OneHot(Propose(prompt_tokens, current_pos, max_tokens));
     copying_ = false;
+    if (sampled_) {
+      if (auto copied = TryCopy(prompt_tokens, current_pos, max_tokens, true))
+        return OneHot(std::move(*copied));
+    }
     return inner_->ProposeSampled(prompt_tokens, current_pos,
                                   std::min(max_tokens, neural_limit_),
                                   temperature, rng_state);
+  }
+
+  /// Only the copy of this step, or nothing when it has no source: for a
+  /// decode loop that runs its draft model itself. A request that samples
+  /// (`random`) copies by the rules it has beside a draft model. Close every
+  /// copy with AcceptFeedback().
+  [[nodiscard]] std::optional<DraftProposal> Copy(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t current_pos, std::uint32_t max_tokens, bool random) {
+    copying_ = false;
+    if (random && !sampled_)
+      return std::nullopt;
+    return TryCopy(prompt_tokens, current_pos, max_tokens, random);
   }
 
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override {
@@ -193,6 +208,9 @@ public:
   }
   [[nodiscard]] bool RequiresTargetHiddenStates() const noexcept override {
     return inner_ != nullptr && inner_->RequiresTargetHiddenStates();
+  }
+  [[nodiscard]] bool CanStartInsidePrompt() const noexcept override {
+    return inner_ == nullptr || inner_->CanStartInsidePrompt();
   }
   [[nodiscard]] std::uint32_t TargetHistoryCapacity() const noexcept override {
     return inner_ != nullptr ? inner_->TargetHistoryCapacity() : 0U;
@@ -252,12 +270,16 @@ public:
   void AcceptFeedback(std::span<const tokenization::TokenId> accepted,
                       tokenization::TokenId correction_token) override {
     if (!copying_) {
+      copy_stood_ = 0;  // the copy did not go on, the next one starts small
+      record_.End();
       if (inner_ != nullptr)
         inner_->AcceptFeedback(accepted, correction_token);
       return;
     }
     copying_ = false;
     accepted_total_ += accepted.size();
+    copy_stood_ = accepted.size() == copy_count_ ? copy_count_ : 0U;
+    record_.Add(copy_count_, accepted.size());
     // (wide targets only): learn the accepted count of each copy verify.
     if (WidePolicy()) {
       verified_once_ = true;
@@ -294,7 +316,8 @@ public:
                                       .prompt_hidden_states = copy_hidden_,
                                       .hidden_size = hidden_width_,
                                       .first_token = correction_token,
-                                      .hidden_device = hidden_device},
+                                      .hidden_device = hidden_device,
+                                      .verified_rows = true},
                                      copy_position_)) {
       throw std::runtime_error(
           "draft failed to append committed target tokens after a copied "
@@ -333,25 +356,16 @@ public:
     if (inner_ != nullptr)
       inner_->RestorePersistentSnapshot(payload);
   }
+  // A request that reads its whole prompt resets the drafter, one that goes on
+  // from cached state begins on it: neither inherits how the copies of the
+  // reply before it held.
   void Reset() noexcept override {
-    lookup_.Clear();
-    copying_ = false;
-    copy_hidden_device_ = nullptr;
-    copy_hidden_rows_ = 0;
+    ClearRequest();
     if (inner_ != nullptr)
       inner_->Reset();
   }
   void BeginRequest() noexcept override {
-    lookup_.Clear();
-    copying_ = false;
-    copy_hidden_device_ = nullptr;
-    copy_hidden_rows_ = 0;
-    // Per-request state.
-    misses_ = 0;
-    last_accepted_ = 0;
-    verified_once_ = false;
-    backing_off_ = false;
-    backoff_end_ = 0;
+    ClearRequest();
     if (inner_ != nullptr)
       inner_->BeginRequest();
   }
@@ -365,21 +379,91 @@ public:
   }
 
 private:
+  void ClearRequest() noexcept {
+    lookup_.Clear();
+    copying_ = false;
+    copy_hidden_device_ = nullptr;
+    copy_hidden_rows_ = 0;
+    misses_ = 0;
+    last_accepted_ = 0;
+    verified_once_ = false;
+    backing_off_ = false;
+    backoff_end_ = 0;
+    copy_stood_ = 0;
+    record_.Reset();
+  }
+
+  /// Whether more than eight rows cost this target a step up, and all widths
+  /// above about the same: its rows beyond eight take another kernel. A check
+  /// of 8, 9 and 16 rows takes 88, 124 and 135 ms on Muse Glimmer after 4,000
+  /// tokens.
+  [[nodiscard]] bool SteppedRows() const noexcept {
+    return wide_cap_ == kMaxDepth || wide_check_.cost > 0;
+  }
+
+  /// Tokens to copy from a match that goes on (or not) with the last copy,
+  /// before the source and the budget limit them.
+  [[nodiscard]] std::size_t CopyTokens(bool goes_on,
+                                       bool sampled) const noexcept {
+    using models::qwen38_flash_next::PromptLookup;
+    if (SteppedRows()) {
+      // Seven tokens cost little more than three here, also for a new match.
+      // A copy that stood in full earns fifteen, a rejected token starts over.
+      // Where every row costs time, three show whether a new match holds.
+      const auto few = static_cast<std::uint32_t>(
+          std::min<std::size_t>(depth_, PromptLookup::kFreshCopyTokens));
+      const std::uint32_t first = std::min(depth_, kDefaultDepth);
+      if (!goes_on)
+        return sampled || wide_check_.rows_cost ? few : first;
+      return alone_ && copy_stood_ >= (wide_check_.rows_cost ? few : first)
+                 ? depth_
+                 : first;
+    }
+    // A copy earns its width: a wrong fresh match wastes only a few rows.
+    // (wide targets only): after the first verify, the width is earned
+    // from the last verify (8 + 2 per accepted token, capped at depth_).
+    const std::uint32_t earned =
+        !WidePolicy() || !verified_once_
+            ? depth_
+            : std::min(depth_,
+                       static_cast<std::uint32_t>(8 + 2 * last_accepted_));
+    return goes_on
+               ? earned
+               : std::min<std::size_t>(earned, PromptLookup::kFreshCopyTokens);
+  }
+
+  /// A copy is fixed before any draw, so it is a draft with probability one:
+  /// the verifier's accept and residual rule then samples the target exactly.
+  /// No random number is consumed here.
+  [[nodiscard]] static DraftProposal OneHot(DraftProposal proposal) {
+    proposal.candidate_ids = proposal.tokens;
+    proposal.candidate_probabilities.assign(proposal.tokens.size(), 1.0F);
+    proposal.candidates_per_token = 1;
+    return proposal;
+  }
+
   /// Copies the continuation of the best prompt match, or nothing when this
-  /// step has no source. With periodic_ the copy wraps into its own proposal
-  /// so a one- or two-token repetition still fills every row.
+  /// step has no source. A copy near the end of the text has fewer source
+  /// tokens than rows; when the text already shows its last tokens as two full
+  /// periods of a pattern, the copy goes on with that pattern
+  /// (SUPERROC_LOOKUP_PERIODIC=0 stops it at the end). A request that
+  /// samples beside a draft model copies from its prompt only and after a
+  /// longer match: common syntax says little about what follows at temperature,
+  /// and a wrong copy displaces a useful draft.
   std::optional<DraftProposal> TryCopy(
       std::span<const tokenization::TokenId> prompt_tokens,
-      std::uint32_t current_pos, std::uint32_t max_tokens) {
+      std::uint32_t current_pos, std::uint32_t max_tokens,
+      bool sampled = false) {
+    using models::qwen38_flash_next::PromptLookup;
     if (!lookup_.Step(current_pos))
       return std::nullopt;
     const std::span<const std::int32_t> committed(
         reinterpret_cast<const std::int32_t*>(prompt_tokens.data()),
         prompt_tokens.size());
-    lookup_.Extend(committed);
+    lookup_.Extend(committed, sampled);
     // Back-off (wide targets only): after 2 consecutive copy verifies
-    // with accepted < 2, propose nothing for 16 positions, then resume.
-    // The index above stays fresh; only the proposal is skipped.
+    // with accepted < 2, copy nothing for 16 positions, then resume.
+    // The index above stays fresh, and an inner drafter answers meanwhile.
     if (WidePolicy()) {
       if (backing_off_) {
         if (current_pos < backoff_end_)
@@ -392,34 +476,36 @@ private:
         return std::nullopt;
       }
     }
-    const auto match = lookup_.Find(committed, {}, min_match_);
-    if (match.length == 0 || match.start >= prompt_tokens.size())
+    const auto match = lookup_.Find(
+        committed, {},
+        sampled ? std::max(min_match_, PromptLookup::kSampledMinMatch)
+                : min_match_);
+    if (match.length == 0)
       return std::nullopt;
-    // A copy earns its width: a wrong fresh match wastes only a few rows.
-    // (wide targets only): after the first verify, the width is earned
-    // from the last verify (8 + 2 per accepted token, capped at depth_).
-    const std::uint32_t earned =
-        !WidePolicy() || !verified_once_
-            ? depth_
-            : std::min(depth_,
-                       static_cast<std::uint32_t>(8 + 2 * last_accepted_));
-    const std::size_t width =
-        lookup_.Continues(match.start)
-            ? earned
-            : std::min<std::size_t>(
-                  earned,
-                  models::qwen38_flash_next::PromptLookup::kFreshCopyTokens);
-    const std::size_t want = std::min<std::size_t>(width, max_tokens);
-    const std::size_t count =
-        periodic_ ? want : std::min(want, prompt_tokens.size() - match.start);
+    const bool numbered =
+        match.start >= models::qwen38_flash_next::PromptLookup::kNumberedBase;
+    const std::size_t want = std::min<std::size_t>(
+        CopyTokens(lookup_.Continues(match.start), sampled), max_tokens);
+    const bool repeats = periodic_ && !numbered && !sampled &&
+                         match.start < committed.size() &&
+                         2 * (committed.size() - match.start) <= match.length;
+    std::size_t count = repeats ? want : lookup_.Available(match.start, want);
+    // Nine to eleven rows cost more per token than eight. They pay only where
+    // they end the reply.
+    if (SteppedRows() && count > kDefaultDepth && count < 11 &&
+        count < max_tokens)
+      count = kDefaultDepth;
+    if (count > kDefaultDepth)
+      count = record_.Width(wide_check_, count, kDefaultDepth);
     if (count == 0)
       return std::nullopt;
     DraftProposal proposal;
     proposal.start_pos = current_pos;
     for (std::size_t s = match.start; proposal.tokens.size() < count; ++s)
       proposal.tokens.push_back(
-          s < prompt_tokens.size() ? prompt_tokens[s]
-                                   : proposal.tokens[s - prompt_tokens.size()]);
+          numbered || s < prompt_tokens.size()
+              ? static_cast<tokenization::TokenId>(lookup_.Token(committed, s))
+              : proposal.tokens[s - prompt_tokens.size()]);
     copying_ = true;
     copy_start_ = match.start;
     copy_position_ = current_pos;
@@ -460,8 +546,9 @@ private:
   std::size_t min_match_{models::qwen38_flash_next::PromptLookup::kMinMatch};
   std::uint32_t neural_limit_{kDefaultDepth};
   bool copying_{false};
-  bool batch_{false};
-  bool periodic_{false};
+  bool batch_{true};     // SUPERROC_LOOKUP_BATCH=0: one request after another
+  bool periodic_{true};  // SUPERROC_LOOKUP_PERIODIC=0: stop at the text's end
+  bool sampled_{true};   // sampled requests copy beside an inner drafter
   bool trace_{false};
   std::size_t copy_start_{0};
   std::uint32_t copy_position_{0};
@@ -472,6 +559,10 @@ private:
   std::size_t copy_hidden_rows_{0};
   std::size_t hidden_width_{0};
   std::uint64_t rounds_{0}, proposed_total_{0}, accepted_total_{0};
+  std::uint32_t copy_stood_{0};  // tokens of the last copy if it stood in full
+  bool alone_{true};             // no other request shares this step's pass
+  WideCheck wide_check_;         // what more than eight rows cost the target
+  CopyRecord record_;            // how the copies of this request have held
   // Per-request learning (only read when WidePolicy()).
   std::size_t misses_{0};
   std::size_t last_accepted_{0};
@@ -479,6 +570,28 @@ private:
   bool backing_off_{false};
   std::uint32_t backoff_end_{0};
 };
+
+/// The files a prompt shows with line numbers, read and written with
+/// `tokenizer`, which must outlive the source. Null when
+/// SUPERROC_LOOKUP_NUMBERED=0 turns such copies off.
+template<class Tokenizer>
+[[nodiscard]] std::unique_ptr<NumberedSource> MakeNumberedSource(
+    const Tokenizer& tokenizer) {
+  if (!CopiesNumberedFiles())
+    return nullptr;
+  return std::make_unique<NumberedSource>(
+      [&tokenizer](std::span<const std::int32_t> tokens) {
+        return tokenizer.Decode(
+            {reinterpret_cast<const tokenization::TokenId*>(tokens.data()),
+             tokens.size()});
+      },
+      [&tokenizer](std::string_view text) {
+        // A control token spelled in a file is plain text there.
+        const auto ids =
+            tokenizer.Encode(text, {.parse_special_tokens = false});
+        return std::vector<std::int32_t>(ids.begin(), ids.end());
+      });
+}
 
 }  // namespace superroc::speculative
 

@@ -1,0 +1,58 @@
+{
+  "schema": "superroc-family/1",
+  "name": "ornith-1.5-35b",
+  "arch": "qwen35moe",
+  "match": {
+    "arch": "qwen35moe",
+    "hparams": {
+      "block_count": 41,
+      "embedding_length": 2048,
+      "expert_count": 256,
+      "expert_used_count": 8,
+      "head_count": 16,
+      "vocab_size": 248320
+    }
+  },
+  "types": "ornith-1.5-35b.types.tsv",
+  "reference": {
+    "repo": "kingjones777/Ornith-1.5-35B-A3B-ROCmFP4-STRIX-LEAN-GGUF",
+    "rev": "49c5171968e182d818ed24ea1ff1dac663b2371b",
+    "file": "Ornith-1.5-35B-A3B-Q4_0_ROCMFP4_LEAN-v1.gguf",
+    "sha256": "316d62f0aff0855d6d3c1be515c15eb7232ee3d1b89d34c25e14377aac76648a",
+    "tensors": 753,
+    "size": 20747142944
+  },
+  "source": {
+    "repo": "ornith-ai/Ornith-1.5-35B-A3B-GGUF",
+    "file_type": "BF16",
+    "file": null
+  },
+  "imatrix": {
+    "policy": "none",
+    "repo": null,
+    "rev": null,
+    "file": null,
+    "sha256": null
+  },
+  "mtp": {
+    "policy": "none"
+  },
+  "drafter": {
+    "ship": false
+  },
+  "mmproj": {
+    "ship": true,
+    "repo": "kingjones777/Ornith-1.5-35B-A3B-ROCmFP4-STRIX-LEAN-GGUF",
+    "file": "mmproj-Ornith-1.5-35B-BF16.gguf",
+    "rev": "49c5171968e182d818ed24ea1ff1dac663b2371b",
+    "sha256": "d9ce31026d1cb1f3f8d5152e2e2a014d9d2b302b6c93a7dc07bb0a0487f52837",
+    "size": 902822016
+  },
+  "file_pattern": "{title}-Q4_0_ROCMFP4_LEAN-v1.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "skeleton from family-from"
+}

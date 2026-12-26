@@ -13,9 +13,12 @@
 #include "src/models/lfm2/hip/lfm2_decode.hpp"
 #include "src/models/llama/hip/llama_decode.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/models/qwen/hip/detail/cpu_prefix.hpp"
 #include "src/models/qwen/hip/detail/kv_q8_store.hpp"
+#include "src/models/qwen/hip/detail/recurrent_log.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops.hpp"
+#include "src/models/qwen/hip/ops/step_fuse.hpp"
 #include "src/models/qwen/modules/modules.hpp"
 #include "src/models/qwen/moe/qwen_moe_ffn.hpp"    // KAT:
 #include "src/models/qwen/moe/qwen_moe_route.hpp"  // KAT:
@@ -47,7 +50,8 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                        bool compute_logits,
                        QwenRecurrentStateIo recurrent_state,
                        models::qwen::vision::DeviceInput* image_input,
-                       const float* inkling_step_row) {
+                       const float* inkling_step_row, CpuPrefix* cpu_prefix,
+                       const RecurrentLogPass* logged) {
   // GLIMMER: sandwich norms, separate gate, NORM RoPE, SWA. Not graph-safe.
   if (weights.config.attention_only) {
     ExecuteGlimmerDecodeStep(arena, weights, token_id, pos, compute_logits,
@@ -114,14 +118,21 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                         arena.stream);
 
   // 2. Layer stack
-  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+  const unsigned start =
+      cpu_prefix ? cpu_prefix->Run(weights, pos, 1,
+                                   decode_scratch.hidden.data(), arena.stream)
+                 : 0;
+  // The launch that closes a layer also norms and quantises the next layer's
+  // input.
+  bool normed_ready = false;
+  for (std::uint32_t l = start; l < config.num_layers; ++l) {
     const auto& layer = weights.layers[l];
     const auto route_plan = ResolveQwenLayerRoute(
         policy, QwenExecutionMode::kDecode, layer.is_full_attention);
     const superroc::models::qwen::HipModuleContext module_ctx(
         static_cast<void*>(arena.stream), l, pos);
 
-    {
+    if (!normed_ready) {
       // Pre-RMSNorm, routed through the norm module (HIP backend). Same
       // kernel, same args, same arena slices (d_hidden in, d_normed out);
       // behavior identical to the former inline `LaunchRMSNorm` call.
@@ -143,7 +154,7 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
           layer.attn_k.type, layer.attn_v.data, layer.attn_v.type,
           decode_scratch.normed.data(), ssm_scratch.qkv.data(),
           attention_scratch.k.data(), attention_scratch.v.data(),
-          q_projection_size, kv_size, hidden_size, arena.stream);
+          q_projection_size, kv_size, hidden_size, arena.stream, normed_ready);
       // De-interleave Q and Gate from attn_q projection
       LaunchUnpackQG(ssm_scratch.qkv.data(), attention_scratch.q.data(),
                      ssm_scratch.gate.data(), config.num_attention_heads,
@@ -287,7 +298,7 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
           decode_scratch.normed.data(), ssm_scratch.qkv.data(),
           ssm_scratch.gate.data(), ssm_scratch.alpha.data(),
           ssm_scratch.beta.data(), hidden_size, ssm_qkv_size, ssm_inner_size,
-          time_step_rank, arena.stream);
+          time_step_rank, arena.stream, normed_ready);
       arena.SnapVerifyStage("qkv", l, ssm_scratch.qkv.data(),
                             ssm_scratch.qkv.size(), 1);
       arena.SnapVerifyStage("gate", l, ssm_scratch.gate.data(),
@@ -296,18 +307,30 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                             ssm_scratch.alpha.size(), 1);
       arena.SnapVerifyStage("beta", l, ssm_scratch.beta.data(),
                             ssm_scratch.beta.size(), 1);
-      LaunchSSMConvRecurrence(
-          ssm_scratch.qkv.data(),
-          static_cast<const float*>(layer.ssm_conv1d.data), recurrent_state,
-          ssm_scratch.conv_out.data(), ssm_scratch.alpha.data(),
-          ssm_scratch.beta.data(), static_cast<const float*>(layer.ssm_a.data),
-          static_cast<const float*>(layer.ssm_dt.data),
-          static_cast<const float*>(layer.ssm_norm.data),
-          ssm_scratch.gate.data(), ssm_scratch.out.data(),
-          config.SsmLayerIndex(l), ssm_qkv_size, config.ssm_group_count,
-          config.ssm_time_step_rank, config.ssm_state_size,
-          config.SsmValueSize(), arena.stream, arena.GetSsmReplayCapture(),
-          arena.GetRecurrentStateStorage());
+      if (logged != nullptr) {
+        detail::LaunchLoggedRecurrence(arena, *logged, config, layer, l,
+                                       {.qkv = ssm_scratch.qkv.data(),
+                                        .alpha = ssm_scratch.alpha.data(),
+                                        .beta = ssm_scratch.beta.data(),
+                                        .gate = ssm_scratch.gate.data(),
+                                        .out = ssm_scratch.out.data(),
+                                        .rows = 1},
+                                       arena.stream);
+      } else {
+        LaunchSSMConvRecurrence(
+            ssm_scratch.qkv.data(),
+            static_cast<const float*>(layer.ssm_conv1d.data), recurrent_state,
+            ssm_scratch.conv_out.data(), ssm_scratch.alpha.data(),
+            ssm_scratch.beta.data(),
+            static_cast<const float*>(layer.ssm_a.data),
+            static_cast<const float*>(layer.ssm_dt.data),
+            static_cast<const float*>(layer.ssm_norm.data),
+            ssm_scratch.gate.data(), ssm_scratch.out.data(),
+            config.SsmLayerIndex(l), ssm_qkv_size, config.ssm_group_count,
+            config.ssm_time_step_rank, config.ssm_state_size,
+            config.SsmValueSize(), arena.stream, arena.GetSsmReplayCapture(),
+            arena.GetRecurrentStateStorage());
+      }
 
       arena.SnapVerifyStage("conv_out", l, ssm_scratch.conv_out.data(),
                             ssm_scratch.conv_out.size(), 1);
@@ -320,11 +343,27 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                             attention_scratch.output.size(), 1);
     }
 
+    // hidden += add, then the norm that the next product reads.
+    const auto close = [&](const float* add, const void* weight, int slot) {
+      return LaunchResidualNorm({.hidden = decode_scratch.hidden.data(),
+                                 .sum = decode_scratch.hidden.data(),
+                                 .add = add,
+                                 .add_weight = nullptr,
+                                 .weight = static_cast<const float*>(weight),
+                                 .out = decode_scratch.normed.data(),
+                                 .dim = hidden_size,
+                                 .add_eps = 0.0F,
+                                 .eps = 1e-6F,
+                                 .slot = slot},
+                                arena.stream);
+    };
+    const bool ffn_ready =
+        close(attention_scratch.output.data(), layer.ffn_norm.data,
+              layer.is_moe ? -1 : SUPERROC_FP4_Q8_SLOT_FFN_X);
     {
-      superroc::models::qwen::ResidualAdd(module_ctx, decode_scratch.hidden,
-                                          attention_scratch.output);
-
-      {
+      if (!ffn_ready) {
+        superroc::models::qwen::ResidualAdd(module_ctx, decode_scratch.hidden,
+                                            attention_scratch.output);
         // FFN Pre-RMSNorm
         LaunchRMSNorm(decode_scratch.hidden.data(),
                       static_cast<const float*>(layer.ffn_norm.data),
@@ -422,7 +461,14 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
           throw std::runtime_error("qwen35moe decode combine failed");
         }
       }
-    } else {
+    } else if (!LaunchSwiGluFfn({layer.ffn_gate.data, layer.ffn_gate.type,
+                                 nullptr, config.intermediate_size},
+                                {layer.ffn_up.data, layer.ffn_up.type, nullptr,
+                                 config.intermediate_size},
+                                {layer.ffn_down.data, layer.ffn_down.type,
+                                 ffn_scratch.out.data(), hidden_size},
+                                decode_scratch.normed.data(), hidden_size,
+                                arena.stream, ffn_ready)) {
       const auto ffn_view = superroc::models::qwen::MakeFfnView(layer, config);
       superroc::models::qwen::FfnForward(
           module_ctx, ffn_view, decode_scratch.normed, ffn_scratch.activation,
@@ -432,8 +478,15 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                           ffn_scratch.out.size(), 1);
 
     // Residual Add
-    superroc::models::qwen::ResidualAdd(module_ctx, decode_scratch.hidden,
-                                        ffn_scratch.out);
+    const bool last_layer = l + 1 == config.num_layers;
+    normed_ready = close(ffn_scratch.out.data(),
+                         last_layer ? weights.output_norm.data
+                                    : weights.layers[l + 1].attn_norm.data,
+                         last_layer ? -1 : SUPERROC_FP4_Q8_SLOT_ATTN_NORM);
+    if (!normed_ready) {
+      superroc::models::qwen::ResidualAdd(module_ctx, decode_scratch.hidden,
+                                          ffn_scratch.out);
+    }
     arena.SnapVerifyStage("hidden", l, decode_scratch.hidden.data(),
                           decode_scratch.hidden.size(), 1);
 
@@ -468,13 +521,17 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
 
   if (compute_logits) {
     // 3. Final Output Norm
-    LaunchRMSNorm(decode_scratch.hidden.data(),
-                  static_cast<const float*>(weights.output_norm.data),
-                  decode_scratch.normed.data(), hidden_size, 1e-6F,
-                  arena.stream);
+    if (!normed_ready) {
+      LaunchRMSNorm(decode_scratch.hidden.data(),
+                    static_cast<const float*>(weights.output_norm.data),
+                    decode_scratch.normed.data(), hidden_size, 1e-6F,
+                    arena.stream);
+    }
     arena.SnapVerifyStage("final_norm", detail::kVerifyDebugNoLayer,
                           decode_scratch.normed.data(),
                           decode_scratch.normed.size(), 1);
+    if (arena.defer_output_head)
+      return;
 
     // 4. LM Head Logits GEMV on final token
     LaunchGEMV(weights.output.data, weights.output.type,

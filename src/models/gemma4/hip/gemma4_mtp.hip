@@ -15,6 +15,13 @@
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 
+namespace superroc::hip {
+/// Defined in src/models/qwen/hip/kernels/mtp_batch.hip.
+void LaunchMtpTop1Probability(const float* logits, std::size_t rows,
+                              const std::uint32_t* token, float* probability,
+                              hipStream_t stream);
+}  // namespace superroc::hip
+
 namespace superroc::models::gemma4::gpu {
 namespace {
 
@@ -161,6 +168,23 @@ Gemma4Status Gemma4MtpQNormRope(float* q, const float* q_norm,
                                          : Gemma4Status::kLaunchFailed;
 }
 
+namespace {
+
+/// dst row i = src row ids[i], rows of `words` 32-bit words.
+__global__ void MtpGatherRowsKernel(const std::uint32_t* __restrict__ src,
+                                    const std::int32_t* __restrict__ ids,
+                                    std::uint32_t n, std::uint32_t words,
+                                    std::uint32_t* __restrict__ dst) {
+  const std::size_t at =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t row = at / words;
+  if (row < n) {
+    dst[at] = src[static_cast<std::size_t>(ids[row]) * words + at % words];
+  }
+}
+
+}  // namespace
+
 Gemma4Status Gemma4MtpMapIds(const std::uint32_t* index,
                              const std::int32_t* map, std::uint32_t map_size,
                              std::uint32_t n, std::uint32_t* out,
@@ -183,14 +207,23 @@ struct MtpGpu::Impl {
   DevMat head, pre, post;
   float* output_norm{nullptr};
   float* rope_freqs{nullptr};
+  std::uint32_t rot_pairs{0};  // of rope_freqs
   std::vector<DevBlock> blocks;
   // Shortlist (empty: the full head). sl_member[id] is 1 when that
   // vocabulary row is in the active list (the miss test). draft_mode
   // chooses which head a step scores; the list itself stays put.
   DevMat head_sl;
   std::int32_t* sl_map{nullptr};
-  std::uint32_t sl_size{0};
+  std::uint32_t sl_size{0};  // sl_base rows as set, then rows of the text
+  std::uint32_t sl_base{0};
   std::vector<std::uint8_t> sl_member;
+  std::vector<std::int32_t> sl_added;    // rows sl_base .. sl_size - 1
+  std::vector<std::int32_t> sl_waiting;  // join them at the next step
+  std::size_t sl_room{0};                // rows head_sl has room for as set
+  std::vector<std::uint32_t> sl_host;  // host copy of sl_map[0 .. sl_size)
+  float* draw_host{nullptr};  // hipHostMalloc score-row buffer for draws
+  std::size_t draw_host_rows{0};
+  std::int32_t draw_token{0};  // staging for the drawn token host->device copy
   DraftModeState draft_mode{};
   bool draft_fallback{true};
 
@@ -202,6 +235,7 @@ struct MtpGpu::Impl {
       *logits{}, *h[2]{};
   std::uint32_t* index{nullptr};
   std::uint32_t* toks{nullptr};  ///< [kMaxDepth + 1]
+  float* probs{nullptr};         ///< [kMaxDepth], right behind toks
   void* attn_scratch{nullptr};
   std::size_t attn_scratch_bytes{0};
   std::uint32_t max_context{0};
@@ -240,6 +274,9 @@ struct MtpGpu::Impl {
     }
     if (ev_end != nullptr) {
       (void)hipEventDestroy(ev_end);
+    }
+    if (draw_host != nullptr) {
+      (void)hipHostFree(draw_host);
     }
     for (void* p : allocations) {
       (void)hipFree(p);
@@ -286,6 +323,59 @@ struct MtpGpu::Impl {
       *e = what;
     }
     return false;
+  }
+
+  /// The waiting tokens' rows join the list. No step is running here: Draft()
+  /// ends with its stream idle.
+  bool AddWaitingRows(hipStream_t st, std::string* e) {
+    if (sl_waiting.empty()) {
+      return true;
+    }
+    if (sl_added.size() + sl_waiting.size() > kDraftContextRows) {
+      const auto forget = [&](std::span<const std::int32_t> ids) {
+        for (const std::int32_t id : ids) {
+          sl_member[static_cast<std::size_t>(id)] = 0;
+        }
+      };
+      forget(sl_added);
+      sl_added.clear();
+      sl_size = sl_base;
+      sl_host.resize(sl_base);
+      if (sl_waiting.size() > kDraftContextRows) {
+        const std::size_t old = sl_waiting.size() - kDraftContextRows;
+        forget(std::span<const std::int32_t>(sl_waiting).first(old));
+        sl_waiting.erase(sl_waiting.begin(),
+                         sl_waiting.begin() + static_cast<std::ptrdiff_t>(old));
+      }
+    }
+    const auto count = static_cast<std::uint32_t>(sl_waiting.size());
+    const auto words =
+        static_cast<std::uint32_t>(w.token_embd.RowBytes() / sizeof(float));
+    std::int32_t* ids = sl_map + sl_size;
+    if (hipMemcpyWithStream(ids, sl_waiting.data(),
+                            count * sizeof(std::int32_t), hipMemcpyHostToDevice,
+                            st) != hipSuccess) {
+      return Fail(e, "shortlist rows");
+    }
+    const std::uint64_t items = static_cast<std::uint64_t>(count) * words;
+    hipLaunchKernelGGL(
+        MtpGatherRowsKernel, dim3(static_cast<unsigned>((items + 255) / 256)),
+        dim3(256), 0, st, static_cast<const std::uint32_t*>(head.p), ids, count,
+        words,
+        reinterpret_cast<std::uint32_t*>(
+            static_cast<std::uint8_t*>(head_sl.p) +
+            static_cast<std::size_t>(sl_size) * w.token_embd.RowBytes()));
+    if (hipGetLastError() != hipSuccess) {
+      return Fail(e, "shortlist rows");
+    }
+    sl_added.insert(sl_added.end(), sl_waiting.begin(), sl_waiting.end());
+    for (const std::int32_t id : sl_waiting) {
+      sl_host.push_back(static_cast<std::uint32_t>(id));
+    }
+    sl_waiting.clear();
+    sl_size += count;
+    head_sl.rows = sl_size;
+    return true;
   }
 
   /// Keeps `n` floats of a stage row when the trace is on.
@@ -355,6 +445,7 @@ struct MtpGpu::Impl {
         rope.base = c.rope_freq_base;
         rope.factors = rope_freqs;
         rope.head_dim = d;
+        rope.rot_pairs = rot_pairs;
         s = Gemma4AttnFullDecode(q, t.full, t.full_k_norm, rope, pos - 1,
                                  c.num_heads, att, attn_scratch,
                                  attn_scratch_bytes, st);
@@ -435,6 +526,9 @@ std::unique_ptr<MtpGpu> MtpGpu::Load(const std::string& path,
             m.Upload(m.w.post_projection, &m.post);
   m.output_norm = m.UploadVec(m.w.output_norm);
   m.rope_freqs = m.UploadVec(m.w.rope_freqs);
+  m.rot_pairs = Gemma4RotatingPairs(
+      {static_cast<const float*>(m.w.rope_freqs.tensor.data),
+       static_cast<std::size_t>(m.w.rope_freqs.tensor.cols)});
   ok = ok && m.output_norm != nullptr && m.rope_freqs != nullptr;
   for (std::uint32_t b = 0; ok && b < c.block_count; ++b) {
     const MtpLayerWeights& s = m.w.layers[b];
@@ -471,7 +565,10 @@ std::unique_ptr<MtpGpu> MtpGpu::Load(const std::string& path,
   m.h[1] = m.AllocF(TH);
   m.index = static_cast<std::uint32_t*>(m.Alloc(sizeof(std::uint32_t)));
   m.toks = static_cast<std::uint32_t*>(
-      m.Alloc((Impl::kMaxDepth + 1) * sizeof(std::uint32_t)));
+      m.Alloc((2 * Impl::kMaxDepth + 1) * sizeof(std::uint32_t)));
+  if (m.toks != nullptr) {
+    m.probs = reinterpret_cast<float*>(m.toks + Impl::kMaxDepth + 1);
+  }
   m.max_context = max_context;
   m.attn_scratch_bytes = Gemma4AttnDecodeScratchBytes(max_context, c.num_heads);
   m.attn_scratch = m.Alloc(m.attn_scratch_bytes);
@@ -576,7 +673,11 @@ bool MtpGpu::SetShortlist(const std::vector<std::int32_t>& ids,
     return m.Fail(error_msg, "shortlist: device synchronisation failed");
   }
   m.sl_size = 0;
+  m.sl_base = 0;
   m.sl_member.clear();
+  m.sl_added.clear();
+  m.sl_waiting.clear();
+  m.sl_host.clear();
   if (ids.empty()) {
     return true;
   }
@@ -600,10 +701,14 @@ bool MtpGpu::SetShortlist(const std::vector<std::int32_t>& ids,
                     static_cast<std::size_t>(ids[i]) * rb,
                 rb);
   }
-  if (m.head_sl.p == nullptr || m.head_sl.rows < ids.size()) {
-    m.head_sl.p = m.Alloc(rows.size());
-    m.sl_map =
-        static_cast<std::int32_t*>(m.Alloc(ids.size() * sizeof(std::int32_t)));
+  if (rb % sizeof(std::uint32_t) != 0) {
+    return m.Fail(error_msg, "shortlist row size");
+  }
+  if (m.head_sl.p == nullptr || m.sl_room < ids.size()) {
+    m.sl_room = ids.size();
+    m.head_sl.p = m.Alloc(rows.size() + kDraftContextRows * rb);
+    m.sl_map = static_cast<std::int32_t*>(m.Alloc(
+        (ids.size() + kDraftContextRows) * sizeof(std::int32_t)));
     if (m.head_sl.p == nullptr || m.sl_map == nullptr) {
       return m.Fail(error_msg, "shortlist allocation");
     }
@@ -619,6 +724,12 @@ bool MtpGpu::SetShortlist(const std::vector<std::int32_t>& ids,
   }
   m.sl_member = std::move(seen);
   m.sl_size = static_cast<std::uint32_t>(ids.size());
+  m.sl_base = m.sl_size;
+  m.sl_host.clear();
+  m.sl_host.reserve(ids.size());
+  for (const std::int32_t id : ids) {
+    m.sl_host.push_back(static_cast<std::uint32_t>(id));
+  }
   return true;
 }
 
@@ -633,6 +744,21 @@ void MtpGpu::ObserveEmitted(const std::int32_t* tokens, std::uint32_t n) {
         id < 0 || static_cast<std::uint64_t>(id) >= m.sl_member.size() ||
         m.sl_member[static_cast<std::size_t>(id)] == 0;
     DraftModePush(&m.draft_mode, miss);
+  }
+  NoteContext({tokens, n});
+}
+
+void MtpGpu::NoteContext(std::span<const std::int32_t> tokens) {
+  Impl& m = *impl_;
+  if (m.sl_base == 0) {
+    return;
+  }
+  for (const std::int32_t id : tokens) {
+    if (id >= 0 && static_cast<std::uint64_t>(id) < m.sl_member.size() &&
+        m.sl_member[static_cast<std::size_t>(id)] == 0) {
+      m.sl_member[static_cast<std::size_t>(id)] = 1;
+      m.sl_waiting.push_back(id);
+    }
   }
 }
 
@@ -675,12 +801,43 @@ bool MtpGpu::Step(const MtpTargetView& target, const std::uint32_t* d_token,
 bool MtpGpu::Draft(const MtpTargetView& target, std::int32_t token,
                    const float* h_in, std::uint32_t pos, std::uint32_t depth,
                    std::int32_t* out, hipStream_t stream,
-                   std::string* error_msg) {
+                   std::string* error_msg, float* probability, float stop_below,
+                   std::uint32_t* drafted, std::uint32_t looks,
+                   const std::function<std::int32_t(
+                       std::span<const float> scores,
+                       std::span<const std::uint32_t> map)>* draw) {
   Impl& m = *impl_;
   if (depth == 0 || depth > Impl::kMaxDepth || out == nullptr ||
       h_in == nullptr || token < 0 ||
       static_cast<std::uint32_t>(token) >= m.w.config.vocab_size) {
     return m.Fail(error_msg, "draft: bad depth, token or argument");
+  }
+  const bool drawing = draw != nullptr;
+  if (drawing && probability == nullptr) {
+    return m.Fail(error_msg, "draft: draw needs probability");
+  }
+  if (!drawing && (probability == nullptr || !(stop_below > 0.0F))) {
+    looks = 0;
+  }
+  if (!m.AddWaitingRows(stream, error_msg)) {
+    return false;
+  }
+  if (drawing) {
+    const std::size_t need = static_cast<std::size_t>(m.w.config.vocab_size);
+    if (m.draw_host == nullptr || m.draw_host_rows < need) {
+      if (m.draw_host != nullptr) {
+        (void)hipHostFree(m.draw_host);
+        m.draw_host = nullptr;
+        m.draw_host_rows = 0;
+      }
+      if (hipHostMalloc(&m.draw_host, need * sizeof(float)) != hipSuccess ||
+          m.draw_host == nullptr) {
+        m.draw_host = nullptr;
+        m.draw_host_rows = 0;
+        return m.Fail(error_msg, "draft draw buffer");
+      }
+      m.draw_host_rows = need;
+    }
   }
   const auto t0 = static_cast<std::uint32_t>(token);
   bool timed = m.ev_begin != nullptr && m.ev_end != nullptr &&
@@ -689,34 +846,98 @@ bool MtpGpu::Draft(const MtpTargetView& target, std::int32_t token,
       hipSuccess) {
     return m.Fail(error_msg, "draft token copy");
   }
+  // The tokens, and the probabilities behind them when they were asked for,
+  // in one copy.
+  std::uint32_t host[2 * Impl::kMaxDepth];
+  const std::size_t words =
+      probability != nullptr ? Impl::kMaxDepth + depth : depth;
   const float* hin = h_in;
-  for (std::uint32_t i = 0; i < depth; ++i) {
+  std::uint32_t steps = 0;
+  for (bool more = true; more;) {
+    const std::uint32_t i = steps;
     if (!m.StepImpl(target, m.toks + i, hin, pos, m.toks + i + 1, stream,
                     error_msg)) {
       return false;
     }
+    if (probability != nullptr) {
+      superroc::hip::LaunchMtpTop1Probability(
+          m.logits, LogitCount(), m.ScoreList() ? m.index : m.toks + i + 1,
+          m.probs + i, stream);
+    }
     hin = m.h[m.cur_h];
-  }
-  std::uint32_t host[Impl::kMaxDepth];
-  if (hipMemcpyAsync(host, m.toks + 1, depth * sizeof(std::uint32_t),
-                     hipMemcpyDeviceToHost, stream) != hipSuccess) {
-    return m.Fail(error_msg, "draft result copy");
-  }
-  if (timed && hipEventRecord(m.ev_end, stream) != hipSuccess) {
-    timed = false;
-  }
-  if (hipStreamSynchronize(stream) != hipSuccess) {
-    return m.Fail(error_msg, "draft result copy");
+    more = ++steps < depth;
+    if (!drawing && more && i >= looks) {
+      continue;
+    }
+    if (hipMemcpyAsync(host, m.toks + 1, words * sizeof(std::uint32_t),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess) {
+      return m.Fail(error_msg, "draft result copy");
+    }
+    std::size_t row_count = 0;
+    if (drawing) {
+      row_count = LogitCount();
+      if (hipMemcpyAsync(m.draw_host, m.logits,
+                         row_count * sizeof(float), hipMemcpyDeviceToHost,
+                         stream) != hipSuccess) {
+        return m.Fail(error_msg, "draft result copy");
+      }
+    }
+    if (timed && hipEventRecord(m.ev_end, stream) != hipSuccess) {
+      timed = false;
+    }
+    if (hipStreamSynchronize(stream) != hipSuccess) {
+      return m.Fail(error_msg, "draft result copy");
+    }
+    if (drawing) {
+      float p = 0.0F;
+      std::memcpy(&p, host + Impl::kMaxDepth + i, sizeof(p));
+      if (p < stop_below) {
+        // Ends in front of this token: neither drawn nor reported. The
+        // decision uses the row alone, before any draw, so nothing is biased.
+        steps = i;
+        more = false;
+        break;
+      }
+      std::span<const float> scores(m.draw_host, row_count);
+      std::span<const std::uint32_t> map_span;
+      if (m.ScoreList()) {
+        if (m.sl_host.size() < m.sl_size) {
+          return m.Fail(error_msg, "draft shortlist host copy");
+        }
+        map_span = std::span<const std::uint32_t>(m.sl_host.data(), m.sl_size);
+      }
+      const std::int32_t drawn = (*draw)(scores, map_span);
+      host[i] = static_cast<std::uint32_t>(drawn);
+      if (more) {
+        m.draw_token = drawn;
+        if (hipMemcpyAsync(m.toks + i + 1, &m.draw_token, sizeof(m.draw_token),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+          return m.Fail(error_msg, "draft token copy");
+        }
+      }
+      continue;
+    }
+    if (more) {
+      float p = 0.0F;
+      std::memcpy(&p, host + Impl::kMaxDepth + i, sizeof(p));
+      more = !(p < stop_below);
+    }
   }
   if (timed) {
     float ms = 0.0F;
     if (hipEventElapsedTime(&ms, m.ev_begin, m.ev_end) == hipSuccess) {
       m.step_ms += static_cast<double>(ms);
-      m.step_n += depth;
+      m.step_n += steps;
     }
   }
-  for (std::uint32_t i = 0; i < depth; ++i) {
+  for (std::uint32_t i = 0; i < steps; ++i) {
     out[i] = static_cast<std::int32_t>(host[i]);
+  }
+  if (probability != nullptr) {
+    std::memcpy(probability, host + Impl::kMaxDepth, steps * sizeof(float));
+  }
+  if (drafted != nullptr) {
+    *drafted = steps;
   }
   return true;
 }

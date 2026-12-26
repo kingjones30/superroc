@@ -139,6 +139,12 @@ public:
     return true;
   }
 
+  [[nodiscard]] bool CanStartInsidePrompt() const noexcept override {
+    return latched_ ? children_[request_child_]->CanStartInsidePrompt()
+                    : children_[0]->CanStartInsidePrompt() &&
+                          children_[1]->CanStartInsidePrompt();
+  }
+
   [[nodiscard]] std::uint32_t TargetHistoryCapacity() const noexcept override {
     // Unlatched: zero, no prompt chunk may be skipped, because the
     // final-hidden child needs a captured row for every token. Latched:
@@ -312,6 +318,10 @@ public:
   void SetTargetRowLimit(std::uint32_t rows) noexcept override {
     children_[0]->SetTargetRowLimit(rows);
     children_[1]->SetTargetRowLimit(rows);
+  }
+  void SetWideCheck(const WideCheck& check) noexcept override {
+    children_[0]->SetWideCheck(check);
+    children_[1]->SetWideCheck(check);
   }
   [[nodiscard]] bool ProposalBypassesAdaptiveLength() const noexcept override {
     return step_active_ && step_probe_;

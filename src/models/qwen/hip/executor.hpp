@@ -9,6 +9,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "src/core/model_config.hpp"
+#include "src/core/quant/stock_experts.hpp"
 #include "src/models/inkling2/hip/inkling2_decode.hpp"
 #include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/qwen/forward.hpp"
@@ -34,9 +36,11 @@
 
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/models/glimmer/vision/device_input.hpp"
+#include "src/models/qwen/hip/detail/two_stage_head.hpp"
 #include "src/models/qwen/hip/detail/verify_debug.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen/hip/ops/recurrent_rows.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
@@ -178,6 +182,7 @@ struct QwenGpuWeightRegion {
   // Reader-owned anonymous repack buffer registered in place (never munmapped
   // here; the reader that owns it outlives the regions).
   void* registered_in_place{nullptr};
+  bool owns_device_copy{false};
 };
 
 struct QwenGpuMemoryUsage {
@@ -208,7 +213,8 @@ public:
       std::vector<QwenGpuWeightRegion> weight_regions,
       std::shared_ptr<models::qwen::vision::Encoder> vision = {},
       std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer = {},
-      std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {});
+      std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {},
+      unsigned cpu_layers = 0);
   ~QwenGpuModel();
 
   QwenGpuModel(const QwenGpuModel&) = delete;
@@ -220,7 +226,8 @@ public:
       std::shared_ptr<const core::GgufReader> reader,
       std::string* error_msg = nullptr,
       std::shared_ptr<models::qwen::vision::Encoder> vision = {},
-      std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {});
+      std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {},
+      unsigned cpu_layers = 0);
 
   [[nodiscard]] const std::shared_ptr<models::qwen::vision::Encoder>&
   VisionEncoder() const noexcept {
@@ -258,6 +265,16 @@ public:
   [[nodiscard]] const core::ModelConfig& GetConfig() const noexcept {
     return weights_.config;
   }
+  [[nodiscard]] unsigned CpuLayers() const noexcept { return cpu_layers_; }
+  /// The model's two-stage output head, made at the first call (`beside`:
+  /// device bytes that must stay free), or null.
+  [[nodiscard]] detail::QwenTwoStageHead* TwoStageHead(
+      std::size_t beside, hipStream_t stream) const;
+  /// The same one if a session has made it, else null.
+  [[nodiscard]] const detail::QwenTwoStageHead* MadeTwoStageHead()
+      const noexcept {
+    return two_stage_.get();
+  }
   [[nodiscard]] std::size_t GetWeightRegionCount() const noexcept {
     return weight_regions_.size();
   }
@@ -268,11 +285,14 @@ private:
   // released.
   std::shared_ptr<const core::GgufReader> reader_;
   models::QwenModelWeights weights_;
+  unsigned cpu_layers_;
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
   std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer_;
   std::vector<QwenGpuWeightRegion> weight_regions_;
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
   std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision_;
+  mutable std::once_flag two_stage_once_;
+  mutable std::unique_ptr<detail::QwenTwoStageHead> two_stage_;
 };
 
 /// Attention rows [begin, end) of one snapshot at a pitch of `end - begin`
@@ -417,6 +437,9 @@ struct QwenDecodeScratch {
   /// Aliases the first element of QwenSsmScratch::alpha. It is legal only
   /// after all layer execution has completed, during the sampling/output epoch.
   std::span<std::uint32_t> sampled_token;
+  /// The half-precision input rows of a check with more than kQwenVerifyRows
+  /// rows, see VerifyHalfBytes.
+  std::span<std::uint16_t> verify_half;
 };
 
 struct QwenAttentionScratch {
@@ -453,6 +476,45 @@ struct QwenGpuScratchView {
   QwenFfnScratch ffn;
 };
 
+// The widest input of a check's products.
+[[nodiscard]] inline std::size_t VerifyHalfInputWidth(
+    const core::ModelConfig& config) noexcept {
+  return std::max<std::size_t>({config.hidden_size, config.intermediate_size,
+                                config.AttentionSize(), config.ssm_inner_size});
+}
+
+// The half-precision rows of a long check; none for a model whose checks do
+// not go past kQwenVerifyRows or take another pass.
+[[nodiscard]] inline std::size_t VerifyHalfBytes(
+    const core::ModelConfig& config) noexcept {
+  if (!DenseQwen(config) || VerificationRows(config) <= kQwenVerifyRows)
+    return 0;
+  return kQwenDenseVerifyRows * VerifyHalfInputWidth(config) *
+         sizeof(std::uint16_t);
+}
+
+// The weight formats with a half-precision product.
+[[nodiscard]] inline bool HalfVerifyTypeSupported(
+    core::GgmlType type) noexcept {
+  return type == core::GgmlType::kQ8_0 || detail::IsNativeWmmaQuant(type);
+}
+
+// Whether the large products of every layer have that form. The recurrence's
+// two small ones may stay in single precision.
+[[nodiscard]] inline bool HalfVerifyProductsSupported(
+    const models::QwenModelWeights& weights) noexcept {
+  for (const auto& layer : weights.layers) {
+    for (const auto* tensor :
+         {&layer.attn_q, &layer.attn_k, &layer.attn_v, &layer.attn_qkv,
+          &layer.attn_gate, &layer.attn_output, &layer.ssm_out, &layer.ffn_gate,
+          &layer.ffn_up, &layer.ffn_down}) {
+      if (!tensor->empty() && !HalfVerifyTypeSupported(tensor->type))
+        return false;
+    }
+  }
+  return true;
+}
+
 static_assert(std::is_trivially_copyable_v<QwenDecodeScratch>);
 static_assert(std::is_trivially_copyable_v<QwenAttentionScratch>);
 static_assert(std::is_trivially_copyable_v<QwenSsmScratch>);
@@ -472,6 +534,8 @@ class QwenGpuArena {
 public:
   // Five DFlash2 taps plus the final MTP layer when both stay current.
   static constexpr std::size_t kMaxTargetLayerTaps = 6;
+  /// Rows whose K-quant expert buffers a session holds at once.
+  static constexpr std::size_t kMoeSlotRows = 512;
 
   explicit QwenGpuArena(
       const core::ModelConfig& config, std::uint32_t max_context = 4096,
@@ -502,7 +566,33 @@ public:
   /// launch of the pass then writes `*_out`, so the pinned buffer survives
   /// until the next SaveState.
   [[nodiscard]] QwenRecurrentStateIo BeginRecurrentWrite();
-  /// Buffer indices of the most recent BeginRecurrentWrite, for graph keys.
+  /// Gives a state that can stay behind a log its logs. True when one is new: a
+  /// captured step has its absence in it.
+  [[nodiscard]] bool PrepareRecurrentLog();
+  /// A pass of `rows` rows at `position` whose recurrent state stays where it
+  /// is, see RecurrentRows. Only after CanLogRecurrence; other passes go
+  /// through BeginRecurrentWrite. Can queue work on `stream`.
+  [[nodiscard]] RecurrentLogPass BeginRecurrentLogPass(std::uint32_t position,
+                                                       std::uint32_t rows,
+                                                       hipStream_t stream);
+  [[nodiscard]] bool CanLogRecurrence(std::uint32_t rows) const noexcept {
+    return recurrent_log_.learned != nullptr && rows != 0 &&
+           rows <= kRecurrentPassRows;
+  }
+  /// After RestoreState: counts `rows` rows of the logged passes since
+  /// SaveState as kept. False when they are not in the log.
+  [[nodiscard]] bool KeepLoggedRows(std::uint32_t position, std::uint32_t rows);
+  /// Writes the recurrent state back with the rows that only the logs have.
+  /// Before anything that reads or writes it another way.
+  void SettleRecurrentState(hipStream_t stream);
+  /// A recurrent layer's states and logs, by its index among those.
+  [[nodiscard]] RecurrentRows LoggedLayer(std::size_t index) const noexcept;
+  /// Where the state stands, in GPU memory: what captured steps read.
+  [[nodiscard]] RecurrentPlace* RecurrentPlaceOnGpu() const noexcept {
+    return recurrent_log_.on_gpu.get();
+  }
+  /// Buffer indices of the most recent BeginRecurrentWrite or
+  /// BeginRecurrentLogPass, for graph keys.
   [[nodiscard]] std::uint64_t RecurrentIoIdentity() const noexcept;
   [[nodiscard]] bool BeginSsmReplayCapture();
   void DisableSsmReplayCapture();
@@ -542,6 +632,9 @@ public:
   float* d_ssm_kq_scales{nullptr};
   float* d_ssm_alpha_beta{nullptr};
   float* d_logits{nullptr};
+  /// The decode step leaves the head's input in `normed` and stops there:
+  /// the caller runs the head itself.
+  bool defer_output_head{false};
   void* d_attention_kv_f16{nullptr};
   // Q8_0-block KV planes, live only under kInt8. The int8
   // plane uses EXACTLY the f16 plane's element offsets (1 byte per element, K
@@ -577,6 +670,8 @@ public:
   float* d_split_k_attention{nullptr};
   hip_bfloat16* d_weights_bf16{nullptr};
   void* d_scratch_q8_act{nullptr};
+  // Half-precision rows of a long check; null unless the model keeps it.
+  void* d_verify_half{nullptr};
   // KAT S3/S4: qwen35moe MoE scratch (allocated only when config_.is_moe).
   float* d_moe_logits{nullptr};
   float* d_lfm2_attn_partial{nullptr};
@@ -606,9 +701,7 @@ public:
   // Side-stream overlap (SUPERROC_FLINT_SIDE): one stream plus reusable
   // events per session, created lazily on first use.
   hipStream_t flint_side_stream{nullptr};
-  hipEvent_t flint_side_event[4]{nullptr, nullptr, nullptr, nullptr};
-  void* d_flint_side_scratch{nullptr};
-  std::size_t flint_side_scratch_elems{0};
+  hipEvent_t flint_side_event[2]{nullptr, nullptr};
   // Two-float diagnosis buffer for the MOE_F16_CHECK stats.
   float* d_flint_check{nullptr};
   int* d_moe_ids{nullptr};
@@ -655,6 +748,10 @@ public:
   std::int8_t* d_inkling_kv8{nullptr};
   float* d_inkling_kv8_scales{nullptr};
   std::array<std::uint32_t, 128> inkling_kv8_rows{};
+  // Stock routed-expert scratch (the routed kernels) for expert types the
+  // packed paths do not read; sized on first use, freed with the arena.
+  quant::StockExpertsHandle stock_experts;
+  bool stock_experts_ready{false};
 
   [[nodiscard]] std::uint32_t GetMaxBatch() const noexcept {
     return max_batch_;
@@ -755,6 +852,14 @@ public:
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
       const core::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
+  /// What EstimateMemoryUsage leaves out, because a session allocates it on
+  /// first use or because an option asks for it: the second recurrent state of
+  /// a verified draft (`drafts`), the recurrent state of a checkpoint inside
+  /// the prompt (`checkpoints`), the prompt's activation scratch of Flint, and
+  /// the opt-in int8 key/value planes of Flint and Muse Glimmer.
+  [[nodiscard]] static std::size_t EstimateLaterBytes(
+      const core::ModelConfig& config, std::uint32_t max_context,
+      QwenExecutionPolicy policy, bool drafts, bool checkpoints);
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
@@ -769,7 +874,7 @@ public:
   void RestoreSnapshot(const QwenGpuSnapshot& snapshot);
   void RestoreCompactSnapshot(std::span<const std::uint8_t> payload,
                               std::uint32_t expected_valid_context);
-  /// Incremental snapshots (SUPERROC_CACHE_DELTA=1 at construction): a
+  /// Incremental snapshots (on unless SUPERROC_CACHE_DELTA=0): a
   /// snapshot copies only the attention rows past the rows this arena last
   /// captured or restored (its lineage) and shares the rows before them.
   /// Attention rows are written at or past the position, so the lineage
@@ -782,7 +887,7 @@ public:
     return incremental_snapshots_;
   }
   /// A restore whose attention rows this arena still holds copies only the
-  /// recurrent, ring and conv state (SUPERROC_CACHE_RESTORE_SKIP=1).
+  /// recurrent, ring and conv state (on unless SUPERROC_CACHE_RESTORE_SKIP=0).
   void SetRestoreSkip(bool enabled) noexcept { restore_skip_ = enabled; }
   [[nodiscard]] bool RestoreSkip() const noexcept { return restore_skip_; }
   /// The live attention rows at and past `rows` may be rewritten.
@@ -815,6 +920,8 @@ public:
   }
 
 private:
+  /// SUPERROC_CACHE_CHECK=1: throws unless the live state equals `snapshot`.
+  void CheckHeldRestore(const QwenGpuSnapshot& snapshot);
   /// The segment a new snapshot at `valid_context` extends, with the row it
   /// starts at; null for a full copy.
   [[nodiscard]] std::shared_ptr<const QwenGpuKvSegment> SnapshotBase(
@@ -841,6 +948,9 @@ private:
   // of its leading rows the live attention rows still equal.
   std::weak_ptr<const QwenGpuKvSegment> kv_lineage_;
   std::uint32_t kv_lineage_rows_{0};
+  // Where the last restore that copied the window layers' rows put them: it
+  // cleared the rows before those windows. 0: every row is there.
+  std::uint32_t window_rows_restored_at_{0};
   // Persistent WMMA packed-KV workspace: rows per KV head, and the packed
   // prefix rows per full-attention layer the launcher has validated.
   std::uint32_t wmma_packed_rows_{0};
@@ -854,6 +964,26 @@ private:
   std::uint8_t live_recurrent_{0};
   std::uint8_t saved_recurrent_{0};
   std::uint8_t source_recurrent_{0};
+  // Rows that only the logs have, see BeginRecurrentLogPass.
+  struct RecurrentLog {
+    struct Free {
+      void operator()(void* buffer) const noexcept { (void)hipFree(buffer); }
+    };
+    std::unique_ptr<float, Free> learned;
+    std::unique_ptr<RecurrentPlace, Free> on_gpu;
+    // Where the states of the two buffers stand. Nothing: they lack no row.
+    std::array<std::optional<RecurrentPlace>, 2> at;
+    std::uint32_t position{0};  // of the next row of the live state
+    // The rows of logged passes since SaveState.
+    std::uint32_t begin{0};
+    std::uint32_t end{0};
+    bool last{false};  // the last pass was one
+  };
+  [[nodiscard]] bool RecurrentStateLags() const noexcept;
+  void SettleRecurrentBuffers(std::uint8_t buffers, std::uint32_t position,
+                              hipStream_t stream);
+  void MoveOffPinnedState(hipStream_t stream);
+  RecurrentLog recurrent_log_;
   float* d_ssm_replay_qkv_{nullptr};
   float* d_ssm_replay_alpha_{nullptr};
   float* d_ssm_replay_beta_{nullptr};
@@ -871,6 +1001,21 @@ private:
   std::size_t verify_debug_bytes_{0};
 };
 
+namespace detail {
+
+/// Decode steps on this arena stop before the output head while this lives.
+struct DeferOutputHead {
+  DeferOutputHead(QwenGpuArena& owner, bool defer) : arena(owner) {
+    arena.defer_output_head = defer;
+  }
+  ~DeferOutputHead() { arena.defer_output_head = false; }
+  DeferOutputHead(const DeferOutputHead&) = delete;
+  DeferOutputHead& operator=(const DeferOutputHead&) = delete;
+  QwenGpuArena& arena;
+};
+
+}  // namespace detail
+
 /// Load-time FP4 slot attach for one executor stream. Attaches
 /// `stream` (reusing a free set, else growing the table, configured or not)
 /// and warms the set's buffers; a no-op for models without ROCmFP4 tensors.
@@ -878,6 +1023,32 @@ private:
 void AttachAndWarmRocmFp4ExecutorSet(hipStream_t stream,
                                      const models::QwenModelWeights& weights,
                                      const core::ModelConfig& config);
+
+/// Which parts of a mixture-of-experts model a long prompt runs in F16:
+/// "f16-experts-v1", "f16-mixers-v1", "f16-experts-mixers-v1", or empty for
+/// none. The state such a pass leaves is rounded differently, so a saved
+/// conversation carries this as part of its identity.
+[[nodiscard]] std::string MoeF16PromptRoute(
+    const models::QwenModelWeights& weights);
+/// The fewest rows of a prompt pass that takes that route; zero without one.
+[[nodiscard]] std::size_t MoeF16PromptMinRows(
+    const models::QwenModelWeights& weights);
+
+/// The same two for LFM2 files: which kernels their prompt passes run, and the
+/// fewest rows of a pass that runs them.
+[[nodiscard]] std::string Lfm2PromptRoute(
+    const models::QwenModelWeights& weights);
+[[nodiscard]] std::size_t Lfm2PromptMinRows(
+    const models::QwenModelWeights& weights);
+/// Whether an LFM2 file runs its routed experts in F16.
+[[nodiscard]] bool Lfm2PromptExpertsOnF16(
+    const models::QwenModelWeights& weights);
+
+/// A line for the log when the F16 prompt kernels are asked for and an LFM2
+/// file has blocks that cannot use them because their weights have mixed
+/// types; else empty.
+[[nodiscard]] std::string Lfm2F16DenseNote(
+    const models::QwenModelWeights& weights);
 
 /// End-to-end GPU model executor running directly on the gfx1151 RDNA 3.5 CUs.
 class QwenGpuExecutor {
@@ -896,7 +1067,8 @@ public:
   [[nodiscard]] static std::unique_ptr<QwenGpuExecutor> CreateFromGguf(
       std::shared_ptr<const core::GgufReader> reader,
       std::string* error_msg = nullptr, std::uint32_t max_context = 4096,
-      QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
+      QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
+      unsigned cpu_layers = 0);
 
   /// Generates tokens auto-regressively on GPU with streaming callback.
   std::vector<tokenization::TokenId> Generate(
@@ -988,13 +1160,25 @@ public:
   [[nodiscard]] std::vector<tokenization::TokenId> ForwardVerificationChunk(
       std::span<const tokenization::TokenId> candidate_tokens,
       std::uint32_t start_pos, bool capture_logits = false);
-  /// Rows the target verifies in one chunk: 8. The inkling2 verify pass
-  /// itself takes up to 64 rows, but rows above 8 run the prompt pass, not
-  /// the decode-rows pass plain serving uses, so borderline argmaxes could
-  /// differ there; advertise 8 until wide rows are proven decode-identical.
+  /// Rows the target verifies in one chunk, see VerificationRows. The
+  /// inkling2 verify pass takes up to 64 rows, and rows above 8 run the prompt
+  /// pass, not the decode-rows pass plain serving uses: borderline argmaxes can
+  /// differ in the last bits. Its loss over 4,088 tokens is that of the prompt
+  /// pass to the last digit, and that of the decode rows within the noise. A
+  /// dense Qwen3.5-type model with a weight format that has no half-precision
+  /// product keeps the short check.
   [[nodiscard]] std::uint32_t MaxVerificationRows() const noexcept {
-    return 8U;
+    const std::uint32_t rows = VerificationRows(weights_.config);
+    return ShortChecksOnly() ? std::min(rows, kQwenVerifyRows) : rows;
   }
+  [[nodiscard]] speculative::WideCheck WideCheckCost() const noexcept {
+    if (ShortChecksOnly())
+      return {.cost = 1.2};
+    return hip::WideCheckCost(weights_.config);
+  }
+  /// Whether a chunk of that size is one pass. Otherwise its rows run one
+  /// after another, and a rejected row costs a whole token's time.
+  [[nodiscard]] bool VerifiesRowsInOnePass() const noexcept;
   /// Shares exact projections across independent speculative chunks. Each
   /// sequence retains its own causal attention, recurrence and replay state.
   [[nodiscard]] static std::vector<std::vector<tokenization::TokenId>>
@@ -1007,6 +1191,10 @@ public:
   // forward's ring writes. A no-op when no verify backup is pending.
   void RestoreGlimmerRingVerificationBackup(
       std::size_t committed_count, std::uint32_t verification_start_pos);
+  /// Gives up the last verification pass from `start_pos` on, the rows that
+  /// were kept included, once RestoreState has run: what a cancelled request
+  /// leaves behind must be the state before that pass.
+  void AbandonVerification(std::uint32_t start_pos);
   [[nodiscard]] std::span<const float> GetVerificationHiddenStates()
       const noexcept {
     return h_verification_hidden_;
@@ -1026,6 +1214,27 @@ public:
     return h_verification_logits_;
   }
   [[nodiscard]] std::span<const float> CopyVerificationLogits(std::size_t row);
+
+  /// Announces that the tokens after the next passes are chosen by a sampler
+  /// with this SamplerState::PartialLogitSlack: with a two-stage head the
+  /// passes then compute only the top of each row. Nothing (the default) asks
+  /// for whole rows. Every reader below still answers for the whole row: one
+  /// that needs more than the top computes it first.
+  void SetHeadSlack(std::optional<float> slack) noexcept {
+    head_slack_ = slack;
+  }
+  [[nodiscard]] bool HasTwoStageHead() const noexcept {
+    return two_stage_ != nullptr;
+  }
+  /// What the output head read for the last row, or for one row of the last
+  /// verification pass, when only the top of that row was computed; empty when
+  /// the whole row is there. LogitsFromHeadInput gives the row for it, any
+  /// time later.
+  [[nodiscard]] std::span<const float> LastHeadInput() const;
+  [[nodiscard]] std::span<const float> VerificationHeadInput(
+      std::size_t row) const;
+  [[nodiscard]] std::vector<float> LogitsFromHeadInput(
+      std::span<const float> input) const;
 
   /// Copies the logits produced by the most recent forward pass to host memory.
   [[nodiscard]] std::span<const float> CopyLastLogits();
@@ -1081,6 +1290,8 @@ public:
     return lfm2_short_split_passes_;
   }
   void MaterializeFlintRowLogits(std::size_t row);
+  /// The row form of the family that ran the last prompt pass.
+  void MaterializePromptRowLogits(std::size_t row);
 
   /// Samples the most recent device-resident logit row and transfers one token.
   [[nodiscard]] tokenization::TokenId SampleLastLogits(
@@ -1200,10 +1411,14 @@ public:
   }
   [[nodiscard]] std::unique_ptr<QwenGpuSnapshot> SaveSnapshot(
       std::uint32_t valid_context);
-  /// A prompt checkpoint inside one pass: the next chunk holding `position`
+  /// A prompt checkpoint inside one pass, for LFM2 and Inkling 2: the next
+  /// chunk holding `position`
   /// also leaves the recurrent state and the logits of that row, which
   /// SavePromptCheckpoint and the two accessors below hand over.
   [[nodiscard]] bool CanCheckpointPromptInPass() const noexcept;
+  /// The buffers for that state, kept from then on. False without the memory
+  /// for them.
+  [[nodiscard]] bool ReservePromptCheckpoint();
   void ArmPromptCheckpoint(std::uint32_t position);
   void DisarmPromptCheckpoint() noexcept { prompt_checkpoint_position_ = 0; }
   [[nodiscard]] std::unique_ptr<QwenGpuSnapshot> SavePromptCheckpoint();
@@ -1214,6 +1429,23 @@ public:
   [[nodiscard]] std::vector<float> TakePromptCheckpointLogits() noexcept {
     return std::move(h_prompt_checkpoint_logits_);
   }
+  /// Whether the prompt pass that ran over [begin, end), and nothing after it,
+  /// still holds the state of a prompt that ends at `position`: its attention
+  /// rows are where they were written, and the last layer's output rows are in
+  /// place until the next pass. A running state is kept for the armed rows.
+  [[nodiscard]] bool PromptPassHolds(std::uint32_t begin, std::uint32_t end,
+                                     std::uint32_t position) const noexcept;
+  /// Saved rows inside a prompt pass. Before it: the positions, ascending and
+  /// strictly inside it, whose state it has to keep. False without the memory
+  /// for that; then none of them can be saved. DropPromptRows lets go of what
+  /// the pass kept.
+  [[nodiscard]] bool ArmPromptRows(std::span<const std::uint32_t> positions);
+  void DropPromptRows() noexcept;
+  /// After the pass, which began at `begin`: SaveSnapshot and the last logits
+  /// become those of a prompt that ends at the armed `position`.
+  /// LeavePromptRows goes back to the end of the pass, `rows` tokens long.
+  void StandAtPromptRow(std::uint32_t begin, std::uint32_t position);
+  void LeavePromptRows(std::size_t rows);
   void RestoreSnapshot(const QwenGpuSnapshot& snapshot);
   void RestoreCompactSnapshot(std::span<const std::uint8_t> payload,
                               std::uint32_t expected_valid_context);
@@ -1247,7 +1479,48 @@ private:
   }
   std::exception_ptr reset_failure_;
   void ReplaySsmState(std::uint32_t position, std::uint32_t count = 1);
+  /// Whether a pass of `rows` rows can leave the recurrent state behind its
+  /// log. If not, brings the state up to date for a pass that writes it.
+  [[nodiscard]] bool LogsRecurrence(std::uint32_t rows, hipStream_t stream);
   void EnsureVerificationLogits(std::size_t batch_size);
+  /// Consecutive rows of a pass that belong to one session.
+  struct HeadPart {
+    QwenGpuExecutor* executor;
+    std::size_t rows;
+  };
+  /// Runs the two-stage head on a pass's head inputs, when there is one and
+  /// every session announced a slack, and waits for it. True: `tokens` holds
+  /// each row's best token and the sessions keep the tops, as their
+  /// verification rows or as their last row. False: nothing happened that
+  /// counts, run the whole head.
+  static bool RunTwoStageHead(
+      std::span<const HeadPart> parts, bool verify, const float* inputs,
+      std::span<tokenization::TokenId> tokens, hipStream_t stream,
+      std::size_t longest = detail::QwenTwoStageHead::kMaxRows);
+  [[nodiscard]] bool WantsTwoStageHead() const noexcept;
+  /// Where the last row's whole logits belong.
+  [[nodiscard]] float* LastLogits();
+  /// Passes compute whole rows while this lives (when `whole`).
+  struct WholeRows {
+    WholeRows(QwenGpuExecutor& owner, bool whole)
+        : executor(owner), slack(owner.head_slack_) {
+      if (whole)
+        executor.head_slack_.reset();
+    }
+    ~WholeRows() { executor.head_slack_ = slack; }
+    WholeRows(const WholeRows&) = delete;
+    WholeRows& operator=(const WholeRows&) = delete;
+    QwenGpuExecutor& executor;
+    std::optional<float> slack;
+  };
+  /// The token `sampler` draws from the kept top of a row; nothing when that
+  /// does not decide it.
+  std::optional<tokenization::TokenId> SampleKeptRow(
+      const detail::KeptHeadRows& kept, std::size_t row,
+      sampling::SamplerState& sampler);
+  /// Computes a row whole of which only the top was.
+  void CompleteLastRow();
+  void CompleteVerificationRow(std::size_t row);
   void PrepareInt4Route();
   [[nodiscard]] GpuSamplingParameters PrepareGpuSamplingParameters(
       const sampling::SamplerState& sampler);
@@ -1255,6 +1528,9 @@ private:
   [[nodiscard]] tokenization::TokenId ForwardPromptChunk(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t start_pos, bool compute_logits);
+  // Output norm and LM head of one row of the pass that ran last.
+  void LaunchPromptRowHead(std::size_t row);
+  [[nodiscard]] bool ArmRecurrentRows(std::span<const std::uint32_t> positions);
   // GLIMMER: attention-only prefill. Dequant-BF16 GEMM, tiled SWA attention.
   [[nodiscard]] tokenization::TokenId ForwardGlimmerPromptChunk(
       std::span<const tokenization::TokenId> prompt_tokens,
@@ -1324,6 +1600,16 @@ private:
   [[nodiscard]] std::vector<tokenization::TokenId> ForwardFlintVerificationRows(
       std::span<const tokenization::TokenId> tokens, std::uint32_t start_pos,
       bool capture_logits);
+  // More than eight rows, which only a copy from the conversation asks for:
+  // Flint's prompt pass, then the output head on every row. The prompt pass
+  // reads each expert once for all rows; Flint keeps no state beside its KV.
+  [[nodiscard]] std::vector<tokenization::TokenId> ForwardFlintCopiedRows(
+      std::span<const tokenization::TokenId> tokens, std::uint32_t start_pos,
+      bool capture_logits);
+  // The output head of both: from the normed rows in the scratch to a token,
+  // and logits where they are asked for, per row.
+  [[nodiscard]] std::vector<tokenization::TokenId> FinishFlintRows(
+      std::size_t rows, bool capture_logits);
   // Rows 2..64 through Inkling2PromptPass (want_all_logits into
   // the verification logits, per-row conv histories into d_inkling_row_conv_);
   // CommitVerificationChunk restores the accepted prefix's conv state from
@@ -1332,12 +1618,18 @@ private:
   [[nodiscard]] std::vector<tokenization::TokenId>
   ForwardInkling2VerificationRows(std::span<const tokenization::TokenId> tokens,
                                   std::uint32_t start_pos, bool capture_logits);
+  // A long check needs a half-precision product for each large one.
+  [[nodiscard]] bool ShortChecksOnly() const noexcept {
+    return VerifyHalfBytes(weights_.config) != 0 &&
+           !HalfVerifyProductsSupported(weights_);
+  }
 
   std::shared_ptr<const QwenGpuModel> model_;
   const models::QwenModelWeights& weights_;
   const tokenization::QwenTokenizer* tokenizer_;
   const QwenExecutionPolicy policy_;
   QwenGpuArena arena_;
+  std::shared_ptr<class CpuPrefix> cpu_prefix_;
   const detail::HipGraphCaptureKey graph_key_;
   // Four decode-graph executors (full-layer splits 16/32/64/128,
   // index = log2(splits) - 4). Non-AUTO paths use [0] exactly as the old
@@ -1364,7 +1656,6 @@ private:
     void operator()(void* p) const noexcept { (void)hipFree(p); }
   };
   std::unique_ptr<void, HipFreeDeleter> d_prompt_checkpoint_conv_;
-  std::unique_ptr<void, HipFreeDeleter> d_prompt_checkpoint_recurrent_;
   // INKLING2 prompt checkpoint (armed position): the local slots' full rings
   // (K block then V block) and the per-slot conv state. Captured mid-pass by
   // ForwardInkling2PromptChunk when the walk reaches the armed position;
@@ -1373,24 +1664,31 @@ private:
   std::unique_ptr<void, HipFreeDeleter> d_prompt_checkpoint_inkling_ring_;
   std::unique_ptr<void, HipFreeDeleter> d_prompt_checkpoint_inkling_conv_;
   bool prompt_checkpoint_inkling_captured_{false};
+  // The rows are still in the live rings: nothing was copied.
+  bool prompt_checkpoint_inkling_live_ring_{false};
   std::vector<float> h_verification_hidden_;
   std::vector<float> h_verification_logits_;
   std::vector<float> h_last_hidden_;
   float* d_verification_logits_{nullptr};
+  detail::QwenTwoStageHead* two_stage_{nullptr};  // the model's
+  std::optional<float> head_slack_;
+  detail::KeptHeadRows last_kept_;
+  detail::KeptHeadRows verification_kept_;
   // LFM2: one saved short-conv state per verification row (total_conv floats
   // each), so CommitVerificationChunk can accept a prefix without re-running
   // its rows; lfm2_rows_verified_ says the snapshots are current.
   float* d_lfm2_row_conv_{nullptr};
   bool lfm2_rows_verified_{false};
   // One saved conv state per verification row
-  // (LoopSlotCount * ConvStateFloats floats each, 64 rows), so
-  // CommitVerificationChunk can accept a prefix without re-running its rows;
+  // (LoopSlotCount * ConvStateFloats floats each, inkling_verify_rows_ rows),
+  // so CommitVerificationChunk can accept a prefix without re-running its rows;
   // inkling_rows_verified_ says the snapshots are current.
   // d_inkling_verify_logits_ is the compact prompt-pass output
-  // (64 x unpadded-vocab floats); the verification logits keep the padded
+  // (unpadded-vocab floats per row); the verification logits keep the padded
   // vocab_size stride the verifier indexes, so rows are expanded there.
   float* d_inkling_row_conv_{nullptr};
   float* d_inkling_verify_logits_{nullptr};
+  std::size_t inkling_verify_rows_{0};
   // Device tap rows of the last verification pass (64 x tap x hidden F32);
   // written instead of h_verification_hidden_ on the device-tap path.
   float* d_inkling_verify_taps_{nullptr};
@@ -1416,6 +1714,14 @@ private:
   std::uint32_t glimmer_ring_backup_kv_{0};
   std::uint32_t glimmer_ring_backup_layers_{0};
   bool glimmer_ring_backup_valid_{false};
+  // The recurrent state as of each saved row of a prompt pass (ArmPromptRows),
+  // and the row the executor stands at.
+  struct PromptRow {
+    std::uint32_t position{0};
+    std::unique_ptr<void, HipFreeDeleter> conv, recurrent;
+  };
+  std::vector<PromptRow> prompt_rows_;
+  const PromptRow* standing_row_{nullptr};
   std::size_t verification_logits_capacity_{0};
   std::size_t last_verification_rows_{0};
   std::size_t last_hidden_offset_{0};

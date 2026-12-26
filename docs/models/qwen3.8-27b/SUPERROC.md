@@ -52,6 +52,7 @@ superroc serve --host 127.0.0.1 --port 8080 llm -m /path/to/Qwen3.8-27B-Q4_0_ROC
 | Prompt processing, 8K-token prompt | 577.3 tok/s | 753.8 tok/s (+30.6 %) |
 | Generation, mean over both prompts | 30.2 tok/s | 31.4 tok/s (+4.1 %) |
 | Perplexity, 4,096-token held-out text | 4.6407 | 4.6453 (+0.10 %) |
+| Perplexity, two held-out texts of about 27,000 tokens each, 24,564 positions | 4.8760 | 4.8991 (+0.47 %) |
 | Greedy text, 6 prompts | | 6 of 6 the same |
 
 AMD Ryzen AI Max+ 395, 128 GB, ROCm 7.2.4; one build, the route off and on in alternating runs, temperature 0, the serve

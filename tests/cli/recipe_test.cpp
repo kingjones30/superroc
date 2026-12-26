@@ -12,14 +12,20 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <optional>
+#include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "src/core/env.hpp"
+#include "src/core/gguf_reader.hpp"
+#include "src/models/qwen/qwen_fp4_f16_gate.hpp"
 
 namespace {
 
@@ -70,13 +76,15 @@ bool TestFlag(std::string_view name, bool* takes_value,
       canon == "--dspark-model" || canon == "--cache-disk" ||
       canon == "--trace" || canon == "--draft-policy" || canon == "--think" ||
       canon == "--temperature" || canon == "--max-tokens" ||
-      canon == "--reasoning-budget" || canon == "--seed" ||
-      canon == "--recipe" || canon == "--port" || canon == "--host" ||
-      canon == "--sessions" || canon == "--max-connections" ||
-      canon == "--max-request-bytes" || canon == "--api-key" ||
-      canon == "--api-key-file" || canon == "--served-model-name" ||
-      canon == "--max-pending" || canon == "--request-timeout-ms" ||
-      canon == "--cache-ram-bytes" || canon == "--log-level") {
+      canon == "--reasoning-budget" || canon == "--reasoning-effort" ||
+      canon == "--preserve-thinking" || canon == "--chat-template-kwargs" ||
+      canon == "--seed" || canon == "--recipe" || canon == "--port" ||
+      canon == "--host" || canon == "--sessions" ||
+      canon == "--max-connections" || canon == "--max-request-bytes" ||
+      canon == "--api-key" || canon == "--api-key-file" ||
+      canon == "--served-model-name" || canon == "--max-pending" ||
+      canon == "--request-timeout-ms" || canon == "--cache-ram-bytes" ||
+      canon == "--log-level") {
     takes = true;
   } else if (canon == "--prompt-lookup" || canon == "--verbose") {
     takes = false;
@@ -536,6 +544,59 @@ void TestCanonicalMerge() {
         "repeated flag keeps its order");
 }
 
+void TestThinkingFlagsMerge() {
+  // The thinking flags fight each other under different names. The command
+  // line wins there too, and nothing is dropped that can stand beside it.
+  struct Case {
+    std::vector<std::string> cmdline;
+    std::vector<std::string> recipe;
+    std::vector<std::string> kept;
+  };
+  const std::string strength = R"({"reasoning_strength":"high"})";
+  for (const auto& [cmdline, recipe, kept] : std::vector<Case>{
+           {{}, {"--reasoning-effort", "low"}, {"--reasoning-effort", "low"}},
+           {{"--think", "off"}, {"--reasoning-effort", "low"}, {}},
+           {{"--think=off"},
+            {"--think", "on", "--reasoning-effort", "low"},
+            {}},
+           {{"--think", "on"},
+            {"--reasoning-effort", "low"},
+            {"--reasoning-effort", "low"}},
+           {{"--reasoning-effort", "high"}, {"--think", "off"}, {}},
+           {{"--reasoning-effort", "high"},
+            {"--chat-template-kwargs", strength},
+            {}},
+           {{"--think", "off"},
+            {"--chat-template-kwargs", strength},
+            {"--chat-template-kwargs", strength}},
+           {{"--chat-template-kwargs", R"({"enable_thinking":false})"},
+            {"--think", "on"},
+            {}},
+           {{"--chat-template-kwargs", R"({"reasoning_effort":"high"})"},
+            {"--reasoning-effort", "low"},
+            {}},
+           {{"--chat-template-kwargs", R"({"enable_thinking":true})"},
+            {"--reasoning-effort", "low"},
+            {"--reasoning-effort", "low"}},
+           {{"--think", "off"},
+            {"--reasoning-budget", "64"},
+            {"--reasoning-budget", "64"}},
+       }) {
+    RecipeSpec spec;
+    spec.file = "test";
+    spec.args = recipe;
+    std::vector<std::string> argv{"llm", "-m", "m.gguf"};
+    argv.insert(argv.end(), cmdline.begin(), cmdline.end());
+    const RecipeMerge got =
+        superroc::cli::MergeRecipeArgs(spec, argv, TestFlag);
+    const std::string label =
+        (cmdline.empty() ? std::string("no flag") : cmdline[0]) + " beside " +
+        recipe[0] + " " + recipe[1];
+    Check(got.error.empty() && got.extra == kept, "thinking flags: " + label);
+    Check(!got.log.empty(), "thinking flags are reported: " + label);
+  }
+}
+
 void TestAppliedSubset() {
   // The /props record holds only what took effect: keys actually set, tokens
   // actually appended (not kept).
@@ -694,6 +755,78 @@ void TestRelativeFiles() {
         "file exported absolute");
   ::unsetenv("SUPERROC_TENSOR_OVERLAY");
   fs::remove_all(dir);
+}
+
+void TestOverlayFileList() {
+  // A ';'-separated overlay list: every piece is checked like one path and
+  // resolved to an absolute path of its own.
+  const fs::path dir = MakeDir("overlaylist");
+  Write(dir / "a.gguf", "x");
+  Write(dir / "b.gguf", "x");
+  Write(dir / "r.json",
+        R"({"schema": "superroc-recipe/1", "model": "m.gguf")"
+        R"(, "files": {"SUPERROC_TENSOR_OVERLAY": "a.gguf;b.gguf"}})");
+  RecipeSpec spec;
+  if (MustParse(dir / "r.json", &spec)) {
+    const std::string want =
+        (dir / "a.gguf").string() + ";" + (dir / "b.gguf").string();
+    Check(spec.files.at("SUPERROC_TENSOR_OVERLAY") == want,
+          "overlay list resolves piece by piece");
+  }
+  // A trailing ';' adds no piece: the value resolves like the single file.
+  Write(dir / "r1.json",
+        R"({"schema": "superroc-recipe/1", "model": "m.gguf")"
+        R"(, "files": {"SUPERROC_TENSOR_OVERLAY": "a.gguf;"}})");
+  RecipeSpec single;
+  if (MustParse(dir / "r1.json", &single)) {
+    Check(
+        single.files.at("SUPERROC_TENSOR_OVERLAY") == (dir / "a.gguf").string(),
+        "overlay list skips an empty piece");
+  }
+  // One bad piece refuses the whole value, wherever it sits.
+  for (
+      const auto& [tag, body, want] : {
+          std::make_tuple(
+              "list-dotdot",
+              R"({"schema": "superroc-recipe/1", "model": "m.gguf", "files": {"SUPERROC_TENSOR_OVERLAY": "a.gguf;../x"}})",
+              ".."),
+          std::make_tuple(
+              "list-abs",
+              R"({"schema": "superroc-recipe/1", "model": "m.gguf", "files": {"SUPERROC_TENSOR_OVERLAY": "/abs/x;b.gguf"}})",
+              "absolute"),
+          std::make_tuple(
+              "list-missing",
+              R"({"schema": "superroc-recipe/1", "model": "m.gguf", "files": {"SUPERROC_TENSOR_OVERLAY": "a.gguf;nope.gguf"}})",
+              "does not exist"),
+      }) {
+    Write(dir / "bad.json", body);
+    RecipeSpec refused;
+    std::string err;
+    const bool ok = superroc::cli::ParseRecipeFile((dir / "bad.json").string(),
+                                                   &refused, &err);
+    Check(!ok, std::string("refuse overlay ") + tag + ": parses");
+    Check(err.find(want) != std::string::npos, std::string("refuse overlay ") +
+                                                   tag + ": mentions '" + want +
+                                                   "' (got: " + err + ")");
+  }
+  fs::remove_all(dir);
+}
+
+void TestSplitOverlayFiles() {
+  using superroc::cli::SplitOverlayFiles;
+  Check((SplitOverlayFiles("a.gguf") == std::vector<std::string>{"a.gguf"}),
+        "split keeps one file");
+  Check((SplitOverlayFiles("a.gguf;b.gguf") ==
+         std::vector<std::string>{"a.gguf", "b.gguf"}),
+        "split keeps both files in order");
+  Check((SplitOverlayFiles("sub/a.gguf") ==
+         std::vector<std::string>{"sub/a.gguf"}),
+        "split keeps a piece with a folder in it");
+  Check((SplitOverlayFiles("a.gguf;;b.gguf;") ==
+         std::vector<std::string>{"a.gguf", "b.gguf"}),
+        "split drops empty pieces");
+  Check(SplitOverlayFiles("").empty(), "split of an empty value");
+  Check(SplitOverlayFiles(";").empty(), "split of separators only");
 }
 
 void TestRawScan() {
@@ -1149,6 +1282,22 @@ void TestFamilyTable() {
                 ling_layouts.end(),
         "bailingmoe3 lists the Ling-3.2-air ROCmFP4 and Ling-3.0-flash "
         "layouts");
+    // The wide prompt pass was measured on one file, so another file of the
+    // family does not get it.
+    const auto pass_of = [](std::uint64_t layout) {
+      std::map<std::string, std::string> applied;
+      (void)superroc::cli::ApplyFamilyEnv("bailingmoe3", true, &applied,
+                                          layout);
+      UnsetFamilyKeys();
+      Check(applied.count("LING3_MLA_FW") == 1,
+            "every Ling 3 file gets the family's tuned switches");
+      return applied["LING3_PREFILL_CHUNK"] + "/" +
+             applied["SUPERROC_LING3_PF16"];
+    };
+    Check(pass_of(0xee9fd6d0c8b750adULL) == "2048/1",
+          "Ling-3.2-air reads prompts in passes of 2,048 half-precision rows");
+    Check(pass_of(0x2f383f1c84d397d1ULL) == "/" && pass_of(0) == "/",
+          "the other files of the family keep their pass");
   }
   {
     const std::vector<FamilySwitch> ink_rows =
@@ -1641,6 +1790,411 @@ void TestRecipeSettingAndOtherCommands() {
   fs::remove_all(dir);
 }
 
+// ---- Recipe files shipped with the model pages ----------------------------
+
+// Storage layouts of 35B mixture-of-experts files: one or more lines per type,
+// the tensor roles stored in it.
+struct LayoutLine {
+  const char* type;
+  const char* roles;  // separated by spaces; "N" stands for a layer number
+};
+// Roles that the files store together.
+constexpr const char* kMoe35Norms =
+    "blk.N.attn_k_norm.weight blk.N.attn_norm.weight "
+    "blk.N.attn_q_norm.weight blk.N.ffn_gate_inp.weight "
+    "blk.N.ffn_gate_inp_shexp.weight blk.N.post_attention_norm.weight "
+    "blk.N.ssm_a blk.N.ssm_conv1d.weight blk.N.ssm_dt.bias "
+    "blk.N.ssm_norm.weight output_norm.weight";
+constexpr const char* kMoe35Experts =
+    "blk.N.ffn_down_exps.weight blk.N.ffn_down_shexp.weight "
+    "blk.N.ffn_gate_exps.weight blk.N.ffn_gate_shexp.weight "
+    "blk.N.ffn_up_exps.weight blk.N.ffn_up_shexp.weight";
+constexpr const char* kMoe35Mixers =
+    "blk.N.attn_gate.weight blk.N.attn_output.weight blk.N.attn_q.weight "
+    "blk.N.ssm_out.weight";
+constexpr const char* kMoe35KeyValue =
+    "blk.N.attn_k.weight blk.N.attn_qkv.weight blk.N.attn_v.weight";
+constexpr const char* kMoe35States =
+    "blk.N.ssm_alpha.weight blk.N.ssm_beta.weight";
+// The draft layer: its norms, and the rest in Q8_0.
+constexpr const char* kMoe35DraftNorms =
+    "blk.N.nextn.enorm.weight blk.N.nextn.hnorm.weight "
+    "blk.N.nextn.shared_head_norm.weight";
+constexpr const char* kMoe35Draft =
+    "blk.N.attn_k.weight blk.N.attn_output.weight blk.N.attn_q.weight "
+    "blk.N.attn_v.weight blk.N.ffn_down_exps.weight "
+    "blk.N.ffn_down_shexp.weight blk.N.ffn_gate_exps.weight "
+    "blk.N.ffn_gate_shexp.weight blk.N.ffn_up_exps.weight "
+    "blk.N.ffn_up_shexp.weight blk.N.nextn.eh_proj.weight";
+
+// Experts and mixers in the fast packed 4-bit type.
+constexpr LayoutLine kMoe35FastRoles[] = {
+    {"F32", kMoe35Norms},
+    {"F32", kMoe35DraftNorms},
+    {"Q4_0_ROCMFP4", kMoe35KeyValue},
+    {"Q4_0_ROCMFP4_FAST", kMoe35Experts},
+    {"Q4_0_ROCMFP4_FAST", kMoe35Mixers},
+    {"Q4_0_ROCMFP4_FAST", kMoe35States},
+    {"Q5_K", "token_embd.weight"},
+    {"Q6_K", "output.weight"},
+    {"Q8_0", kMoe35Draft},
+};
+// The same with the output matrix in the fast type too.
+constexpr LayoutLine kMoe35FastOutputRoles[] = {
+    {"F32", kMoe35Norms},
+    {"F32", kMoe35DraftNorms},
+    {"Q4_0_ROCMFP4", kMoe35KeyValue},
+    {"Q4_0_ROCMFP4_FAST", kMoe35Experts},
+    {"Q4_0_ROCMFP4_FAST", kMoe35Mixers},
+    {"Q4_0_ROCMFP4_FAST", kMoe35States},
+    {"Q4_0_ROCMFP4_FAST", "output.weight"},
+    {"Q6_K", "token_embd.weight"},
+    {"Q8_0", kMoe35Draft},
+};
+// The first one with two recurrent matrices in Q8_0.
+constexpr LayoutLine kMoe35FastStatesRoles[] = {
+    {"F32", kMoe35Norms},
+    {"F32", kMoe35DraftNorms},
+    {"Q4_0_ROCMFP4", kMoe35KeyValue},
+    {"Q4_0_ROCMFP4_FAST", kMoe35Experts},
+    {"Q4_0_ROCMFP4_FAST", kMoe35Mixers},
+    {"Q6_K", "output.weight token_embd.weight"},
+    {"Q8_0", kMoe35Draft},
+    {"Q8_0", kMoe35States},
+};
+// The first one without a draft layer.
+constexpr LayoutLine kMoe35FastNoDraftRoles[] = {
+    {"F32", kMoe35Norms},
+    {"Q4_0_ROCMFP4", kMoe35KeyValue},
+    {"Q4_0_ROCMFP4_FAST", kMoe35Experts},
+    {"Q4_0_ROCMFP4_FAST", kMoe35Mixers},
+    {"Q4_0_ROCMFP4_FAST", kMoe35States},
+    {"Q5_K", "token_embd.weight"},
+    {"Q6_K", "output.weight"},
+};
+// Every packed tensor with a float scale per block.
+constexpr LayoutLine kMoe35FloatRoles[] = {
+    {"F32", kMoe35Norms},
+    {"F32", kMoe35DraftNorms},
+    {"Q4_0_ROCMFP4", kMoe35KeyValue},
+    {"Q4_0_ROCMFP4", kMoe35Experts},
+    {"Q4_0_ROCMFP4", kMoe35Mixers},
+    {"Q6_K", "output.weight token_embd.weight"},
+    {"Q8_0", kMoe35Draft},
+    {"Q8_0", kMoe35States},
+};
+// Only the experts packed, the attention and the recurrent output in Q6_K.
+constexpr LayoutLine kMoe35SixBitMixerRoles[] = {
+    {"F32", kMoe35Norms},
+    {"Q4_0_ROCMFP4", kMoe35Experts},
+    {"Q6_K", kMoe35KeyValue},
+    {"Q6_K", kMoe35Mixers},
+    {"Q6_K", "output.weight token_embd.weight"},
+    {"Q8_0", kMoe35States},
+};
+// The files that get the 16-bit prompt pass by default.
+struct Moe35File {
+  std::string_view name;
+  const char* header_name;  // general.name
+  const char* header_base;  // general.base_model.0.name, or empty
+  std::string_view page;    // the model page that ships its recipe, or empty
+  std::uint64_t layout;
+  std::span<const LayoutLine> roles;
+  const char* packed;  // the type of the routed experts
+  const char* mixers;  // SUPERROC_MOE_F16_MIXERS after a default start
+};
+constexpr Moe35File kMoe35Files[] = {
+    {"Cyber-Tiel", "Huihui Ornith 1.5 35B A3B Abliterated",
+     "Ornith 1.5 35B A3B", "cyber-tiel-coder", 0x559160191797f1ceULL,
+     kMoe35FastRoles, "Q4_0_ROCMFP4_FAST", "1"},
+    {"KAT-Coder V2.5 Abliterated", "Merged", "KAT Coder V2.5 Dev",
+     "kat-coder-v2.5", 0x559160191797f1ceULL, kMoe35FastRoles,
+     "Q4_0_ROCMFP4_FAST", "1"},
+    {"Agents-A1", "Huihui Agents A1 Abliterated", "", "agents-a1",
+     0x559160191797f1ceULL, kMoe35FastRoles, "Q4_0_ROCMFP4_FAST", "1"},
+    {"KAT-Coder V2.5", "KAT Coder V2.5 Dev", "Qwen3.6 35B A3B", "",
+     0x89ca99920e93e311ULL, kMoe35FastOutputRoles, "Q4_0_ROCMFP4_FAST", "1"},
+    {"Agents-A1, Q8_0 recurrent matrices", "Huihui Agents A1 Abliterated", "",
+     "", 0x0ba57c4132cbdca1ULL, kMoe35FastStatesRoles, "Q4_0_ROCMFP4_FAST",
+     "1"},
+    {"Nex-N2.5-mini", "Nex-N2.5-mini", "", "nex-n2.5-mini",
+     0x354049eda9e025a1ULL, kMoe35FastNoDraftRoles, "Q4_0_ROCMFP4_FAST", "1"},
+    {"Ornith 1.5 35B", "Ornith-1.5-35B", "", "ornith-1.5-35b",
+     0x369778c20c736c65ULL, kMoe35FloatRoles, "Q4_0_ROCMFP4", "0"},
+    {"MiniCPM-V 4.7 35B", "35a3_hf_v47_0923", "", "minicpm-v-4.7-35b-a3b",
+     0x663b33972363c49bULL, kMoe35SixBitMixerRoles, "Q4_0_ROCMFP4", "1"},
+};
+
+using TypedNames = std::vector<std::pair<std::string, std::string>>;
+
+// Every row gets a layer number of its own, so the names are unique and the
+// roles stay the same. `expert_type` replaces the packed type of the routed
+// experts.
+TypedNames Moe35Tensors(std::span<const LayoutLine> lines,
+                        const std::string& expert_type) {
+  TypedNames out;
+  for (const LayoutLine& line : lines) {
+    std::istringstream roles(line.roles);
+    for (std::string name; roles >> name;) {
+      if (name.rfind("blk.N.", 0) == 0) {
+        name = "blk." + std::to_string(out.size()) + name.substr(5);
+      }
+      const bool packed_expert = name.find("_exps.") != std::string::npos &&
+                                 std::string_view(line.type) != "Q8_0";
+      out.emplace_back(name, packed_expert ? expert_type : line.type);
+    }
+  }
+  return out;
+}
+
+// WriteTinyGguf with names and types: every tensor has 256 elements.
+void WriteTypedGguf(const fs::path& path, const std::string& arch,
+                    const TypedNames& tensors, const std::string& name,
+                    const std::string& base) {
+  struct Type {
+    std::uint32_t id;
+    std::uint64_t bytes;  // of 256 elements
+  };
+  const std::map<std::string, Type> types = {
+      {"F32", {0, 1024}},           {"Q8_0", {8, 272}},
+      {"Q5_K", {13, 176}},          {"Q6_K", {14, 210}},
+      {"Q4_0_ROCMFP4", {100, 144}}, {"Q4_0_ROCMFP4_FAST", {101, 136}}};
+  std::string bytes = "GGUF";
+  const auto put = [&](auto v) {
+    bytes.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  };
+  const auto put_string = [&](const std::string& text) {
+    put(static_cast<std::uint64_t>(text.size()));
+    bytes += text;
+  };
+  put(std::uint32_t{3});  // version
+  put(static_cast<std::uint64_t>(tensors.size()));
+  // A header without one of the two names has no entry for it.
+  std::vector<std::pair<std::string, std::string>> entries = {
+      {"general.architecture", arch}};
+  if (!name.empty()) {
+    entries.emplace_back("general.name", name);
+  }
+  if (!base.empty()) {
+    entries.emplace_back("general.base_model.0.name", base);
+  }
+  put(static_cast<std::uint64_t>(entries.size()));
+  for (const auto& [key, value] : entries) {
+    put_string(key);
+    put(std::uint32_t{8});  // string
+    put_string(value);
+  }
+  std::uint64_t offset = 0;
+  for (const auto& [name, type] : tensors) {
+    put_string(name);
+    put(std::uint32_t{1});    // dimensions
+    put(std::uint64_t{256});  // elements
+    put(types.at(type).id);
+    put(offset);
+    offset += (types.at(type).bytes + 31) / 32 * 32;
+  }
+  bytes.append((32 - bytes.size() % 32) % 32, '\0');
+  bytes.append(offset, '\0');
+  Write(path, bytes);
+}
+
+// The engine's type rule on the routed experts of a file, draft layer aside
+// (its experts are Q8_0): false when there are none.
+bool PackedExpertLayersFitF16(const std::string& path) {
+  std::string why;
+  const auto reader = superroc::core::GgufReader::OpenFile(
+      path, &why, superroc::core::GgufReader::FileRole::kMetadata);
+  if (reader == nullptr) {
+    Check(false, "read " + path + ": " + why);
+    return false;
+  }
+  std::map<std::string, superroc::core::GgmlType> role;
+  for (const auto& tensor : reader->GetTensors()) {
+    const std::string name(tensor.name);
+    const std::size_t at = name.find("ffn_");
+    if (name.find("_exps.") != std::string::npos &&
+        tensor.type != superroc::core::GgmlType::kQ8_0) {
+      role[name.substr(at)] = tensor.type;
+    }
+  }
+  return role.size() == 3 &&
+         superroc::models::qwen::QwenMoeExpertsFitF16(
+             role["ffn_gate_exps.weight"], role["ffn_up_exps.weight"],
+             role["ffn_down_exps.weight"]);
+}
+
+// A recipe file beside a model page is what `--recipe auto` loads for that
+// page's model. `pages` is the folder docs/models.
+void TestShippedRecipes(const fs::path& pages) {
+  namespace cli = superroc::cli;
+  UnsetFamilyKeys();
+  std::size_t shipped = 0;
+  for (const auto& page : fs::directory_iterator(pages)) {
+    const fs::path file = page.path() / "superroc-recipe.json";
+    if (!fs::exists(file)) {
+      continue;
+    }
+    ++shipped;
+    // The recipe names files that are not here, so read a copy beside empty
+    // ones.
+    const fs::path dir = MakeDir("shipped");
+    fs::copy_file(file, dir / file.filename());
+    std::ifstream in(file);
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    for (std::size_t at = 0; (at = text.find(".gguf\"", at)) != text.npos;) {
+      const std::size_t begin = text.rfind('"', at) + 1;
+      at += 5;
+      Write(dir / text.substr(begin, at - begin), "x");
+    }
+    RecipeSpec spec;
+    if (MustParse(dir / file.filename(), &spec)) {
+      Check(spec.ignored.empty(), page.path().filename().string() +
+                                      ": this build reads every variable of "
+                                      "its recipe");
+    }
+    fs::remove_all(dir);
+  }
+  Check(shipped > 0, "recipe files found in " + pages.string());
+
+  const char* const kExperts = "SUPERROC_MOE_F16_EXPERTS";
+  const char* const kMixers = "SUPERROC_MOE_F16_MIXERS";
+  for (const Moe35File& page : kMoe35Files) {
+    const std::string who(page.name);
+    const fs::path dir = MakeDir("moe35");
+    const bool shipped_recipe = !page.page.empty();
+    RecipeSpec spec;
+    spec.model = "model.gguf";
+    if (shipped_recipe) {
+      std::error_code ec;
+      fs::copy_file(pages / page.page / "superroc-recipe.json",
+                    dir / "superroc-recipe.json", ec);
+      Check(!ec, who + " ships a recipe file");
+      if (ec || !MustParse(dir / "superroc-recipe.json", &spec)) {
+        continue;
+      }
+    }
+    const std::string model = (dir / spec.model).string();
+    const TypedNames tensors = Moe35Tensors(page.roles, page.packed);
+    WriteTypedGguf(model, "qwen35moe", tensors, page.header_name,
+                   page.header_base);
+    std::string err;
+    std::optional<cli::ModelHeaderFacts> facts =
+        cli::ReadModelHeaderFacts(model, &err);
+    Check(facts.has_value() && facts->layout_id == page.layout,
+          who + ": the test file has the published file's layout " + err);
+    const char* plain[] = {"superroc", "serve", "llm", "-m", model.c_str()};
+    Check(!cli::PrescanRecipeEnv({plain, 5}).has_value() &&
+              EnvOr(kExperts, "") == "1" && EnvOr(kMixers, "") == page.mixers,
+          who + ": a passed file gets what it passed with by default");
+    std::optional<cli::FamilyPrescan> start = cli::TakeFamilyPrescan(model);
+    Check(start.has_value() && start->passed && start->tuned && !start->held,
+          who + ": the start says that the tuned switches are on");
+    UnsetFamilyKeys();
+    // The user's own value wins over the row's too.
+    ::setenv(kMixers, "1", 1);
+    Check(!cli::PrescanRecipeEnv({plain, 5}).has_value() &&
+              EnvOr(kExperts, "") == "1" && EnvOr(kMixers, "") == "1",
+          who + ": a switch the user set to 1 stays on");
+    (void)cli::TakeFamilyPrescan(model);
+    UnsetFamilyKeys();
+    for (const char* choice : {"family", "off"}) {
+      const char* asked[] = {"superroc",    "serve",    "llm", "-m",
+                             model.c_str(), "--recipe", choice};
+      Check(!cli::PrescanRecipeEnv({asked, 7}).has_value() &&
+                ::superroc::core::GetEnv(kExperts) == nullptr &&
+                ::superroc::core::GetEnv(kMixers) == nullptr,
+            who + ": --recipe " + choice + " leaves both switches off");
+      (void)cli::TakeFamilyPrescan(model);
+    }
+    ::setenv(kExperts, "0", 1);
+    Check(!cli::PrescanRecipeEnv({plain, 5}).has_value() &&
+              EnvOr(kExperts, "") == "0" && EnvOr(kMixers, "") == page.mixers,
+          who + ": a switch the user set to 0 stays off");
+    (void)cli::TakeFamilyPrescan(model);
+    UnsetFamilyKeys();
+    if (shipped_recipe) {
+      const char* with_recipe[] = {"superroc",    "serve",    "llm", "-m",
+                                   model.c_str(), "--recipe", "auto"};
+      Check(!cli::PrescanRecipeEnv({with_recipe, 7}).has_value() &&
+                EnvOr(kExperts, "") == "1" && EnvOr(kMixers, "") == page.mixers,
+            who + ": --recipe auto gives the same");
+      (void)cli::TakeFamilyPrescan(model);
+      UnsetFamilyKeys();
+    }
+    Check(PackedExpertLayersFitF16(model),
+          who + ": the published file's experts take the F16 prompt route");
+    // The same layout under other names in the header, and under none: another
+    // model, or a copy that was given another name.
+    const struct {
+      const char* what;
+      std::string name;
+      std::string base;
+    } others[] = {
+        {"another model name", "Some other 35B", std::string(page.header_base)},
+        {"another base model", std::string(page.header_name), "Some base 35B"},
+        {"no names", "", ""},
+    };
+    for (const auto& names : others) {
+      const std::string twin = (dir / "twin.gguf").string();
+      WriteTypedGguf(twin, "qwen35moe", tensors, names.name, names.base);
+      facts = cli::ReadModelHeaderFacts(twin, &err);
+      Check(facts.has_value() && facts->layout_id == page.layout &&
+                facts->name == names.name && facts->base_name == names.base,
+            who + ", " + names.what + ": the same layout " + err);
+      const char* twin_plain[] = {"superroc", "serve", "llm", "-m",
+                                  twin.c_str()};
+      Check(!cli::PrescanRecipeEnv({twin_plain, 5}).has_value() &&
+                ::superroc::core::GetEnv(kExperts) == nullptr &&
+                ::superroc::core::GetEnv(kMixers) == nullptr,
+            who + ", " + names.what + ": both switches stay off");
+      start = cli::TakeFamilyPrescan(twin);
+      Check(start.has_value() && !start->passed && !start->tuned &&
+                start->log.size() == 1 &&
+                start->log[0].find("--recipe tuned") != std::string::npos,
+            who + ", " + names.what + ": the log says how to turn them on");
+      UnsetFamilyKeys();
+      const char* tuned[] = {"superroc",   "serve",    "llm",  "-m",
+                             twin.c_str(), "--recipe", "tuned"};
+      Check(!cli::PrescanRecipeEnv({tuned, 7}).has_value() &&
+                EnvOr(kExperts, "") == "1" && EnvOr(kMixers, "") == "1",
+            who + ", " + names.what + ": --recipe tuned turns them on");
+      (void)cli::TakeFamilyPrescan(twin);
+      UnsetFamilyKeys();
+    }
+    // The same tensors with Q6_K experts: another layout. Under its own name
+    // the recipe refuses the file; under the published name the switches are
+    // set, and the type rule keeps the experts on the grouped route.
+    const std::string other = (dir / "other-experts.gguf").string();
+    WriteTypedGguf(other, "qwen35moe", Moe35Tensors(page.roles, "Q6_K"),
+                   page.header_name, page.header_base);
+    facts = cli::ReadModelHeaderFacts(other, &err);
+    Check(facts.has_value() && facts->layout_id != page.layout,
+          who + ": another expert type is another layout " + err);
+    const char* other_plain[] = {"superroc", "serve", "llm", "-m",
+                                 other.c_str()};
+    Check(!cli::PrescanRecipeEnv({other_plain, 5}).has_value() &&
+              ::superroc::core::GetEnv(kExperts) == nullptr &&
+              ::superroc::core::GetEnv(kMixers) == nullptr,
+          who + ": a layout that was not measured keeps both switches off");
+    start = cli::TakeFamilyPrescan(other);
+    Check(start.has_value() && !start->passed && !start->tuned,
+          who + ": the start says that nothing was turned on");
+    if (shipped_recipe) {
+      const char* wrong[] = {"superroc",    "serve",    "llm", "-m",
+                             other.c_str(), "--recipe", "auto"};
+      const std::optional<int> refused = cli::PrescanRecipeEnv({wrong, 7});
+      Check(refused.has_value() && *refused == 2 &&
+                ::superroc::core::GetEnv(kExperts) == nullptr &&
+                ::superroc::core::GetEnv(kMixers) == nullptr,
+            who + ": the recipe is refused for a file of another name");
+    }
+    Check(!PackedExpertLayersFitF16(other),
+          who + ": experts of another type do not take the F16 prompt route");
+    UnsetFamilyKeys();
+    fs::remove_all(dir);
+  }
+}
+
 }  // namespace
 
 void TestHubCacheLinks() {
@@ -1724,7 +2278,8 @@ void TestHubCacheLinks() {
   fs::remove_all(root);
 }
 
-int main() {
+// An argument names the folder with the model pages (docs/models).
+int main(int argc, char** argv) {
   TestGoodFile();
   TestDflashDrafterFile();
   TestRefusals();
@@ -1733,11 +2288,14 @@ int main() {
   TestSymlinkAndNegative();
   TestHubCacheLinks();
   TestCanonicalMerge();
+  TestThinkingFlagsMerge();
   TestAppliedSubset();
   TestFileArgsMerge();
   TestEnvPrecedence();
   TestCmdlinePrecedence();
   TestRelativeFiles();
+  TestOverlayFileList();
+  TestSplitOverlayFiles();
   TestRawScan();
   TestEnvSafety();
   TestPrescan();
@@ -1748,6 +2306,9 @@ int main() {
   TestFamilyPrescan();
   TestCheckedLayouts();
   TestRecipeSettingAndOtherCommands();
+  if (argc > 1) {
+    TestShippedRecipes(argv[1]);
+  }
   if (failures == 0) {
     std::cout << "recipe_test PASS\n";
     return 0;

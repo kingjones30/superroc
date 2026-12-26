@@ -27,9 +27,14 @@ text program and its declared tokenizer, weights and execution preset.
 **Model identity**
 
 - `mmproj` (`--mmproj FILE`) — the vision projector of a model that reads
-  images (Qwen, Qwen4-35B-A3B, Inkling 2 Mini, Ling-VL). A model without
+  images (Qwen, Qwen4-35B-A3B, Inkling 2 Mini, NemoChonk, Ling-VL). A model without
   vision input refuses it at load (for example `flint does not support
-  vision`).
+  vision`). `--mmproj off` starts without images on models that find the file
+  beside the model by themselves (Qwen3.8-27B, Flash-Next, Qwen4-35B-A3B).
+- `--companions auto|off` — load the drafter and tower next to the model.
+  `auto` is the default for `loom-gguf:`, `off` for a plain path. A plain
+  path with `auto` uses `*.gguf` files beside the model. A command-line or
+  recipe drafter or tower flag wins over the bundle entry it replaces.
 - `acceptAnyModelName` (`--accept-any-model-name`) — accept any `model`
   value in text requests, for launchers that forward their own model name.
 - `servedModelName` — the name the server reports to clients (for example in
@@ -44,6 +49,9 @@ text program and its declared tokenizer, weights and execution preset.
   text model. The warm-up takes the first-use costs (kernel code, decode
   graphs, draft buffers, fresh scratch pages) off the first request; it is
   not counted in the request metrics.
+- `--strict-warmup` — exit with an error when the warm-up generation fails, so a
+  model that cannot answer is never reported ready. Without it a failed warm-up is
+  logged as a warning and the server still starts.
 - `prefillChunk` — prompt tokens processed between active decode steps in
   HTTP serving. Model runtimes choose their own internal prefill batch sizes.
 - `maxTokens` — maximum number of tokens a request may generate. In practice:
@@ -86,11 +94,17 @@ text program and its declared tokenizer, weights and execution preset.
   `"xhigh"`, `"max"`) — model instructions controlling reasoning depth,
   not a token limit. Auto selects Qwen `xhigh` or DeepSeek `high`; more effort
   can increase response time and generated tokens.
-- `chatTemplateKwargs` (`--chat-template-kwargs JSON`) — default chat
-  template arguments, a JSON object. The server reads `reasoning_strength`
-  (a non-empty string) from it: Inkling 2 Mini takes `none`, `minimal`,
-  `low`, `medium`, `high` (its default), `xhigh`, `max` or a number from 0.0
-  to 0.99, and Muse Glimmer reads it too.
+- `chatTemplateKwargs` (`--chat-template-kwargs JSON`) — the same defaults
+  by their chat template names, a JSON object with any of `enable_thinking`,
+  `thinking`, `thinking_mode`, `thinking_option`, `reasoning_effort`,
+  `reasoning_strength`, `thinking_budget` and `preserve_thinking`.
+  `reasoning_strength` is the template's own level: Inkling 2 Mini takes
+  `none`, `minimal`, `low`, `medium`, `high` (its default), `xhigh`, `max` or
+  a number from 0.0 to 0.99, and Muse Glimmer and Qwen4 read it too. `none`,
+  `off` and zero turn thinking off. `--think`, `--reasoning-effort`,
+  `--preserve-thinking` and `--reasoning-budget` win over a key that says
+  something else. The log names such a key, a key that the server does not read
+  and a wrong value, which is ignored.
 - `reasoningBudget` (`--reasoning-budget N`) — reasoning tokens before the
   end of reasoning is forced: -1 (default) no limit, 0 none.
 - `preserveThinking` (`"on"` / `"off"` / `"auto"`) — whether earlier turns'
@@ -104,16 +118,23 @@ text program and its declared tokenizer, weights and execution preset.
   The default (0) is half of free RAM, at most 32 GiB.
 - `cacheFloorBytes` (`--cache-floor-bytes N`) — host RAM the RAM cache always
   leaves free. The default is the smaller of 20 GiB and a sixth of the
-  machine's memory; 0 turns the floor off.
+  machine's memory; on NemoChonk, Gemma 4, Raon 1 and Ling 3 a container also
+  keeps a sixth of its own limit free. 0 turns the floor off. Below the default
+  floor the cache
+  still keeps 0.5 GB while 4 GiB stay free, but not below one given here.
+  By default the last 4 GiB stay with the system, even when the cache then keeps
+  less.
 - `cacheDisk` — an on-disk cache of computed prompt state, reused across
   requests and restarts. In practice: repeated or shared prompts get much
   faster; costs disk space. On by default (`auto`): a per-model directory
-  under the user cache dir, 8 GiB, right-sized to the free space; unwritable
-  or too small falls back to RAM only with a warning. `off` turns the tier
+  under the user cache dir, sized from the loaded model (room for 16
+  checkpoints of 24K tokens, 8 to 32 GiB, at most a quarter of the free space);
+  unwritable or too small falls back to RAM only with a warning. `off` turns the tier
   off; an explicit directory keeps the strict behaviour. Give each Flash-Next
   server its own directory: one Flash-Next server owns it, and a second one
   falls back to RAM with a warning instead of failing.
-- `cacheDiskBytes` — the maximum size of that cache on disk. Flash-Next also
+- `cacheDiskBytes` — the maximum size of that cache on disk; when set, it
+  replaces the automatic size. Flash-Next also
   counts unfinished writes, and lowering it removes its oldest checkpoints
   (by creation) at the next start.
 - `cacheDiskStagingBytes` — RAM used to move cache entries to and from disk.
@@ -128,13 +149,15 @@ must reproduce the target's tokens; sampled decoding must preserve the target's
 distribution, but need not match an autoregressive run's sequence for the same
 seed. Speed depends on acceptance and verification cost.
 
-- `speculative` — `dflash2`, `dspark`, `mtp` or `off`. HTTP serving
-  supports all three; each family accepts only some and refuses the others
-  at load: `dflash2` for Qwen3.8-27B, Flint, Inkling 2, LFM2 and llama-family
-  files; `dspark` for DeepSeek V4 Flash and Inkling 2; `mtp` for models with a
-  supported MTP head, and for Qwen4-35B-A3B and Qwen3.8-Flash-Next only `mtp`
-  with `--mtp-model`. With no value, a dense Qwen model file that carries its
-  own MTP block is served with `mtp`, and a server given `--dspark-model` uses
+- `speculative` — `dflash2`, `dspark`, `mtp`, `dflash2+mtp` or `off`.
+  HTTP serving supports all four; each family accepts only some and refuses
+  the others at load: `dflash2` for Qwen3.8-27B, Flint, Inkling 2, LFM2 and
+  llama-family files; `dspark` for DeepSeek V4 Flash and Inkling 2; `mtp`
+  for models with a supported MTP head, and for Qwen4-35B-A3B `mtp`
+  with `--mtp-model`; `dflash2+mtp` for Qwen4-35B-A3B with `--dflash-model`
+  and `--mtp-model`. With no value, a Qwen model file that carries its own MTP
+  block is served with `mtp` (a mixture-of-experts file only when the block's
+  experts are in Q8_0), and a server given `--dspark-model` uses
   `dspark`; every other model is served without a drafter.
 - `dflashModel` — path to the DFlash2 companion draft.
 - `dsparkModel` — path to the DSpark support GGUF (DeepSeek V4 Flash) or the
@@ -146,7 +169,8 @@ seed. Speed depends on acceptance and verification cost.
   refused.
 - `draftTokens` — maximum tokens drafted per step. Wider drafts go faster
   when the guesses are accepted and waste work when they are rejected. The
-  default is 7; an MTP block of a dense Qwen model drafts 4 when no value is
+  default is 7, and 5 for `dflash2+mtp`; MTP drafts 4 on dense Qwen models, 3 on
+  `qwen35moe` models, 7 on Gemma 4 31B and 5 on Gemma 4 26B when no value is
   given. MTP on the Qwen family takes at most 7.
 - `draftPolicy` (`"fixed"` / `"adaptive"`) — DFlash2 block-length policy;
   defaults to adaptive.
@@ -154,18 +178,30 @@ seed. Speed depends on acceptance and verification cost.
   DeepSeek DSpark drafter and the MTP drafter of Qwen4-35B-A3B and Flash-Next
   require the default of one.
 - `promptLookup` (`--prompt-lookup`) — copy draft tokens from the session's
-  own text when it repeats (Qwen-chassis sessions such as Qwen3.8-27B and
-  Flint), with or without a draft model. Inkling 2 Mini refuses it at load;
-  Qwen4-35B-A3B and Flash-Next accept it but it has no effect; their engine
-  always uses its own copy drafting. `serve llm --help` does not list this flag; `prompt`, `chat` and
-  `bench` do not take it.
+  own text when it repeats: code that is edited, a quoted passage, a table.
+  It is on by default beside a draft model for Qwen3.8-27B and the other Qwen3.5-type models, the
+  35B mixtures, LFM2.5, Flint, Nanbeige, Muse Glimmer, Inkling 2 Mini, Gemma 4 and NemoChonk;
+  `--no-prompt-lookup` turns it off, also where a recipe asks for it. Without a draft model it is on for
+  the 35B mixtures, unless `--speculative off` is given, and has to be asked for elsewhere. A pair of drafters (`dflash2+dspark`) and MiniCPM5 do not take it.
+  Qwen4-35B-A3B and Flash-Next turn copy drafting on with it beside `mtp`; beside
+  `dflash2+mtp` it is refused at load. A file that the prompt shows with line numbers (a number, then
+  a tab, `:`, `|` or an arrow) is copied without them; `SUPERROC_LOOKUP_NUMBERED=0` turns that off.
+  A reply that writes such a file escaped also copies the prompt as inside a JSON string; `SUPERROC_LOOKUP_ESCAPED=0`
+  turns that off, on by default. The text of a reply never changes.
+  Requests with a temperature copy from their prompt too, with exact sampling; `SUPERROC_LOOKUP_SAMPLED=0` leaves them
+  to the draft model. Requests that run together still share their draft steps and the reads of the draft model;
+  `SUPERROC_LOOKUP_BATCH=0` drafts them one after another.
+  Where the text ends in a short pattern that it already shows twice in full (table rules, zeros, repeated rows), the copy
+  goes on with the pattern; `SUPERROC_LOOKUP_PERIODIC=0` stops it at the end of the text.
+  `serve llm --help` does not list this flag; `prompt`, `chat` and `bench` do not take it.
 
 **Recipe**
 
 - `--recipe family|tuned|auto|PATH|off` — the engine switches a model runs
   with. `family` turns on the exact speed switches built in for the model's
   family; without `--recipe` they are on for a file whose storage layout
-  they were checked with; `tuned` adds the family's quality-gated ones; `auto`
+  they were checked with; `tuned` adds the family's quality-gated ones, which
+  are also on by default for a model file that passed with them; `auto`
   also loads the `superroc-recipe.json` beside `--model` (engine variables,
   sidecar files and tuning flags); a path loads that recipe file; `off`
   applies nothing. The command line and the environment take precedence over
@@ -183,10 +219,36 @@ each model.
   the file's count. An MTP draft head keeps the file's count. Fewer experts
   read fewer weights per token and cost some quality: check the model's
   perplexity before relying on a value.
+- `SUPERROC_EXPERT_FLOOR=SHARE` — Qwen4, Qwen3.8 Flash-Next and NemoChonk:
+  a routed expert that holds less than this share of its token's routing
+  weight counts as nothing (the expert with the largest probability always
+  stays). In reply passes its weights are not read either, so a pass takes
+  less time; NemoChonk prompt passes keep the same experts at the same
+  speed, with the weight zeroed. Off by default. Replies change (and
+  NemoChonk prompts too): check the model's perplexity before relying on a
+  value.
+- `SUPERROC_EXPERT_KEEP=N` — the same models: at most N of a token's routed
+  experts count, the heaviest ones. Unlike `SUPERROC_ROUTED_EXPERTS` it leaves
+  the file's number of slots alone, so every fused reply kernel still runs.
+  Same quality as routing N experts.
+- `SUPERROC_FN_DRAFT_RANK=N` — Qwen3.8 Flash-Next only: the drafter ranks its
+  word list on the first N columns of every row (256, 512 or 768; anything else
+  off), then computes the best `SUPERROC_FN_COMPACT_K` rows exactly; the first
+  4096 rows and the words of the request are always exact. Drafts only, replies
+  do not change. N=512 measured 80.1 against 78.3 tokens a second with the same
+  accepted drafts.
+- `SUPERROC_EXPERT_TAIL=SHARE` — Qwen4 and Qwen3.8 Flash-Next: the lightest
+  experts of a token count as nothing while together they weigh at most this
+  share of the token's sum (the first expert always stays, at most 0.5). In
+  reply passes their weights are not read either, so a pass takes less time;
+  prompts keep their speed. Off by default. Replies change: check the model's
+  perplexity before relying on a value.
 - `SUPERROC_TENSOR_OVERLAY=FILE` — read the tensors of a small GGUF in place
   of the model file's tensors of the same name and shape; their types may
-  differ. The engine cannot tell one file of a model from another, so use an
-  overlay only with the file it was made for. Flash-Next loads
+  differ. Several files join with ';' (`A.gguf;B.gguf`) and apply in order, so
+  the later file wins a tensor both hold. The engine cannot tell one file of
+  a model from another, so use an overlay only with the file it was made for.
+  Flash-Next loads
   `ffn_gate_inp` and `ffn_gate_inp_shexp` as one tensor: an overlay must give
   both the same type. The overlay is for the model file: a draft model, an MTP
   head or a vision projector in another file is read as it is.
@@ -219,11 +281,15 @@ each model.
   prompt pass, so a prompt of up to 16,896 tokens runs as one pass. The
   checkpoints and the reply stay the same. On by default for Qwen4-35B-A3B;
   `0` ends a pass at each checkpoint.
+- `SUPERROC_INPASS_CHECKPOINT=0` — Qwen3.8 9B and 27B, the Qwen MoE models,
+  Flint, Flint 1.1, North Mini Code and MiniCPM5: a prompt pass ends at each
+  position the conversation cache saves.
+  By default the prompt runs in whole passes and is saved afterwards.
 - `SUPERROC_CANONICAL_CACHE=1` — a conversation gets the same reply whether
   the server saw it turn by turn or reads it in one request: a finished
   request leaves only prompt checkpoints, the next one reads the previous
-  reply as prompt, dense Qwen prompt passes take one kernel route at every
-  size, and Flash-Next prompts are cut only where the cut does not change
+  reply as prompt, Qwen prompt passes take one kernel route at every size
+  (for a mixture of experts the slower one, without the 16-bit experts), and Flash-Next prompts are cut only where the cut does not change
   the state. See "The same reply for the same history" in
   [the cache guide](KV-CACHE.md) for what it covers and costs.
 - `SUPERROC_FN_PREP_ATTN_SPLIT=1`, `SUPERROC_FN_FUSE_MOE_COMBINE=1`,
@@ -255,10 +321,25 @@ each model.
   path until the guard fires. A malformed value fails server startup. Each
   firing logs one server line, and the request's completed line carries
   `loop_guard_fired=0|1`.
+- `SUPERROC_REASONING_ANSWER_WATCH=<times>:<gap>` — opt-in stop for a thought
+  that has its answer and goes on, for example `3:200`: the reasoning end is
+  forced when the thought stated the same letter A to J or whole number `times`
+  times in a row, each at least `gap` characters apart. Beside the loop guard or
+  alone; greedy requests keep their fast path as with it. A malformed value fails
+  server startup, and the completed line carries `answer_watch_fired=0|1`. See
+  [Reasoning controls](SERVER.md#reasoning-controls).
+- `SUPERROC_REASONING_OPEN_MESSAGE=<text>` (or `--reasoning-open-message TEXT`,
+  which wins) — words at the very beginning of every thought, at the end of the
+  prompt, for models whose prompt opens the thought. Unset or empty writes none.
+- `SUPERROC_THINK_LOG=<absolute path>` — one JSON line for every finished reply
+  that held a thought, with the thought itself. It holds the content of
+  conversations: for the owner of the machine, off unless it is set.
 - `SUPERROC_REASONING_CLOSE_MESSAGE=<text>` (or `--reasoning-close-message
-  TEXT`, which wins) — opt-in sentence emitted before the forced reasoning
-  end when the reasoning budget or the loop guard fires, tokenized once with
-  the normal tokenizer. Unset or empty keeps today's forced end byte for byte.
+  TEXT`, which wins) — words in front of the reasoning end that the reasoning
+  budget, the loop guard or the answer watch forces, counted inside the budget.
+  Unset leaves it to the model (Gemma 4 has a sentence of its own, the others have
+  none), empty writes none, and a request's `reasoning_budget_message` wins. See
+  [Reasoning controls](SERVER.md#reasoning-controls).
 - `SUPERROC_REASONING_BAN=<word>,<word>,...` — opt-in ban for reasoning, for
   example `Wait,wait,Hmm,hmm,Alternatively,alternatively`. At startup each
   word matches the vocabulary tokens whose decoded text, with leading
@@ -406,8 +487,9 @@ All commands support `--help`; `superroc --version` (or `-v` as the first
 argument) prints the version. Inside `serve llm`, `-v` means `--verbose`.
 Unknown options and invalid combinations return an error instead of being
 ignored. `prompt`, `chat` and `bench` take no `--recipe`, `--context` or
-`--prompt-lookup`; they apply the exact family switches, or the mode set by
-`SUPERROC_RECIPE`.
+`--prompt-lookup`; they apply the same default as `serve` (the exact family
+switches, and the tuned ones for a model file that passed with them),
+or the mode set by `SUPERROC_RECIPE`.
 
 ### Server mode
 

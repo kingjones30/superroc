@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 // Opaque declaration of the shared weight-format enum (definition in
 // src/core/gguf_reader.hpp, which needs C++20 library types the device
@@ -23,6 +24,10 @@
 namespace superroc::core {
 enum class GgmlType : std::uint16_t;
 }  // namespace superroc::core
+
+namespace superroc::hip::split_head {
+class Rows;
+}  // namespace superroc::hip::split_head
 
 namespace superroc::models::nemochonk::rocm {
 
@@ -85,6 +90,9 @@ bool NcGemvLaunch(const NcGemvMatrix* matrices, std::uint32_t count,
 /// activation row, while each weight row is read once for all rows. Returns
 /// false, launching nothing, for an unsupported shape or a `tokens` outside
 /// 2..8; returns false after a launch error.
+// Three-row screen, before masking and Q8 rescoring. Fixed width 3072.
+bool NcScreen267(const void* fp4, const float* x, float* y, unsigned rows,
+                 bool alternate);
 // Approximate FP4 shortlist with Q8 refinement. Opt-in online decoding only.
 bool NcShortHead(const void* q8, const void* fp4, const float* x, float* y,
                  unsigned rows, unsigned cols, unsigned tokens, float* peak,
@@ -92,6 +100,13 @@ bool NcShortHead(const void* q8, const void* fp4, const float* x, float* y,
 bool NcGemvVerifyM(const void* weights, core::GgmlType type, const float* x,
                    float* y, std::uint64_t rows, std::uint64_t cols,
                    std::uint32_t tokens, hipStream_t stream = nullptr);
+
+/// The output head's rows for the two-stage head (split_head.hpp); null for a
+/// head that is not Q8_0 in rows of 32 lanes. Its full head is NcGemvLaunch
+/// for one input row and NcGemvVerifyM for more.
+std::unique_ptr<superroc::hip::split_head::Rows> NcSplitHeadRows(
+    const void* weights, core::GgmlType type, std::uint32_t rows,
+    std::uint32_t cols);
 
 /// Screened output head work buffers, owned by the caller (one set per
 /// session). `screen` holds one float per output row, `survivors` holds up

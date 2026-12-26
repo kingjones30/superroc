@@ -8,7 +8,7 @@ benchmark/tuning executables; Python tools run from this source tree.
 
 | Directory | Purpose |
 | --- | --- |
-| `bench/` | Kernel microbenchmarks, hipBLASLt tuning, and direct speculative-corpus checks; `model-bench.py` drives per-model BENCHMARKS.md tables against each model's reference |
+| `bench/` | Kernel microbenchmarks, hipBLASLt tuning, and direct speculative-corpus checks; `model-bench.py` drives per-model BENCHMARKS.md tables against each model's reference; `compare_builds.py` compares the speed of two or more builds |
 | `prof/` | rocprofv3 capture, stage summaries, and ISA inspection |
 | `serving/` | HTTP serving benchmarks |
 | `release-gate/` | Black-box release checks against one or two running servers: repeatability, A/B reply equality, prompt cache, streaming, concurrency, sampling seeds, length cuts, error replies and speed with a measured noise band |

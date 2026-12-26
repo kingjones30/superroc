@@ -1,5 +1,6 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <cstdio>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -27,7 +28,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
     // LFM2 has no DeltaNet replay log: its committed rows are re-run
     // through the real decode step so the short-conv state advances.
     if (!weights_.config.lfm2 && arena_.CanReplaySsmPosition(pos)) {
-      ReplaySsmState(pos);
+      if (!arena_.KeepLoggedRows(pos, 1))
+        ReplaySsmState(pos);
       return 0;
     }
     replaying_ssm_state_ = false;
@@ -38,15 +40,20 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   }
 
   arena_.MarkSsmReplayPosition(pos);
-  // One recurrent pass per step. Its buffer pair is part of the graph key below
-  // because the captured launches bake the state pointers.
-  const auto recurrent_state = arena_.BeginRecurrentWrite();
   last_hidden_offset_ = 0;
   const auto& config = weights_.config;
   const std::size_t sequence_length = static_cast<std::size_t>(pos) + 1;
   const bool use_split_k_decode = detail::IsSplitKDecodeAttentionSupported(
       sequence_length, config.num_attention_heads, config.num_key_value_heads,
       config.head_dim);
+  // One recurrent pass per step. Its buffers are part of the graph key below
+  // because the captured launches bake the state pointers.
+  std::optional<RecurrentLogPass> logged;
+  QwenRecurrentStateIo recurrent_state;
+  if (LogsRecurrence(1, arena_.stream))
+    logged = arena_.BeginRecurrentLogPass(pos, 1, arena_.stream);
+  else
+    recurrent_state = arena_.BeginRecurrentWrite();
 
   auto scratch = arena_.GetScratchView();
   auto* d_out_token = scratch.decode.sampled_token.data();
@@ -56,6 +63,31 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   HIP_CHECK(hipMemcpyAsync(scratch.decode.prompt_tokens.data(), in_params,
                            sizeof(in_params), hipMemcpyHostToDevice,
                            arena_.stream));
+
+  // The step then leaves the head's input in `normed` and the two-stage head
+  // follows it, outside of a captured graph.
+  const bool two_stage = compute_logits && WantsTwoStageHead();
+  if (compute_logits)
+    last_kept_.Clear();
+  const detail::DeferOutputHead defer(arena_, two_stage);
+  const auto run_two_stage_head = [&]() -> tokenization::TokenId {
+    const HeadPart part{this, 1};
+    tokenization::TokenId token = 0;
+    const float* input = config.inkling2 ? arena_.GetInkling2Scratch().normed
+                                         : scratch.decode.normed.data();
+    if (RunTwoStageHead({&part, 1}, false, input, {&token, 1}, arena_.stream))
+      return token;
+    two_stage_->Whole(input, LastLogits(), arena_.stream);
+    LaunchBatchedGPUArgmax(LastLogits(), d_out_token, 1,
+                           config.inkling2 && config.vocab_size_unpadded != 0
+                               ? config.vocab_size_unpadded
+                               : config.vocab_size,
+                           scratch.ffn.out, arena_.stream);
+    HIP_CHECK(hipMemcpyAsync(&token, d_out_token, sizeof(token),
+                             hipMemcpyDeviceToHost, arena_.stream));
+    HIP_CHECK(hipStreamSynchronize(arena_.stream));
+    return CheckedSampleToken(token, config.vocab_size);
+  };
 
   // GLIMMER: host audit can throw. Do not capture this path in a HIP graph.
   // AUTO changes the launch grid (n_splits) with the live context, but
@@ -70,10 +102,21 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   const bool flint_graph_auto = config.flint && FlintGraphAutoEnabled() &&
                                 FlintGraphEnabled() && FlintSplitKEnabled() &&
                                 FlintSplitsAutoEnabled();
+  // Stock expert formats read the routed ids back on the host and wait for
+  // the stream inside the step, which a capture cannot record: those models
+  // run the step eager.
+  bool flint_stock_experts = false;
+  if (config.flint) {
+    for (const auto& layer : weights_.layers) {
+      flint_stock_experts =
+          flint_stock_experts || (layer.is_moe && layer.moe_kquant);
+    }
+  }
   const bool flint_eager_only =
-      config.flint && (!FlintGraphEnabled() || !FlintSplitKEnabled() ||
-                       (FlintSplitsAutoEnabled() && !FlintGraphAutoEnabled()));
-  if (config.attention_only || config.lfm2 || flint_eager_only ||
+      config.flint &&
+      (flint_stock_experts || !FlintGraphEnabled() || !FlintSplitKEnabled() ||
+       (FlintSplitsAutoEnabled() && !FlintGraphAutoEnabled()));
+  if (cpu_prefix_ || config.attention_only || config.lfm2 || flint_eager_only ||
       config.cohere2moe || config.llama || config.inkling2) {
     const float* step_row = nullptr;
     if (config.inkling2) {
@@ -91,10 +134,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
       }
     }
     ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos, compute_logits,
-                      recurrent_state, &vision_input_, step_row);
+                      recurrent_state, &vision_input_, step_row,
+                      cpu_prefix_.get());
     if (!compute_logits) {
       return 0;
     }
+    if (two_stage)
+      return run_two_stage_head();
     std::uint32_t next_token_id = 0;
     // INKLING2: the loop step argmaxes into its own scratch, not the shared
     // decode slot this branch otherwise reads.
@@ -119,6 +165,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   }
   graph_key.workload_identity = ExtendQwenGraphWorkloadIdentity(
       graph_key.workload_identity, arena_.RecurrentIoIdentity());
+  if (two_stage) {
+    graph_key.workload_identity =
+        ExtendQwenGraphWorkloadIdentity(graph_key.workload_identity, 1);
+  }
   // Fold the full-layer split count into the key so each split class
   // captures its own grid; non-AUTO paths use [0] exactly as the old
   // single executor.
@@ -164,8 +214,17 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
           "run (dense decode runs eager).\n");
     }
   }
+  const RecurrentLogPass* const log_pass = logged ? &*logged : nullptr;
   if (graph_rejections == QwenGraphRejection::kNone &&
       (!config.is_moe || config.flint) && !detail::VerifyDebugEnabled()) {
+    // A captured step reads there where its recurrent state stands.
+    std::optional<RecurrentLogPass> recorded = logged;
+    if (recorded) {
+      recorded->live = arena_.RecurrentPlaceOnGpu();
+      HIP_CHECK(hipMemcpyAsync(arena_.RecurrentPlaceOnGpu(), &recorded->place,
+                               sizeof(recorded->place), hipMemcpyHostToDevice,
+                               arena_.stream));
+    }
     if (graph_executor.IsCapturedFor(graph_key)) {
       launch_captured_graph();
     } else {
@@ -175,7 +234,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
       const bool ok =
           graph_executor.TryCapture(arena_.stream, graph_key, [&]() {
             ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos,
-                              compute_logits, recurrent_state, &vision_input_);
+                              compute_logits, recurrent_state, &vision_input_,
+                              nullptr, nullptr,
+                              recorded ? &*recorded : nullptr);
           });
       if (ok) {
         launch_captured_graph();
@@ -192,17 +253,21 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
                        "eager for this session.\n");
         }
         ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos,
-                          compute_logits, recurrent_state, &vision_input_);
+                          compute_logits, recurrent_state, &vision_input_,
+                          nullptr, nullptr, log_pass);
       }
     }
   } else {
     ExecuteDecodeStep(arena_, weights_, policy_, token_id, pos, compute_logits,
-                      recurrent_state, &vision_input_);
+                      recurrent_state, &vision_input_, nullptr, nullptr,
+                      log_pass);
   }
 
   if (!compute_logits) {
     return 0;
   }
+  if (two_stage)
+    return run_two_stage_head();
 
   std::uint32_t next_token_id = 0;
   HIP_CHECK(hipMemcpyAsync(&next_token_id, d_out_token, sizeof(std::uint32_t),

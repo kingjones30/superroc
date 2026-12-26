@@ -29,6 +29,11 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/fp4_f16.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "tests/testing/or_inf.hpp"
+#include "tests/testing/parallel_ranges.hpp"
+#include "tests/testing/step_set.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 namespace rocm = superroc::models::qwen38_flash_next::rocm;
@@ -84,8 +89,32 @@ __global__ void DecodeCheckKernel(const std::uint8_t* blocks,
   __builtin_memcpy(out + static_cast<std::size_t>(i) * 32, h, 64);
 }
 
+// The same with the short decode of the register-weight tile.
+__global__ void DecodeTailCheckKernel(const std::uint8_t* blocks,
+                                      std::uint16_t* out, int n_blocks,
+                                      int stride) {
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= n_blocks) {
+    return;
+  }
+  const std::uint8_t* blk = blocks + static_cast<std::size_t>(i) * stride;
+  std::uint32_t code4[4];
+  std::uint32_t tail = 0;
+  __builtin_memcpy(code4, blk, 16);
+  __builtin_memcpy(&tail, blk + stride - 4, 4);
+  std::uint32_t h[16];
+  if (stride == 17) {
+    fp4::Fp4DecodeBlockTail<true>(code4, tail, h, h + 8);
+  } else {
+    fp4::Fp4DecodeBlockTail<false>(code4, tail, h, h + 8);
+  }
+  __builtin_memcpy(out + static_cast<std::size_t>(i) * 32, h, 64);
+}
+
 // 4(a): every nibble value in both halves, every scale byte, both types.
-// Type 100 runs the full 256x256 (s0, s1) cross product.
+// Type 100 runs the full 256x256 (s0, s1) cross product. Both device decodes
+// and the host packer of expanded weights must give the same bits, and every
+// zero must be +0: the matrix instruction returns other low bits for -0.
 void DecodeExactness() {
   g_hip_case = __func__;
   for (int type = 100; type <= 101; ++type) {
@@ -121,8 +150,18 @@ void DecodeExactness() {
     std::vector<std::uint16_t> out(static_cast<std::size_t>(n_blocks) * 32);
     LFP_HIP_CHECK(
         hipMemcpy(out.data(), d_out, out.size() * 2, hipMemcpyDeviceToHost));
+    DecodeTailCheckKernel<<<(n_blocks + threads - 1) / threads, threads, 0,
+                            nullptr>>>(d_blocks, d_out, n_blocks, stride);
+    LFP_LAUNCHED();
+    LFP_HIP_CHECK(hipDeviceSynchronize());
+    std::vector<std::uint16_t> out_tail(out.size());
+    LFP_HIP_CHECK(hipMemcpy(out_tail.data(), d_out, out.size() * 2,
+                            hipMemcpyDeviceToHost));
+    Check(out == out_tail,
+          "4a the two decodes differ type " + std::to_string(type));
     double max_abs = 0.0;
     long bit_bad = 0;
+    long zeros = 0;
     for (int b = 0; b < n_blocks; ++b) {
       const std::uint8_t* blk = &blocks[static_cast<std::size_t>(b) * stride];
       for (int j = 0; j < 32; ++j) {
@@ -137,19 +176,20 @@ void DecodeExactness() {
         const __half rh = __float2half_rn(ref);
         std::uint16_t want = 0;
         __builtin_memcpy(&want, &rh, 2);
-        // Signed zeros: the oracle's F32 (-x)*(+0) is -0, while the
-        // kernel's hfma(code, scale, +0) normalizes every signed zero to
-        // +0 (including code 8). Value-equal (|+0 - -0| == 0) and harmless
-        // to every gate (comparisons, exp/log, argmax ties). Only a
-        // non-sign-zero diff may fail.
-        const bool both_zero = (got & 0x7FFF) == 0 && (want & 0x7FFF) == 0;
-        if (got != want && !both_zero) {
+        // The reference's F32 (-x)*(+0) is -0; the device rule is +0.
+        if ((want & 0x7FFF) == 0) {
+          want = 0;
+          ++zeros;
+        }
+        const unsigned nib = (blk[j % 16] >> (j < 16 ? 0 : 4)) & 15U;
+        const std::uint8_t scale = blk[fast || j < 16 ? 16 : 17];
+        if (got != want || superroc::core::ssm86::Product(scale, nib) != want) {
           ++bit_bad;
         }
       }
     }
-    std::printf("4a type=%d blocks=%d max_abs=%.3g bitwise_bad=%ld\n", type,
-                n_blocks, max_abs, bit_bad);
+    std::printf("4a type=%d blocks=%d max_abs=%.3g bitwise_bad=%ld zeros=%ld\n",
+                type, n_blocks, max_abs, bit_bad, zeros);
     Check(max_abs == 0.0, "4a max_abs != 0 type " + std::to_string(type));
     Check(bit_bad == 0, "4a bitwise mismatch type " + std::to_string(type));
     LFP_HIP_CHECK(hipFree(d_blocks));
@@ -201,31 +241,14 @@ std::vector<std::uint8_t> MakeQ80(std::size_t m, std::size_t k) {
   return w;
 }
 
-// F64 dot of one (token, row) over K-ascending exact dequantized weights.
-double RefDot(const std::uint8_t* wrow, int qtype, const __half* xrow,
-              std::size_t k) {
-  double acc = 0.0;
-  for (std::size_t i = 0; i < k; ++i) {
-    const double wv = superroc_fp4_elem(qtype, wrow, static_cast<int>(i));
-    __half h = xrow[i];
-    acc += wv * static_cast<double>(__half2float(h));
-  }
-  return acc;
-}
-
-double RefDotQ80(const std::uint8_t* wrow, const __half* xrow, std::size_t k) {
-  double acc = 0.0;
+// One Q8_0 row as F32: the half scale times a signed byte is exact in F32.
+void DequantRowQ80(const std::uint8_t* wrow, float* out, std::size_t k) {
   for (std::size_t i = 0; i < k; ++i) {
     const std::uint8_t* blk = wrow + (i / 32) * 34;
     __half d;
     __builtin_memcpy(&d, blk, 2);
-    const auto q = static_cast<const std::int8_t*>(
-        static_cast<const void*>(blk + 2))[i % 32];
-    __half h = xrow[i];
-    acc += static_cast<double>(__half2float(d)) * q *
-           static_cast<double>(__half2float(h));
+    out[i] = __half2float(d) * static_cast<std::int8_t>(blk[2 + i % 32]);
   }
-  return acc;
 }
 
 void GemmCase(std::size_t batch, std::size_t m, std::size_t k, bool fast) {
@@ -280,19 +303,38 @@ void GemmCase(std::size_t batch, std::size_t m, std::size_t k, bool fast) {
     }
   }
   Check(finite, "non-finite output");
+  // F64 dots over K-ascending exact dequantized weights: refs[row][token].
+  std::vector<float> xs(n_tt * k);
+  for (std::size_t b = 0; b < n_tt; ++b) {
+    const std::size_t t = batch <= 96 ? b : b * batch / n_tt;
+    for (std::size_t i = 0; i < k; ++i) {
+      xs[b * k + i] = __half2float(xh[t * k + i]);
+    }
+  }
+  std::vector<double> refs(n_rt * n_tt), refs_q(n_rt * n_tt);
+  superroc::test::ParallelRanges(n_rt, [&](std::size_t begin, std::size_t end) {
+    std::vector<float> row(k);
+    for (std::size_t a = begin; a < end; ++a) {
+      const std::size_t r = m <= 640 ? a : a * m / n_rt;
+      superroc_fp4_dequant_row(fast ? 101 : 100, &w[r * (k / 32) * bb],
+                               row.data(), static_cast<int>(k));
+      superroc::test::DotRows(xs.data(), n_tt, k, row.data(), &refs[a * n_tt]);
+      DequantRowQ80(&wq[r * (k / 32) * 34], row.data(), k);
+      superroc::test::DotRows(xs.data(), n_tt, k, row.data(),
+                              &refs_q[a * n_tt]);
+    }
+  });
   for (std::size_t a = 0; a < n_rt; ++a) {
     const std::size_t r = m <= 640 ? a : a * m / n_rt;
-    const std::uint8_t* wrow = &w[r * (k / 32) * bb];
-    const std::uint8_t* wqrow = &wq[r * (k / 32) * 34];
     for (std::size_t b = 0; b < n_tt; ++b) {
       const std::size_t t = batch <= 96 ? b : b * batch / n_tt;
-      const double ref = RefDot(wrow, fast ? 101 : 100, &xh[t * k], k);
+      const double ref = refs[a * n_tt + b];
       const double got = o1[t * m + r];
-      const double refq = RefDotQ80(wqrow, &xh[t * k], k);
+      const double refq = refs_q[a * n_tt + b];
       const double gotq = oq[t * m + r];
-      max_abs = std::max(max_abs, std::fabs(got - ref));
+      max_abs = std::max(max_abs, OrInf(std::fabs(got - ref)));
       max_ref = std::max(max_ref, std::fabs(ref));
-      max_abs_q = std::max(max_abs_q, std::fabs(gotq - refq));
+      max_abs_q = std::max(max_abs_q, OrInf(std::fabs(gotq - refq)));
       dot += got * ref;
       n1 += got * got;
       n2 += ref * ref;
@@ -442,24 +484,41 @@ void Int8GemmCase(std::size_t batch, std::size_t m, std::size_t k) {
   const std::size_t n_tt = batch <= 96 ? batch : 32;
   double max_k = 0.0, max_ref = 0.0, dot = 0.0, n1 = 0.0, n2 = 0.0;
   double max_t = 0.0, dott = 0.0, n1t = 0.0, n2t = 0.0;
+  // refs[row][token] against the quantized activations, refs_t against the
+  // float ones.
+  std::vector<float> xs(n_tt * k), xs_t(n_tt * k);
+  for (std::size_t b = 0; b < n_tt; ++b) {
+    const std::size_t t = batch <= 96 ? b : b * batch / n_tt;
+    for (std::size_t i = 0; i < k; ++i) {
+      xs[b * k + i] = TiledQ8At(q.data(), k, t, i);
+      xs_t[b * k + i] = xf[t * k + i];
+    }
+  }
+  std::vector<double> refs(n_rt * n_tt), refs_t(n_rt * n_tt);
+  superroc::test::ParallelRanges(n_rt, [&](std::size_t begin, std::size_t end) {
+    std::vector<float> row(k);
+    for (std::size_t a = begin; a < end; ++a) {
+      const std::size_t r = m <= 640 ? a : a * m / n_rt;
+      superroc_fp4_dequant_row(101, &w[r * (k / 32) * 17], row.data(),
+                               static_cast<int>(k));
+      superroc::test::DotRows(xs.data(), n_tt, k, row.data(), &refs[a * n_tt]);
+      superroc::test::DotRows(xs_t.data(), n_tt, k, row.data(),
+                              &refs_t[a * n_tt]);
+    }
+  });
   for (std::size_t a = 0; a < n_rt; ++a) {
     const std::size_t r = m <= 640 ? a : a * m / n_rt;
-    const std::uint8_t* wrow = &w[r * (k / 32) * 17];
     for (std::size_t b = 0; b < n_tt; ++b) {
       const std::size_t t = batch <= 96 ? b : b * batch / n_tt;
-      double ref = 0.0, reft = 0.0;
-      for (std::size_t i = 0; i < k; ++i) {
-        const double wv = superroc_fp4_elem(101, wrow, static_cast<int>(i));
-        ref += wv * TiledQ8At(q.data(), k, t, i);
-        reft += wv * xf[t * k + i];
-      }
+      const double ref = refs[a * n_tt + b];
+      const double reft = refs_t[a * n_tt + b];
       const double got = o1[t * m + r];
-      max_k = std::max(max_k, std::fabs(got - ref));
+      max_k = std::max(max_k, OrInf(std::fabs(got - ref)));
       max_ref = std::max(max_ref, std::fabs(ref));
       dot += got * ref;
       n1 += got * got;
       n2 += ref * ref;
-      max_t = std::max(max_t, std::fabs(got - reft));
+      max_t = std::max(max_t, OrInf(std::fabs(got - reft)));
       dott += got * reft;
       n1t += got * got;
       n2t += reft * reft;
@@ -570,8 +629,8 @@ void HcDownFusedCase(std::size_t batch, std::size_t m = 320,
     const double ref = scaled / (1.0 + std::exp(-scaled));
     const double got = HalfBitsToFloat(h1[i]);
     // One F16 rounding step plus the device's F32 sigmoid.
-    max_err = std::max(
-        max_err, std::fabs(got - ref) / std::max(std::fabs(ref), 1.0 / 1024.0));
+    max_err = std::max(max_err, OrInf(std::fabs(got - ref) /
+                                      std::max(std::fabs(ref), 1.0 / 1024.0)));
     max_ref = std::max(max_ref, std::fabs(ref));
   }
   std::printf(
@@ -689,7 +748,7 @@ void HcDownVecCase() {
         }
         ref += d * dot;
       }
-      max_err = std::max(max_err, std::fabs(scalar[t * m + r] - ref));
+      max_err = std::max(max_err, OrInf(std::fabs(scalar[t * m + r] - ref)));
       max_ref = std::max(max_ref, std::fabs(ref));
     }
   }
@@ -790,16 +849,61 @@ void MixerEquiv() {
       hipMemcpy(xnf.data(), d_xnf.p, xnf.size() * 4, hipMemcpyDeviceToHost));
   double max_r = 0.0, ref_r = 0.0, max_x = 0.0, ref_x = 0.0;
   for (std::size_t i = 0; i < res.size(); ++i) {
-    max_r = std::max(max_r, std::fabs(static_cast<double>(rA[i] - rB[i])));
+    max_r =
+        std::max(max_r, OrInf(std::fabs(static_cast<double>(rA[i] - rB[i]))));
     ref_r = std::max(ref_r, std::fabs(static_cast<double>(rB[i])));
     const double xh = __half2float(xnh[i]);
-    max_x = std::max(max_x, std::fabs(xh - xnf[i]));
+    max_x = std::max(max_x, OrInf(std::fabs(xh - xnf[i])));
     ref_x = std::max(ref_x, std::fabs(static_cast<double>(xnf[i])));
   }
   std::printf("mixer combine res rel=%.2e xn rel=%.2e\n", max_r / ref_r,
               max_x / ref_x);
   Check(max_r / ref_r < 2e-3, "mixer res mismatch");
   Check(max_x / ref_x < 2e-3, "mixer xn mismatch");
+  // The same combine with a space behind each norm row: the same rows, the
+  // same residual and Q8 copy, and nothing written into the space.
+  const std::size_t pitch = hcd + 128;
+  Dev d_spaced(tok * pitch * 2), d_q8(xnqb);
+  std::vector<std::uint8_t> q8a(xnqb), q8b(xnqb);
+  std::vector<std::uint16_t> spaced(tok * pitch);
+  LFP_HIP_CHECK(hipMemset(d_spaced.p, 0x5A, tok * pitch * 2));
+  LFP_HIP_CHECK(hipMemset(d_q8.p, 0, xnqb));
+  LFP_HIP_CHECK(hipMemset(d_xnq.p, 0, xnqb));
+  for (const bool spread : {false, true}) {
+    LFP_HIP_CHECK(hipMemcpy(spread ? d_rB.p : d_rA.p, res.data(),
+                            res.size() * 4, hipMemcpyHostToDevice));
+    Check(
+        rocm::HcCombineMoeF16(
+            static_cast<float*>(spread ? d_rB.p : d_rA.p),
+            static_cast<const __half*>(d_eh.p),
+            static_cast<const float*>(d_wt.p),
+            static_cast<const float*>(d_sh.p), static_cast<const float*>(d_g.p),
+            513, used, static_cast<const float*>(d_in.p), 1,
+            static_cast<const float*>(d_ga.p),
+            static_cast<__half*>(spread ? d_spaced.p : d_xnh.p),
+            spread ? d_q8.p : d_xnq.p, tok, hid, streams, eps, st, nullptr,
+            nullptr, nullptr, nullptr, false, spread ? pitch : 0),
+        "spaced moe-f16 declined");
+    LFP_LAUNCHED();
+  }
+  LFP_HIP_CHECK(hipStreamSynchronize(st));
+  LFP_HIP_CHECK(
+      hipMemcpy(rA.data(), d_rA.p, rA.size() * 4, hipMemcpyDeviceToHost));
+  LFP_HIP_CHECK(
+      hipMemcpy(rB.data(), d_rB.p, rB.size() * 4, hipMemcpyDeviceToHost));
+  LFP_HIP_CHECK(hipMemcpy(q8a.data(), d_xnq.p, xnqb, hipMemcpyDeviceToHost));
+  LFP_HIP_CHECK(hipMemcpy(q8b.data(), d_q8.p, xnqb, hipMemcpyDeviceToHost));
+  LFP_HIP_CHECK(hipMemcpy(spaced.data(), d_spaced.p, spaced.size() * 2,
+                          hipMemcpyDeviceToHost));
+  std::size_t wrong = 0;
+  for (std::size_t t = 0; t < tok; ++t) {
+    wrong += std::memcmp(&spaced[t * pitch], &xnh[t * hcd], hcd * 2) != 0;
+    for (std::size_t i = hcd; i < pitch; ++i)
+      wrong += spaced[t * pitch + i] != 0x5A5A;
+  }
+  Check(wrong == 0, "spaced norm rows differ or the space was written");
+  Check(std::memcmp(rA.data(), rB.data(), rA.size() * 4) == 0 && q8a == q8b,
+        "spaced norm rows changed the residual or the Q8 copy");
   // Mix epilogue: F16-xn input vs F32-xn input (same gate, no inject/Q8).
   std::vector<float> xnf2(res.size()), gf(res.size());
   for (float& v : xnf2) {
@@ -837,7 +941,8 @@ void MixerEquiv() {
       hipMemcpy(mB.data(), d_mB.p, mB.size() * 4, hipMemcpyDeviceToHost));
   double max_m = 0.0, ref_m = 0.0;
   for (std::size_t i = 0; i < sh.size(); ++i) {
-    max_m = std::max(max_m, std::fabs(static_cast<double>(mA[i] - mB[i])));
+    max_m =
+        std::max(max_m, OrInf(std::fabs(static_cast<double>(mA[i] - mB[i]))));
     ref_m = std::max(ref_m, std::fabs(static_cast<double>(mB[i])));
   }
   std::printf("mixer epilogue mixed rel=%.2e\n", max_m / ref_m);
@@ -902,13 +1007,15 @@ void SsmFusedCase(std::size_t batch, bool fast_qkv = false,
       fast_qkv, fast_gate, ckpt);
   LFP_LAUNCHED();
   Check(ok, "ssm launcher returned false");
-  const bool ok1 = rocm::Fp4DenseF16Gemm(
-      d_wq.p, static_cast<const __half*>(d_x.p), static_cast<float*>(d_raw1.p),
-      batch, qkv, k, fast_qkv, st);
+  // The staged-weight tile directly: a reference of another kernel at every
+  // batch size.
+  const bool ok1 = rocm::Fp4DenseF16GemmTile(
+      0, d_wq.p, static_cast<const __half*>(d_x.p),
+      static_cast<float*>(d_raw1.p), batch, qkv, k, fast_qkv, st);
   LFP_LAUNCHED();
-  const bool ok2 = rocm::Fp4DenseF16Gemm(
-      d_wg.p, static_cast<const __half*>(d_x.p), static_cast<float*>(d_raw2.p),
-      batch, gate, k, fast_gate, st);
+  const bool ok2 = rocm::Fp4DenseF16GemmTile(
+      0, d_wg.p, static_cast<const __half*>(d_x.p),
+      static_cast<float*>(d_raw2.p), batch, gate, k, fast_gate, st);
   LFP_LAUNCHED();
   Check(ok1 && ok2, "ssm ref launchers returned false");
   const bool okr = rocm::Fp4SsmF16Gemm(
@@ -974,7 +1081,7 @@ void SsmFusedCase(std::size_t batch, bool fast_qkv = false,
       }
       const float ref = HostSsmConv(&convw[c * 4], v[0], v[1], v[2], v[3]);
       const double got = conv[t * qkv + c];
-      max_abs = std::max(max_abs, std::fabs(got - ref));
+      max_abs = std::max(max_abs, OrInf(std::fabs(got - ref)));
       max_ref = std::max(max_ref, std::fabs(static_cast<double>(ref)));
     }
   }
@@ -1032,8 +1139,8 @@ void SsmFusedCheckpointRows(std::size_t kBatch, std::size_t k, std::size_t qkv,
   const auto* x = static_cast<const __half*>(d_x.p);
   const auto* history = static_cast<const float*>(d_hi.p);
   const auto* conv_w = static_cast<const float*>(d_cw.p);
-  Check(rocm::Fp4DenseF16Gemm(d_wq.p, x, static_cast<float*>(d_raw.p), kBatch,
-                              qkv, k, false, st),
+  Check(rocm::Fp4DenseF16GemmTile(0, d_wq.p, x, static_cast<float*>(d_raw.p),
+                                  kBatch, qkv, k, false, st),
         "checkpoint rows: reference launcher returned false");
   LFP_LAUNCHED();
   // Copies the history at `tokens` from both outputs; true when equal.
@@ -1117,9 +1224,9 @@ void SplitCase(std::size_t batch, std::size_t heads, std::size_t m,
       static_cast<float*>(d_g.p), batch, m, k, true, st);
   LFP_LAUNCHED();
   Check(ok, "split launcher returned false");
-  const bool okr =
-      rocm::Fp4DenseF16Gemm(d_w.p, static_cast<const __half*>(d_x.p),
-                            static_cast<float*>(d_qg.p), batch, m, k, true, st);
+  const bool okr = rocm::Fp4DenseF16GemmTile(
+      0, d_w.p, static_cast<const __half*>(d_x.p), static_cast<float*>(d_qg.p),
+      batch, m, k, true, st);
   LFP_LAUNCHED();
   Check(okr, "split ref launcher returned false");
   rocm::UnpackQGate(static_cast<const float*>(d_qg.p),
@@ -1160,6 +1267,159 @@ void SplitCase(std::size_t batch, std::size_t heads, std::size_t m,
       batch, heads, m, k, q_ok, g_ok);
   Check(q_ok && g_ok, "split mismatch");
   LFP_HIP_CHECK(hipStreamDestroy(st));
+}
+
+// The launcher's register-weight tile against the staged-weight tile, bit for
+// bit, with every scale byte value and code in the weights. `takes` is what
+// the launcher must route the shape to; `registers` asks for the other
+// register-weight tile by name.
+void LaneGemmCase(std::size_t batch, std::size_t m, std::size_t k, bool fast,
+                  bool takes, bool registers = false) {
+  g_hip_case = __func__;
+  const auto w = MakeFp4(m, k, fast);
+  std::vector<__half> xh(batch * k);
+  for (__half& v : xh) {
+    v = __float2half(static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f);
+  }
+  const std::size_t bytes = batch * m * 4;
+  Dev d_w(w.size()), d_x(xh.size() * 2), d_o(bytes + 1024), d_r(bytes);
+  LFP_HIP_CHECK(hipMemcpy(d_w.p, w.data(), w.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(d_x.p, xh.data(), xh.size() * 2, hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(hipMemset(d_o.p, 0x6B, bytes + 1024));
+  hipStream_t st = nullptr;
+  LFP_HIP_CHECK(hipStreamCreate(&st));
+  const auto* x = static_cast<const __half*>(d_x.p);
+  auto* const out = static_cast<float*>(d_o.p);
+  const bool ok =
+      (registers
+           ? rocm::Fp4RegWF16Gemm(d_w.p, x, out, batch, m, k, fast, st)
+           : rocm::Fp4DenseF16Gemm(d_w.p, x, out, batch, m, k, fast, st)) &&
+      rocm::Fp4DenseF16GemmTile(0, d_w.p, x, static_cast<float*>(d_r.p), batch,
+                                m, k, fast, st);
+  LFP_LAUNCHED();
+  LFP_HIP_CHECK(hipStreamSynchronize(st));
+  std::vector<float> ref(batch * m);
+  std::vector<std::uint8_t> got(bytes + 1024);
+  LFP_HIP_CHECK(hipMemcpy(ref.data(), d_r.p, bytes, hipMemcpyDeviceToHost));
+  LFP_HIP_CHECK(
+      hipMemcpy(got.data(), d_o.p, got.size(), hipMemcpyDeviceToHost));
+  LFP_HIP_CHECK(hipStreamDestroy(st));
+  std::size_t finite = 0;
+  std::size_t nonzero = 0;
+  for (const float v : ref) {
+    finite += std::isfinite(v) ? 1 : 0;
+    nonzero += v != 0.0F ? 1 : 0;
+  }
+  const bool same = std::memcmp(got.data(), ref.data(), bytes) == 0;
+  const bool inside =
+      std::all_of(got.begin() + static_cast<std::ptrdiff_t>(bytes), got.end(),
+                  [](std::uint8_t v) { return v == 0x6B; });
+  const bool lane = rocm::Fp4DenseLaneGemmTakes(batch, m, k);
+  std::printf("lane gemm batch=%zu m=%zu k=%zu fast=%d lane=%d bitwise=%d\n",
+              batch, m, k, static_cast<int>(fast), static_cast<int>(lane),
+              static_cast<int>(same));
+  Check(ok, "lane gemm launcher returned false");
+  Check(finite == ref.size() && nonzero > ref.size() / 2,
+        "lane gemm reference is not a real result");
+  Check(same, "lane gemm mismatch");
+  Check(inside, "lane gemm wrote past the last row");
+  Check(lane == takes, "lane gemm route");
+}
+
+// Activation rows with a space behind each one against the same rows packed.
+// The space holds NaN, so a read outside a row shows in the output. form 0:
+// Fp4DenseF16Gemm, 1: Fp4DenseRegF16Gemm, 2: Fp4SplitF16Gemm, 3: the fused
+// SSM projection (qkv and gate as two tensors, 8192 + 4096 or 10240 + 6144).
+void SpacedRowsCase(int form, std::size_t batch, std::size_t m, std::size_t k,
+                    bool fast) {
+  g_hip_case = __func__;
+  const std::size_t stride = k + 64;
+  const std::size_t qkv = form != 3 ? m : k == 2560 ? 10240 : 8192;
+  const bool fast_gate = k == 2560;
+  const auto w = MakeFp4(qkv, k, fast);
+  const auto gate = MakeFp4(form == 3 ? m - qkv : 32, k, fast_gate);
+  std::vector<__half> packed(batch * k);
+  std::vector<std::uint16_t> spaced(batch * stride, 0x7E00);
+  for (__half& v : packed) {
+    v = __float2half(static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f);
+  }
+  for (std::size_t t = 0; t < batch; ++t)
+    std::memcpy(&spaced[t * stride], &packed[t * k], k * 2);
+  std::vector<float> conv(4 * qkv);
+  for (float& v : conv)
+    v = static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f;
+  const std::size_t bytes = batch * m * 4;
+  const std::size_t conv_bytes = batch * qkv * 4;
+  const std::size_t guard = 1024;
+  Dev d_w(w.size()), d_g(gate.size()), d_x(packed.size() * 2),
+      d_s(spaced.size() * 2), d_c(conv.size() * 4), d_h(3 * qkv * 4);
+  LFP_HIP_CHECK(hipMemcpy(d_w.p, w.data(), w.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(d_g.p, gate.data(), gate.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(hipMemcpy(d_x.p, packed.data(), packed.size() * 2,
+                          hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(hipMemcpy(d_s.p, spaced.data(), spaced.size() * 2,
+                          hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(d_c.p, conv.data(), conv.size() * 4, hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(hipMemset(d_h.p, 0, 3 * qkv * 4));
+  hipStream_t st = nullptr;
+  LFP_HIP_CHECK(hipStreamCreate(&st));
+  std::vector<std::uint8_t> out[2];
+  std::vector<std::uint8_t> convolved[2];
+  for (const int side : {0, 1}) {
+    const auto* x = static_cast<const __half*>(side ? d_s.p : d_x.p);
+    const auto step = static_cast<std::uint32_t>(side ? stride : 0);
+    Dev d_o(bytes + guard), d_v(form == 3 ? conv_bytes + guard : guard);
+    LFP_HIP_CHECK(hipMemset(d_o.p, 0x6B, bytes + guard));
+    LFP_HIP_CHECK(hipMemset(d_v.p, 0x6B, form == 3 ? conv_bytes : guard));
+    auto* o = static_cast<float*>(d_o.p);
+    const auto n32 = static_cast<std::uint32_t>(batch);
+    const auto m32 = static_cast<std::uint32_t>(m);
+    const auto k32 = static_cast<std::uint32_t>(k);
+    bool ok = false;
+    if (form == 0)
+      ok = rocm::Fp4DenseF16Gemm(d_w.p, x, o, batch, m, k, fast, st,
+                                 rocm::kTokGroupDefault, step);
+    else if (form == 1)
+      ok = rocm::Fp4DenseRegF16Gemm(d_w.p, x, o, n32, m32, k32, fast, st, true,
+                                    1U, step);
+    else if (form == 2)
+      ok = rocm::Fp4SplitF16Gemm(d_w.p, x, o, o + batch * m / 2, batch, m, k,
+                                 fast, st, rocm::kTokGroupDefault, step);
+    else
+      ok = rocm::Fp4SsmF16Gemm78(
+          nullptr, d_w.p, d_g.p, x, static_cast<const float*>(d_c.p),
+          static_cast<const float*>(d_h.p), o, static_cast<float*>(d_v.p), n32,
+          m32, k32, static_cast<std::uint32_t>(qkv), 4, st, fast, fast_gate, 0,
+          0, rocm::kTokGroupDefault, step);
+    LFP_LAUNCHED();
+    LFP_HIP_CHECK(hipStreamSynchronize(st));
+    Check(ok, "spaced rows launcher returned false");
+    out[side].resize(bytes + guard);
+    LFP_HIP_CHECK(hipMemcpy(out[side].data(), d_o.p, bytes + guard,
+                            hipMemcpyDeviceToHost));
+    convolved[side].resize(form == 3 ? conv_bytes : 0);
+    if (form == 3)
+      LFP_HIP_CHECK(hipMemcpy(convolved[side].data(), d_v.p, conv_bytes,
+                              hipMemcpyDeviceToHost));
+  }
+  LFP_HIP_CHECK(hipStreamDestroy(st));
+  const auto* ref = reinterpret_cast<const float*>(out[0].data());
+  std::size_t real = 0;
+  for (std::size_t i = 0; i < batch * m; ++i)
+    real += std::isfinite(ref[i]) && ref[i] != 0.0F ? 1 : 0;
+  const bool same = out[0] == out[1] && convolved[0] == convolved[1];
+  const bool inside =
+      std::all_of(out[1].begin() + static_cast<std::ptrdiff_t>(bytes),
+                  out[1].end(), [](std::uint8_t v) { return v == 0x6B; });
+  std::printf("spaced rows form=%d batch=%zu m=%zu k=%zu fast=%d bitwise=%d\n",
+              form, batch, m, k, static_cast<int>(fast),
+              static_cast<int>(same));
+  Check(real > batch * m / 2, "spaced rows reference is not a real result");
+  Check(same, "spaced rows changed the output");
+  Check(inside, "spaced rows wrote past the last row");
 }
 
 // A wide batch against the same rows launched one 128-token tile at a time:
@@ -1567,6 +1827,9 @@ static void Down91Case(unsigned n, bool hc) {
 }
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   if (std::getenv("SUPERROC_TEST_DOWN91")) {
     if (superroc::core::down91::Mode() != 3)
       return 2;
@@ -1620,6 +1883,7 @@ int main() {
   OrderCase(0, 4096, 2560, 2560, true);
   OrderCase(0, 4096, 6144, 2560, false);
   OrderCase(0, 4096, 640, 2560, true);
+  OrderCase(0, 2048, 5376, 2688, true);
   OrderCase(1, 4096, 2560, 640, false);
   OrderCase(1, 4096, 2560, 6144, false);
   OrderCase(1, 4096, 16384, 2560, false);
@@ -1633,6 +1897,49 @@ int main() {
   Check(!rocm::Fp4DenseF16Gemm(nullptr, nullptr, nullptr, 0, 8, 32, true,
                                nullptr),
         "batch==0 guard missing");
+  Check(!rocm::Fp4DenseF16Gemm(nullptr, nullptr, nullptr, 128, 256, 2048, true,
+                               nullptr, rocm::kTokGroupDefault, 2040),
+        "rows closer than their width must be refused");
+  // The dense, output, attention and recurrent projections of both widths.
+  SpacedRowsCase(0, 1024, 512, 2048, true);
+  SpacedRowsCase(0, 1161, 1024, 2560, true);
+  SpacedRowsCase(0, 137, 512, 2048, false);
+  SpacedRowsCase(1, 1024, 2048, 4096, true);
+  SpacedRowsCase(1, 1024, 2560, 6144, true);
+  SpacedRowsCase(1, 1024, 2048, 2048, true);
+  SpacedRowsCase(2, 1024, 12288, 2560, false);
+  SpacedRowsCase(3, 1024, 12288, 2048, false);
+  SpacedRowsCase(3, 1024, 16384, 2560, true);
+  // The routes differ by device and switch; the bits never do.
+  const bool lane = rocm::Fp4DenseLaneGemmTakes(4096, 2048, 2048);
+  for (const bool fast : {true, false}) {
+    LaneGemmCase(1024, 512, 2048, fast, lane);
+    LaneGemmCase(1161, 1024, 2560, fast, lane);
+    LaneGemmCase(192, 2048, 2048, fast, lane);
+    LaneGemmCase(161, 2560, 640, fast, lane);
+    LaneGemmCase(257, 1536, 1024, fast, lane);
+    LaneGemmCase(1161, 9216, 2048, fast, lane);
+    LaneGemmCase(2047, 2304, 3072, fast, lane);
+    // Too few tokens, a partial row tile and an odd K block count stay.
+    LaneGemmCase(127, 2048, 2048, fast, false);
+    LaneGemmCase(1023, 512, 2048, fast, false);
+    // Short passes: one block of tokens, partly filled.
+    for (const std::size_t tokens : {1, 2, 17, 32, 33, 64, 97, 128}) {
+      LaneGemmCase(tokens, 1344, 2688, fast, false);
+      LaneGemmCase(tokens, 2304, 1088, fast, false, true);
+    }
+    // The last block of tokens without its empty columns: one token in it, one
+    // full column, one empty column, none.
+    for (const std::size_t tokens : {129, 144, 160, 193, 240, 241, 300, 511}) {
+      LaneGemmCase(tokens, 1344, 2688, fast, false);
+      LaneGemmCase(tokens, 5376, 640, fast, lane);
+      LaneGemmCase(tokens, 2304, 1088, fast, lane, true);
+    }
+    LaneGemmCase(77, 5376, 640, fast, false);
+    LaneGemmCase(145, 100, 5376, fast, false);
+    LaneGemmCase(2048, 640, 2560, fast, false);
+    LaneGemmCase(1024, 2048, 2080, fast, false);
+  }
   // 96x2560 = the stacked ssm_alpha_beta (device_model Stack).
   const std::size_t shapes[][2] = {
       {10240, 2560}, {6144, 2560}, {2560, 6144}, {96, 2560},   {48, 2560},

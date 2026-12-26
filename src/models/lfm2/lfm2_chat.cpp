@@ -3,6 +3,8 @@
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <string_view>
 
@@ -238,6 +240,29 @@ const Lfm2TemplateVariant* FindLfm2TemplateVariant(
   return nullptr;
 }
 
+const Lfm2TemplateVariant& Lfm2TemplateVariantFor(
+    std::string_view sha256, std::string_view name) noexcept {
+  const auto has = [&](std::string_view part) {
+    return !std::ranges::search(name, part, [](char a, char b) {
+              return std::tolower(static_cast<unsigned char>(a)) == b;
+            }).empty();
+  };
+  const auto* known = FindLfm2TemplateVariant(sha256);
+  const auto& variant = known != nullptr
+                            ? *known
+                            : kLfm2TemplateVariants[has("8b")     ? 1
+                                                    : has("1.2b") ? 2
+                                                                  : 0];
+  if (!variant.thinks && has("thinking")) {
+    for (const auto& other : kLfm2TemplateVariants) {
+      if (other.sha256 == variant.sha256 && other.thinks) {
+        return other;
+      }
+    }
+  }
+  return variant;
+}
+
 const Lfm2TemplateVariant* Lfm2TemplateVariantForGguf(
     const core::GgufReader& reader) {
   std::string err;
@@ -245,7 +270,10 @@ const Lfm2TemplateVariant* Lfm2TemplateVariantForGguf(
   if (tpl == nullptr) {
     return nullptr;
   }
-  return FindLfm2TemplateVariant(tpl->GetTemplateSha256());
+  std::string name(reader.GetMetadataString("general.name").value_or(""));
+  name.append(" ").append(
+      reader.GetMetadataString("general.finetune").value_or(""));
+  return &Lfm2TemplateVariantFor(tpl->GetTemplateSha256(), name);
 }
 
 std::optional<std::string> Lfm2Render(std::span<const ChatMessage> messages,
@@ -257,18 +285,10 @@ std::optional<std::string> Lfm2Render(std::span<const ChatMessage> messages,
   if (content_spans != nullptr) {
     content_spans->clear();
   }
-  for (std::size_t i = 0; i < messages.size(); ++i) {
-    if (!messages[i].images.empty()) {
+  for (const ChatMessage& message : messages) {
+    if (!message.images.empty()) {
       if (error_msg != nullptr) {
         *error_msg = "lfm2 vision is not supported";
-      }
-      return std::nullopt;
-    }
-    if (messages[i].role == ChatRole::kDeveloper && i != 0) {
-      if (error_msg != nullptr) {
-        *error_msg =
-            "lfm2 does not support a developer message after the first "
-            "message";
       }
       return std::nullopt;
     }
@@ -279,7 +299,7 @@ std::optional<std::string> Lfm2Render(std::span<const ChatMessage> messages,
   std::string sys;
   if (!rest.empty() && (rest[0].role == ChatRole::kSystem ||
                         rest[0].role == ChatRole::kDeveloper)) {
-    sys = rest[0].content;
+    sys = TextWithInstructions(rest[0]);
     rest = rest.subspan(1);
   }
   std::string list;
@@ -431,8 +451,10 @@ std::optional<std::string> Lfm2Render(std::span<const ChatMessage> messages,
         }
       } else {
         out.append("<|im_start|>assistant\n");
-        if (!options.enable_thinking && !variant.v1_markers) {
-          out.append("<think></think>");
+        if (!options.enable_thinking && variant.thinks) {
+          out.append("<think>");
+          out.append(kClosedThought);
+          out.append("</think>");
         }
       }
     }

@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "src/core/json.hpp"
+#include "src/models/closed_thought_history.hpp"
 #include "src/models/inkling2/vision/prompt.hpp"
 
 namespace superroc::tokenization {
@@ -53,31 +54,6 @@ void AppendContent(std::string& out, std::vector<ContentSpan>* spans,
   if (spans != nullptr && !text.empty()) {
     spans->push_back({begin, out.size() - begin});
   }
-}
-
-// Python's json.dumps(value, sort_keys=True, separators=(",", ":")). Key order
-// is byte order, which is what std::string comparison gives for UTF-8.
-json::Value SortJsonKeys(const json::Value& value) {
-  if (value.is_object()) {
-    json::Value out = json::Value::object();
-    std::vector<json::Value::Member> members = value.members();
-    std::sort(members.begin(), members.end(),
-              [](const json::Value::Member& a, const json::Value::Member& b) {
-                return a.first < b.first;
-              });
-    for (auto& member : members) {
-      out.append_member(member.first, SortJsonKeys(member.second));
-    }
-    return out;
-  }
-  if (value.is_array()) {
-    json::Value out = json::Value::array();
-    for (const json::Value& item : value.items()) {
-      out.push_back(SortJsonKeys(item));
-    }
-    return out;
-  }
-  return value;
 }
 
 // Compact spelling (",", ":"), which json::Value::dump() writes.
@@ -153,7 +129,7 @@ void AppendToolDeclare(std::string& out, std::span<const ChatTool> tools,
     json::Value parameters = json::Value::object();
     if (!tool.parameters_json.empty()) {
       try {
-        parameters = SortJsonKeys(json::parse(tool.parameters_json));
+        parameters = Inkling2SortedKeys(json::parse(tool.parameters_json));
       } catch (const std::exception&) {
         if (error_msg != nullptr) {
           *error_msg = "inkling2 tool '" + tool.name +
@@ -211,7 +187,7 @@ void AppendToolCall(std::string& out, std::vector<ContentSpan>* spans,
   }
   // The args object arrives with its braces from dump(); one more closes the
   // {"name":...,"args":...} wrapper.
-  AppendCompactJson(out, SortJsonKeys(args));
+  AppendCompactJson(out, Inkling2SortedKeys(args));
   out.append("}");
   out.append(kEndMessage);
 }
@@ -219,6 +195,8 @@ void AppendToolCall(std::string& out, std::vector<ContentSpan>* spans,
 std::string_view RoleToken(ChatRole role) {
   switch (role) {
     case ChatRole::kSystem:
+    case ChatRole::kDeveloper:
+      // The template has no developer role; it is a system message here.
       return kSystemToken;
     case ChatRole::kUser:
       return kUserToken;
@@ -226,8 +204,6 @@ std::string_view RoleToken(ChatRole role) {
       return kModelToken;
     case ChatRole::kTool:
       return kToolToken;
-    case ChatRole::kDeveloper:
-      break;
   }
   return "";
 }
@@ -372,19 +348,41 @@ bool AdmitTrace() {
 
 }  // namespace
 
+json::Value Inkling2SortedKeys(const json::Value& value) {
+  if (value.is_object()) {
+    json::Value out = json::Value::object();
+    std::vector<json::Value::Member> members = value.members();
+    std::sort(members.begin(), members.end(),
+              [](const json::Value::Member& a, const json::Value::Member& b) {
+                return a.first < b.first;
+              });
+    for (auto& member : members) {
+      out.append_member(member.first, Inkling2SortedKeys(member.second));
+    }
+    return out;
+  }
+  if (value.is_array()) {
+    json::Value out = json::Value::array();
+    for (const json::Value& item : value.items()) {
+      out.push_back(Inkling2SortedKeys(item));
+    }
+    return out;
+  }
+  return value;
+}
+
 void Inkling2ApplyReasoning(const ReasoningOptions& reasoning,
                             ChatTemplateOptions* options) {
   if (options == nullptr) {
     return;
   }
-  const bool keep_strength = reasoning.reasoning_strength.has_value() &&
-                             !(reasoning.strength_from_serve_default &&
-                               reasoning.request_think_or_effort);
-  if (keep_strength) {
+  // A budget of nothing is thinking off as well.
+  if ((reasoning.enabled.has_value() && !*reasoning.enabled) ||
+      reasoning.budget_tokens == std::size_t{0}) {
+    options->reasoning_strength = "none";
     return;
   }
-  if (reasoning.enabled.has_value() && !*reasoning.enabled) {
-    options->reasoning_strength = "none";
+  if (reasoning.reasoning_strength.has_value()) {
     return;
   }
   if (reasoning.effort.has_value()) {
@@ -413,20 +411,21 @@ void Inkling2ApplyReasoning(const ReasoningOptions& reasoning,
   options->reasoning_strength.clear();
 }
 
+std::vector<std::string> Inkling2ReasoningEffortLevels() {
+  return {"minimal", "low", "medium", "high", "xhigh"};
+}
+
+bool Inkling2ThinkingOff(const ChatTemplateOptions& options) {
+  const auto effort = ResolveEffort(options, nullptr);
+  return effort.has_value() && *effort == "0";
+}
+
 std::optional<std::string> Inkling2Render(
     std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
     const ChatTemplateOptions& options, std::string* error_msg,
     std::vector<ContentSpan>* content_spans) {
   if (content_spans != nullptr) {
     content_spans->clear();
-  }
-  for (const ChatMessage& message : messages) {
-    if (message.role == ChatRole::kDeveloper) {
-      if (error_msg != nullptr) {
-        *error_msg = "inkling2 has no developer role";
-      }
-      return std::nullopt;
-    }
   }
   for (const ChatMessage& message : messages) {
     if (!message.images.empty()) {
@@ -449,12 +448,21 @@ std::optional<std::string> Inkling2Render(
 
   bool effort_emitted = false;
   for (const ChatMessage& message : messages) {
-    if (!effort_emitted && message.role != ChatRole::kSystem) {
+    if (!effort_emitted && message.role != ChatRole::kSystem &&
+        message.role != ChatRole::kDeveloper) {
       AppendEffort(out, options, error_msg, &ok);
       if (!ok) {
         return std::nullopt;
       }
       effort_emitted = true;
+    }
+    // Without tools a reply in a required format began with its text.
+    if (message.role == ChatRole::kAssistant && message.thought.empty() &&
+        (!tools.empty() || options.json_schema_json.empty()) &&
+        Inkling2ThinkingOff(options) &&
+        superroc::models::KeepsClosedThought()) {
+      out.append(tools.empty() ? kInkling2EmptyThought
+                               : kInkling2ClosedThought);
     }
 
     // ToolMessageHeader spells the token itself: a tool message names the
@@ -491,7 +499,7 @@ std::optional<std::string> Inkling2Render(
     if (!message.content.empty() || !assistant_hidden) {
       emit_header();
       out.append(kContentText);
-      AppendContent(out, content_spans, message.content);
+      AppendContent(out, content_spans, TextWithInstructions(message));
       out.append(kEndMessage);
     }
     if (message.role == ChatRole::kAssistant) {
@@ -515,8 +523,32 @@ std::optional<std::string> Inkling2Render(
       return std::nullopt;
     }
   }
+  if (!tools.empty() && Inkling2ThinkingOff(options)) {
+    out.append(kInkling2ClosedThought);
+  }
   return out;
 }
+
+namespace {
+
+/// How many of a prompt's tokens stand before the closed thought. A message
+/// cannot hold its framing tokens, so an equal tail is that thought.
+std::size_t StableTokens(const QwenTokenizer& tokenizer,
+                         std::span<const TokenId> tokens) {
+  TokenizerOptions encode;
+  encode.add_bos = false;
+  encode.add_eos = false;
+  encode.parse_special_tokens = true;
+  const auto closed = tokenizer.Encode(kInkling2ClosedThought, encode);
+  if (closed.empty() || closed.size() > tokens.size() ||
+      !std::equal(closed.begin(), closed.end(),
+                  tokens.end() - static_cast<std::ptrdiff_t>(closed.size()))) {
+    return tokens.size();
+  }
+  return tokens.size() - closed.size();
+}
+
+}  // namespace
 
 std::optional<std::vector<TokenId>> Inkling2RenderAndTokenize(
     const QwenTokenizer& tokenizer, std::span<const ChatMessage> messages,
@@ -657,9 +689,14 @@ std::optional<std::vector<TokenId>> Inkling2RenderAndTokenize(
     std::fflush(stderr);
   }
   if (inc_mode != IncAdmitMode::Off) {
+    // Without the closed thought: the next turn writes the reply there.
+    const std::size_t kept = StableTokens(tokenizer, ids);
     auto entry = std::make_shared<InkIncAdmitEntry>();
-    entry->rendered = *rendered;
-    entry->tokens = ids;
+    entry->rendered = rendered->substr(
+        0, rendered->size() -
+               (kept < ids.size() ? kInkling2ClosedThought.size() : 0));
+    entry->tokens.assign(ids.begin(),
+                         ids.begin() + static_cast<std::ptrdiff_t>(kept));
     entry->options_sig = inc_sig;
     entry->spans = spans;
     entry->tokenizer = &tokenizer;
@@ -673,13 +710,13 @@ std::optional<std::vector<TokenId>> Inkling2RenderAndTokenize(
 }
 
 std::optional<std::size_t> Inkling2StableFrontier(
-    const QwenTokenizer& tokenizer, std::size_t token_count) {
+    const QwenTokenizer& tokenizer, std::span<const TokenId> tokens) {
   // The empty user turn that opens `<|message_user|>`: Encode splits that
   // token off first, so the ids before it are the ids of the shorter render.
   if (!tokenizer.FindSpecialToken(kUserToken).has_value()) {
     return std::nullopt;
   }
-  return token_count;
+  return StableTokens(tokenizer, tokens);
 }
 
 std::uint64_t Inkling2IncAdmitHitCount() {

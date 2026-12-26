@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -17,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1715,6 +1719,20 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromVocabulary(
       tokenizer->token_to_id_[name] = id;
     }
   }
+  for (const auto& [name, id] : special_tokens) {
+    if (name.empty())
+      continue;
+    auto& shapes =
+        tokenizer->special_shapes_[static_cast<unsigned char>(name.front())];
+    auto at = std::ranges::find(shapes, name.size(), &SpecialShape::length);
+    if (at == shapes.end())
+      at = shapes.insert(shapes.end(), SpecialShape{.length = name.size()});
+    at->last.set(static_cast<unsigned char>(name.back()));
+    tokenizer->longest_special_ =
+        std::max(tokenizer->longest_special_, name.size());
+  }
+  for (auto& shapes : tokenizer->special_shapes_)
+    std::ranges::sort(shapes, std::ranges::greater{}, &SpecialShape::length);
 
   tokenizer->endoftext_token_id_ =
       tokenizer->FindSpecialToken(kEndOfText).value_or(kInvalidTokenId);
@@ -2140,7 +2158,32 @@ std::vector<std::string> QwenTokenizer::PreTokenizePieces(
   return pieces;
 }
 
+std::size_t QwenTokenizer::MemoBytes() {
+  constexpr std::size_t kDefaultMb = 32;
+  constexpr std::size_t kMostMb = 1024;
+  std::size_t mb = kDefaultMb;
+  if (const char* value = std::getenv("SUPERROC_TOKEN_MEMO_MB")) {
+    const std::string_view text(value);
+    std::size_t read = 0;
+    const auto [end, error] =
+        std::from_chars(text.data(), text.data() + text.size(), read);
+    if (error == std::errc{} && end == text.data() + text.size())
+      mb = std::min(read, kMostMb);
+  }
+  return mb << 20;
+}
+
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
+  std::vector<TokenId> tokens;
+  if (memo_ && memo_->Find(text, &tokens))
+    return tokens;
+  tokens = EncodeStretch(text);
+  if (memo_)
+    memo_->Keep(text, tokens);
+  return tokens;
+}
+
+std::vector<TokenId> QwenTokenizer::EncodeStretch(std::string_view text) const {
   if (pre_tokenizer_ == PreTokenizer::kGemma4) {
     return BpeEncodeGemma4(text);
   }
@@ -2196,41 +2239,52 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
     }
     return tokens;
   }
-  // North Mini Code: TINY_AYA pieces, plain BPE per piece.
-  if (pre_tokenizer_ == PreTokenizer::kCohere2Moe) {
+  // These splitters return a stable vector of strings. Reuse merges only
+  // inside that vector, after normalization and splitting. Keys never outlive
+  // the pieces and exact equality guards against hash collisions.
+  const auto merge_pieces = [&](const std::vector<std::string>& pieces) {
     std::vector<TokenId> tokens;
-    for (const std::string& piece : Cohere2MoePieces(text)) {
-      const auto piece_tokens = BpeMergeChunk(piece);
-      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
+    tokens.reserve(pieces.size());
+    // Stop probing when the first sample shows little repetition.
+    std::unordered_map<std::string_view, std::vector<TokenId>> memo;
+    bool use_memo = pieces.size() >= 128;
+    std::size_t probes = 0;
+    std::size_t hits = 0;
+    if (use_memo)
+      memo.reserve(128);
+    for (const auto& piece : pieces) {
+      if (piece.size() == 1) {
+        const auto id = byte_tokens_[static_cast<unsigned char>(piece[0])];
+        if (id != kInvalidTokenId)
+          tokens.push_back(id);
+        continue;
+      }
+      if (use_memo && probes == 128 && hits < 24)
+        use_memo = false;
+      const bool cache = use_memo && piece.size() <= 64;
+      if (cache) {
+        ++probes;
+        if (const auto it = memo.find(piece); it != memo.end()) {
+          ++hits;
+          tokens.insert(tokens.end(), it->second.begin(), it->second.end());
+          continue;
+        }
+      }
+      auto ids = BpeMergeChunk(piece);
+      tokens.insert(tokens.end(), ids.begin(), ids.end());
+      if (cache && memo.size() < 128)
+        memo.emplace(piece, std::move(ids));
     }
     return tokens;
-  }
-  if (pre_tokenizer_ == PreTokenizer::kFlint) {
-    std::vector<TokenId> tokens;
-    for (const std::string& piece : FlintPieces(text)) {
-      const auto piece_tokens = BpeMergeChunk(piece);
-      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
-    }
-    return tokens;
-  }
-  // Raon-1 mini: NFC inside RaonPieces, then one BPE per piece.
-  if (pre_tokenizer_ == PreTokenizer::kRaon) {
-    std::vector<TokenId> tokens;
-    for (const std::string& piece : RaonPieces(text)) {
-      const auto piece_tokens = BpeMergeChunk(piece);
-      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
-    }
-    return tokens;
-  }
-  // Tekken: no NFC, no ignore_merges, one plain BPE per piece.
-  if (pre_tokenizer_ == PreTokenizer::kTekkenNum3) {
-    std::vector<TokenId> tokens;
-    for (const std::string& piece : TekkenNum3Pieces(text)) {
-      const auto piece_tokens = BpeMergeChunk(piece);
-      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
-    }
-    return tokens;
-  }
+  };
+  if (pre_tokenizer_ == PreTokenizer::kCohere2Moe)
+    return merge_pieces(Cohere2MoePieces(text));
+  if (pre_tokenizer_ == PreTokenizer::kFlint)
+    return merge_pieces(FlintPieces(text));
+  if (pre_tokenizer_ == PreTokenizer::kRaon)
+    return merge_pieces(RaonPieces(text));
+  if (pre_tokenizer_ == PreTokenizer::kTekkenNum3)
+    return merge_pieces(TekkenNum3Pieces(text));
   // GLIMMER: GPT-4o pieces, no NFC. Qwen35 still normalizes below.
   // INK: inkling2 is the same GPT-4o split under another pre name.
   if (pre_tokenizer_ == PreTokenizer::kLlama4 ||
@@ -2305,6 +2359,44 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
   return tokens;
 }
 
+QwenTokenizer::SpecialMatch QwenTokenizer::SpecialAt(std::string_view text,
+                                                     std::size_t pos) const {
+  for (const auto& shape :
+       special_shapes_[static_cast<unsigned char>(text[pos])]) {
+    if (shape.length > text.size() - pos ||
+        !shape.last[static_cast<unsigned char>(text[pos + shape.length - 1])])
+      continue;
+    const auto found =
+        special_token_to_id_.find(std::string(text.substr(pos, shape.length)));
+    if (found != special_token_to_id_.end())
+      return {pos, shape.length, found->second};
+  }
+  return {};
+}
+
+QwenTokenizer::SpecialMatch QwenTokenizer::NextSpecial(std::string_view text,
+                                                       std::size_t pos) const {
+  for (; pos < text.size(); ++pos) {
+    if (const auto match = SpecialAt(text, pos); match.length != 0)
+      return match;
+  }
+  return {};
+}
+
+bool QwenTokenizer::SpecialOverlaps(std::string_view text, std::size_t begin,
+                                    std::size_t end) const {
+  end = std::min(end, text.size());
+  std::size_t pos =
+      begin - std::min(begin, std::max<std::size_t>(longest_special_, 1) - 1);
+  for (; pos < end; ++pos) {
+    // The longest one that starts here reaches furthest.
+    const auto match = SpecialAt(text, pos);
+    if (match.length != 0 && pos + match.length > begin)
+      return true;
+  }
+  return false;
+}
+
 std::vector<TokenId> QwenTokenizer::Encode(
     std::string_view text, const TokenizerOptions& options) const {
   std::vector<TokenId> tokens;
@@ -2326,42 +2418,13 @@ std::vector<TokenId> QwenTokenizer::Encode(
     const auto chunk_tokens = BpeEncodeText(text);
     tokens.insert(tokens.end(), chunk_tokens.begin(), chunk_tokens.end());
   } else {
-    // Scan text for special token delimiters. Searching every special from
-    // the cursor on each turn costs a full pass per delimiter, so a long
-    // conversation pays for its own length once per turn. Each special keeps
-    // its next occurrence instead and only re-searches once the cursor has
-    // passed it, which walks the text once overall.
-    std::vector<std::size_t> occurrence(special_token_list_.size());
-    for (std::size_t i = 0; i < special_token_list_.size(); ++i) {
-      occurrence[i] = text.find(special_token_list_[i].first);
-    }
-
+    // One walk over the text finds the special tokens. A search for each of
+    // them would read a long conversation again for every special the
+    // vocabulary has, and some have thousands.
     std::size_t pos = 0;
     while (pos < text.size()) {
-      std::size_t next_special_pos = std::string_view::npos;
-      std::string_view matched_special;
-      TokenId matched_id = kInvalidTokenId;
-
-      for (std::size_t i = 0; i < special_token_list_.size(); ++i) {
-        const auto& [special_str, id] = special_token_list_[i];
-        if (occurrence[i] != std::string_view::npos && occurrence[i] < pos) {
-          occurrence[i] = text.find(special_str, pos);
-        }
-        const auto found = occurrence[i];
-        if (found == std::string_view::npos) {
-          continue;
-        }
-        // Prefer the earliest match, and the longest where two specials
-        // start together.
-        if (next_special_pos == std::string_view::npos ||
-            found < next_special_pos ||
-            (found == next_special_pos &&
-             special_str.size() > matched_special.size())) {
-          next_special_pos = found;
-          matched_special = special_str;
-          matched_id = id;
-        }
-      }
+      const auto [next_special_pos, matched_length, matched_id] =
+          NextSpecial(text, pos);
 
       if (next_special_pos == std::string_view::npos) {
         // No more special tokens; encode remainder
@@ -2378,7 +2441,7 @@ std::vector<TokenId> QwenTokenizer::Encode(
       }
 
       tokens.push_back(matched_id);
-      pos = next_special_pos + matched_special.size();
+      pos = next_special_pos + matched_length;
     }
   }
 

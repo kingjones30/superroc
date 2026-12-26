@@ -27,6 +27,9 @@ namespace superroc::speculative {
               .lookup = true,
               .lookup_with_draft = true};
     case Family::kQwen4Exp:
+      // The pair validator needs dflash2 as well; a lone DFlash2 stays
+      // refused by the qwen4exp loader block.
+      return {.mtp = true, .dflash2 = true, .dflash2_mtp = true};
     case Family::kBailingMoe3:
       return {.mtp = true};
     case Family::kDeepSeek4:
@@ -58,6 +61,39 @@ namespace superroc::speculative {
     std::string_view architecture) noexcept {
   const auto* family = core::FindModelFamily(architecture);
   return family ? DraftCapabilitiesFor(family->id) : DraftCapabilities{};
+}
+
+// Copies from the session's own text go along with one draft model without
+// being asked for in the families whose check pass takes copied and drafted
+// tokens alike. A family with its own copy drafting (Qwen4, Flash-Next), or
+// with a pass that is not made for copies (MiniCPM5, which otherwise runs like
+// Flint), is not one of them, nor is a family this table does not know.
+[[nodiscard]] constexpr bool CopiesBesideDrafter(
+    core::ModelFamilyId family) noexcept {
+  using Family = core::ModelFamilyId;
+  return family == Family::kInkling2Loop || family == Family::kMuseGlimmer ||
+         family == Family::kGemma4 || family == Family::kNemoChonk ||
+         DraftCapabilitiesFor(family).lookup_with_draft;
+}
+
+[[nodiscard]] constexpr bool CopiesBesideDrafter(
+    std::string_view architecture) noexcept {
+  const auto* family = core::FindModelFamily(architecture);
+  return family && CopiesBesideDrafter(family->id);
+}
+
+// The same on a model file that came without a drafter, unless drafting was
+// turned off: the families where a reply that repeats nothing was measured to
+// be as fast as without.
+[[nodiscard]] constexpr bool CopiesAlone(core::ModelFamilyId family) noexcept {
+  using Family = core::ModelFamilyId;
+  return family == Family::kQwen35Moe;
+}
+
+[[nodiscard]] constexpr bool CopiesAlone(
+    std::string_view architecture) noexcept {
+  const auto* family = core::FindModelFamily(architecture);
+  return family && CopiesAlone(family->id);
 }
 
 }  // namespace superroc::speculative

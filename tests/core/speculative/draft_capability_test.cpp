@@ -62,7 +62,8 @@ int main() {
   const auto qwen = DraftCapabilitiesFor("qwen35");
   const auto exp = DraftCapabilitiesFor("qwen4exp");
   const auto kat = DraftCapabilitiesFor(Family::kQwen35Moe);
-  check(qwen.dflash2_mtp && !exp.dflash2_mtp && !exp.dflash2 && exp.mtp,
+  check(qwen.dflash2_mtp && qwen.lookup && exp.dflash2_mtp && exp.mtp &&
+            !exp.lookup,
         "exact qwen4exp wins over qwen prefix");
   check(!ValidateDraftRoute(R::kLookup, exp, 0).empty(),
         "internal copy is not standalone prompt lookup");
@@ -101,6 +102,28 @@ int main() {
     check(ValidateDraftRoute(R::kNone, caps, 0).empty(),
           "no drafting requires no drafting capabilities");
   }
+
+  // Copies come along without being asked for only where the check pass is
+  // made for them.
+  for (const std::string_view name :
+       {"qwen35", "qwen35moe", "flint", "lfm2", "llama", "inkling2_loop"})
+    check(CopiesBesideDrafter(name), name);
+  check(CopiesBesideDrafter(Family::kMuseGlimmer), "glimmer copies");
+  check(CopiesBesideDrafter(Family::kGemma4), "Gemma 4 copies");
+  for (const auto family :
+       {Family::kMiniCpm5Moe, Family::kQwen4Exp, Family::kBailingMoe3,
+        Family::kDeepSeek4, Family::kRaon1, Family::kCohere2Moe,
+        static_cast<Family>(255)})
+    check(!CopiesBesideDrafter(family), "no copies by default");
+  check(!CopiesBesideDrafter("unknown"), "unknown target");
+  check(CopiesAlone("qwen35moe"), "copies without a drafter");
+  // A family that copies alone copies beside a drafter as well.
+  for (int id = 0; id < 256; ++id)
+    check(!CopiesAlone(static_cast<Family>(id)) ||
+              CopiesBesideDrafter(static_cast<Family>(id)),
+          "copies alone only");
+  check(!CopiesAlone("unknown") && !CopiesAlone(Family::kMiniCpm5Moe),
+        "no copies alone");
 
   // Request selection uses the complete prompt. Only a live prefix can
   // force a switch away from the preferred child. Exercise both directions.

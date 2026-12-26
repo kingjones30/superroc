@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -79,10 +80,17 @@ struct TextSpeculativeConfig {
   /// The draft length was not given: the backend may use the default of the
   /// drafter it loads instead of max_draft_tokens.
   bool default_draft_tokens{false};
+  /// The probability a draft needs to be verified, where the model family has a
+  /// default of its own; the block kind's default otherwise.
+  std::optional<float> draft_gate;
   std::uint32_t min_draft_tokens{1};
   speculative::DFlashDraftPolicy dflash_policy{
       speculative::DFlashDraftPolicy::kAdaptive};
   bool prompt_lookup{false};
+  /// Neither --prompt-lookup nor --no-prompt-lookup was given: copies go with
+  /// a draft model wherever the family checks both in one pass, and in some
+  /// families also with a file that came without one.
+  bool default_prompt_lookup{false};
   /// No speculative option was given. A dense Qwen file that carries its own
   /// MTP block then drafts with it; any other model stays without a drafter.
   bool automatic{false};
@@ -116,6 +124,8 @@ struct TextDiskCacheConfig {
   /// family without a disk tier warns and continues in RAM instead of
   /// failing the load.
   bool automatic{false};
+  /// See TextRunnerDiskCacheOptions::automatic_room_bytes.
+  std::optional<std::uint64_t> automatic_room_bytes{};
 };
 
 /// Thread-safe HTTP inference facade over shared immutable GPU model resources
@@ -227,6 +237,7 @@ public:
       TextSchedulerPolicy scheduler_policy = {},
       TextSpeculativeConfig speculative_config = {},
       TextDiskCacheConfig disk_cache_config = {},
+      TextRunnerRamCacheOptions ram_cache_config = {},
       std::shared_ptr<models::ling3::vision::VisionTower> vision_tower = {});
 
   /// Stable model identifier used in API responses.
@@ -240,6 +251,9 @@ public:
   [[nodiscard]] std::uint32_t max_context() const override;
   [[nodiscard]] std::vector<SessionState> session_states() const override;
   [[nodiscard]] ReasoningOptions reasoning_defaults() const override;
+  [[nodiscard]] std::vector<std::string> reasoning_effort_levels()
+      const override;
+  [[nodiscard]] bool has_thinking_switch() const override;
   [[nodiscard]] InitialOutputState initial_output_state(
       const ChatRequest& request) const override;
   [[nodiscard]] bool muse_channel_parse() const override;
@@ -308,9 +322,8 @@ public:
   std::size_t warm_up_drafted(std::size_t prompt_tokens,
                               std::size_t max_tokens);
 
-  /// Builds the process-wide reasoning caches (word-ban token set and
-  /// closing-message tokens) once, so process start logs the per-word token
-  /// counts before serving. No-op when both options are unset.
+  /// Builds the process-wide word-ban token set once, so process start logs the
+  /// per-word token counts before serving. No-op when the ban is unset.
   void WarmReasoningCaches();
 
   Result chat(const std::vector<tokenization::ChatMessage>& messages,
@@ -322,6 +335,13 @@ public:
 
   /// Prompt tokens of a chat request as generation would prepare them.
   [[nodiscard]] std::optional<std::size_t> count_chat_tokens(
+      const ChatRequest& request) const override;
+
+  [[nodiscard]] std::optional<std::vector<std::uint32_t>> tokenize(
+      std::string_view text, bool add_special) const override;
+  [[nodiscard]] std::optional<std::string> detokenize(
+      std::span<const std::uint32_t> tokens) const override;
+  [[nodiscard]] std::optional<std::string> render_chat_prompt(
       const ChatRequest& request) const override;
 
 private:

@@ -14,7 +14,17 @@ if (ENGINE_ENABLE_HIP)
   add_test(NAME cache_backing_test COMMAND cache_backing_test)
   add_test(NAME cache_backing_restricted_test
     COMMAND cache_backing_test --deny-long-term-pins)
-  set_tests_properties(cache_backing_test cache_backing_restricted_test PROPERTIES
+  # The page layout and the long-term pins belong to registered host pages;
+  # the default, memory of the GPU driver, runs as a test of its own.
+  add_test(NAME cache_backing_driver_test COMMAND cache_backing_test)
+  set_tests_properties(cache_backing_test cache_backing_restricted_test
+    PROPERTIES ENVIRONMENT "SUPERROC_BACKING_GTT=0;GPU_MAX_HW_QUEUES=8")
+  # One of its streams stands still on purpose, so the others need hardware
+  # queues of their own.
+  set_tests_properties(cache_backing_driver_test
+    PROPERTIES ENVIRONMENT "GPU_MAX_HW_QUEUES=8")
+  set_tests_properties(cache_backing_test cache_backing_restricted_test
+    cache_backing_driver_test PROPERTIES
     LABELS "hip;gpu;gfx1151;cache" TIMEOUT 60)
 endif()
 target_link_libraries(superroc_cache_fake PUBLIC superroc_cache)

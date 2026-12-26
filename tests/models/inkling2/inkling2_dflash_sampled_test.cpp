@@ -79,6 +79,9 @@ void CheckRow(const std::vector<superroc::tokenization::TokenId>& ids,
 }  // namespace
 
 int main(int argc, char** argv) {
+  // The features below are noise, so the priced width would rightly check
+  // nothing. This test is about the shape of a full proposal.
+  setenv("SUPERROC_INK_DFLASH_WIDTH", "fixed", 0);
   const std::string draft_path =
       ArgOrEnv(argc, argv, 1, "SUPERROC_INK_DFLASH_GGUF");
   const std::string target_path = ArgOrEnv(argc, argv, 2, "SUPERROC_INK_GGUF");
@@ -177,7 +180,7 @@ int main(int argc, char** argv) {
   }
   const std::size_t rows = proposal.tokens.size();
   if (rows == 0 || rows > kDrafts) {
-    Fail("sampled proposal has the wrong token count");
+    Fail("sampled proposal has the wrong token count: " + std::to_string(rows));
   }
   if (proposal.candidates_per_token == 0 ||
       proposal.candidate_ids.size() != rows * proposal.candidates_per_token ||

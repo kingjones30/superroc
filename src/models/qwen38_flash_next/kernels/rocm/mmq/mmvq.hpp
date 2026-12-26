@@ -35,6 +35,21 @@ void mul_mat_vec_q8_one_wave(const void* weights, const block_q8_1* input,
 void mul_mat_vec_q6_K_dispatch(const void* weights, const block_q8_1* input,
                                float* output, int k, int rows, int tokens,
                                int input_stride, hipStream_t stream);
+// Nine to 64 rows in one launch; false when the shape or width is not taken.
+bool mul_mat_vec_q8_tiles_dispatch(const void* weights, const void* gate,
+                                   const block_q8_1* input, float* output,
+                                   int k, int rows, int tokens,
+                                   int input_stride, hipStream_t stream);
+bool mul_mat_vec_q6_K_tiles_dispatch(const void* weights,
+                                     const block_q8_1* input, float* output,
+                                     int k, int rows, int tokens,
+                                     int input_stride, hipStream_t stream);
+/// Test hook: rows per wave of the K-quant down projections (0 = default).
+void mmvq_kq_down_rows(int rows);
+/// Test hook: quantize K-quant slot rows in expert order (default on).
+void mmvq_kq_down_sort(bool on);
+bool mmvq_kq_down_sorted();
+
 void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                              const block_q8_1* input, const int32_t* ids, float* output,
                              int k, int rows, int tokens, int experts_used,

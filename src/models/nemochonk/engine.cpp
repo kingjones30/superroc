@@ -16,9 +16,11 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -35,7 +37,10 @@
 
 #include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/local_vram.hpp"
+#include "src/core/host_memory.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/stock_experts.hpp"
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
 #include "src/models/nemochonk/engine.hpp"
 #include "src/models/nemochonk/kernels/rocm/decode.hpp"
@@ -47,17 +52,12 @@
 #include "src/models/nemochonk/kernels/rocm/hc.hpp"
 #include "src/models/nemochonk/kernels/rocm/moe.hpp"
 #include "src/models/nemochonk/kernels/rocm/moe_prefill.hpp"
+#include "src/models/nemochonk/vision/device_input.hpp"
+#include "src/models/nemochonk/vision/encoder.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
-
-namespace superroc::hip {
-bool PackDensePanel(const void* w, void* out, unsigned rows, unsigned cols);
-bool DensePanelGemm(const void* w, const void* input, float* out,
-                    unsigned batch, unsigned rows, unsigned cols, void* padded,
-                    bool panel);
-}  // namespace superroc::hip
 
 namespace superroc::models::nemochonk {
 namespace {
@@ -318,14 +318,21 @@ std::string GeometryProblem(const NemoChonkConfig& c, const Weights& w) {
            std::to_string(c.expert_weights_scale) +
            ", the kernels are written for 3.16";
   }
-  if (c.nextn_predict_layers != 1 || c.trunk_block_count + 1 != c.block_count) {
+  // A file without an MTP block has zero prediction layers and no trailing
+  // block to check; one prediction layer still needs the sparse block with
+  // a mixture of experts, and anything else is refused as before.
+  const bool has_mtp =
+      c.nextn_predict_layers == 1 && c.trunk_block_count + 1 == c.block_count;
+  if (c.nextn_predict_layers != 0 && !has_mtp) {
     return "the artifact does not carry exactly one trailing prediction block";
   }
-  const LayerWeights& mtp = w.layers[c.trunk_block_count];
-  if (mtp.mixer != NemoChonkMixerKind::kDsa ||
-      mtp.ffn != NemoChonkFfnKind::kMoe) {
-    return "the trailing prediction block is not a sparse block with a "
-           "mixture of experts";
+  if (has_mtp) {
+    const LayerWeights& mtp = w.layers[c.trunk_block_count];
+    if (mtp.mixer != NemoChonkMixerKind::kDsa ||
+        mtp.ffn != NemoChonkFfnKind::kMoe) {
+      return "the trailing prediction block is not a sparse block with a "
+             "mixture of experts";
+    }
   }
   for (std::uint32_t b = 0; b < c.block_count; ++b) {
     const LayerWeights& l = w.layers[b];
@@ -450,6 +457,60 @@ bool Upload(const GgufReader& reader, WeightArena* arena, Weights* weights,
 /// no GGUF key carries it.
 constexpr float kReluClamp = 16.0F;
 
+/// From this many rows on the prompt router multiplies on the dense panels.
+constexpr std::uint32_t kRouterPanelRows = 256;
+
+/// Whether a batched projection of this type reads the half staging only.
+bool ReadsHalves(GgmlType type) {
+  return type == GgmlType::kQ8_0 || type == GgmlType::kQ4_0_ROCMFP4 ||
+         type == GgmlType::kQ4_0_ROCMFP4_FAST;
+}
+
+/// Whether all six input projections of a delta-rule block do.
+bool ReadsHalves(const GdpWeights& g) {
+  return ReadsHalves(g.attn_q.type) && ReadsHalves(g.attn_k.type) &&
+         ReadsHalves(g.attn_v.type) && ReadsHalves(g.ssm_alpha.type) &&
+         ReadsHalves(g.ssm_beta.type) && ReadsHalves(g.attn_gate.type);
+}
+
+/// Whether a batched projection of this tensor may store halves instead of
+/// floats (FP32 accumulation either way). Only the three batched routes the
+/// delta-rule q/k/v projections take qualify; anything else stays F32.
+bool HalfOutput(const TensorRef& t) {
+  return t.type == GgmlType::kQ8_0 || t.type == GgmlType::kQ4_0_ROCMFP4 ||
+         t.type == GgmlType::kQ4_0_ROCMFP4_FAST;
+}
+
+/// SUPERROC_NEMO_GDP_HALF=1: the prompt q/k/v projections store halves.
+bool GdpHalfOn() {
+  static const bool on = [] {
+    const char* flag = core::GetEnv("SUPERROC_NEMO_GDP_HALF");
+    return flag && std::string_view(flag) == "1";
+  }();
+  return on;
+}
+
+/// SUPERROC_NEMO_HC_BF16=1: prompt residual streams travel as bfloat16.
+bool HcBf16On() {
+  static const bool on = [] {
+    const char* flag = core::GetEnv("SUPERROC_NEMO_HC_BF16");
+    return flag && std::string_view(flag) == "1";
+  }();
+  return on;
+}
+
+/// SUPERROC_EXPERT_FLOOR=SHARE: a routed expert holding less than this share
+/// of its token's routing weight counts as nothing in reply passes. Read once;
+/// the router clamps it to 0..0.1.
+[[nodiscard]] float ExpertFloor() {
+  static const float floor = [] {
+    const char* v = core::GetEnv("SUPERROC_EXPERT_FLOOR");
+    const float f = v != nullptr ? std::strtof(v, nullptr) : 0.0F;
+    return f > 0.0F && f < 1.0F ? f : 0.0F;
+  }();
+  return floor;
+}
+
 /// The widest rows one forward pass works in; the scratch is sized from them.
 struct Widths {
   std::uint32_t hidden{0};       ///< residual width
@@ -486,10 +547,23 @@ bool BuildHeadFp4(const void* host_q8, std::uint64_t rows, std::uint64_t cols,
   fp4->assign(static_cast<std::size_t>(rows) * num_blocks * 17, 0);
   err->assign(static_cast<std::size_t>(rows), 0.0F);
   norm_sum->assign(static_cast<std::size_t>(rows), 0.0F);
+  // The copy has the steps that the process's 4-bit kernels read.
+  const core::Fp4Steps& steps = core::HostFp4Steps();
+  const float unit = steps.low * 1024.0F;
+  int magnitudes[8];
+  float middles[7];
+  for (int k = 0; k < 8; ++k) {
+    magnitudes[k] = core::Fp4StepOf(steps, static_cast<std::uint32_t>(k));
+    if (k > 0) {
+      middles[k - 1] =
+          0.5F * static_cast<float>(magnitudes[k - 1] + magnitudes[k]);
+    }
+  }
   std::vector<float> scale_vals;
   std::vector<std::uint8_t> scale_bytes;
   for (int e = 0; e <= 0x7e; ++e) {
-    const float v = quant::Ue4m3ScaleToFloat(static_cast<std::uint8_t>(e));
+    const float v =
+        quant::Ue4m3ScaleToFloat(static_cast<std::uint8_t>(e)) * unit;
     if (v > 0.0F) {
       scale_vals.push_back(v);
       scale_bytes.push_back(static_cast<std::uint8_t>(e));
@@ -549,7 +623,7 @@ bool BuildHeadFp4(const void* host_q8, std::uint64_t rows, std::uint64_t cols,
         if (amax == 0.0F) {
           continue;
         }
-        const float ideal = amax * 0.1F;
+        const float ideal = amax * (1.0F / static_cast<float>(magnitudes[7]));
         std::size_t at = static_cast<std::size_t>(
             std::lower_bound(sorted_vals.begin(), sorted_vals.end(), ideal) -
             sorted_vals.begin());
@@ -565,30 +639,11 @@ bool BuildHeadFp4(const void* host_q8, std::uint64_t rows, std::uint64_t cols,
         for (int j = 0; j < 32; ++j) {
           const float wv = wblock[j];
           const float a = std::fabs(wv * inv);
-          int mag = 10;
-          int mag_idx = 7;
-          if (a < 0.5F) {
-            mag = 0;
-            mag_idx = 0;
-          } else if (a < 1.5F) {
-            mag = 1;
-            mag_idx = 1;
-          } else if (a < 2.5F) {
-            mag = 2;
-            mag_idx = 2;
-          } else if (a < 3.5F) {
-            mag = 3;
-            mag_idx = 3;
-          } else if (a < 5.0F) {
-            mag = 4;
-            mag_idx = 4;
-          } else if (a < 7.0F) {
-            mag = 6;
-            mag_idx = 5;
-          } else if (a < 9.0F) {
-            mag = 8;
-            mag_idx = 6;
+          int mag_idx = 0;
+          while (mag_idx < 7 && a >= middles[mag_idx]) {
+            ++mag_idx;
           }
+          const int mag = magnitudes[mag_idx];
           const std::uint8_t nib =
               static_cast<std::uint8_t>(mag_idx | (wv < 0.0F ? 8 : 0));
           if (j < 16) {
@@ -642,6 +697,7 @@ struct Scratch {
   float* streams{nullptr};      ///< [tokens][3][hidden]
   float* a{nullptr};            ///< [tokens][hidden] stream read
   float* sc{nullptr};           ///< [tokens][hidden] pre-attention read
+  __half* sc_half{nullptr};     ///< the same row as halves, prompt passes only
   float* f{nullptr};            ///< [tokens][hidden] post-attention read
   float* y{nullptr};            ///< [tokens][hidden] mixer output
   float* u{nullptr};            ///< [tokens][hidden] feed-forward output
@@ -649,6 +705,7 @@ struct Scratch {
   __half* fp16x{nullptr};       ///< [tokens][fp16_width] batch-GEMM activations
   std::uint32_t fp16_width{0};  ///< width of one fp16x row, elements
   float* mixed{nullptr};        ///< [tokens][16896] q|k|v projection row
+  std::size_t mixed_floats{0};  ///< the plane also holds conved and more
   float* conved{nullptr};       ///< [tokens][16896] convolution output
   float* beta_in{nullptr};      ///< [tokens][72]
   float* alpha_in{nullptr};     ///< [tokens][24]
@@ -724,6 +781,7 @@ std::size_t BuildScratch(std::uint8_t* base, std::uint32_t tokens,
   s->streams = bump.Take<float>(t * 3 * h);
   s->a = bump.Take<float>(t * h);
   s->sc = bump.Take<float>(t * h);
+  s->sc_half = tokens > kPrefillTokens ? bump.Take<__half>(t * h) : nullptr;
   s->f = bump.Take<float>(t * h);
   s->y = bump.Take<float>(t * h);
   s->u = bump.Take<float>(t * h);
@@ -732,10 +790,15 @@ std::size_t BuildScratch(std::uint8_t* base, std::uint32_t tokens,
   // the dense feed-forward row is wider than both hidden rows together.
   s->fp16_width = ScratchStagingWidth(w.hidden, w.dense_ff, w.shared_ff);
   s->fp16x = bump.Take<__half>(t * s->fp16_width);
-  // These two planes, the prompt index scores and the grouped experts
-  // are used in disjoint stages on the same stream.
+  // These two planes, the prompt index scores and the grouped experts are
+  // used in disjoint stages on the same stream. A short prompt's experts need
+  // more than the two planes, so the larger of the two decides.
   static_assert((rocm::kGdpChannels * sizeof(float)) % 256 == 0);
-  s->mixed = bump.Take<float>(2 * t * qkv);
+  s->mixed_floats = 2 * t * qkv;
+  if (tokens > kPrefillTokens)
+    s->mixed_floats = std::max(
+        s->mixed_floats, rocm::MoePrefillWorkBytes(tokens) / sizeof(float));
+  s->mixed = bump.Take<float>(s->mixed_floats);
   s->conved = base ? s->mixed + t * qkv : nullptr;
   s->beta_in = bump.Take<float>(t * rocm::kGdpBetaWidth);
   s->alpha_in = bump.Take<float>(t * rocm::kGdpHeads);
@@ -828,6 +891,35 @@ const float* F32Of(const VectorRef& v) {
 
 }  // namespace
 
+std::uint32_t WorkRoomRows(std::uint32_t tokens,
+                           std::uint32_t widest) noexcept {
+  if (tokens <= kPrefillTokens || tokens >= widest)
+    return tokens;
+  const std::uint32_t room = tokens <= 256              ? 256U
+                             : tokens <= kFirstWorkRows ? kFirstWorkRows
+                             : tokens <= kWideWorkRows  ? kWideWorkRows
+                                                        : std::bit_ceil(tokens);
+  return std::min(widest, room);
+}
+
+std::uint32_t PassRowsInMemory(std::uint32_t rows, std::uint64_t need,
+                               std::uint64_t held, std::uint64_t free,
+                               std::uint64_t limit) noexcept {
+  constexpr std::uint64_t kKeepFree = std::uint64_t{4} << 30;
+  if (rows <= kFirstWorkRows || need <= held)
+    return rows;
+  // What is held now is given back before the larger piece is taken.
+  const bool fits =
+      (limit == 0 || need <= limit) && need + kKeepFree <= free + held;
+  return fits ? rows : kFirstWorkRows;
+}
+
+bool WideWorkAtStart(std::uint64_t need, std::uint64_t free,
+                     std::uint64_t limit) noexcept {
+  constexpr std::uint64_t kKeepFree = std::uint64_t{32} << 30;
+  return (limit == 0 || need <= limit) && need + kKeepFree <= free;
+}
+
 std::uint32_t ScratchStagingWidth(std::uint32_t hidden, std::uint32_t dense_ff,
                                   std::uint32_t shared_ff) noexcept {
   // The two hidden rows are what the mixer and the indexer casts need; the
@@ -857,9 +949,11 @@ struct Model::Impl {
   std::vector<std::pair<const void*, const void*>> expert_panels;
   std::vector<std::pair<const void*, const void*>> dense_panels;
   std::uint32_t max_context{0};
+  std::shared_ptr<vision::Encoder> vision;
 };
 
 struct Session::Impl {
+  mutable std::weak_ptr<const SharedRows::Prefix> live_prefix;
   const void* head_fp4{nullptr};
   const float* head_err{nullptr};
   const float* head_norm_sum{nullptr};
@@ -885,6 +979,8 @@ struct Session::Impl {
   std::vector<Buffer> owned;
   std::size_t bytes{0};
 
+  /// The pictures of the current prompt; empty for text.
+  vision::DeviceInput images;
   /// The model this sequence runs on; keeping it alive keeps the weights.
   std::shared_ptr<const Model> model;
   const Weights* weights{nullptr};
@@ -894,25 +990,24 @@ struct Session::Impl {
   std::vector<std::pair<const void*, const void*>> router_fp16;
   std::vector<std::pair<const void*, const void*>> expert_panels;
   std::vector<std::pair<const void*, const void*>> dense_panels;
+  /// Stock expert scratch (the routed K-quant kernels) for expert types the
+  /// packed MXFP4 kernels do not read; sized on first use.
+  quant::StockExpertsHandle stock_experts;
+  bool stock_ready{false};
   Widths widths;
   /// The forward scratch, grown to the widest pass seen so far.
   void* work{nullptr};
   std::size_t work_bytes{0};
   std::uint32_t scratch_tokens{0};
   Scratch scratch;
-  /// Prompt-path scratch, grown on demand and kept for the session's life:
-  /// the grouped-expert work record for the widest batch seen, and the
-  /// indexer score matrix (tokens x context floats) for a sparse prefill.
+  /// The widest pass the caller will ever ask for: room is never made for more.
+  std::uint32_t widest_pass{0};
   bool pad_rows = [] {
     const char* mode = core::GetEnv("SUPERROC_NEMO_PAD64");
     return mode && std::string_view(mode) == "1";
   }();
   void* padded_input{nullptr};
   std::size_t padded_size{0};
-  void* moe_prefill_work{nullptr};
-  std::size_t moe_prefill_work_bytes{0};
-  void* dsa_scores{nullptr};
-  std::size_t dsa_scores_bytes{0};
   /// Pinned host staging for the single-token (T == 1) output copies: both
   /// D2H copies are enqueued asynchronously after the head projection and one
   /// stream wait covers them, so the GPU does not idle between the two
@@ -953,18 +1048,13 @@ struct Session::Impl {
     }
     if (padded_input)
       (void)hipFree(padded_input);
-    if (moe_prefill_work != nullptr) {
-      (void)hipFree(moe_prefill_work);
-    }
-    if (dsa_scores != nullptr) {
-      (void)hipFree(dsa_scores);
-    }
     if (pinned_out != nullptr) {
       (void)hipHostFree(pinned_out);
     }
     if (batch_pinned != nullptr) {
       (void)hipHostFree(batch_pinned);
     }
+    quant::StockExpertsDestroy(&stock_experts);
   }
 
   /// Grows `*slot` to at least `need` bytes, keeping whatever it already
@@ -1276,7 +1366,8 @@ struct Session::Impl {
   [[nodiscard]] bool Project(const TensorRef& t, const float* x,
                              const __half* x_fp16, float* y,
                              std::uint32_t tokens, std::string* error_msg,
-                             bool final_panel = false);
+                             bool final_panel = false,
+                             bool half_output = false);
   [[nodiscard]] bool Cast(const float* x, __half* dst, std::uint32_t tokens,
                           std::uint32_t width, std::string* error_msg);
   /// Reads the launch error slot after a wrapper that returns void; every
@@ -1287,7 +1378,7 @@ struct Session::Impl {
   [[nodiscard]] bool RunGdp(const GdpWeights& g, RecurrentCache* state,
                             const float* x, float* y, std::uint32_t tokens,
                             std::uint32_t gdp_slot, bool capture,
-                            std::string* error_msg);
+                            std::string* error_msg, bool x_half = false);
   [[nodiscard]] bool RunDsa(const DsaWeights& d, AttentionCache* cache,
                             const float* x, float* y, std::uint32_t tokens,
                             std::uint32_t start_pos, std::string* error_msg,
@@ -1295,26 +1386,56 @@ struct Session::Impl {
   [[nodiscard]] bool RunMoe(const FfnWeights& m, const float* x,
                             const float* sc, float* y, std::uint32_t tokens,
                             std::string* error_msg, bool decode_fast = false,
-                            bool capture = false);
+                            bool capture = false, bool x_half = false,
+                            bool sc_half = false, bool draft = false);
+  [[nodiscard]] bool RunStockMoe(const FfnWeights& m, std::uint32_t tokens,
+                                 bool route_first, std::string* error_msg);
+  /// `x_half` above and in RunDense: the row at `x` holds halves already, and
+  /// every projection that reads it reads halves. `sc_half`: scratch.sc_half
+  /// holds the row at `sc`.
+  ///
+  /// The unpacked form of a projection, or null when the load made none.
+  [[nodiscard]] const void* PanelOf(const TensorRef& t) const {
+    for (const auto& [key, value] : dense_panels)
+      if (key == t.data)
+        return value;
+    return nullptr;
+  }
+  /// The feed-forward up projection of a prompt pass and its activation, as
+  /// halves for the down projection. Null when a launch failed.
+  [[nodiscard]] const __half* ProjectUp(const TensorRef& up,
+                                        const TensorRef& down, const float* x,
+                                        const __half* xf, std::uint32_t tokens,
+                                        std::string* error_msg,
+                                        bool final_panel = false);
   [[nodiscard]] bool RunDense(const FfnWeights& m, const float* x, float* y,
                               std::uint32_t tokens, std::string* error_msg,
-                              bool capture = false, bool final_panel = false);
+                              bool capture = false, bool final_panel = false,
+                              bool x_half = false);
 };
 
 bool Session::Impl::BuildWork(std::uint32_t tokens, std::string* error_msg) {
   const std::size_t bytes = BuildScratch(nullptr, tokens, widths, &scratch);
   if (work == nullptr || work_bytes < bytes) {
+    // Growing stops the device. Prompts that get a little longer each turn
+    // would pay that every time, so take room for more rows than asked.
+    std::size_t room = BuildScratch(nullptr, WorkRoomRows(tokens, widest_pass),
+                                    widths, &scratch);
     if (work != nullptr) {
       (void)hipDeviceSynchronize();
       (void)hipFree(work);
       work = nullptr;
       work_bytes = 0;
     }
-    work = DevAlloc(bytes);
+    work = DevAlloc(room);
+    if (work == nullptr && room > bytes) {
+      room = bytes;
+      work = DevAlloc(room);
+    }
     if (work == nullptr) {
       return Fail(error_msg, HipError("allocating the forward scratch"));
     }
-    work_bytes = bytes;
+    work_bytes = room;
   }
   (void)BuildScratch(static_cast<std::uint8_t*>(work), tokens, widths,
                      &scratch);
@@ -1325,10 +1446,14 @@ bool Session::Impl::BuildWork(std::uint32_t tokens, std::string* error_msg) {
 bool Session::Impl::Project(const TensorRef& t, const float* x,
                             const __half* x_fp16, float* y,
                             std::uint32_t tokens, std::string* error_msg,
-                            bool final_panel) {
+                            bool final_panel, bool half_output) {
   if (t.empty() || x == nullptr || y == nullptr || tokens == 0) {
     return Fail(error_msg, "a projection has no tensor, activation or output");
   }
+  // Half stores are only for the batched routes below; every other route
+  // (one token, small verify, F32/BF16 weights) writes F32 as today.
+  const bool half_out = half_output && HalfOutput(t) && tokens > 1;
+  auto* y_half = reinterpret_cast<__half*>(y);
   const std::size_t rows = static_cast<std::size_t>(t.rows);
   const std::size_t cols = static_cast<std::size_t>(t.cols);
   if (tokens == 1) {
@@ -1383,8 +1508,13 @@ bool Session::Impl::Project(const TensorRef& t, const float* x,
     if (x_fp16 == nullptr) {
       return Fail(error_msg, "a batched projection has no half activation");
     }
-    superroc::hip::LaunchBatchedQuantGEMMFp16(t.type, t.data, x_fp16, y, tokens,
-                                              rows, cols, nullptr);
+    if (half_out) {
+      superroc::hip::LaunchBatchedQuantGEMMFp16Half(
+          t.type, t.data, x_fp16, y_half, tokens, rows, cols, nullptr);
+    } else {
+      superroc::hip::LaunchBatchedQuantGEMMFp16(t.type, t.data, x_fp16, y,
+                                                tokens, rows, cols, nullptr);
+    }
     return CheckLaunch("a batched projection launch", error_msg);
   }
   // The 4-bit artifact's projections: the narrow rows (m <= 1024) route
@@ -1400,24 +1530,39 @@ bool Session::Impl::Project(const TensorRef& t, const float* x,
     if (x_fp16 == nullptr) {
       return Fail(error_msg, "a batched projection has no half activation");
     }
+    // The panels take any row count: the prompt's length is not ours to
+    // choose, and the last pass of a long prompt is what is left of it.
+    const bool pad = pad_rows && tokens % 256 == 0;
     if (t.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
         (tokens >= 1024 || final_panel) && rows > 1024 && rows % 256 == 0 &&
-        cols % 64 == 0 && tokens % 256 == 0 &&
-        (pad_rows || !dense_panels.empty())) {
-      const void* panel = nullptr;
-      for (const auto& [key, value] : dense_panels)
-        if (key == t.data) {
-          panel = value;
-          break;
-        }
-      if (pad_rows && !Reserve(&padded_input, &padded_size,
-                               tokens * (cols + 64) * sizeof(__half),
-                               "padded inputs", error_msg))
+        cols % 64 == 0 && (pad || !dense_panels.empty())) {
+      const void* panel = PanelOf(t);
+      if (pad && !Reserve(&padded_input, &padded_size,
+                          tokens * (cols + 64) * sizeof(__half),
+                          "padded inputs", error_msg))
         return false;
-      if (panel || pad_rows)
+      if (panel || pad) {
+        if (half_out)
+          return superroc::hip::DensePanelGemmHalf(
+              panel ? panel : t.data, x_fp16, y_half, tokens, rows, cols,
+              pad ? padded_input : nullptr, panel != nullptr);
         return superroc::hip::DensePanelGemm(
             panel ? panel : t.data, x_fp16, y, tokens, rows, cols,
-            pad_rows ? padded_input : nullptr, panel != nullptr);
+            pad ? padded_input : nullptr, panel != nullptr);
+      }
+    }
+    if (half_out) {
+      // The narrow-row half form covers only its register-tile shapes; any
+      // other shape falls through to the generic half-store kernel below.
+      if (rows <= 1024 &&
+          superroc::models::qwen38_flash_next::rocm::Fp4DenseHalfGemm(
+              t.data, x_fp16, y_half, tokens, rows, cols,
+              t.type == GgmlType::kQ4_0_ROCMFP4_FAST, nullptr)) {
+        return CheckLaunch("a batched projection launch", error_msg);
+      }
+      superroc::hip::LaunchBatchedQuantGEMMFp16Half(
+          t.type, t.data, x_fp16, y_half, tokens, rows, cols, nullptr);
+      return CheckLaunch("a batched projection launch", error_msg);
     }
     if (rows <= 1024 &&
         superroc::models::qwen38_flash_next::rocm::Fp4DenseF16Gemm(
@@ -1442,6 +1587,40 @@ bool Session::Impl::Project(const TensorRef& t, const float* x,
   return Fail(error_msg,
               "a batched projection stores a weight format the batch path "
               "does not read");
+}
+
+const __half* Session::Impl::ProjectUp(const TensorRef& up,
+                                       const TensorRef& down, const float* x,
+                                       const __half* xf, std::uint32_t tokens,
+                                       std::string* error_msg,
+                                       bool final_panel) {
+  const std::size_t rows = static_cast<std::size_t>(up.rows);
+  // One launch when the up projection runs on panels and the down projection
+  // reads halves only: the floats between them are never written.
+  if (up.type == GgmlType::kQ4_0_ROCMFP4_FAST && ReadsHalves(down.type) &&
+      (tokens >= 1024 || final_panel) && !pad_rows && rows > 1024 &&
+      rows % 256 == 0 && up.cols % 64 == 0) {
+    if (const void* panel = PanelOf(up)) {
+      if (!superroc::hip::DensePanelGemm(
+              panel, xf, scratch.ffbuf, tokens, static_cast<unsigned>(rows),
+              static_cast<unsigned>(up.cols), nullptr, true, kReluClamp)) {
+        (void)Fail(error_msg, "the feed-forward up projection failed");
+        return nullptr;
+      }
+      return reinterpret_cast<const __half*>(scratch.ffbuf);
+    }
+  }
+  if (!Project(up, x, xf, scratch.ffbuf, tokens, error_msg, final_panel))
+    return nullptr;
+  StageEnter(Stage::kOther);
+  if (!rocm::ClampedSquaredReluToFp16(scratch.ffbuf, scratch.fp16x,
+                                      static_cast<std::uint64_t>(tokens) * rows,
+                                      kReluClamp, nullptr)) {
+    (void)Fail(error_msg, "the feed-forward activation failed");
+    return nullptr;
+  }
+  StageEnter(Stage::kProjections);
+  return scratch.fp16x;
 }
 
 bool Session::Impl::Cast(const float* x, __half* dst, std::uint32_t tokens,
@@ -1476,14 +1655,17 @@ bool Session::Impl::CheckLaunch(const char* what, std::string* error_msg) {
 bool Session::Impl::RunGdp(const GdpWeights& g, RecurrentCache* state,
                            const float* x, float* y, std::uint32_t tokens,
                            std::uint32_t gdp_slot, bool capture,
-                           std::string* error_msg) {
+                           std::string* error_msg, bool x_half) {
   const std::uint32_t hidden = widths.hidden;
   const bool batch = tokens > 1;
   StageEnter(Stage::kProjections);
-  if (batch && !capture && !Cast(x, scratch.fp16x, tokens, hidden, error_msg)) {
+  if (batch && !capture && !x_half &&
+      !Cast(x, scratch.fp16x, tokens, hidden, error_msg)) {
     return false;
   }
-  const __half* xf = (batch && !capture) ? scratch.fp16x : nullptr;
+  const __half* xf = x_half                ? reinterpret_cast<const __half*>(x)
+                     : (batch && !capture) ? scratch.fp16x
+                                           : nullptr;
   // Prompt projections stay planar until convolution. Verification
   // needs a separate output row for replay and retains its own buffer.
   float* q = capture ? scratch.conved : scratch.mixed;
@@ -1507,10 +1689,28 @@ bool Session::Impl::RunGdp(const GdpWeights& g, RecurrentCache* state,
     beta_in = verify_beta + base * rocm::kGdpBetaWidth;
     alpha_in = verify_alpha + base * rocm::kGdpHeads;
   }
+  // Decided once for all three tensors: halves only when every one of them
+  // takes a qualifying batched route, else the F32 planes as today.
+  const bool half_mixed = batch && !capture && GdpHalfOn() &&
+                          HalfOutput(g.attn_q) && HalfOutput(g.attn_k) &&
+                          HalfOutput(g.attn_v);
   if (batch && !capture) {
-    if (!Project(g.attn_q, x, xf, q, tokens, error_msg) ||
-        !Project(g.attn_k, x, xf, k, tokens, error_msg) ||
-        !Project(g.attn_v, x, xf, v, tokens, error_msg)) {
+    if (half_mixed) {
+      // Same planar element offsets as the F32 planes, half the bytes.
+      auto* qh = reinterpret_cast<__half*>(scratch.mixed);
+      auto* kh = qh + static_cast<std::size_t>(tokens) * rocm::kGdpQWidth;
+      auto* vh = kh + static_cast<std::size_t>(tokens) * rocm::kGdpKWidth;
+      if (!Project(g.attn_q, x, xf, reinterpret_cast<float*>(qh), tokens,
+                   error_msg, false, true) ||
+          !Project(g.attn_k, x, xf, reinterpret_cast<float*>(kh), tokens,
+                   error_msg, false, true) ||
+          !Project(g.attn_v, x, xf, reinterpret_cast<float*>(vh), tokens,
+                   error_msg, false, true)) {
+        return false;
+      }
+    } else if (!Project(g.attn_q, x, xf, q, tokens, error_msg) ||
+               !Project(g.attn_k, x, xf, k, tokens, error_msg) ||
+               !Project(g.attn_v, x, xf, v, tokens, error_msg)) {
       return false;
     }
     if (!Project(g.ssm_alpha, x, xf, scratch.alpha_in, tokens, error_msg) ||
@@ -1575,6 +1775,7 @@ bool Session::Impl::RunGdp(const GdpWeights& g, RecurrentCache* state,
     }
   }
   StageEnter(Stage::kGdp);
+  const bool epi_half = batch && !capture && ReadsHalves(g.attn_output.type);
   if (capture) {
     // Small verify batches fuse packing, conv+SiLU, the q/k norms, the
     // beta/g scalars and the conv state update into one launch (the packed
@@ -1612,10 +1813,11 @@ bool Session::Impl::RunGdp(const GdpWeights& g, RecurrentCache* state,
                   "the packed delta-rule rows exceed the convolution buffer");
     }
     auto* packed = reinterpret_cast<__half*>(scratch.conved);
-    rocm::GdpPlanePrepLauncher(
-        scratch.mixed, F32Of(g.ssm_conv1d), state->conv, scratch.beta_in,
-        scratch.alpha_in, F32Of(g.ssm_dt), F32Of(g.ssm_a), packed, state->conv,
-        scratch.beta_in, scratch.g, static_cast<int>(tokens), nullptr);
+    rocm::GdpPlanePrepLauncher(scratch.mixed, F32Of(g.ssm_conv1d), state->conv,
+                               scratch.beta_in, scratch.alpha_in,
+                               F32Of(g.ssm_dt), F32Of(g.ssm_a), packed,
+                               state->conv, scratch.beta_in, scratch.g,
+                               static_cast<int>(tokens), nullptr, half_mixed);
     if (!CheckLaunch("the delta-rule convolution launch", error_msg)) {
       return false;
     }
@@ -1626,7 +1828,8 @@ bool Session::Impl::RunGdp(const GdpWeights& g, RecurrentCache* state,
       return false;
     }
     rocm::GdpEpilogueLauncher(scratch.o, scratch.gate, F32Of(g.ssm_norm),
-                              scratch.epi, static_cast<int>(tokens), nullptr);
+                              scratch.epi, static_cast<int>(tokens), nullptr,
+                              epi_half);
     if (!CheckLaunch("the delta-rule epilogue launch", error_msg)) {
       return false;
     }
@@ -1644,14 +1847,16 @@ bool Session::Impl::RunGdp(const GdpWeights& g, RecurrentCache* state,
     }
   }
   StageEnter(Stage::kProjections);
-  if (batch && !capture &&
+  if (batch && !capture && !epi_half &&
       !Cast(scratch.epi, scratch.fp16x, tokens, rocm::kGdpGateWidth,
             error_msg)) {
     return false;
   }
   return Project(g.attn_output, scratch.epi,
-                 (batch && !capture) ? scratch.fp16x : nullptr, y, tokens,
-                 error_msg);
+                 epi_half ? reinterpret_cast<const __half*>(scratch.epi)
+                 : (batch && !capture) ? scratch.fp16x
+                                       : nullptr,
+                 y, tokens, error_msg);
 }
 
 bool Session::Impl::RunDsa(const DsaWeights& d, AttentionCache* cache,
@@ -1754,21 +1959,12 @@ bool Session::Impl::RunDsa(const DsaWeights& d, AttentionCache* cache,
       return Fail(error_msg, "the indexer weight scale failed");
     }
     if (prompt) {
-      const std::size_t need =
-          static_cast<std::size_t>(tokens) * context * sizeof(float);
-      float* scores = scratch.mixed;
-      if (context > 2 * rocm::kGdpChannels) {
-        if (!Reserve(&dsa_scores, &dsa_scores_bytes, need,
-                     "allocating the indexer score matrix", error_msg))
-          return false;
-        scores = static_cast<float*>(dsa_scores);
-      }
       const char* causal = core::GetEnv("SUPERROC_NEMO_CAUSAL_SCORES");
-      if (!rocm::DsaPrefillIndexerScores(
-              scratch.qI, scratch.wI, cache->indexer, scores, tokens, start_pos,
-              context, nullptr, causal && std::string_view(causal) == "1") ||
-          !rocm::DsaPrefillIndexerTopk(scores, scratch.keyidx, scratch.keycnt,
-                                       tokens, start_pos, context, nullptr)) {
+      if (!rocm::DsaPrefillIndexerSelect(
+              scratch.qI, scratch.wI, cache->indexer, scratch.mixed,
+              scratch.mixed_floats, scratch.keyidx, scratch.keycnt, tokens,
+              start_pos, context, nullptr,
+              causal && std::string_view(causal) == "1")) {
         return Fail(error_msg, "the indexer prefill top-k failed");
       }
     } else if (!rocm::DsaIndexerTopK(scratch.qI, scratch.wI, cache->indexer,
@@ -1807,10 +2003,72 @@ bool Session::Impl::RunDsa(const DsaWeights& d, AttentionCache* cache,
                  error_msg);
 }
 
+bool Session::Impl::RunStockMoe(const FfnWeights& m, std::uint32_t tokens,
+                                bool route_first, std::string* error_msg) {
+  const std::uint32_t topk = config->expert_used_count;
+  if (!stock_ready) {
+    std::string error;
+    if (!quant::StockExpertsInit(
+            &stock_experts, 1024, topk, config->expert_count,
+            static_cast<std::uint32_t>(m.ffn_up_exps.cols),
+            static_cast<std::uint32_t>(m.ffn_up_exps.rows),
+            static_cast<std::uint32_t>(m.ffn_down_exps.rows),
+            static_cast<std::uint32_t>(m.ffn_down_exps.cols), false, nullptr,
+            &error)) {
+      return Fail(error_msg, "the stock expert scratch failed: " + error);
+    }
+    stock_ready = true;
+  }
+  if (route_first) {
+    // A prompt routes for main layers only: the draft block never prompts.
+    // The host reads the ids below, so slots keep their id with weight 0.
+    if (!rocm::MoeRouter(scratch.sc, F32Of(m.ffn_gate_inp),
+                         F32Of(m.exp_probs_b), scratch.ids, scratch.moew,
+                         tokens, nullptr, ExpertFloor(), false)) {
+      return Fail(error_msg, "the mixture router failed");
+    }
+  }
+  const std::size_t nslots = static_cast<std::size_t>(tokens) * topk;
+  std::vector<std::int32_t> host_ids(nslots);
+  std::vector<float> host_weights(nslots);
+  if (hipMemcpy(host_ids.data(), scratch.ids, nslots * sizeof(std::int32_t),
+                hipMemcpyDeviceToHost) != hipSuccess ||
+      hipMemcpy(host_weights.data(), scratch.moew, nslots * sizeof(float),
+                hipMemcpyDeviceToHost) != hipSuccess) {
+    return Fail(error_msg, HipError("copying the routed ids"));
+  }
+  quant::StockExpertsRunArgs args;
+  args.up.data = m.ffn_up_exps.data;
+  args.up.type = m.ffn_up_exps.type;
+  args.up.rows = m.ffn_up_exps.rows;
+  args.up.cols = m.ffn_up_exps.cols;
+  args.down.data = m.ffn_down_exps.data;
+  args.down.type = m.ffn_down_exps.type;
+  args.down.rows = m.ffn_down_exps.rows;
+  args.down.cols = m.ffn_down_exps.cols;
+  args.ids_host = host_ids.data();
+  args.weights_host = host_weights.data();
+  args.rows_device = scratch.z;
+  args.rows = tokens;
+  args.slots = topk;
+  args.n_experts = config->expert_count;
+  args.out_device = scratch.r;
+  args.activation = quant::StockActivation::kClampedRelu;
+  args.norm_gain_device = F32Of(m.ffn_routed_norm);
+  args.norm_eps = config->rms_eps;
+  args.stream = nullptr;
+  std::string error;
+  if (!quant::StockExpertsRun(&stock_experts, args, &error)) {
+    return Fail(error_msg, "the routed expert pass failed: " + error);
+  }
+  return true;
+}
+
 bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
                            float* y, std::uint32_t tokens,
                            std::string* error_msg, bool decode_fast,
-                           bool capture) {
+                           bool capture, bool x_half, bool sc_half,
+                           bool draft) {
   const std::uint32_t hidden = widths.hidden;
   const std::uint32_t shared_ff =
       static_cast<std::uint32_t>(m.ffn_up_shexp.rows);
@@ -1820,12 +2078,25 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
   // grouped prefill path runs its own router over the whole batch, so the
   // per-token router is only needed on the decode path.
   StageEnter(Stage::kProjections);
-  if (batch && !capture &&
+  if (batch && !capture && !sc_half &&
       !Cast(sc, scratch.fp16x, tokens, hidden, error_msg)) {
     return false;
   }
+  // MXFP4 experts run on this family's own kernels; every other served type
+  // runs the shared expert path with this layer's own ids and weights.
+  const bool own_kernels =
+      ExpertPathFor(m.ffn_up_exps.type, m.ffn_down_exps.type) ==
+      ExpertPath::kOwnKernels;
   StageEnter(Stage::kMoe);
   if (!prompt) {
+    // The floor is for main layers only, never the draft block. Ids leave
+    // out (-2) only where this file's own routed kernels read them next:
+    // the grouped prefill keeps every id (a -2 has no expert row there)
+    // and the shared expert path reads ids on the host. Elsewhere a floored
+    // slot keeps its id with weight 0.
+    const float floor = draft ? 0.0f : ExpertFloor();
+    const bool leave_out = !draft && floor > 0.0f && own_kernels &&
+                           tokens <= rocm::kMoeRoutedFastTokens;
     bool routed = false;
     if (decode_fast && tokens == 1) {
       const float* gate = F32Of(m.ffn_gate_inp);
@@ -1837,7 +2108,8 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
         }
       }
       routed = rocm::MoeRouterDecode(sc, gate, gate_fp16, F32Of(m.exp_probs_b),
-                                     scratch.ids, scratch.moew, nullptr);
+                                     scratch.ids, scratch.moew, nullptr, floor,
+                                     leave_out);
     } else if (capture) {
       // Share gate reads across verification rows. Each row still
       // rechecks its own top-k boundary in FP32.
@@ -1855,7 +2127,7 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
           hidden >= 2 * rocm::kMoeExperts) {
         if (!rocm::MoeRouterVerify(sc, gate, gate_fp16, F32Of(m.exp_probs_b),
                                    scratch.ids, scratch.moew, scratch.tmp1,
-                                   tokens, nullptr))
+                                   tokens, nullptr, floor, leave_out))
           return Fail(error_msg, "the batched verification router failed");
       } else {
         for (std::uint32_t row = 0; row < tokens; ++row) {
@@ -1864,7 +2136,7 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
                   F32Of(m.exp_probs_b),
                   scratch.ids + static_cast<std::size_t>(row) * rocm::kMoeTopK,
                   scratch.moew + static_cast<std::size_t>(row) * rocm::kMoeTopK,
-                  nullptr)) {
+                  nullptr, floor, leave_out)) {
             return Fail(error_msg, "the mixture router failed");
           }
         }
@@ -1872,14 +2144,18 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
       routed = true;
     } else {
       routed = rocm::MoeRouter(sc, F32Of(m.ffn_gate_inp), F32Of(m.exp_probs_b),
-                               scratch.ids, scratch.moew, tokens, nullptr);
+                               scratch.ids, scratch.moew, tokens, nullptr,
+                               floor, leave_out);
     }
     if (!routed) {
       return Fail(error_msg, "the mixture router failed");
     }
   }
   StageEnter(Stage::kProjections);
-  // The shared expert reads the post-attention row.
+  // The shared expert reads the post-attention row. A prompt pass hands its
+  // activation on as halves.
+  const __half* shared_act = nullptr;
+  bool scored = false;  // the work record holds the router's ranking
   if (batch) {
     bool launched = false;
     static const bool grouped = [] {
@@ -1894,16 +2170,39 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
       if (launched && !CheckLaunch("grouped shared expert", error_msg))
         return false;
     }
-    const __half* shf = capture ? nullptr : scratch.fp16x;
+    const __half* shf = capture   ? nullptr
+                        : sc_half ? scratch.sc_half
+                                  : scratch.fp16x;
     if (!launched &&
         !Project(m.ffn_latent_down, sc, shf, scratch.z, tokens, error_msg)) {
       return false;
     }
-    if (!capture && !Cast(x, scratch.fp16x, tokens, hidden, error_msg)) {
-      return false;
-    }
-    if (!launched &&
-        !Project(m.ffn_up_shexp, x, shf, scratch.ffbuf, tokens, error_msg)) {
+    if (!capture) {
+      // The router ranks the experts from the same halves.
+      const void* gate = prompt && own_kernels && tokens >= kRouterPanelRows
+                             ? PanelOf(m.ffn_gate_inp)
+                             : nullptr;
+      if (gate != nullptr) {
+        StageEnter(Stage::kMoe);
+        if (!superroc::hip::DensePanelGemm(
+                gate, shf,
+                rocm::MoePrefillMakeWork(scratch.mixed, tokens).logits, tokens,
+                rocm::kMoeExperts, rocm::kMoeRouterIn, nullptr, true))
+          return Fail(error_msg, "the prompt router failed");
+        StageEnter(Stage::kProjections);
+        scored = true;
+      }
+      if (!x_half && !Cast(x, scratch.fp16x, tokens, hidden, error_msg)) {
+        return false;
+      }
+      shared_act =
+          ProjectUp(m.ffn_up_shexp, m.ffn_down_shexp, x,
+                    x_half ? reinterpret_cast<const __half*>(x) : scratch.fp16x,
+                    tokens, error_msg);
+      if (shared_act == nullptr)
+        return false;
+    } else if (!launched && !Project(m.ffn_up_shexp, x, nullptr, scratch.ffbuf,
+                                     tokens, error_msg)) {
       return false;
     }
   } else {
@@ -1924,35 +2223,37 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
     }
   }
   StageEnter(Stage::kMoe);
-  if (batch && !capture) {
-    if (!rocm::ClampedSquaredReluToFp16(
-            scratch.ffbuf, scratch.fp16x,
-            static_cast<std::uint64_t>(tokens) * shared_ff, kReluClamp,
-            nullptr)) {
-      return Fail(error_msg, "the shared-expert activation failed");
-    }
-  } else if (!rocm::ClampedSquaredRelu(
-                 scratch.ffbuf, static_cast<std::uint64_t>(tokens) * shared_ff,
-                 kReluClamp, nullptr)) {
+  if (shared_act == nullptr &&
+      !rocm::ClampedSquaredRelu(scratch.ffbuf,
+                                static_cast<std::uint64_t>(tokens) * shared_ff,
+                                kReluClamp, nullptr)) {
     return Fail(error_msg, "the shared-expert activation failed");
   }
   StageEnter(Stage::kProjections);
-  if (!Project(m.ffn_down_shexp, scratch.ffbuf,
-               (batch && !capture) ? scratch.fp16x : nullptr, scratch.shared,
+  if (!Project(m.ffn_down_shexp, scratch.ffbuf, shared_act, scratch.shared,
                tokens, error_msg)) {
     return false;
   }
   StageEnter(Stage::kMoe);
-  if (prompt) {
-    const std::size_t need = rocm::MoePrefillWorkBytes(tokens);
-    void* workspace = scratch.mixed;
-    const size_t available = 2ull * tokens * rocm::kGdpChannels * sizeof(float);
-    if (need > available) {
-      if (!Reserve(&moe_prefill_work, &moe_prefill_work_bytes, need,
-                   "allocating the grouped-expert workspace", error_msg))
-        return false;
-      workspace = moe_prefill_work;
+  const bool stock_served =
+      !own_kernels &&
+      quant::StockExpertsTypeServed(m.ffn_up_exps.type, m.ffn_up_exps.rows,
+                                    m.ffn_up_exps.cols) &&
+      quant::StockExpertsTypeServed(m.ffn_down_exps.type, m.ffn_down_exps.rows,
+                                    m.ffn_down_exps.cols);
+  if (!own_kernels && !stock_served) {
+    return Fail(error_msg,
+                "the routed experts store an unserved format: ffn_up_exps is " +
+                    std::string(core::ToString(m.ffn_up_exps.type)) +
+                    ", ffn_down_exps is " +
+                    std::string(core::ToString(m.ffn_down_exps.type)) + "; " +
+                    kExpertTypesText);
+  }
+  if (!own_kernels) {
+    if (!RunStockMoe(m, tokens, prompt, error_msg)) {
+      return false;
     }
+  } else if (prompt) {
     // The prompt router reads the same f16 gate copy as the decode router
     // (made at load), so prompt and decode pick experts from equal scores.
     const float* gate_f32 = F32Of(m.ffn_gate_inp);
@@ -1978,7 +2279,8 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
             sc, gate_f16, F32Of(m.exp_probs_b), scratch.z,
             select(m.ffn_up_exps.data), select(m.ffn_down_exps.data),
             F32Of(m.ffn_routed_norm), scratch.r, tokens, config->rms_eps,
-            workspace, need, nullptr, !expert_panels.empty())) {
+            scratch.mixed, scratch.mixed_floats * sizeof(float), nullptr,
+            !expert_panels.empty(), scored, draft ? 0.0f : ExpertFloor())) {
       return Fail(error_msg, "the grouped-expert prefill failed");
     }
   } else if (!rocm::MoeRouted(scratch.z, scratch.ids, scratch.moew,
@@ -2010,34 +2312,35 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
 
 bool Session::Impl::RunDense(const FfnWeights& m, const float* x, float* y,
                              std::uint32_t tokens, std::string* error_msg,
-                             bool capture, bool final_panel) {
+                             bool capture, bool final_panel, bool x_half) {
   const std::uint32_t hidden = widths.hidden;
   const std::uint32_t ff = static_cast<std::uint32_t>(m.ffn_up.rows);
   const bool batch = tokens > 1;
   StageEnter(Stage::kProjections);
-  if (batch && !capture && !Cast(x, scratch.fp16x, tokens, hidden, error_msg)) {
-    return false;
+  if (batch && !capture) {
+    if (!x_half && !Cast(x, scratch.fp16x, tokens, hidden, error_msg)) {
+      return false;
+    }
+    const __half* act =
+        ProjectUp(m.ffn_up, m.ffn_down, x,
+                  x_half ? reinterpret_cast<const __half*>(x) : scratch.fp16x,
+                  tokens, error_msg, final_panel);
+    return act != nullptr && Project(m.ffn_down, scratch.ffbuf, act, y, tokens,
+                                     error_msg, final_panel);
   }
-  if (!Project(m.ffn_up, x, (batch && !capture) ? scratch.fp16x : nullptr,
-               scratch.ffbuf, tokens, error_msg, final_panel)) {
+  if (!Project(m.ffn_up, x, nullptr, scratch.ffbuf, tokens, error_msg,
+               final_panel)) {
     return false;
   }
   StageEnter(Stage::kOther);
-  if (batch && !capture) {
-    if (!rocm::ClampedSquaredReluToFp16(scratch.ffbuf, scratch.fp16x,
-                                        static_cast<std::uint64_t>(tokens) * ff,
-                                        kReluClamp, nullptr)) {
-      return Fail(error_msg, "the feed-forward activation failed");
-    }
-  } else if (!rocm::ClampedSquaredRelu(scratch.ffbuf,
-                                       static_cast<std::uint64_t>(tokens) * ff,
-                                       kReluClamp, nullptr)) {
+  if (!rocm::ClampedSquaredRelu(scratch.ffbuf,
+                                static_cast<std::uint64_t>(tokens) * ff,
+                                kReluClamp, nullptr)) {
     return Fail(error_msg, "the feed-forward activation failed");
   }
   StageEnter(Stage::kProjections);
-  return Project(m.ffn_down, scratch.ffbuf,
-                 (batch && !capture) ? scratch.fp16x : nullptr, y, tokens,
-                 error_msg, final_panel);
+  return Project(m.ffn_down, scratch.ffbuf, nullptr, y, tokens, error_msg,
+                 final_panel);
 }
 
 bool Session::Impl::StoreDump(const float* streams, std::size_t stream_rows,
@@ -2126,6 +2429,16 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
   if (!CheckLaunch("the embedding launch", error_msg)) {
     return false;
   }
+  images.Inject(s.streams, start_pos, count, hidden, 3, nullptr);
+
+  // Prompt passes over 8 rows may carry the streams as bfloat16 in the
+  // first half of the same buffer; 1 to 8 rows stay F32 as today. The
+  // embedding and picture rows above are F32, so pack once here.
+  const bool hc_bf16 =
+      HcBf16On() && count > kPrefillTokens && hidden == rocm::kHcHidden;
+  if (hc_bf16 && !rocm::HcStreamsPackBf16(s.streams, count, hidden, nullptr)) {
+    return Fail(error_msg, "the stream pack failed");
+  }
 
   const float* head_row = s.hfin;
   if (!dump_layer.has_value() && (capture || !all_row_logits)) {
@@ -2140,25 +2453,34 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
                          F32Of(first.attn_norm.tensor), s.a,
                          F32Of(first.hc_moe_read.tensor),
                          F32Of(first.mlp.ffn_pre_exp_norm.tensor), s.sc, count,
-                         hidden, c.rms_eps, nullptr)) {
+                         hidden, c.rms_eps, nullptr, hc_bf16)) {
         return Fail(error_msg, "the stream read failed at block 0");
       }
     } else if (!rocm::HcRead(s.streams, F32Of(first.attn_hc.read.tensor),
                              F32Of(first.attn_norm.tensor), s.a, count, hidden,
-                             c.rms_eps, nullptr)) {
+                             c.rms_eps, nullptr, hc_bf16)) {
       return Fail(error_msg, "the stream read failed at block 0");
     }
+    // A prompt pass that reads a row only as halves gets halves from the read
+    // itself, not floats and a cast after it.
+    const bool halves =
+        count > kPrefillTokens && !capture && hidden == rocm::kHcHidden;
+    bool a_half = false, sc_half = false;
     const auto next_read = [&](const float* mix, const float* inject,
                                const float* u_row, const float* residual,
                                std::uint32_t next_block) -> bool {
       const LayerWeights& nl = w.layers[next_block];
+      a_half =
+          halves && nl.mixer == NemoChonkMixerKind::kGdp && ReadsHalves(nl.gdp);
       const std::string where = "block " + std::to_string(next_block);
       if (nl.ffn == NemoChonkFfnKind::kMoe) {
+        sc_half = halves;
         if (!rocm::HcWriteRead2(
                 s.streams, mix, inject, u_row, F32Of(nl.attn_hc.read.tensor),
                 F32Of(nl.attn_norm.tensor), s.a, F32Of(nl.hc_moe_read.tensor),
                 F32Of(nl.mlp.ffn_pre_exp_norm.tensor), s.sc, count, hidden,
-                c.rms_eps, nullptr, residual)) {
+                c.rms_eps, nullptr, residual, a_half,
+                sc_half ? s.sc_half : nullptr, hc_bf16)) {
           return Fail(error_msg, "the stream read failed at " + where);
         }
         return true;
@@ -2166,7 +2488,7 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
       if (!rocm::HcWriteRead(s.streams, mix, inject, u_row,
                              F32Of(nl.attn_hc.read.tensor),
                              F32Of(nl.attn_norm.tensor), s.a, count, hidden,
-                             c.rms_eps, nullptr, residual)) {
+                             c.rms_eps, nullptr, residual, a_half, hc_bf16)) {
         return Fail(error_msg, "the stream read failed at " + where);
       }
       return true;
@@ -2178,7 +2500,7 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
       if (!rocm::HcWriteRead(s.streams, mix, inject, u_row,
                              F32Of(w.hc_head_read.tensor),
                              F32Of(w.output_norm.tensor), dst, count, hidden,
-                             c.rms_eps, nullptr, residual)) {
+                             c.rms_eps, nullptr, residual, false, hc_bf16)) {
         return Fail(error_msg, "the head stream read failed");
       }
       head_row = dst + static_cast<std::size_t>(count - 1) * hidden;
@@ -2189,7 +2511,7 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
       const std::string where = "block " + std::to_string(b);
       if (l.mixer == NemoChonkMixerKind::kGdp) {
         if (!RunGdp(l.gdp, &recurrent[b], s.a, s.y, count, gdp_slot, capture,
-                    error_msg)) {
+                    error_msg, a_half)) {
           return false;
         }
         ++gdp_slot;
@@ -2223,12 +2545,18 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
         };
         if (packed(l.mlp.ffn_up.data) && packed(l.mlp.ffn_down.data)) {
           const auto skip = static_cast<std::size_t>(count - tail) * hidden;
-          auto* streams_tail = s.streams + 3 * skip;
+          // Same token offset in the stream element type of this pass.
+          auto* streams_tail =
+              hc_bf16
+                  ? reinterpret_cast<float*>(
+                        reinterpret_cast<std::uint16_t*>(s.streams) + 3 * skip)
+                  : s.streams + 3 * skip;
           if (!rocm::HcWriteRead(streams_tail, F32Of(l.attn_hc.mix),
                                  F32Of(l.attn_hc.write.tensor), s.y + skip,
                                  F32Of(l.ffn_hc.read.tensor),
                                  F32Of(l.mlp.ffn_norm.tensor), s.f, tail,
-                                 hidden, c.rms_eps, nullptr))
+                                 hidden, c.rms_eps, nullptr, nullptr, false,
+                                 hc_bf16))
             return Fail(error_msg, "final feed-forward tail input failed");
           if (!RunDense(l.mlp, s.f, s.u, tail, error_msg, false, true))
             return false;
@@ -2237,7 +2565,8 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
                                  F32Of(l.ffn_hc.write.tensor), s.u,
                                  F32Of(w.hc_head_read.tensor),
                                  F32Of(w.output_norm.tensor), s.tmp1, tail,
-                                 hidden, c.rms_eps, nullptr))
+                                 hidden, c.rms_eps, nullptr, nullptr, false,
+                                 hc_bf16))
             return Fail(error_msg, "final feed-forward tail output failed");
           head_row = s.tmp1 + static_cast<std::size_t>(tail - 1) * hidden;
           if (core::GetEnv("SUPERROC_NEMO_LOG_TAIL"))
@@ -2246,18 +2575,25 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
         }
       }
       if (l.ffn != NemoChonkFfnKind::kNone) {
-        if (!rocm::HcWriteRead(
-                s.streams, F32Of(l.attn_hc.mix), F32Of(l.attn_hc.write.tensor),
-                s.y, F32Of(l.ffn_hc.read.tensor), F32Of(l.mlp.ffn_norm.tensor),
-                s.f, count, hidden, c.rms_eps, nullptr)) {
+        const bool f_half =
+            halves && ReadsHalves(l.ffn == NemoChonkFfnKind::kMoe
+                                      ? l.mlp.ffn_up_shexp.type
+                                      : l.mlp.ffn_up.type);
+        if (!rocm::HcWriteRead(s.streams, F32Of(l.attn_hc.mix),
+                               F32Of(l.attn_hc.write.tensor), s.y,
+                               F32Of(l.ffn_hc.read.tensor),
+                               F32Of(l.mlp.ffn_norm.tensor), s.f, count, hidden,
+                               c.rms_eps, nullptr, nullptr, f_half, hc_bf16)) {
           return Fail(error_msg,
                       "the feed-forward stream read failed at " + where);
         }
         if (l.ffn == NemoChonkFfnKind::kMoe) {
-          if (!RunMoe(l.mlp, s.f, s.sc, s.u, count, error_msg, true, capture)) {
+          if (!RunMoe(l.mlp, s.f, s.sc, s.u, count, error_msg, true, capture,
+                      f_half, sc_half)) {
             return false;
           }
-        } else if (!RunDense(l.mlp, s.f, s.u, count, error_msg, capture)) {
+        } else if (!RunDense(l.mlp, s.f, s.u, count, error_msg, capture, false,
+                             f_half)) {
           return false;
         }
         StageEnter(Stage::kStreams);
@@ -2298,12 +2634,12 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
                            F32Of(l.attn_norm.tensor), s.a,
                            F32Of(l.hc_moe_read.tensor),
                            F32Of(l.mlp.ffn_pre_exp_norm.tensor), s.sc, count,
-                           hidden, c.rms_eps, nullptr)) {
+                           hidden, c.rms_eps, nullptr, hc_bf16)) {
           return Fail(error_msg, "the stream read failed at " + where);
         }
       } else if (!rocm::HcRead(s.streams, F32Of(l.attn_hc.read.tensor),
                                F32Of(l.attn_norm.tensor), s.a, count, hidden,
-                               c.rms_eps, nullptr)) {
+                               c.rms_eps, nullptr, hc_bf16)) {
         return Fail(error_msg, "the stream read failed at " + where);
       }
       if (l.mixer == NemoChonkMixerKind::kGdp) {
@@ -2319,14 +2655,14 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
       StageEnter(Stage::kStreams);
       if (!rocm::HcWrite(s.streams, F32Of(l.attn_hc.mix),
                          F32Of(l.attn_hc.write.tensor), s.y, count, hidden,
-                         nullptr)) {
+                         nullptr, hc_bf16)) {
         return Fail(error_msg, "the stream write failed at " + where);
       }
       if (l.ffn != NemoChonkFfnKind::kNone) {
         StageEnter(Stage::kStreams);
         if (!rocm::HcRead(s.streams, F32Of(l.ffn_hc.read.tensor),
                           F32Of(l.mlp.ffn_norm.tensor), s.f, count, hidden,
-                          c.rms_eps, nullptr)) {
+                          c.rms_eps, nullptr, hc_bf16)) {
           return Fail(error_msg,
                       "the feed-forward stream read failed at " + where);
         }
@@ -2341,7 +2677,7 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
         StageEnter(Stage::kStreams);
         if (!rocm::HcWrite(s.streams, F32Of(l.ffn_hc.mix),
                            F32Of(l.ffn_hc.write.tensor), s.u, count, hidden,
-                           nullptr)) {
+                           nullptr, hc_bf16)) {
           return Fail(error_msg,
                       "the feed-forward stream write failed at " + where);
         }
@@ -2350,8 +2686,19 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
         const std::size_t at = static_cast<std::size_t>(count - 1);
         const float* sc_row =
             l.ffn == NemoChonkFfnKind::kMoe ? s.sc + at * hidden : nullptr;
-        if (!StoreDump(s.streams + at * 3 * hidden, 3, s.a + at * hidden,
-                       sc_row, s.y + at * hidden, b, error_msg)) {
+        // A dump reads F32: expand the one row it needs into the head
+        // staging buffer (no new allocation) when streams are bfloat16.
+        const float* dump_streams = s.streams + at * 3 * hidden;
+        if (hc_bf16) {
+          if (!rocm::HcStreamRowUnpackBf16(s.streams, s.tmp1,
+                                           static_cast<std::uint32_t>(at),
+                                           hidden, nullptr)) {
+            return Fail(error_msg, "the dump stream conversion failed");
+          }
+          dump_streams = s.tmp1;
+        }
+        if (!StoreDump(dump_streams, 3, s.a + at * hidden, sc_row,
+                       s.y + at * hidden, b, error_msg)) {
           return false;
         }
       }
@@ -2359,17 +2706,23 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
 
     StageEnter(Stage::kHead);
     const std::size_t last_at = static_cast<std::size_t>(count - 1);
-    const float* last = s.streams + last_at * 3 * hidden;
+    // Same token offset in the stream element type of this pass; the head
+    // reads below give F32 rows either way, once, at the end of the pass.
+    const float* last =
+        hc_bf16 ? reinterpret_cast<const float*>(
+                      reinterpret_cast<const std::uint16_t*>(s.streams) +
+                      last_at * 3 * hidden)
+                : s.streams + last_at * 3 * hidden;
     if (keep_rows || all_row_logits) {
       if (!rocm::HcRead(s.streams, F32Of(w.hc_head_read.tensor),
                         F32Of(w.output_norm.tensor), s.tmp1, count, hidden,
-                        c.rms_eps, nullptr)) {
+                        c.rms_eps, nullptr, hc_bf16)) {
         return Fail(error_msg, "the head stream read failed");
       }
       head_row = s.tmp1 + last_at * hidden;
     } else if (!rocm::HcRead(last, F32Of(w.hc_head_read.tensor),
                              F32Of(w.output_norm.tensor), s.hfin, 1, hidden,
-                             c.rms_eps, nullptr)) {
+                             c.rms_eps, nullptr, hc_bf16)) {
       return Fail(error_msg, "the head stream read failed");
     }
   }
@@ -2472,82 +2825,47 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
         return true;
       }
     }
-    if (count >= 2 && count <= 8) {
-      // One output-head pass over all rows: the weights are read once across
-      // the FP32 activation rows, in the single-token decode GEMV's
-      // arithmetic per row.
-      if (!Project(w.output, s.tmp1, nullptr, s.logits_rows, count,
-                   error_msg)) {
+    // The weights of the output head are read once for up to eight rows, in the
+    // single-token decode GEMV's arithmetic per row.
+    const std::size_t vocab = widths.vocab;
+    if (copy_logits)
+      out->logits.resize(count * vocab);
+    else if (argmax_out == nullptr)
+      return Fail(error_msg, "a verify pass without logits has no argmax");
+    else
+      argmax_out->resize(count);
+    for (std::uint32_t first = 0; first < count; first += 8) {
+      const std::uint32_t rows = std::min(8U, count - first);
+      if (!Project(w.output, s.tmp1 + std::size_t{first} * hidden, nullptr,
+                   s.logits_rows, rows, error_msg)) {
         return false;
       }
       if (copy_logits) {
-        out->logits.resize(static_cast<std::size_t>(count) * widths.vocab);
-        if (hipMemcpy(out->logits.data(), s.logits_rows,
-                      out->logits.size() * sizeof(float),
+        if (hipMemcpy(out->logits.data() + first * vocab, s.logits_rows,
+                      rows * vocab * sizeof(float),
                       hipMemcpyDeviceToHost) != hipSuccess) {
           return Fail(error_msg, HipError("copying the verify rows' logits"));
         }
-      } else {
-        if (argmax_out == nullptr) {
-          return Fail(error_msg, "a verify pass without logits has no argmax");
-        }
-        // The greedy argmax of every row stays a device result: one batched
-        // kernel over the rows, then only the token ids are copied back.
-        auto* dev_tokens = reinterpret_cast<std::uint32_t*>(s.ids);
-        superroc::hip::LaunchBatchedGPUArgmax(
-            s.logits_rows, dev_tokens, count, widths.vocab,
-            std::span<float>(reinterpret_cast<float*>(s.fp16x),
-                             static_cast<std::size_t>(count) * hidden),
-            nullptr);
-        argmax_out->resize(count);
-        if (hipMemcpy(argmax_out->data(), dev_tokens,
-                      argmax_out->size() * sizeof(std::uint32_t),
-                      hipMemcpyDeviceToHost) != hipSuccess) {
-          return Fail(error_msg, HipError("copying the verify rows' argmax"));
-        }
-        for (const std::uint32_t token : *argmax_out) {
-          if (token >= widths.vocab) {
-            return Fail(error_msg, "a verify row has no finite argmax");
-          }
-        }
+        continue;
       }
-    } else {
-      // One output-head pass per row, each the same projection the
-      // single-token decode path runs.
-      out->logits.resize(static_cast<std::size_t>(count) * widths.vocab);
-      if (!copy_logits) {
-        if (argmax_out == nullptr) {
-          return Fail(error_msg, "a verify pass without logits has no argmax");
-        }
-        argmax_out->resize(count);
+      // The greedy argmax of every row stays a device result: one batched
+      // kernel over the rows, then only the token ids are copied back.
+      auto* dev_tokens = reinterpret_cast<std::uint32_t*>(s.ids);
+      superroc::hip::LaunchBatchedGPUArgmax(
+          s.logits_rows, dev_tokens, rows, widths.vocab,
+          std::span<float>(reinterpret_cast<float*>(s.fp16x),
+                           std::size_t{rows} * hidden),
+          nullptr);
+      if (hipMemcpy(argmax_out->data() + first, dev_tokens,
+                    rows * sizeof(std::uint32_t),
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        return Fail(error_msg, HipError("copying the verify rows' argmax"));
       }
-      for (std::uint32_t i = 0; i < count; ++i) {
-        if (!Project(w.output, s.tmp1 + static_cast<std::size_t>(i) * hidden,
-                     nullptr, s.logits, 1, error_msg)) {
-          return false;
-        }
-        if (copy_logits) {
-          if (hipMemcpy(out->logits.data() +
-                            static_cast<std::size_t>(i) * widths.vocab,
-                        s.logits,
-                        static_cast<std::size_t>(widths.vocab) * sizeof(float),
-                        hipMemcpyDeviceToHost) != hipSuccess) {
-            return Fail(error_msg, HipError("copying a verify row's logits"));
-          }
-        } else {
-          auto* dev_token = reinterpret_cast<std::uint32_t*>(s.ids);
-          superroc::hip::LaunchBatchedGPUArgmax(
-              s.logits, dev_token, 1, widths.vocab,
-              std::span<float>(reinterpret_cast<float*>(s.fp16x), hidden),
-              nullptr);
-          if (hipMemcpy(argmax_out->data() + i, dev_token,
-                        sizeof(std::uint32_t),
-                        hipMemcpyDeviceToHost) != hipSuccess) {
-            return Fail(error_msg, HipError("copying a verify row's argmax"));
-          }
-          if ((*argmax_out)[i] >= widths.vocab) {
-            return Fail(error_msg, "a verify row has no finite argmax");
-          }
+    }
+    if (!copy_logits) {
+      for (const std::uint32_t token : *argmax_out) {
+        if (token >= widths.vocab) {
+          return Fail(error_msg, "a verify row has no finite argmax");
         }
       }
     }
@@ -2636,6 +2954,9 @@ bool Session::Impl::Draft(std::span<const float> h, std::uint32_t next_token,
   const Weights& w = *weights;
   const NemoChonkConfig& c = *config;
   const std::uint32_t hidden = widths.hidden;
+  if (c.nextn_predict_layers == 0) {
+    return Fail(error_msg, "the artifact has no trailing prediction block");
+  }
   if (h.size() != hidden) {
     return Fail(error_msg, "the draft input is not one hidden row");
   }
@@ -2695,7 +3016,9 @@ bool Session::Impl::Draft(std::span<const float> h, std::uint32_t next_token,
   if (!CheckLaunch("the draft feed-forward norm launches", error_msg)) {
     return false;
   }
-  if (!RunMoe(l.mlp, s.mtp_f, s.mtp_routed, s.mtp_moe, 1, error_msg)) {
+  // The draft block never takes the floor: its ids stay as routed.
+  if (!RunMoe(l.mlp, s.mtp_f, s.mtp_routed, s.mtp_moe, 1, error_msg, false,
+              false, false, false, true)) {
     return false;
   }
   superroc::hip::LaunchResidualAdd(s.mtp_res, s.mtp_moe, s.mtp_out, hidden,
@@ -2937,6 +3260,9 @@ bool Session::Impl::RunMtpBlock(std::uint32_t next_token,
   const Weights& w = *weights;
   const NemoChonkConfig& c = *config;
   const std::uint32_t hidden = widths.hidden;
+  if (c.nextn_predict_layers == 0) {
+    return Fail(error_msg, "the artifact has no trailing prediction block");
+  }
   if (next_token >= widths.vocab) {
     return Fail(error_msg, "the draft token is outside the vocabulary");
   }
@@ -2981,7 +3307,9 @@ bool Session::Impl::RunMtpBlock(std::uint32_t next_token,
                                hidden, c.rms_eps, nullptr);
   superroc::hip::LaunchRMSNorm(s.mtp_x, F32Of(l.mlp.ffn_pre_exp_norm.tensor),
                                s.mtp_routed, hidden, c.rms_eps, nullptr);
-  if (!RunMoe(l.mlp, s.mtp_f, s.mtp_routed, s.mtp_moe, 1, error_msg)) {
+  // The draft block never takes the floor: its ids stay as routed.
+  if (!RunMoe(l.mlp, s.mtp_f, s.mtp_routed, s.mtp_moe, 1, error_msg, false,
+              false, false, false, true)) {
     return false;
   }
   superroc::hip::LaunchResidualAdd(s.mtp_res, s.mtp_moe, s.mtp_out, hidden,
@@ -3034,6 +3362,10 @@ bool Model::Init(const std::string& model_path, const ModelOptions& options,
     }
     return false;
   }
+  if (config->nextn_predict_layers == 0) {
+    std::fprintf(stderr,
+                 "nemochonk: no trailing prediction block, drafting off\n");
+  }
   auto bound = Weights::Bind(*reader, *config, &error);
   if (!bound) {
     if (error_msg != nullptr) {
@@ -3067,6 +3399,16 @@ bool Model::Init(const std::string& model_path, const ModelOptions& options,
   }
 
   auto impl = std::make_unique<Impl>();
+  // Checked before the long copy of the language model's weights.
+  if (!options.vision_path.empty()) {
+    try {
+      impl->vision = std::make_shared<vision::Encoder>(options.vision_path,
+                                                       config->hidden_size);
+    } catch (const std::exception& e) {
+      return Fail(error_msg, "cannot use the projector " + options.vision_path +
+                                 ": " + e.what());
+    }
+  }
   impl->weights = std::move(*bound);
   impl->max_context = limit;
   const void* host_output = impl->weights.output.data;
@@ -3126,6 +3468,16 @@ bool Model::Init(const std::string& model_path, const ModelOptions& options,
       return false;
     }
     impl->router_fp16.emplace_back(gate.data, copy);
+    if (!impl->dense_panels.empty()) {
+      // The prompt router's matrix product runs on the same tile.
+      auto* packed = impl->arena.Add(count * sizeof(__half));
+      if (packed == nullptr ||
+          !superroc::hip::PackHalfPanel(copy, packed,
+                                        static_cast<unsigned>(gate.rows),
+                                        static_cast<unsigned>(gate.cols)))
+        return Fail(error_msg, "unable to prepare the router panels");
+      impl->dense_panels.emplace_back(gate.data, packed);
+    }
     const char* panels = core::GetEnv("SUPERROC_NEMO_PANELS");
     if (panels && std::string_view(panels) == "1") {
       for (const auto* t : {&layer.mlp.ffn_up_exps, &layer.mlp.ffn_down_exps}) {
@@ -3178,6 +3530,15 @@ bool Model::Init(const std::string& model_path, const ModelOptions& options,
     impl->head_fp4 = dev_fp4;
     impl->head_err = dev_err;
     impl->head_norm_sum = dev_norm;
+  }
+  // The tower is resident before any session is sized.
+  if (impl->vision != nullptr) {
+    try {
+      impl->vision->Upload();
+    } catch (const std::exception& e) {
+      return Fail(error_msg, "cannot upload the projector " +
+                                 options.vision_path + ": " + e.what());
+    }
   }
   impl_ = std::move(impl);
   return true;
@@ -3240,6 +3601,7 @@ std::shared_ptr<Session> Model::CreateSession(std::uint32_t max_context,
   }
   auto session = std::shared_ptr<Session>(new Session());
   session->max_context_ = limit;
+  state->widest_pass = limit;
   session->impl_ = std::move(state);
   return session;
 }
@@ -3257,7 +3619,88 @@ std::uint32_t Model::MaxContext() const noexcept {
 }
 
 std::size_t Model::ResidentBytes() const noexcept {
-  return impl_->arena.bytes;
+  return impl_->arena.bytes +
+         (impl_->vision != nullptr ? impl_->vision->ResidentBytes() : 0);
+}
+
+const std::shared_ptr<vision::Encoder>& Model::vision() const noexcept {
+  return impl_->vision;
+}
+
+namespace {
+
+/// SUPERROC_NEMO_WORK_MIB in bytes; 0 without it.
+std::uint64_t WorkLimitBytes() {
+  static const std::uint64_t limit = [] {
+    const char* mib = core::GetEnv("SUPERROC_NEMO_WORK_MIB");
+    return mib ? std::strtoull(mib, nullptr, 10) << 20 : 0ULL;
+  }();
+  return limit;
+}
+
+std::uint64_t FreeWorkBytes() {
+  // Unified memory: the driver's own figure does not see other programs.
+  if (!superroc::hip::RequiresLocalVram())
+    return core::HostAvailableBytes();
+  std::size_t device = 0, total = 0;
+  return hipMemGetInfo(&device, &total) == hipSuccess ? device : 0;
+}
+
+}  // namespace
+
+bool Session::ReservePass(std::uint32_t rows, std::string* error_msg) {
+  Impl& p = *impl_;
+  p.widest_pass = std::clamp(rows, 1U, max_context_);
+  std::uint32_t first = std::min(p.widest_pass, kFirstWorkRows);
+  if (p.widest_pass > first) {
+    Scratch probe;
+    const std::uint32_t wide = std::min(p.widest_pass, kWideWorkRows);
+    const std::size_t need = BuildScratch(nullptr, wide, p.widths, &probe);
+    if (WideWorkAtStart(need, FreeWorkBytes(), WorkLimitBytes()))
+      first = wide;
+  }
+  if (p.BuildWork(first, error_msg))
+    return true;
+  return first > kFirstWorkRows && p.BuildWork(kFirstWorkRows, error_msg);
+}
+
+std::uint32_t Session::FitPass(std::uint32_t rows, std::string* error_msg) {
+  Impl& p = *impl_;
+  if (rows > kFirstWorkRows) {
+    Scratch probe;
+    const std::size_t need = BuildScratch(
+        nullptr, WorkRoomRows(rows, p.widest_pass), p.widths, &probe);
+    rows = PassRowsInMemory(rows, need, p.work_bytes,
+                            need > p.work_bytes ? FreeWorkBytes() : 0,
+                            WorkLimitBytes());
+  }
+  if (p.BuildWork(rows, error_msg))
+    return rows;
+  if (rows > kFirstWorkRows && p.BuildWork(kFirstWorkRows, error_msg))
+    return kFirstWorkRows;
+  return 0;
+}
+
+std::size_t Session::WorkBytes() const noexcept {
+  return impl_ == nullptr ? 0 : impl_->work_bytes;
+}
+
+void Session::SetImages(std::shared_ptr<const vision::Prompt> prompt) {
+  impl_->images.Configure(std::move(prompt), impl_->model->vision());
+}
+
+bool Session::PrepareImages(std::uint32_t position,
+                            std::chrono::milliseconds slice) {
+  return impl_->images.Prepare(position, slice);
+}
+
+std::size_t Session::ImagePassTokens(std::size_t offset,
+                                     std::size_t tokens) const {
+  return impl_->images.PassTokens(offset, tokens);
+}
+
+void Session::SetCancellationCheck(std::function<bool()> check) {
+  impl_->images.SetCancellationCheck(std::move(check));
 }
 
 std::size_t Session::AllocatedBytes() const noexcept {
@@ -3342,8 +3785,71 @@ std::size_t Model::SessionBytes(const Session& session) const {
 
 void Model::SaveSession(const Session& session,
                         std::span<std::uint8_t> image) const {
+  SaveImage(session, image, nullptr, nullptr, 0);
+}
+
+void SharedRows::Expand(std::span<const std::uint8_t> src,
+                        std::span<std::uint8_t> dst) const {
+  if (dst.size() != src.size() + Bytes())
+    throw std::invalid_argument("invalid expanded session size");
+  std::size_t at = 0;
+  std::size_t shared = 0;
+  for (const auto& part : slices) {
+    if (!prefix || part.at < at || part.at > src.size() ||
+        part.bytes > Bytes() - shared)
+      throw std::invalid_argument("invalid shared session range");
+    std::memcpy(dst.data() + at + shared, src.data() + at, part.at - at);
+    at = part.at;
+    std::memcpy(dst.data() + at + shared, prefix->data.data() + shared,
+                part.bytes);
+    shared += part.bytes;
+  }
+  if (shared != Bytes())
+    throw std::invalid_argument("missing shared session range");
+  std::memcpy(dst.data() + at + shared, src.data() + at, src.size() - at);
+}
+
+void Model::AppendSession(const Session& session,
+                          std::vector<std::uint8_t>& payload,
+                          SharedRows& parts) const {
+  const auto size = SessionBytes(session);
+  const auto offset = payload.size();
+  const auto* s = session.impl_.get();
+  const auto* flag = core::GetEnv("SUPERROC_NEMO_SHARE_PREFIX");
+  std::shared_ptr<SharedRows::Prefix> fresh;
+  parts = {};
+  // Trunk writes append at position. MTP can rewind independently,
+  // and recurrent state changes on every token. Always save both in full.
+  const bool share = !(flag && flag[0] == '0' && !flag[1]);
+  if (share && session.position_ >= 4096 && !s->verify_open) {
+    parts.prefix = s->live_prefix.lock();
+    if (!parts.prefix || parts.prefix->count > session.position_ ||
+        session.position_ - parts.prefix->count >= 8192) {
+      try {
+        fresh = std::make_shared<SharedRows::Prefix>();
+        fresh->count = session.position_;
+        fresh->data.resize(
+            SessionSectionBytes(*s->config, fresh->count, 0).attention);
+        parts.prefix = fresh;
+      } catch (const std::bad_alloc&) {
+        fresh.reset();
+        parts.prefix.reset();
+      }
+    }
+  }
+  payload.resize(offset + size - parts.Bytes());
+  SaveImage(session, std::span(payload).subspan(offset), &parts, fresh.get(),
+            offset);
+  if (fresh)
+    s->live_prefix = fresh;
+}
+
+void Model::SaveImage(const Session& session, std::span<std::uint8_t> image,
+                      SharedRows* parts, SharedRows::Prefix* fresh,
+                      std::size_t offset) const {
   const std::size_t need = SessionBytes(session);
-  if (image.size() != need) {
+  const std::size_t shared = parts ? parts->Bytes() : 0;
+  if (image.size() != need - shared) {
     throw std::invalid_argument("SaveSession: the image is not " +
                                 std::to_string(need) + " bytes");
   }
@@ -3366,7 +3872,21 @@ void Model::SaveSession(const Session& session,
   std::memcpy(image.data(), &header, sizeof header);
 
   std::size_t at = sizeof header;
-  const auto put = [&](const void* src, std::size_t bytes) {
+  std::size_t cached = 0;
+  const auto put = [&](const void* src, std::size_t bytes,
+                       std::size_t width = 0) {
+    if (shared && width) {
+      const auto skip = parts->prefix->count * width;
+      if (skip > bytes || skip > shared - cached)
+        throw std::invalid_argument("invalid shared attention rows");
+      if (fresh && hipMemcpy(fresh->data.data() + cached, src, skip,
+                             hipMemcpyDeviceToHost) != hipSuccess)
+        throw std::runtime_error("attention prefix capture failed");
+      parts->slices.push_back({offset + at, skip});
+      cached += skip;
+      bytes -= skip;
+      src = static_cast<const std::uint8_t*>(src) + skip;
+    }
     if (bytes == 0) {
       return;
     }
@@ -3386,12 +3906,13 @@ void Model::SaveSession(const Session& session,
     const Session::Impl::AttentionCache& cache = s->attention[b];
     const std::uint64_t rows =
         b == c.trunk_block_count ? session.mtp_rows_ : session.position_;
-    put(cache.k,
-        static_cast<std::size_t>(rows * c.key_length * sizeof(__half)));
-    put(cache.v,
-        static_cast<std::size_t>(rows * c.value_length * sizeof(__half)));
-    put(cache.indexer,
-        static_cast<std::size_t>(rows * c.indexer_key_length * sizeof(__half)));
+    const auto plane = [&](const void* src, std::size_t dim) {
+      const auto width = dim * sizeof(__half);
+      put(src, rows * width, b == c.trunk_block_count ? 0 : width);
+    };
+    plane(cache.k, c.key_length);
+    plane(cache.v, c.value_length);
+    plane(cache.indexer, c.indexer_key_length);
   }
   for (std::uint32_t b = 0; b < c.block_count; ++b) {
     if (!c.IsGdp(b)) {
@@ -3408,7 +3929,7 @@ void Model::SaveSession(const Session& session,
     put(cache.delta,
         static_cast<std::size_t>(heads * value_dim * key_dim * sizeof(float)));
   }
-  if (at != need) {
+  if (at != image.size() || cached != shared) {
     throw std::runtime_error("SaveSession: the sections do not add up");
   }
 }
@@ -3513,6 +4034,7 @@ void Session::Reset() {
   }
   std::string ignored;
   (void)impl_->Clear(&ignored);
+  impl_->live_prefix.reset();
   position_ = 0;
   mtp_rows_ = 0;
 }
@@ -3634,24 +4156,26 @@ bool Session::ForwardPrimed(std::span<const std::uint32_t> tokens,
   if (!impl_ || !impl_->model || impl_->verify_open || tokens.empty() ||
       tokens.size() > max_context_ - position_ || !out)
     return Fail(error_msg, "invalid prompt prime state or size");
+  const std::uint32_t first = position_;
   if (!impl_->Forward(tokens, position_, true, out, error_msg, false, true,
                       nullptr, true))
     return false;
   position_ += static_cast<std::uint32_t>(tokens.size());
   if (on_logits)
     on_logits();
-  return PrimeImpl({}, tokens.subspan(1), true, error_msg);
+  return PrimeImpl({}, tokens.subspan(1), first + 1, true, error_msg);
 }
 
 bool Session::PrimeMtp(std::span<const float> rows,
                        std::span<const std::uint32_t> tokens,
-                       std::string* error_msg) {
-  return PrimeImpl(rows, tokens, false, error_msg);
+                       std::string* error_msg, std::uint32_t token_position) {
+  return PrimeImpl(rows, tokens, token_position, false, error_msg);
 }
 
 bool Session::PrimeImpl(std::span<const float> rows,
                         std::span<const std::uint32_t> tokens,
-                        bool from_forward, std::string* error_msg) {
+                        std::uint32_t token_position, bool from_forward,
+                        std::string* error_msg) {
   if (!impl_ || impl_->verify_open ||
       tokens.size() > max_context_ - mtp_rows_ ||
       (from_forward ? impl_->scratch_tokens != tokens.size() + 1
@@ -3660,6 +4184,9 @@ bool Session::PrimeImpl(std::span<const float> rows,
   }
   if (tokens.empty())
     return true;
+  if (impl_->config != nullptr && impl_->config->nextn_predict_layers == 0) {
+    return Fail(error_msg, "the artifact has no trailing prediction block");
+  }
   auto& p = *impl_;
   const auto n = static_cast<std::uint32_t>(tokens.size());
   const auto h = p.widths.hidden;
@@ -3686,6 +4213,7 @@ bool Session::PrimeImpl(std::span<const float> rows,
   }
   superroc::hip::LaunchBatchedEmbeddingLookup(
       w.token_embd.data, w.token_embd.type, s.ids3, s.sc, n, h, nullptr);
+  p.images.Inject(s.sc, token_position, n, h, 1, nullptr);
   superroc::hip::LaunchBatchedRMSNorm(s.sc, F32Of(l.nextn_enorm.tensor), s.y,
                                       nullptr, n, h, c.rms_eps, nullptr);
   superroc::hip::LaunchBatchedRMSNorm(from_forward ? s.tmp1 : s.a,
@@ -4000,11 +4528,11 @@ bool Session::Verify(std::span<const std::uint32_t> tokens, VerifyOutput* out,
   out->logits.clear();
   out->rows.clear();
   out->argmax.clear();
-  // The device kernels take at most 8 rows per pass.
-  if (tokens.empty() || tokens.size() > 8) {
+  if (tokens.empty() || tokens.size() > kVerifyRows ||
+      (fork_leaf && tokens.size() > kSmallVerifyRows)) {
     if (error_msg != nullptr) {
       *error_msg = "the verify pass covers " + std::to_string(tokens.size()) +
-                   " rows, not 1..8";
+                   " rows, not 1.." + std::to_string(kVerifyRows);
     }
     return false;
   }
@@ -4068,6 +4596,26 @@ bool Session::ReadPrior(std::vector<float>* out) const {
                    hipMemcpyDeviceToHost) == hipSuccess;
 }
 
+bool Session::HeadRow(std::span<const float> row, std::vector<float>* out,
+                      std::string* error_msg) const {
+  if (impl_ == nullptr || impl_->model == nullptr || out == nullptr ||
+      impl_->verify_open || position_ == 0 ||
+      row.size() != impl_->widths.hidden)
+    return Fail(error_msg, "no head row to score");
+  const Scratch& s = impl_->scratch;
+  if (hipMemcpy(s.hfin, row.data(), row.size_bytes(), hipMemcpyHostToDevice) !=
+      hipSuccess)
+    return Fail(error_msg, HipError("copying the head row"));
+  if (!impl_->Project(impl_->weights->output, s.hfin, nullptr, s.logits, 1,
+                      error_msg))
+    return false;
+  out->resize(impl_->widths.vocab);
+  if (hipMemcpy(out->data(), s.logits, out->size() * sizeof(float),
+                hipMemcpyDeviceToHost) != hipSuccess)
+    return Fail(error_msg, HipError("copying the head row's logits"));
+  return true;
+}
+
 bool Session::CommitVerify(std::uint32_t accepted, std::string* error_msg,
                            bool alternate, bool retain_prior) {
   if (impl_ == nullptr) {
@@ -4102,9 +4650,17 @@ bool Session::CommitVerify(std::uint32_t accepted, std::string* error_msg,
     if (!impl_->prior_row)
       impl_->prior_row = static_cast<float*>(impl_->Add(vocab * sizeof(float)));
     const unsigned row = alternate ? path : accepted;
+    // A long pass projected its rows in blocks: this one again.
+    if (count > kSmallVerifyRows && impl_->prior_row) {
+      if (!impl_->Project(impl_->weights->output,
+                          impl_->scratch.tmp1 + row * impl_->widths.hidden,
+                          nullptr, impl_->scratch.logits_rows, 1, error_msg))
+        return false;
+    }
     if (count < 2 || !impl_->prior_row ||
         hipMemcpyAsync(impl_->prior_row,
-                       impl_->scratch.logits_rows + row * vocab,
+                       impl_->scratch.logits_rows +
+                           (count > kSmallVerifyRows ? 0 : row * vocab),
                        vocab * sizeof(float), hipMemcpyDeviceToDevice,
                        nullptr) != hipSuccess)
       return Fail(error_msg, "retaining verified distribution failed");
@@ -4146,7 +4702,18 @@ bool Session::CommitVerify(std::uint32_t accepted, std::string* error_msg,
     if (!impl_->RestoreVerify(error_msg)) {
       return false;
     }
-    if (!impl_->ReplayGdp(keep, error_msg)) {
+    if (count > kSmallVerifyRows) {
+      // Only a small pass keeps the inputs of its rows. The kept rows of a long
+      // one run again, which writes the same cache rows once more.
+      ForwardOutput again;
+      std::string error;
+      if (!impl_->Forward(std::span(impl_->verify_tokens).first(keep), start,
+                          false, &again, &error)) {
+        if (error_msg != nullptr)
+          *error_msg = error;
+        return false;
+      }
+    } else if (!impl_->ReplayGdp(keep, error_msg)) {
       return false;
     }
   }

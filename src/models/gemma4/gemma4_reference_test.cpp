@@ -76,6 +76,7 @@
 #include "src/models/gemma4/config.hpp"
 #include "src/models/gemma4/reference.hpp"
 #include "src/models/gemma4/weights.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace gemma4 = superroc::models::gemma4;
 
@@ -179,16 +180,20 @@ struct Score {
                   ra, oa, ra == oa ? "" : "  <== differs");
     }
     kl_sum += kl;
-    kl_max = std::max(kl_max, kl);
+    // A NaN difference must fail the gate, not read as zero.
+    kl_max = std::max(kl_max, superroc::test::OrInf(kl));
     for (std::size_t i = 0; i < n; ++i) {
-      max_abs = std::max(max_abs, std::abs(ref[i] - ours[i]));
+      // A NaN difference must fail the gate, not read as zero.
+      max_abs =
+          std::max(max_abs, superroc::test::OrInf(std::abs(ref[i] - ours[i])));
     }
   }
   void Merge(const Score& o) {
     rows += o.rows;
     top1 += o.top1;
     kl_sum += o.kl_sum;
-    kl_max = std::max(kl_max, o.kl_max);
+    // A NaN difference must fail the gate, not read as zero.
+    kl_max = std::max(kl_max, superroc::test::OrInf(o.kl_max));
     max_abs = std::max(max_abs, o.max_abs);
   }
   [[nodiscard]] double MeanKl() const {

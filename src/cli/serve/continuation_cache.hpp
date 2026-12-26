@@ -126,15 +126,21 @@ public:
       std::function<void(ContinuationState&, const ContinuationSnapshot&)>;
   using SnapshotCapacity = std::function<std::size_t()>;
   using SnapshotEventSink = std::function<void(const SnapshotEvent&)>;
-  /// Signed host bytes still free above the floor. Nullopt (or an empty
-  /// callable) keeps main's static-capacity behaviour exactly.
-  using SnapshotRoomBytes = std::function<std::optional<std::int64_t>()>;
+  /// Signed host bytes that snapshots may take on top of the given retained
+  /// ones. Nullopt (or an empty callable) keeps main's static-capacity
+  /// behaviour exactly.
+  using SnapshotRoomBytes =
+      std::function<std::optional<std::int64_t>(std::size_t retained_bytes)>;
 
   struct SnapshotSupport {
     SnapshotRestore restore;
     SnapshotCapacity capacity_bytes;
     SnapshotEventSink on_event;
     SnapshotRoomBytes room_bytes;
+    /// The copies lie in memory that nothing else gives back: a removed copy
+    /// counts against the capacity until its last user, such as the disk
+    /// writer, is done with it.
+    bool charge_removed_copies;
   };
 
   class Lease {
@@ -166,7 +172,8 @@ public:
     [[nodiscard]] bool HasSnapshotFor(
         std::span<const ContinuationToken> tokens) const;
 
-    /// Records a successful restore performed by an optional lower cache tier.
+    /// Records a successful restore performed by an optional lower cache tier,
+    /// of a longer prefix than the one this lease found in memory.
     void AdoptRestoredPrefix(std::size_t cached_tokens,
                              std::size_t restored_bytes, double restore_ms);
 

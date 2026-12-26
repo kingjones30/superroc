@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,19 +16,21 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
+#include "tests/testing/step_set.hpp"
 
 extern "C" int superroc_fp4_plan33_compare(const int*, int, int,
                                            unsigned long long*,
                                            unsigned long long*, int*,
                                            hipStream_t);
 
-extern "C" int superroc_fp4_plan65_compare(const int*, int, int,
+extern "C" int superroc_fp4_plan65_compare(const int*, int, int, int,
                                            unsigned long long*,
                                            unsigned long long*, int*,
                                            hipStream_t);
@@ -103,10 +106,11 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
   uint8_t* down = Upload(MakeWeights(qtype, d_rows, sh.n_ff, seed + 3));
 
   const char* opt50 = std::getenv("SUPERROC_FN_MOE50");
-  const bool fusion = opt50 && std::strcmp(opt50, "1") == 0 && group == 2 &&
-                      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && sh.k == 2560 &&
-                      (sh.used == 6 || sh.used == 7 || sh.used == 10) &&
-                      sh.n_ff == 640 && sh.experts == 32;
+  const bool fusion =
+      opt50 && std::strcmp(opt50, "1") == 0 && group == 2 &&
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && sh.k == 2560 &&
+      (sh.used == 6 || sh.used == 7 || sh.used == 8 || sh.used == 10) &&
+      sh.n_ff == 640 && sh.experts == 32;
   std::uint8_t* w50 = nullptr;
   float *in50 = nullptr, *ref50 = nullptr, *out50 = nullptr;
   void* q50 = nullptr;
@@ -143,11 +147,13 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
   }
 
   // SUPERROC_TEST_WIDE27=1: rows 1-8 through the grouped route, rows 4-8
-  // written to wide27.bin (7 slots), wide27-10.bin (10) or wide27-6.bin (6) for
-  // a byte comparison across switch sets (wide_routes_check.sh).
-  const bool wide = std::getenv("SUPERROC_TEST_WIDE27") && group == 2 &&
-                    (sh.used == 6 || sh.used == 7 || sh.used == 10) &&
-                    sh.experts == 32 && sh.k == 2560;
+  // written to wide27.bin (7 slots), wide27-10.bin (10), wide27-8.bin (8) or
+  // wide27-6.bin (6) for a byte comparison across switch sets
+  // (wide_routes_check.sh).
+  const bool wide =
+      std::getenv("SUPERROC_TEST_WIDE27") && group == 2 &&
+      (sh.used == 6 || sh.used == 7 || sh.used == 8 || sh.used == 10) &&
+      sh.experts == 32 && sh.k == 2560;
   const int max_m = wide ? 8 : 3;
   std::vector<float> x(static_cast<std::size_t>(max_m) * sh.k);
   for (auto& v : x) {
@@ -231,6 +237,7 @@ int RunShape(const Shape& sh, int qtype, int group, hipStream_t stream) {
     if (wide) {
       if (m >= 4) {
         auto* f = std::fopen(sh.used == 10  ? "wide27-10.bin"
+                             : sh.used == 8 ? "wide27-8.bin"
                              : sh.used == 6 ? "wide27-6.bin"
                                             : "wide27.bin",
                              m == 4 ? "wx" : "ab");
@@ -565,20 +572,89 @@ void CheckPlan33(hipStream_t stream) {
   CheckHip(hipFree(rec), "plan records free");
 }
 
+// The two plans of a check pass, written out plainly on the processor. A slot
+// with an expert number outside the pool counts as expert 0.
+struct HostPlan {
+  // One entry per record: expert | slots << 16 | first slot << 24 | ...; a
+  // record takes four slots, the fifth of an expert opens another one. The
+  // first word is the number of records.
+  std::vector<unsigned long long> records{0};
+  // Number of experts, then their numbers from 1, their slot counts from 65
+  // and their slots from 129, 64 places each. What is not used keeps `fill`.
+  std::vector<int> experts;
+};
+
+HostPlan PlanOnHost(const int* ids, int slots, int pool, int fill,
+                    size_t union_words) {
+  HostPlan plan;
+  plan.experts.assign(union_words, fill);
+  std::vector<int> order;               // experts, first seen first
+  std::vector<std::vector<int>> taken;  // the slots of each
+  std::vector<std::pair<int, std::vector<int>>> groups;  // expert, 1-4 slots
+  for (int s = 0; s < slots; ++s) {
+    const int id = ids[s] < 0 || ids[s] >= pool ? 0 : ids[s];
+    auto seen = std::find(order.begin(), order.end(), id);
+    if (seen == order.end()) {
+      order.push_back(id);
+      taken.emplace_back();
+      seen = order.end() - 1;
+    }
+    taken[seen - order.begin()].push_back(s);
+    auto open = std::find_if(groups.begin(), groups.end(), [id](const auto& g) {
+      return g.first == id && g.second.size() < 4;
+    });
+    if (open == groups.end()) {
+      groups.push_back({id, {}});
+      open = groups.end() - 1;
+    }
+    open->second.push_back(s);
+  }
+  plan.records[0] = groups.size();
+  for (const auto& [id, places] : groups) {
+    unsigned long long word = id | (unsigned long long)places.size() << 16;
+    for (size_t i = 0; i < places.size(); ++i) {
+      word |= (unsigned long long)places[i] << (24 + 8 * i);
+    }
+    plan.records.push_back(word);
+  }
+  plan.experts[0] = static_cast<int>(order.size());
+  for (size_t d = 0; d < order.size(); ++d) {
+    plan.experts[1 + d] = order[d];
+    plan.experts[65 + d] = static_cast<int>(taken[d].size());
+    std::copy(taken[d].begin(), taken[d].end(),
+              plan.experts.begin() + 129 + 64 * d);
+  }
+  return plan;
+}
+
 void CheckPlan65(hipStream_t stream) {
   using Word = unsigned long long;
   constexpr int cap = 121;
   int* ids = nullptr;
   int* errors = nullptr;
   Word* rec = nullptr;
+  int* unions = nullptr;
+  constexpr int kUnion = 129 + 64 * 64;  // one union plan
+  constexpr int kUnionRoom = kUnion + 63;
+  std::vector<int> plans(2 * kUnionRoom);
+  CheckHip(hipMalloc(&unions, plans.size() * sizeof(int)), "union plans");
   CheckHip(hipMalloc(&ids, 64 * sizeof(int)), "plan IDs");
   CheckHip(hipMalloc(&errors, 2 * sizeof(int)), "plan errors");
   CheckHip(hipMalloc(&rec, 2 * cap * sizeof(Word)), "plan records");
   std::uint32_t seed = 0x33A11CEu;
-  for (int m = 4; m <= 8; ++m) {
-    const int slots = 8 * m;
-    for (int j = 0; j < 64; ++j) {
-      const int experts = 256;
+  // Experts a row takes, 3 to 8, so that the slots are not always whole bytes
+  // of the mask; and a pool that does not fill the eight bit planes.
+  constexpr int kBad[] = {-1, INT_MIN, -256, -65536};
+  constexpr int kLarge[] = {0, 1, 65536, INT_MAX};
+  for (int m = 1; m <= 8; ++m) {
+    int most = 0;  // records of one plan
+    for (int j = 0; j < 256; ++j) {
+      constexpr int kUsed[] = {8, 7, 5, 3};
+      const int used = kUsed[j / 8 % 4];
+      const int slots = used * m;
+      const int experts = j / 32 % 2 ? 60 : 256;
+      const int small = j / 64 % 2;
+      const int bad = (j / 32 + j / 128) % 4;
       int host[64] = {};
       for (int s = 0; s < slots; ++s) {
         const unsigned r = NextRandom(&seed);
@@ -596,10 +672,11 @@ void CheckPlan65(hipStream_t stream) {
             host[s] = r % 9;
             break;
           case 4:
-            host[s] = (s == slots - 1) ? -1 : int(r % experts);
+            host[s] =
+                (s == (bad & 1 ? 0 : slots - 1)) ? kBad[bad] : int(r % experts);
             break;
           case 5:
-            host[s] = (s & 1) ? experts : 0;
+            host[s] = !(s & 1) ? 0 : bad == 3 ? INT_MAX : experts + kLarge[bad];
             break;
           case 6:
             host[s] = (s == 31 || s == 32) ? 0 : 1 + int(r % (experts - 1));
@@ -616,8 +693,8 @@ void CheckPlan65(hipStream_t stream) {
                "plan reset");
       CheckHip(hipMemsetAsync(rec, 0xA5, 2 * cap * sizeof(Word), stream),
                "plan guard");
-      if (superroc_fp4_plan65_compare(ids, slots, experts, rec, rec + cap,
-                                      errors, stream))
+      if (superroc_fp4_plan65_compare(ids, slots, experts, small, rec,
+                                      rec + cap, errors, stream))
         throw std::runtime_error("planner launch");
       CheckHip(hipStreamSynchronize(stream), "plan sync");
       Word got[2 * cap];
@@ -630,15 +707,57 @@ void CheckPlan65(hipStream_t stream) {
       if (status[0] != expected || status[1] != expected || !got[0] ||
           got[0] > static_cast<Word>(slots) ||
           std::memcmp(got, got + cap, (1 + got[0]) * sizeof(Word)) ||
-          got[cap + 1 + got[0]] != 0xA5A5A5A5A5A5A5A5ull)
+          std::any_of(got + cap + 1 + got[0], got + 2 * cap,
+                      [](Word w) { return w != 0xA5A5A5A5A5A5A5A5ull; }))
         throw std::runtime_error("planner mismatch m=" + std::to_string(m) +
                                  " case=" + std::to_string(j));
+      const HostPlan host_plan =
+          PlanOnHost(host, slots, experts, int(0xA5A5A5A5u), kUnionRoom);
+      if (!std::equal(host_plan.records.begin(), host_plan.records.end(),
+                      got + cap))
+        throw std::runtime_error(
+            "planner against the processor, m=" + std::to_string(m) +
+            " case=" + std::to_string(j));
+      most = std::max(most, int(got[cap]));
+      // The union layout: both planners into buffers filled alike, compared
+      // whole, so an entry too many is seen as well as a wrong one.
+      CheckHip(hipMemsetAsync(errors, 0, 2 * sizeof(int), stream),
+               "union reset");
+      CheckHip(hipMemsetAsync(unions, 0xA5, plans.size() * sizeof(int), stream),
+               "union guard");
+      if (superroc_fp4_moe_union_plan_only(ids, m, used, experts, unions,
+                                           errors, stream) ||
+          superroc_fp4_moe_union_plan_planes(
+              ids, m, used, experts, unions + kUnionRoom, errors + 1, stream))
+        throw std::runtime_error("union planner launch");
+      CheckHip(hipStreamSynchronize(stream), "union sync");
+      CheckHip(hipMemcpy(plans.data(), unions, plans.size() * sizeof(int),
+                         hipMemcpyDeviceToHost),
+               "union output");
+      CheckHip(hipMemcpy(status, errors, sizeof(status), hipMemcpyDeviceToHost),
+               "union status");
+      if (status[0] != expected || status[1] != expected || plans[0] < 1 ||
+          plans[0] > slots ||
+          !std::equal(plans.begin(), plans.begin() + kUnionRoom,
+                      plans.begin() + kUnionRoom))
+        throw std::runtime_error(
+            "union planner mismatch m=" + std::to_string(m) +
+            " case=" + std::to_string(j));
+      if (!std::equal(host_plan.experts.begin(), host_plan.experts.end(),
+                      plans.begin() + kUnionRoom))
+        throw std::runtime_error(
+            "union planner against the processor, m=" + std::to_string(m) +
+            " case=" + std::to_string(j));
     }
-    std::printf("PLAN65 rows=%d records and status exact 64/64\n", m);
+    std::printf(
+        "PLAN65 rows=%d, %d to %d slots: records, unions and status exact "
+        "256/256, also against the processor; up to %d records\n",
+        m, 3 * m, 8 * m, most);
   }
   CheckHip(hipFree(ids), "plan IDs free");
   CheckHip(hipFree(errors), "plan errors free");
   CheckHip(hipFree(rec), "plan records free");
+  CheckHip(hipFree(unions), "union plans free");
 }
 
 void CheckQ4Wide65(hipStream_t stream) {
@@ -762,11 +881,18 @@ extern "C" int superroc_xpert_control93(const uint8_t*, const uint8_t*,
                                         int, float, float*, int8_t*, float*,
                                         int*, hipStream_t);
 
+extern "C" unsigned superroc_xpert_narrow93_rows(void);
+
+// The narrow expert kernels against the grouped ones. Needs a mode in
+// SUPERROC_Q4_NARROW93 and SUPERROC_FN_PACK32=1: without them the engine takes
+// other kernels, and the comparison would say nothing about these.
 void CheckNarrow93(hipStream_t stream) {
   constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
   constexpr int k = 2048, ff = 512, experts = 256, layers = 40;
   const char* flag = std::getenv("SUPERROC_Q4_NARROW93");
   const int mode = flag ? std::atoi(flag) : 0;
+  if (mode < 1 || mode > 8)
+    throw std::runtime_error("SUPERROC_Q4_NARROW93 needs a mode from 1 to 8");
   std::uint32_t seed = 0x93a35c7u;
   auto* gate = Upload(MakeWeights(type, experts * ff, k, seed + 1));
   auto* up = Upload(MakeWeights(type, experts * ff, k, seed + 2));
@@ -802,10 +928,7 @@ void CheckNarrow93(hipStream_t stream) {
   hipEvent_t start, end;
   CheckHip(hipEventCreate(&start), "start");
   CheckHip(hipEventCreate(&end), "end");
-  auto* file = std::fopen("narrow93.bin", "wb");
-  if (!file)
-    throw std::runtime_error("narrow file");
-  for (int m : {3, 2}) {
+  for (int m : {3, 2, 1}) {
     const int stride = m * k + 8, bytes = layers * stride * int(sizeof(float));
     auto run = [&](int arm) {
       for (int b = 0; b < layers; ++b) {
@@ -871,6 +994,9 @@ void CheckNarrow93(hipStream_t stream) {
       clear();
       run(a + 1);
       compare();
+      if (a == 1 && !(superroc_xpert_narrow93_rows() & (1u << m)))
+        throw std::runtime_error("the narrow kernels did not run, rows=" +
+                                 std::to_string(m));
       CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
                "narrow capture");
       run(a + 1);
@@ -905,11 +1031,7 @@ void CheckNarrow93(hipStream_t stream) {
     std::printf(
         "NARROW93 mode=%d rows=%d exact layers=40 base_ms=%.6f new_ms=%.6f\n",
         mode, m, times[0][4], times[1][4]);
-    if (std::fwrite(ref.data(), sizeof(float), ref.size(), file) != ref.size())
-      throw std::runtime_error("write narrow93");
   }
-  if (std::fclose(file))
-    throw std::runtime_error("close narrow93");
   CheckHip(hipEventDestroy(start), "free start");
   CheckHip(hipEventDestroy(end), "free end");
   CheckHip(hipHostFree(rc), "free narrow status");
@@ -918,12 +1040,142 @@ void CheckNarrow93(hipStream_t stream) {
     CheckHip(hipFree(p), "free narrow");
 }
 
+// SUPERROC_TEST_LEFT_OUT=1: a slot without an expert (weight zero, id
+// SUPERROC_FP4_NO_EXPERT) must give the bytes of the same slot with its expert
+// and weight zero, for one to eight rows, and read nothing of the scratch it
+// left unwritten: that is filled with not-a-numbers here.
+int CheckLeftOut(hipStream_t stream) {
+  const Shape shapes[] = {{"flashnext", 2560, 640, 32, 10},
+                          {"flashnext", 2560, 640, 32, 8},
+                          {"flashnext", 2560, 640, 32, 7},
+                          {"flashnext", 2560, 640, 32, 6},
+                          {"qwen4", 2048, 512, 32, 8}};
+  constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+  constexpr int group = 2;
+  constexpr int rows = 8;
+  const char* walk = std::getenv("SUPERROC_FN_XPERT_GU_ROWS");
+  const int gu = walk != nullptr ? std::atoi(walk) : 2;
+  int failures = 0;
+  std::uint32_t seed = 0x1ef70a7u;
+  for (const Shape& sh : shapes) {
+    const std::size_t up_rows = static_cast<std::size_t>(sh.experts) * sh.n_ff;
+    const std::size_t down_rows = static_cast<std::size_t>(sh.experts) * sh.k;
+    std::uint8_t* gate = Upload(MakeWeights(type, up_rows, sh.k, seed + 1));
+    std::uint8_t* up = Upload(MakeWeights(type, up_rows, sh.k, seed + 2));
+    std::uint8_t* down =
+        Upload(MakeWeights(type, down_rows, sh.n_ff, seed + 3));
+    std::vector<float> x(static_cast<std::size_t>(rows) * sh.k);
+    for (float& v : x)
+      v = (UnitRandom(&seed) - 0.5F) * 4.0F;
+    float* x_d = Upload(x);
+    const std::size_t hidden =
+        static_cast<std::size_t>(rows) * sh.used * sh.n_ff;
+    std::int8_t *xq = nullptr, *hq = nullptr;
+    float *xd = nullptr, *hd = nullptr, *y = nullptr;
+    int* rc = nullptr;
+    CheckHip(hipMalloc(reinterpret_cast<void**>(&xq), x.size()), "xq");
+    CheckHip(hipMalloc(reinterpret_cast<void**>(&xd), x.size() / 32 * 4), "xd");
+    CheckHip(hipMalloc(reinterpret_cast<void**>(&hq), hidden), "hq");
+    CheckHip(hipMalloc(reinterpret_cast<void**>(&hd), hidden / 32 * 4), "hd");
+    CheckHip(hipMalloc(reinterpret_cast<void**>(&y), x.size() * 4), "y");
+    CheckHip(hipHostMalloc(reinterpret_cast<void**>(&rc), sizeof(int)), "rc");
+    for (int m = 1; m <= rows; ++m) {
+      // Share of the slots without an expert: some, most, all but the first.
+      for (const float share : {0.0F, 0.3F, 0.7F, 1.0F}) {
+        const int slots = m * sh.used;
+        std::vector<int> all(slots), some(slots);
+        std::vector<float> weights(slots);
+        for (int t = 0; t < m; ++t) {
+          std::vector<int> row;
+          while (static_cast<int>(row.size()) < sh.used) {
+            // Few experts, so that rows share them.
+            const int e = static_cast<int>(NextRandom(&seed) % 16U);
+            if (std::find(row.begin(), row.end(), e) == row.end())
+              row.push_back(e);
+          }
+          for (int i = 0; i < sh.used; ++i) {
+            const int f = t * sh.used + i;
+            const bool out = i != 0 && UnitRandom(&seed) < share;
+            all[f] = row[i];
+            some[f] = out ? static_cast<int>(SUPERROC_FP4_NO_EXPERT) : row[i];
+            weights[f] = out ? 0.0F : 0.02F + UnitRandom(&seed) * 0.3F;
+          }
+        }
+        float* w_d = Upload(weights);
+        if (superroc_fp4_quant_to(x_d, m, sh.k, xq, xd, stream) != 0)
+          throw std::runtime_error("left out: quantize");
+        std::vector<std::vector<float>> got;
+        for (const std::vector<int>* ids : {&all, &some}) {
+          int* ids_d = Upload(*ids);
+          for (const bool narrow : {false, true}) {
+            if (narrow && m > 3)
+              continue;
+            CheckHip(hipMemsetAsync(y, 0xff, x.size() * 4, stream), "y");
+            CheckHip(hipMemsetAsync(hd, 0xff, hidden / 32 * 4, stream), "hd");
+            *rc = 0;
+            const int code =
+                narrow ? superroc_xpert_moe_ffn48(
+                             type, gate, up, down, xq, xd, ids_d, w_d, m,
+                             sh.used, sh.experts, sh.k, sh.n_ff, 0.0F, y, hq,
+                             hd, rc, group, gu, stream, nullptr)
+                       : superroc_fp4_expert_ffn_grouped(
+                             type, gate, up, down, x_d, ids_d, w_d, m, sh.used,
+                             sh.experts, sh.k, sh.n_ff, 0.0F, y, xq, xd, group,
+                             stream);
+            if (code != 0)
+              throw std::runtime_error("left out: launch");
+            CheckHip(hipStreamSynchronize(stream), "left out: sync");
+            if (*rc != 0 || (!narrow && superroc_fp4_expert_ffn_m_check() != 0))
+              throw std::runtime_error("left out: an expert was refused");
+            std::vector<float> v(static_cast<std::size_t>(m) * sh.k);
+            CheckHip(
+                hipMemcpy(v.data(), y, v.size() * 4, hipMemcpyDeviceToHost),
+                "left out: download");
+            got.push_back(std::move(v));
+          }
+          CheckHip(hipFree(ids_d), "left out: ids");
+        }
+        CheckHip(hipFree(w_d), "left out: weights");
+        for (std::size_t r = 1; r < got.size(); ++r) {
+          if (std::memcmp(got[0].data(), got[r].data(), got[0].size() * 4) !=
+              0) {
+            std::printf("LEFT OUT %s-%d rows=%d share=%.1f route %zu differs\n",
+                        sh.name, sh.used, m, static_cast<double>(share), r);
+            ++failures;
+          }
+        }
+        for (const float v : got[0]) {
+          if (!std::isfinite(v))
+            throw std::runtime_error("left out: not finite");
+        }
+      }
+    }
+    for (void* p : {static_cast<void*>(gate), static_cast<void*>(up),
+                    static_cast<void*>(down), static_cast<void*>(x_d),
+                    static_cast<void*>(xq), static_cast<void*>(xd),
+                    static_cast<void*>(hq), static_cast<void*>(hd),
+                    static_cast<void*>(y)})
+      CheckHip(hipFree(p), "left out: free");
+    CheckHip(hipHostFree(rc), "left out: free");
+  }
+  std::printf("Left out: %d failure(s)\n", failures);
+  return failures;
+}
+
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   try {
     hipStream_t stream = nullptr;
     CheckHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
+    if (std::getenv("SUPERROC_TEST_LEFT_OUT") != nullptr) {
+      const int errors = CheckLeftOut(stream);
+      CheckHip(hipStreamDestroy(stream), "destroy left-out stream");
+      return errors == 0 ? 0 : 1;
+    }
     if (std::getenv("SUPERROC_TEST_NARROW93")) {
       CheckNarrow93(stream);
       CheckHip(hipStreamDestroy(stream), "destroy narrow93 stream");
@@ -945,12 +1197,15 @@ int main() {
     if (std::getenv("SUPERROC_TEST_THIN_ONLY") != nullptr) {
       const Shape thin{"flashnext-7", 2560, 640, 32, 7};
       const Shape thin10{"flashnext-10t", 2560, 640, 32, 10};
+      const Shape thin8{"flashnext-8t", 2560, 640, 32, 8};
       const Shape thin6{"flashnext-6t", 2560, 640, 32, 6};
       int errors = 0;
       for (int group : {1, 2, 4}) {
         errors += RunShape(thin, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
         errors +=
             RunShape(thin10, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
+        errors +=
+            RunShape(thin8, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
         errors +=
             RunShape(thin6, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, group, stream);
       }
@@ -962,6 +1217,7 @@ int main() {
                             {"flashnext", 2560, 640, 512, 10},
                             {"qwen4-7", 2048, 512, 256, 7},
                             {"flashnext-9", 2560, 640, 512, 9}};
+    CheckPlan65(stream);  // The check planner of every mixture of up to 256.
     int failures = 0;
     for (const Shape& sh : shapes) {
       for (int qtype :

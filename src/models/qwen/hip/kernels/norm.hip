@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "src/models/qwen/hip/kernels/held_row_norm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/core/hip_launch_check.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_q8_row.hpp"
@@ -105,6 +106,8 @@ __global__ void PerHeadRMSNormKernel(const float* __restrict__ x,
 }
 void LaunchRMSNorm(const float* x, const float* weight, float* out,
                    std::size_t dim, float eps, hipStream_t stream) {
+  if (TryLaunchHeldRMSNorm(x, weight, out, nullptr, 1, dim, eps, stream))
+    return;
   // Qwen27B decode reuses this complete row after the reduction. Retain it
   // in registers, including its weights, without changing the sum tree.
   if (dim == 5120) {

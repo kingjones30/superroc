@@ -1,0 +1,20 @@
+{
+  "schema": "superroc-recipe/1",
+  "model": "KAT-Coder-V2.5-Dev-Abliterated-MTPq8-Q4_0_ROCMFP4_STRIX_LEAN.gguf",
+  "env": {
+    "SUPERROC_MOE_F16_EXPERTS": "1",
+    "SUPERROC_MOE_F16_MIXERS": "1"
+  },
+  "args": [
+    "--think",
+    "off",
+    "--speculative",
+    "mtp",
+    "-d",
+    "3",
+    "--min-draft-tokens",
+    "1"
+  ],
+  "context": 131072,
+  "notes": "The model page's serve settings, with the prompt pass in 16-bit floats (experts and mixers). Replies can differ from those without the two switches."
+}

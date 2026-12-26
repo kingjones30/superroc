@@ -270,10 +270,39 @@ inline void PrepareMseWeights(const float* __restrict x, int n,
   return ChooseScaleWeightedEx(x, n, quant_weights, sigma2, nullptr, unused);
 }
 
+}  // namespace superroc::quant_tool
+#include "scale_search_x86.hpp"
+namespace superroc::quant_tool {
+
 // Weighted (exact) error of an n-element block under scale byte e with nearest codes.
 [[nodiscard]] inline float BlockErrForScaleAndCodes(const float* x, const float* w,
                                                     int n, int e) noexcept {
   return BlockMseForScaleWeighted(x, w, n, e, 3.0e38f);
+}
+
+// Fast weighted scale choice (exact): vectorized PrepareMseWeights + fast
+// exhaustive search. Byte-identical to ChooseScaleWeightedEx.
+[[nodiscard]] inline std::uint8_t ChooseScaleWeightedExFast(
+    const float* x, int n, const float* quant_weights, float sigma2,
+    float* mse_weights_out, bool& any_positive) noexcept {
+  if (!quant_weights) {
+    float max_abs = 0;
+    for (int i = 0; i < n; ++i) { float ax = x[i] < 0 ? -x[i] : x[i]; if (ax > max_abs) max_abs = ax; }
+    any_positive = true;
+    return ChooseScaleFast(x, n, max_abs);
+  }
+  float mse_buf[32];
+  float max_abs, max_abs_weight;
+  bool all_finite;
+  PrepareMseWeightsFast(x, n, quant_weights, sigma2, mse_buf, max_abs,
+                        max_abs_weight, all_finite);
+  (void)all_finite;
+  any_positive = false;
+  for (int i = 0; i < n; ++i) if (mse_buf[i] > 0.0f) { any_positive = true; break; }
+  if (mse_weights_out) std::memcpy(mse_weights_out, mse_buf, (size_t)n * sizeof(float));
+  if (!(max_abs > 0.0f) || !(max_abs == max_abs) || max_abs > 1e38f) return 0;
+  return ChooseScaleExhaustiveWeightedFast(x, mse_buf, n, max_abs,
+                                          max_abs_weight);
 }
 
 // Joint post-pass on one n=16 half-block (type 100) or n=32 block (type 101).
@@ -384,8 +413,8 @@ inline void QuantizeRowRocmFp4Ex(const float* x, block_rocmfp4* y, std::int64_t 
       float max_abs0 = 0, max_abs1 = 0;
       for (int j = 0; j < 16; ++j) { float ax = xb[j] < 0 ? -xb[j] : xb[j]; if (ax > max_abs0) max_abs0 = ax; }
       for (int j = 16; j < 32; ++j) { float ax = xb[j] < 0 ? -xb[j] : xb[j]; if (ax > max_abs1) max_abs1 = ax; }
-      const std::uint8_t e0 = ChooseScale(xb, 16, max_abs0);
-      const std::uint8_t e1 = ChooseScale(xb + 16, 16, max_abs1);
+      const std::uint8_t e0 = ChooseScaleFast(xb, 16, max_abs0);
+      const std::uint8_t e1 = ChooseScaleFast(xb + 16, 16, max_abs1);
       y[ib].e[0] = e0;
       y[ib].e[1] = e1;
       const float inv0 = e0 ? 1.0f / ScaleFromByte(e0) : 0.0f;
@@ -410,8 +439,8 @@ inline void QuantizeRowRocmFp4Ex(const float* x, block_rocmfp4* y, std::int64_t 
     // even when post_pass is off (cheap, one-shot); unused then.
     float ms0[16], ms1[16];
     bool any0, any1;
-    std::uint8_t e0 = ChooseScaleWeightedEx(xb, 16, qw, sigma2, ms0, any0);
-    std::uint8_t e1 = ChooseScaleWeightedEx(xb + 16, 16, qw + 16, sigma2, ms1, any1);
+    std::uint8_t e0 = ChooseScaleWeightedExFast(xb, 16, qw, sigma2, ms0, any0);
+    std::uint8_t e1 = ChooseScaleWeightedExFast(xb + 16, 16, qw + 16, sigma2, ms1, any1);
     y[ib].e[0] = e0;
     y[ib].e[1] = e1;
     const float inv0 = e0 ? 1.0f / ScaleFromByte(e0) : 0.0f;
@@ -444,13 +473,13 @@ inline void QuantizeRowRocmFp4FastEx(const float* x, block_rocmfp4_fast* y, std:
       const float* xb = x + ib * kQkRocmFp4;
       float max_abs = 0;
       for (int j = 0; j < 32; ++j) { float ax = xb[j] < 0 ? -xb[j] : xb[j]; if (ax > max_abs) max_abs = ax; }
-      const std::uint8_t e = ChooseScale(xb, 32, max_abs);
+      const std::uint8_t e = ChooseScaleFast(xb, 32, max_abs);
       y[ib].e = e;
       const float inv = e ? 1.0f / ScaleFromByte(e) : 0.0f;
+      std::uint8_t codes[32];
+      BestCodes32Fast(xb, inv, codes);
       for (int j = 0; j < 16; ++j) {
-        const std::uint8_t q0 = BestIndexScaled(xb[j], inv);
-        const std::uint8_t q1 = BestIndexScaled(xb[j + 16], inv);
-        y[ib].qs[j] = (std::uint8_t)(q0 | (q1 << 4));
+        y[ib].qs[j] = (std::uint8_t)(codes[j] | (codes[j + 16] << 4));
       }
     }
     return;
@@ -466,13 +495,13 @@ inline void QuantizeRowRocmFp4FastEx(const float* x, block_rocmfp4_fast* y, std:
     // the scale search); unused when post_pass is off.
     float ms[32];
     bool any;
-    std::uint8_t e = ChooseScaleWeightedEx(xb, 32, qw, sigma2, ms, any);
+    std::uint8_t e = ChooseScaleWeightedExFast(xb, 32, qw, sigma2, ms, any);
     y[ib].e = e;
     const float inv = e ? 1.0f / ScaleFromByte(e) : 0.0f;
+    std::uint8_t codes[32];
+    BestCodes32Fast(xb, inv, codes);
     for (int j = 0; j < 16; ++j) {
-      const std::uint8_t q0 = BestIndexScaled(xb[j], inv);
-      const std::uint8_t q1 = BestIndexScaled(xb[j + 16], inv);
-      y[ib].qs[j] = (std::uint8_t)(q0 | (q1 << 4));
+      y[ib].qs[j] = (std::uint8_t)(codes[j] | (codes[j + 16] << 4));
     }
     if (post_pass) {
       PostPassRefine(xb, ms, 32, e, y[ib].qs, -1);

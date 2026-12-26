@@ -29,9 +29,12 @@ public:
   [[nodiscard]] bool Prepare(hipDataType type, int m, int n, int k,
                              std::string* error_msg);
   /// Row-major out[n][m] = input[n][k] * weights[m][k]^T.
+  /// Input rows are input_pitch elements apart (0: k). Only the shapes of
+  /// TakesPitch accept padded rows.
   [[nodiscard]] bool Gemm(const void* weights, const void* input, float* out,
                           hipDataType type, int m, int n, int k,
-                          std::string* error_msg);
+                          std::string* error_msg, int input_pitch = 0);
+  [[nodiscard]] static bool TakesPitch(hipDataType type, int m, int k);
   /// Gemm through the library kernel even where DenseBf16Gemm reproduces it
   /// (tests compare the two).
   [[nodiscard]] bool LibraryGemm(const void* weights, const void* input,

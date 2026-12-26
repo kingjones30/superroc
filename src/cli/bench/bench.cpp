@@ -20,6 +20,7 @@
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/diagnostics/linux_sysfs.h"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/model_family.hpp"
 #include "src/core/sampling.hpp"
@@ -1302,6 +1303,13 @@ int RunBench(std::span<const char* const> args) {
   }
   const std::shared_ptr<const superroc::core::GgufReader> reader(
       std::move(reader_owner));
+
+  const auto power_profile = diagnostics::LinuxSysfs().QueryPowerProfile();
+  std::cout << "[Power Profile]: " << power_profile << '\n';
+  if (const auto advice = diagnostics::PowerProfileAdvice(power_profile);
+      !advice.empty()) {
+    std::cout << advice << '\n';
+  }
 
 #if defined(ENGINE_ENABLE_HIP)
   if (IsDeepSeekV4Flash(*reader)) {

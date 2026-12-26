@@ -15,8 +15,10 @@ void AssignError(std::string* error, const char* message) {
   }
 }
 
+// The routers (513 and 257 rows) and the linear-attention beta|alpha rows.
 bool OwnF16(hipDataType type, int m, int k) {
-  return type == HIP_R_16F && k == 2560 && (m == 96 || m == 513);
+  return type == HIP_R_16F && ((k == 2560 && (m == 96 || m == 513)) ||
+                               (k == 2048 && (m == 64 || m == 257)));
 }
 
 // Qwen4-35B-A3B's BF16 projections (hyper-connection mixers k 8192 / 256,
@@ -152,9 +154,14 @@ std::unique_ptr<BlasLt::Plan> BlasLt::MakePlan(hipDataType type, int m, int n,
 }
 
 bool BlasLt::Gemm(const void* weights, const void* input, float* out,
-                  hipDataType type, int m, int n, int k, std::string* error) {
+                  hipDataType type, int m, int n, int k, std::string* error,
+                  int input_pitch) {
   if (m <= 0 || n <= 0 || k <= 0) {
     AssignError(error, "hipBLASLt dimensions must be positive");
+    return false;
+  }
+  if (input_pitch != 0 && input_pitch != k && !TakesPitch(type, m, k)) {
+    AssignError(error, "this GEMM shape reads packed rows only");
     return false;
   }
   // Library edge tiles change the accumulation order when the same token
@@ -162,7 +169,7 @@ bool BlasLt::Gemm(const void* weights, const void* input, float* out,
   // layers. Keep one K reduction for every row and prefill chunk size.
   if (OwnF16(type, m, k)) {
     return UnquantizedF16Gemm(weights, static_cast<const __half*>(input), out,
-                              n, m, k, stream_);
+                              n, m, k, stream_, input_pitch);
   }
   // Canonical cache: the library picks its kernel per token count, and both
   // it and DenseBf16Gemm start a token's K chain where its place in the pass
@@ -170,7 +177,8 @@ bool BlasLt::Gemm(const void* weights, const void* input, float* out,
   // the pass holds.
   if (CanonicalHalf(type, k) || OwnBf16Fixed(type, k)) {
     return type == HIP_R_16BF
-               ? DenseBf16Gemm(weights, input, out, n, m, k, stream_, true)
+               ? DenseBf16Gemm(weights, input, out, n, m, k, stream_, true,
+                               input_pitch)
                : UnquantizedF16Gemm(weights, static_cast<const __half*>(input),
                                     out, n, m, k, stream_);
   }
@@ -180,6 +188,10 @@ bool BlasLt::Gemm(const void* weights, const void* input, float* out,
   if (p->own_bf16)
     return DenseBf16Gemm(weights, input, out, n, m, k, stream_);
   return Run(*p, weights, input, out, error);
+}
+
+bool BlasLt::TakesPitch(hipDataType type, int m, int k) {
+  return OwnF16(type, m, k) || OwnBf16Fixed(type, k);
 }
 
 bool BlasLt::Prepare(hipDataType type, int m, int n, int k,

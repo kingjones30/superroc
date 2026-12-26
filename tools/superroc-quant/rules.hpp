@@ -103,6 +103,10 @@ inline const std::map<std::string, Type>& TypeNameTable() {
       {"Q5_K", (Type)13}, {"q5_k", (Type)13}, {"Q6_K", (Type)14}, {"q6_k", (Type)14},
       {"BF16", (Type)30}, {"bf16", (Type)30},
       {"Q4_0_ROCMFP4", (Type)100}, {"Q4_0_ROCMFP4_FAST", (Type)101},
+      {"Q4_0_ROCMFP4_STEPS2", (Type)130},
+      {"Q4_0_ROCMFP4_FAST_STEPS2", (Type)131},
+      {"Q4_0_ROCMFP4_STEPS3", (Type)132},
+      {"Q4_0_ROCMFP4_FAST_STEPS3", (Type)133},
       {"G4_Q4", (Type)120}, {"G4_Q4_FAST", (Type)121},
   };
   return m;

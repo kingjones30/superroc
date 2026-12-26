@@ -15,6 +15,8 @@
 #include <string_view>
 #include <tuple>
 
+#include "src/core/grammar_draft.hpp"
+
 namespace superroc::sampling {
 namespace {
 constexpr std::uint32_t kTerminal = 1U << 31;
@@ -32,6 +34,15 @@ constexpr std::size_t kMaxDepth = 16;
 constexpr std::size_t kMaxStates = 8192;
 constexpr std::size_t kMaxStack = 16384;
 constexpr std::size_t kMaxWork = 2000000;
+
+// A choice of whitespace bytes and nothing else, such as the padding that may
+// come before a required native call. One given byte is ordinary text.
+bool IsLayoutClass(const std::bitset<256>& bytes) {
+  std::size_t layout = 0;
+  for (const unsigned char byte : std::string_view(" \t\r\n"))
+    layout += bytes.test(byte) ? 1 : 0;
+  return layout > 1 && layout == bytes.count();
+}
 
 [[noreturn]] void Invalid(std::string_view message) {
   throw std::invalid_argument("JSON Schema: " + std::string(message));
@@ -203,6 +214,7 @@ public:
       grammar_->prompt_ =
           "Respond with a single JSON object matching this JSON Schema:\n" +
           schema_.dump();
+      grammar_->schema_ = schema_.tojson();
     }
     return Finish();
   }
@@ -500,6 +512,46 @@ private:
                ? "<arg_key>" + name + "</arg_key><arg_value>"
                : "<parameter=" + name + ">\n";
   }
+  // Whether the parser reads `value` back: its first closing delimiter is the
+  // one behind it. The line break of Qwen's opening tag can be the first byte
+  // of a delimiter.
+  static bool Delimited(const std::string& value, const std::string& close) {
+    const std::string before = close.starts_with('\n') ? "\n" : "";
+    return (before + value + close).find(close) == before.size() + value.size();
+  }
+  std::uint32_t RawText(std::shared_ptr<const JsonSchemaLexeme> lexeme) {
+    const bool empty = lexeme->Check("").complete;
+    const auto text = Lexeme(std::move(lexeme));
+    return empty ? Optional(text) : text;
+  }
+  // A text value up to its closing delimiter.
+  std::uint32_t RawText(const json::Value& schema, const std::string& close) {
+    return RawText(JsonSchemaLexeme::RawString(schema, {close}));
+  }
+  // A Qwen text value from the end of its opening tag to the end of its
+  // closing one, read as the parser reads it. The template puts the value on
+  // lines of its own. Some models close such a value on its last line or write
+  // all of it on the line of the tag, and go on with the call: held to the
+  // template's form, their call would never end. So a value on lines of its
+  // own ends at a closing tag on a line of its own, or at one that the rest of
+  // the call follows; any other closing tag in it is text, as in code. A value
+  // on the line of the tag ends at the first closing tag.
+  std::uint32_t QwenText(const json::Value& schema) {
+    using Lexemes = JsonSchemaLexeme;
+    const std::string close = "</parameter>";
+    std::vector<std::string> ends = {
+        ParameterClose(JsonConstraint::ToolFormat::kQwen),
+        "\n" + close + "\r\n"};
+    for (const std::string line_break : {"", "\n", "\r\n"})
+      for (const std::string next : {"</function>", "<parameter="})
+        ends.push_back(close + line_break + next);
+    const auto lines =
+        Lexemes::RawString(schema, ends, Lexemes::RawPlace::kOwnLines);
+    const auto same_line =
+        Lexemes::RawString(schema, {close}, Lexemes::RawPlace::kSameLine);
+    return Seq({Alt({Seq({Byte('\n'), RawText(lines)}), RawText(same_line)}),
+                Literal(close), Optional(Alt({Byte('\n'), Literal("\r\n")}))});
+  }
 
 public:
   std::shared_ptr<const JsonConstraint> ToolParameters(
@@ -570,6 +622,11 @@ public:
         if (types.none())
           return {};
         const bool text = types[kStringType];
+        if (format == Format::kQwen && text) {
+          members.emplace_back(name, Seq({Literal("<parameter=" + name + ">"),
+                                          QwenText(json::Value::object())}));
+          continue;
+        }
         std::uint32_t typed = 0;
         if (!text || !QwenLike(format)) {
           bool supported = true;
@@ -582,8 +639,7 @@ public:
           }
           typed = supported ? Visit(original, 1) : GenericValue(kMaxDepth);
         }
-        const auto raw = Optional(
-            Lexeme(JsonSchemaLexeme::RawString(json::Value::object(), close)));
+        const auto raw = RawText(json::Value::object(), close);
         std::uint32_t value;
         if (QwenLike(format)) {
           value =
@@ -612,7 +668,7 @@ public:
                             ? schema->find("enum")->items()
                             : json::Value::Array{*schema->find("const")};
           for (const auto& item : values) {
-            if ((item.str() + close).find(close) != item.str().size())
+            if (!Delimited(item.str(), close))
               return {};
             if (ValueFor(*schema, item))
               choices.push_back(Literal(item.str()));
@@ -624,11 +680,13 @@ public:
           // the JSON schema is satisfiable. Use the loose native route.
           if (schema->contains("pattern"))
             return {};
-          const auto matcher =
-              JsonSchemaLexeme::RawString(StringPredicate(*schema), close);
-          value = Lexeme(matcher);
-          if (matcher->Check("").complete)
-            value = Optional(value);
+          if (format == Format::kQwen) {
+            members.emplace_back(name,
+                                 Seq({Literal("<parameter=" + name + ">"),
+                                      QwenText(StringPredicate(*schema))}));
+            continue;
+          }
+          value = RawText(StringPredicate(*schema), close);
         }
       } else if (best_effort) {
         // An unsupported keyword elsewhere must not erase this parameter's
@@ -739,8 +797,8 @@ public:
         }
         typed = supported ? Visit(original, 1) : GenericValue(kMaxDepth);
       }
-      auto raw = Optional(
-          Lexeme(JsonSchemaLexeme::RawString(json::Value::object(), close)));
+      auto limits = json::Value::object();
+      std::optional<std::uint32_t> finite;
       // A plain string keeps the finite values, lengths and formats
       // ToolParameters enforces, so another parameter needing this route
       // never relaxes it. Patterns stay raw, as on both routes.
@@ -758,23 +816,28 @@ public:
               Sequence choices;
               bool literal = true;
               for (const auto& item : values) {
-                literal = literal && item.is_string() &&
-                          (item.str() + close).find(close) == item.str().size();
+                literal =
+                    literal && item.is_string() && Delimited(item.str(), close);
                 if (literal && ValueFor(*schema, item))
                   choices.push_back(Literal(item.str()));
               }
               if (literal && !choices.empty())
-                raw = Alt(choices);
+                finite = Alt(choices);
             } else {
-              const auto matcher =
-                  JsonSchemaLexeme::RawString(StringPredicate(*schema), close);
-              raw = matcher->Check("").complete ? Optional(Lexeme(matcher))
-                                                : Lexeme(matcher);
+              auto predicate = StringPredicate(*schema);
+              (void)JsonSchemaLexeme::RawString(predicate, {close});
+              limits = std::move(predicate);
             }
           }
         } catch (const std::invalid_argument&) {
         }
       }
+      if (qwen && text && !finite) {
+        members.emplace_back(
+            name, Seq({Literal("<parameter=" + name + ">"), QwenText(limits)}));
+        continue;
+      }
+      const auto raw = finite ? *finite : RawText(limits, close);
       std::uint32_t value;
       if (qwen_like) {
         value = Seq({Literal(ParameterOpen(format, name)), text ? raw : typed});
@@ -866,22 +929,22 @@ private:
     }
     // Flint's name ends at its closing tag, so "<" delimits the lexeme.
     const auto name =
-        Lexeme(JsonSchemaLexeme::RawString(name_schema, minicpm5 ? "\""
-                                                        : flint  ? "<"
-                                                        : qwen   ? ">"
-                                                                 : "\""));
+        Lexeme(JsonSchemaLexeme::RawString(name_schema, {flint  ? "<"
+                                                         : qwen ? ">"
+                                                                : "\""}));
     const std::string close = ParameterClose(format);
-    const auto raw = Optional(
-        Lexeme(JsonSchemaLexeme::RawString(json::Value::object(), close)));
+    if (qwen)
+      return Seq({Literal("<parameter="), name, Literal(">"),
+                  QwenText(json::Value::object())});
+    const auto raw = RawText(json::Value::object(), close);
     const auto value = minicpm5 ? Seq({Literal("\">"), raw})
-                       : flint  ? Seq({Literal("</arg_key><arg_value>"), raw})
-                       : qwen   ? Seq({Literal(">\n"), raw})
-                              : Alt({Seq({Literal("\" string=\"true\">"), raw}),
-                                     Seq({Literal("\" string=\"false\">"),
-                                          GenericValue(kMaxDepth)})});
+                       : flint
+                           ? Seq({Literal("</arg_key><arg_value>"), raw})
+                           : Alt({Seq({Literal("\" string=\"true\">"), raw}),
+                                  Seq({Literal("\" string=\"false\">"),
+                                       GenericValue(kMaxDepth)})});
     return Seq({Literal(minicpm5 ? "<param name=\""
                         : flint  ? "<arg_key>"
-                        : qwen   ? "<parameter="
                                  : "<｜DSML｜parameter name=\""),
                 name, value, Literal(QwenLike(format) ? close : close + "\n")});
   }
@@ -2210,27 +2273,32 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
-    std::shared_ptr<const JsonConstraint> answer) {
+    std::shared_ptr<const JsonConstraint> answer, std::string_view end) {
+  if (end.empty())
+    Invalid("a thought grammar needs its end");
   // Cache separately from schema compilation. No mutable phase belongs to the
   // model or cache: the normal grammar stack carries it through sampler copies,
-  // draft rejection and request restart.
+  // draft rejection and request restart. The key carries the end, so two
+  // families that share a compiled schema keep their own thought ends.
+  using Key = std::pair<std::shared_ptr<const JsonConstraint>, std::string>;
   static std::mutex mutex;
-  static std::map<std::shared_ptr<const JsonConstraint>,
-                  std::shared_ptr<const JsonConstraint>>
-      cache;
+  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
+  const Key key{answer, std::string(end)};
   {
     const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(answer); found != cache.end())
+    if (const auto found = cache.find(key); found != cache.end())
       return found->second;
   }
   auto grammar = std::shared_ptr<JsonConstraint>(new JsonConstraint(*answer));
+  grammar->admits_reasoning_ = true;
   if (!answer->reasoning_tool_prefix_.empty()) {
+    grammar->follows_thought_ = true;
     using End = JsonSchemaLexeme::ReasoningEnd;
-    const auto lexeme = [&](End end) {
+    const auto lexeme = [&](End close) {
       const auto id =
           static_cast<std::uint32_t>(kLexeme | grammar->lexemes_.size());
       grammar->lexemes_.push_back(
-          JsonSchemaLexeme::Reasoning(answer->reasoning_tool_prefix_, end));
+          JsonSchemaLexeme::Reasoning(answer->reasoning_tool_prefix_, close));
       return id;
     };
     Rule roots{{lexeme(End::kExplicit), answer->root_},
@@ -2244,17 +2312,23 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
     const std::lock_guard lock(mutex);
     if (cache.size() >= 16)
       cache.erase(cache.begin());
-    return cache.emplace(std::move(answer), std::move(grammar)).first->second;
+    return cache.emplace(std::move(key), std::move(grammar)).first->second;
   }
-  constexpr std::string_view end = "</think>";
+  // The table below is sized for the longest end a runner names (the channel
+  // markers are 10 bytes); a longer one is refused rather than truncated.
+  constexpr std::size_t kMaxEndBytes = 32;
+  if (end.size() > kMaxEndBytes)
+    Invalid("a thought end longer than 32 bytes is not supported");
   const auto base = static_cast<std::uint32_t>(grammar->rules_.size());
   grammar->rules_.resize(base + end.size());
+  std::array<std::bitset<256>, kMaxEndBytes + 1> transitions;
   for (std::size_t prefix = 0; prefix < end.size(); ++prefix) {
     // Automatic calls must not turn a natural reasoning-only stop into a
     // mandatory call. The request's output cap also remains independent.
     if (grammar->automatic_tools_)
       grammar->rules_[base + prefix].push_back({});
-    std::array<std::bitset<256>, end.size() + 1> transitions;
+    for (auto& row : transitions)
+      row.reset();
     for (unsigned byte = 0; byte < 256; ++byte) {
       std::string candidate(end.substr(0, prefix));
       candidate += static_cast<char>(byte);
@@ -2276,44 +2350,77 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
   }
   grammar->root_ = base;
   const std::lock_guard lock(mutex);
-  if (const auto found = cache.find(answer); found != cache.end())
+  if (const auto found = cache.find(key); found != cache.end())
     return found->second;
   if (cache.size() >= 16)
     cache.erase(cache.begin());
-  return cache.emplace(std::move(answer), std::move(grammar)).first->second;
+  return cache.emplace(std::move(key), std::move(grammar)).first->second;
+}
+
+JsonConstraint::Thought JsonConstraint::ThoughtAt(const State& state) const {
+  if (!follows_thought_)
+    return Thought::kUnknown;
+  auto place = Thought::kOutside;
+  for (const auto& stack : state) {
+    if (stack.symbols.empty())
+      continue;
+    const auto symbol = stack.symbols.back();
+    if ((symbol & kTerminal) != 0 &&
+        (symbol & ~kTerminal) >= thought_classes_begin_ &&
+        (symbol & ~kTerminal) < thought_classes_end_)
+      return Thought::kInside;
+    if (!(symbol & kLexeme))
+      continue;
+    const auto& lexeme = *lexemes_.at(symbol & ~kLexeme);
+    if (!lexeme.IsReasoning())
+      continue;
+    if (!lexeme.PlainReasoning(stack.lexeme))
+      return Thought::kBoundary;
+    place = Thought::kInside;
+  }
+  return place;
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithOptionalReasoning(
-    std::shared_ptr<const JsonConstraint> answer) {
-  // Flint (RecursiveSI/flint): the model MAY open its own "<think>" block.
-  // The native call prefixes WithTools recorded decide whether reasoning is
-  // framed at all; a JSON envelope has none and keeps its grammar unchanged.
-  if (!answer || answer->reasoning_tool_prefix_.empty())
+    std::shared_ptr<const JsonConstraint> answer, std::string_view opener,
+    std::string_view end) {
+  // The model MAY open its own thought block. Behind it follows what may
+  // follow a block the prompt opened: the answer or, where WithTools recorded
+  // a native call prefix, a call as well. The key carries both tags, so two
+  // families that share a compiled schema keep their own framing.
+  using Key = std::tuple<std::shared_ptr<const JsonConstraint>, std::string,
+                         std::string>;
+  if (!answer)
     return answer;
+  if (opener.empty() || end.empty())
+    Invalid("an optional thought grammar needs its tags");
   static std::mutex mutex;
-  static std::map<std::shared_ptr<const JsonConstraint>,
-                  std::shared_ptr<const JsonConstraint>>
-      cache;
+  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
+  const Key key{answer, std::string(opener), std::string(end)};
   {
     const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(answer); found != cache.end())
+    if (const auto found = cache.find(key); found != cache.end())
       return found->second;
   }
-  auto grammar = std::shared_ptr<JsonConstraint>(new JsonConstraint(*answer));
+  const bool calls = !answer->reasoning_tool_prefix_.empty();
+  // A copy: the rules of `answer` keep their numbers in it.
+  auto grammar = std::shared_ptr<JsonConstraint>(
+      new JsonConstraint(calls ? *answer : *WithReasoning(answer, end)));
+  grammar->admits_reasoning_ = true;
+  grammar->follows_thought_ = calls;
   using End = JsonSchemaLexeme::ReasoningEnd;
-  const auto lexeme = [&](End end) {
+  const auto lexeme = [&](End close) {
     const auto id =
         static_cast<std::uint32_t>(kLexeme | grammar->lexemes_.size());
     grammar->lexemes_.push_back(
-        JsonSchemaLexeme::Reasoning(answer->reasoning_tool_prefix_, end));
+        JsonSchemaLexeme::Reasoning(answer->reasoning_tool_prefix_, close));
     return id;
   };
   // A byte-literal rule for the opening tag, as WithTools' literal lambda:
   // terminals are single bytes and the vocabulary pieces span them.
   const auto think = [&] {
-    constexpr std::string_view tag = "<think>";
     Sequence bytes;
-    for (const unsigned char byte : tag)
+    for (const unsigned char byte : opener)
       bytes.push_back(kTerminal | byte);
     const auto id = static_cast<std::uint32_t>(grammar->rules_.size());
     grammar->rules_.push_back({std::move(bytes)});
@@ -2321,25 +2428,198 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithOptionalReasoning(
   }();
   // Answer directly, or think and then answer, call, or (automatic tools) stop
   // inside the thought.
-  Rule roots{{answer->root_},
-             {think, lexeme(End::kExplicit), answer->root_},
-             {think, lexeme(End::kTool), answer->reasoning_tool_root_}};
-  if (grammar->automatic_tools_)
-    roots.push_back({think, lexeme(End::kUnfinished)});
+  Rule roots{{answer->root_}};
+  if (calls) {
+    roots.push_back({think, lexeme(End::kExplicit), answer->root_});
+    roots.push_back({think, lexeme(End::kTool), answer->reasoning_tool_root_});
+    if (grammar->automatic_tools_)
+      roots.push_back({think, lexeme(End::kUnfinished)});
+  } else {
+    roots.push_back({think, grammar->root_});
+  }
   grammar->root_ = grammar->rules_.size();
   grammar->rules_.push_back(std::move(roots));
   const std::lock_guard lock(mutex);
-  if (const auto found = cache.find(answer); found != cache.end())
+  if (const auto found = cache.find(key); found != cache.end())
     return found->second;
   if (cache.size() >= 16)
     cache.erase(cache.begin());
-  return cache.emplace(std::move(answer), std::move(grammar)).first->second;
+  return cache.emplace(std::move(key), std::move(grammar)).first->second;
+}
+
+std::shared_ptr<const JsonConstraint> JsonConstraint::WithChannels(
+    std::shared_ptr<const JsonConstraint> answer, const Channels& channels) {
+  const auto& [start, header, header_end, end, written, thought, answer_to,
+               updates, calls, call_start, call_end, call_close] = channels;
+  if (start.empty() || header.empty() || header_end.empty() || end.empty() ||
+      !(start + header).starts_with(written) ||
+      (answer_to.empty() && calls.empty()))
+    throw std::invalid_argument(
+        "a channel grammar needs its framing and a recipient");
+  // Shared like the other wrappers, so a schema keeps its token masks from one
+  // request to the next.
+  using Key = std::pair<std::shared_ptr<const JsonConstraint>, Channels>;
+  static std::mutex mutex;
+  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
+  Key key{answer, channels};
+  {
+    const std::lock_guard lock(mutex);
+    if (const auto found = cache.find(key); found != cache.end())
+      return found->second;
+  }
+  auto grammar = std::shared_ptr<JsonConstraint>(
+      answer ? new JsonConstraint(*answer) : new JsonConstraint());
+  auto& rules = grammar->rules_;
+  auto& classes = grammar->classes_;
+  grammar->admits_reasoning_ = !thought.empty();
+  grammar->free_classes_ = static_cast<std::uint32_t>(classes.size());
+  if (!answer) {
+    // Free text holds every token, those without text too, so that nothing is
+    // left for the sampler to mask in it.
+    grammar->stop_only_when_complete_ = !call_end.empty();
+    grammar->automatic_tools_ = true;
+  }
+  const auto rule = [&](Rule alternatives) {
+    if (rules.size() >= kMaxRules)
+      Invalid("channel grammar exceeds its resource budget");
+    rules.push_back(std::move(alternatives));
+    return static_cast<std::uint32_t>(rules.size() - 1);
+  };
+  const auto terminal = [&](const std::bitset<256>& bytes) {
+    classes.push_back(bytes);
+    return static_cast<std::uint32_t>(kTerminal | (classes.size() - 1));
+  };
+  std::array<std::uint32_t, 256> single{};
+  const auto byte = [&](char value) {
+    const auto index = static_cast<unsigned char>(value);
+    if (single[index] == 0)
+      single[index] = terminal(std::bitset<256>().set(index));
+    return single[index];
+  };
+  const auto literal = [&](std::string_view text) {
+    Sequence bytes;
+    for (const char value : text)
+      bytes.push_back(byte(value));
+    return rule({std::move(bytes)});
+  };
+  // One rule for each place in the header; the last one is the choice of the
+  // recipient.
+  std::vector<std::uint32_t> headers;
+  for (std::size_t i = 0; i <= header.size(); ++i)
+    headers.push_back(rule({}));
+  const auto next_message = headers.front();
+  // A spent thought budget closes the message it finds, and that can be a
+  // header the reply has only begun.
+  Sequence closed;
+  if (!thought.empty())
+    closed = {literal(end + start), next_message};
+  const auto close_early = [&](std::uint32_t id) {
+    if (!closed.empty())
+      rules[id].push_back(closed);
+  };
+  for (std::size_t i = 0; i < headers.size(); ++i) {
+    if (i < header.size())
+      rules[headers[i]].push_back({byte(header[i]), headers[i + 1]});
+    close_early(headers[i]);
+  }
+  // Free text that knows how much of the next message's start its last bytes
+  // are: one rule for each of those lengths.
+  const std::string next = end + start;
+  const auto text = [&](bool may_end) {
+    std::vector<std::uint32_t> places;
+    for (std::size_t i = 0; i < next.size(); ++i)
+      places.push_back(rule({}));
+    for (std::size_t i = 0; i < next.size(); ++i) {
+      std::map<std::uint32_t, std::bitset<256>> to;
+      for (unsigned value = 0; value < 256; ++value) {
+        const auto seen = next.substr(0, i) + static_cast<char>(value);
+        std::size_t skip = 0;
+        while (!next.starts_with(std::string_view(seen).substr(skip)))
+          ++skip;
+        const auto length = seen.size() - skip;
+        to[length == next.size() ? next_message : places[length]].set(value);
+      }
+      if (may_end)
+        rules[places[i]].push_back({});
+      for (const auto& [target, bytes] : to)
+        rules[places[i]].push_back({terminal(bytes), target});
+    }
+    return places.front();
+  };
+  // The text of the only call: free up to its end, which has to come before
+  // the end of the message.
+  const auto one_call_body = [&] {
+    std::map<std::string, std::uint32_t> places;
+    for (const auto& tag : {call_end, end})
+      for (std::size_t i = 0; i < tag.size(); ++i)
+        if (!places.contains(tag.substr(0, i)))
+          places.emplace(tag.substr(0, i), rule({}));
+    const auto close = literal(call_close);
+    for (const auto& [seen, place] : places) {
+      std::map<std::uint32_t, std::bitset<256>> to;
+      for (unsigned value = 0; value < 256; ++value) {
+        auto now = seen + static_cast<char>(value);
+        if (now.ends_with(end))
+          continue;
+        const bool done = now.ends_with(call_end);
+        while (!done && !places.contains(now))
+          now.erase(0, 1);
+        to[done ? close : places.at(now)].set(value);
+      }
+      for (const auto& [target, bytes] : to)
+        rules[place].push_back({terminal(bytes), target});
+    }
+    return places.at("");
+  };
+  const bool either = !answer_to.empty() && !calls.empty();
+  const auto name_end = literal(header_end);
+  Rule recipients;
+  if (!thought.empty()) {
+    auto place = rule({{name_end, text(either)}});
+    close_early(place);
+    for (std::size_t i = thought.size(); i-- > 0;) {
+      place = rule({{byte(thought[i]), place}});
+      close_early(place);
+    }
+    recipients.push_back({place});
+  }
+  if (!answer_to.empty()) {
+    auto body = answer ? answer->root_ : rule({{}});
+    if (!answer)
+      rules[body].push_back({terminal(std::bitset<256>().set()), body});
+    recipients.push_back({literal(answer_to), name_end, body});
+  }
+  if (!updates.empty()) {
+    const auto body = text(either);
+    for (const auto& name : updates)
+      recipients.push_back({literal(name), name_end, body});
+  }
+  if (!calls.empty()) {
+    const auto body =
+        call_end.empty() ? text(/*may_end=*/true) : one_call_body();
+    const auto open = literal(call_start);
+    for (const auto& name : calls)
+      recipients.push_back({literal(name), name_end, open, body});
+  }
+  auto& choice = rules[headers.back()];
+  choice.insert(choice.end(), recipients.begin(), recipients.end());
+  grammar->root_ =
+      written.size() >= start.size()
+          ? headers[written.size() - start.size()]
+          : rule({{literal(start.substr(written.size())), next_message}});
+  const std::lock_guard lock(mutex);
+  if (const auto found = cache.find(key); found != cache.end())
+    return found->second;
+  if (cache.size() >= 16)
+    cache.erase(cache.begin());
+  return cache.emplace(std::move(key), std::move(grammar)).first->second;
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
     bool required, bool parallel, ToolFormat format) {
-  if (tools.empty())
+  const bool messages = format == ToolFormat::kInkling2;
+  if (tools.empty() && !(messages && answer))
     return answer;
   using Key = std::tuple<std::shared_ptr<const JsonConstraint>,
                          std::vector<Tool>, bool, bool, ToolFormat>;
@@ -2357,7 +2637,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   grammar->stop_only_when_complete_ = !plain_answer && !parallel;
   grammar->automatic_tools_ = plain_answer && !required;
   Rule alternatives;
-  if (!required && answer)
+  if (!required && answer && !messages)
     alternatives.push_back({answer->root_});
   auto check_capacity = [&](std::size_t rules, std::size_t classes,
                             std::size_t lexemes,
@@ -2382,12 +2662,15 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   };
   const bool deepseek = format == ToolFormat::kDeepSeek;
   const bool minicpm5 = format == ToolFormat::kMiniCpm5;
+  const bool json_calls = format == ToolFormat::kJson || messages;
   const std::string_view marker = deepseek   ? "<｜DSML｜tool_calls>"
                                   : minicpm5 ? "<function name=\""
+                                  : messages ? "<|message_model|>"
                                              : "<tool_call>";
   const auto end = literal(format == ToolFormat::kJson       ? "}</tool_call>"
                            : format == ToolFormat::kFlint    ? "</tool_call>"
                            : format == ToolFormat::kMiniCpm5 ? "</function>"
+                           : messages ? "}<|end_message|>"
                            : deepseek ? "</｜DSML｜invoke>"
                                       : "</function>\n</tool_call>");
   const auto calls = static_cast<std::uint32_t>(grammar->rules_.size());
@@ -2395,12 +2678,14 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   // In tool-only mode ordinary text remains unconstrained until a canonical
   // call marker. The small prefix automaton is carried by the request grammar,
   // including across tokens, speculative rollback and sampler copies.
-  auto text = [&](std::uint32_t target) {
+  auto text = [&](std::string_view marker, std::uint32_t target,
+                  bool may_end = true) {
     check_capacity(marker.size(), marker.size() * 256, 0);
     const auto base = static_cast<std::uint32_t>(grammar->rules_.size());
     grammar->rules_.resize(base + marker.size());
     for (std::size_t prefix = 0; prefix < marker.size(); ++prefix) {
-      grammar->rules_[base + prefix].push_back({});
+      if (may_end)
+        grammar->rules_[base + prefix].push_back({});
       std::vector<std::bitset<256>> transitions(marker.size() + 1);
       for (unsigned byte = 0; byte < 256; ++byte) {
         std::string candidate(marker.substr(0, prefix));
@@ -2425,7 +2710,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     }
     return base;
   };
-  const auto prose = plain_answer ? text(calls) : UINT32_MAX;
+  const auto prose =
+      plain_answer && !messages ? text(marker, calls) : UINT32_MAX;
   // As in llama.cpp's DeepSeek V4 and Qwen3-Coder parsers, calls end the
   // output: parallel calls share one DeepSeek block, Qwen calls may follow
   // each other, and no text may follow them. Text after a call is where
@@ -2435,10 +2721,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   const bool qwen_like = format == ToolFormat::kQwen ||
                          format == ToolFormat::kFlint ||
                          format == ToolFormat::kMiniCpm5;
-  const bool ends_output = deepseek || qwen_like || !plain_answer;
+  const bool ends_output = deepseek || qwen_like || messages || !plain_answer;
   auto after = ends_output ? static_cast<std::uint32_t>(grammar->rules_.size())
                : parallel  ? prose
-                           : text(UINT32_MAX);
+                           : text(marker, UINT32_MAX);
   if (ends_output) {
     grammar->rules_.push_back({{}});
     if (qwen_like) {
@@ -2484,7 +2770,43 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   std::map<const JsonConstraint*, std::uint32_t> imported;
   if (answer)
     imported.emplace(answer.get(), answer->root_);
-  if (format != ToolFormat::kJson) {
+  // Where the offered calls stand: behind the marker, or behind a header.
+  auto bodies = calls;
+  if (messages) {
+    // The grammar admits thoughts whatever the request says of thinking: with
+    // thinking off the sampler closes the first at once and lets no other open.
+    // Behind a call only another call follows.
+    grammar->admits_reasoning_ = true;
+    grammar->follows_thought_ = true;
+    const auto header = literal(marker);
+    const auto open = literal("<|content_thinking|>");
+    const auto message = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.push_back({{header, message + 1}});
+    grammar->rules_.push_back({{calls}});
+    grammar->thought_classes_begin_ =
+        static_cast<std::uint32_t>(grammar->classes_.size());
+    const auto thought = text("<|end_message|>", message, false);
+    grammar->thought_classes_end_ =
+        static_cast<std::uint32_t>(grammar->classes_.size());
+    grammar->rules_[message + 1].push_back({open, thought});
+    if (answer && !required) {
+      const auto opens_text = literal("<|content_text|>");
+      grammar->rules_[message + 1].push_back({opens_text, answer->root_});
+    }
+    alternatives.push_back({message});
+    // The header may name another offered tool than the payload. The payload is
+    // the call, so its name picks the arguments.
+    if (!tools.empty()) {
+      Rule names;
+      for (const auto& tool : tools)
+        names.push_back({literal(tool.first)});
+      const auto named = static_cast<std::uint32_t>(grammar->rules_.size());
+      grammar->rules_.push_back(std::move(names));
+      bodies = static_cast<std::uint32_t>(grammar->rules_.size());
+      grammar->rules_.push_back({});
+      grammar->rules_[calls].push_back({named, bodies});
+    }
+  } else if (!json_calls) {
     grammar->reasoning_tool_prefix_ =
         deepseek ? "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\""
         : format == ToolFormat::kMiniCpm5 ? "<function name=\""
@@ -2497,14 +2819,16 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     const auto begin = literal(
         format == ToolFormat::kJson
             ? "{\"name\":" + json::Value(name).dump() + ",\"arguments\":"
+        : messages ? "<|content_invoke_tool_json|>{\"name\":" +
+                         json::Value(name).dump() + ",\"args\":"
         : format == ToolFormat::kMiniCpm5 ? name + "\">"
         : format == ToolFormat::kFlint    ? name
         : deepseek ? "\n<｜DSML｜invoke name=\"" + name + "\">\n"
                    : "\n<function=" + name + ">\n");
     if (const auto found = imported.find(arguments.get());
         found != imported.end()) {
-      grammar->rules_[calls].push_back({begin, found->second, end, after});
-      if (format != ToolFormat::kJson) {
+      grammar->rules_[bodies].push_back({begin, found->second, end, after});
+      if (!json_calls) {
         const auto named =
             literal(name + (deepseek                          ? "\">\n"
                             : format == ToolFormat::kMiniCpm5 ? "\">"
@@ -2547,8 +2871,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     }
     const auto root = static_cast<std::uint32_t>(arguments->root_ + rules);
     imported.emplace(arguments.get(), root);
-    grammar->rules_[calls].push_back({begin, root, end, after});
-    if (format != ToolFormat::kJson) {
+    grammar->rules_[bodies].push_back({begin, root, end, after});
+    if (!json_calls) {
       const auto named =
           literal(name + (deepseek                          ? "\">\n"
                           : format == ToolFormat::kMiniCpm5 ? "\">"
@@ -2558,7 +2882,9 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
           {named, root, end, after});
     }
   }
-  if (plain_answer && !required)
+  if (messages) {
+    // The root is the first message, see above.
+  } else if (plain_answer && !required)
     alternatives.push_back({prose});
   else if (format == ToolFormat::kJson)
     alternatives.push_back({literal(marker), calls});
@@ -2589,56 +2915,6 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   if (cache.size() >= 16)
     cache.erase(cache.begin());
   return cache.emplace(key, std::move(grammar)).first->second;
-}
-
-// LiteralChoice: byte terminals only (WithTools' literal pattern); no
-// classes, lexemes, or argument sets. One root alternation, choices before
-// the end literal, so the token-trie mask is exact across any segmentation
-// of a choice.
-std::shared_ptr<const JsonConstraint> JsonConstraint::LiteralChoice(
-    std::vector<std::string> choices, std::string_view end) {
-  std::ranges::sort(choices);
-  choices.erase(std::ranges::unique(choices).begin(), choices.end());
-  if (choices.empty() || end.empty()) {
-    throw std::invalid_argument("literal choice needs choices and an end");
-  }
-  for (const auto& choice : choices) {
-    if (choice.empty()) {
-      throw std::invalid_argument("literal choice cannot accept the empty one");
-    }
-    if (choice.find(end) != std::string::npos) {
-      throw std::invalid_argument(
-          "literal choice cannot span its own end literal");
-    }
-  }
-  auto grammar = std::shared_ptr<JsonConstraint>(new JsonConstraint());
-  grammar->free_after_complete_ = true;
-  // Literal bytes occupy the first 256 terminal classes (the same convention
-  // as the schema compiler's Byte(id): classes_[byte] admits exactly byte).
-  for (unsigned byte = 0; byte < 256; ++byte) {
-    std::bitset<256> bits;
-    bits.set(byte);
-    grammar->classes_.push_back(bits);
-  }
-  const auto literal = [&grammar](std::string_view text) {
-    Sequence bytes;
-    bytes.reserve(text.size());
-    for (const unsigned char byte : text) {
-      bytes.push_back(kTerminal | byte);
-    }
-    const auto id = static_cast<std::uint32_t>(grammar->rules_.size());
-    grammar->rules_.push_back({std::move(bytes)});
-    return id;
-  };
-  const auto end_id = literal(end);
-  Rule root;
-  root.reserve(choices.size());
-  for (const auto& choice : choices) {
-    root.push_back({literal(choice), end_id});
-  }
-  grammar->root_ = static_cast<std::uint32_t>(grammar->rules_.size());
-  grammar->rules_.push_back(std::move(root));
-  return grammar;
 }
 
 JsonConstraint::State JsonConstraint::Expand(State pending) const {
@@ -2734,6 +3010,86 @@ bool JsonConstraint::Complete(const State& state) const {
       state, [](const auto& stack) { return stack.symbols.empty(); });
 }
 
+bool JsonConstraint::ClosedOutput(const State& state) const {
+  return stop_only_when_complete_ &&
+         (free_classes_ == UINT32_MAX ||
+          std::ranges::none_of(state, [&](const auto& stack) {
+            return !stack.symbols.empty() &&
+                   (stack.symbols.back() & kTerminal) != 0 &&
+                   (stack.symbols.back() & ~kTerminal) >= free_classes_;
+          }));
+}
+
+JsonConstraint::NextByte JsonConstraint::Next(const State& state) const {
+  NextByte next;
+  const auto add = [&](unsigned byte) {
+    if (next.value < 0)
+      next.value = static_cast<int>(byte);
+    else if (next.value != static_cast<int>(byte))
+      next.many = true;
+    return next.many;
+  };
+  for (const auto& stack : state) {
+    if (stack.symbols.empty())
+      continue;
+    const auto symbol = stack.symbols.back();
+    if (symbol & kLexeme) {
+      const auto& lexeme = *lexemes_.at(symbol & ~kLexeme);
+      if (lexeme.Layout()) {
+        next.layout = true;
+        continue;
+      }
+      for (unsigned byte = 0; byte < 256 && !next.many; ++byte) {
+        if (static_cast<int>(byte) == next.value ||
+            !lexeme.AllowsByte(static_cast<unsigned char>(byte)))
+          continue;
+        auto candidate = stack.lexeme;
+        const auto result =
+            lexeme.Advance(candidate, static_cast<unsigned char>(byte));
+        if (result.prefix || result.complete)
+          add(byte);
+      }
+    } else {
+      const auto& bytes = classes_.at(symbol & ~kTerminal);
+      if (IsLayoutClass(bytes)) {
+        next.layout = true;
+        continue;
+      }
+      for (unsigned byte = 0; byte < 256; ++byte)
+        if (next.many || (bytes.test(byte) && add(byte)))
+          break;
+    }
+  }
+  return next;
+}
+
+bool JsonConstraint::AdmitsLayout(const State& state) const {
+  return std::ranges::any_of(state, [&](const auto& stack) {
+    if (stack.symbols.empty())
+      return false;
+    const auto symbol = stack.symbols.back();
+    return (symbol & kLexeme) ? lexemes_.at(symbol & ~kLexeme)->Layout()
+                              : IsLayoutClass(classes_.at(symbol & ~kTerminal));
+  });
+}
+
+JsonConstraint::RawValue JsonConstraint::OpenValue(const State& state) const {
+  RawValue value;
+  for (const auto& stack : state) {
+    if (stack.symbols.empty() || !(stack.symbols.back() & kLexeme))
+      continue;
+    const auto& lexeme = *lexemes_.at(stack.symbols.back() & ~kLexeme);
+    if (!lexeme.Raw())
+      continue;
+    value.open = true;
+    if (value.start.empty())
+      value.start = lexeme.LikelyStart(stack.lexeme);
+    if (value.end.empty())
+      value.end = lexeme.LikelyEnd(stack.lexeme);
+  }
+  return value;
+}
+
 JsonConstraint::State JsonConstraint::CanonicalMaskState(
     const State& state, std::size_t token_bytes) const {
   auto canonical = state;
@@ -2765,6 +3121,7 @@ ConstraintVocabulary::ConstraintVocabulary(std::uint32_t size,
   for (std::uint32_t token = 0; token < size; ++token) {
     pieces_.push_back(reader(token));
     const auto& piece = pieces_.back();
+    has_stop_ = has_stop_ || piece.stop;
     if (piece.stop || piece.text.empty() ||
         piece.text.find('<') != std::string::npos)
       reasoning_boundary_tokens_.push_back(token);
@@ -2816,19 +3173,22 @@ ConstraintVocabulary::ConstraintVocabulary(std::uint32_t size,
   }
 }
 
+bool JsonConstraint::PlainThought(const State& state) const {
+  return std::ranges::any_of(state, [&](const auto& stack) {
+    return !stack.symbols.empty() && (stack.symbols.back() & kLexeme) &&
+           lexemes_.at(stack.symbols.back() & ~kLexeme)
+               ->PlainReasoning(stack.lexeme);
+  });
+}
+
+bool ConstraintVocabulary::RefusesStop(
+    const JsonConstraint& grammar, const JsonConstraint::State& state) const {
+  return has_stop_ && !grammar.Complete(state) && !grammar.PlainThought(state);
+}
+
 std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
     const JsonConstraint& grammar, const JsonConstraint::State& state) const {
-  if (grammar.Released(state)) {
-    // A released LiteralChoice grammar restricts nothing anymore, and its
-    // empty state would walk to nothing: return the everything mask instead
-    // of the stop-only completion mask.
-    return std::vector<std::uint8_t>(pieces_.size(), 1);
-  }
-  if (std::ranges::any_of(state, [&](const auto& stack) {
-        return !stack.symbols.empty() && (stack.symbols.back() & kLexeme) &&
-               grammar.lexemes_.at(stack.symbols.back() & ~kLexeme)
-                   ->PlainReasoning(stack.lexeme);
-      })) {
+  if (grammar.PlainThought(state)) {
     // Neither native boundary can begin without '<'. Most vocabulary entries
     // are therefore provably valid without walking their bytes. Boundary,
     // empty and stop tokens still use the complete grammar, including tokens
@@ -2843,7 +3203,7 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
     for (std::size_t i = 0; i < pieces_.size(); ++i)
       mask[i] = pieces_[i].stop ||
                 (grammar.automatic_tools_ && pieces_[i].text.empty());
-    if (grammar.stop_only_when_complete_)
+    if (grammar.ClosedOutput(state))
       return mask;
   }
   // Intern the grammar states reached while walking the token trie. Long word
@@ -2923,13 +3283,7 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
 
 JsonConstraint::State ConstraintVocabulary::Accept(
     const JsonConstraint& grammar, const JsonConstraint::State& state,
-    std::uint32_t token) const {
-  if (grammar.Released(state)) {
-    // Released: the accepted token's bytes belong to the free suffix and
-    // must not resurrect the completed header (Advance skips empty stacks,
-    // which would drop the completion and re-arm the grammar).
-    return state;
-  }
+    std::uint32_t token, JsonLayout* layout) const {
   const auto& piece = pieces_.at(token);
   if ((piece.stop || (grammar.automatic_tools_ && piece.text.empty())) &&
       grammar.Complete(state))
@@ -2938,20 +3292,51 @@ JsonConstraint::State ConstraintVocabulary::Accept(
     throw std::runtime_error("invalid token accepted by JSON constraint");
   auto next = state;
   for (unsigned char byte : piece.text)
-    next = grammar.Advance(next, byte);
+    next = layout != nullptr ? layout->Follow(grammar, next, byte)
+                             : grammar.Advance(next, byte);
   if (next.empty())
     throw std::runtime_error("invalid token accepted by JSON constraint");
   return next;
 }
 
+std::vector<std::uint32_t> ConstraintVocabulary::LongestTokens(
+    std::string_view text, int following) const {
+  const auto child = [&](std::uint32_t node, unsigned char byte) {
+    auto edge = trie_[node].child;
+    while (edge != UINT32_MAX && trie_[edge].byte != byte)
+      edge = trie_[edge].sibling;
+    return edge;
+  };
+  std::vector<std::uint32_t> tokens;
+  while (!text.empty()) {
+    std::uint32_t node = 0;
+    std::uint32_t token = UINT32_MAX;
+    std::size_t length = 0;
+    std::size_t depth = 0;
+    while (depth < text.size() &&
+           (node = child(node, static_cast<unsigned char>(text[depth]))) !=
+               UINT32_MAX) {
+      ++depth;
+      if (trie_[node].token != UINT32_MAX) {
+        token = trie_[node].token;
+        length = depth;
+      }
+    }
+    if (token == UINT32_MAX ||
+        (depth == text.size() && node != UINT32_MAX && following >= 0 &&
+         child(node, static_cast<unsigned char>(following)) != UINT32_MAX))
+      break;
+    tokens.push_back(token);
+    text.remove_prefix(length);
+  }
+  return tokens;
+}
+
 bool ConstraintVocabulary::Allows(const JsonConstraint& grammar,
                                   const JsonConstraint::State& state,
                                   std::uint32_t token) const {
-  if (grammar.Released(state)) {
-    return true;
-  }
   const auto& piece = pieces_.at(token);
-  if (grammar.stop_only_when_complete_ && grammar.Complete(state))
+  if (grammar.ClosedOutput(state) && grammar.Complete(state))
     return piece.stop;
   if (piece.stop)
     return grammar.Complete(state);
@@ -2975,23 +3360,29 @@ std::shared_ptr<const std::vector<std::uint8_t>> TokenConstraint::Allowed(
     if (initial_state_.empty())
       initial_state_ = grammar->CanonicalMaskState(
           grammar->Start(), vocabulary->max_token_bytes_);
-    if (const auto found = masks_.find(canonical); found != masks_.end())
-      return found->second;
+    if (const auto found = masks_.find(canonical); found != masks_.end()) {
+      found->second.used = ++uses_;
+      return found->second.mask;
+    }
   }
   auto mask = std::make_shared<const std::vector<std::uint8_t>>(
       vocabulary->Allowed(*grammar, canonical));
   const std::lock_guard lock(mutex_);
   if (const auto found = masks_.find(canonical); found != masks_.end())
-    return found->second;
+    return found->second.mask;
   if (masks_.size() >= 16) {
-    // Every request needs the initial mask, even when the model state is
-    // cached. Keep it within the same 16-entry budget instead of rebuilding
-    // the entire vocabulary mask after each completed native call.
-    auto victim = masks_.begin();
-    if (victim->first == initial_state_)
-      ++victim;
-    masks_.erase(victim);
+    // The mask used longest ago goes: a long string value moves between a few
+    // states, and those have to stay. Every request needs the initial mask,
+    // even when the model state is cached. Keep it within the same 16-entry
+    // budget instead of rebuilding the entire vocabulary mask after each
+    // completed native call.
+    masks_.erase(std::ranges::min_element(
+        masks_, {}, [&](const auto& entry) -> std::uint64_t {
+          return entry.first == initial_state_ ? UINT64_MAX : entry.second.used;
+        }));
   }
-  return masks_.emplace(std::move(canonical), std::move(mask)).first->second;
+  return masks_
+      .emplace(std::move(canonical), CachedMask{std::move(mask), ++uses_})
+      .first->second.mask;
 }
 }  // namespace superroc::sampling

@@ -68,6 +68,30 @@ __global__ void Lfm2BatchedWriteKvF16Kernel(
   }
 }
 
+// LFM2: silu(gate) * up as F16, four elements per thread. The fp32 product is
+// rounded before the conversion, so the bits equal the fp32 SwiGLU kernel
+// followed by a cast.
+__global__ void Lfm2SwigluHalfKernel(const float* __restrict__ gate,
+                                     const float* __restrict__ up,
+                                     std::uint16_t* __restrict__ out,
+                                     std::size_t chunks) {
+  const std::size_t c =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (c >= chunks) {
+    return;
+  }
+  const float4 g = reinterpret_cast<const float4*>(gate)[c];
+  const float4 u = reinterpret_cast<const float4*>(up)[c];
+  const auto one = [](float x, float y) {
+    float v = (x * (1.0F / (1.0F + expf(-x)))) * y;
+    asm volatile("" : "+v"(v));  // no fused multiply + conversion
+    return static_cast<std::uint32_t>(__half_as_ushort(__float2half_rn(v)));
+  };
+  const std::uint32_t lo = one(g.x, u.x) | one(g.y, u.y) << 16;
+  const std::uint32_t hi = one(g.z, u.z) | one(g.w, u.w) << 16;
+  reinterpret_cast<uint2*>(out)[c] = make_uint2(lo, hi);
+}
+
 // LFM2: grid (ceil(batch/64), kv_heads), block 256 = 64 rows x 4 heads:
 // thread t serves row r0 + t/4, head kvh*4 + t%4. Rows past batch join the
 // barriers but compute and write nothing.
@@ -229,6 +253,22 @@ Lfm2LaunchStatus LaunchLfm2BatchedWriteKvF16(  // LFM2
   Lfm2BatchedWriteKvF16Kernel<<<batch, kLfm2AttnThreads, 0, stream>>>(
       k, v, k_cache, v_cache, layer, start_pos, max_ctx, kv);
   return Lfm2AttnCheckLaunch("lfm2 batched writekv f16 launch failed");
+}
+
+Lfm2LaunchStatus LaunchLfm2SwigluHalf(const float* gate, const float* up,
+                                      void* out, std::size_t count,
+                                      hipStream_t stream) {
+  if (gate == nullptr || up == nullptr || out == nullptr) {
+    return Lfm2AttnBad("lfm2 half swiglu refused: null pointer");
+  }
+  if (count == 0 || count % 4 != 0) {
+    return Lfm2AttnBad("lfm2 half swiglu refused: count");
+  }
+  const std::size_t chunks = count / 4;
+  Lfm2SwigluHalfKernel<<<(chunks + kLfm2AttnThreads - 1) / kLfm2AttnThreads,
+                         kLfm2AttnThreads, 0, stream>>>(
+      gate, up, static_cast<std::uint16_t*>(out), chunks);
+  return Lfm2AttnCheckLaunch("lfm2 half swiglu launch failed");
 }
 
 }  // namespace superroc::hip

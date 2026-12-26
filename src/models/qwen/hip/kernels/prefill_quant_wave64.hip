@@ -19,33 +19,27 @@ bool TryLaunchQuantPrefillWave64(core::GgmlType type, const void* w,
     WKQuantA8BlockedWmmaGEMMKernel<128, 128, 2, square ? 2 : 4, square ? 2 : 1,
                                    Type, 64>
         <<<grid, 256, 0, stream>>>(w, x, y, batch, m, k);
-    if (::superroc::hip_check::LaunchFailed()) return false;
+    SUPERROC_CHECK_LAUNCH("WKQuantA8BlockedWmmaGEMMKernel");
+    return true;
   };
   switch (type) {
     case core::GgmlType::kQ4_K:
-      launch.template operator()<core::GgmlType::kQ4_K>();
-      return true;
+      return launch.template operator()<core::GgmlType::kQ4_K>();
     case core::GgmlType::kQ5_K:
-      launch.template operator()<core::GgmlType::kQ5_K>();
-      return true;
+      return launch.template operator()<core::GgmlType::kQ5_K>();
     case core::GgmlType::kQ6_K:
-      launch.template operator()<core::GgmlType::kQ6_K>();
-      return true;
+      return launch.template operator()<core::GgmlType::kQ6_K>();
     case core::GgmlType::kQ8_0:
-      launch.template operator()<core::GgmlType::kQ8_0>();
-      return true;
+      return launch.template operator()<core::GgmlType::kQ8_0>();
     case core::GgmlType::kIQ4_XS:
       if (m > k) {
         return false;
       }
-      launch.template operator()<core::GgmlType::kIQ4_XS>();
-      return true;
+      return launch.template operator()<core::GgmlType::kIQ4_XS>();
     case core::GgmlType::kQ4_0_ROCMFP4:
-      launch.template operator()<core::GgmlType::kQ4_0_ROCMFP4>();
-      return true;
+      return launch.template operator()<core::GgmlType::kQ4_0_ROCMFP4>();
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
-      launch.template operator()<core::GgmlType::kQ4_0_ROCMFP4_FAST>();
-      return true;
+      return launch.template operator()<core::GgmlType::kQ4_0_ROCMFP4_FAST>();
     default:
       return false;
   }

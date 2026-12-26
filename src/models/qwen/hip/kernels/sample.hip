@@ -919,49 +919,75 @@ __global__ void SortedSpeculativeSamplingKernel(
 
 }  // namespace
 
-__global__ void ArgmaxKernel(const float* __restrict__ logits,
-                             std::uint32_t* __restrict__ out_token,
-                             std::size_t vocab_size) {
+// One block reads the row in runs of four values per thread, four runs at a
+// time: the loads of a step are in flight together, and a long row takes few
+// steps. The answer is the lowest index of the largest finite value.
+constexpr std::size_t kArgmaxThreads = 1024;
+
+__global__ void __launch_bounds__(kArgmaxThreads)
+    ArgmaxKernel(const float* __restrict__ logits,
+                 std::uint32_t* __restrict__ out_token,
+                 std::size_t vocab_size) {
+  constexpr std::size_t kRun = 4;
+  constexpr std::size_t kWaves = kArgmaxThreads / 32;
+  __shared__ float s_max[kWaves];
+  __shared__ std::uint32_t s_idx[kWaves];
   const std::size_t tid = threadIdx.x;
-  const std::size_t block_size = blockDim.x;
 
   float max_val = -INFINITY;
   std::uint32_t max_idx = kInvalidSampleToken;
-
-  for (std::size_t i = tid; i < vocab_size; i += block_size) {
-    const float val = logits[i];
-    if (isfinite(val) && val > max_val) {
-      max_val = val;
-      max_idx = static_cast<std::uint32_t>(i);
+  const auto take = [&](float value, std::size_t index) {
+    if (isfinite(value) && value > max_val) {
+      max_val = value;
+      max_idx = static_cast<std::uint32_t>(index);
+    }
+  };
+  const std::size_t whole = vocab_size / kRun * kRun;
+#pragma clang loop unroll_count(4)
+  for (std::size_t i = tid * kRun; i < whole; i += kArgmaxThreads * kRun) {
+    const float v[kRun] = {logits[i], logits[i + 1], logits[i + 2],
+                           logits[i + 3]};
+#pragma unroll
+    for (std::size_t j = 0; j < kRun; ++j) {
+      take(v[j], i + j);
     }
   }
+  if (whole + tid < vocab_size) {
+    take(logits[whole + tid], whole + tid);
+  }
 
-  __shared__ float s_max[256];
-  __shared__ std::uint32_t s_idx[256];
-  s_max[tid] = max_val;
-  s_idx[tid] = max_idx;
+  const auto join = [&](float value, std::uint32_t index) {
+    if (value > max_val || (value == max_val && index < max_idx)) {
+      max_val = value;
+      max_idx = index;
+    }
+  };
+#pragma unroll
+  for (int lane = 16; lane > 0; lane /= 2) {
+    join(__shfl_xor(max_val, lane), __shfl_xor(max_idx, lane));
+  }
+  if (tid % 32 == 0) {
+    s_max[tid / 32] = max_val;
+    s_idx[tid / 32] = max_idx;
+  }
   __syncthreads();
-
-  for (std::size_t stride = block_size / 2; stride > 0; stride /= 2) {
-    if (tid < stride) {
-      if (s_max[tid + stride] > s_max[tid] ||
-          (s_max[tid + stride] == s_max[tid] &&
-           s_idx[tid + stride] < s_idx[tid])) {
-        s_max[tid] = s_max[tid + stride];
-        s_idx[tid] = s_idx[tid + stride];
-      }
+  if (tid < kWaves) {
+    max_val = s_max[tid];
+    max_idx = s_idx[tid];
+#pragma unroll
+    for (int lane = 16; lane > 0; lane /= 2) {
+      join(__shfl_xor(max_val, lane), __shfl_xor(max_idx, lane));
     }
-    __syncthreads();
-  }
-
-  if (tid == 0) {
-    *out_token = s_idx[0];
+    if (tid == 0) {
+      *out_token = max_idx;
+    }
   }
 }
 
 void LaunchGPUArgmax(const float* logits, std::uint32_t* out_token,
                      std::size_t vocab_size, hipStream_t stream) {
-  ArgmaxKernel<<<1, 256, 0, stream>>>(logits, out_token, vocab_size);
+  ArgmaxKernel<<<1, kArgmaxThreads, 0, stream>>>(logits, out_token,
+                                                  vocab_size);
   SUPERROC_CHECK_LAUNCH("ArgmaxKernel");
 }
 

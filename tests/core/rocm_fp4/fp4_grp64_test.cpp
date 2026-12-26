@@ -1,11 +1,13 @@
 // 64-token grouped FP4 GEMM must be bit-identical to the
-// 16-token path. Random ROCmFP4 weights (n = 1792, k = 2048, 8 experts) and
+// 16-token path. Random ROCmFP4 weights (n = 1792, k = 2048, 8 experts, and the
+// two sizes that have a kernel of their own) and
 // int8 activations via superroc_fp4_wmma_quant; group arrays built exactly like
 // superroc_fp4_moe_group_batch makes them (counting-sort slot order, grp_zp
 // from the (cnt+15)/16 prefix). For each layout: gemm_grp_bk(..., 4) vs
-// gemm_grp64 on the same inputs, memcmp the outputs.
+// gemm_grp64 and gemm_grp64_dev on the same inputs, memcmp the outputs.
 #include <hip/hip_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +16,7 @@
 #include "src/core/rocm_fp4/superroc_fp4_moe_group.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_wmma.hpp"
+#include "tests/testing/step_set.hpp"
 
 namespace {
 
@@ -44,9 +47,8 @@ std::uint32_t NextRandom(std::uint32_t* state) {
   return *state;
 }
 
-int RunLayout(const std::vector<int>& counts, std::uint32_t seed) {
-  const int kN = 1792;
-  const int kK = 2048;
+int RunLayout(const std::vector<int>& counts, std::uint32_t seed, int kK,
+              int kN) {
   const int kExperts = 8;
   const int kQtype = SUPERROC_FP4_Q4_0_ROCMFP4;
   const int n_groups = static_cast<int>(counts.size());
@@ -112,6 +114,7 @@ int RunLayout(const std::vector<int>& counts, std::uint32_t seed) {
   std::uint8_t* d_q8 = nullptr;
   float* d_y_ref = nullptr;
   float* d_y_tst = nullptr;
+  int* d_hdr = nullptr;
   MG64_CHECK_HIP(hipMalloc(&d_w, weights.size()));
   MG64_CHECK_HIP(hipMalloc(&d_x, x.size() * sizeof(float)));
   MG64_CHECK_HIP(hipMalloc(&d_grp_e, n_groups * sizeof(int)));
@@ -123,6 +126,12 @@ int RunLayout(const std::vector<int>& counts, std::uint32_t seed) {
   MG64_CHECK_HIP(hipMalloc(&d_q8, q8_bytes));
   MG64_CHECK_HIP(hipMalloc(&d_y_ref, y_bytes));
   MG64_CHECK_HIP(hipMalloc(&d_y_tst, y_bytes));
+  int hdr[SUPERROC_FP4_LS1_HDR_WORDS] = {};
+  hdr[SUPERROC_FP4_LS1_HDR_STATUS] = SUPERROC_FP4_OK;
+  hdr[SUPERROC_FP4_LS1_HDR_NGROUPS] = n_groups;
+  hdr[SUPERROC_FP4_LS1_HDR_TILES] = total_tiles;
+  MG64_CHECK_HIP(hipMalloc(&d_hdr, sizeof(hdr)));
+  MG64_CHECK_HIP(hipMemcpy(d_hdr, hdr, sizeof(hdr), hipMemcpyHostToDevice));
 
   MG64_CHECK_HIP(
       hipMemcpy(d_w, weights.data(), weights.size(), hipMemcpyHostToDevice));
@@ -181,12 +190,23 @@ int RunLayout(const std::vector<int>& counts, std::uint32_t seed) {
                                    d_q8, d_y_tst, nullptr, kK, kN, d_grp_zb),
       "gemm_grp64");
 
-  std::vector<float> y_ref(slots * kN), y_tst(slots * kN);
+  std::vector<float> y_ref(slots * kN), y_tst(slots * kN), y_dev(slots * kN);
   MG64_CHECK_HIP(
       hipMemcpy(y_ref.data(), d_y_ref, y_bytes, hipMemcpyDeviceToHost));
   MG64_CHECK_HIP(
       hipMemcpy(y_tst.data(), d_y_tst, y_bytes, hipMemcpyDeviceToHost));
+  // The prompt pass's form: the group count from the device, a grid that may
+  // be larger than the blocks.
+  MG64_CHECK_HIP(hipMemset(d_y_tst, 0, y_bytes));
+  MG64_CHECK_RC(
+      superroc_fp4_wmma_gemm_grp64_dev(
+          kQtype, d_w, stride, d_grp_e, d_grp_off, d_grp_cnt, d_grp_zp, d_hdr,
+          total_tiles + 3, d_q8, d_y_tst, nullptr, kK, kN, d_grp_zb),
+      "gemm_grp64_dev");
+  MG64_CHECK_HIP(
+      hipMemcpy(y_dev.data(), d_y_tst, y_bytes, hipMemcpyDeviceToHost));
 
+  hipFree(d_hdr);
   hipFree(d_w);
   hipFree(d_x);
   hipFree(d_grp_e);
@@ -199,8 +219,14 @@ int RunLayout(const std::vector<int>& counts, std::uint32_t seed) {
   hipFree(d_y_ref);
   hipFree(d_y_tst);
 
-  const bool same = std::memcmp(y_ref.data(), y_tst.data(), y_bytes) == 0;
-  std::printf("%s layout {", same ? "PASS" : "FAIL");
+  // Equal rows of zeros or infinities would compare nothing.
+  std::size_t real = 0;
+  for (const float v : y_ref)
+    real += std::isfinite(v) && v != 0.0F ? 1 : 0;
+  const bool same = std::memcmp(y_ref.data(), y_tst.data(), y_bytes) == 0 &&
+                    std::memcmp(y_ref.data(), y_dev.data(), y_bytes) == 0 &&
+                    real > y_ref.size() / 10 * 9;
+  std::printf("%s %dx%d layout {", same ? "PASS" : "FAIL", kK, kN);
   for (int g = 0; g < n_groups; ++g)
     std::printf("%s%d", g ? "," : "", counts[g]);
   std::printf("}: slots=%d groups=%d tiles=%d blocks=%d %s\n", slots, n_groups,
@@ -213,19 +239,25 @@ int RunLayout(const std::vector<int>& counts, std::uint32_t seed) {
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   const std::vector<std::vector<int>> layouts = {
       {3}, {16}, {17}, {64}, {65}, {200, 5, 64, 1}, {128, 128, 128}};
   std::uint32_t seed = 0x6D3640u;
-  for (const auto& counts : layouts) {
-    if (RunLayout(counts, seed) != 0)
-      return 1;
-    seed ^= 0x9E3779B9u;
+  const int sizes[][2] = {{2048, 1792}, {2816, 1408}, {704, 2816}};
+  for (const auto& [k, n] : sizes) {
+    for (const auto& counts : layouts) {
+      if (RunLayout(counts, seed, k, n) != 0)
+        return 1;
+      seed ^= 0x9E3779B9u;
+    }
   }
   if (g_failures != 0) {
     std::printf("FAIL %d layouts mismatched\n", g_failures);
     return 1;
   }
   std::printf("PASS all %d layouts byte-identical\n",
-              static_cast<int>(layouts.size()));
+              static_cast<int>(layouts.size() * std::size(sizes)));
   return 0;
 }

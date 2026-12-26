@@ -40,6 +40,10 @@ struct RecipeSpec {
   std::uint32_t context = 0;
 };
 
+// The pieces of a `files` SUPERROC_TENSOR_OVERLAY value: the paths between
+// ';' separators, in order, empty pieces dropped.
+std::vector<std::string> SplitOverlayFiles(std::string_view value);
+
 // Parse a recipe file and run the file-level checks (schema tag, unknown
 // top-level keys, env key spelling, file existence). A recipe is downloaded
 // with a model, so its env is limited to settings: keys that name a program
@@ -111,7 +115,8 @@ bool ScanRawPresent(const std::vector<std::string>& args,
 // kExact: the switch changes how fast a model runs and nothing else; greedy
 // output is byte-identical with and without it. Applied by default.
 // kTuned: the switch changes numerics inside the family's quality gate, or a
-// drafting policy. Applied only with `--recipe tuned`.
+// drafting policy. Applied with `--recipe tuned`, and by default to a file that
+// passed with it (kPassedFiles in recipe.cpp).
 enum class FamilyTier : std::uint8_t { kExact, kTuned };
 
 struct FamilySwitch {
@@ -122,8 +127,10 @@ struct FamilySwitch {
 
 // The built-in switches of the family that serves a GGUF
 // `general.architecture`, exact tier first. Empty for a family with none and
-// for an unknown architecture.
-std::vector<FamilySwitch> FamilySwitches(std::string_view arch);
+// for an unknown architecture. A switch that was measured on one storage layout
+// only is among them when `layout` is that layout.
+std::vector<FamilySwitch> FamilySwitches(std::string_view arch,
+                                         std::uint64_t layout = 0);
 
 // Every (architecture, switch) row of the built-in table, for tests and
 // documentation.
@@ -154,7 +161,8 @@ struct RecipeChoice {
   // True unless the family switches were asked for by name (`family` or
   // `tuned`): with no setting, and beside a recipe file, the family's exact
   // switches are applied only to a file whose storage layout they were
-  // checked with. `family` and `tuned` apply them regardless.
+  // checked with, and the tuned ones only to a file that passed with them.
+  // `family` (exact) and `tuned` (both) apply theirs regardless.
   bool by_default = false;
 };
 RecipeChoice ParseRecipeChoice(const std::optional<std::string>& value);
@@ -173,17 +181,22 @@ std::optional<std::string> ReadModelArchitecture(const std::string& model_path,
 // Export the family's switches with setenv(overwrite=0): a variable that is
 // already set (by the command line, the environment or a recipe file) is
 // left alone, whatever its value. Returns one `[recipe] ...` line per applied
-// or kept switch; `applied` receives only the keys this call set.
+// or kept switch; `applied` receives only the keys this call set. `layout`: the
+// file's storage layout, for the switches of that layout alone.
 std::vector<std::string> ApplyFamilyEnv(
     std::string_view arch, bool tuned,
-    std::map<std::string, std::string>* applied = nullptr);
+    std::map<std::string, std::string>* applied = nullptr,
+    std::uint64_t layout = 0);
 
 // What the pre-scan did with the built-in family switches, handed to the
 // serve path once so its startup lines and /props say what took effect.
 struct FamilyPrescan {
   std::string model;
   std::string arch;
+  // The tuned switches were applied: asked for, or `passed` in default mode.
   bool tuned = false;
+  // The file is one that passed with the family's tuned switches.
+  bool passed = false;
   // The file's storage layout, and whether the family's exact switches were
   // checked with it (true for a family without exact switches).
   std::uint64_t layout_id = 0;
@@ -197,14 +210,17 @@ struct FamilyPrescan {
 std::optional<FamilyPrescan> TakeFamilyPrescan(const std::string& model);
 
 // The header facts the family recipe needs: `general.architecture`, the
-// storage types of the tensors (sorted, unique), their count and the storage
-// layout id. nullopt (and *err, when given) for a file whose header cannot be
-// read or names no architecture.
+// storage types of the tensors (sorted, unique), their count, the storage
+// layout id, and the names of the model and of its base model (empty when the
+// header has none). nullopt (and *err, when given) for a file whose header
+// cannot be read or names no architecture.
 struct ModelHeaderFacts {
   std::string arch;
   std::vector<std::string> types;
   std::size_t tensors = 0;
   std::uint64_t layout_id = 0;
+  std::string name;
+  std::string base_name;
 };
 std::optional<ModelHeaderFacts> ReadModelHeaderFacts(
     const std::string& model_path, std::string* err = nullptr);

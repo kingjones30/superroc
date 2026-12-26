@@ -74,17 +74,21 @@ void PrintUsage() {
          "  -n N              greedy tokens to generate (default 0)\n"
          "  --top5            print the five best candidates per position\n"
          "  --mtp             draft one token per position with the trailing\n"
-         "                    prediction block and report how often it matches\n"
-         "  --mtp-depth D     speculative decoding with the trailing prediction\n"
+         "                    prediction block and report how often it "
+         "matches\n"
+         "  --mtp-depth D     speculative decoding with the trailing "
+         "prediction\n"
          "                    block: D drafted tokens per verify pass (0 =\n"
          "                    plain decode, at most 7)\n"
-         "  --dump-layer L    record block L on every forward (0..40, where 40\n"
+         "  --dump-layer L    record block L on every forward (0..40, where "
+         "40\n"
          "                    is the trailing prediction block)\n"
          "  --dump-dir D      directory for layer_<L>_{a,sc,y,streams}.bin\n"
          "  --ppl FILE        teacher-forced in-turn perplexity of a\n"
          "                    \"### user\"/\"### assistant\" transcript,\n"
          "                    scoring assistant tokens only with the same\n"
-         "                    arithmetic as the reference's --ppl\n"
+         "                    arithmetic as the reference's --ppl; may be\n"
+         "                    given several times\n"
          "  --ppl-text FILE   plain text scored in --ppl-windows windows of\n"
          "                    --ppl-window tokens, each token against the\n"
          "                    position before it\n"
@@ -548,7 +552,7 @@ int main(int argc, char** argv) {
   std::string model_path;
   std::string prompt_text;
   std::string prompt_file;
-  std::string ppl_path;
+  std::vector<std::string> ppl_paths;
   std::string ppl_text_path;
   std::string dump_dir;
   std::optional<std::uint32_t> dump_layer;
@@ -670,7 +674,7 @@ int main(int argc, char** argv) {
       if (value == nullptr) {
         break;
       }
-      ppl_path = value;
+      ppl_paths.emplace_back(value);
     } else if (flag == "--ppl-text") {
       const char* value = TakeValue(argc, argv, &i, &error);
       if (value == nullptr) {
@@ -716,9 +720,9 @@ int main(int argc, char** argv) {
     std::cerr << "-m MODEL is required\n";
     return 2;
   }
-  const bool ppl_mode = !ppl_path.empty() || !ppl_text_path.empty();
+  const bool ppl_mode = !ppl_paths.empty() || !ppl_text_path.empty();
   if (ppl_mode) {
-    if (!ppl_path.empty() && !ppl_text_path.empty()) {
+    if (!ppl_paths.empty() && !ppl_text_path.empty()) {
       std::cerr << "--ppl and --ppl-text are separate modes\n";
       return 2;
     }
@@ -778,13 +782,15 @@ int main(int argc, char** argv) {
   std::size_t rendered_bytes = 0;
   std::vector<PplSpan> ppl_plan;
   if (ppl_mode) {
-    if (!ppl_path.empty()) {
-      if (!BuildTranscriptPlan(ppl_path, *tokenizer, &ppl_plan, &error)) {
+    for (const std::string& path : ppl_paths) {
+      if (!BuildTranscriptPlan(path, *tokenizer, &ppl_plan, &error)) {
         std::cerr << error << '\n';
         return 1;
       }
-    } else if (!BuildTextPlan(ppl_text_path, *tokenizer, ppl_window,
-                              ppl_windows, &ppl_plan, &error)) {
+    }
+    if (ppl_paths.empty() &&
+        !BuildTextPlan(ppl_text_path, *tokenizer, ppl_window, ppl_windows,
+                       &ppl_plan, &error)) {
       std::cerr << error << '\n';
       return 1;
     }

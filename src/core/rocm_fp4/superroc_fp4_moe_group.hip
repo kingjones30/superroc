@@ -51,6 +51,7 @@
 #include <stdio.h>
 #include <cstdlib>
 
+#include "src/core/hip/prompt_router.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/core/env.hpp"
 namespace superroc_fp4_ks {
@@ -882,6 +883,9 @@ int superroc_fp4_route_logits_gemm_launch(const float * x, const float * gate, i
     if (lv2_off) {
         return superroc_fp4_route_logits_gemm_legacy_launch(x, gate, K, E, T, logits, stream);
     }
+    if (superroc::hip::TryLaunchPromptRouter(x, gate, K, E, T, logits, stream)) {
+        return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK : 3;
+    }
     // superroc_fp4_k_route_logits_lv2 steps K by 32 and loads float4s, so a short row would
     // read off the end. The legacy tile has the same constraint.
     if ((K % 32) != 0) {
@@ -1000,28 +1004,34 @@ int superroc_fp4_moe_group_batch(const int * ids, const float * wts, const int *
 // kGroupCap sub-group split, the same 16-aligned tile prefix, the same
 // slot -> destination map. Three kernels on one stream:
 //
-//   k_group_hist    : nblocks = ceil(slots/4096) blocks x 256 threads.
-//     Block b histograms its 4096 slots into counts[b*256+e] (slot order
+//   k_group_hist    : nblocks = ceil(slots/kChunk) blocks x 256 threads.
+//     Block b histograms its kChunk slots into counts[b*256+e] (slot order
 //     is irrelevant for counts). An rc or id-range error sets
 //     hdr_dev[STATUS] with atomicExch: sticky, every writer stores the
 //     same value, so block order cannot change the outcome.
 //   k_group_scan    : ONE block x 256 threads. Thread e totals
 //     counts[*][e]; thread 0 runs the oracle's exclusive prefix, group
 //     split and tile prefix verbatim, writing grp_* and
-//     hdr_dev[NGROUPS/MAXCNT/TILES]. Returns at once when STATUS != OK.
-//   k_group_scatter : nblocks blocks; thread 0 of block b walks its 4096
+//     hdr_dev[NGROUPS/MAXCNT/TILES]; thread e then writes every block's
+//     base of its expert. Returns at once when STATUS != OK.
+//   k_group_scatter : nblocks blocks; thread 0 of block b walks its kChunk
 //     slots IN SLOT ORDER with cursor fill[e] starting at base[b*256+e],
-//     which is exactly the oracle's fill[e] when its j reaches b*4096
+//     which is exactly the oracle's fill[e] when its j reaches b*kChunk
 //     (block order = slot order, so base + in-block rank == global rank).
-//     Block 0 then runs the oracle's slot_dest loop verbatim.
+//     The blocks share the groups of the oracle's slot_dest loop: a group's
+//     destinations follow from the group alone.
+// One thread walks a chunk, so the chunk is short: 256 slots cost it about as
+// much as reading the 256 bases.
 //
 // Contract: hdr_dev is 4 device ints PRE-ZEROED by the caller
 // (SUPERROC_FP4_OK is 0, so zeroed reads OK). The kernels write STATUS only
 // on error and NGROUPS/MAXCNT/TILES in the scan, so a zeroed buffer on
 // the success path reads exactly what the oracle writes. n_expert <= 256
-// (the fixed stride), 0 < slots <= 32768 (8 blocks). A slot id outside
+// (the fixed stride), 0 < slots <= 32768 (128 blocks). A slot id outside
 // [0, n_expert) or a bad rc sets STATUS exactly as the oracle does, and
 // the host path later refuses the chunk.
+constexpr int kGroup32Chunk = 256;
+constexpr int kGroup32Blocks = 32768 / kGroup32Chunk;
 
 __global__ void superroc_fp4_k_group_hist(const int * __restrict__ ids,
                                       const int * __restrict__ rc_in,
@@ -1029,13 +1039,13 @@ __global__ void superroc_fp4_k_group_hist(const int * __restrict__ ids,
                                       int slots, int * __restrict__ counts,
                                       int * __restrict__ hdr_dev) {
     // Launched <<<nblocks, 256>>> always (see batch32k); 256 is the stride.
-    const int B = (int) blockIdx.x * 4096;
+    const int B = (int) blockIdx.x * kGroup32Chunk;
     const int tx = (int) threadIdx.x;
     __shared__ int hist[256];
     hist[tx] = 0;
     __syncthreads();
     // This block's tokens: slot j belongs to token j / kMaxExperts.
-    const int j1 = B + 4096 < slots ? B + 4096 : slots;
+    const int j1 = B + kGroup32Chunk < slots ? B + kGroup32Chunk : slots;
     const int t_lo = B / kMaxExperts;
     int t_hi = (j1 + kMaxExperts - 1) / kMaxExperts;
     if (t_hi > n) {
@@ -1080,7 +1090,6 @@ __global__ void superroc_fp4_k_group_scan(const int * __restrict__ counts,
     }
     __shared__ int tot[256];
     __shared__ int prefix[257];
-    __shared__ int run[256];
     __shared__ int bad;
     if (tx == 0) {
         bad = (hdr_dev[SUPERROC_FP4_LS1_HDR_STATUS] != SUPERROC_FP4_OK);
@@ -1105,18 +1114,6 @@ __global__ void superroc_fp4_k_group_scan(const int * __restrict__ counts,
             acc += tot[e];
         }
         prefix[n_expert] = acc;
-        // Per-(block, expert) base: expert_base + #{j' < b*4096 : ids[j']==e}.
-        // Blocks partition [0, slots) in order, so summing earlier blocks'
-        // histograms is exactly the oracle's fill[e] at j = b*4096.
-        for (int e = 0; e < n_expert; ++e) {
-            run[e] = 0;
-        }
-        for (int b = 0; b < nblocks; ++b) {
-            for (int e = 0; e < n_expert; ++e) {
-                bases[b * 256 + e] = prefix[e] + run[e];
-                run[e] += counts[b * 256 + e];
-            }
-        }
         // The oracle's group split and 16-aligned tile prefix, verbatim.
         int n_groups = 0;
         int max_cnt = 0;
@@ -1149,6 +1146,17 @@ __global__ void superroc_fp4_k_group_scan(const int * __restrict__ counts,
             hdr_dev[SUPERROC_FP4_LS1_HDR_TILES] = tile_acc;
         }
     }
+    __syncthreads();
+    // Per-(block, expert) base: expert_base + #{j' < b*kChunk : ids[j']==e}.
+    // Blocks partition [0, slots) in order, so summing earlier blocks'
+    // histograms is exactly the oracle's fill[e] at j = b*kChunk.
+    if (tx < n_expert) {
+        int next = prefix[tx];
+        for (int b = 0; b < nblocks; ++b) {
+            bases[b * 256 + tx] = next;
+            next += counts[b * 256 + tx];
+        }
+    }
 }
 
 __global__ void superroc_fp4_k_group_scatter(const int * __restrict__ ids,
@@ -1174,19 +1182,34 @@ __global__ void superroc_fp4_k_group_scatter(const int * __restrict__ ids,
     if (bad) {
         return;
     }
+    if (tx < n_expert) {
+        fill[tx] = bases[(int) blockIdx.x * 256 + tx];
+    }
+    __syncthreads();
+    // The oracle's slot -> destination loop: every d in [0, slots) belongs to
+    // exactly one group, and every group to one block.
+    const int n_groups = hdr_dev[SUPERROC_FP4_LS1_HDR_NGROUPS];
+    for (int gi = (int) blockIdx.x; gi < n_groups; gi += (int) gridDim.x) {
+        const int base = grp_zp[gi];
+        const int goff = grp_off[gi];
+        const int gcnt = grp_cnt[gi];
+        for (int c = tx; c < gcnt; c += (int) blockDim.x) {
+            const int d = goff + c;
+            if (d >= 0 && d < slots) {
+                slot_dest[d] = ((base + (c >> 4)) << 4) | (c & 15);
+            }
+        }
+    }
     if (tx == 0) {
         // The oracle's stable scatter, restricted to this block's slots:
-        // fill[e] starts at base[b][e] == oracle fill[e] at j = b*4096, and
+        // fill[e] starts at base[b][e] == oracle fill[e] at j = b*kChunk, and
         // j ascends, so p reproduces the oracle's rank exactly.
-        const int B = (int) blockIdx.x * 4096;
+        const int B = (int) blockIdx.x * kGroup32Chunk;
         // The oracle places only j < n*kMaxExperts (its i,s loops); trailing
         // slots are counted by the histogram but never scattered. Bound the
         // walk the same way (host-audited: n*kMaxExperts <= slots).
         const int jcov = n * kMaxExperts;
-        const int j1 = B + 4096 < jcov ? B + 4096 : jcov;
-        for (int e = 0; e < n_expert; ++e) {
-            fill[e] = bases[(int) blockIdx.x * 256 + e];
-        }
+        const int j1 = B + kGroup32Chunk < jcov ? B + kGroup32Chunk : jcov;
         for (int j = B; j < j1; ++j) {
             const int e = ids[j];
             // Validated by k_group_hist on the same buffers with no writer
@@ -1201,26 +1224,10 @@ __global__ void superroc_fp4_k_group_scatter(const int * __restrict__ ids,
             slot_w[p] = wts[j];
             token_slots[j] = p;
         }
-        // The oracle's slot -> destination loop, verbatim (block 0 only:
-        // every d in [0, slots) belongs to exactly one group).
-        if ((int) blockIdx.x == 0) {
-            const int n_groups = hdr_dev[SUPERROC_FP4_LS1_HDR_NGROUPS];
-            for (int gi = 0; gi < n_groups; ++gi) {
-                const int base = grp_zp[gi];
-                const int goff = grp_off[gi];
-                const int gcnt = grp_cnt[gi];
-                for (int c = 0; c < gcnt; ++c) {
-                    const int d = goff + c;
-                    if (d >= 0 && d < slots) {
-                        slot_dest[d] = ((base + (c >> 4)) << 4) | (c & 15);
-                    }
-                }
-            }
-        }
     }
 }
 
-// counts + bases for the 32k path: 8 blocks x 256 experts each, the most
+// counts + bases for the 32k path: 128 blocks x 256 experts each, the most
 // 32768 slots need. Separate from g_scratch (different layout, and the two
 // entries never share a call).
 static int * g32_scratch = nullptr;
@@ -1261,7 +1268,7 @@ int superroc_fp4_moe_group_batch32k(const int * ids, const float * wts, const in
                 max_groups, grp_capacity);
         return SUPERROC_FP4_ERR_ARG;
     }
-    const int need = 2 * 8 * 256;
+    const int need = 2 * kGroup32Blocks * 256;
     if (need > g32_scratch_words || g32_scratch == nullptr) {
         if (g32_scratch) { hipFree(g32_scratch); }
         g32_scratch = nullptr;
@@ -1271,15 +1278,15 @@ int superroc_fp4_moe_group_batch32k(const int * ids, const float * wts, const in
         }
         g32_scratch_words = need;
     }
-    const int nblocks = (slots + 4095) / 4096;
+    const int nblocks = (slots + kGroup32Chunk - 1) / kGroup32Chunk;
     int * counts = g32_scratch;
-    int * bases = g32_scratch + 8 * 256;
-    superroc_fp4_k_group_hist<<<nblocks, 256, 256 * sizeof(int)>>>(
+    int * bases = g32_scratch + kGroup32Blocks * 256;
+    superroc_fp4_k_group_hist<<<nblocks, 256>>>(
         ids, rc_in, n, kMaxExperts, n_expert, slots, counts, hdr_dev);
-    superroc_fp4_k_group_scan<<<1, 256, (256 + 257 + 1) * sizeof(int)>>>(
+    superroc_fp4_k_group_scan<<<1, 256>>>(
         counts, bases, nblocks, n_expert, group_cap, grp_capacity,
         grp_e, grp_off, grp_cnt, grp_zp, hdr_dev);
-    superroc_fp4_k_group_scatter<<<nblocks, 256, (1 + 256) * sizeof(int)>>>(
+    superroc_fp4_k_group_scatter<<<nblocks, 256>>>(
         ids, wts, n, kMaxExperts, n_expert, slots, bases,
         slot_tok, slot_w, token_slots,
         grp_off, grp_cnt, grp_zp, slot_dest, hdr_dev);

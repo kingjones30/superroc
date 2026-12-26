@@ -1,10 +1,11 @@
 // The 32k multi-block grouper is bit-identical to the
 // serial oracle. For slots in {4096, 8192, 8193, 16384, 24576, 32768} with
 // three seeded random routings each (ids in [0, 256), top-8 per token,
-// random weights), run the oracle (SUPERROC_FP4_MOE_GROUP_SERIAL=1 path) and
-// the new batch32k path, and memcmp every output: slot_tok, slot_w,
-// token_slots, slot_dest, grp_e, grp_off, grp_cnt, grp_zp and the 4 header
-// words.
+// random weights), and for these and the sizes around one block with 128
+// experts, routed at random or all to one expert, run the oracle
+// (SUPERROC_FP4_MOE_GROUP_SERIAL=1 path) and the new batch32k path, and memcmp
+// every output: slot_tok, slot_w, token_slots, slot_dest, grp_e, grp_off,
+// grp_cnt, grp_zp and the 4 header words.
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -45,8 +46,8 @@ std::uint32_t NextRandom(std::uint32_t* state) {
   return *state;
 }
 
-int RunSlots(int slots, std::uint32_t seed_in) {
-  const int kExperts = 256;
+int RunSlots(int slots, std::uint32_t seed_in, int kExperts = 256,
+             bool one_expert = false) {
   const int kUsed = 8;
   const int kCap = 256;
   // Floor: the oracle audits n*kMaxExperts <= slots and places only
@@ -58,7 +59,8 @@ int RunSlots(int slots, std::uint32_t seed_in) {
   std::vector<int> ids(slots);
   std::vector<float> wts(slots);
   for (int j = 0; j < slots; ++j) {
-    ids[j] = (int)(NextRandom(&seed) % (std::uint32_t)kExperts);
+    const auto id = NextRandom(&seed) % (std::uint32_t)kExperts;
+    ids[j] = one_expert ? kExperts / 3 : (int)id;
     wts[j] = (float)((int)(NextRandom(&seed) % 2001u) - 1000) / 1000.0f;
   }
 
@@ -257,10 +259,17 @@ int main() {
       seed = seed * 1664525u + 1013904223u;  // LCG: 18 distinct routings
     }
   }
+  for (const int slots : {8, 248, 256, 264, 504, 512, 520, 4096, 8192, 8200,
+                          16256, 16384, 32760, 32768}) {
+    for (const bool one_expert : {false, true}) {
+      if (RunSlots(slots, seed, 128, one_expert) != 0)
+        return 1;
+    }
+  }
   if (g_failures != 0) {
     std::printf("FAIL %d cases mismatched\n", g_failures);
     return 1;
   }
-  std::printf("PASS all 18 cases byte-identical\n");
+  std::printf("PASS all 46 cases byte-identical\n");
   return 0;
 }

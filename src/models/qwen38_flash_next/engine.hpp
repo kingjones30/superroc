@@ -6,12 +6,15 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "src/core/host_memory.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/session_mode.hpp"
 #include "src/core/speculative/spec_controller.hpp"
@@ -19,6 +22,7 @@
 #include "src/models/qwen/vision/encoder.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
 #include "src/models/qwen38_flash_next/config.hpp"
+#include "src/models/qwen38_flash_next/draft_switch.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/mtp_defaults.hpp"
 #include "src/models/qwen38_flash_next/mtp_policy.hpp"
@@ -130,6 +134,9 @@ public:
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
   }
+  /// Passes that ended in the two-stage output head so far; empty when this
+  /// model runs without that head.
+  [[nodiscard]] std::optional<std::uint64_t> SplitHeadPasses() const noexcept;
   [[nodiscard]] std::string ModelName() const;
   [[nodiscard]] const Config& config() const noexcept;
   [[nodiscard]] const tokenization::QwenTokenizer& tokenizer() const noexcept {
@@ -151,6 +158,8 @@ private:
   ModelOptions options_;
   std::shared_ptr<core::GgufReader> reader_;
   std::shared_ptr<core::GgufReader> mtp_reader_;
+  /// After reader_, whose descriptors it uses.
+  std::unique_ptr<core::GuestFilePages> file_pages_;
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
@@ -185,6 +194,10 @@ private:
   /// DecodeStep cycles (timed_router.hpp). Only set with the hybrid above;
   /// unset keeps the emitted-per-round trial policy byte-for-byte.
   bool dflash_timed_{false};
+  bool keep_file_cached_{false};  ///< SUPERROC_LOAD_CACHE
+  /// SUPERROC_FN_DFLASH_SWITCH=1: either drafter can propose any round, by
+  /// measured time per token (draft_switch.hpp).
+  bool dflash_switch_{false};
   unsigned prefix_price_{};
   unsigned q4_dfa70_{};
   unsigned price75_{};
@@ -262,8 +275,17 @@ public:
                                    std::uint32_t n_logits,
                                    std::span<float> logits,
                                    std::string* error_msg = nullptr);
+  /// Appends `token`. With `slack` (SamplerState::PartialLogitSlack of the
+  /// sampler that takes the next token) the step may end in the two-stage head.
   [[nodiscard]] bool Evaluate(std::int32_t token,
-                              std::string* error_msg = nullptr);
+                              std::string* error_msg = nullptr,
+                              std::optional<float> slack = {});
+  /// Draws the token after the last one, as `sampler.Sample(Logits())` does.
+  /// False when the session or the device has no logits.
+  [[nodiscard]] bool SampleNext(sampling::SamplerState& sampler,
+                                std::int32_t* token) {
+    return valid_ && SampleFrontier(sampler, token);
+  }
   struct DecodeResult {
     std::vector<std::int32_t> tokens;
     /// Target-model logprobs parallel to `tokens`, filled only when the
@@ -271,6 +293,18 @@ public:
     std::vector<sampling::CapturedTokenLogprobs> logprobs;
     bool stop{false};
   };
+  /// Evaluates `token`, which `sampler` has accepted, in one pass with the
+  /// text its grammar fixes after it. `result` holds the tokens confirmed
+  /// after `token`, at most `max_tokens`: each is what `sampler` draws from its
+  /// own row, as if it had been decoded alone. A different draw stays pending
+  /// in `sampler`. For sessions without a drafter; Evaluate, which takes
+  /// `slack`, when there is nothing to confirm.
+  [[nodiscard]] bool EvaluateThroughGrammar(std::int32_t token,
+                                            std::size_t max_tokens,
+                                            sampling::SamplerState& sampler,
+                                            DecodeResult* result,
+                                            std::string* error_msg = nullptr,
+                                            std::optional<float> slack = {});
   /// Greedy decoding verifies deterministic drafts. Sampled decoding draws
   /// compact MTP proposals and uses target/draft rejection with a residual
   /// correction. Prompt lookup appends copied tokens to the chain as
@@ -280,12 +314,17 @@ public:
   /// Benchmarks may continue past EOS by setting stop_at_eos to false.
   /// A greedy step prices its drafts as one of `occupancy` decoding requests,
   /// as DecodeBatch does for an unplanned cohort of that width.
+  /// `ends_request` says that `max_tokens` is all that is left of the
+  /// request. A drafted step that emits that many tokens then leaves the last
+  /// one out of the session, as a reply decoded one token at a time does, and
+  /// the next Sync finds the same stored prefix either way.
   [[nodiscard]] bool DecodeStep(std::size_t max_tokens,
                                 sampling::SamplerState& sampler,
                                 DecodeResult* result,
                                 std::string* error_msg = nullptr,
                                 bool stop_at_eos = true,
-                                std::uint32_t occupancy = 1);
+                                std::uint32_t occupancy = 1,
+                                bool ends_request = false);
   struct BatchOutcome {
     bool completed{false};
     std::string error{};
@@ -297,6 +336,8 @@ public:
     DecodeResult* result;
     bool stop_at_eos{true};
     BatchOutcome* outcome{nullptr};
+    /// See DecodeStep.
+    bool ends_request{false};
   };
   /// A false return may include completed peers. Inspect each outcome; only
   /// sessions whose persistent state was partly mutated become invalid.
@@ -347,6 +388,9 @@ public:
     std::uint64_t dflash_cycles{0};
     std::uint64_t dflash_drafted{0};
     std::uint64_t dflash_accepted{0};
+    /// Of drafted/accepted: text fixed by a schema or a tool grammar.
+    std::uint64_t grammar{0};
+    std::uint64_t grammar_accepted{0};
   };
   [[nodiscard]] const SpeculativeStats& Statistics() const noexcept {
     return stats_;
@@ -448,11 +492,14 @@ private:
                            std::string* error_msg);
   /// Trunk rows the draft block may still read: [hidden_base_, size).
   [[nodiscard]] std::uint32_t KeptHiddenRows() const noexcept;
+  /// `best`: a proposal also names the drafter's best token. A sampled one is
+  /// drawn from `candidates` and can do without.
   bool DraftCatchUp(std::int32_t next_token, bool propose,
                     std::string* error_msg,
                     MtpCandidateLogits* candidates = nullptr,
                     bool draft_subset = false, bool gate_only = false,
-                    bool kv_only = false, unsigned mode64 = 0);
+                    bool kv_only = false, unsigned mode64 = 0,
+                    bool best = true);
   bool DraftReplay(std::int32_t next_token, std::vector<std::int32_t>* replay,
                    std::int32_t* hidden_row, std::string* error_msg) const;
   static bool DraftCatchUpBatch(std::span<const AdvanceRequest> requests,
@@ -474,6 +521,12 @@ private:
   /// Appends copies within the prepared budget, stopping at EOG when enabled.
   bool AppendLookup(PendingDecode& pending, bool stop_at_eos,
                     std::size_t minimum = 1);
+  /// Ends the chain with the text the request's schema or tool grammar fixes
+  /// after the drafts, up to `cap` rows. A greedy draft the grammar refuses is
+  /// cut first; a sampled one stays, since its rejection shapes the next draw.
+  static void AppendGrammar(PendingDecode& pending,
+                            const sampling::SamplerState& sampler,
+                            std::size_t cap);
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
   /// Starts a request's copy policy over: flushes a previous request's trace,
@@ -497,8 +550,30 @@ private:
   std::vector<float, PinnedFloatAllocator> logits_;
   /// A greedy step's frontier row is still being copied into logits_.
   mutable bool logits_pending_{false};
+  /// The frontier came from a two-stage head pass: logits_ is stale and
+  /// frontier_row_ holds the tokens that pass kept. WaitLogits computes the
+  /// complete row (row `logits_partial_row_` of the pass) for its readers
+  /// while the session is still at `logits_partial_size_` committed tokens.
+  mutable bool logits_partial_{false};
+  /// The thread that ran the pass, and with it every other pass now.
+  std::thread::id logits_partial_thread_;
+  std::uint32_t logits_partial_row_{0};
+  std::size_t logits_partial_size_{0};
+  sampling::PartialLogitRow frontier_row_;
+  std::optional<float> evaluate_slack_;  ///< of the Evaluate now running
   /// Waits for that copy; false when the device reports an error.
   bool WaitLogits() const noexcept;
+  /// WaitLogits for a snapshot, which another thread may take while this
+  /// session rests. False as well when that thread finds a partial row:
+  /// completing it runs the full head on the executor's one stream and shared
+  /// rows, where a pass of another session may be under way. Logits() on the
+  /// thread that runs the passes completes the row before such a copy.
+  bool WaitLogitsForCopy(std::string* error_msg) const;
+  /// The next token from the frontier: from the kept tokens when they decide
+  /// it, else from the complete row. False when the device reports an error.
+  bool SampleFrontier(sampling::SamplerState& sampler, std::int32_t* token);
+  /// Leaves row `row` of the last pass as the frontier at `size` tokens.
+  void KeepSplitRow(std::uint32_t row, std::size_t size);
   /// The device argmax of that row: the next greedy anchor while the session
   /// is unchanged (same mutation epoch and token count), else -1.
   std::int32_t frontier_token_{-1};
@@ -566,6 +641,8 @@ private:
   /// append time, subtracted from MTP samples so keeping the bridge aligned
   /// during its trial is not charged to MTP.
   TimedRouter timed_router_;
+  /// Round-by-round drafter choice (SUPERROC_FN_DFLASH_SWITCH).
+  DraftSwitch draft_switch_;
   DraftWindow draft_window_{};
   Q4Price75 q4_price_{};
   bool timed_final_logged_{false};

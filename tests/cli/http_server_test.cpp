@@ -30,6 +30,7 @@
 
 #include "src/cli/serve/environment.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/recipe.hpp"
 #include "src/cli/serve/trace.hpp"
 
 namespace {
@@ -160,6 +161,10 @@ public:
   superroc::ReasoningOptions reasoning_defaults() const override {
     return reasoning;
   }
+  std::vector<std::string> reasoning_effort_levels() const override {
+    return effort_levels;
+  }
+  std::vector<std::string> effort_levels;
   InitialOutputState initial_output_state(
       const superroc::server::ChatRequest& request) const override {
     return initial_output_state_override.value_or(
@@ -1105,12 +1110,14 @@ void TestLlamaProps() {
   assert(params->find("n_predict")->as_double() == -1.0);
   assert(params->find("max_tokens")->as_double() == -1.0);
   assert(!bare.find("modalities")->find("vision")->as_bool(true));
+  assert(!bare.contains("chat_template_caps"));
 
   server.backend->served_path = "/models/model-00001-of-00002.gguf";
   server.backend->served_build = "0.2.0 (abc1234)";
   server.backend->sessions.resize(2);
   server.backend->image_support = true;
   server.backend->defaults.max_tokens = 512;
+  server.backend->effort_levels = {"low", "high", "max"};
   const auto full = props("/props");
   assert(full.member_str("model_path") == "model-00001-of-00002.gguf");
   assert(full.member_str("model_path").find('/') == std::string::npos);
@@ -1120,12 +1127,65 @@ void TestLlamaProps() {
              ->find("params")
              ->member_size("n_predict") == 512);
   assert(full.find("modalities")->find("vision")->as_bool());
+  const auto* levels =
+      full.find("chat_template_caps")->find("reasoning_effort_levels");
+  assert(levels->is_array() && levels->size() == 3);
+  assert(levels->items()[0].str() == "low");
+  assert(levels->items()[1].str() == "high");
+  assert(levels->items()[2].str() == "max");
 
   // ?model= is accepted and not required, as outside llama-server router mode.
   const auto named = props("/props?model=alias");
   assert(named.member_str("model") == "alias");
   assert(named.member_str("model_alias") == "test");
   assert(named.member_str("build_info") == "0.2.0 (abc1234)");
+
+  // The applied recipe's files report file names, never folders: the overlay
+  // one name per file of its ';'-separated value, in order, every other
+  // variable the one name of its single path.
+  superroc::cli::AppliedRecipe applied;
+  applied.active = true;
+  applied.file = "/models/family/superroc-recipe.json";
+  applied.files = {{"SUPERROC_TENSOR_OVERLAY", "/models/family/a.gguf"},
+                   {"SUPERROC_FN_DFLASH_MODEL", "/models/family/sub/d.gguf"}};
+  superroc::cli::SetAppliedRecipe(applied);
+  // Kept: a pointer into a reply lives as long as the reply.
+  auto reply = props("/props");
+  const auto* recipe = reply.find("recipe");
+  assert(recipe != nullptr && recipe->contains("file"));
+  assert(recipe->member_str("file") == "superroc-recipe.json");
+  const auto* files = recipe->find("files");
+  assert(files != nullptr);
+  assert(files->member_str("SUPERROC_TENSOR_OVERLAY") == "a.gguf");
+  assert(files->member_str("SUPERROC_FN_DFLASH_MODEL") == "d.gguf");
+
+  applied.files = {{"SUPERROC_TENSOR_OVERLAY",
+                    "/models/family/a.gguf;/models/family/b.gguf"}};
+  superroc::cli::SetAppliedRecipe(applied);
+  reply = props("/props");
+  files = reply.find("recipe")->find("files");
+  assert(files->member_str("SUPERROC_TENSOR_OVERLAY") == "a.gguf;b.gguf");
+
+  // An empty piece adds no name, as it adds no file.
+  applied.files = {{"SUPERROC_TENSOR_OVERLAY",
+                    "/models/family/a.gguf;;/models/family/b.gguf;"}};
+  superroc::cli::SetAppliedRecipe(applied);
+  reply = props("/props");
+  files = reply.find("recipe")->find("files");
+  assert(files->member_str("SUPERROC_TENSOR_OVERLAY") == "a.gguf;b.gguf");
+
+  // Another variable keeps its whole value, ';' included: it is one path.
+  applied.files = {{"SUPERROC_INT4_WEIGHTS", "/models/family/x;y.gguf"}};
+  superroc::cli::SetAppliedRecipe(applied);
+  reply = props("/props");
+  files = reply.find("recipe")->find("files");
+  assert(files->member_str("SUPERROC_INT4_WEIGHTS") == "x;y.gguf");
+
+  // Left unset again: /props reports an empty recipe for the next server.
+  superroc::cli::SetAppliedRecipe(superroc::cli::AppliedRecipe{});
+  reply = props("/props");
+  const auto* cleared = reply.find("recipe");
+  assert(cleared != nullptr && cleared->is_object() && cleared->size() == 0);
 }
 
 void TestKfdCwsrParser() {
@@ -1993,6 +2053,40 @@ void TestCompatibilityRequests() {
            grouped[3].tool_call_id == "call_1" && grouped[3].content == "OK");
   }
 
+  // A developer item keeps its place when the next request repeats the history
+  // and adds what the model did after it, with and without reasoning items.
+  const auto messages_for = [&](std::string_view items) {
+    const auto reply = response_body(server.Post(
+        "/v1/responses", R"({"input":[)" + std::string(items) + "]}"));
+    assert(reply.member_str("status") == "completed");
+    return server.backend->LastCall().chat.messages;
+  };
+  const std::string served =
+      R"({"role":"user","content":"Check state."},
+         {"type":"message","role":"assistant","content":[
+           {"type":"output_text","text":"Checked.","annotations":[]}]},
+         {"role":"developer","content":"Go on."})";
+  const std::string call =
+      R"(,{"type":"function_call","call_id":"call_1","name":"lookup",
+          "arguments":"{}"},
+         {"type":"function_call_output","call_id":"call_1","output":"OK"})";
+  const std::string reasoning =
+      R"(,{"type":"reasoning","summary":[
+          {"type":"summary_text","text":"I will look."}]})";
+  const auto served_messages = messages_for(served);
+  assert(served_messages.size() == 3);
+  for (const auto& after : {call, reasoning + call}) {
+    const auto repeated = messages_for(served + after);
+    assert(repeated.size() == 5);
+    for (std::size_t i = 0; i < served_messages.size(); ++i)
+      assert(repeated[i].role == served_messages[i].role &&
+             repeated[i].content == served_messages[i].content &&
+             repeated[i].tool_calls.empty());
+    assert(repeated[3].role == superroc::tokenization::ChatRole::kAssistant &&
+           repeated[3].tool_calls.size() == 1 &&
+           repeated[4].role == superroc::tokenization::ChatRole::kTool);
+  }
+
   // The Responses API carries request-only fields with no native effect here
   // (hosted tool types, include, reasoning.summary, text.verbosity). Accept
   // them and keep every executable function tool, flattening the client-side
@@ -2241,9 +2335,9 @@ void TestCompatibilityRequests() {
         R"({"messages":[{"role":"user","content":"hi"}],
             "output_config":{"format":{"type":"json_schema"}}})",
         R"({"messages":[{"role":"user","content":"hi"}],
-            "reasoning_effort":"high"})",
+            "reasoning_effort":"highest"})",
         R"({"messages":[{"role":"user","content":"hi"}],
-            "chat_template_kwargs":{"enable_thinking":true}})"})
+            "chat_template_kwargs":{"enable_thinking":"yes"}})"})
     ExpectStatus(server.Post("/v1/messages", invalid), 400);
 
   // The reasoning fields Claude Code sends on every request. Adaptive keeps
@@ -2269,13 +2363,12 @@ void TestCompatibilityRequests() {
       "/v1/messages", R"({"messages":[{"role":"user","content":"hi"}],
           "thinking":{"type":"enabled","display":"updates"}})"));
   assert(updates.find("content")->items()[0].member_str("thinking") == "plan");
-  // Effort never enables thinking.
+  // Effort never enables thinking, and thinking that is off has no level.
   response_body(server.Post("/v1/messages",
                             R"({"messages":[{"role":"user","content":"hi"}],
           "thinking":{"type":"disabled"},"output_config":{"effort":"low"}})"));
   assert(server.backend->LastCall().chat.reasoning.enabled == false);
-  assert(server.backend->LastCall().chat.reasoning.effort ==
-         superroc::ReasoningEffort::kLow);
+  assert(!server.backend->LastCall().chat.reasoning.effort.has_value());
 
   // Messages tools map onto the Chat tool path: declarations, tool_choice,
   // tool_use output and replayed tool_use/tool_result history.
@@ -2390,6 +2483,67 @@ void TestCompatibilityRequests() {
        })
     ExpectStatus(server.Post("/v1/messages", invalid), 400);
   assert(server.backend->calls == calls_before);
+  // Results of parallel calls come back in the order they finished. They reach
+  // the model in the order of the calls, whichever API sent them; a run that
+  // holds a result for another call stays as it was sent.
+  server.backend->SetOutput("done");
+  const auto results = [&](std::string_view path, const std::string& body) {
+    response_body(server.Post(path, body));
+    std::string order;
+    for (const auto& message : server.backend->LastCall().chat.messages)
+      if (message.role == superroc::tokenization::ChatRole::kTool)
+        order += message.tool_call_id + "=" + message.content + " ";
+    return order;
+  };
+  for (const auto& [first, second, expected] :
+       {std::array<std::string, 3>{"b", "a", "a=ra b=rb "},
+        std::array<std::string, 3>{"a", "b", "a=ra b=rb "},
+        std::array<std::string, 3>{"x", "a", "x=rx a=ra "}}) {
+    const auto chat_call = [](const std::string& id) {
+      return R"({"id":")" + id +
+             R"(","type":"function","function":{"name":"f","arguments":"{}"}})";
+    };
+    const auto chat_result = [](const std::string& id) {
+      return R"(,{"role":"tool","tool_call_id":")" + id + R"(","content":"r)" +
+             id + R"("})";
+    };
+    assert(
+        results("/v1/chat/completions",
+                R"({"model":"test","messages":[{"role":"user","content":"go"},
+                       {"role":"assistant","content":null,"tool_calls":[)" +
+                    chat_call("a") + "," + chat_call("b") + "]}" +
+                    chat_result(first) + chat_result(second) + "]}") ==
+        expected);
+    const auto messages_call = [](const std::string& id) {
+      return R"({"type":"tool_use","id":")" + id +
+             R"(","name":"f","input":{}})";
+    };
+    const auto messages_result = [](const std::string& id) {
+      return R"({"type":"tool_result","tool_use_id":")" + id +
+             R"(","content":"r)" + id + R"("})";
+    };
+    assert(results("/v1/messages",
+                   R"({"max_tokens":8,"messages":[
+                       {"role":"user","content":"go"},
+                       {"role":"assistant","content":[)" +
+                       messages_call("a") + "," + messages_call("b") +
+                       R"(]},{"role":"user","content":[)" +
+                       messages_result(first) + "," + messages_result(second) +
+                       "]}]}") == expected);
+    const auto item_call = [](const std::string& id) {
+      return R"(,{"type":"function_call","call_id":")" + id +
+             R"(","name":"f","arguments":"{}"})";
+    };
+    const auto item_result = [](const std::string& id) {
+      return R"(,{"type":"function_call_output","call_id":")" + id +
+             R"(","output":"r)" + id + R"("})";
+    };
+    assert(results("/v1/responses",
+                   R"({"input":[{"role":"user","content":"go"})" +
+                       item_call("a") + item_call("b") + item_result(first) +
+                       item_result(second) + "]}") == expected);
+  }
+
   // Image blocks in a user turn and in a tool result reach the backend as
   // images at their place in the text, from a base64 source.
   server.backend->SetOutput("seen");
@@ -2592,6 +2746,28 @@ void TestCompatibilityRequests() {
   server.backend->SetOutput("ok");
 }
 
+void TestTeamPromptCount() {
+  RunningServer server;
+  server.backend->chat_token_count = 1234;
+  // The team mode of the model reads the tool it hands tasks over with too.
+  const auto counted =
+      server.Post("/v1/messages/count_tokens", R"({"model":"test:team",
+      "messages":[{"role":"user","content":"hi"}],
+      "tools":[{"name":"look","input_schema":{"type":"object"}}]})");
+  ExpectStatus(counted, 200);
+  assert(counted.find(R"({"input_tokens":1234})") != std::string::npos);
+  assert(server.backend->counted_tools == 2 && server.backend->calls == 0);
+  ExpectStatus(server.Post("/v1/messages/count_tokens",
+                           R"({"model":"other:team","messages":[
+                             {"role":"user","content":"hi"}]})"),
+               404);
+  ExpectStatus(server.Post("/v1/messages/count_tokens",
+                           R"({"model":"test:team",
+      "messages":[{"role":"user","content":"hi"}],
+      "tools":[{"name":"delegate","input_schema":{"type":"object"}}]})"),
+               400);
+}
+
 void TestModelInputModalities() {
   RunningServer server;
   // Keep the same model ID: capability follows the loaded backend, not its
@@ -2604,7 +2780,9 @@ void TestModelInputModalities() {
         superroc::json::parse(response.substr(response.find("\r\n\r\n") + 4));
     assert(listing.member_str("object") == "list");
     const auto& models = listing.find("data")->items();
-    assert(models.size() == 1);
+    // The model itself comes first, then its team mode.
+    assert(models.size() == 2);
+    assert(models[1].member_str("id") == "test:team");
     const auto& model = models[0];
     assert(model.member_str("id") == "test");
     assert(model.member_str("owned_by") == "superroc");
@@ -2626,6 +2804,21 @@ void TestRawCompletionStreaming() {
   const auto listing = parse(models.substr(models.find("\r\n\r\n") + 4));
   assert(listing.find("data")->items()[0].member_size("context_length") ==
          65536);
+
+  // One model by id: the same entry the list holds, or 404.
+  const auto first_id = listing.find("data")->items()[0].member_str("id");
+  const auto one =
+      server.Send("GET /v1/models/" + first_id + " HTTP/1.1\r\n\r\n");
+  ExpectStatus(one, 200);
+  const auto entry = parse(one.substr(one.find("\r\n\r\n") + 4));
+  assert(entry.member_str("id") == first_id &&
+         entry.member_size("context_length") == 65536);
+  const auto none =
+      server.Send("GET /v1/models/no-such-model HTTP/1.1\r\n\r\n");
+  ExpectStatus(none, 404);
+  assert(parse(none.substr(none.find("\r\n\r\n") + 4))
+             .find("error")
+             ->member_str("code") == "model_not_found");
 
   const auto response = server.Post(
       "/v1/completions",
@@ -3820,6 +4013,34 @@ void TestEarlyErrorReplySurvivesUnreadRequestBytes() {
            "a refused body still reports the 413 to its writer");
   }
   {
+    // The same on a slow link: the body takes longer than the server waits
+    // for a client that has stopped.
+    RunningServer server({.max_request_body_bytes = 1024});
+    const int fd = server.Connect();
+    constexpr std::size_t kPieces = 12, kPiece = 65536;
+    const std::string head = "POST /echo HTTP/1.1\r\nContent-Length: " +
+                             std::to_string(kPieces * kPiece) + "\r\n\r\n";
+    Expect(::send(fd, head.data(), head.size(), MSG_NOSIGNAL) ==
+               static_cast<ssize_t>(head.size()),
+           "the slow writer sends its head");
+    const std::string piece(kPiece, 'x');
+    bool write_failed = false;
+    for (std::size_t at = 0; at < kPieces && !write_failed; ++at) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      write_failed = ::send(fd, piece.data(), piece.size(), MSG_NOSIGNAL) !=
+                     static_cast<ssize_t>(piece.size());
+    }
+    (void)::shutdown(fd, SHUT_WR);
+    char buffer[4096];
+    const auto count = ::recv(fd, buffer, sizeof(buffer), 0);
+    ::close(fd);
+    Expect(!write_failed, "a slow writer whose body was refused is not reset");
+    Expect(
+        count > 0 && std::string_view(buffer, static_cast<std::size_t>(count))
+                         .starts_with("HTTP/1.1 413 "),
+        "a slow writer reads the 413");
+  }
+  {
     // The connection-limit answer is written before the request line is
     // read, on a socket the server then closes.
     RunningServer server({.max_connections = 1});
@@ -3853,9 +4074,9 @@ void TestSubagentsRoute() {
   const std::string batch =
       R"({"model":"test","messages":[{"role":"system","content":"S"}],)"
       R"("tasks":[{"id":"a","prompt":"one"},{"id":"b","prompt":"two"}]})";
-  // Off by default: the route is absent and nothing is dispatched.
+  // Disabled via options: the route is absent and nothing is dispatched.
   {
-    RunningServer server;
+    RunningServer server({.subagents = {.enabled = false}});
     const std::string response = server.Post("/v1/subagents", batch);
     ExpectStatus(response, 404);
     Expect(server.backend->calls.load() == 0,
@@ -3900,65 +4121,6 @@ void TestSubagentsRoute() {
         std::to_string(batch.size()) + "\r\n\r\n" + batch);
     ExpectStatus(authorized, 200);
   }
-}
-
-int main() {
-  // The log assertions below match "[LEVEL] [component]" text written to a
-  // redirected stderr sink, so the real stderr's TTY state must not add ANSI
-  // tint around the level tag.
-  ::setenv("NO_COLOR", "1", 1);
-  TestRequestLogging();
-  TestContentTrace();
-  TestQuietTiersSuppressLifecycle();
-  TestLogLevelFilter();
-  TestLogLevelNames();
-  TestInvalidBindSettings();
-  TestListenAddresses();
-  TestLoadingResponder();
-  TestLoadingResponderStopSurvivesConnectionResets();
-  TestQueryParameters();
-  TestAuthorization();
-  TestApiKeyHeaderAndProbes();
-  TestCorsAndInternalErrors();
-  TestFramingAndMetrics();
-  TestExpectContinue();
-  TestFallbackBackendMetrics();
-  TestLlamaProps();
-  TestKfdCwsrParser();
-  TestCompletionsLogprobsValidation();
-  TestCompletionsLogprobsShape();
-  TestCompletionsLogprobsStreamingShape();
-  TestCompletionsLogprobsFollowSplitCharacters();
-  TestPropsEnvironmentAndSupport();
-  TestCompletionsSupportListIsAccepted();
-  TestLlamaSlotsAndMetrics();
-  TestCompatibilityRequests();
-  TestTextOnlyBackendRefusesImagesBeforeReading();
-  TestResponsesToolImages();
-  TestModelInputModalities();
-  TestRawCompletionStreaming();
-  TestGenerationFailureLogsCause();
-  TestStreamErrorEventHidesBackendDetail();
-  TestDeviceLoss();
-  TestDeviceLossWhileWriterBlocked();
-  TestRawCompletionPromptProgress();
-  TestEarlyErrorReplySurvivesUnreadRequestBytes();
-  TestRawCompletionCachePrompt();
-  TestCompatibilityStopSequences();
-  TestCompatibilityThinkingDefaults();
-  TestResponseSamplingDefaults();
-  TestCompatibilityUtf8();
-  TestPeerDisconnect();
-  TestHalfClosedBufferedReplyGetsCancelledError();
-  TestStreamingFraming();
-  TestDeferredSseChunkFraming();
-  TestSseHeartbeat();
-  TestSseHeartbeatShutdown();
-  TestDeferredStreamHeaders();
-  TestAdmittedStreamHeaders();
-  TestSignalShutdown();
-  TestSubagentsRoute();
-  std::cout << "HTTP transport checks passed.\n";
 }
 
 namespace {
@@ -4160,3 +4322,68 @@ void TestAuditBodyRate() {
 }
 
 }  // namespace
+
+int main() {
+  // The log assertions below match "[LEVEL] [component]" text written to a
+  // redirected stderr sink, so the real stderr's TTY state must not add ANSI
+  // tint around the level tag.
+  ::setenv("NO_COLOR", "1", 1);
+  TestRequestLogging();
+  TestContentTrace();
+  TestQuietTiersSuppressLifecycle();
+  TestLogLevelFilter();
+  TestLogLevelNames();
+  TestInvalidBindSettings();
+  TestListenAddresses();
+  TestLoadingResponder();
+  TestLoadingResponderStopSurvivesConnectionResets();
+  TestQueryParameters();
+  TestAuthorization();
+  TestApiKeyHeaderAndProbes();
+  TestCorsAndInternalErrors();
+  TestFramingAndMetrics();
+  TestExpectContinue();
+  TestFallbackBackendMetrics();
+  TestLlamaProps();
+  TestKfdCwsrParser();
+  TestCompletionsLogprobsValidation();
+  TestCompletionsLogprobsShape();
+  TestCompletionsLogprobsStreamingShape();
+  TestCompletionsLogprobsFollowSplitCharacters();
+  TestPropsEnvironmentAndSupport();
+  TestCompletionsSupportListIsAccepted();
+  TestLlamaSlotsAndMetrics();
+  TestCompatibilityRequests();
+  TestTextOnlyBackendRefusesImagesBeforeReading();
+  TestResponsesToolImages();
+  TestTeamPromptCount();
+  TestModelInputModalities();
+  TestRawCompletionStreaming();
+  TestGenerationFailureLogsCause();
+  TestStreamErrorEventHidesBackendDetail();
+  TestDeviceLoss();
+  TestDeviceLossWhileWriterBlocked();
+  TestRawCompletionPromptProgress();
+  TestEarlyErrorReplySurvivesUnreadRequestBytes();
+  TestRawCompletionCachePrompt();
+  TestCompatibilityStopSequences();
+  TestCompatibilityThinkingDefaults();
+  TestResponseSamplingDefaults();
+  TestCompatibilityUtf8();
+  TestPeerDisconnect();
+  TestHalfClosedBufferedReplyGetsCancelledError();
+  TestStreamingFraming();
+  TestDeferredSseChunkFraming();
+  TestSseHeartbeat();
+  TestSseHeartbeatShutdown();
+  TestDeferredStreamHeaders();
+  TestAdmittedStreamHeaders();
+  TestSignalShutdown();
+  TestSubagentsRoute();
+  TestAuditHeaderDeadline();
+  TestAuditLargeHeaders();
+  TestAuditHeaderCount();
+  TestAuditAuthConstantTime();
+  TestAuditBodyRate();
+  std::cout << "HTTP transport checks passed.\n";
+}

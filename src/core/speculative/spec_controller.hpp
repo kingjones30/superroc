@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <span>
 
+#include "src/core/speculative/round_cost.hpp"
+
 namespace superroc::speculative {
 
 inline constexpr std::size_t kSpecLinks = 7;
@@ -180,70 +182,78 @@ struct SpecCostPrior {
   float block;
 };
 
-// Measured costs start at the prior and move 1/8 of the way to each accepted
-// sample. A sample outside [0.5, 2] x the prior is a stall or a one-off (the
-// round after a prompt, a cache capture) and is dropped, so one slow first
-// round cannot price a width out of use. Unmeasured widths take the prior
-// scaled by the measured/prior ratio of the measured widths of the same
-// context bin.
+// Measured costs per number of rows and context depth, and per number of
+// drafted tokens (round_cost.hpp: the middle of the last rounds, the first one
+// left out, a retry for a width that was not used for a while). Before a width
+// is measured its price is the prior, scaled by what was measured next to it.
+// `frozen` keeps the prior.
 class SpecCostModel {
 public:
   SpecCostModel(SpecCostPrior prior, bool frozen) noexcept
-      : prior_(prior), frozen_(frozen) {}
+      : prior_(prior), frozen_(frozen) {
+    for (auto& bin : verify_prior_) {
+      for (std::size_t r = 1; r <= kSpecRows; ++r)
+        bin[r] = PriorVerify(r);
+    }
+    for (std::size_t n = 1; n <= kSpecLinks; ++n)
+      draft_prior_[n] = PriorDraft(n);
+  }
+
+  void BeginRound() noexcept { ++round_; }
 
   void ObserveVerify(std::size_t rows, std::uint32_t ctx, float ms) noexcept {
-    if (frozen_ || rows < 1u || rows > kSpecRows)
-      return;
-    Touch(verify_[SpecCtxBin(ctx)][rows - 1u], ms, PriorVerify(rows));
+    if (!frozen_)
+      verify_[SpecCtxBin(ctx)].Observe(rows, ms, round_);
   }
 
   void ObserveDraftSeq(std::size_t drafted, float ms) noexcept {
-    if (frozen_ || drafted < 1u || drafted > kSpecLinks)
-      return;
-    Touch(draft_[drafted - 1u], ms, PriorDraft(drafted));
+    if (!frozen_)
+      draft_.Observe(drafted, ms, round_);
   }
 
   void ObserveBlock(float ms) noexcept {
-    if (frozen_)
-      return;
-    Touch(block_cell_, ms, prior_.block);
+    if (!frozen_)
+      block_cell_.Observe(ms, round_);
+  }
+
+  /// Something was measured at this depth, so its prices are real ones.
+  [[nodiscard]] bool Measured(std::uint32_t ctx) const noexcept {
+    return verify_[SpecCtxBin(ctx)].AnyKnown();
   }
 
   float Verify(std::size_t rows, std::uint32_t ctx) const noexcept {
-    rows = rows < 1u ? 1u : rows > kSpecRows ? kSpecRows : rows;
     const std::size_t bin = SpecCtxBin(ctx);
-    const Cell& self = verify_[bin][rows - 1u];
-    if (self.count >= 3u)
-      return self.estimate;
-    double ratio = 0.0;
-    int n = 0;
-    for (std::size_t r = 1; r <= kSpecRows; ++r) {
-      const Cell& cell = verify_[bin][r - 1u];
-      if (cell.count >= 3u) {
-        ratio += static_cast<double>(cell.estimate) / PriorVerify(r);
-        ++n;
-      }
-    }
-    const double scale = n ? std::clamp(ratio / n, 0.5, 2.0) : 1.0;
-    return static_cast<float>(scale * PriorVerify(rows));
+    return static_cast<float>(verify_[bin].Price(
+        rows, verify_prior_[bin], round_,
+        NearestScale<kSpecRows, kSpecCtxBins>(verify_, verify_prior_, bin)));
   }
 
   float DraftSeq(std::size_t drafted) const noexcept {
-    if (drafted == 0u)
-      return 0.f;
-    if (drafted <= kSpecLinks && draft_[drafted - 1u].count >= 3u)
-      return draft_[drafted - 1u].estimate;
-    return static_cast<float>(PriorDraft(drafted));
+    return drafted == 0u ? 0.f
+                         : static_cast<float>(
+                               draft_.Price(drafted, draft_prior_, round_));
   }
 
+  /// What one more drafted token costs: the slope between the shortest and
+  /// the longest measured chain, so that the noise of neighbours cancels.
   float PerDraft() const noexcept {
-    if (draft_[0].count >= 3u && draft_[1].count >= 3u)
-      return std::max(0.f, DraftSeq(2) - DraftSeq(1));
-    return prior_.per_draft;
+    std::size_t first = 0;
+    std::size_t last = 0;
+    for (std::size_t n = 1; n <= kSpecLinks; ++n) {
+      if (draft_.Known(n)) {
+        first = first == 0 ? n : first;
+        last = n;
+      }
+    }
+    if (first == last)
+      return prior_.per_draft;
+    return std::max(0.f, (DraftSeq(last) - DraftSeq(first)) /
+                             static_cast<float>(last - first));
   }
 
   float Block() const noexcept {
-    return block_cell_.count >= 3u ? block_cell_.estimate : prior_.block;
+    return block_cell_.Known() ? static_cast<float>(block_cell_.Price())
+                               : prior_.block;
   }
 
   std::array<double, kSpecRows + 1> VerifyTable(
@@ -266,36 +276,14 @@ public:
   }
 
 private:
-  struct Cell {
-    float estimate = 0.f;
-    std::uint32_t count = 0;
-  };
-
-  static void Touch(Cell& cell, float ms, double prior) noexcept {
-    if (!std::isfinite(ms) || !(ms > 0.f))
-      return;
-    if (prior > 0.0) {
-      if (ms > 2.0 * prior || ms < 0.5 * prior)
-        return;
-      if (cell.count == 0u)
-        cell.estimate = static_cast<float>(prior);
-      cell.estimate += 0.125f * (ms - cell.estimate);
-    } else {
-      // No prior (a cost this family does not have): first sample, then 1/8.
-      if (cell.count >= 3u && ms > 2.f * cell.estimate)
-        return;
-      cell.estimate =
-          cell.count == 0u ? ms : cell.estimate + 0.125f * (ms - cell.estimate);
-    }
-    if (cell.count < 1000000u)
-      cell.count += 1u;
-  }
-
   SpecCostPrior prior_;
   bool frozen_ = false;
-  Cell verify_[kSpecCtxBins][kSpecRows]{};
-  Cell draft_[kSpecLinks]{};
-  Cell block_cell_{};
+  std::uint64_t round_ = 0;
+  std::array<std::array<double, kSpecRows + 1>, kSpecCtxBins> verify_prior_{};
+  std::array<double, kSpecLinks + 1> draft_prior_{};
+  std::array<RoundCosts<kSpecRows>, kSpecCtxBins> verify_{};
+  RoundCosts<kSpecLinks> draft_{};
+  RoundCost block_cell_{};
 };
 
 class SpecAcceptance {
@@ -524,7 +512,10 @@ public:
   /// One call per decode round. Every 16th round explores: the rate used for
   /// pricing is halved, so a slightly wider width is tried and measured
   /// (greedy only: frozen controllers never explore).
-  void BeginRound() noexcept { ++round_; }
+  void BeginRound() noexcept {
+    ++round_;
+    cost_.BeginRound();
+  }
   bool Exploring() const noexcept {
     return !frozen_ && round_ != 0u && round_ % 16u == 0u;
   }
@@ -594,11 +585,17 @@ public:
                     double draft_ms, double verify_ms,
                     std::uint32_t ctx) noexcept {
     acceptance_.Train(verified_p, accepted);
-    rate_.Observe(static_cast<double>(tokens), draft_ms + verify_ms);
-    cost_.ObserveVerify(rows, ctx, static_cast<float>(verify_ms));
-    if (drafted >= 1u && drafted <= kSpecLinks) {
-      cost_.ObserveDraftSeq(drafted, static_cast<float>(draft_ms));
+    // One round that took several times its price is a pause of the machine,
+    // not the pace of the reply.
+    double round_ms = draft_ms + verify_ms;
+    if (rows != 0u && cost_.Measured(ctx)) {
+      const double price = static_cast<double>(cost_.Verify(rows, ctx)) +
+                           static_cast<double>(cost_.DraftSeq(drafted));
+      round_ms = std::min(round_ms, 2.0 * price);
     }
+    rate_.Observe(static_cast<double>(tokens), round_ms);
+    cost_.ObserveVerify(rows, ctx, static_cast<float>(verify_ms));
+    cost_.ObserveDraftSeq(drafted, static_cast<float>(draft_ms));
   }
 
   void ObserveChain(std::span<const float> drafted) noexcept {

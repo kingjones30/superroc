@@ -328,7 +328,11 @@ void PartB(const std::string& superroc_quant_hooks,
   Expect(NoPartial(out), "(b): no partial left");
   Expect(NoLock(out), "(b): no .gq-lock left");
   const std::string e = ReadFile(elog);
-  Expect(e.rfind("error:", 0) == 0, "(b): stderr is one `error:` line");
+  // FQ1 part 1 prints threads=N on stderr before any failure.
+  std::string e2 = e;
+  if (e2.rfind("threads=", 0) == 0)
+    e2 = e2.substr(e2.find('\n') + 1);
+  Expect(e2.rfind("error:", 0) == 0, "(b): stderr is one `error:` line");
   std::cout << "Part (b) mid-encode worker failure PASS\n";
 }
 

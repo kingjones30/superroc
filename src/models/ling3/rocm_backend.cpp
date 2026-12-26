@@ -37,9 +37,12 @@
 #include "src/models/ling3/kernels/ling3_mla_w2.hpp"
 // The fused WMMA flash prefill attention, LING3_MLA_FW=1.
 #include "src/models/ling3/kernels/ling3_mla_fw.hpp"
+#include "src/models/ling3/snapshot_size.hpp"
+// The half-precision matrix route of the prompt pass, SUPERROC_LING3_PF16=1.
+#include "src/models/ling3/kernels/ling3_mla_wide.hpp"
+#include "src/models/ling3/kernels/ling3_prefill16.hpp"
 #include "src/models/ling3/vision_prompt.hpp"
-// PrefillChunkMax(): the bound both the runner's chunking and the batch
-// scratch (BatchChunkCap) take from SUPERROC_LING3_CHUNK_MAX.
+// PrefillBatchChunk(): the runner's pass, which sizes the batch scratch.
 #include "src/models/ling3/engine.hpp"
 #endif  // LING3_WITH_ROCM
 
@@ -953,21 +956,10 @@ State* NewState(std::uint32_t max_ctx) {
 // ---------------------------------------------------------------------------
 namespace {
 
-/// Same knob the runner uses (engine.cpp's PrefillBatchChunk, including its
-/// SUPERROC_LING3_CHUNK_MAX bound), so the buffers and the chunking stay
-/// consistent. Every buffer below is sized from this cap.
+/// The runner's pass (engine.cpp's PrefillBatchChunk): every buffer below is
+/// sized from it.
 int BatchChunkCap() {
-  static const int cap = [] {
-    const char* e = std::getenv("LING3_PREFILL_CHUNK");
-    long v = e != nullptr ? std::strtol(e, nullptr, 10) : 512;
-    if (v < 1)
-      v = 1;
-    if (v > static_cast<long>(PrefillChunkMax())) {
-      v = static_cast<long>(PrefillChunkMax());
-    }
-    return static_cast<int>(v);
-  }();
-  return cap;
+  return static_cast<int>(PrefillBatchChunk());
 }
 
 bool BatchAllLogits() {
@@ -978,19 +970,12 @@ bool BatchAllLogits() {
   return on;
 }
 
-/// SUPERROC_LING3_HEAD_LAST=1 (default off): a prompt pass computes the LM
-/// head only where its logits are used. The caller marks an interior chunk
-/// of a prompt with an EMPTY out_logits span (Session::EvaluateBatch's
-/// last_chunk = false) and the head is skipped for it -- the chunk's
-/// last-position logits were overwritten by the next chunk's before anyone
-/// read them, at 21 ms per 512-token chunk (the 64-token tile kernel
-/// running one row over the 330 MB Q6_K head at 16 GB/s). The m = 1 head
-/// call that remains (the frontier chunk's last row) goes through the
-/// decode path's GEMV instead (Step's call: ling3_gemv, for the Q6_K head
-/// lvl_gemv_q6k_cta64_q8, 1.8 ms for the same tensor), whose Q8_1
-/// activation can move the last bits of the first generated token's logits.
-/// The all-position and per-row paths (LING3_BATCH_ALL_LOGITS, the
-/// speculative verify) are untouched.
+/// SUPERROC_LING3_HEAD_LAST=1 (default off): the output head of a prompt's
+/// last row runs on the decode path's kernel (Step's call: ling3_gemv, 1.8 ms
+/// for the Q6_K head) instead of the 64-token tile kernel (21 ms for one row).
+/// Its Q8_1 activation can move the last bits of the first generated token's
+/// logits, so this part keeps its switch. Inner passes of a prompt run no head
+/// at all, with or without it (an empty out_logits span).
 bool HeadLastOn() {
   static const bool on = [] {
     const char* e = std::getenv("SUPERROC_LING3_HEAD_LAST");
@@ -998,6 +983,27 @@ bool HeadLastOn() {
   }();
   return on;
 }
+
+/// SUPERROC_LING3_PF16=1 (default off): longer prompt passes run on F16 rows
+/// and the matrix cores throughout (PromptLayersF16) instead of the int8 route:
+/// an expert's 4-bit weights are read once for up to 128 of its rows, the
+/// recurrence takes 16 tokens at a time and the attention works on expanded
+/// keys and values. Returns the fewest rows of such a pass, 0 when off; a value
+/// of 32 or more sets that number. The attention expands the whole prefix once
+/// per pass, which pays from about 170 rows.
+int Pf16MinRows() {
+  static const int rows = [] {
+    const char* e = std::getenv("SUPERROC_LING3_PF16");
+    const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
+    return v <= 0 ? 0 : v < 32 ? 256 : static_cast<int>(std::min(v, 8192L));
+  }();
+  return rows;
+}
+/// The int8 route's scratch is sized for this many rows, or for the F16
+/// route's fewest, when that route takes the larger passes.
+constexpr int kPf16LegacyRows = 512;
+/// Positions the attention expands at a time.
+constexpr std::uint32_t kMlaWideWindow = 8192;
 
 /// SUPERROC_LING3_BETA_GEMV=1 (default off): the F32 projections with few
 /// output rows (Ling-3.2-air's ssm_beta.weight, [2560 x 32] F32 in the 35
@@ -1484,6 +1490,12 @@ struct BatchProfiler {
 
 struct BatchBufs {
   int cap{0};
+  // Rows the int8 expert scratch below holds: cap, or fewer when pf16 serves
+  // the larger passes.
+  int cap_int8{0};
+  ::ling3::Prefill16* pf16{nullptr};
+  // Expanded keys and values for the attention of long passes.
+  ::ling3::MlaWide* wide{nullptr};
   // [H * cap]
   float *x{nullptr}, *normed{nullptr}, *attn{nullptr}, *ffn_in{nullptr},
       *t{nullptr}, *y{nullptr}, *fsh{nullptr};
@@ -1560,6 +1572,45 @@ constexpr int kSpeculativeRows = 8;
 
 void FreeBatchBufs(BatchBufs* b) noexcept;
 
+/// Why the F16 prompt route cannot run this file; null when it can.
+const char* Pf16Refusal() {
+  if (g.hidden % 256 != 0 || g.expert_ff % 64 != 0 || g.ffn_len % 64 != 0)
+    return "layer widths";
+  if (g.n_used != static_cast<int>(kMaxExperts) ||
+      !::ling3::prefill16_groups(g.n_expert, g.n_used, std::max(g.n_groups, 1),
+                                 g.n_groups > 1 ? g.n_group_used : 1)) {
+    return "expert groups";
+  }
+  if (g_dev.stream_experts)
+    return "experts staged per token";
+  for (const Device::ResidentExperts& e : g_dev.experts) {
+    if (!::ling3::prefill16_type(e.type) ||
+        !::ling3::prefill16_type(e.down_type)) {
+      return "expert tensor type";
+    }
+  }
+  for (std::size_t i = 0; i < g_dev.layers.size(); ++i) {
+    const Layer& l = g_dev.layers[i];
+    const auto ok = [](const Layer::W& t) {
+      return ::ling3::prefill16_type(t.type);
+    };
+    const auto narrow = [&](const Layer::W& t) {
+      return ok(t) || t.type == LING3_F32;
+    };
+    if (!ok(l.ffn_gate) || !ok(l.ffn_up) || !ok(l.ffn_down) ||
+        l.ffn_gate.type != l.ffn_up.type) {
+      return "gated layer tensor type";
+    }
+    if (g.is_mla[i]
+            ? !(ok(l.mq) && ok(l.m_kv_a_mqa) && ok(l.m_wo) && narrow(l.m_gate))
+            : !(ok(l.wq) && ok(l.wk) && ok(l.wv) && ok(l.wf) && ok(l.wg) &&
+                ok(l.wo) && narrow(l.wbeta))) {
+      return "attention tensor type";
+    }
+  }
+  return nullptr;
+}
+
 BatchBufs* NewBatchBufs(std::uint32_t max_ctx) {
   const ::ling3::KdaShape ks = MakeKdaShape();
   const ::ling3::MlaShape ms = MakeMlaShape();
@@ -1575,8 +1626,43 @@ BatchBufs* NewBatchBufs(std::uint32_t max_ctx) {
   const std::size_t NFF = static_cast<std::size_t>(
       g.expert_ff > g.ffn_len ? g.expert_ff : g.ffn_len);
   const std::size_t CAP = static_cast<std::size_t>(cap);
-  const std::size_t SLOTS = CAP * kMaxExperts;
   const std::size_t E = static_cast<std::size_t>(g.n_expert);
+  const char* refusal = Pf16MinRows() == 0    ? "off"
+                        : cap < Pf16MinRows() ? "pass limit below its rows"
+                                              : Pf16Refusal();
+  if (refusal != nullptr && Pf16MinRows() > 0) {
+    std::fprintf(stderr, "SUPERROC_LING3_PF16 0 (not for this file: %s)\n",
+                 refusal);
+  }
+  if (refusal == nullptr) {
+    const int inner = std::max(g.inner, ms.o_dim());
+    // No longer than the context, in the blocks the attention expands.
+    const int window = static_cast<int>(
+        std::min(kMlaWideWindow, (max_ctx + 127U) / 128U * 128U));
+    b->pf16 = ::ling3::prefill16_new(cap, g.n_used, g.n_expert, g.hidden, inner,
+                                     g.expert_ff, g.ffn_len);
+    b->wide = ::ling3::mla_wide_new(cap, window, ms);
+    if (b->pf16 == nullptr || b->wide == nullptr) {
+      ::ling3::prefill16_free(b->pf16);
+      ::ling3::mla_wide_free(b->wide);
+      b->pf16 = nullptr;
+      b->wide = nullptr;
+    }
+    std::fprintf(
+        stderr, "SUPERROC_LING3_PF16 %d (F16 prompt route, %.0f + %.0f MB)\n",
+        b->pf16 != nullptr ? 1 : 0,
+        static_cast<double>(::ling3::prefill16_bytes(cap, g.n_used, g.n_expert,
+                                                     g.hidden, inner,
+                                                     g.expert_ff, g.ffn_len)) /
+            1e6,
+        static_cast<double>(::ling3::mla_wide_bytes(cap, window, ms)) / 1e6);
+  }
+  b->cap_int8 = b->pf16 != nullptr
+                    ? std::min(cap, std::max(kPf16LegacyRows, Pf16MinRows()))
+                    : cap;
+  const std::size_t CAP8 = static_cast<std::size_t>(b->cap_int8);
+  const std::size_t IDS = CAP * kMaxExperts;
+  const std::size_t SLOTS = CAP8 * kMaxExperts;
   // Worst-case group-local 16-token tiles the W8A8 path can address:
   // every group pads to less than one tile beyond its slots, and there are
   // at most E + SLOTS/kMoeGroupCap groups (kMoeGroupCap splits).
@@ -1634,9 +1720,9 @@ BatchBufs* NewBatchBufs(std::uint32_t max_ctx) {
       af(&b->eu, SLOTS * static_cast<std::size_t>(g.expert_ff)) &&
       af(&b->eh, SLOTS * static_cast<std::size_t>(g.expert_ff)) &&
       af(&b->y2, SLOTS * H) && ai(&b->token_slots, SLOTS) &&
-      af(&b->sg, NFF * CAP) && af(&b->su, NFF * CAP) && af(&b->sh, NFF * CAP) &&
-      ai(&b->slot_tok, SLOTS) && ai(&b->ident, SLOTS) &&
-      af(&b->slot_w, SLOTS) &&
+      af(&b->sg, NFF * CAP8) && af(&b->su, NFF * CAP8) &&
+      af(&b->sh, NFF * CAP8) && ai(&b->slot_tok, SLOTS) &&
+      ai(&b->ident, SLOTS) && af(&b->slot_w, SLOTS) &&
       // +split sub-groups for fat experts, with headroom.
       ((b->grp_e_cap = E + SLOTS / 8 + 2), ai(&b->grp_e, b->grp_e_cap) &&
                                                ai(&b->grp_off, b->grp_e_cap) &&
@@ -1653,9 +1739,9 @@ BatchBufs* NewBatchBufs(std::uint32_t max_ctx) {
       ab(&b->q8_odim, ((CAP + 15) / 16) * ((OD > I ? OD : I) / 32) *
                           LING3_WMMA_ACT_TILE_BYTES) &&
       ab(&b->q8_ffn,
-         ((CAP + 15) / 16) * (NFF / 32) * LING3_WMMA_ACT_TILE_BYTES) &&
-      ai(&b->tok, CAP) && ai(&b->pos, CAP) && ai(&b->ids, SLOTS) &&
-      ai(&b->rc, CAP) && af(&b->wts, SLOTS) &&
+         ((CAP8 + 15) / 16) * (NFF / 32) * LING3_WMMA_ACT_TILE_BYTES) &&
+      ai(&b->tok, CAP) && ai(&b->pos, CAP) && ai(&b->ids, IDS) &&
+      ai(&b->rc, CAP) && af(&b->wts, IDS) &&
       af(&b->logits_spec, static_cast<std::size_t>(kSpeculativeRows) *
                               static_cast<std::size_t>(g.vocab)) &&
       // The WMMA prefill attention's staging buffers.
@@ -1709,6 +1795,8 @@ BatchBufs* NewBatchBufs(std::uint32_t max_ctx) {
 void FreeBatchBufs(BatchBufs* b) noexcept {
   if (b == nullptr)
     return;
+  ::ling3::prefill16_free(b->pf16);
+  ::ling3::mla_wide_free(b->wide);
   for (void* p : b->allocs) {
     if (p != nullptr)
       (void)hipFree(p);
@@ -1782,19 +1870,6 @@ void ResetState(State* state) noexcept {
 
 namespace {
 
-// Snapshot image header. Every count is checked against the restoring state,
-// so an image from another model, context or layout is refused.
-struct SnapshotHeader {
-  std::uint32_t magic;
-  std::uint32_t version;
-  std::int32_t pos;
-  std::uint32_t max_ctx;
-  std::uint64_t step_n;
-  std::uint64_t conv_elems;
-  std::uint64_t ssm_elems;
-  std::uint64_t mla_layers;
-  std::uint64_t kva;
-};
 constexpr std::uint32_t kSnapshotMagic = 0x4c335353u;  // "L3SS"
 constexpr std::uint32_t kSnapshotVersion = 1;
 
@@ -1826,12 +1901,13 @@ std::size_t SnapshotBytesAt(std::uint32_t position) noexcept {
     if (g.mla_ord[i] >= 0)
       ++mla_count;
   }
-  const std::size_t layers = g_dev.layers.size();
-  return sizeof(SnapshotHeader) +
-         (layers * (static_cast<std::size_t>(ks.embd_r()) +
-                    static_cast<std::size_t>(ks.embd_s())) +
-          mla_count * static_cast<std::size_t>(position) * SnapshotKva()) *
-             sizeof(float);
+  return StateSnapshotBytesAt(
+      {.layers = g_dev.layers.size(),
+       .mla_layers = mla_count,
+       .fixed_floats = static_cast<std::size_t>(ks.embd_r()) +
+                       static_cast<std::size_t>(ks.embd_s()),
+       .row_floats = SnapshotKva()},
+      position);
 }
 
 bool SaveSnapshot(const State* state, std::vector<std::uint8_t>& out,
@@ -2640,6 +2716,201 @@ bool Step(std::int32_t token, State* st, std::span<float> out_logits,
   return true;
 }
 
+namespace {
+
+/// All layers of a prompt pass on the F16 matrix kernels: B->x [n][hidden]
+/// goes in with the embeddings and comes out with the last residual. Every
+/// product reads F16 rows; the residual, the router's sums and both kinds of
+/// state stay F32. `sec` and `eend` bracket the profile's sections.
+template<typename Section, typename End>
+bool PromptLayersF16(BatchBufs* B, State* st, int pos0, int n,
+                     hipStream_t stream, const Section& sec, const End& eend,
+                     std::string* why) {
+  ::ling3::Prefill16* const s = B->pf16;
+  const ::ling3::KdaShape ks = MakeKdaShape();
+  const ::ling3::KdaScalars ksc;
+  const ::ling3::MlaShape ms = MakeMlaShape();
+  const ::ling3::MlaScalars msc;
+  const int H = g.hidden;
+  const int I = g.inner;
+  // The F32 projection buffers hold the F16 rows of this route.
+  const auto as_half = [](float* p) { return reinterpret_cast<__half*>(p); };
+  const auto wide = [&](const Layer::W& w, float* y, int rows) {
+    return w.type == LING3_F32
+               ? ::ling3::prefill16_dense_f32(s, static_cast<const float*>(w.d),
+                                              y, n, rows, stream)
+               : ::ling3::prefill16_dense(w.type, w.d, s->x, y, n, rows, H,
+                                          stream);
+  };
+  // y [n][rows] in F16. Shapes the fast product does not take go through F32.
+  const auto half = [&](const Layer::W& w, const __half* x, __half* y, int rows,
+                        int k) {
+    if (::ling3::prefill16_dense_half(w.type, w.d, x, y, n, rows, k, stream)) {
+      return true;
+    }
+    if (!::ling3::prefill16_dense(w.type, w.d, x, B->kdaout, n, rows, k,
+                                  stream)) {
+      return false;
+    }
+    ::ling3::prefill16_narrow(
+        B->kdaout, y,
+        static_cast<std::size_t>(n) * static_cast<std::size_t>(rows), stream);
+    return true;
+  };
+  __half* const attn = as_half(B->attn);
+  std::size_t expert_slot = 0;
+  std::size_t li = 0;
+  const auto fail = [&](const char* what) {
+    *why = std::string(what) + " at layer " + std::to_string(li);
+    return false;
+  };
+
+  // Every later layer's norm comes out of the sum that ends the one before.
+  sec(kSecAttnNorm);
+  ::ling3::prefill16_norm(B->x, nullptr, g_dev.layers[0].attn_norm, g.eps,
+                          nullptr, s->x, n, stream);
+  eend();
+  for (; li < g_dev.layers.size(); ++li) {
+    const Layer& L = g_dev.layers[li];
+    if (g.is_mla[li]) {
+      sec(kSecMlaProj);
+      const bool projected = wide(L.mq, B->mq, ms.q_dim()) &&
+                             wide(L.m_kv_a_mqa, B->kva, ms.kv_a()) &&
+                             wide(L.m_gate, B->gate, g.heads);
+      eend();
+      if (!projected || g.mla_ord[li] < 0) {
+        return fail("attention projections");
+      }
+      ::ling3::MlaInputs in;
+      in.q = ::ling3::make_view(B->mq, ms.q_dim(), n);
+      in.kv_a = ::ling3::make_view(B->kva, ms.kv_a(), n);
+      in.gate = ::ling3::make_view(B->gate, g.heads, n);
+      in.n_tokens = n;
+      in.n_seqs = 1;
+      ::ling3::MlaCache cache;
+      cache.kv = static_cast<float*>(st->mla_cache_device) +
+                 st->mla_off[g.mla_ord[li]];
+      cache.s_pos = ms.kv_a();
+      cache.s_seq = 0;
+      cache.max_pos = static_cast<int>(st->max_ctx);
+      ::ling3::MlaWeights mw;
+      mw.wk_b = L.m_wk_b_f32;
+      mw.wv_b = L.m_wv_b_f32;
+      mw.wk_bT = L.m_wk_bT;
+      mw.wv_bT = L.m_wv_bT;
+      mw.kv_a_norm = L.m_kv_a_norm;
+      sec(kSecMla);
+      ::ling3::mla_rope(ms, B->mq + ms.nope, /*s_head=*/ms.head_k, ms.n_head, n,
+                        in.q.s_tok, in.q.s_seq, 1, B->pos, stream);
+      ::ling3::mla_rope(ms, B->kva + ms.kv, /*s_head=*/0, /*n_head=*/1, n,
+                        in.kv_a.s_tok, in.kv_a.s_seq, 1, B->pos, stream);
+      ::ling3::mla_latent_norm(ms, msc, mw, B->kva, n, 1, in.kv_a.s_tok,
+                               in.kv_a.s_seq, stream);
+      ::ling3::mla_cache_append(ms, cache, B->kva, n, in.kv_a.s_tok, 1,
+                                pos0 + n, stream);
+      const bool attended = ::ling3::mla_wide_attn(
+          ms, msc, mw, cache, pos0 + n, in, B->wide, s->inner, stream);
+      eend();
+      if (!attended) {
+        return fail("attention");
+      }
+    } else {
+      sec(kSecKdaProj);
+      ::ling3::KdaHalfInputs in;
+      in.q = as_half(B->q);
+      in.k = as_half(B->kk);
+      in.v = as_half(B->vv);
+      in.f = as_half(B->fp);
+      in.g2 = as_half(B->g2);
+      in.beta = B->beta;
+      in.n_tokens = n;
+      const bool projected = half(L.wq, s->x, as_half(B->q), I, H) &&
+                             half(L.wk, s->x, as_half(B->kk), I, H) &&
+                             half(L.wv, s->x, as_half(B->vv), I, H) &&
+                             half(L.wf, s->x, as_half(B->fp), I, H) &&
+                             half(L.wg, s->x, as_half(B->g2), I, H) &&
+                             wide(L.wbeta, B->beta, g.heads);
+      eend();
+      if (!projected) {
+        return fail("recurrence projections");
+      }
+      ::ling3::KdaWeights kw;
+      kw.conv_wq = L.conv_q;
+      kw.conv_wk = L.conv_k;
+      kw.conv_wv = L.conv_v;
+      kw.a_exp = L.a_exp;
+      kw.dt_bias = L.dt_bias;
+      kw.o_norm = L.o_norm;
+      ::ling3::KdaState kst;
+      kst.conv_state =
+          static_cast<float*>(st->kda_conv_device) + st->kda_conv_off[li];
+      kst.ssm_state =
+          static_cast<float*>(st->kda_ssm_device) + st->kda_ssm_off[li];
+      kst.n_seqs = 1;
+      sec(kSecKda);
+      const bool scanned =
+          ::ling3::kda_forward_chunked(ks, ksc, kw, in, kst, s->inner, stream);
+      eend();
+      if (!scanned) {
+        return fail("recurrence");
+      }
+    }
+    sec(kSecAttnOut);
+    const Layer::W& out = g.is_mla[li] ? L.m_wo : L.wo;
+    const bool mixed =
+        half(out, s->inner, attn, H, g.is_mla[li] ? ms.o_dim() : I);
+    eend();
+    if (!mixed) {
+      return fail("attention output");
+    }
+    sec(kSecFfnNorm);
+    ::ling3::prefill16_norm(B->x, attn, L.ffn_norm, g.eps, B->ffn_in, s->x, n,
+                            stream);
+    eend();
+
+    if (!L.dense) {
+      sec(kSecRoute);
+      const bool routed = ::ling3::prefill16_route(
+          s, static_cast<const float*>(L.router.d), L.probs_bias, n,
+          std::max(g.n_groups, 1), g.n_groups > 1 ? g.n_group_used : 1,
+          g.w_scale, g.norm_w != 0, B->ids, B->wts, B->rc, stream);
+      eend();
+      if (!routed) {
+        return fail("router");
+      }
+      const Device::ResidentExperts& re = g_dev.experts[expert_slot++];
+      bool fault = false;
+      sec(kSecMoeGemm);
+      const bool ran = ::ling3::prefill16_experts(
+          s, re.type, re.gate, re.up, re.down_type, re.down, B->ids, B->rc, n,
+          g.expert_ff, L.clamp_exp, &fault, stream);
+      eend();
+      if (!ran) {
+        return fail(fault ? "router fault or expert id out of range"
+                          : "routed experts");
+      }
+    }
+    sec(kSecShared);
+    const bool plain = ::ling3::prefill16_gated(
+        s, L.ffn_gate.type, L.ffn_gate.d, L.ffn_up.d, L.ffn_down.type,
+        L.ffn_down.d, n, L.dense ? g.ffn_len : g.expert_ff, L.clamp_shexp,
+        stream);
+    eend();
+    if (!plain) {
+      return fail("gated layer");
+    }
+    sec(kSecResidual);
+    const bool more = li + 1 < g_dev.layers.size();
+    ::ling3::prefill16_sum(s, B->wts, !L.dense, true, B->ffn_in,
+                           more ? g_dev.layers[li + 1].attn_norm : nullptr,
+                           g.eps, B->x, s->x, n, stream);
+    eend();
+  }
+  return true;
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // Batched prefill.
 //
@@ -2697,10 +2968,9 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
   }
   const bool want_all =
       spec_rows == 0 && out_logits.size() >= static_cast<std::size_t>(n) * V;
-  // SUPERROC_LING3_HEAD_LAST=1: an empty span is the caller's mark of an
-  // interior chunk of a prompt pass -- no logits are wanted, the LM head is
-  // skipped. Without the switch an empty span is simply too small.
-  const bool want_none = spec_rows == 0 && out_logits.empty() && HeadLastOn();
+  // An empty span is the caller's mark of an interior chunk of a prompt pass:
+  // no logits are wanted, the LM head is skipped.
+  const bool want_none = spec_rows == 0 && out_logits.empty();
   if (spec_rows == 0 && !want_all && !want_none && out_logits.size() < V) {
     return fail("logits span too small");
   }
@@ -2912,7 +3182,21 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
 
   std::size_t expert_slot = 0;
   bool moe_bytes_dumped = false;
-  for (std::size_t li = 0; li < g_dev.layers.size(); ++li) {
+  // The F16 route runs all layers of a longer pass; the trace hook reads the
+  // buffers of the int8 one.
+  const bool half_layers = B->pf16 != nullptr && n >= Pf16MinRows() && trow < 0;
+  if (!half_layers && n > B->cap_int8) {
+    return fail("batch of " + std::to_string(n) + " exceeds the int8 route's " +
+                std::to_string(B->cap_int8) + " rows");
+  }
+  if (half_layers) {
+    std::string why;
+    if (!PromptLayersF16(B, st, pos0, n, stream, sec, eend, &why)) {
+      return fail(why);
+    }
+  }
+  for (std::size_t li = half_layers ? g_dev.layers.size() : 0;
+       li < g_dev.layers.size(); ++li) {
     Layer& L = g_dev.layers[li];
 
     sec(kSecAttnNorm);
@@ -3406,9 +3690,9 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
         return fail("all-position logits");
       }
     } else if (want_none) {
-      // An interior chunk under SUPERROC_LING3_HEAD_LAST=1: nothing reads
-      // this chunk's logits (HeadLastOn), so no LM head runs here. The final
-      // norm above already produced the hidden row that was asked for.
+      // An interior chunk: nothing reads its logits, so no LM head runs here.
+      // The final norm above already produced the hidden row that was asked
+      // for.
     } else {
       // The original path: the last position's logits. B->t holds
       // norm_rows rows, so the last one is row norm_rows-1 -- NOT row 0.
@@ -3418,12 +3702,10 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
       // template's "SYSTEM" marker.
       const float* last_norm =
           B->t + static_cast<std::size_t>(norm_rows - 1) * H;
-      // SUPERROC_LING3_HEAD_LAST=1: the m = 1 call takes the decode path's
-      // GEMV (Step's call) -- 1.8 ms against the 64-token tile kernel's
-      // 21 ms on the 330 MB Q6_K head. Its Q8_1 activation can move the last
-      // bits of the logits, which is the switch's text gate.
+      // The m = 1 call on the decode path's GEMV (HeadLastOn); the F16 route
+      // always takes it.
       const int rc =
-          HeadLastOn()
+          HeadLastOn() || half_layers
               ? ling3_gemv(g_dev.output_type, g_dev.output, last_norm,
                            st->logits, g.hidden, g.vocab)
               : ling3_gemm_fast(g_dev.output_type, g_dev.output, last_norm,
@@ -3467,10 +3749,6 @@ bool ForwardBatch(const std::int32_t* tokens, int n, State* st,
 
 bool BatchCapable() noexcept {
   return g.ready && !g_dev.stream_experts;
-}
-
-bool HeadLast() noexcept {
-  return HeadLastOn();
 }
 // ---------------------------------------------------------------------------
 // StepMulti / StepMultiDispatch.
@@ -4533,9 +4811,6 @@ bool ReadHidden(const State*, std::span<float>, std::string*) {
   return false;
 }
 bool BatchCapable() noexcept {
-  return false;
-}
-bool HeadLast() noexcept {
   return false;
 }
 

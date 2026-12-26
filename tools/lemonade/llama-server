@@ -17,31 +17,72 @@ Environment:
 import glob
 import json
 import os
+import re
 import shlex
 import shutil
 import struct
 import sys
 
+# Not qwen2 or qwen3: superroc refuses them at load, its Qwen layers are the
+# hybrid ones of qwen35 and later.
 FAMILIES = {
-    "qwen2", "qwen3", "qwen35", "qwen35moe", "qwen4exp",
+    "qwen35", "qwen35moe", "qwen4exp",
     "lfm2", "lfm2moe", "bailingmoe3", "flint", "llama",
     "muse-glimmer", "deepseek4",
 }
 
+# The families that read images; where the image file has to match the model's
+# width, the widths superroc serve accepts. The 2048-wide dense model has a
+# smaller image tower that superroc does not read.
+IMAGE_WIDTHS = {
+    "qwen35": (4096, 5120), "qwen35moe": (2048, 3072),
+    "qwen4exp": (), "bailingmoe3": (), "muse-glimmer": (),
+}
+
+# Flags read here, or that only tune how the stock server runs a model
+# (device, threads, batch sizes, file loading): those are accepted and have no
+# effect. Every other flag hands the model over to the stock server.
 VALUE_FLAGS = {
     "-m", "--model", "-hf", "--hf-repo", "-c", "--ctx-size",
     "--device", "-dev", "--port", "--host", "--mmproj", "-mm",
     "--model-draft", "-md", "--spec-type", "--spec-draft-n-max",
     "-lv", "--verbosity", "-b", "--batch-size", "-ub", "--ubatch-size",
-    "--parallel", "-np", "-ngl", "--n-gpu-layers", "-fa", "--flash-attn",
-    "--pooling", "-t", "--threads",
+    "--parallel", "-np", "-ngl", "--gpu-layers", "--n-gpu-layers",
+    "-fa", "--flash-attn", "--pooling", "-t", "--threads",
+    "-tb", "--threads-batch", "-lm", "--load-mode",
+    "--chat-template-kwargs",
 }
 
 BOOL_FLAGS = {
     "--jinja", "--no-jinja", "--metrics", "--no-mmproj-offload",
     "--no-webui", "--embeddings", "--embedding", "--reranking",
-    "--rerank", "--cont-batching",
+    "--rerank", "--cont-batching", "--no-mmproj", "--mmap", "--no-mmap",
+    "--mlock", "--slots",
 }
+
+# Who owns --ctx-size when several requests run at once: with these the total
+# is split between the requests, or each request has all of it. Last one wins.
+SPLIT_FLAGS = {"-no-kvu": True, "--no-kv-unified": True,
+               "-kvu": False, "--kv-unified": False}
+
+# Sampler flags: superroc serve option, then the range it accepts. These are
+# the defaults of a request that sends no value of its own.
+SAMPLER_FLAGS = {
+    "--temp": ("--temperature", 0, 2), "--temperature": ("--temperature", 0, 2),
+    "--top-k": ("--top-k", 0, 2**31 - 1),
+    "--top-p": ("--top-p", 0, 1),
+    "--min-p": ("--min-p", 0, 1),
+    "--repeat-penalty": ("--repeat-penalty", 1e-6, 1e6),
+    "--repeat-last-n": ("--repeat-last-n", 0, 2**32 - 1),
+    "--presence-penalty": ("--presence-penalty", -2, 2),
+    "--frequency-penalty": ("--frequency-penalty", -2, 2),
+    "--seed": ("--seed", -1, 2**53 - 1), "-s": ("--seed", -1, 2**53 - 1),
+}
+_WHOLE_NUMBER_OPTIONS = {"--top-k", "--repeat-last-n", "--seed"}
+_NUMBER = re.compile(r"-?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?")
+_WHOLE = re.compile(r"-?[0-9]+")
+
+EFFORT_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 ALIASES = {
     "-m": "model", "--model": "model",
@@ -61,13 +102,72 @@ USAGE = """usage: llama-server [llama-server flags]
 Super Roc shim for Lemonade's llama.cpp backend. Models in a Super Roc
 family run on `superroc serve`; all others run on the stock llama-server
 with these same flags. --parallel/-np N maps to superroc serve's -j N
-(preallocated request sessions). Set SUPERROC_SHIM_DRYRUN=1 to print the
-chosen command as JSON instead of running it. See docs/LEMONADE.md.
+(preallocated request sessions), each with a context of --ctx-size, or of
+--ctx-size divided by N with --no-kv-unified. Sampler flags and
+--chat-template-kwargs become the defaults of requests that send none. A
+model handed to the stock server is logged with the reason. Set
+SUPERROC_SHIM_DRYRUN=1 to print the chosen command as JSON instead of running
+it. See docs/LEMONADE.md.
 """
+
+
+def note(text):
+    """One line on stderr, which Lemonade copies to its log."""
+    print("super-roc shim: " + text, file=sys.stderr, flush=True)
 
 
 class Fallback(Exception):
     """Run the stock llama-server with the original argv."""
+
+
+def sampler_option(flag, text):
+    """The superroc serve option and value for one sampler flag."""
+    option, low, high = SAMPLER_FLAGS[flag]
+    pattern = _WHOLE if option in _WHOLE_NUMBER_OPTIONS else _NUMBER
+    if not pattern.fullmatch(text):
+        raise Fallback("bad value %r for %s" % (text, flag))
+    number = float(text)
+    if option == "--top-k" and number < 0:
+        return option, "0"  # both servers: every token stays a candidate
+    if not low <= number <= high:
+        raise Fallback("%s %s is outside the range Super Roc accepts"
+                       % (flag, text))
+    return option, text
+
+
+def template_kwargs(text):
+    """The object given to --chat-template-kwargs."""
+    try:
+        kwargs = json.loads(text)
+    except ValueError:
+        kwargs = None
+    if not isinstance(kwargs, dict):
+        raise Fallback("bad value for --chat-template-kwargs")
+    return kwargs
+
+
+def template_options(kwargs):
+    """superroc serve options for --chat-template-kwargs. A key with no
+    counterpart would change the prompt, so it hands the model over."""
+    options = {}
+    for key, value in kwargs.items():
+        if key in ("preserve_thinking", "preserve_reasoning") and isinstance(value, bool):
+            options["--preserve-thinking"] = "on" if value else "off"
+        elif key == "enable_thinking" and isinstance(value, bool):
+            options["--think"] = "on" if value else "off"
+        elif key == "reasoning_effort" and value in EFFORT_LEVELS:
+            options["--reasoning-effort"] = value
+        elif key == "reasoning_effort" and value in ("none", "off"):
+            options["--think"] = "off"
+        elif key == "reasoning_strength" and isinstance(value, str) and value:
+            options["--chat-template-kwargs"] = json.dumps({key: value})
+        else:
+            raise Fallback("--chat-template-kwargs %s has no Super Roc "
+                           "counterpart" % json.dumps({key: value}))
+    if options.get("--think") == "off" and "--reasoning-effort" in options:
+        raise Fallback("--chat-template-kwargs turns thinking off and sets "
+                       "an effort")
+    return options
 
 
 def parse_args(args):
@@ -80,7 +180,7 @@ def parse_args(args):
         if not arg.startswith("-") or arg == "-":
             raise Fallback("unexpected argument %r" % arg)
         name, eq, inline = arg.partition("=")
-        if name in VALUE_FLAGS:
+        if name in VALUE_FLAGS or name in SAMPLER_FLAGS:
             if eq:
                 value = inline
             elif i + 1 < len(args):
@@ -88,19 +188,29 @@ def parse_args(args):
                 value = args[i]
             else:
                 raise Fallback("missing value for %s" % name)
+            if name in SAMPLER_FLAGS:
+                option, value = sampler_option(name, value)
+                values.setdefault("defaults", {})[option] = value
+            elif name == "--chat-template-kwargs":  # repeats add keys
+                values.setdefault("template", {}).update(template_kwargs(value))
             key = ALIASES.get(name)
             if key:
                 values[key] = value
         elif name in BOOL_FLAGS:
             bools.add(name)
+        elif name in SPLIT_FLAGS:
+            values["split_ctx"] = SPLIT_FLAGS[name]
         else:
             raise Fallback("unknown flag %s" % name)
         i += 1
+    if "--no-mmproj" in bools:
+        values["mmproj"] = None
     return values, bools
 
 
 # GGUF header reading (format version 3). Value type ids and scalar sizes:
 _SCALAR_SIZE = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_TYPE_UINT32 = 4
 _TYPE_STRING = 8
 _TYPE_ARRAY = 9
 # Header size caps, checked before the read/allocation they size; a header
@@ -145,8 +255,33 @@ def _skip_value(fh, vtype):
         raise ValueError("bad value type")
 
 
+def reads_images(path, arch):
+    """Whether superroc serve takes an image file for this model."""
+    widths = IMAGE_WIDTHS.get(arch)
+    return widths is not None and (
+        not widths or read_header(path, arch + ".embedding_length") in widths)
+
+
+def finds_mmproj(path):
+    """Whether superroc would load an image file nobody named."""
+    arch = read_architecture(path)
+    if arch != "qwen4exp" and (
+            arch != "qwen35" or
+            read_header(path, "qwen35.embedding_length") != 5120):
+        return False
+    folder = os.path.dirname(os.path.abspath(path))
+    return any(os.path.isfile(os.path.join(place, "mmproj-BF16.gguf"))
+               for place in (folder, os.path.dirname(folder)))
+
+
 def read_architecture(path):
     """Return general.architecture from a GGUF v3 header, or None."""
+    arch = read_header(path, "general.architecture")
+    return arch if isinstance(arch, str) else None
+
+
+def read_header(path, wanted):
+    """A text or whole-number value of a GGUF v3 header, or None."""
     try:
         with open(path, "rb") as fh:
             if _read_exact(fh, 4) != b"GGUF":
@@ -161,10 +296,12 @@ def read_architecture(path):
             for _ in range(kv_count):
                 key = _read_string(fh)
                 (vtype,) = struct.unpack("<I", _read_exact(fh, 4))
-                if key == "general.architecture":
-                    if vtype != _TYPE_STRING:
-                        return None
-                    return _read_string(fh)
+                if key == wanted:
+                    if vtype == _TYPE_STRING:
+                        return _read_string(fh)
+                    if vtype == _TYPE_UINT32:
+                        return struct.unpack("<I", _read_exact(fh, 4))[0]
+                    return None
                 _skip_value(fh, vtype)
     except (OSError, ValueError, struct.error):
         return None
@@ -227,12 +364,10 @@ def sanitize_extra(args, source):
         arg = args[i]
         name, eq, _inline = arg.partition("=")
         if name in _UNSAFE_BOOL_ARGS or (name in _UNSAFE_VALUE_ARGS and eq):
-            print("super-roc shim: dropped unsafe arg %s from %s"
-                  % (arg, source), file=sys.stderr)
+            note("dropped unsafe arg %s from %s" % (arg, source))
             i += 1
         elif name in _UNSAFE_VALUE_ARGS:
-            print("super-roc shim: dropped unsafe arg %s from %s"
-                  % (arg, source), file=sys.stderr)
+            note("dropped unsafe arg %s from %s" % (arg, source))
             i += 2
         else:
             clean.append(arg)
@@ -253,6 +388,55 @@ def per_model_args(model_path):
     return sanitize_extra([str(a) for a in args], "superroc-models.json")
 
 
+def session_context(values, sessions):
+    """Context tokens of one request session, or None for the model's own."""
+    text = values.get("ctx")
+    if text is None:
+        return None
+    try:
+        total = int(text)
+    except ValueError:
+        raise Fallback("bad ctx-size %r" % text)
+    if total <= 0:
+        return None
+    if not values.get("split_ctx"):
+        return total
+    if total < sessions:
+        raise Fallback("--ctx-size %d is less than one token for each of %d "
+                       "requests" % (total, sessions))
+    return total // sessions
+
+
+def merge_defaults(defaults, own):
+    """Lemonade's request defaults as serve arguments, without those that the
+    operator's own arguments (superroc-models.json, SUPERROC_EXTRA_ARGS) set:
+    those were chosen for this model file and win."""
+    names = {"-t": "--temperature", "-s": "--seed"}
+    set_here = set()
+    think_off = False
+    for i, arg in enumerate(own):
+        name, eq, inline = arg.partition("=")
+        name = names.get(name, name)
+        set_here.add(name)
+        if name == "--think":
+            value = inline if eq else (own[i + 1] if i + 1 < len(own) else "")
+            think_off = value == "off"
+    if think_off:
+        set_here.add("--reasoning-effort")  # serve refuses the pair
+    if "--reasoning-effort" in set_here and defaults.get("--think") == "off":
+        set_here.add("--think")
+    kept, dropped = [], []
+    for option, value in defaults.items():
+        if option in set_here:
+            dropped.append("%s %s" % (option, value))
+        else:
+            kept += [option, value]
+    if dropped:
+        note("superroc-models.json or SUPERROC_EXTRA_ARGS sets these for this "
+             "model, Lemonade's value is not used: " + ", ".join(dropped))
+    return kept
+
+
 def build_superroc_argv(values, binary):
     model = values["model"]
     served = os.path.basename(model)
@@ -270,19 +454,19 @@ def build_superroc_argv(values, binary):
     argv = [binary, "serve",
             "-i", values.get("host") or "127.0.0.1",
             "-p", values.get("port") or "8080",
-            "-j", sessions,
+            "-j", str(sessions_n),
             "llm", "-m", model,
             "--served-model-name", served, "--accept-any-model-name"]
-    ctx = values.get("ctx")
-    if ctx is not None:
-        try:
-            ctx_n = int(ctx)
-        except ValueError:
-            raise Fallback("bad ctx-size %r" % ctx)
-        if ctx_n > 0:
-            argv += ["-c", ctx]
+    context = session_context(values, sessions_n)
+    if context is not None:
+        argv += ["-c", str(context)]
+        if values.get("split_ctx") and sessions_n > 1:
+            note("%d requests at once, %d context tokens each"
+                 % (sessions_n, context))
     if values.get("mmproj"):
         argv += ["--mmproj", values["mmproj"]]
+    elif "mmproj" in values and finds_mmproj(model):
+        argv += ["--mmproj", "off"]
     spec = values.get("spec_type")
     if spec == "draft-mtp":
         argv += ["--speculative", "mtp"]
@@ -294,41 +478,51 @@ def build_superroc_argv(values, binary):
         argv += ["--speculative", "dflash2", "--dflash-model", values["draft"]]
     elif spec is not None:
         raise Fallback("unsupported --spec-type %s" % spec)
+    elif values.get("draft"):
+        note("--model-draft %s is not used: no --spec-type names its kind"
+             % os.path.basename(values["draft"]))
     if values.get("spec_n_max") is not None:
         argv += ["-d", values["spec_n_max"]]
-    argv += per_model_args(model)
+    own = per_model_args(model)
     extra = os.environ.get("SUPERROC_EXTRA_ARGS")
     if extra:
-        argv += sanitize_extra(shlex.split(extra), "SUPERROC_EXTRA_ARGS")
-    return argv
+        own += sanitize_extra(shlex.split(extra), "SUPERROC_EXTRA_ARGS")
+    defaults = dict(values.get("defaults", {}))
+    defaults.update(template_options(values.get("template", {})))
+    return argv + merge_defaults(defaults, own) + own
 
 
 def decide(values, bools):
     """Return (mode, reason); mode is 'superroc' or raises Fallback."""
     if "hf" in values:
-        raise Fallback("hf repo model")
+        raise Fallback("the model is a repository name (-hf), not a file")
     if not values.get("model"):
         raise Fallback("no -m model")
     if "--embeddings" in bools or "--embedding" in bools:
-        raise Fallback("embeddings requested")
+        raise Fallback("embeddings requested (--embeddings)")
     if "--reranking" in bools or "--rerank" in bools:
-        raise Fallback("reranking requested")
+        raise Fallback("reranking requested (--reranking)")
     if "pooling" in values:
-        raise Fallback("pooling requested")
+        raise Fallback("pooling requested (--pooling)")
     arch = read_architecture(values["model"])
     if arch is None:
         raise Fallback("cannot read GGUF header")
     if arch not in FAMILIES:
         raise Fallback("architecture %s not a Super Roc family" % arch)
+    if values.get("mmproj") and not reads_images(values["model"], arch):
+        raise Fallback("Super Roc does not read images for this model")
     return arch
 
 
 def exec_stock(argv, reason):
+    # Said before the exec: afterwards this process is the stock server.
+    note("not running on Super Roc: %s. Starting the stock llama-server %s"
+         % (reason, argv[0]))
     try:
         os.execvp(argv[0], argv)
     except OSError:
         pass
-    print("super-roc shim: no stock llama-server for %s" % reason, file=sys.stderr)
+    note("no stock llama-server for %s" % reason)
     return 2
 
 
@@ -337,8 +531,7 @@ def exec_superroc(argv):
         os.execvp(argv[0], argv)
     except OSError:
         pass
-    print("super-roc shim: cannot run superroc binary %s" % argv[0],
-          file=sys.stderr)
+    note("cannot run superroc binary %s" % argv[0])
     return 2
 
 
@@ -365,8 +558,7 @@ def main(argv):
                               "argv": [stock or "llama-server"] + args}))
             return 0
         if not stock:
-            print("super-roc shim: no stock llama-server for %s" % reason,
-                  file=sys.stderr)
+            note("no stock llama-server for %s" % reason)
             return 2
         return exec_stock([stock] + args, reason)
 
@@ -376,8 +568,7 @@ def main(argv):
                           "argv": sr_argv}))
         return 0
     if not binary:
-        print("super-roc shim: no superroc binary found "
-              "(set SUPERROC_BIN)", file=sys.stderr)
+        note("no superroc binary found (set SUPERROC_BIN)")
         return 2
     return exec_superroc(sr_argv)
 

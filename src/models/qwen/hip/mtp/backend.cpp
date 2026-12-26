@@ -326,6 +326,15 @@ bool QwenMtpGpuDraftBackend::AppendTargetContext(
           context.prompt_tokens.size() * context.hidden_size) {
     return false;
   }
+  if (std::exchange(input_row_written_, false) &&
+      position == proposal_checkpoint_ && context.prompt_tokens.size() == 1 &&
+      context.prompt_tokens.front() == proposal_input_) {
+    // The target took a plain step on the token whose draft was just refused.
+    // That draft step left this very row (same token, same target feature).
+    executor_->Seek(position + 1);
+    UpdateTargetHidden(context.prompt_hidden_states);
+    return true;
+  }
   if (batch_prime_ && !context.prompt_tokens.empty()) {
     // The extend path (prefill chunks after the first, and any
     // long append) batches exactly like priming. Row r pairs (x_{pos+r},
@@ -364,9 +373,10 @@ bool QwenMtpGpuDraftBackend::AppendTargetContext(
   return true;
 }
 
-speculative::DraftProposal QwenMtpGpuDraftBackend::Propose(
+std::uint32_t QwenMtpGpuDraftBackend::BeginProposal(
     std::span<const tokenization::TokenId> prompt_tokens,
-    std::uint32_t current_pos, std::uint32_t max_tokens) {
+    std::uint32_t current_pos, std::uint32_t max_tokens,
+    speculative::DraftProposal* proposal) {
   if (!primed_ || prompt_tokens.empty() || current_pos == 0) {
     throw std::logic_error("MTP GPU draft backend is not primed");
   }
@@ -376,20 +386,50 @@ speculative::DraftProposal QwenMtpGpuDraftBackend::Propose(
   if (executor_->GetNextPosition() != current_pos) {
     throw std::logic_error("MTP GPU draft position is inconsistent");
   }
-
-  speculative::DraftProposal proposal;
-  proposal.start_pos = current_pos;
+  input_row_written_ = false;
+  proposal->start_pos = current_pos;
   const std::uint32_t count = std::min(max_tokens, config_.max_draft_tokens);
   if (count == 0) {
-    return proposal;
+    return 0;
   }
-
   proposal_checkpoint_ = executor_->GetNextPosition();
   proposal_input_ = prompt_tokens.back();
   proposal_target_hidden_ = target_hidden_;
   committed_target_hidden_.clear();
   proposed_tokens_.clear();
   proposed_tokens_.reserve(count);
+  return count;
+}
+
+bool QwenMtpGpuDraftBackend::KeepDraft(tokenization::TokenId drafted,
+                                       std::uint32_t index, float p_min) {
+  if (p_min > 0.0F && executor_->LastTop1Probability() < p_min) {
+    // KAT-MTP position invariant. A rejected draft leaves proposed_tokens_
+    // short (possibly empty); the verifier then commits the target's own
+    // token, and AdvanceCommittedToken -> AppendTargetContext requires
+    // GetNextPosition() == that position, so the head must be rewound to
+    // proposal_checkpoint_ + index first. It then walks the head forward
+    // one row itself. Without this rewind AppendTargetContext returns
+    // false and the step throws "draft failed to append committed target
+    // token" (measured: HTTP 500 when the rewind was guarded off).
+    executor_->Rewind(proposal_checkpoint_ + index);
+    input_row_written_ = index == 0;
+    return false;
+  }
+  TfRecord(drafted, proposal_checkpoint_ + index, index);
+  proposed_tokens_.push_back(drafted);
+  return true;
+}
+
+speculative::DraftProposal QwenMtpGpuDraftBackend::Propose(
+    std::span<const tokenization::TokenId> prompt_tokens,
+    std::uint32_t current_pos, std::uint32_t max_tokens) {
+  speculative::DraftProposal proposal;
+  const std::uint32_t count =
+      BeginProposal(prompt_tokens, current_pos, max_tokens, &proposal);
+  if (count == 0) {
+    return proposal;
+  }
 
   // The p-min gate: a draft token the head gives less than p_min ends the
   // draft there. SUPERROC_MTP_PMIN is clamped to [0, 1]; 0 keeps every draft.
@@ -398,32 +438,13 @@ speculative::DraftProposal QwenMtpGpuDraftBackend::Propose(
 
   auto token = executor_->ForwardTargetHidden(proposal_input_, target_hidden_,
                                               proposal_checkpoint_, true);
-  auto keep = [&](tokenization::TokenId drafted, std::uint32_t index) {
-    if (p_min > 0.0F) {
-      if (executor_->LastTop1Probability() < p_min) {
-        // KAT-MTP position invariant. A rejected draft leaves proposed_tokens_
-        // short (possibly empty); the verifier then commits the target's own
-        // token, and AdvanceCommittedToken -> AppendTargetContext requires
-        // GetNextPosition() == that position, so the head must be rewound to
-        // proposal_checkpoint_ + index first. It then walks the head forward
-        // one row itself. Without this rewind AppendTargetContext returns
-        // false and the step throws "draft failed to append committed target
-        // token" (measured: HTTP 500 when the rewind was guarded off).
-        executor_->Rewind(proposal_checkpoint_ + index);
-        return false;
-      }
-    }
-    TfRecord(drafted, proposal_checkpoint_ + index, index);
-    proposed_tokens_.push_back(drafted);
-    return true;
-  };
-  if (!keep(token, 0)) {
+  if (!KeepDraft(token, 0, p_min)) {
     return proposal;
   }
   for (std::uint32_t index = 1; index < count; ++index) {
     token =
         executor_->ForwardFeedback(token, proposal_checkpoint_ + index, true);
-    if (!keep(token, index)) {
+    if (!KeepDraft(token, index, p_min)) {
       break;
     }
   }
@@ -432,59 +453,170 @@ speculative::DraftProposal QwenMtpGpuDraftBackend::Propose(
   return proposal;
 }
 
+tokenization::TokenId QwenMtpGpuDraftBackend::DrawDraft(
+    std::uint32_t index, float temperature, std::uint64_t* rng_state,
+    speculative::DraftProposal* proposal) {
+  // The row reports the distribution actually sampled: the top-K logits at
+  // this temperature, renormalized. Verification rejects and corrects, so
+  // the output distribution stays the target's.
+  const auto token = DrawSampledRow(
+      executor_->CopyLastLogits(), temperature, sampled_top_k_, rng_state,
+      proposal->candidate_ids, proposal->candidate_probabilities);
+  TfRecord(token, proposal_checkpoint_ + index, index);
+  proposed_tokens_.push_back(token);
+  return token;
+}
+
+namespace {
+
+void CheckSampledRequest(float temperature, const std::uint64_t* rng_state) {
+  if (!std::isfinite(temperature) || temperature <= 0.0F ||
+      rng_state == nullptr) {
+    throw std::invalid_argument(
+        "MTP sampled proposal needs a temperature and RNG state");
+  }
+}
+
+void ReserveSampledRows(std::size_t count, std::size_t top_k,
+                        speculative::DraftProposal* proposal) {
+  proposal->candidates_per_token = top_k;
+  proposal->candidate_ids.reserve(count * top_k);
+  proposal->candidate_probabilities.reserve(count * top_k);
+}
+
+}  // namespace
+
 speculative::DraftProposal QwenMtpGpuDraftBackend::ProposeSampled(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
     std::uint64_t* rng_state) {
-  if (!primed_ || prompt_tokens.empty() || current_pos == 0)
-    throw std::logic_error("MTP GPU draft backend is not primed");
-  if (proposal_active_)
-    throw std::logic_error("MTP GPU proposal feedback is pending");
-  if (executor_->GetNextPosition() != current_pos)
-    throw std::logic_error("MTP GPU draft position is inconsistent");
-  if (!std::isfinite(temperature) || temperature <= 0.0F ||
-      rng_state == nullptr)
-    throw std::invalid_argument(
-        "MTP sampled proposal needs a temperature and RNG state");
-
+  CheckSampledRequest(temperature, rng_state);
   speculative::DraftProposal proposal;
-  proposal.start_pos = current_pos;
-  const std::uint32_t count = std::min(max_tokens, config_.max_draft_tokens);
+  const std::uint32_t count =
+      BeginProposal(prompt_tokens, current_pos, max_tokens, &proposal);
   if (count == 0)
     return proposal;
-  proposal_checkpoint_ = executor_->GetNextPosition();
-  proposal_input_ = prompt_tokens.back();
-  proposal_target_hidden_ = target_hidden_;
-  committed_target_hidden_.clear();
-  proposed_tokens_.clear();
-  proposed_tokens_.reserve(count);
-  proposal.candidates_per_token = sampled_top_k_;
-  proposal.candidate_ids.reserve(count * sampled_top_k_);
-  proposal.candidate_probabilities.reserve(count * sampled_top_k_);
-
-  // The row reports the distribution actually sampled: the top-K logits at
-  // this temperature, renormalized. Verification rejects and corrects, so
-  // the output distribution stays the target's.
-  const auto draw = [&]() -> tokenization::TokenId {
-    return DrawSampledRow(executor_->CopyLastLogits(), temperature,
-                          sampled_top_k_, rng_state, proposal.candidate_ids,
-                          proposal.candidate_probabilities);
-  };
+  ReserveSampledRows(count, sampled_top_k_, &proposal);
 
   (void)executor_->ForwardTargetHidden(proposal_input_, target_hidden_,
                                        proposal_checkpoint_, true);
-  auto token = draw();
-  TfRecord(token, proposal_checkpoint_, 0);
-  proposed_tokens_.push_back(token);
+  auto token = DrawDraft(0, temperature, rng_state, &proposal);
   for (std::uint32_t index = 1; index < count; ++index) {
     (void)executor_->ForwardFeedback(token, proposal_checkpoint_ + index, true);
-    token = draw();
-    TfRecord(token, proposal_checkpoint_ + index, index);
-    proposed_tokens_.push_back(token);
+    token = DrawDraft(index, temperature, rng_state, &proposal);
   }
   proposal.tokens = proposed_tokens_;
   proposal_active_ = true;
   return proposal;
+}
+
+std::vector<speculative::DraftProposal> QwenMtpGpuDraftBackend::ProposeBatch(
+    std::span<const speculative::DraftProposalRequest> requests) {
+  static const bool enabled = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_MTP_BATCH_DRAFT");
+    return e == nullptr || e[0] != '0';
+  }();
+  struct Session {
+    QwenMtpGpuDraftBackend* draft{nullptr};
+    std::uint32_t count{0};
+    float p_min{0.0F};
+    bool sampled{false};
+    tokenization::TokenId token{0};
+  };
+  std::vector<Session> sessions;
+  sessions.reserve(requests.size());
+  bool shared = enabled && requests.size() > 1;
+  for (const auto& request : requests) {
+    auto* const draft = dynamic_cast<QwenMtpGpuDraftBackend*>(request.backend);
+    // The draft-distribution dump reads one session's logits at a time.
+    shared =
+        shared && draft != nullptr && draft->tf_file_ == nullptr &&
+        (sessions.empty() || draft->executor_->Model() ==
+                                 sessions.front().draft->executor_->Model());
+    for (const auto& earlier : sessions) {
+      shared = shared && earlier.draft != draft;
+    }
+    if (!shared) {
+      return IDraftBackend::ProposeBatch(requests);
+    }
+    sessions.push_back({.draft = draft, .sampled = request.temperature > 0.0F});
+  }
+  if (!shared || !sessions.front().draft->executor_->PrepareForwardBatch()) {
+    return IDraftBackend::ProposeBatch(requests);
+  }
+
+  std::vector<speculative::DraftProposal> proposals(requests.size());
+  std::uint32_t deepest = 0;
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    const auto& request = requests[i];
+    auto& session = sessions[i];
+    auto& draft = *session.draft;
+    if (session.sampled) {
+      CheckSampledRequest(request.temperature, request.rng_state);
+    }
+    session.count = draft.BeginProposal(request.tokens, request.position,
+                                        request.max_tokens, &proposals[i]);
+    if (session.sampled) {
+      ReserveSampledRows(session.count, draft.sampled_top_k_, &proposals[i]);
+    } else {
+      session.p_min = MtpEffectivePMin(draft.executor_->IsMoe());
+    }
+    draft.executor_->SetDraftProbability(session.p_min > 0.0F);
+    deepest = std::max(deepest, session.count);
+  }
+
+  std::vector<QwenMtpGpuExecutor::BatchStep> steps;
+  std::vector<std::size_t> owners;
+  steps.reserve(requests.size());
+  owners.reserve(requests.size());
+  for (std::uint32_t index = 0; index < deepest; ++index) {
+    steps.clear();
+    owners.clear();
+    for (std::size_t i = 0; i < sessions.size(); ++i) {
+      const auto& session = sessions[i];
+      if (index >= session.count) {
+        continue;
+      }
+      auto& draft = *session.draft;
+      steps.push_back(
+          {.executor = draft.executor_.get(),
+           .input_token = index == 0 ? draft.proposal_input_ : session.token,
+           .target_hidden = index == 0
+                                ? std::span<const float>(draft.target_hidden_)
+                                : std::span<const float>{},
+           .position = draft.proposal_checkpoint_ + index,
+           .keep_logits = session.sampled});
+      owners.push_back(i);
+    }
+    for (std::size_t done = 0; done < steps.size();) {
+      const std::size_t taken =
+          std::min(QwenMtpGpuExecutor::kMaxBatchSteps, steps.size() - done);
+      QwenMtpGpuExecutor::ForwardBatch(std::span(steps).subspan(done, taken));
+      done += taken;
+    }
+    for (std::size_t s = 0; s < steps.size(); ++s) {
+      const std::size_t i = owners[s];
+      auto& session = sessions[i];
+      if (session.sampled) {
+        session.token =
+            session.draft->DrawDraft(index, requests[i].temperature,
+                                     requests[i].rng_state, &proposals[i]);
+      } else if (session.draft->KeepDraft(steps[s].token, index,
+                                          session.p_min)) {
+        session.token = steps[s].token;
+      } else {
+        session.count = index;
+      }
+    }
+  }
+  for (std::size_t i = 0; i < sessions.size(); ++i) {
+    auto& draft = *sessions[i].draft;
+    if (sessions[i].count != 0) {
+      proposals[i].tokens = draft.proposed_tokens_;
+      draft.proposal_active_ = true;
+    }
+  }
+  return proposals;
 }
 
 void QwenMtpGpuDraftBackend::AcceptFeedback(
@@ -579,6 +711,7 @@ void QwenMtpGpuDraftBackend::DiscardPendingTargetContext(
   proposal_target_hidden_.clear();
   proposed_tokens_.clear();
   tf_pending_.clear();
+  input_row_written_ = false;
   executor_->Rewind(position);
 }
 
@@ -789,6 +922,7 @@ void QwenMtpGpuDraftBackend::RestoreSnapshot(
   proposal_input_ = 0;
   proposal_checkpoint_ = 0;
   primed_ = mtp_snapshot->primed;
+  input_row_written_ = false;
   proposal_active_ = false;
 }
 
@@ -862,6 +996,7 @@ void QwenMtpGpuDraftBackend::RestorePersistentSnapshot(
   committed_target_hidden_.clear();
   proposal_input_ = 0;
   proposal_checkpoint_ = 0;
+  input_row_written_ = false;
   primed_ = primed;
   proposal_active_ = false;
 }
@@ -874,6 +1009,7 @@ void QwenMtpGpuDraftBackend::Reset() noexcept {
   committed_target_hidden_.clear();
   proposal_input_ = 0;
   proposal_checkpoint_ = 0;
+  input_row_written_ = false;
   primed_ = false;
   proposal_active_ = false;
   last_error_.clear();

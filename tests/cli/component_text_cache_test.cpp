@@ -5,9 +5,13 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <numeric>
 #include <semaphore>
 #include <thread>
@@ -28,12 +32,18 @@ struct State final : TextRunnerState {
 };
 class Runner : public TextModelRunner {
 public:
+  ReasoningTags ReasoningBudgetTags() const override {
+    return {"<think>", "</think>", {"</think>"}};
+  }
+
   mutable FakeAdapter* adapter{};
   mutable std::size_t captures{};
   bool defer_idle{};
+  // Called before a stream is handed to any thread but the first one.
+  std::function<void()> background_stream;
   bool in_pass{};
   bool partial{};
-  std::size_t private_blocks{128};
+  std::size_t row_blocks{2048}, private_blocks{128};
   mutable std::size_t through_calls{};
   bool UsesComponentCache() const override { return true; }
   TextRunnerDescriptor Descriptor() const override {
@@ -60,6 +70,10 @@ public:
   std::vector<TextRunnerToken> Tokenize(std::string_view) const override {
     return {1};
   }
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
+      std::string_view text) const override {
+    return Tokenize(text);
+  }
   std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest&) const override {
     return std::vector<TextRunnerToken>{1};
@@ -84,11 +98,12 @@ public:
     auto blocks = std::make_shared<std::vector<Block>>();
     // Physical backing commits once, before any request; assigned owner tokens
     // account for the entire block including unused bytes.
-    auto data = std::make_shared<std::vector<std::byte>>(2048 * 16 +
+    auto data = std::make_shared<std::vector<std::byte>>(row_blocks * 16 +
                                                          private_blocks * 64);
-    for (std::size_t i = 0; i < 2048 + private_blocks; ++i) {
-      const auto size = i < 2048 ? 16ULL : 64ULL;
-      const auto offset = i < 2048 ? i * 16 : 2048 * 16 + (i - 2048) * 64;
+    for (std::size_t i = 0; i < row_blocks + private_blocks; ++i) {
+      const auto size = i < row_blocks ? 16ULL : 64ULL;
+      const auto offset =
+          i < row_blocks ? i * 16 : row_blocks * 16 + (i - row_blocks) * 64;
       auto reservation =
           ledger.Reserve(cache::ResourceCategory::kBackingFree, size);
       auto bytes = std::span(*data).subspan(offset, size);
@@ -103,9 +118,12 @@ public:
         -> std::unique_ptr<cache::Stream> {
       if (defer_idle && std::this_thread::get_id() != foreground)
         return {};
+      if (background_stream && std::this_thread::get_id() != foreground)
+        background_stream();
       return std::make_unique<FakeStream>(true);
     };
     resources->transfer_batch_size = 4;
+    resources->payload_capacity = [data] { return data->size(); };
     resources->allocate = [this, blocks,
                            data](const cache::PayloadRequest& request) {
       for (const auto& block : *blocks) {
@@ -298,6 +316,71 @@ void InPassCapturePreservesBoundaryAndLiveTail() {
     independent.Invalidate();
   }
 }
+// A copy on another thread reads state that only the thread running the model
+// may complete, so the runner is asked to finish it there right before.
+void BackgroundCopyIsPreparedByTheModelThread() {
+  struct PreparedRunner final : Runner {
+    const std::thread::id model_thread = std::this_thread::get_id();
+    mutable std::atomic<int> prepared{0};
+    mutable std::atomic<int> unprepared_copies{0};
+    mutable std::atomic<int> background_copies{0};
+    bool refuse{};
+    void PrepareBackgroundCopy(TextRunnerState&) const override {
+      assert(std::this_thread::get_id() == model_thread);
+      if (refuse)
+        throw std::runtime_error("nothing to copy");
+      ++prepared;
+    }
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger, std::size_t ram) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger, ram);
+      resources->allocate = [this, allocate = std::move(resources->allocate)](
+                                const cache::PayloadRequest& request) {
+        if (std::this_thread::get_id() != model_thread) {
+          ++background_copies;
+          unprepared_copies += prepared == 0;
+        }
+        return allocate(request);
+      };
+      return resources;
+    }
+  };
+  std::vector<TextRunnerToken> prompt(40);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  const auto copied = [&](PreparedRunner& runner, bool boundary) {
+    TextRunnerPool pool(
+        std::shared_ptr<PreparedRunner>(std::shared_ptr<void>(), &runner), 2);
+    auto request = pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {});
+    if (boundary) {
+      // A checkpoint inside the prompt, as a waiting peer asks for.
+      assert(request.ShareCheckpoint(20) == 20);
+      while (!request.prefill_complete()) {
+        (void)request.Prefill(64);
+        while (request.SnapshotPending())
+          std::this_thread::yield();
+      }
+    } else {
+      Prefill(request);
+      while (!request.PreparePromptSnapshot())
+        std::this_thread::yield();
+    }
+    const auto token = Generate(request);
+    (void)request.Commit();
+    return token;
+  };
+  TextRunnerToken expected = 0;
+  for (const bool boundary : {false, true}) {
+    PreparedRunner runner;
+    expected = copied(runner, boundary);
+    assert(runner.prepared > 0 && runner.background_copies > 0 &&
+           runner.unprepared_copies == 0);
+    // Without its copy the request goes on.
+    PreparedRunner refusing;
+    refusing.refuse = true;
+    assert(copied(refusing, boundary) == expected);
+    assert(refusing.background_copies == 0);
+  }
+}
 void ColdAcquireResetsOnce() {
   auto runner = std::make_shared<Runner>();
   ComponentTextCache cache(runner, 1, 1 << 22, {});
@@ -334,7 +417,7 @@ void FailedRestoreResetsOnce() {
 
 void FailedPostRestoreStepKeepsTheLeaseCold() {
   // A disk restore can succeed and then fail to build the restored history:
-  // RestoredUnshared reserves metadata, and a refused reservation leaves the
+  // RestoredDurable reserves metadata, and a refused reservation leaves the
   // restore flag set while the slot is invalidated. The lease must come back
   // cold - or the caller receives a "restored" lease whose entry has no
   // history and its first capture dereferences null.
@@ -1806,6 +1889,421 @@ void UnbackedDeepRowsSurviveDiskRestart() {
   }
   std::filesystem::remove_all(directory);
 }
+std::uintmax_t ChunkBytes(const std::filesystem::path& directory) {
+  std::uintmax_t bytes{};
+  for (const auto& file :
+       std::filesystem::directory_iterator(directory / "v2" / "chunks"))
+    bytes += file.file_size();
+  return bytes;
+}
+// Report every count that differs, then fail in main: one run shows the excess
+// of each save path.
+int count_failures = 0;
+void ExpectCount(const char* what, std::uintmax_t actual,
+                 std::uintmax_t expected) {
+  if (actual == expected)
+    return;
+  std::fprintf(stderr, "%s: %ju, expected %ju\n", what, actual, expected);
+  ++count_failures;
+}
+// Two append components of four-byte rows.
+constexpr std::uintmax_t kTokenRowBytes = 8;
+struct SavedTurn {
+  std::uint64_t hash{};
+  std::size_t cached{}, pinned{};
+  bool disk{}, resident{};
+};
+// One turn: reuse what the cache holds, run the rest of the prompt, save, and
+// wait until the background write ends. The slot stays live on request.
+SavedTurn SaveTurn(Runner& runner, ComponentTextCache& cache,
+                   const std::vector<TextRunnerToken>& prompt,
+                   bool keep_live = false) {
+  auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+  auto& state = dynamic_cast<State&>(lease->state());
+  SavedTurn turn;
+  turn.cached = lease->cached_tokens();
+  turn.disk = lease->restored_from_disk();
+  const auto rest = std::span(prompt).subspan(turn.cached);
+  runner.adapter->Append(state.slot, rest, rest);
+  turn.hash = runner.adapter->RecurrentHash(state.slot);
+  assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(), false,
+                                   SnapshotPurpose::kContinuation, {}));
+  const auto before = lease->Metrics().persistence->completed;
+  turn.resident = lease->PublishSnapshot(prompt, lease->Capture(), false) != 0;
+  assert(lease->Metrics().disk_queued_bytes > 0);
+  // The queue yields while this lease is busy, so the job still holds its
+  // sources here.
+  turn.pinned = lease->Metrics().persistence->pinned_bytes;
+  if (keep_live)
+    (void)lease->Commit(prompt, {}, prompt);
+  else
+    lease->Invalidate();
+  for (int i = 0; i < 3000 && lease->Metrics().persistence->completed == before;
+       ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(lease->Metrics().persistence->completed == before + 1);
+  return turn;
+}
+std::vector<TextRunnerToken> Conversation(std::size_t tokens,
+                                          TextRunnerToken first = 10) {
+  std::vector<TextRunnerToken> prompt(tokens);
+  std::iota(prompt.begin(), prompt.end(), first);
+  return prompt;
+}
+// The directory holds this many whole checkpoints, the newest of which
+// continues with the same state.
+void ExpectRestores(const std::filesystem::path& directory,
+                    std::uint64_t capacity, std::size_t entries,
+                    const std::vector<TextRunnerToken>& prompt,
+                    std::uint64_t hash) {
+  {
+    // Every manifest finds all of its chunks, before the server cleans up.
+    cache::ResourceLedger ledger({1 << 26, 1 << 26, 0, 0});
+    const cache::DiskStore store(ledger, directory, capacity);
+    assert(store.Stats().rejected_manifests == 0);
+    assert(store.Entries().size() == entries);
+  }
+  auto runner = std::make_shared<Runner>();
+  ComponentTextCache cache(
+      runner, 1, 1 << 24,
+      TextRunnerDiskCacheOptions{.directory = directory.string(),
+                                 .capacity_bytes = capacity});
+  auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+  assert(lease->restored_from_disk() &&
+         lease->cached_tokens() == prompt.size());
+  auto& state = dynamic_cast<State&>(lease->state());
+  assert(runner->adapter->RecurrentHash(state.slot) == hash);
+}
+void RestoredConversationWritesOnlyItsGrowth() {
+  // A conversation restored from disk and saved again adds the rows of the
+  // new turn. The rows it was restored from are on disk already.
+  char pattern[] = "/tmp/superroc-component-growth-test-XXXXXX";
+  const std::filesystem::path directory = mkdtemp(pattern);
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 22,
+                                        .min_checkpoint_step_tokens = 1};
+  constexpr std::size_t kSeed = 256, kStep = 16;
+  std::size_t length = kSeed;
+  std::uint64_t hash{};
+  {
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 24, disk);
+    hash = SaveTurn(*runner, cache, Conversation(length)).hash;
+  }
+  auto stored = ChunkBytes(directory);
+  ExpectCount("bytes of the first save", stored, kSeed * kTokenRowBytes);
+  for (const char* what : {"bytes of the save after a restart",
+                           "bytes of the save after two restarts"}) {
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 24, disk);
+    const auto turn = SaveTurn(*runner, cache, Conversation(length += kStep));
+    assert(turn.disk && turn.resident && turn.cached == length - kStep);
+    hash = turn.hash;
+    const auto now = ChunkBytes(directory);
+    ExpectCount(what, now - stored, kStep * kTokenRowBytes);
+    stored = now;
+    if (length != kSeed + 2 * kStep)
+      continue;
+    // The same execution continues from RAM, then from its live slot.
+    const auto resident = SaveTurn(
+        *runner, cache, Conversation(length += kStep), /*keep_live=*/true);
+    assert(!resident.disk && resident.cached == length - kStep);
+    ExpectCount("bytes of the save after a RAM restore",
+                ChunkBytes(directory) - stored, kStep * kTokenRowBytes);
+    stored = ChunkBytes(directory);
+    const auto live = SaveTurn(*runner, cache, Conversation(length += kStep));
+    assert(!live.disk && live.cached == length - kStep);
+    ExpectCount("bytes of the save of a live conversation",
+                ChunkBytes(directory) - stored, kStep * kTokenRowBytes);
+    hash = live.hash;
+  }
+  ExpectRestores(directory, disk.capacity_bytes, 5, Conversation(length), hash);
+  std::filesystem::remove_all(directory);
+}
+void DirectCaptureExtendsAPublishedCheckpoint() {
+  // The first save fits in RAM. The next one does not and goes straight to
+  // disk: it adds only its new rows to those the first save published.
+  for (const bool keep_live : {true, false}) {
+    char pattern[] = "/tmp/superroc-component-direct-test-XXXXXX";
+    const std::filesystem::path directory = mkdtemp(pattern);
+    const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                          .capacity_bytes = 1 << 22,
+                                          .min_checkpoint_step_tokens = 1};
+    constexpr std::size_t kSeed = 240, kStep = 48;
+    std::uint64_t hash{};
+    {
+      auto runner = std::make_shared<Runner>();
+      // The first save takes 120 blocks, the second needs 24 more.
+      runner->row_blocks = 128;
+      ComponentTextCache cache(runner, 1, 1 << 24, disk);
+      assert(SaveTurn(*runner, cache, Conversation(kSeed), keep_live).resident);
+      const auto stored = ChunkBytes(directory);
+      ExpectCount("bytes of the save in RAM", stored, kSeed * kTokenRowBytes);
+      // A direct save reads its new rows from the slot, which stays live.
+      const auto direct = SaveTurn(*runner, cache, Conversation(kSeed + kStep),
+                                   /*keep_live=*/true);
+      assert(!direct.resident && !direct.disk && direct.cached == kSeed);
+      ExpectCount(keep_live ? "bytes of the direct save of a live conversation"
+                            : "bytes of the direct save after a RAM restore",
+                  ChunkBytes(directory) - stored, kStep * kTokenRowBytes);
+      hash = direct.hash;
+    }
+    ExpectRestores(directory, disk.capacity_bytes, 2,
+                   Conversation(kSeed + kStep), hash);
+    std::filesystem::remove_all(directory);
+  }
+}
+void QueuedSaveHoldsOnlyUnpublishedRows() {
+  // Rows that a published checkpoint holds need no copy in RAM while the job
+  // waits for the worker.
+  char pattern[] = "/tmp/superroc-component-pins-test-XXXXXX";
+  const std::filesystem::path directory = mkdtemp(pattern);
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 22,
+                                        .min_checkpoint_step_tokens = 1};
+  constexpr std::size_t kSeed = 256, kStep = 16, kPrivateBlock = 64;
+  std::uint64_t hash{};
+  {
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 24, disk);
+    ExpectCount("bytes in the sources of the first save",
+                SaveTurn(*runner, cache, Conversation(kSeed)).pinned,
+                kSeed * kTokenRowBytes + kPrivateBlock);
+    const auto turn = SaveTurn(*runner, cache, Conversation(kSeed + kStep));
+    ExpectCount("bytes in the sources of the second save", turn.pinned,
+                kStep * kTokenRowBytes + kPrivateBlock);
+    hash = turn.hash;
+  }
+  ExpectRestores(directory, disk.capacity_bytes, 2, Conversation(kSeed + kStep),
+                 hash);
+  std::filesystem::remove_all(directory);
+}
+void EvictionBetweenQueueAndPublishKeepsChunksWhole() {
+  char pattern[] = "/tmp/superroc-component-evict-test-XXXXXX";
+  const std::filesystem::path directory = mkdtemp(pattern);
+  TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                  .capacity_bytes = 1 << 22,
+                                  .min_checkpoint_step_tokens = 1};
+  constexpr std::size_t kSeed = 256, kStep = 16;
+  {
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 24, disk);
+    (void)SaveTurn(*runner, cache, Conversation(kSeed));
+  }
+  // No room for both checkpoints: the queued job evicts the one it extends,
+  // whose chunk files leave with it, and still publishes a whole one.
+  disk.capacity_bytes = ManagedBytes(directory) + 1024;
+  std::uint64_t hash{};
+  {
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 24, disk);
+    const auto turn = SaveTurn(*runner, cache, Conversation(kSeed + kStep));
+    assert(turn.disk && turn.cached == kSeed);
+    hash = turn.hash;
+  }
+  ExpectCount("bytes of the only checkpoint left", ChunkBytes(directory),
+              (kSeed + kStep) * kTokenRowBytes);
+  ExpectRestores(directory, disk.capacity_bytes, 1, Conversation(kSeed + kStep),
+                 hash);
+  // Room for the extended conversation, not for another one as well. The
+  // other one is written first and looks for a checkpoint to evict while the
+  // extension waits in the queue. A write that finds no room evicts at once,
+  // so a short save in front of both holds the writer until the extension is
+  // queued, however slow the disk is.
+  disk.capacity_bytes = ManagedBytes(directory) * 5 / 2;
+  const auto extended = Conversation(kSeed + 2 * kStep);
+  const auto other = Conversation(2 * kSeed, 100000);
+  const auto brief = Conversation(kStep, 200000);
+  {
+    auto runner = std::make_shared<Runner>();
+    std::promise<void> queued;
+    runner->background_stream = [gate = queued.get_future().share()] {
+      gate.wait();
+    };
+    ComponentTextCache cache(runner, 3, 1 << 24, disk);
+    struct Save {
+      const std::vector<TextRunnerToken>* prompt;
+      std::unique_ptr<ComponentTextCache::Lease> lease;
+      std::unique_ptr<TextRunnerSnapshot> snapshot;
+    };
+    std::vector<Save> saves;
+    // The held writer keeps the lock that a restore needs: read the stored
+    // conversation back before anything is queued.
+    for (const auto* prompt : {&brief, &other, &extended}) {
+      auto lease = cache.Acquire(*prompt, {}, {}, true, 0, true);
+      auto& state = dynamic_cast<State&>(lease->state());
+      const auto rest = std::span(*prompt).subspan(lease->cached_tokens());
+      runner->adapter->Append(state.slot, rest, rest);
+      hash = runner->adapter->RecurrentHash(state.slot);
+      assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt->size(),
+                                       false, SnapshotPurpose::kContinuation,
+                                       {}));
+      auto snapshot = lease->Capture();
+      saves.push_back({prompt, std::move(lease), std::move(snapshot)});
+    }
+    const auto& last = *saves.back().lease;
+    assert(last.restored_from_disk());
+    for (auto& save : saves) {
+      assert(save.lease->PublishSnapshot(*save.prompt, std::move(save.snapshot),
+                                         false));
+      assert(save.lease->Metrics().disk_queued_bytes > 0);
+    }
+    assert(last.Metrics().persistence->pending == saves.size());
+    queued.set_value();
+    for (const auto& save : saves)
+      save.lease->Invalidate();
+    const auto settled = [&] {
+      const auto stats = *last.Metrics().persistence;
+      return stats.completed + stats.failed;
+    };
+    for (int i = 0; i < 3000 && settled() < saves.size(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // The other one evicted the short save, found the stored conversation
+    // held by the waiting extension, and gave up.
+    ExpectCount("saves written beside the waiting extension",
+                last.Metrics().persistence->completed, 2);
+    ExpectCount("saves refused beside the waiting extension",
+                last.Metrics().persistence->failed, 1);
+  }
+  ExpectRestores(directory, disk.capacity_bytes, 2, extended, hash);
+  std::filesystem::remove_all(directory);
+}
+void HopelessCaptureKeepsSavedPrompts() {
+  // 128 row blocks: a queued disk job holds 64, two saved prompts 16 each.
+  // A capture of 96 more cannot fit even without those two prompts, so they
+  // stay in RAM and the capture goes to disk.
+  char pattern[] = "/tmp/superroc-component-hopeless-test-XXXXXX";
+  const std::filesystem::path directory = mkdtemp(pattern);
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 22,
+                                        .min_checkpoint_step_tokens = 1};
+  {
+    auto runner = std::make_shared<Runner>();
+    runner->row_blocks = 128;
+    runner->private_blocks = 8;
+    ComponentTextCache cache(runner, 2, 1 << 24, disk);
+    const auto first = Conversation(32, 1000), second = Conversation(32, 2000);
+    assert(SaveTurn(*runner, cache, first).resident);
+    assert(SaveTurn(*runner, cache, second).resident);
+    std::vector<std::unique_ptr<ComponentTextCache::Lease>> leases;
+    for (const auto& prompt :
+         {Conversation(128, 3000), Conversation(192, 4000)}) {
+      auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+      auto& state = dynamic_cast<State&>(lease->state());
+      runner->adapter->Append(state.slot, prompt, prompt);
+      assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(),
+                                       false, SnapshotPurpose::kContinuation,
+                                       {}));
+      const auto resident =
+          lease->PublishSnapshot(prompt, lease->Capture(), false);
+      assert((resident != 0) == leases.empty());
+      assert(lease->Metrics().disk_queued_bytes > 0);
+      leases.push_back(std::move(lease));
+    }
+    for (const auto& lease : leases)
+      lease->Invalidate();
+    for (const auto& prompt : {first, second}) {
+      auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+      assert(lease->cached_tokens() == prompt.size());
+      ExpectCount(
+          "bytes read from disk for a saved prompt",
+          lease->restored_from_disk() ? lease->restored_snapshot_bytes() : 0,
+          0);
+    }
+  }
+  std::filesystem::remove_all(directory);
+}
+void ManyStoredConversationsKeepSaving() {
+  // The disk budget holds every conversation, but what the server knows about
+  // each one takes RAM. When that runs out, the oldest ones leave: new ones
+  // are still saved, and a restart opens the directory.
+  char pattern[] = "/tmp/superroc-component-metadata-test-XXXXXX";
+  const std::filesystem::path directory = mkdtemp(pattern);
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 1};
+  constexpr std::size_t kRam = 1 << 18, kConversations = 60, kTokens = 32;
+  std::size_t saved = 0;
+  {
+    auto runner = std::make_shared<Runner>();
+    runner->row_blocks = 64;
+    runner->private_blocks = 16;
+    ComponentTextCache cache(runner, 1, kRam, disk);
+    for (std::size_t i = 1; i <= kConversations; ++i) {
+      const auto prompt = Conversation(kTokens, 1000 * i);
+      auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+      auto& state = dynamic_cast<State&>(lease->state());
+      runner->adapter->Append(state.slot, prompt, prompt);
+      assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(),
+                                       false, SnapshotPurpose::kContinuation,
+                                       {}));
+      assert(lease->PublishSnapshot(prompt, lease->Capture(), false));
+      lease->Invalidate();
+      auto stats = *lease->Metrics().persistence;
+      for (int wait = 0; wait < 3000 && stats.pending; ++wait) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        stats = *lease->Metrics().persistence;
+      }
+      saved = stats.completed;
+    }
+  }
+  ExpectCount("conversations saved", saved, kConversations);
+  {
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, kRam, disk);
+    const auto prompt = Conversation(kTokens, 1000 * kConversations);
+    const auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+    ExpectCount("tokens of the newest one after a restart",
+                lease->cached_tokens(), kTokens);
+  }
+  std::filesystem::remove_all(directory);
+}
+void SaveThatCannotFitKeepsTheStoredOnes() {
+  // What the server knows about one long conversation takes more RAM than all
+  // stored ones together give back. Its save fails, and they stay.
+  char pattern[] = "/tmp/superroc-component-hopeless-test-XXXXXX";
+  const std::filesystem::path directory = mkdtemp(pattern);
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 1};
+  constexpr std::size_t kRam = 1 << 18, kConversations = 4, kTokens = 32;
+  constexpr std::size_t kLong = 320;
+  auto runner = std::make_shared<Runner>();
+  runner->row_blocks = 512;
+  runner->private_blocks = 16;
+  ComponentTextCache cache(runner, 1, kRam, disk);
+  const auto save = [&](std::size_t tokens, std::size_t seed) {
+    const auto prompt = Conversation(tokens, seed);
+    auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+    auto& state = dynamic_cast<State&>(lease->state());
+    runner->adapter->Append(state.slot, prompt, prompt);
+    assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(),
+                                     false, SnapshotPurpose::kContinuation,
+                                     {}));
+    assert(lease->PublishSnapshot(prompt, lease->Capture(), false));
+    lease->Invalidate();
+    auto stats = *lease->Metrics().persistence;
+    for (int wait = 0; wait < 3000 && stats.pending; ++wait) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      stats = *lease->Metrics().persistence;
+    }
+    return stats;
+  };
+  for (std::size_t i = 1; i <= kConversations; ++i)
+    ExpectCount("short conversations saved", save(kTokens, 1000 * i).completed,
+                i);
+  const auto stored = [&] {
+    return std::distance(
+        std::filesystem::directory_iterator(directory / "v2" / "manifests"),
+        {});
+  };
+  ExpectCount("files of the short ones", stored(), kConversations);
+  const auto stats = save(kLong, 1000000);
+  ExpectCount("saves after the long one", stats.completed, kConversations);
+  ExpectCount("failed saves", stats.failed, 1);
+  ExpectCount("stored conversations after it", stored(), kConversations);
+  std::filesystem::remove_all(directory);
+}
 }  // namespace
 int main() {
   PublishedResidentCheckpointKeepsDiskStep();
@@ -1815,6 +2313,7 @@ int main() {
   CompletedCancelledPromptGetsARetrySnapshot();
   BudgetUsesAllocatedSlotsInsteadOfLazyStateClaim();
   InPassCapturePreservesBoundaryAndLiveTail();
+  BackgroundCopyIsPreparedByTheModelThread();
   ColdAcquireResetsOnce();
   FailedRestoreResetsOnce();
   FailedPostRestoreStepKeepsTheLeaseCold();
@@ -1842,4 +2341,12 @@ int main() {
   GridDoesNotSuppressFirstDiskPrompt();
   NearTailDiskBranchSurvivesRestart();
   UnbackedDeepRowsSurviveDiskRestart();
+  RestoredConversationWritesOnlyItsGrowth();
+  DirectCaptureExtendsAPublishedCheckpoint();
+  QueuedSaveHoldsOnlyUnpublishedRows();
+  EvictionBetweenQueueAndPublishKeepsChunksWhole();
+  HopelessCaptureKeepsSavedPrompts();
+  ManyStoredConversationsKeepSaving();
+  SaveThatCannotFitKeepsTheStoredOnes();
+  return count_failures != 0;
 }

@@ -1,15 +1,11 @@
-#include "src/core/gguf_reader.hpp"
-#include "src/models/qwen/moe/forward_moe.hpp"
-#include "src/models/qwen/moe/qwen_moe_ffn.hpp"
-#include "src/models/qwen/moe/qwen_moe_route.hpp"
-
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -17,6 +13,15 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "src/core/gguf_reader.hpp"
+#include "src/models/qwen/moe/forward_moe.hpp"
+#include "src/models/qwen/moe/qwen_moe_ffn.hpp"
+#include "src/models/qwen/moe/qwen_moe_route.hpp"
+#include "tests/testing/or_inf.hpp"
+#include "tests/testing/step_set.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -27,19 +32,20 @@ void Expect(bool ok, const std::string& msg) {
   }
 }
 
-// exists() throws or says yes for a fixture the user cannot read; open it instead.
+// exists() throws or says yes for a fixture the user cannot read; open it
+// instead.
 bool FixtureReadable(const std::string& p) {
   std::ifstream f(p, std::ios::binary);
   return f.good();
 }
 
-#define HIP_REQUIRE(expr)                                                    \
-  do {                                                                       \
-    const hipError_t err_ = (expr);                                          \
-    if (err_ != hipSuccess) {                                                \
-      std::cerr << "FAIL hip " << hipGetErrorString(err_) << "\n";         \
-      std::exit(1);                                                          \
-    }                                                                        \
+#define HIP_REQUIRE(expr)                                          \
+  do {                                                             \
+    const hipError_t err_ = (expr);                                \
+    if (err_ != hipSuccess) {                                      \
+      std::cerr << "FAIL hip " << hipGetErrorString(err_) << "\n"; \
+      std::exit(1);                                                \
+    }                                                              \
   } while (0)
 
 struct DeviceF32 {
@@ -158,31 +164,33 @@ void Compare(const std::vector<float>& x, const std::vector<float>& gate, int k,
             << " logit_cosine=" << logit_cosine
             << " logit_max_abs=" << logit_max_abs
             << " ids_match=1 weight_cosine=" << cosine
-            << " weight_sum_cpu=" << cpu_sum
-            << " weight_sum_gpu=" << gpu_sum << "\n";
+            << " weight_sum_cpu=" << cpu_sum << " weight_sum_gpu=" << gpu_sum
+            << "\n";
   Expect(cosine >= 0.999999F, std::string(name) + " weight cosine");
   // Old unnormalised weights sum to the top-8 mass, not 1. Both ends divide
   // by their own rank-order sum, so each sum is 1 even when the probs differ
   // by a few ulp.
-  Expect(std::fabs(cpu_sum - 1.0F) < 1.0e-4F, std::string(name) + " cpu renorm");
-  Expect(std::fabs(gpu_sum - 1.0F) < 1.0e-3F, std::string(name) + " gpu renorm");
+  Expect(std::fabs(cpu_sum - 1.0F) < 1.0e-4F,
+         std::string(name) + " cpu renorm");
+  Expect(std::fabs(gpu_sum - 1.0F) < 1.0e-3F,
+         std::string(name) + " gpu renorm");
 }
 
 // Super Roc QRH: host reference of the one-wave head (same rule as the
 // device: bigger logit first, equal logits -> lower id, NaN read as -inf;
 // weights = softmax over the picked logits in rank order).
-void QrhRefHead(const float* l, int n_expert, int n_used, int* ids,
-                float* w) {
+void QrhRefHead(const float* l, int n_expert, int n_used, int* ids, float* w) {
   const float inf = std::numeric_limits<float>::infinity();
   std::vector<std::pair<float, int>> c(static_cast<std::size_t>(n_expert));
   for (int e = 0; e < n_expert; ++e) {
     const float x = l[e];
     c[static_cast<std::size_t>(e)] = {std::isnan(x) ? -inf : x, e};
   }
-  std::sort(c.begin(), c.end(), [](const std::pair<float, int>& a,
-                                   const std::pair<float, int>& b) {
-    return a.first > b.first || (a.first == b.first && a.second < b.second);
-  });
+  std::sort(c.begin(), c.end(),
+            [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+              return a.first > b.first ||
+                     (a.first == b.first && a.second < b.second);
+            });
   const float top = c[0].first;
   float ex[8];
   float sum = 0.0F;
@@ -295,19 +303,23 @@ void QrhHeadCases() {
                             hipMemcpyDeviceToHost));
       HIP_REQUIRE(hipMemcpy(sw.data(), d_w1.p, sw.size() * sizeof(float),
                             hipMemcpyDeviceToHost));
-      bool ok = std::memcmp(sid.data(), bid.data() + o, sid.size() * sizeof(int)) == 0 &&
-                std::memcmp(sw.data(), bw.data() + o, sw.size() * sizeof(float)) == 0;
+      bool ok =
+          std::memcmp(sid.data(), bid.data() + o, sid.size() * sizeof(int)) ==
+              0 &&
+          std::memcmp(sw.data(), bw.data() + o, sw.size() * sizeof(float)) == 0;
       for (int r = 0; r < nu; ++r) {
         const float g = sw[static_cast<std::size_t>(r)];
         const float w = rw[o + static_cast<std::size_t>(r)];
-        if (sid[static_cast<std::size_t>(r)] != rid[o + static_cast<std::size_t>(r)]) {
+        if (sid[static_cast<std::size_t>(r)] !=
+            rid[o + static_cast<std::size_t>(r)]) {
           ok = false;
         }
         if (w == 0.0F) {
           ok = ok && g == 0.0F;
         } else {
-          const double rel = std::fabs(static_cast<double>(g) - w) / std::fabs(static_cast<double>(w));
-          worst_rel = std::max(worst_rel, rel);
+          const double rel = std::fabs(static_cast<double>(g) - w) /
+                             std::fabs(static_cast<double>(w));
+          worst_rel = std::max(worst_rel, OrInf(rel));
           ok = ok && rel <= 2.0e-6;
         }
       }
@@ -333,16 +345,120 @@ void QrhHeadCases() {
   Expect(mismatched == 0, "qrh head vs reference");
 }
 
+// Router logits against the same sums on the processor, bit for bit: thread t
+// of 256 adds the elements t, t + 256, ... with one rounding per product and
+// sum, and the 256 partials meet in a tree with t and t + 128 first.
+void RouterLogitsBits() {
+  int cases = 0;
+  int wrong = 0;
+  std::uint32_t s = 0x1234567U;
+  const auto next = [&s] {
+    s = s * 1664525U + 1013904223U;
+    return static_cast<float>(static_cast<int>(s >> 8) - (1 << 23)) / 9.1e6F;
+  };
+  for (const int k : {32, 224, 256, 288, 1792, 2048, 2080, 2560, 4096, 4128}) {
+    const int n_expert = k == 32 ? 64 : 256;
+    constexpr int kUsed = 8;
+    constexpr int kRows = 4;
+    std::vector<float> x(static_cast<std::size_t>(kRows) * k);
+    std::vector<float> g(static_cast<std::size_t>(n_expert) * k);
+    for (float& v : x) v = next();
+    for (float& v : g) v = next();
+    std::vector<float> want(static_cast<std::size_t>(kRows) * n_expert);
+    for (int r = 0; r < kRows; ++r) {
+      for (int e = 0; e < n_expert; ++e) {
+        std::array<float, 256> part{};
+        for (int i = 0; i < k; ++i) {
+          float& p = part[static_cast<std::size_t>(i % 256)];
+          p = std::fma(g[static_cast<std::size_t>(e) * k + i],
+                       x[static_cast<std::size_t>(r) * k + i], p);
+        }
+        for (std::size_t half = 128; half > 0; half >>= 1) {
+          for (std::size_t t = 0; t < half; ++t) part[t] += part[t + half];
+        }
+        want[static_cast<std::size_t>(r) * n_expert + e] = part[0];
+      }
+    }
+    DeviceF32 d_x(x.size());
+    DeviceF32 d_g(g.size());
+    HIP_REQUIRE(hipMemcpy(d_x.p, x.data(), x.size() * sizeof(float),
+                          hipMemcpyHostToDevice));
+    HIP_REQUIRE(hipMemcpy(d_g.p, g.data(), g.size() * sizeof(float),
+                          hipMemcpyHostToDevice));
+    for (int rows = 1; rows <= kRows; ++rows) {
+      DeviceF32 d_l(static_cast<std::size_t>(rows) * n_expert);
+      DeviceF32 d_w(static_cast<std::size_t>(rows) * kUsed);
+      DeviceI32 d_i(static_cast<std::size_t>(rows) * kUsed);
+      Expect(LaunchQwenMoeRouteRows(d_x.p, d_g.p, k, n_expert, rows, kUsed,
+                                    d_l.p, d_i.p, d_w.p, nullptr, nullptr,
+                                    nullptr) == 0,
+             "router bits launch");
+      HIP_REQUIRE(hipDeviceSynchronize());
+      std::vector<float> l(static_cast<std::size_t>(rows) * n_expert);
+      HIP_REQUIRE(hipMemcpy(l.data(), d_l.p, l.size() * sizeof(float),
+                            hipMemcpyDeviceToHost));
+      ++cases;
+      if (std::memcmp(l.data(), want.data(), l.size() * sizeof(float)) != 0) {
+        ++wrong;
+        std::cerr << "router bits differ: k " << k << " rows " << rows << "\n";
+      }
+    }
+  }
+  std::cout << "router logits against the processor: " << cases << " cases, "
+            << wrong << " wrong\n";
+  Expect(wrong == 0, "router logits bit for bit");
+}
+
+// Time of one launch pair for 1 to 4 rows, the median of 15.
+void RouterBench() {
+  constexpr int k = 2048;
+  constexpr int n_expert = 256;
+  DeviceF32 d_x(4U * k);
+  DeviceF32 d_g(static_cast<std::size_t>(n_expert) * k);
+  HIP_REQUIRE(hipMemset(d_x.p, 0, 4U * k * sizeof(float)));
+  HIP_REQUIRE(hipMemset(d_g.p, 0, static_cast<std::size_t>(n_expert) * k *
+                                      sizeof(float)));
+  DeviceF32 d_l(4U * n_expert);
+  DeviceF32 d_w(32);
+  DeviceI32 d_i(32);
+  hipEvent_t start = nullptr;
+  hipEvent_t stop = nullptr;
+  HIP_REQUIRE(hipEventCreate(&start));
+  HIP_REQUIRE(hipEventCreate(&stop));
+  for (int rows = 1; rows <= 4; ++rows) {
+    std::vector<float> us;
+    for (int i = 0; i < 15; ++i) {
+      constexpr int kIters = 40;
+      HIP_REQUIRE(hipEventRecord(start, nullptr));
+      for (int j = 0; j < kIters; ++j) {
+        Expect(LaunchQwenMoeRouteRows(d_x.p, d_g.p, k, n_expert, rows, 8, d_l.p,
+                                      d_i.p, d_w.p, nullptr, nullptr,
+                                      nullptr) == 0,
+               "router bench");
+      }
+      HIP_REQUIRE(hipEventRecord(stop, nullptr));
+      HIP_REQUIRE(hipEventSynchronize(stop));
+      float ms = 0.0F;
+      HIP_REQUIRE(hipEventElapsedTime(&ms, start, stop));
+      us.push_back(ms * 1000.0F / kIters);
+    }
+    std::sort(us.begin(), us.end());
+    std::cout << "router launch pair, " << rows << " rows: " << us[7]
+              << " us\n";
+  }
+  HIP_REQUIRE(hipEventDestroy(start));
+  HIP_REQUIRE(hipEventDestroy(stop));
+}
+
 // Super Roc QVB: LaunchQwenMoeRouteRows (1..4 rows, with and without the
 // shared-expert gate) must match per-row LaunchQwenMoeRoute +
 // LaunchQwenMoeShexpSigmoid bit for bit on real KAT layer-0 router weights.
 bool QvbRowsCases() {
   const char* path_env = std::getenv("KAT_GGUF");
   const std::string path =
-      path_env != nullptr
-          ? path_env
-          : "/path/to/models/swap/kat-coder/"
-            "KAT-Coder-V2.5-Dev-Q4_0_ROCMFP4_STRIX-MTP.gguf";
+      path_env != nullptr ? path_env
+                          : "/path/to/models/swap/kat-coder/"
+                            "KAT-Coder-V2.5-Dev-Q4_0_ROCMFP4_STRIX-MTP.gguf";
   if (!FixtureReadable(path)) {
     std::cout << "SKIP: KAT GGUF not found: " << path << " (set KAT_GGUF)\n";
     return false;
@@ -350,7 +466,8 @@ bool QvbRowsCases() {
   std::string error;
   auto reader = superroc::core::GgufReader::OpenFile(path, &error);
   Expect(reader != nullptr, "qvb open: " + error);
-  auto weights = superroc::models::QwenModelWeights::LoadFromGguf(*reader, &error);
+  auto weights =
+      superroc::models::QwenModelWeights::LoadFromGguf(*reader, &error);
   Expect(weights.has_value(), "qvb bind: " + error);
   const auto& gate = weights->layers[0].ffn_gate_inp;
   const auto& shexp = weights->layers[0].ffn_gate_inp_shexp;
@@ -377,21 +494,23 @@ bool QvbRowsCases() {
   DeviceF32 d_x(x.size());
   DeviceF32 d_gate(g.size());
   DeviceF32 d_shexp(sv.size());
-  HIP_REQUIRE(hipMemcpy(d_x.p, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
-  HIP_REQUIRE(hipMemcpy(d_gate.p, g.data(), g.size() * sizeof(float), hipMemcpyHostToDevice));
-  HIP_REQUIRE(hipMemcpy(d_shexp.p, sv.data(), sv.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_REQUIRE(hipMemcpy(d_x.p, x.data(), x.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+  HIP_REQUIRE(hipMemcpy(d_gate.p, g.data(), g.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+  HIP_REQUIRE(hipMemcpy(d_shexp.p, sv.data(), sv.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
   // Per-row reference.
   DeviceF32 d_lr(static_cast<std::size_t>(kRows) * n_expert);
   DeviceF32 d_wr(static_cast<std::size_t>(kRows) * n_used);
   DeviceI32 d_ir(static_cast<std::size_t>(kRows) * n_used);
   DeviceF32 d_sr(kRows);
   for (int r = 0; r < kRows; ++r) {
-    Expect(LaunchQwenMoeRoute(d_x.p + static_cast<std::size_t>(r) * k, d_gate.p, k,
-                              n_expert, n_used,
-                              d_lr.p + static_cast<std::size_t>(r) * n_expert,
-                              d_ir.p + static_cast<std::size_t>(r) * n_used,
-                              d_wr.p + static_cast<std::size_t>(r) * n_used,
-                              nullptr) == 0,
+    Expect(LaunchQwenMoeRoute(
+               d_x.p + static_cast<std::size_t>(r) * k, d_gate.p, k, n_expert,
+               n_used, d_lr.p + static_cast<std::size_t>(r) * n_expert,
+               d_ir.p + static_cast<std::size_t>(r) * n_used,
+               d_wr.p + static_cast<std::size_t>(r) * n_used, nullptr) == 0,
            "qvb ref route");
     Expect(LaunchQwenMoeShexpSigmoid(d_x.p + static_cast<std::size_t>(r) * k,
                                      d_shexp.p, k, 1, d_sr.p + r, nullptr) == 0,
@@ -402,10 +521,14 @@ bool QvbRowsCases() {
   std::vector<float> wr(static_cast<std::size_t>(kRows) * n_used);
   std::vector<int> ir(static_cast<std::size_t>(kRows) * n_used);
   std::vector<float> sr(kRows);
-  HIP_REQUIRE(hipMemcpy(lr.data(), d_lr.p, lr.size() * sizeof(float), hipMemcpyDeviceToHost));
-  HIP_REQUIRE(hipMemcpy(wr.data(), d_wr.p, wr.size() * sizeof(float), hipMemcpyDeviceToHost));
-  HIP_REQUIRE(hipMemcpy(ir.data(), d_ir.p, ir.size() * sizeof(int), hipMemcpyDeviceToHost));
-  HIP_REQUIRE(hipMemcpy(sr.data(), d_sr.p, sr.size() * sizeof(float), hipMemcpyDeviceToHost));
+  HIP_REQUIRE(hipMemcpy(lr.data(), d_lr.p, lr.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+  HIP_REQUIRE(hipMemcpy(wr.data(), d_wr.p, wr.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+  HIP_REQUIRE(hipMemcpy(ir.data(), d_ir.p, ir.size() * sizeof(int),
+                        hipMemcpyDeviceToHost));
+  HIP_REQUIRE(hipMemcpy(sr.data(), d_sr.p, sr.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
   int mismatched = 0;
   int cases = 0;
   for (int rows = 1; rows <= kRows; ++rows) {
@@ -424,19 +547,26 @@ bool QvbRowsCases() {
       std::vector<float> w(static_cast<std::size_t>(rows) * n_used);
       std::vector<int> id(static_cast<std::size_t>(rows) * n_used);
       std::vector<float> sg(rows);
-      HIP_REQUIRE(hipMemcpy(l.data(), d_l.p, l.size() * sizeof(float), hipMemcpyDeviceToHost));
-      HIP_REQUIRE(hipMemcpy(w.data(), d_w.p, w.size() * sizeof(float), hipMemcpyDeviceToHost));
-      HIP_REQUIRE(hipMemcpy(id.data(), d_i.p, id.size() * sizeof(int), hipMemcpyDeviceToHost));
-      bool ok = std::memcmp(l.data(), lr.data(), l.size() * sizeof(float)) == 0 &&
-                std::memcmp(w.data(), wr.data(), w.size() * sizeof(float)) == 0 &&
-                std::memcmp(id.data(), ir.data(), id.size() * sizeof(int)) == 0;
+      HIP_REQUIRE(hipMemcpy(l.data(), d_l.p, l.size() * sizeof(float),
+                            hipMemcpyDeviceToHost));
+      HIP_REQUIRE(hipMemcpy(w.data(), d_w.p, w.size() * sizeof(float),
+                            hipMemcpyDeviceToHost));
+      HIP_REQUIRE(hipMemcpy(id.data(), d_i.p, id.size() * sizeof(int),
+                            hipMemcpyDeviceToHost));
+      bool ok =
+          std::memcmp(l.data(), lr.data(), l.size() * sizeof(float)) == 0 &&
+          std::memcmp(w.data(), wr.data(), w.size() * sizeof(float)) == 0 &&
+          std::memcmp(id.data(), ir.data(), id.size() * sizeof(int)) == 0;
       if (with_shexp) {
-        HIP_REQUIRE(hipMemcpy(sg.data(), d_s.p, sg.size() * sizeof(float), hipMemcpyDeviceToHost));
-        ok = ok && std::memcmp(sg.data(), sr.data(), sg.size() * sizeof(float)) == 0;
+        HIP_REQUIRE(hipMemcpy(sg.data(), d_s.p, sg.size() * sizeof(float),
+                              hipMemcpyDeviceToHost));
+        ok = ok &&
+             std::memcmp(sg.data(), sr.data(), sg.size() * sizeof(float)) == 0;
       }
       if (!ok) {
         ++mismatched;
-        std::cerr << "QVB mismatch rows=" << rows << " shexp=" << with_shexp << "\n";
+        std::cerr << "QVB mismatch rows=" << rows << " shexp=" << with_shexp
+                  << "\n";
       }
       ++cases;
     }
@@ -444,9 +574,10 @@ bool QvbRowsCases() {
   Expect(LaunchQwenMoeRouteRows(d_x.p, d_gate.p, k, n_expert, 5, n_used, d_lr.p,
                                 d_ir.p, d_wr.p, nullptr, nullptr, nullptr) == 1,
          "qvb rows > 4 rejected");
-  Expect(LaunchQwenMoeRouteRows(d_x.p, d_gate.p, k, n_expert, 1, n_used, d_lr.p,
-                                d_ir.p, d_wr.p, d_shexp.p, nullptr, nullptr) == 1,
-         "qvb shexp without sig rejected");
+  Expect(
+      LaunchQwenMoeRouteRows(d_x.p, d_gate.p, k, n_expert, 1, n_used, d_lr.p,
+                             d_ir.p, d_wr.p, d_shexp.p, nullptr, nullptr) == 1,
+      "qvb shexp without sig rejected");
   std::cout << "QVB rows vs per-row: " << cases << " cases, " << mismatched
             << " mismatched\n";
   Expect(mismatched == 0, "qvb rows bit-identical");
@@ -455,7 +586,8 @@ bool QvbRowsCases() {
 
 }  // namespace
 
-// Fewer routed experts keep the share they have among the count they were selected from.
+// Fewer routed experts keep the share they have among the count they were
+// selected from.
 static void RouteSelectCase() {
   constexpr int ne = 64;
   constexpr int nu = 8;
@@ -469,27 +601,45 @@ static void RouteSelectCase() {
   DeviceF32 d_all_w(nu);
   DeviceI32 d_few_id(nu);
   DeviceF32 d_few_w(nu);
-  HIP_REQUIRE(hipMemcpy(d_l.p, lg.data(), lg.size() * sizeof(float), hipMemcpyHostToDevice));
-  Expect(LaunchQwenMoeRouteHeadForTest(d_l.p, 0, ne, nu, d_all_id.p, d_all_w.p, nullptr) == 0,
+  HIP_REQUIRE(hipMemcpy(d_l.p, lg.data(), lg.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+  Expect(LaunchQwenMoeRouteHeadForTest(d_l.p, 0, ne, nu, d_all_id.p, d_all_w.p,
+                                       nullptr) == 0,
          "select all launch");
-  Expect(LaunchQwenMoeRouteHeadForTest(d_l.p, 0, ne, fewer, d_few_id.p, d_few_w.p, nullptr, nu) == 0,
+  Expect(LaunchQwenMoeRouteHeadForTest(d_l.p, 0, ne, fewer, d_few_id.p,
+                                       d_few_w.p, nullptr, nu) == 0,
          "select fewer launch");
   HIP_REQUIRE(hipDeviceSynchronize());
   std::vector<int> all_id(nu), few_id(nu);
   std::vector<float> all_w(nu), few_w(nu);
-  HIP_REQUIRE(hipMemcpy(all_id.data(), d_all_id.p, nu * sizeof(int), hipMemcpyDeviceToHost));
-  HIP_REQUIRE(hipMemcpy(all_w.data(), d_all_w.p, nu * sizeof(float), hipMemcpyDeviceToHost));
-  HIP_REQUIRE(hipMemcpy(few_id.data(), d_few_id.p, nu * sizeof(int), hipMemcpyDeviceToHost));
-  HIP_REQUIRE(hipMemcpy(few_w.data(), d_few_w.p, nu * sizeof(float), hipMemcpyDeviceToHost));
+  HIP_REQUIRE(hipMemcpy(all_id.data(), d_all_id.p, nu * sizeof(int),
+                        hipMemcpyDeviceToHost));
+  HIP_REQUIRE(hipMemcpy(all_w.data(), d_all_w.p, nu * sizeof(float),
+                        hipMemcpyDeviceToHost));
+  HIP_REQUIRE(hipMemcpy(few_id.data(), d_few_id.p, nu * sizeof(int),
+                        hipMemcpyDeviceToHost));
+  HIP_REQUIRE(hipMemcpy(few_w.data(), d_few_w.p, nu * sizeof(float),
+                        hipMemcpyDeviceToHost));
   bool same = true;
   for (int r = 0; r < fewer; ++r) {
-    same = same && all_id[static_cast<std::size_t>(r)] == few_id[static_cast<std::size_t>(r)] &&
-           all_w[static_cast<std::size_t>(r)] == few_w[static_cast<std::size_t>(r)];
+    same = same &&
+           all_id[static_cast<std::size_t>(r)] ==
+               few_id[static_cast<std::size_t>(r)] &&
+           all_w[static_cast<std::size_t>(r)] ==
+               few_w[static_cast<std::size_t>(r)];
   }
   Expect(same, "fewer experts keep their weights");
 }
 
-int main() {
+int main(int argc, char** argv) {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
+  RouterLogitsBits();
+  if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+    RouterBench();
+    return 0;
+  }
   RouteSelectCase();
   Expect(LaunchQwenMoeRoute(nullptr, nullptr, 32, 32, 8, nullptr, nullptr,
                             nullptr, nullptr) == 1,
@@ -528,10 +678,9 @@ int main() {
 
   const char* path_env = std::getenv("KAT_GGUF");
   const std::string path =
-      path_env != nullptr
-          ? path_env
-          : "/path/to/models/swap/kat-coder/"
-            "KAT-Coder-V2.5-Dev-Q4_0_ROCMFP4_STRIX-MTP.gguf";
+      path_env != nullptr ? path_env
+                          : "/path/to/models/swap/kat-coder/"
+                            "KAT-Coder-V2.5-Dev-Q4_0_ROCMFP4_STRIX-MTP.gguf";
   if (!FixtureReadable(path)) {
     std::cout << "SKIP: KAT GGUF not found: " << path << " (set KAT_GGUF)\n";
     return 77;
@@ -539,7 +688,8 @@ int main() {
   std::string error;
   auto reader = superroc::core::GgufReader::OpenFile(path, &error);
   Expect(reader != nullptr, "open: " + error);
-  auto weights = superroc::models::QwenModelWeights::LoadFromGguf(*reader, &error);
+  auto weights =
+      superroc::models::QwenModelWeights::LoadFromGguf(*reader, &error);
   Expect(weights.has_value(), "bind: " + error);
   const auto& gate = weights->layers[0].ffn_gate_inp;
   Expect(gate.type == superroc::core::GgmlType::kF32, "router f32");
@@ -568,8 +718,8 @@ int main() {
                         hipMemcpyHostToDevice));
   HIP_REQUIRE(LaunchQwenMoeRoute(d_x.p, d_gate.p, k, n_expert, 8, d_logits.p,
                                  d_ids.p, d_w.p, nullptr) == 0
-                 ? hipSuccess
-                 : hipErrorInvalidValue);
+                  ? hipSuccess
+                  : hipErrorInvalidValue);
   HIP_REQUIRE(hipDeviceSynchronize());
   constexpr int k_warm = 3;
   constexpr int k_iters = 20;

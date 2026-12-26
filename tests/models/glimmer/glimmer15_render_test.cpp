@@ -143,6 +143,8 @@ std::size_t CommonPrefix(const std::string& rendered,
 }  // namespace
 
 int main() {
+  // Fixtures stay as the maker's template: no closed thought in earlier turns.
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
   const char* env = std::getenv("GLIMMER15_GGUF");
   if (env == nullptr) {
     std::cerr << "SKIP glimmer15_render_test: GLIMMER15_GGUF is not set\n";
@@ -209,8 +211,10 @@ int main() {
     }
 
     std::string render_error;
-    const auto rendered = tok::Glimmer15Render(*tokenizer, messages, tools,
-                                               options, &render_error, nullptr);
+    std::vector<std::size_t> image_offsets;
+    const auto rendered =
+        tok::Glimmer15Render(*tokenizer, messages, tools, options,
+                             &render_error, nullptr, &image_offsets);
     if (!rendered.has_value()) {
       return Fail(name + ": render refused: " + render_error);
     }
@@ -232,6 +236,23 @@ int main() {
 
     const auto tokenized = tok::Glimmer15RenderAndTokenize(
         *tokenizer, messages, tools, options, &render_error);
+    std::size_t images = 0;
+    for (const auto& message : messages)
+      images += message.images.size();
+    if (images != image_offsets.size())
+      return Fail(name + ": wrong image marker count");
+    if (images != 0) {
+      // The text-only entry point cannot expand a resized image grid.
+      if (tokenized ||
+          render_error != "Glimmer images require the vision prompt path")
+        return Fail(name + ": text tokenizer did not reject image input");
+      for (auto offset : image_offsets) {
+        if (golden_text.compare(offset, 9, "<|patch|>") != 0)
+          return Fail(name + ": wrong image marker offset");
+      }
+      ++passed;
+      continue;
+    }
     if (!tokenized.has_value()) {
       return Fail(name + ": tokenize refused: " + render_error);
     }
@@ -255,6 +276,55 @@ int main() {
       return Fail(detail.str());
     }
     ++passed;
+  }
+  {
+    setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+    tok::ChatTool tool;
+    tool.name = "get_weather";
+    tool.description = "Get weather";
+    tool.parameters_json = R"({"type":"object"})";
+    const std::vector<tok::ChatTool> tools{tool};
+    const std::vector<tok::ChatMessage> p1_messages{
+        {tok::ChatRole::kUser, "A"}};
+    const std::vector<tok::ChatMessage> p2_messages{
+        {tok::ChatRole::kUser, "A"},
+        {tok::ChatRole::kAssistant, "text"},
+        {tok::ChatRole::kUser, "B"},
+    };
+    tok::ChatTemplateOptions off;
+    off.add_generation_prompt = true;
+    off.enable_thinking = false;
+    off.current_date = goldens->member_str("current_date");
+    std::string error;
+    const auto p1 = tok::Glimmer15Render(*tokenizer, p1_messages, tools, off,
+                                         &error, nullptr, nullptr);
+    const auto p2 = tok::Glimmer15Render(*tokenizer, p2_messages, tools, off,
+                                         &error, nullptr, nullptr);
+    if (!p1.has_value() || !p2.has_value() ||
+        p2->rfind(*p1 + " to=user<|message|>" + "text", 0) != 0) {
+      return Fail("closed history: P2 does not start with P1+to=user+text");
+    }
+    setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+    const auto p2_off = tok::Glimmer15Render(*tokenizer, p2_messages, tools,
+                                             off, &error, nullptr, nullptr);
+    if (!p2_off.has_value() ||
+        p2_off->rfind(*p1 + " to=user<|message|>" + "text", 0) == 0) {
+      return Fail("switch off: closed thought in earlier turn");
+    }
+    tok::ChatTemplateOptions on;
+    on.add_generation_prompt = true;
+    on.enable_thinking = true;
+    on.current_date = goldens->member_str("current_date");
+    setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+    const auto on0 = tok::Glimmer15Render(*tokenizer, p2_messages, tools, on,
+                                          &error, nullptr, nullptr);
+    setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+    const auto on1 = tok::Glimmer15Render(*tokenizer, p2_messages, tools, on,
+                                          &error, nullptr, nullptr);
+    if (!on0.has_value() || !on1.has_value() || *on0 != *on1) {
+      return Fail("thinking on: switch changes output");
+    }
+    std::cout << "PASS glimmer15 closed history\n";
   }
   std::cout << "PASS glimmer15_render_test: " << passed << " cases\n";
   return 0;

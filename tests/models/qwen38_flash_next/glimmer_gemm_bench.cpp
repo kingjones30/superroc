@@ -15,6 +15,9 @@
 
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 namespace rocm = superroc::models::qwen38_flash_next::rocm;
@@ -128,7 +131,7 @@ int Run(std::size_t batch, const char* name, std::size_t m, std::size_t k) {
     HIP(hipMemcpy(b.data(), d_out.p, b.size() * 4, hipMemcpyDeviceToHost));
     double mx = 0;
     for (std::size_t i = 0; i < a.size(); ++i)
-      mx = std::max(mx, std::abs(static_cast<double>(a[i] - b[i])));
+      mx = std::max(mx, OrInf(std::abs(static_cast<double>(a[i] - b[i]))));
     std::printf("      maxabs %-10s %.6g\n", tag, mx);
   };
 
@@ -303,7 +306,7 @@ int RunDual(std::size_t batch) {
     const float got = __half2float(ah[i]);
     if (__float2half_rn(ref) == ah[i])
       ++exact;
-    mx = std::max(mx, std::abs(static_cast<double>(ref - got)));
+    mx = std::max(mx, OrInf(std::abs(static_cast<double>(ref - got))));
   }
   std::printf("  repi vs pair+host silu: maxabs %.6g  f16-exact %zu/%zu\n", mx,
               exact, g32.size());

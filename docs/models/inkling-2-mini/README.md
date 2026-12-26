@@ -43,13 +43,28 @@ tuned recipe and a drafter loaded.
 - From 0.26.0 on the DFlash2 drafter drafts for sampled requests as well as greedy ones: each drafted token is accepted
   with the probability that keeps the model's own output distribution. The DSpark drafter drafts for greedy requests
   (temperature 0) only, as both drafters did before 0.26.0.
-  Greedy replies are identical with either drafter and without one (15 of 15 greedy requests with each drafter in the
-  0.22.5 release checks).
-- Inkling 2 Mini accepts `--speculative dspark` and `--speculative dflash2`; any other drafter is refused at load
+  Greedy replies are identical with either drafter and without one with the default switches and with `--recipe family`
+  (15 of 15 greedy requests with each drafter in the 0.22.5 release checks).
+- With `--recipe tuned` and a drafter, greedy replies can differ in wording from those without a drafter and from run to
+  run. Once the context is longer than 1,024 tokens, a check pass of four or more tokens uses a faster attention kernel
+  that adds the same numbers in another order, and the number of tokens checked at once follows the acceptance of earlier
+  requests. `SUPERROC_INK_DATTN_V6_MPACK=0 SUPERROC_INK_DATTN_V6_WAVROW=0` restores equal replies and costs 2 to 3 % of
+  the generation speed.
+- Inkling 2 Mini accepts `--speculative dspark`, `--speculative dflash2` and the pair `--speculative dflash2+dspark`;
+  any other drafter is refused at load
   (`inkling2_loop has no speculative decoding yet`). `--prompt-lookup` is accepted from 0.26.0 on, alone or with either
   drafter; releases before 0.26.0 refuse it.
-- With the DFlash2 drafter the number of drafted slots kept per round follows the drafter's confidence;
-  `SUPERROC_INK_DFLASH_WIDTH=fixed` keeps every slot.
+- With the DFlash2 drafter a request checks as many of the seven drafted slots as pay for themselves: the drafter's
+  confidence, how often it was right at that confidence, and the measured time of each further row decide. For sampled
+  requests that confidence is read before a token is drawn, so the choice leaves the output distribution as it is.
+  `SUPERROC_INK_DFLASH_WIDTH=table` keeps the older prices for greedy requests (sampled ones then check every slot),
+  `SUPERROC_INK_DFLASH_WIDTH=fixed` checks every slot.
+- A step finds its top tokens with a two-bit copy of the output head and computes only those with the real head, with the
+  same replies. `SUPERROC_QWEN_SPLIT_HEAD=0` turns it off; requests that need every value take the whole head.
+- This model normalizes its token table, and a DFlash2 drafter needs the same rows it was trained on. The start prints
+  which ones it gets (`dflash loader token rows: ...`): the file's own copy of the norm, the model's norm when the file has
+  none, or the raw table for files that also draft from the anchor row or tap layer 0. `SUPERROC_DFLASH_TOKEN_ROWS=raw` or
+  `=target` overrules this for a file that breaks the rule. The choice changes the speed, not the replies.
 - With `--recipe tuned`, release 0.22.5 changed rounding in the prompt pass, so replies can differ from 0.22.4
   (perplexity ratio 0.9997 and 1.0004 on two 4K test texts).
 - `GPU_MAX_HW_QUEUES=2` is the value `serve llm` sets by itself ([queue budget](../../SERVER.md#hardware-compute-queues)); the measured command
@@ -150,7 +165,7 @@ pauses while recent gains are low).
 
 ## Notes
 
-- The chat template is embedded. The reasoning strength is one of `none`, `minimal`, `low`, `medium`, `high` (the default), `xhigh` and `max`, or a number from 0.0 to 0.99; `--chat-template-kwargs '{"reasoning_strength":"none"}'` sets the server default.
+- The chat template is embedded. The reasoning strength is one of `none`, `minimal`, `low`, `medium`, `high` (the default), `xhigh` and `max`, or a number from 0.0 to 0.99; `--chat-template-kwargs '{"reasoning_strength":"none"}'` sets the server default. At `none` (also `0`, `"reasoning_effort": "none"` and `"enable_thinking": false`) the reply holds no thinking: the model would still think at this level, so the engine closes the thought it opens and lets no other open; tool calls keep working. Let such a request show its working when the question needs steps: on 25 school math questions (greedy, one run) it had 23 right when it could, and 6 right when only the final number was allowed, where thinking at the lowest level had 22 and 25. `reasoning_budget_tokens` limits thinking instead of removing it.
 - Follow-up turns: `SUPERROC_INK_DSPARK_RESUME=1` (part of the tuned recipe) keeps the drafter running after a prompt-cache restore; on a two-turn chat the second turn's generation went from 44.9 to 51.7 tok/s with the same text.
 - Image input with the drafter loaded needs 0.21.2 or later. Earlier releases read images correctly only without `--speculative`.
 - The DSpark drafter of this model runs under `superroc serve` only: `superroc prompt --speculative dspark` stops with

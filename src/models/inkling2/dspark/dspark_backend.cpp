@@ -572,6 +572,18 @@ std::shared_ptr<const InkDsparkGpuModel> InkDsparkGpuModel::Create(
     }
     return nullptr;
   }
+  // The target has both vocabulary matrices ready for the GPU: read them there
+  // instead of a second copy of about 1 GB.
+  const auto& target = target_model->GetWeights();
+  const auto same = [](const models::QwenTensorRef& on_gpu,
+                       const models::QwenTensorRef& in_file) {
+    return on_gpu.data != nullptr && on_gpu.type == in_file.type &&
+           on_gpu.num_elements == in_file.num_elements;
+  };
+  if (same(target.token_embd, head->token_embd))
+    head->gpu_token_embd = target.token_embd.data;
+  if (same(target.output, head->output))
+    head->gpu_output = target.output.data;
   return std::shared_ptr<const InkDsparkGpuModel>(new InkDsparkGpuModel(
       std::move(draft_reader), std::move(target_model), *weights, *head));
 }
@@ -594,14 +606,8 @@ InkDsparkGpuDraftBackend::InkDsparkGpuDraftBackend(
       taps_(model_->GetWeights().config.taps),
       width_auto_(WidthAutoEnv()),
       width_value_(WidthValueEnv()) {
-  if (width_value_) {
-    for (int d = 0; d < 4; ++d) {
-      value_plain_ms_[d] = kValueInitPlain[d];
-      std::copy_n(kValueInitVerify[d], 9, value_verify_ms_[d]);
-      std::copy_n(kValueInitDraft[d], 8, value_draft_ms_[d]);
-    }
+  if (width_value_)
     ValueResetRequest();
-  }
 }
 
 void InkDsparkGpuDraftBackend::ValueMarkPlain(std::uint32_t pos) noexcept {
@@ -612,12 +618,12 @@ void InkDsparkGpuDraftBackend::ValueMarkPlain(std::uint32_t pos) noexcept {
   value_last_empty_depth_ = pos;
   value_have_empty_ = true;
   value_paused_ = true;
-  ++value_since_;
+  ++value_probe_.since;
 }
 
 void InkDsparkGpuDraftBackend::ValueResetRequest() noexcept {
   value_gain_ = 0.5;
-  value_since_ = 0;
+  value_probe_ = {};
   for (int k = 0; k < 7; ++k) {
     for (int b = 0; b < 12; ++b) {
       value_acc_[k][b] = kValueProb[k][b] * kValuePrior;
@@ -642,13 +648,7 @@ void InkDsparkGpuDraftBackend::ValueTrainFeedback(std::size_t accepted_count,
     if (rows > 8) {
       rows = 8;
     }
-    double& avg = value_verify_ms_[bucket][rows];
-    avg += 0.1 * (verify_ms - avg);
-  }
-  if (!skip_cost && value_last_draft_ms_ > 0.0 && value_last_cnt_ >= 1 &&
-      value_last_cnt_ <= 7) {
-    double& avg = value_draft_ms_[bucket][value_last_cnt_];
-    avg += 0.1 * (value_last_draft_ms_ - avg);
+    value_costs_[bucket].Observe(rows, verify_ms, value_round_);
   }
   const std::size_t rounds =
       std::min(accepted_count + 1, static_cast<std::size_t>(value_last_keep_));
@@ -1336,13 +1336,14 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
   // is a plain empty proposal (the verifier runs a target-only step).
   // Width-auto replaces the governor pause with its own windowed pause.
   if (width_value_) {
+    ++value_round_;
     const std::uint64_t now_entry = WidthNowNs();
     if (value_have_empty_ && !value_first_) {
       const double plain_sample =
           static_cast<double>(now_entry - value_last_empty_ns_) / 1.0e6;
       if (plain_sample > 0.0 && plain_sample < 1000.0) {
         const unsigned pb = ValueBucketForDepth(value_last_empty_depth_);
-        value_plain_ms_[pb] += 0.1 * (plain_sample - value_plain_ms_[pb]);
+        value_costs_[pb].Observe(1, plain_sample, value_round_);
       }
     }
   }
@@ -1411,7 +1412,7 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
   // it at all: draft while the recent gain is high or when a probe is due. The
   // width is chosen after the call, from the fresh probabilities.
   if (width_value_ &&
-      !(value_gain_ > kValueThr || value_since_ >= value_probe)) {
+      !(value_gain_ > kValueThr || value_probe_.Due(value_probe))) {
     if (TraceEnabled()) {
       ++trace_g_govern_;
     }
@@ -1462,7 +1463,9 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
     width_last_count_ = keep;
   } else if (width_value_) {
     const unsigned bucket = ValueBucketForDepth(current_pos);
-    const double plain = value_plain_ms_[bucket];
+    const std::array<double, 9> costs =
+        ValuePrices(value_costs_, bucket, value_round_);
+    const double plain = costs[1];
     const double lam = 1.0 / plain;
     double prob[7][12];
     for (int k = 0; k < 7; ++k) {
@@ -1470,13 +1473,12 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
         prob[k][b] = value_acc_[k][b] / value_tot_[k][b];
       }
     }
-    const ValueBest best =
-        ValueBestWidth(pmax.data(), value_last_cnt_, lam, plain,
-                       value_verify_ms_[bucket], prob);
+    const ValueBest best = ValueBestWidth(pmax.data(), value_last_cnt_, lam,
+                                          plain, costs.data(), prob);
     const double g =
         best.value - lam * value_last_draft_ms_ - (1.0 - lam * plain);
     value_gain_ = (1.0 - value_alpha) * value_gain_ + value_alpha * g;
-    value_since_ = 0;
+    value_probe_.Drafted(g);
     keep = best.w;
     value_last_keep_ = keep;
     if (keep == 0) {
@@ -1484,10 +1486,6 @@ speculative::DraftProposal InkDsparkGpuDraftBackend::Propose(
       if (TraceEnabled()) {
         ++trace_g_govern_;
         ++trace_round_;
-      }
-      if (!value_first_ && !value_paused_) {
-        double& avg = value_draft_ms_[bucket][value_last_cnt_];
-        avg += 0.1 * (value_last_draft_ms_ - avg);
       }
       value_have_empty_ = true;
       value_last_empty_ns_ = WidthNowNs();

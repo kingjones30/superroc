@@ -7,10 +7,13 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "src/models/closed_thought_history.hpp"
 
 namespace superroc::models::gemma4::chat {
 namespace {
@@ -215,19 +218,20 @@ std::string RenderToolCall(const ToolCall& call) {
   return out;
 }
 
-std::string ResolveToolResponseName(const Message& assistant,
-                                    const Message& follow) {
-  std::string name = follow.name.empty() ? "unknown" : follow.name;
-  if (follow.tool_call_id.empty()) {
-    return name;
-  }
-  for (const ToolCall& call : assistant.tool_calls) {
-    if (!call.id.empty() && call.id == follow.tool_call_id) {
-      name = call.name;
-      break;
+/// The tool a result belongs to: the latest call with its id among the
+/// messages before it. A client may send a system message between the two.
+std::string ResolveToolResponseName(std::span<const Message* const> before,
+                                    const Message& result) {
+  if (!result.tool_call_id.empty()) {
+    for (auto message = before.rbegin(); message != before.rend(); ++message) {
+      for (const ToolCall& call : (*message)->tool_calls) {
+        if (call.id == result.tool_call_id) {
+          return call.name;
+        }
+      }
     }
   }
-  return name;
+  return result.name.empty() ? "unknown" : result.name;
 }
 
 /// A member as the template's truthiness reads it: present, not null, not
@@ -617,10 +621,60 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
   std::string prev_non_tool_role;
 
   // ----- message loop -----
+  // Results up to here were rendered with the assistant turn that asked for
+  // them.
+  std::size_t results_done = 0;
+  const auto append_result = [&](const std::string& name,
+                                 const Message& result) {
+    if (!result.content.is_array()) {
+      out += FormatToolResponseBlock(name, result.content);
+      return;
+    }
+    std::string text;
+    for (const Json& part : result.content.items()) {
+      if (part.is_object() && part.member_str("type") == "text") {
+        const Json* value = part.find("text");
+        text += value != nullptr ? value->str() : std::string();
+      }
+    }
+    out += FormatToolResponseBlock(name, Json(text));
+    for (const Json& part : result.content.items()) {
+      if (!part.is_object()) {
+        continue;
+      }
+      const std::string type = part.member_str("type");
+      if (type == "image" || type == "image_url") {
+        out += "<|image|>";
+      } else if (type == "audio" || type == "input_audio") {
+        out += "<|audio|>";
+      } else if (type == "video") {
+        out += "<|video|>";
+      }
+    }
+  };
   for (std::size_t index = 0; index < loop_messages.size(); ++index) {
     const Message& message = *loop_messages[index];
     if (message.role == "tool") {
-      continue;  // rendered with the assistant turn that requested it
+      if (index < results_done) {
+        continue;
+      }
+      // A result without its call: a client cut the history between the two.
+      // The template leaves it out; the model gets it here as a model turn
+      // that holds the result, the way results follow a call.
+      if (out.empty() || out.ends_with("<turn|>\n")) {
+        out += "<|turn>model\n";
+      }
+      append_result(ResolveToolResponseName(
+                        std::span(loop_messages).first(index), message),
+                    message);
+      prev_message_type = "tool_response";
+      prev_non_tool_role = "assistant";
+      const bool last = index + 1 == loop_messages.size();
+      if (!last && loop_messages[index + 1]->role != "tool" &&
+          loop_messages[index + 1]->role != "assistant") {
+        out += "<turn|>\n";
+      }
+      continue;
     }
     prev_message_type = nullptr;
     const std::string role =
@@ -637,6 +691,10 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
         (preserve_thinking && !message.tool_calls.empty());
     if (!message.reasoning.empty() && thinking_gate) {
       out += "<|channel>thought\n" + message.reasoning + "\n<channel|>";
+    } else if (role == "model" && !continue_same_model_turn &&
+               message.reasoning.empty() && !enable_thinking &&
+               ::superroc::models::KeepsClosedThought()) {
+      out += "<|channel>thought\n<channel|>";
     }
 
     // Assistant tool calls.
@@ -664,34 +722,10 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
         if (follow.role != "tool") {
           break;
         }
-        const std::string name = ResolveToolResponseName(message, follow);
-        if (follow.content.is_string()) {
-          out += FormatToolResponseBlock(name, follow.content);
-        } else if (follow.content.is_array()) {
-          std::string text;
-          for (const Json& part : follow.content.items()) {
-            if (part.is_object() && part.member_str("type") == "text") {
-              const Json* value = part.find("text");
-              text += value != nullptr ? value->str() : std::string();
-            }
-          }
-          out += FormatToolResponseBlock(name, Json(text));
-          for (const Json& part : follow.content.items()) {
-            if (!part.is_object()) {
-              continue;
-            }
-            const std::string type = part.member_str("type");
-            if (type == "image" || type == "image_url") {
-              out += "<|image|>";
-            } else if (type == "audio" || type == "input_audio") {
-              out += "<|audio|>";
-            } else if (type == "video") {
-              out += "<|video|>";
-            }
-          }
-        } else {
-          out += FormatToolResponseBlock(name, follow.content);
-        }
+        append_result(
+            ResolveToolResponseName(std::span(loop_messages).first(k), follow),
+            follow);
+        results_done = k + 1;
         tool_response_out = true;
         prev_message_type = "tool_response";
       }
@@ -719,9 +753,11 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
         role == "model" && next_role == "assistant" &&
         (message.tool_calls.empty() || tool_response_out);
 
+    // A call whose result comes next leaves its turn open for it. One that
+    // another speaker's message follows has ended.
     if (prev_message_type != nullptr &&
         std::string_view(prev_message_type) == "tool_call" &&
-        !tool_response_out) {
+        !tool_response_out && (!next_found || next_role == "assistant")) {
       out += "<|tool_response>";
     } else if (continues_into_next) {
       // The next assistant message continues this model turn.

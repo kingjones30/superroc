@@ -18,6 +18,9 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/env.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace superroc::testing::ds4 {
 void CheckTokenGoldens(const models::deepseek_v4_flash::Model& model);
@@ -85,13 +88,13 @@ void CheckIndexerBoundary(
              "finite replay logits");
       const double delta = static_cast<double>(a[i]) - b[i];
       squared += delta * delta;
-      maximum = std::max(maximum, std::abs(a[i] - b[i]));
+      maximum = std::max(maximum, OrInf(std::abs(a[i] - b[i])));
     }
     if (maximum != 0 && worst_error == 0)
       std::cout << "Indexer boundary first logit difference at=" << generated
                 << " max_error=" << maximum
                 << " rmse=" << std::sqrt(squared / a.size()) << '\n';
-    worst_error = std::max(worst_error, maximum);
+    worst_error = std::max(worst_error, OrInf(maximum));
     return maximum == 0;
   };
   bool exact = compare(0);
@@ -339,7 +342,8 @@ void CheckBatchedPrefill(
     dot += static_cast<double>(batched_value) * sequential_value;
     batched_norm += static_cast<double>(batched_value) * batched_value;
     sequential_norm += static_cast<double>(sequential_value) * sequential_value;
-    max_error = std::max(max_error, std::abs(batched_value - sequential_value));
+    max_error =
+        std::max(max_error, OrInf(std::abs(batched_value - sequential_value)));
   }
 
   const double rmse =
@@ -431,8 +435,8 @@ void CheckConversationalPrefill(
       batched_norm += static_cast<double>(batched_value) * batched_value;
       sequential_norm +=
           static_cast<double>(sequential_value) * sequential_value;
-      max_error =
-          std::max(max_error, std::abs(batched_value - sequential_value));
+      max_error = std::max(max_error,
+                           OrInf(std::abs(batched_value - sequential_value)));
     }
     const double rmse =
         std::sqrt(squared_error / static_cast<double>(batched_logits.size()));
@@ -599,8 +603,8 @@ void CheckSessionBatch(
       batched_norm += static_cast<double>(batched_value) * batched_value;
       sequential_norm +=
           static_cast<double>(sequential_value) * sequential_value;
-      max_error =
-          std::max(max_error, std::abs(batched_value - sequential_value));
+      max_error = std::max(max_error,
+                           OrInf(std::abs(batched_value - sequential_value)));
     }
     const double rmse =
         std::sqrt(squared_error / static_cast<double>(batched_logits.size()));
@@ -619,9 +623,9 @@ void CheckSessionBatch(
 
     ++comparisons;
     top1_matches += batched_token == sequential_token ? 1 : 0;
-    worst_rmse = std::max(worst_rmse, rmse);
+    worst_rmse = std::max(worst_rmse, OrInf(rmse));
     worst_cosine = std::min(worst_cosine, cosine);
-    worst_max_error = std::max(worst_max_error, max_error);
+    worst_max_error = std::max(worst_max_error, OrInf(max_error));
     worst_sequential_choice_rank =
         std::max(worst_sequential_choice_rank, sequential_choice_rank);
     if (batched_token != sequential_token || rmse > 0.85 || cosine < 0.99 ||
@@ -993,11 +997,11 @@ void CheckDsparkScalarQuality(
             candidate_norm += static_cast<double>(candidate[i]) * candidate[i];
             reference_norm += static_cast<double>(reference[i]) * reference[i];
             const float difference = std::abs(candidate[i] - reference[i]);
-            if (difference > frontier_error) {
-              frontier_error = difference;
+            if (OrInf(difference) > frontier_error) {
+              frontier_error = OrInf(difference);
               frontier_worst_token = i;
             }
-            worst_error = std::max(worst_error, difference);
+            worst_error = std::max(worst_error, OrInf(difference));
           }
           if (frontier_error != 0.0F) {
             std::cout << "Replay detail C=" << concurrency << " depth=" << depth
@@ -1008,8 +1012,8 @@ void CheckDsparkScalarQuality(
                       << " rmse=" << std::sqrt(squared / candidate.size())
                       << std::endl;
           }
-          worst_rmse =
-              std::max(worst_rmse, std::sqrt(squared / candidate.size()));
+          worst_rmse = std::max(worst_rmse,
+                                OrInf(std::sqrt(squared / candidate.size())));
           worst_cosine = std::min(
               worst_cosine, dot / std::sqrt(candidate_norm * reference_norm));
         }
@@ -1332,7 +1336,7 @@ void CheckDsparkReproducibility(
         for (std::size_t j = 0; j < a.logits.size(); ++j) {
           const float delta = a.logits[j] - b.logits[j];
           square_error += static_cast<double>(delta) * delta;
-          max_error = std::max(max_error, std::abs(delta));
+          max_error = std::max(max_error, OrInf(std::abs(delta)));
           mismatched_logits += a.logits[j] != b.logits[j];
         }
         std::cerr << "DSpark repeat route mismatch C=" << concurrency

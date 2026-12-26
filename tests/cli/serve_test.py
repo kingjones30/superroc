@@ -215,6 +215,19 @@ def main():
            "--cache-disk-bytes", "0"], 2,
           "sampling and scheduling limits are invalid")
 
+    # With the automatic directory a given byte budget is used as it is; without
+    # one the budget comes from the model, after the load.
+    with tempfile.TemporaryDirectory() as cache:
+        env["XDG_CACHE_HOME"] = cache
+        args = ["serve", "llm", "--model", "missing.gguf"]
+        text = check(args + ["--cache-disk-bytes", "1073741824"], 1,
+                     "event=cache_disk_configured mode=auto")
+        if "reason=ok" in text:  # else this disk has no room to spare
+            assert " bytes=1073741824 " in text, text
+            assert " bytes=from_model room_bytes=" in check(
+                args, 1, "reason=ok")
+        del env["XDG_CACHE_HOME"]
+
     # Dual Inkling serving is explicit. A valid parse reaches the missing
     # target, while incompatible options must fail before model loading.
     check(["serve", "llm", "--help"], 0, "--dspark-threshold")

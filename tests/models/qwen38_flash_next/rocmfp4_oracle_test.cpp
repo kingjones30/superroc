@@ -33,6 +33,9 @@
 #include "src/models/qwen38_flash_next/cpu_ops.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -220,10 +223,10 @@ void CheckRows(const char* what, const qfn::TensorRef& t, std::uint64_t e,
             std::fabs(static_cast<double>(buf[i]) * static_cast<double>(xv[i]));
       }
       const double scale = std::max(sum_abs, 1e-30);
-      worst_dot_rel = std::max(
-          worst_dot_rel,
-          std::fabs(static_cast<double>(dot_fast) - static_cast<double>(dot)) /
-              scale);
+      worst_dot_rel = std::max(worst_dot_rel,
+                               OrInf(std::fabs(static_cast<double>(dot_fast) -
+                                               static_cast<double>(dot)) /
+                                     scale));
     } else if (t.type == GgmlType::kQ5_1) {
       ForkDecodeQ5_1(p, t.cols, ref.data());
       bool exact = true;

@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace superroc::models::gemma4::gpu {
 
@@ -61,7 +62,20 @@ struct Gemma4RopeParams {
   float base{0.0F};               ///< 1e4 sliding, 1e6 full
   const float* factors{nullptr};  ///< head_dim / 2 entries or null
   std::uint32_t head_dim{0};
+  /// Leading pairs that rotate (Gemma4RotatingPairs); 0 = not known.
+  std::uint32_t rot_pairs{0};
 };
+
+/// 1 + the last pair whose factor is not the identity marker 2^64.
+[[nodiscard]] inline std::uint32_t Gemma4RotatingPairs(
+    std::span<const float> factors) {
+  std::uint32_t pairs = 0;
+  for (std::size_t i = 0; i < factors.size(); ++i) {
+    if (!(factors[i] > 18446744073709551616.0F))
+      pairs = static_cast<std::uint32_t>(i) + 1;
+  }
+  return pairs;
+}
 
 /// Router GEMV of n input rows against one F32 weight matrix [m][k]
 /// (m = experts, k = hidden), one launch: y[r][i] = dot(w[i], x[r]).
@@ -73,13 +87,14 @@ Gemma4Status Gemma4RouterVerifyRows(const float* w, const float* x,
                                     std::uint32_t n, float* y,
                                     hipStream_t stream);
 
-/// Dense GELU feed-forward of n_rows rows (1..16) reading gate, up and down
-/// once per chunk of up to 8 rows, with the union plan and combine launches
-/// removed: the plan of the one pseudo-expert (id 0, weight 1) is a constant
-/// identity map and the down kernel writes y directly. Every row is
-/// bit-identical to Gemma4DenseGeluVerify of that row. kBadArgument
-/// (nothing queued) when the geometry is not covered, so the caller can
-/// fall back to Gemma4DenseGeluVerify / Gemma4DenseGeluDecode.
+/// Dense GELU feed-forward of n_rows rows (1..16). Every row is bit-identical
+/// to Gemma4DenseGeluDecode of that row. 4-bit weights are read once for all
+/// rows. 8-bit ones, and 4-bit ones under GEMMA4_DENSE_PATH=expert, are read
+/// once per chunk of up to 8 rows by the expert kernels, with the union plan
+/// and combine launches removed: the plan of the one pseudo-expert (id 0,
+/// weight 1) is a constant identity map and the down kernel writes y directly.
+/// kBadArgument (y not written) when the geometry is not covered or a launch
+/// is refused, so the caller can fall back to Gemma4DenseGeluDecode.
 Gemma4Status Gemma4DenseGeluVerifyFast(Gemma4WeightType type, const void* gate,
                                        const void* up, const void* down,
                                        const float* x, std::uint32_t n_rows,

@@ -49,8 +49,10 @@ Lfm2LaunchStatus CheckRoute(const float* x, const float* gate_inp,
                             const int* ids, const float* weights,
                             std::uint32_t k, std::uint32_t n_expert,
                             std::uint32_t n_used) noexcept {
-  if (x == nullptr || gate_inp == nullptr || bias == nullptr ||
-      logits == nullptr || ids == nullptr || weights == nullptr) {
+  // A null bias is unbiased routing (a stock flint file may omit the router
+  // bias); every other pointer is still required.
+  if (x == nullptr || gate_inp == nullptr || logits == nullptr ||
+      ids == nullptr || weights == nullptr) {
     return Bad("lfm2 moe route refused: null pointer");
   }
   if (k == 0 || k > 8192U) {
@@ -366,7 +368,7 @@ __global__ void Lfm2MoePickKernel(const float* __restrict__ logits,
         logits[static_cast<std::size_t>(t) * n_expert + e];
     const float p = 1.0F / (1.0F + expf(-logit));
     p_sh[e] = p;
-    sel = p + bias[e];
+    sel = p + (bias != nullptr ? bias[e] : 0.0F);
     if (!(sel == sel)) {
       sel = -INFINITY;
     }
@@ -585,8 +587,7 @@ Lfm2LaunchStatus LaunchLfm2MoePickBatch(const float* logits, const float* bias,
                                         std::uint32_t n_tokens,
                                         std::uint32_t n_used, int* ids,
                                         float* weights, hipStream_t stream) {
-  if (logits == nullptr || bias == nullptr || ids == nullptr ||
-      weights == nullptr) {
+  if (logits == nullptr || ids == nullptr || weights == nullptr) {
     return Bad("lfm2 moe pick refused: null pointer");
   }
   if (n_expert == 0 || n_expert > 256U) {

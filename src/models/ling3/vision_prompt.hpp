@@ -17,11 +17,13 @@ namespace superroc::models::ling3::vision {
 /// `tokens[i]` is the physical sequence the language model walks. An image
 /// placeholder becomes `nx * ny` slots (the `<|image_pad|>` id, overwritten
 /// with projector rows). `rope` is three ints per physical token, (t, h, w),
-/// matching llama.cpp mtmd M-RoPE for sections [8, 12, 12, 0]:
+/// as the model's own code computes them (get_rope_index):
 ///   text token: t = h = w = the running logical position
-///   image token k (row-major): t = pos0, h = pos0 + row, w = pos0 + col
+///   image token k (row-major): t = pos0, h = pos0 + row - (ny - 1) / 2,
+///   w = pos0 + col - (nx - 1) / 2, so the middle of the image lies on pos0
 ///   pos0 is the logical position of the first image token
-///   the logical counter then advances by max(nx, ny), not by nx*ny
+///   a still image is one moment: the token after it is at pos0 + 1
+/// h and w may be negative for a wide image near the start of the prompt.
 /// `next_logical` is the logical position of the first token after this prompt.
 struct PreparedPrompt {
   std::vector<std::int32_t> tokens;

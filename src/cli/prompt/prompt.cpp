@@ -16,10 +16,13 @@
 
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/sampling_options.hpp"
+#include "src/core/amd/target.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/layer_placement.hpp"
 #include "src/core/image.hpp"
 #include "src/core/model_family.hpp"
+#include "src/core/reasoning_fields.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/models/flint/flint_chat.hpp"
@@ -30,6 +33,7 @@
 #include "src/models/minicpm5/minicpm5_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/generator.hpp"
+#include "src/models/qwen/hip/detail/plan_weights.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -65,7 +69,8 @@ static void RegisterImageOptions(ArgParser& parser, PromptOptions& opt) {
                  "Prefix image inputs with Picture N: in the chat template",
                  "Prompt", &opt.add_vision_id);
   parser.AddOption("", "--mmproj", "PATH",
-                   "Qwen BF16 vision sidecar (auto-discovered beside model)",
+                   "Qwen vision sidecar (auto-discovered beside model); off "
+                   "loads none",
                    "Model", &opt.vision_model_path);
   parser.AddCustomOption(
       "", "--image", "PATH",
@@ -211,6 +216,15 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
         return true;
       });
 
+  if (command == "prompt") {
+    parser.AddFlag(
+        "", "--plan-weights",
+        "Estimate HIP weight placement without uploading or generating",
+        "Hardware", &opt.plan_weights);
+    parser.AddOption("", "--cpu-layers", "N",
+                     "Run first N dense qwen35 blocks on CPU (HIP text only)",
+                     "Hardware", &opt.cpu_layers);
+  }
   parser.AddFlag("", "--cpu",
                  "Force CPU OpenMP execution fallback instead of GPU ROCm",
                  "Hardware", &opt.force_cpu);
@@ -263,28 +277,6 @@ bool IsDeepSeekV4Flash(const core::GgufReader& reader) {
       superroc::core::ModelFamilyId::kDeepSeek4);
 }
 
-std::optional<ReasoningEffort> ParseReasoningEffort(std::string_view value) {
-  if (value == "minimal") {
-    return ReasoningEffort::kMinimal;
-  }
-  if (value == "low") {
-    return ReasoningEffort::kLow;
-  }
-  if (value == "medium") {
-    return ReasoningEffort::kMedium;
-  }
-  if (value == "high") {
-    return ReasoningEffort::kHigh;
-  }
-  if (value == "xhigh") {
-    return ReasoningEffort::kXHigh;
-  }
-  if (value == "max") {
-    return ReasoningEffort::kMax;
-  }
-  return std::nullopt;
-}
-
 ReasoningOptions PromptReasoningOptions(const PromptOptions& options) {
   ReasoningOptions reasoning;
   if (options.reasoning_mode == "on") {
@@ -293,7 +285,7 @@ ReasoningOptions PromptReasoningOptions(const PromptOptions& options) {
     reasoning.enabled = false;
   }
   if (options.reasoning_effort != "auto") {
-    reasoning.effort = ParseReasoningEffort(options.reasoning_effort);
+    reasoning.effort = ReasoningEffortFromName(options.reasoning_effort);
     reasoning.enabled = true;
   }
   if (options.preserve_thinking == "on") {
@@ -321,7 +313,7 @@ void ResolvePromptSampling(const core::GgufReader& reader, PromptOptions* opt) {
   }
   opt->sampling = sampling::ResolveTextSampling(
       preset, PromptReasoningOptions(*opt).enabled, opt->sampling,
-      opt->sampling_supplied);
+      opt->sampling_supplied, sampling::ReadFileSampling(reader));
 }
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -411,7 +403,8 @@ int GenerateDeepSeekResponse(
   session.BeginRequest();
 
   if (opt.verbose) {
-    std::cout << "[Engine]: DeepSeek V4 Flash ROCm (gfx1151)\n"
+    std::cout << "[Engine]: DeepSeek V4 Flash ROCm (" SUPERROC_COMPILED_TARGET
+                 ")\n"
               << "Model: " << model->ModelName() << '\n'
               << "Prompt tokens: " << prompt_tokens.size() << '\n'
               << "Max tokens: " << opt.max_tokens << '\n'
@@ -650,14 +643,12 @@ std::shared_ptr<models::qwen::vision::Encoder> LoadQwenVision(
         *moe);  // Qwen3.5/3.6 MoE: 2048 (35B-A3B) or 3072 (122B-A10B) merger
   } else if (const auto dense =
                  reader.GetMetadataUint64("qwen35.embedding_length");
-             !opt.vision_model_path.empty() &&
-             (dense == 4096 || dense == 2048)) {
-    width = static_cast<std::uint32_t>(
-        *dense);  // Qwen3.5 dense 9B (4096) and 2048-wide sizes
+             !opt.vision_model_path.empty() && dense == 4096) {
+    width = static_cast<std::uint32_t>(*dense);  // Qwen3.5 dense 9B
   } else {
     throw std::invalid_argument(
-        "image input supports Qwen3.8-27B, Flash-Next, the Qwen3.5 dense "
-        "9B/2048 sizes and the Qwen3.5/3.6 MoE family");
+        "image input supports Qwen3.8-27B, Flash-Next, Qwen3.5-9B and the "
+        "Qwen3.5/3.6 MoE family");
   }
   auto encoder = models::qwen::vision::Encoder::Open(
       opt.model_path, opt.vision_model_path, width);
@@ -678,7 +669,11 @@ std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
   return std::make_shared<models::qwen::vision::Prompt>(
       models::qwen::vision::Prepare(
           tokenizer, messages, {},
-          tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
+          tokenization::ResolveQwenChatOptions(
+              reasoning, opt.add_vision_id,
+              tokenizer.UsesQwen4PreTokenizer()
+                  ? tokenization::QwenChatTemplate::Profile::kQwen4
+                  : tokenization::QwenChatTemplate::Profile::kQwen38Reasoning),
           encoder->identity(), kDefaultContext));
 }
 
@@ -704,7 +699,7 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
        .mtp_model_path =
            opt.speculative_backend == "mtp" ? opt.mtp_model_path : "",
        .max_draft_tokens = opt.draft_tokens,
-       .vision_model_path = opt.vision_model_path},
+       .vision_model_path = opt.vision_off ? "off" : opt.vision_model_path},
       &error);
   PrintModelLoadTime(load_start, model != nullptr);
   if (!model)
@@ -988,6 +983,15 @@ static std::optional<PromptOptions> ParseTextOptions(
   if (parser.IsHelpRequested()) {
     return std::nullopt;
   }
+  if (opt.vision_model_path == "off") {
+    if (!opt.image_paths.empty()) {
+      if (error_msg != nullptr)
+        *error_msg = "--image needs a vision sidecar, and --mmproj is off";
+      return std::nullopt;
+    }
+    opt.vision_off = true;
+    opt.vision_model_path.clear();
+  }
   opt.sampling_supplied = SamplingOptionsSupplied(parser);
   try {
     opt.sampling.Validate();
@@ -1054,7 +1058,7 @@ static std::optional<PromptOptions> ParseTextOptions(
     return std::nullopt;
   }
   if (opt.reasoning_effort != "auto" &&
-      !ParseReasoningEffort(opt.reasoning_effort).has_value()) {
+      !ReasoningEffortFromName(opt.reasoning_effort).has_value()) {
     if (error_msg != nullptr) {
       *error_msg =
           "--reasoning-effort must be auto, minimal, low, medium, high, "
@@ -1107,19 +1111,15 @@ ChatTemplateFamily ChatTemplateFamilyForArchitecture(
   return ChatTemplateFamily::kQwen;
 }
 
-namespace {
-
-// One chat render for `prompt` and `chat`: the static Qwen renderer emits
-// ChatML; Muse Glimmer, LFM2, MiniCPM5, Flint and Inkling 2 use their own
-// renderers, as serve does.
-// Prints the error and returns nullopt on failure.
 std::optional<std::string> RenderChatForModel(
     const superroc::core::GgufReader& reader,
     const tokenization::QwenTokenizer* tokenizer,
     const std::vector<tokenization::ChatMessage>& messages,
-    const ReasoningOptions& reasoning,
-    const tokenization::ChatTemplateOptions& chat_options,
+    const ReasoningOptions& reasoning, bool add_vision_id,
     std::vector<tokenization::ContentSpan>* content_spans) {
+  const auto profile = tokenization::QwenChatTemplate::ProfileFor(reader);
+  const auto chat_options =
+      tokenization::ResolveQwenChatOptions(reasoning, add_vision_id, profile);
   const auto span = std::span<const tokenization::ChatMessage>(messages.data(),
                                                                messages.size());
   std::string chat_error;
@@ -1199,15 +1199,14 @@ std::optional<std::string> RenderChatForModel(
     case ChatTemplateFamily::kQwen:
       break;
   }
-  auto rendered = tokenization::QwenChatTemplate::Render(
-      messages, {}, chat_options, nullptr, nullptr, nullptr, content_spans);
+  auto rendered = tokenization::QwenChatTemplate::RenderForProfile(
+      profile, messages, {}, chat_options, &chat_error, nullptr, nullptr,
+      content_spans);
   if (!rendered.has_value()) {
-    std::cerr << "Error formatting chat template.\n";
+    std::cerr << "Error formatting chat template: " << chat_error << "\n";
   }
   return rendered;
 }
-
-}  // namespace
 
 int RunPrompt(std::span<const char* const> args) {
   std::string parse_err;
@@ -1224,6 +1223,14 @@ int RunPrompt(std::span<const char* const> args) {
 
   auto opt = *opt_res;
 
+  if (opt.plan_weights &&
+      (opt.model_path.empty() || !opt.prompt_file.empty() ||
+       !opt.prompt_text.empty() || !opt.speculative_backend.empty() ||
+       !opt.image_paths.empty() || !opt.vision_model_path.empty())) {
+    std::cerr
+        << "--plan-weights needs a model and no prompt, images or drafting\n";
+    return 2;
+  }
   if (!opt.prompt_file.empty()) {
     std::ifstream file(opt.prompt_file);
     if (!file.is_open()) {
@@ -1265,8 +1272,53 @@ int RunPrompt(std::span<const char* const> args) {
   const std::shared_ptr<const superroc::core::GgufReader> reader(
       std::move(reader_owner));
   ResolvePromptSampling(*reader, &opt);
+  if ((superroc::hip::placement::Requested() || opt.plan_weights) &&
+      (opt.force_cpu ||
+       !superroc::hip::placement::Supported(
+           reader->GetMetadataString("general.architecture").value_or("")))) {
+    if (opt.force_cpu || opt.plan_weights ||
+        !superroc::hip::placement::AutomaticOnly()) {
+      std::cerr << "Weight placement requires a supported HIP text loader\n";
+      return 2;
+    }
+    std::cerr << "Automatic weight placement is not available for this "
+                 "architecture. Loading all weights on the device.\n";
+  }
+#if !defined(ENGINE_ENABLE_HIP)
+  if (opt.plan_weights || hip::placement::Requested()) {
+    std::cerr << "Weight placement requires HIP\n";
+    return 2;
+  }
+#endif
+  if (opt.cpu_layers) {
+#if defined(ENGINE_ENABLE_HIP)
+    int devices = 0;
+    if (opt.force_cpu || opt.cpu_layers > 65535 ||
+        reader->GetMetadataString("general.architecture").value_or("") !=
+            "qwen35" ||
+        !opt.speculative_backend.empty() || !opt.image_paths.empty() ||
+        !opt.vision_model_path.empty() ||
+        hipGetDeviceCount(&devices) != hipSuccess || devices < 1) {
+      std::cerr << "--cpu-layers requires dense qwen35 text, HIP and no "
+                   "drafting or images\n";
+      return 2;
+    }
+#else
+    std::cerr << "--cpu-layers requires HIP\n";
+    return 2;
+#endif
+  }
 
 #if defined(ENGINE_ENABLE_HIP)
+  if (opt.plan_weights) {
+    try {
+      hip::PrintWeightPlan(*reader, static_cast<unsigned>(opt.cpu_layers));
+      return 0;
+    } catch (const std::exception& e) {
+      std::cerr << "Cannot plan weights: " << e.what() << '\n';
+      return 2;
+    }
+  }
   if (IsDeepSeekV4Flash(*reader)) {
     if (!opt.image_paths.empty() || !opt.vision_model_path.empty()) {
       std::cerr << "DeepSeek does not support image input\n";
@@ -1293,10 +1345,9 @@ int RunPrompt(std::span<const char* const> args) {
     messages.push_back(
         {tokenization::ChatRole::kUser, opt.prompt_text, "", ""});
     const auto reasoning = PromptReasoningOptions(opt);
-    const auto chat_options =
-        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id);
-    const auto rendered = RenderChatForModel(
-        *reader, nullptr, messages, reasoning, chat_options, &content_spans);
+    const auto rendered =
+        RenderChatForModel(*reader, nullptr, messages, reasoning,
+                           opt.add_vision_id, &content_spans);
     if (!rendered.has_value()) {
       return 1;
     }
@@ -1345,7 +1396,8 @@ int RunPrompt(std::span<const char* const> args) {
   if (!opt.force_cpu && hipGetDeviceCount(&dev_count) == hipSuccess &&
       dev_count > 0) {
     auto gpu_exec = superroc::hip::QwenGpuExecutor::CreateFromGguf(
-        reader, &err, /*max_context=*/4096, GlimmerAwarePolicy(*reader));
+        reader, &err, /*max_context=*/4096, GlimmerAwarePolicy(*reader),
+        static_cast<unsigned>(opt.cpu_layers));
     if (gpu_exec) {
       // LLAMA (F3): prompt/chat drive only the Qwen tokenizer. Refuse
       // llama here with a clear error instead of dereferencing null below.
@@ -1372,7 +1424,7 @@ int RunPrompt(std::span<const char* const> args) {
 
       if (opt.verbose) {
         const auto& config = gpu_exec->GetConfig();
-        std::cout << "[Engine]: AMD Strix Halo gfx1151 GPU Executor\n"
+        std::cout << "[Engine]: AMD " SUPERROC_COMPILED_TARGET " GPU Executor\n"
                   << "Model: " << config.architecture << " ("
                   << config.num_layers
                   << " layers, hidden=" << config.hidden_size
@@ -1579,7 +1631,7 @@ int RunChat(std::span<const char* const> args) {
     tokenizer = &gpu_executor->GetTokenizer();
     architecture = gpu_executor->GetConfig().architecture;
     if (opt.verbose)
-      std::cout << "[Engine]: AMD Strix Halo gfx1151 GPU Executor\n";
+      std::cout << "[Engine]: AMD " SUPERROC_COMPILED_TARGET " GPU Executor\n";
   }
 #endif
   if (tokenizer == nullptr) {
@@ -1639,10 +1691,9 @@ int RunChat(std::span<const char* const> args) {
     std::vector<tokenization::ContentSpan> content_spans;
     // Same family dispatch as `prompt` (Flint, MiniCPM5, Muse Glimmer, LFM2,
     // Inkling 2).
-    const auto rendered_prompt = RenderChatForModel(
-        *reader, tokenizer, history, reasoning,
-        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
-        &content_spans);
+    const auto rendered_prompt =
+        RenderChatForModel(*reader, tokenizer, history, reasoning,
+                           opt.add_vision_id, &content_spans);
     if (!rendered_prompt.has_value()) {
       return 1;
     }

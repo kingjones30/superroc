@@ -2,6 +2,7 @@
 // HIP adapters for the llama.cpp-derived quantized kernels. See VENDOR.md.
 #include "qfn_mmq_prelude.h"
 #include "../hc48.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 namespace qfn_mmq {
 #include "qfn_mmq.h"
 #include "common.hpp"
@@ -445,9 +446,11 @@ static int moe_vector_projection(int weight_type, const void* W,
   // The down projection's slot rows are quantized in expert order, so the
   // slots that share an expert read its weights in the same block.
   const bool by_expert =
-      !gated && !W_b && !X_q8 &&
-      (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0) && K == 640 &&
-      n_expert_used == 1 && n_tokens > 1;
+      !gated && !W_b && !X_q8 && n_expert_used == 1 && n_tokens > 1 &&
+      (((type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0) && K == 640) ||
+       (mmvq_kq_down_sorted() && K <= 640 &&
+        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+         type == GGML_TYPE_Q6_K)));
   const size_t group_bytes =
       by_expert ? 2 * size_t(n_tokens) * sizeof(int32_t)
       : gated && n_tokens > 1
@@ -761,25 +764,27 @@ static int prepare_hc_down() {
 }
 
 // ue4m3 scale byte of an FP4 block: e > 0x7e -> +0; exp == 0 -> man / 1024;
-// else 2^(exp - 8) * (1 + man / 8).
+// else 2^(exp - 8) * (1 + man / 8). Step set 2: a quarter of that.
 __device__ __forceinline__ float qfn_fp4_scale(unsigned e) {
     if (e > 0x7eu) return 0.0f;
     const unsigned exp = (e >> 3) & 0xFu;
     const unsigned man = e & 0x7u;
-    if (exp == 0) return static_cast<float>(man) * (1.0f / 1024.0f);
-    const unsigned bits = ((exp + 119u) << 23) | (man << 20);
+    if (exp == 0) return static_cast<float>(man) * SUPERROC_FP4_STEPS.low;
+    const unsigned bits = ((exp + SUPERROC_FP4_STEPS.float_exponent) << 23) | (man << 20);
     float value;
     __builtin_memcpy(&value, &bits, sizeof(value));
     return value;
 }
 
 // Four FP4 nibbles (the low four bits of each byte; upper bits ignored) to
-// four signed int8 codes: {0,1,2,3,4,6,8,10}, negated when bit 3 is set.
+// four signed int8 codes, the steps of the set in use (fp4_steps.hpp).
 __device__ __forceinline__ int qfn_fp4_codes(unsigned nib) {
     const unsigned pos =
-        __builtin_amdgcn_perm(0x0A080604u, 0x03020100u, nib & 0x07070707u);
+        __builtin_amdgcn_perm(SUPERROC_FP4_STEPS.code[1], SUPERROC_FP4_STEPS.code[0],
+                              nib & 0x07070707u);
     const unsigned neg =
-        __builtin_amdgcn_perm(0xF6F8FAFCu, 0xFDFEFF00u, nib & 0x07070707u);
+        __builtin_amdgcn_perm(SUPERROC_FP4_STEPS.code[3], SUPERROC_FP4_STEPS.code[2],
+                              nib & 0x07070707u);
     // Selector byte i: i (second operand) for a clear sign bit, 4 + i (first
     // operand) for a set one.
     const unsigned select = 0x03020100u | ((nib & 0x08080808u) >> 1);
@@ -1116,6 +1121,27 @@ extern "C" int qfn_mmq_kquant_dense_vec_preq(int weight_type, const void* W,
                              g_zero_ids, out_f32, K, M, N, 1, input_stride,
                              stream);
   }
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
+extern "C" int qfn_mmq_dense_tiles_preq(int weight_type, const void* W,
+                                        const void* W_gate, const void* X_q8,
+                                        float* out_f32, int M, int N, int K,
+                                        hipStream_t stream) {
+  if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || K <= 0)
+    return -1;
+  const auto type = static_cast<ggml_type>(weight_type);
+  const auto* input = static_cast<const block_q8_1*>(X_q8);
+  const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
+  const bool launched =
+      type == GGML_TYPE_Q8_0
+          ? mul_mat_vec_q8_tiles_dispatch(W, W_gate, input, out_f32, K, M, N,
+                                          input_stride, stream)
+          : type == GGML_TYPE_Q6_K && !W_gate &&
+                mul_mat_vec_q6_K_tiles_dispatch(W, input, out_f32, K, M, N,
+                                                input_stride, stream);
+  if (!launched)
+    return -1;
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 

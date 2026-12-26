@@ -367,6 +367,11 @@ public:
 
   std::span<const float> CopyLastHidden() override { return last_hidden_; }
 
+  // Every row predicts the same here (`repeat_logits`).
+  std::span<const float> CopyVerificationLogits(std::size_t) override {
+    return CopyLastLogits();
+  }
+
 private:
   std::vector<float> prompt_hidden_;
   std::vector<float> last_hidden_;
@@ -1533,9 +1538,8 @@ void TestConstrainedGreedyVerification() {
                        (!closing && budget == 2 ? 1U : 0U),
                    "forbidden raw argmax must reject the draft");
             if (width == 1 && budget == 1 && !closing)
-              Expect(tool ? targets[row]->SampleCalls() == 0
-                          : targets[row]->SampleCalls() > 0,
-                     "tools reuse legal argmaxes; closed JSON keeps its mask");
+              Expect(targets[row]->SampleCalls() == 0,
+                     "a legal argmax needs no mask, for tools and for JSON");
           }
         }
       }
@@ -2031,8 +2035,11 @@ void TestPersistentVerifierSnapshotRoundTrip() {
 class SizedDraftBackend final : public superroc::speculative::IDraftBackend {
 public:
   SizedDraftBackend(std::size_t bytes, std::optional<std::size_t> at_bytes,
-                    std::uint32_t position = 0)
-      : bytes_(bytes), at_bytes_(at_bytes), position_(position) {}
+                    std::uint32_t position = 0, bool starts_inside = true)
+      : bytes_(bytes),
+        at_bytes_(at_bytes),
+        position_(position),
+        starts_inside_(starts_inside) {}
 
   [[nodiscard]] std::string_view Name() const noexcept override {
     return "SizedDraftBackend";
@@ -2055,12 +2062,20 @@ public:
     return at_bytes_;
   }
 
+  [[nodiscard]] bool RequiresTargetHiddenStates() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] bool CanStartInsidePrompt() const noexcept override {
+    return starts_inside_;
+  }
+
   [[nodiscard]] std::uint32_t Position() const noexcept { return position_; }
 
 private:
   std::size_t bytes_;
   std::optional<std::size_t> at_bytes_;
   std::uint32_t position_;
+  bool starts_inside_;
 };
 
 void TestSnapshotPayloadBytesAtNamesVerifierOverhead() {
@@ -2100,6 +2115,515 @@ void TestSnapshotPayloadBytesAtNamesVerifierOverhead() {
     Expect(at.has_value() && *at == verifier.SnapshotPayloadBytes(),
            "matching backend sizes agree at its current position");
     Expect(*at == 84, "matching sizes are 48 + 32 + 4");
+  }
+  {
+    // A sampled request feeds a greedy-only drafter nothing, so its state at
+    // the boundary is the one it has now.
+    ScriptedTargetExecutor target({10, 11}, 900);
+    superroc::speculative::SpeculativeVerifier verifier(
+        target, std::make_unique<SizedDraftBackend>(5, 64));
+    superroc::sampling::SamplingConfig sampled;
+    sampled.temperature = 1.0F;
+    verifier.SetRequestSampling(sampled);
+    const auto cold = verifier.SnapshotPayloadBytesAt(3, true);
+    Expect(cold.has_value() && *cold == 41, "an idle drafter is 5 + 32 + 4");
+    // One that cannot start in the middle of a prompt would refuse the next
+    // greedy request from this point: nothing is saved with it.
+    superroc::speculative::SpeculativeVerifier strict(
+        target, std::make_unique<SizedDraftBackend>(5, 64, 0, false));
+    Expect(strict.SnapshotPayloadBytesAt(3, true).has_value(),
+           "a drafter that reads the prompt is saved");
+    strict.SetRequestSampling(sampled);
+    Expect(!strict.SnapshotPayloadBytesAt(3, true).has_value(),
+           "a cold one that cannot start here is not");
+  }
+}
+
+// A greedy-only drafter that refuses a gap in the target context, as the GPU
+// drafters do: it stops the request when it missed a committed token.
+class GaplessDraftBackend final : public superroc::speculative::IDraftBackend {
+public:
+  // The first `misses` proposals are wrong: a low acceptance rate makes a
+  // batch verify in chunks of two rows.
+  explicit GaplessDraftBackend(std::size_t misses = 0) : misses_(misses) {}
+  [[nodiscard]] std::string_view Name() const noexcept override {
+    return "GaplessDraftBackend";
+  }
+  [[nodiscard]] bool RequiresTargetHiddenStates() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] bool PrimeTargetContext(
+      const superroc::speculative::DraftTargetContext& context) override {
+    next_ = context.prompt_tokens.size();
+    return true;
+  }
+  [[nodiscard]] bool AppendTargetContext(
+      const superroc::speculative::DraftTargetContext& context,
+      std::uint32_t position) override {
+    if (position != next_)
+      return false;
+    next_ += context.prompt_tokens.size();
+    return true;
+  }
+  [[nodiscard]] superroc::speculative::DraftProposal Propose(
+      std::span<const TokenId>, std::uint32_t current_pos,
+      std::uint32_t max_tokens) override {
+    Expect(current_pos == next_, "a drafter proposes from a gapless context");
+    ++propose_calls_;
+    superroc::speculative::DraftProposal proposal;
+    proposal.start_pos = current_pos;
+    proposal.tokens.assign(std::min(max_tokens, 3U),
+                           propose_calls_ <= misses_ ? 0 : 1);
+    return proposal;
+  }
+  void AcceptFeedback(std::span<const TokenId> accepted, TokenId) override {
+    next_ += accepted.size() + 1;
+  }
+  [[nodiscard]] std::size_t ProposeCalls() const noexcept {
+    return propose_calls_;
+  }
+
+private:
+  std::size_t misses_{0};
+  std::size_t next_{0};
+  std::size_t propose_calls_{0};
+};
+
+// Decodes `count` tokens with a greedy-only drafter, or without one.
+std::vector<TokenId> DecodeAroundForcedEnd(
+    const superroc::sampling::SamplingConfig& config, bool batched,
+    std::size_t count, std::size_t* propose_calls) {
+  using namespace superroc::speculative;
+  SampledHiddenTargetExecutor target({-INFINITY, 2.0F, 1.8F, 1.0F}, true);
+  const GaplessDraftBackend* view = nullptr;
+  std::unique_ptr<IDraftBackend> draft;
+  if (propose_calls != nullptr) {
+    auto backend = std::make_unique<GaplessDraftBackend>();
+    view = backend.get();
+    draft = std::move(backend);
+  }
+  SpeculativeOptions options;
+  options.use_batched_verification = batched;
+  SpeculativeVerifier verifier(target, std::move(draft), options);
+  verifier.SetRequestSampling(config);
+  const std::vector<TokenId> prompt{0};
+  TokenId current = verifier.Prime(prompt);
+  std::vector<TokenId> sequence{prompt.front(), current};
+  superroc::sampling::SamplerState sampler(config);
+  std::vector<TokenId> tokens;
+  while (tokens.size() < count) {
+    const bool forced = sampler.ForcedToken().has_value();
+    const auto before = view != nullptr ? view->ProposeCalls() : 0;
+    const auto step = verifier.VerifyStep(
+        sequence, static_cast<std::uint32_t>(sequence.size() - 1), current, 99,
+        4, sampler);
+    Expect(view == nullptr || (view->ProposeCalls() > before) == !forced,
+           "a drafter pauses for the forced tokens only");
+    for (const auto token : step.emitted_tokens) {
+      sampler.Accept(token);
+      sequence.push_back(token);
+      tokens.push_back(token);
+    }
+    current = step.next_token;
+  }
+  tokens.resize(count);
+  if (propose_calls != nullptr)
+    *propose_calls = view->ProposeCalls();
+  return tokens;
+}
+
+// The same request in five sessions that verify together, in chunks of two
+// rows once their first proposals missed.
+void TestReasoningStateAcrossVerificationChunks() {
+  using namespace superroc::speculative;
+  using namespace superroc::sampling;
+  constexpr std::size_t kSessions = 5;
+  constexpr std::size_t kTokens = 40;
+  for (const std::size_t budget_tokens : {9U, 10U, 11U, 12U, 13U, 14U}) {
+    SamplingConfig config;
+    auto budget = std::make_shared<ReasoningBudget>();
+    budget->tokens = budget_tokens;
+    budget->forced = {2};
+    budget->ends = {2};
+    config.reasoning_budget = budget;
+    const auto plain = DecodeAroundForcedEnd(config, true, kTokens, nullptr);
+
+    std::vector<std::unique_ptr<SampledHiddenTargetExecutor>> targets;
+    std::vector<std::unique_ptr<SpeculativeVerifier>> verifiers;
+    std::vector<SamplerState> samplers;
+    std::vector<std::vector<TokenId>> sequences;
+    for (std::size_t index = 0; index < kSessions; ++index) {
+      targets.push_back(std::make_unique<SampledHiddenTargetExecutor>(
+          std::vector<float>{-INFINITY, 2.0F, 1.8F, 1.0F}, true));
+      SpeculativeOptions options;
+      options.use_batched_verification = true;
+      options.max_draft_tokens = 3;
+      options.min_draft_tokens = 3;
+      options.initial_draft_tokens = 3;
+      verifiers.push_back(std::make_unique<SpeculativeVerifier>(
+          *targets.back(), std::make_unique<GaplessDraftBackend>(4), options));
+      verifiers.back()->SetRequestSampling(config);
+      const std::vector<TokenId> prompt{0};
+      sequences.push_back({0, verifiers.back()->Prime(prompt)});
+      samplers.emplace_back(config);
+    }
+    while (sequences.front().size() < kTokens + 2) {
+      std::vector<SpeculativeVerifier::StepRequest> requests;
+      for (std::size_t index = 0; index < kSessions; ++index) {
+        const auto& sequence = sequences[index];
+        requests.push_back({*verifiers[index], sequence,
+                            static_cast<std::uint32_t>(sequence.size() - 1),
+                            sequence.back(), 99, 4, samplers[index]});
+      }
+      const auto steps = SpeculativeVerifier::VerifyBatch(requests);
+      for (std::size_t index = 0; index < kSessions; ++index) {
+        for (const auto token : steps[index].emitted_tokens) {
+          samplers[index].Accept(token);
+          sequences[index].push_back(token);
+        }
+      }
+    }
+    for (const auto& sequence : sequences) {
+      Expect(std::equal(plain.begin(), plain.end(), sequence.begin() + 2),
+             "the reasoning state carries over the chunks of a step");
+    }
+  }
+}
+
+// One token per byte. A row depends on its token and position only, so rows
+// verified together equal rows decoded one by one.
+class ByteTargetExecutor final
+    : public superroc::speculative::ISpeculativeTargetExecutor {
+public:
+  static constexpr TokenId kStop = 256;
+
+  /// Prefers the bytes of `text` by `weight`, over noise.
+  ByteTargetExecutor(std::string text, float weight)
+      : text_(std::move(text)), weight_(weight) {}
+
+  [[nodiscard]] std::vector<float> Row(TokenId token, std::size_t pos) const {
+    std::vector<float> row(kStop + 1);
+    for (std::size_t id = 0; id < row.size(); ++id)
+      row[id] = static_cast<float>(
+                    ((id * 7919U) ^ (pos * 104729U) ^ (token * 31U)) % 997U) /
+                400.0F;
+    row[pos < text_.size() ? static_cast<unsigned char>(text_[pos]) : kStop] +=
+        weight_;
+    return row;
+  }
+
+  void Reset() noexcept override { state_.clear(); }
+  TokenId ForwardPromptBatch(std::span<const TokenId> prompt) override {
+    Expect(prompt.size() == 1, "the test prompt is one token");
+    state_.clear();
+    return ForwardToken(prompt.front(), 0, true);
+  }
+  TokenId ForwardToken(TokenId token, std::uint32_t pos, bool) override {
+    Expect(pos == state_.size(), "a gapless target position");
+    state_.push_back(token);
+    logits_ = Row(token, pos);
+    hidden_ = {static_cast<float>(token), static_cast<float>(pos)};
+    return static_cast<TokenId>(std::ranges::max_element(logits_) -
+                                logits_.begin());
+  }
+  superroc::speculative::VerificationChunkResult ForwardVerificationChunk(
+      std::span<const TokenId> tokens, std::uint32_t position,
+      bool capture_hidden, bool capture_logits) override {
+    Expect(tokens.size() <= MaxVerificationRows(),
+           "a pass stays within the target's rows");
+    return ISpeculativeTargetExecutor::ForwardVerificationChunk(
+        tokens, position, capture_hidden, capture_logits);
+  }
+  void SaveState(std::uint32_t) override { saved_ = state_; }
+  void RestoreState() override { state_ = saved_; }
+  std::span<const float> GetPromptHiddenStates() const noexcept override {
+    return hidden_;
+  }
+  std::span<const float> CopyLastHidden() override { return hidden_; }
+  std::span<const float> CopyLastLogits() override { return logits_; }
+  std::size_t VocabularySize() const noexcept override { return kStop + 1; }
+  TokenId GetEosTokenId() const noexcept override { return kStop; }
+  std::string_view DecodeToken(TokenId) const noexcept override { return "t"; }
+
+private:
+  std::string text_;
+  float weight_;
+  std::vector<float> logits_;
+  std::vector<float> hidden_;
+  std::vector<TokenId> state_;
+  std::vector<TokenId> saved_;
+};
+
+// Proposes `depth` bytes of `text` (the last one wrong when `slips`) and
+// insists on what a drafter with its own context relies on: the rows of its
+// own accepted tokens with the feedback, every other row as appended context,
+// each once and in order.
+class ByteDraftBackend final : public superroc::speculative::IDraftBackend {
+public:
+  ByteDraftBackend(std::string text, std::size_t depth, bool slips)
+      : text_(std::move(text)), depth_(depth), slips_(slips) {}
+  std::string_view Name() const noexcept override { return "ByteDraft"; }
+  bool RequiresTargetHiddenStates() const noexcept override { return true; }
+  bool SupportsSampledProposals() const noexcept override { return true; }
+  bool PrimeTargetContext(
+      const superroc::speculative::DraftTargetContext&) override {
+    next_ = 1;
+    return true;
+  }
+  bool AppendTargetContext(
+      const superroc::speculative::DraftTargetContext& context,
+      std::uint32_t position) override {
+    Expect(!active_ && position == next_, "context follows the feedback");
+    for (std::size_t row = 0; row < context.prompt_tokens.size(); ++row)
+      Expect(context.prompt_hidden_states[2 * row] ==
+                     static_cast<float>(context.prompt_tokens[row]) &&
+                 context.prompt_hidden_states[(2 * row) + 1] ==
+                     static_cast<float>(position + row),
+             "an appended row belongs to its token");
+    next_ += context.prompt_tokens.size();
+    return true;
+  }
+  superroc::speculative::DraftProposal Propose(std::span<const TokenId>,
+                                               std::uint32_t position,
+                                               std::uint32_t max) override {
+    Expect(!active_ && position == next_, "proposals start at the frontier");
+    superroc::speculative::DraftProposal proposal;
+    proposal.start_pos = position;
+    for (std::size_t at = position;
+         proposal.tokens.size() < depth_ && proposal.tokens.size() < max &&
+         at < text_.size();
+         ++at)
+      proposal.tokens.push_back(static_cast<unsigned char>(text_[at]));
+    if (slips_ && !proposal.tokens.empty())
+      proposal.tokens.back() = '#';
+    proposed_ = proposal.tokens;
+    active_ = !proposed_.empty();
+    return proposal;
+  }
+  superroc::speculative::DraftProposal ProposeSampled(
+      std::span<const TokenId> tokens, std::uint32_t position,
+      std::uint32_t max, float, std::uint64_t*) override {
+    auto proposal = Propose(tokens, position, max);
+    proposal.candidates_per_token = 1;
+    proposal.candidate_ids = proposal.tokens;
+    proposal.candidate_probabilities.assign(proposal.tokens.size(), 1.0F);
+    return proposal;
+  }
+  void UpdateTargetHidden(std::span<const float> hidden) override {
+    Expect(active_, "rows arrive for a proposal");
+    rows_.push_back(static_cast<TokenId>(hidden[0]));
+  }
+  void AcceptFeedback(std::span<const TokenId> accepted, TokenId) override {
+    Expect(active_ && accepted.size() <= proposed_.size() &&
+               std::equal(accepted.begin(), accepted.end(), proposed_.begin()),
+           "the feedback covers the drafter's own tokens");
+    Expect(rows_.size() == accepted.size() + 1 &&
+               std::equal(accepted.begin(), accepted.end(), rows_.begin() + 1),
+           "one row per accepted token and one for the input");
+    next_ += rows_.size();
+    rows_.clear();
+    active_ = false;
+  }
+
+private:
+  std::string text_;
+  std::size_t depth_;
+  bool slips_;
+  bool active_{false};
+  std::size_t next_{0};
+  std::vector<TokenId> proposed_;
+  std::vector<TokenId> rows_;
+};
+
+// The text a schema fixes joins the draft: after a drafter's own tokens, in
+// place of those the schema refuses, and alone where nothing drafts. The
+// reply stays the one plain decoding gives, greedy or sampled.
+void TestGrammarTextJoinsTheDraft() {
+  using namespace superroc::speculative;
+  using namespace superroc::sampling;
+  auto constraint = std::make_shared<TokenConstraint>();
+  constraint->grammar = JsonConstraint::Compile(
+      superroc::json::parse(R"({"type":"object","properties":{
+        "colour":{"type":"string","enum":["dark_green","dark_red","blue"]},
+        "position":{"type":"object","properties":{
+          "horizontal":{"type":"integer"},"vertical":{"type":"integer"}},
+          "required":["horizontal","vertical"],"additionalProperties":false},
+        "confirmed":{"type":"boolean"}},
+        "required":["colour","position","confirmed"],
+        "additionalProperties":false})"),
+      true);
+  constraint->vocabulary = std::make_shared<ConstraintVocabulary>(
+      ByteTargetExecutor::kStop + 1, [](std::uint32_t id) {
+        return id == ByteTargetExecutor::kStop
+                   ? ConstraintVocabulary::Piece{"", true}
+                   : ConstraintVocabulary::Piece{
+                         std::string(1, static_cast<char>(id)), false};
+      });
+  const std::string text =
+      R"({"colour": "dark_red", "position": {"horizontal": 12, "vertical": 7}, )"
+      R"("confirmed": true})";
+  constexpr std::size_t kLimit = 160;
+  struct Run {
+    std::vector<TokenId> tokens;
+    std::size_t passes{0};
+    std::size_t grammar{0};
+    std::size_t grammar_accepted{0};
+  };
+  const auto plain = [&](const SamplingConfig& config, float weight) {
+    Run run;
+    const ByteTargetExecutor target(text, weight);
+    SamplerState sampler(config);
+    TokenId token = 0;
+    while (run.tokens.size() < kLimit && token != ByteTargetExecutor::kStop) {
+      token = sampler.Sample(target.Row(token, run.tokens.size()));
+      sampler.Accept(token);
+      run.tokens.push_back(token);
+    }
+    return run;
+  };
+  const auto drafted = [&](const SamplingConfig& config, float weight,
+                           std::unique_ptr<IDraftBackend> draft) {
+    ByteTargetExecutor target(text, weight);
+    SpeculativeOptions options;
+    options.use_batched_verification = true;
+    SpeculativeVerifier verifier(target, std::move(draft), options);
+    verifier.SetRequestSampling(config);
+    const std::vector<TokenId> prompt{0};
+    (void)verifier.Prime(prompt);
+    SamplerState sampler(config);
+    Run run;
+    TokenId current = sampler.Sample(target.Row(0, 0));
+    sampler.Accept(current);
+    run.tokens.push_back(current);
+    std::vector<TokenId> sequence{0, current};
+    while (run.tokens.size() < kLimit && current != ByteTargetExecutor::kStop) {
+      const auto step = verifier.VerifyStep(
+          sequence, static_cast<std::uint32_t>(sequence.size() - 1), current,
+          ByteTargetExecutor::kStop,
+          static_cast<std::uint32_t>(kLimit - run.tokens.size()), sampler);
+      ++run.passes;
+      run.grammar += step.grammar_count;
+      run.grammar_accepted += step.grammar_accepted_count;
+      for (const auto token : step.emitted_tokens) {
+        sampler.Accept(token);
+        sequence.push_back(token);
+        run.tokens.push_back(token);
+      }
+      current = step.next_token;
+    }
+    return run;
+  };
+
+  SamplingConfig greedy;
+  greedy.constraint = constraint;
+  const auto expected = plain(greedy, 20.0F);
+  Expect(
+      std::string(expected.tokens.begin(), expected.tokens.end() - 1) == text,
+      "the test model writes its text");
+  const auto alone = drafted(greedy, 20.0F, nullptr);
+  Expect(alone.tokens == expected.tokens && alone.grammar_accepted > 40 &&
+             alone.passes < expected.tokens.size() / 2,
+         "a request without a drafter gets the fixed text in fewer passes");
+  for (const bool slips : {false, true}) {
+    const auto run = drafted(
+        greedy, 20.0F, std::make_unique<ByteDraftBackend>(text, 2, slips));
+    Expect(run.tokens == expected.tokens && run.grammar_accepted > 20 &&
+               run.passes < alone.passes + 4,
+           "fixed text follows a drafter's own tokens");
+  }
+  // A drafter that never proposes still sees every token.
+  const auto silent = drafted(
+      greedy, 20.0F, std::make_unique<ByteDraftBackend>(text, 0, false));
+  Expect(silent.tokens == alone.tokens && silent.passes == alone.passes,
+         "a silent drafter keeps its context");
+
+  std::size_t refused = 0;
+  for (std::uint64_t seed = 1; seed <= 200; ++seed) {
+    SamplingConfig sampled;
+    sampled.temperature = 1.0F;
+    sampled.seed = seed;
+    sampled.constraint = constraint;
+    // Every row is drawn as plain decoding draws it, so the same seed gives
+    // the same reply, whether or not the proposed text was the one drawn.
+    const auto run = drafted(sampled, 3.0F, nullptr);
+    Expect(run.tokens == plain(sampled, 3.0F).tokens,
+           "a sampled reply does not depend on the proposed text");
+    refused += run.grammar - run.grammar_accepted;
+    (void)drafted(sampled, 3.0F,
+                  std::make_unique<ByteDraftBackend>(text, 2, seed % 2 == 0));
+  }
+  Expect(refused > 200, "the sampled replies also refuse proposed text");
+}
+
+void TestDraftingAroundTheReasoningBudget() {
+  // A budget, a loop guard and a word ban replace tokens that a greedy-only
+  // drafter proposes from the raw argmaxes. The step ends on such a token, so
+  // the reply is the one of undrafted decoding, token for token.
+  for (const bool batched : {false, true}) {
+    // The model opens its reasoning itself with its own argmax, or the prompt
+    // did.
+    for (const bool opens : {false, true}) {
+      for (const std::size_t budget_tokens : {0U, 1U, 2U, 3U, 7U, 100U}) {
+        superroc::sampling::SamplingConfig config;
+        auto budget = std::make_shared<superroc::sampling::ReasoningBudget>();
+        budget->tokens = budget_tokens;
+        budget->forced = {3, 2};
+        budget->ends = {2};
+        if (opens)
+          budget->opening.tokens = {TokenId{1}};
+        config.reasoning_budget = budget;
+        std::size_t propose_calls = 0;
+        const auto plain = DecodeAroundForcedEnd(config, batched, 24, nullptr);
+        const auto drafted =
+            DecodeAroundForcedEnd(config, batched, 24, &propose_calls);
+        Expect(drafted == plain, "drafting around a budget changes no token");
+        const std::size_t end = budget_tokens + (opens ? 1 : 0);
+        Expect(
+            end + 1 >= plain.size() || (plain[end] == 3 && plain[end + 1] == 2),
+            "the budget forces the reasoning end where it is spent");
+        Expect(propose_calls > 0, "the drafter works before or after it");
+      }
+    }
+    // The loop guard fires on the third equal token, inside a drafted step;
+    // alone, and with a budget that runs out first, later or not at all.
+    superroc::sampling::SamplingConfig config;
+    auto guard = std::make_shared<superroc::sampling::ReasoningLoopGuard>();
+    guard->min_period = 1;
+    guard->max_period = 4;
+    guard->repeats = 3;
+    guard->forced = {3, 2};
+    guard->ends = {2};
+    config.reasoning_loop_guard = guard;
+    for (const std::size_t budget_tokens : {0U, 2U, 5U, 100U}) {
+      if (budget_tokens != 0) {
+        auto budget = std::make_shared<superroc::sampling::ReasoningBudget>();
+        budget->tokens = budget_tokens;
+        budget->forced = {3, 2};
+        budget->ends = {2};
+        config.reasoning_budget = budget;
+      }
+      std::size_t propose_calls = 0;
+      const auto plain = DecodeAroundForcedEnd(config, batched, 24, nullptr);
+      const auto drafted =
+          DecodeAroundForcedEnd(config, batched, 24, &propose_calls);
+      Expect(drafted == plain,
+             "a guard that fires inside a step ends it there");
+      const std::size_t end = budget_tokens == 2 ? 2 : 3;
+      Expect(plain[end] == 3 && plain[end + 1] == 2 && propose_calls > 0,
+             "and its end is forced whole");
+      // The drafted token is banned until the reasoning ended.
+      auto ban = std::make_shared<superroc::sampling::ReasoningWordBan>();
+      ban->banned = {false, true, false, false};
+      ban->ends = {2};
+      auto banned = config;
+      banned.reasoning_word_ban = ban;
+      const auto plain_ban =
+          DecodeAroundForcedEnd(banned, batched, 24, nullptr);
+      Expect(DecodeAroundForcedEnd(banned, batched, 24, &propose_calls) ==
+                     plain_ban &&
+                 plain_ban.front() == 2 && plain_ban.back() == 1,
+             "a word ban holds inside a step until the reasoning ended");
+    }
   }
 }
 
@@ -2193,12 +2717,15 @@ int main() {
   TestStopAndBudgetKeepExactFrontier();
   TestConcurrentTargetOnlySteps();
   TestConstrainedGreedyVerification();
+  TestGrammarTextJoinsTheDraft();
   TestGreedyBonusRowHonorsTheWordBan();
   TestAcceptedDraftDisarmsTheWordBan();
   TestBatchedTargetOnlyHonorsTheWordBan();
   TestConcurrentVerificationChunks();
   TestPersistentVerifierSnapshotRoundTrip();
   TestSnapshotPayloadBytesAtNamesVerifierOverhead();
+  TestDraftingAroundTheReasoningBudget();
+  TestReasoningStateAcrossVerificationChunks();
   TestSampledRequestSkipsGreedyOnlyDrafterUpkeep();
   std::cout << "All speculative verification tests passed.\n";
   return 0;

@@ -59,6 +59,8 @@ struct SystemInventory {
   MemoryInventory memory;
   GpuInventory gpu;
   DriverToolchainInventory toolchain;
+  // LinuxSysfs::QueryPowerProfile.
+  std::string power_profile{"unknown"};
 
   [[nodiscard]] std::string ToJson() const;
   [[nodiscard]] std::string ToHuman() const;

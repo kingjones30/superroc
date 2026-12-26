@@ -55,6 +55,24 @@ void LaunchDFlashNonCausalAttention(
     std::uint32_t history_capacity, float* split_scratch = nullptr,
     std::size_t split_scratch_elements = 0, bool causal = false);
 
+/// The same on the matrix unit, all rows of the block in one read of the
+/// window's keys and values; drafts can differ in rare close calls. Takes four
+/// query heads per KV head of 128 values and at most 8192 keys, with `scratch`
+/// of DFlashAttentionSplitScratchElements floats; returns false, with nothing
+/// launched, for another shape or under SUPERROC_DFLASH_ATTN_MATRIX=0. With
+/// `d_current_pos` the launch serves every position (current_pos and
+/// history_length then come from there).
+[[nodiscard]] bool LaunchDFlashNonCausalAttentionMatrix(
+    const float* q, const float* injected_k, const float* injected_v,
+    const float* block_k, const float* block_v, float* out,
+    std::uint32_t current_pos, std::uint32_t history_length,
+    std::uint32_t block_count, std::uint32_t sliding_window,
+    std::uint32_t num_q_heads, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, float scale, hipStream_t stream,
+    std::uint32_t history_capacity, float* scratch,
+    std::size_t scratch_elements, bool causal,
+    const std::uint32_t* d_current_pos = nullptr);
+
 /// Thread-per-key reference route of the call above. Exposed so an equivalence
 /// test can run both routes in one process; the production entry point picks
 /// between them.
@@ -180,6 +198,16 @@ void LaunchDFlashQuantizeQ8_0ToQ4K(const void* q8_source, void* q4k_destination,
                                    std::uint32_t row_elements,
                                    hipStream_t stream);
 
+/// Builds a draft-only Q4_0_ROCMFP4_FAST copy of a Q8_0 matrix
+/// (SUPERROC_DFLASH_BLOCK4): per-32 exhaustive UE4M3 scale search by
+/// squared error, then the nearest E2M1-derived code, in the 17-byte
+/// type-101 block layout the FP4 decode kernels read. `total_elements`
+/// must be a multiple of 32.
+void LaunchDFlashQuantizeQ8_0ToRocmFp4Fast(const void* q8_source,
+                                           void* fp4_destination,
+                                           std::size_t total_elements,
+                                           hipStream_t stream);
+
 /// Builds a draft-only Q2_K copy of a Q8_0 LM head for the 2-bit shortlist
 /// route (SUPERROC_DFLASH_SHORTLIST=2): standard ggml block_q2_K layout
 /// (84 bytes per 256 values: 16 scale bytes with a 4-bit scale and 4-bit
@@ -273,13 +301,48 @@ struct DFlashSelectorSequence {
 // rare-token table.
 // `partial_max` / `partial_sumexp` (optional, both or neither): one float per
 // (proposal row, partial block) receiving the row's chunk log-sum-exp while the
-// block scans it. With them, a greedy sequence's confidence output becomes the
-// slot's top-1 softmax probability over the whole scanned vocabulary
-// (SUPERROC_DFLASH_P_MIN in the draft backend); without them confidence stays
-// 1.0 for greedy, exactly as before. Allocate
+// block scans it. With them, the confidence output becomes the slot's top-1
+// softmax probability over the whole scanned vocabulary, greedy or sampled (it
+// does not depend on the draw); without them it is 1.0 for greedy and the share
+// of the drawn candidate for sampled. Allocate
 // DFlashSelectorPartialBlocks(vocab_size, head_rows, tail_start) floats per
 // proposal row.
 void LaunchDFlashSelectorBatch(
+    const float* logits, const float* projected_hidden,
+    const void* predecessor_codebook_bf16, const void* successor_codebook_bf16,
+    std::uint32_t* tokens, float* confidences, float* partial_scores,
+    std::uint32_t* partial_ids, const float* uniforms,
+    std::uint32_t* candidate_ids, float* candidate_probabilities,
+    std::span<const DFlashSelectorSequence> sequences, std::uint32_t vocab_size,
+    std::uint32_t selector_rank, std::uint32_t selector_top_k,
+    hipStream_t stream, std::uint32_t head_rows = 0U,
+    const float* tail_logits = nullptr, std::uint32_t tail_start = 0U,
+    float* partial_max = nullptr, float* partial_sumexp = nullptr,
+    const float* table_logits = nullptr,
+    const std::int32_t* table_ids = nullptr, std::uint32_t table_rows = 0U);
+
+/// Partial blocks one row of the split selector below scans, and the
+/// partial count its merged layout strides by: the split scan uses more,
+/// smaller blocks per row than LaunchDFlashSelectorBatch, so the caller
+/// can size the partial and log-sum-exp scratch before launching it.
+[[nodiscard]] std::uint32_t DFlashSelectorMergedPartialBlocks(
+    std::uint32_t vocab_size, std::uint32_t head_rows, std::uint32_t tail_start,
+    std::uint32_t table_rows) noexcept;
+
+/// Split form of LaunchDFlashSelectorBatch (selector_top_k up to 16;
+/// wider selectors keep the unsplit launch) with the same inputs, outputs
+/// and arithmetic: the vocabulary scan writes more, smaller partial top-k
+/// blocks per row, one workgroup per row then merges every row's partial
+/// lists in parallel, and a 256-thread finalize workgroup per sequence
+/// only scores the merged selector_top_k candidates step by step. The
+/// merged lists, tokens and candidate ids are bit-identical to
+/// LaunchDFlashSelectorBatch, and so are confidences, except that a
+/// whole-vocabulary (partial_max) confidence sums its log-sum-exp over
+/// the smaller scan chunks; callers that need that exact grouping keep
+/// the unsplit launch. The partial scratch needs
+/// DFlashSelectorMergedPartialBlocks(...) * selector_top_k entries per
+/// proposal row instead of the unsplit count.
+void LaunchDFlashSelectorBatchMerged(
     const float* logits, const float* projected_hidden,
     const void* predecessor_codebook_bf16, const void* successor_codebook_bf16,
     std::uint32_t* tokens, float* confidences, float* partial_scores,
@@ -374,14 +437,29 @@ void LaunchDFlashQKNormRoPEDevicePos(
 /// *d_current_pos` (the executor's invariant: a block starts exactly at
 /// the injected length). The launch reserves the window-maximum score
 /// row, so the same launch is valid at every position. Requires
-/// DFlashAttentionDevicePosFits for the shape.
+/// DFlashAttentionDevicePosFits for the shape. `causal` selects the
+/// causal block mask of the host-position route's wave form.
 void LaunchDFlashNonCausalAttentionDevicePos(
     const float* q, const float* injected_k, const float* injected_v,
     const float* block_k, const float* block_v, float* out,
     const std::uint32_t* d_current_pos, std::uint32_t block_count,
     std::uint32_t sliding_window, std::uint32_t num_q_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, float scale,
-    hipStream_t stream, std::uint32_t history_capacity);
+    hipStream_t stream, std::uint32_t history_capacity, bool causal = false);
+
+/// Copies one finished proposal into coherent host memory (a mapped
+/// host allocation's device alias): tokens [0, count) from tokens + 1,
+/// confidences, then candidate ids and probabilities, each segment at
+/// its block_size-strided offset in `publish`. Segments whose source is
+/// null are left untouched. Lets the host read drafts after one wait
+/// instead of queueing device-to-host copies behind the pass.
+void LaunchDFlashPublishDrafts(const std::uint32_t* tokens,
+                               const float* confidences,
+                               const std::uint32_t* candidate_ids,
+                               const float* candidate_probabilities,
+                               std::uint32_t* publish, std::uint32_t count,
+                               std::uint32_t selector_top_k,
+                               std::uint32_t block_size, hipStream_t stream);
 
 /// Partial blocks the selector's vocabulary scan launches for one proposal row
 /// with the same `head_rows` / `tail_start` trim the batch launch takes

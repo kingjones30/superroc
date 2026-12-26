@@ -49,6 +49,12 @@
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_moe_prefill_situ.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "src/models/qwen/moe/qwen_moe_prefill.hpp"
+#include "tests/testing/guarded_alloc.hpp"
+#include "tests/testing/or_inf.hpp"
+#include "tests/testing/step_set.hpp"
+
+using superroc::test::OrInf;
 #if !defined(GEMMA4_MOE_SHARED_ONLY)
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
 #endif
@@ -104,10 +110,21 @@ struct Dev {
   T* p = nullptr;
   std::size_t n = 0;
   explicit Dev(std::size_t count) : n(count) {
-    G4_HIP(hipMalloc(reinterpret_cast<void**>(&p),
-                     std::max<std::size_t>(count, 1) * sizeof(T)));
+    p = static_cast<T*>(superroc::test::GuardedAlloc(
+        std::max<std::size_t>(count, 1) * sizeof(T)));
+    if (p == nullptr) {
+      std::fprintf(stderr, "FAIL device buffer\n");
+      std::exit(1);
+    }
   }
-  ~Dev() { (void)hipFree(p); }
+  ~Dev() {
+    if (!superroc::test::GuardedFree(p)) {
+      ++g_failures;
+      std::fprintf(stderr,
+                   "FAIL a kernel wrote outside a buffer of %zu bytes\n",
+                   n * sizeof(T));
+    }
+  }
   Dev(const Dev&) = delete;
   Dev& operator=(const Dev&) = delete;
   void Put(const std::vector<T>& h) {
@@ -402,7 +419,7 @@ void TestRoute() {
           row_ok = false;
         }
         const std::int64_t u = UlpDistance(w[o], cw[s]);
-        max_ulp = std::max(max_ulp, u);
+        max_ulp = std::max(max_ulp, OrInf(u));
         if (u > 1) {
           if (w_bad < 5) {
             std::fprintf(stderr, "route row %d slot %d w gpu %.9g cpu %.9g\n",
@@ -570,8 +587,9 @@ double YRatio(const float* gpu, const std::vector<double>& y,
   double worst = 0.0;
   for (std::size_t c = 0; c < y.size(); ++c) {
     const double dy = std::fabs(static_cast<double>(gpu[c]) - y[c]);
-    worst = std::max(worst, dy / (1e-5 * mag[c] + 1.01 * flip[c] + 1e-30));
-    g_rel_worst = std::max(g_rel_worst, dy / (mag[c] + 1e-30));
+    worst =
+        std::max(worst, OrInf(dy / (1e-5 * mag[c] + 1.01 * flip[c] + 1e-30)));
+    g_rel_worst = std::max(g_rel_worst, OrInf(dy / (mag[c] + 1e-30)));
   }
   return worst;
 }
@@ -622,9 +640,9 @@ void CheckDecode(const char* what, const Mat& gu, const Mat* up,
     }
     for (int j = 0; j < n_ff; ++j) {
       const std::size_t o = static_cast<std::size_t>(s) * n_ff + j;
-      h_ratio = std::max(h_ratio,
-                         std::fabs(static_cast<double>(h_gpu[o]) - h_cpu[o]) /
-                             (1e-5 * hmax + 1e-30));
+      h_ratio = std::max(
+          h_ratio, OrInf(std::fabs(static_cast<double>(h_gpu[o]) - h_cpu[o]) /
+                         (1e-5 * hmax + 1e-30)));
     }
   }
   // Stage 2: the GPU's codes are the Q8_1 rule applied to the GPU's h.
@@ -729,9 +747,12 @@ void TestDecode(int qtype) {
   d_d.Put(dd.bytes);
   const std::vector<float> x = ExactQ8Rows(1, kHidden, 0xB900ULL + qtype);
   d_x.Put(x);
+  // CheckDecode reads the expert kernels' hidden row.
+  (void)setenv("GEMMA4_DENSE_PATH", "expert", 1);
   const g4::Gemma4Status st =
       g4::Gemma4DenseGeluDecode(WType(qtype), d_g.p, d_u.p, d_d.p, d_x.p,
                                 kHidden, kDenseFf, d_y.p, nullptr);
+  (void)unsetenv("GEMMA4_DENSE_PATH");
   G4_CHECK(st == g4::Gemma4Status::kOk, "dense decode status %d",
            static_cast<int>(st));
   G4_HIP(hipDeviceSynchronize());
@@ -868,6 +889,111 @@ void TestPrefill(int qtype, const std::vector<int>& row_counts) {
     G4_HIP(hipStreamSynchronize(stream));
     const std::vector<float> y = d_y.Get();
     const std::vector<float> yd = d_yd.Get();
+    // The prompt pass calls both from the default stream, where no launch
+    // waits for another queue: the same rows, bit for bit.
+    Dev<float> d_y0(x.size());
+    Dev<float> d_yd0(x.size());
+    st = g4::Gemma4ExpertGeluPrefill(
+        WType(qtype), d_gu.p, d_dn.p, d_x.p, d_ids.p, d_w.p,
+        static_cast<std::uint32_t>(n), kTop, kExperts, kHidden, kExpertFf,
+        d_y0.p, nullptr);
+    G4_CHECK(st == g4::Gemma4Status::kOk,
+             "expert prefill on the default stream status %d",
+             static_cast<int>(st));
+    st = g4::Gemma4DenseGeluPrefill(WType(qtype), d_g.p, d_u.p, d_d.p, d_x.p,
+                                    static_cast<std::uint32_t>(n), kHidden,
+                                    kDenseFf, d_yd0.p, nullptr);
+    G4_CHECK(st == g4::Gemma4Status::kOk,
+             "dense prefill on the default stream status %d",
+             static_cast<int>(st));
+    G4_HIP(hipStreamSynchronize(nullptr));
+    const std::vector<float> y0 = d_y0.Get();
+    const std::vector<float> yd0 = d_yd0.Get();
+    G4_CHECK(std::memcmp(y.data(), y0.data(), y.size() * sizeof(float)) == 0,
+             "expert prefill type %d rows %d: same bits on both streams", qtype,
+             n);
+    G4_CHECK(std::memcmp(yd.data(), yd0.data(), yd.size() * sizeof(float)) == 0,
+             "dense prefill type %d rows %d: same bits on both streams", qtype,
+             n);
+    // With the scratch of the half-precision route, against products in
+    // double; a row must not depend on the rows it is computed with. The
+    // hidden values of 8-bit weights would leave the range of a half here, so
+    // the rows are a sixteenth; the full rows have to stay finite.
+    {
+      constexpr std::size_t kRow = std::max(kHidden, kDenseFf);
+      Dev<__half> f16(static_cast<std::size_t>(n) * kRow);
+      const auto dense = [&](const Dev<float>& in, int at, int m, bool half) {
+        Dev<float> d_yh(static_cast<std::size_t>(m) * kHidden);
+        const g4::Gemma4Status sh = g4::Gemma4DenseGeluPrefill(
+            WType(qtype), d_g.p, d_u.p, d_d.p,
+            in.p + static_cast<std::size_t>(at) * kHidden,
+            static_cast<std::uint32_t>(m), kHidden, kDenseFf, d_yh.p, stream,
+            half ? f16.p : nullptr, half ? kRow : 0);
+        G4_CHECK(sh == g4::Gemma4Status::kOk,
+                 "dense prefill with half-precision scratch status %d",
+                 static_cast<int>(sh));
+        G4_HIP(hipStreamSynchronize(stream));
+        return d_yh.Get();
+      };
+      const std::vector<float> full = dense(d_x, 0, n, true);
+      G4_CHECK(std::all_of(full.begin(), full.end(),
+                           [](float v) { return std::isfinite(v); }),
+               "dense prefill type %d rows %d: large rows stay finite", qtype,
+               n);
+      std::vector<float> xs = x;
+      for (float& v : xs) {
+        v *= 0.0625F;
+      }
+      Dev<float> d_xs(xs.size());
+      d_xs.Put(xs);
+      const std::vector<float> yh = dense(d_xs, 0, n, true);
+      const std::vector<float> y8 = dense(d_xs, 0, n, false);
+      G4_CHECK(
+          std::memcmp(y8.data(), yh.data(), y8.size() * sizeof(float)) != 0,
+          "dense prefill type %d rows %d: the half-precision route ran", qtype,
+          n);
+      if (n > 40) {
+        const std::vector<float> part = dense(d_xs, 7, 33, true);
+        G4_CHECK(std::memcmp(part.data(),
+                             yh.data() + static_cast<std::size_t>(7) * kHidden,
+                             part.size() * sizeof(float)) == 0,
+                 "dense prefill type %d: 33 rows alone and inside %d", qtype,
+                 n);
+      }
+      double worst_h = 0.0;
+      std::vector<double> h(kDenseFf);
+      for (int r : {0, n / 3, n - 1}) {
+        const float* xr = xs.data() + static_cast<std::size_t>(r) * kHidden;
+        for (int f = 0; f < kDenseFf; ++f) {
+          const std::size_t at = static_cast<std::size_t>(f) * kHidden;
+          const double a = Dot(cache.Get(g, 0) + at, xr, kHidden);
+          const double b = Dot(cache.Get(u, 0) + at, xr, kHidden);
+          const double c = 0.79788456080286535587989211986876;
+          h[static_cast<std::size_t>(f)] =
+              0.5 * a * (1.0 + std::tanh(c * a * (1.0 + 0.044715 * a * a))) * b;
+        }
+        for (int c = 0; c < kHidden; ++c) {
+          const float* d =
+              cache.Get(dd, 0) + static_cast<std::size_t>(c) * kDenseFf;
+          double sum = 0.0;
+          double size = 0.0;
+          for (int f = 0; f < kDenseFf; ++f) {
+            const double p = d[f] * h[static_cast<std::size_t>(f)];
+            sum += p;
+            size += std::abs(p);
+          }
+          worst_h = std::max(
+              worst_h,
+              OrInf(std::abs(yh[static_cast<std::size_t>(r) * kHidden + c] -
+                             sum) /
+                    size));
+        }
+      }
+      std::printf("PREFILL_DENSE_F16 type=%d rows=%d max |dy|/mag %.2e\n",
+                  qtype, n, worst_h);
+      G4_CHECK(worst_h < 1.5e-3, "f16 dense type %d rows %d: %.2e", qtype, n,
+               worst_h);
+    }
     double worst = 0.0;
     double worst_d = 0.0;
     int flagged = 0;
@@ -882,19 +1008,19 @@ void TestPrefill(int qtype, const std::vector<int>& row_counts) {
       g_rel_worst = 0.0;
       worst = std::max(
           worst,
-          CheckPrefillRow(
+          OrInf(CheckPrefillRow(
               gu, nullptr, dn, cache, xr,
               ids.data() + static_cast<std::size_t>(r) * kTop,
               w.data() + static_cast<std::size_t>(r) * kTop, kTop, kExpertFf,
-              y.data() + static_cast<std::size_t>(r) * kHidden, &flagged));
-      rel = std::max(rel, g_rel_worst);
+              y.data() + static_cast<std::size_t>(r) * kHidden, &flagged)));
+      rel = std::max(rel, OrInf(g_rel_worst));
       g_rel_worst = 0.0;
       worst_d = std::max(
           worst_d,
-          CheckPrefillRow(g, &u, dd, cache, xr, &id0, &w1, 1, kDenseFf,
-                          yd.data() + static_cast<std::size_t>(r) * kHidden,
-                          &flagged_d));
-      rel_d = std::max(rel_d, g_rel_worst);
+          OrInf(CheckPrefillRow(
+              g, &u, dd, cache, xr, &id0, &w1, 1, kDenseFf,
+              yd.data() + static_cast<std::size_t>(r) * kHidden, &flagged_d)));
+      rel_d = std::max(rel_d, OrInf(g_rel_worst));
     }
     std::printf(
         "PREFILL type=%d rows=%d checked=%zu expert_y_err/tol=%.3f "
@@ -926,6 +1052,197 @@ void TestPrefill(int qtype, const std::vector<int>& row_counts) {
 // ---------------------------------------------------------------------------
 // GELU feed-forward, multi-row verify (the routed-expert union path)
 // ---------------------------------------------------------------------------
+
+/// The experts of a prompt pass on half-precision rows against products in
+/// double. `n` rows of one pass, with two rows made so large that their hidden
+/// values leave the range of a half: one that fits after a shift, one that fits
+/// at none and has to come from the 8-bit route. No row may depend on the
+/// others.
+void TestExpertPrefillF16(int qtype, int n) {
+  constexpr int kAlloc = 32;
+  Mat gu;
+  Mat dn;
+  gu.Fill(qtype, kAlloc, 2 * kExpertFf, kHidden, 0xE700ULL + qtype);
+  dn.Fill(qtype, kAlloc, kHidden, kExpertFf, 0xE800ULL + qtype);
+  Dev<std::uint8_t> d_gu(gu.bytes.size());
+  Dev<std::uint8_t> d_dn(dn.bytes.size());
+  d_gu.Put(gu.bytes);
+  d_dn.Put(dn.bytes);
+  std::vector<float> x = ExactQ8Rows(n, kHidden, 0x9234ULL + qtype + n);
+  std::vector<std::int32_t> ids(static_cast<std::size_t>(n) * kTop);
+  std::vector<float> w(static_cast<std::size_t>(n) * kTop);
+  Rng rng{0x97ULL + qtype * 4096 + n};
+  for (int r = 0; r < n; ++r) {
+    // Eight different experts, the first ones far more often.
+    const int first = static_cast<int>(rng.Next() % (r % 3 == 0 ? kAlloc : 4));
+    const int step = 1 + 2 * static_cast<int>(rng.Next() % 2);
+    for (int i = 0; i < kTop; ++i) {
+      ids[static_cast<std::size_t>(r) * kTop + i] = (first + i * step) % kAlloc;
+      w[static_cast<std::size_t>(r) * kTop + i] =
+          static_cast<float>(0.02 + 0.3 * rng.Unit());
+    }
+  }
+  DeqCache cache;
+  std::vector<double> h(kExpertFf);
+  // y and the sum of the products' sizes of one row; returns its largest h.
+  const auto reference = [&](int r, std::vector<double>& y,
+                             std::vector<double>& mag) {
+    y.assign(kHidden, 0.0);
+    mag.assign(kHidden, 0.0);
+    double h_max = 0.0;
+    const float* xr = x.data() + static_cast<std::size_t>(r) * kHidden;
+    for (int i = 0; i < kTop; ++i) {
+      const int e = ids[static_cast<std::size_t>(r) * kTop + i];
+      const double we = w[static_cast<std::size_t>(r) * kTop + i];
+      const float* pair = cache.Get(gu, e);
+      for (int j = 0; j < kExpertFf; ++j) {
+        const double g =
+            Dot(pair + static_cast<std::size_t>(j) * kHidden, xr, kHidden);
+        const double u =
+            Dot(pair + static_cast<std::size_t>(kExpertFf + j) * kHidden, xr,
+                kHidden);
+        const double c = 0.79788456080286535587989211986876;
+        h[static_cast<std::size_t>(j)] =
+            0.5 * g * (1.0 + std::tanh(c * g * (1.0 + 0.044715 * g * g))) * u;
+        h_max = std::max(h_max, std::abs(h[static_cast<std::size_t>(j)]));
+      }
+      const float* down = cache.Get(dn, e);
+      for (int c = 0; c < kHidden; ++c) {
+        const float* d = down + static_cast<std::size_t>(c) * kExpertFf;
+        double sum = 0.0;
+        double size = 0.0;
+        for (int j = 0; j < kExpertFf; ++j) {
+          const double p = d[j] * h[static_cast<std::size_t>(j)];
+          sum += p;
+          size += std::abs(p);
+        }
+        y[static_cast<std::size_t>(c)] += we * sum;
+        mag[static_cast<std::size_t>(c)] += we * size;
+      }
+    }
+    return h_max;
+  };
+  // The hidden values grow with the square of a row's scale.
+  std::vector<double> y_ref;
+  std::vector<double> mag;
+  const int shifted = n / 2 + 5;
+  const int beyond = n / 2 + 40;
+  const std::vector<float> x_plain = x;
+  for (const auto& [r, target] : {std::pair<int, double>{shifted, 65504.0 * 6},
+                                  {beyond, 65504.0 * 4096}}) {
+    const double h_max = reference(r, y_ref, mag);
+    const float scale = static_cast<float>(
+        std::exp2(std::ceil(0.5 * std::log2(target / h_max))));
+    for (int c = 0; c < kHidden; ++c) {
+      x[static_cast<std::size_t>(r) * kHidden + c] *= scale;
+    }
+  }
+  hipStream_t stream = nullptr;
+  G4_HIP(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  Dev<float> d_x(x.size());
+  Dev<std::int32_t> d_ids(ids.size());
+  Dev<float> d_w(w.size());
+  d_ids.Put(ids);
+  d_w.Put(w);
+  // Rows [at, at + m) as a pass of their own.
+  const auto run = [&](const std::vector<float>& in, int at, int m, bool f16,
+                       hipStream_t on) {
+    Dev<float> d_y(static_cast<std::size_t>(m) * kHidden);
+    d_x.Put(in);
+    const std::size_t o = static_cast<std::size_t>(at);
+    const g4::Gemma4Status st = g4::Gemma4ExpertGeluPrefill(
+        WType(qtype), d_gu.p, d_dn.p, d_x.p + o * kHidden, d_ids.p + o * kTop,
+        d_w.p + o * kTop, static_cast<std::uint32_t>(m), kTop, kExperts,
+        kHidden, kExpertFf, d_y.p, on, f16);
+    G4_CHECK(st == g4::Gemma4Status::kOk, "f16 %d expert prefill status %d",
+             f16 ? 1 : 0, static_cast<int>(st));
+    G4_HIP(hipStreamSynchronize(on));
+    return d_y.Get();
+  };
+  const std::vector<float> y = run(x, 0, n, true, stream);
+  const std::vector<float> y8 = run(x, 0, n, false, stream);
+  const auto same = [&](const std::vector<float>& a, int ra,
+                        const std::vector<float>& b, int rb) {
+    return std::memcmp(a.data() + static_cast<std::size_t>(ra) * kHidden,
+                       b.data() + static_cast<std::size_t>(rb) * kHidden,
+                       kHidden * sizeof(float)) == 0;
+  };
+  // Against double: a few halves' worth of the products' sizes.
+  double worst = 0.0;
+  double worst8 = 0.0;
+  const std::vector<int> rows = {0, 1, 2, n / 4, shifted, n - 2, n - 1};
+  for (int r : rows) {
+    reference(r, y_ref, mag);
+    for (int c = 0; c < kHidden; ++c) {
+      const std::size_t i = static_cast<std::size_t>(r) * kHidden + c;
+      const double m = mag[static_cast<std::size_t>(c)];
+      const double ref = y_ref[static_cast<std::size_t>(c)];
+      worst = std::max(worst, OrInf(std::abs(y[i] - ref) / m));
+      worst8 = std::max(worst8, OrInf(std::abs(y8[i] - ref) / m));
+    }
+  }
+  std::printf(
+      "PREFILL_F16 type=%d rows=%d checked=%zu max |dy|/mag %.2e "
+      "(8-bit rows %.2e)\n",
+      qtype, n, rows.size(), worst, worst8);
+  G4_CHECK(worst < 1.5e-3, "f16 experts type %d rows %d: %.2e", qtype, n,
+           worst);
+  G4_CHECK(!same(y, rows[0], y8, rows[0]),
+           "type %d rows %d: the half-precision route ran", qtype, n);
+  G4_CHECK(same(y, beyond, y8, beyond),
+           "type %d rows %d: the row past every shift comes from the 8-bit "
+           "route",
+           qtype, n);
+  // The other rows are those of a pass without the two large ones, of a pass
+  // cut in two, and of a pass on the default stream.
+  const std::vector<float> plain = run(x_plain, 0, n, true, stream);
+  const std::vector<float> head = run(x, 0, n / 2, true, stream);
+  const std::vector<float> tail = run(x, n / 2, n - n / 2, true, nullptr);
+  int differ = 0;
+  int cut = 0;
+  for (int r = 0; r < n; ++r) {
+    differ += r == shifted || r == beyond || same(y, r, plain, r) ? 0 : 1;
+    cut +=
+        (r < n / 2 ? same(y, r, head, r) : same(y, r, tail, r - n / 2)) ? 0 : 1;
+  }
+  G4_CHECK(differ == 0,
+           "type %d rows %d: %d rows changed with their neighbours", qtype, n,
+           differ);
+  G4_CHECK(cut == 0, "type %d rows %d: %d rows changed with the cut", qtype, n,
+           cut);
+  // Short passes take the route too: a row at the end of a pass of any length
+  // has the bits of the long pass.
+  for (const int l : {1, 2, 17, 63, 64, 65, 127}) {
+    const std::vector<float> end = run(x, n - l, l, true, stream);
+    int other = 0;
+    for (int r = 0; r < l; ++r) {
+      other += same(y, n - l + r, end, r) ? 0 : 1;
+    }
+    G4_CHECK(other == 0, "type %d rows %d: %d rows changed in a pass of %d",
+             qtype, n, other, l);
+  }
+  G4_HIP(hipStreamDestroy(stream));
+}
+
+/// The scratch of the half-precision experts is taken before the first pass: a
+/// size no device has is refused and leaves nothing behind, so a load can keep
+/// the 8-bit route; the real one is held in full afterwards.
+void TestF16Reserve() {
+  G4_CHECK(::QwenMoeRoutedF16ScratchHeldBytes() == 0,
+           "no half-precision scratch before the first pass");
+  G4_CHECK(!::ReserveQwenMoeRoutedF16Scratch(1 << 20, kTop, kExperts, 1 << 20,
+                                             kExpertFf),
+           "a scratch of terabytes is refused");
+  G4_CHECK(::QwenMoeRoutedF16ScratchHeldBytes() == 0,
+           "a refused scratch leaves nothing behind");
+  G4_CHECK(::ReserveQwenMoeRoutedF16Scratch(2048, kTop, kExperts, kHidden,
+                                            kExpertFf),
+           "the scratch of a prompt pass fits");
+  G4_CHECK(::QwenMoeRoutedF16ScratchHeldBytes() ==
+               ::QwenMoeRoutedF16ScratchBytes(2048, kTop, kExperts, kHidden,
+                                              kExpertFf),
+           "the whole scratch is held");
+}
 
 void TestExpertVerify(int qtype, const std::vector<int>& row_counts) {
   DeqCache cache;
@@ -1032,19 +1349,19 @@ void TestExpertVerify(int qtype, const std::vector<int>& row_counts) {
       g_rel_worst = 0.0;
       worst = std::max(
           worst,
-          CheckPrefillRow(
+          OrInf(CheckPrefillRow(
               gu, nullptr, dn, cache, xr,
               ids.data() + static_cast<std::size_t>(r) * kTop,
               w.data() + static_cast<std::size_t>(r) * kTop, kTop, kExpertFf,
-              y1.data() + static_cast<std::size_t>(r) * kHidden, &flagged));
-      rel = std::max(rel, g_rel_worst);
+              y1.data() + static_cast<std::size_t>(r) * kHidden, &flagged)));
+      rel = std::max(rel, OrInf(g_rel_worst));
       g_rel_worst = 0.0;
       worst_d = std::max(
           worst_d,
-          CheckPrefillRow(g, &u, dd, cache, xr, &id0, &w1, 1, kDenseFf,
-                          yd1.data() + static_cast<std::size_t>(r) * kHidden,
-                          &flagged_d));
-      rel_d = std::max(rel_d, g_rel_worst);
+          OrInf(CheckPrefillRow(
+              g, &u, dd, cache, xr, &id0, &w1, 1, kDenseFf,
+              yd1.data() + static_cast<std::size_t>(r) * kHidden, &flagged_d)));
+      rel_d = std::max(rel_d, OrInf(g_rel_worst));
     }
     std::printf(
         "VERIFY type=%d rows=%d rerun_bits=%s/%s expert_y_err/tol=%.3f "
@@ -1075,10 +1392,11 @@ void TestExpertVerify(int qtype, const std::vector<int>& row_counts) {
 // GELU feed-forward, multi-row verify dense fast path (RT2)
 // ---------------------------------------------------------------------------
 
-// The dense fast path (Gemma4DenseGeluVerifyFast: the plan and combine
-// launches removed, the down kernel writing y directly) must be
-// byte-identical to the union dense path (Gemma4DenseGeluVerify) on the real
-// dense shapes (hidden 2816, dense FFN 2112), for every row count 1..16.
+// The dense fast path (Gemma4DenseGeluVerifyFast) on the real dense shapes
+// (hidden 2816, dense FFN 2112), for every row count 1..16: with the expert
+// kernels (the plan and combine launches removed, the down kernel writing y
+// directly) byte-identical to the union dense path (Gemma4DenseGeluVerify), and
+// as it runs by default byte-identical to Gemma4DenseGeluDecode of each row.
 void TestDenseVerifyBytes(int qtype) {
   Mat g;
   Mat u;
@@ -1094,6 +1412,13 @@ void TestDenseVerifyBytes(int qtype) {
   d_d.Put(dd.bytes);
   hipStream_t stream = nullptr;
   G4_HIP(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  // What Engine::Load prepares for the products of one row and of a check.
+  constexpr int kWidest = std::max(kHidden, kDenseFf);
+  G4_CHECK(superroc_fp4_slot_stream_attach_grow(stream, __func__, kWidest) >= 0,
+           "a slot set type %d", qtype);
+  G4_CHECK(superroc_fp4_slots_warm_q8(kWidest, stream) == SUPERROC_FP4_OK &&
+               superroc_fp4_verify_m_reserve(16 * kWidest) == SUPERROC_FP4_OK,
+           "activation slots type %d", qtype);
   for (int n = 1; n <= 16; ++n) {
     const std::vector<float> x =
         ExactQ8Rows(n, kHidden, 0xED00ULL + qtype * 4096 + n);
@@ -1101,6 +1426,7 @@ void TestDenseVerifyBytes(int qtype) {
     Dev<float> d_old(x.size());
     Dev<float> d_fast(x.size());
     d_x.Put(x);
+    (void)setenv("GEMMA4_DENSE_PATH", "expert", 1);
     g4::Gemma4Status st = g4::Gemma4DenseGeluVerify(
         WType(qtype), d_g.p, d_u.p, d_d.p, d_x.p, static_cast<std::uint32_t>(n),
         kHidden, kDenseFf, d_old.p, stream);
@@ -1119,7 +1445,43 @@ void TestDenseVerifyBytes(int qtype) {
     std::printf("DENSE-FAST type=%d rows=%d memcmp=%s\n", qtype, n,
                 same ? "yes" : "NO");
     G4_CHECK(same, "dense fast bytes differ type %d rows %d", qtype, n);
+
+    (void)unsetenv("GEMMA4_DENSE_PATH");
+    Dev<float> d_steps(x.size());
+    G4_HIP(hipMemset(d_fast.p, 0, d_fast.n * sizeof(float)));
+    st = g4::Gemma4DenseGeluVerifyFast(WType(qtype), d_g.p, d_u.p, d_d.p, d_x.p,
+                                       static_cast<std::uint32_t>(n), kHidden,
+                                       kDenseFf, d_fast.p, stream);
+    G4_CHECK(st == g4::Gemma4Status::kOk, "dense rows status %d rows %d",
+             static_cast<int>(st), n);
+    for (int r = 0; r < n; ++r) {
+      const std::size_t at = static_cast<std::size_t>(r) * kHidden;
+      st = g4::Gemma4DenseGeluDecode(WType(qtype), d_g.p, d_u.p, d_d.p,
+                                     d_x.p + at, kHidden, kDenseFf,
+                                     d_steps.p + at, stream);
+      G4_CHECK(st == g4::Gemma4Status::kOk, "dense step status %d row %d",
+               static_cast<int>(st), r);
+    }
+    G4_HIP(hipStreamSynchronize(stream));
+    const std::vector<float> rows_y = d_fast.Get();
+    const std::vector<float> steps_y = d_steps.Get();
+    const bool steps = std::memcmp(rows_y.data(), steps_y.data(),
+                                   rows_y.size() * sizeof(float)) == 0;
+    // Against the expert kernels, which add in another order.
+    double off = 0, largest = 0;
+    for (std::size_t i = 0; i < rows_y.size(); ++i) {
+      off =
+          std::max(off, OrInf(std::fabs(double(rows_y[i]) - double(old_y[i]))));
+      largest = std::max(largest, OrInf(std::fabs(double(old_y[i]))));
+    }
+    std::printf("DENSE-ROWS type=%d rows=%d steps=%s expert_rel=%.3e\n", qtype,
+                n, steps ? "yes" : "NO", off / largest);
+    G4_CHECK(off <= 1e-5 * largest,
+             "far from the expert kernels: type %d rows %d", qtype, n);
+    G4_CHECK(steps, "a row of a check is not its step: type %d rows %d", qtype,
+             n);
   }
+  (void)superroc_fp4_slot_stream_detach(stream);
   G4_HIP(hipStreamDestroy(stream));
 }
 
@@ -1259,12 +1621,16 @@ void TestShared(HashLog& log) {
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
     std::printf("SKIP: no GPU\n");
     return 77;
   }
 #if !defined(GEMMA4_MOE_SHARED_ONLY)
+  TestF16Reserve();
   TestRoute();
   for (int qtype : {SUPERROC_FP4_Q4_0_ROCMFP4, SUPERROC_FP4_Q4_0_ROCMFP4_FAST,
                     SUPERROC_FP4_Q8_0}) {
@@ -1273,6 +1639,9 @@ int main() {
   TestPrefill(SUPERROC_FP4_Q4_0_ROCMFP4, {1, 7, 64, 513, 2048});
   TestPrefill(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, {64, 2048});
   TestPrefill(SUPERROC_FP4_Q8_0, {7, 2048});
+  TestExpertPrefillF16(SUPERROC_FP4_Q4_0_ROCMFP4, 256);
+  TestExpertPrefillF16(SUPERROC_FP4_Q4_0_ROCMFP4, 2048);
+  TestExpertPrefillF16(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, 777);
   TestExpertVerify(SUPERROC_FP4_Q4_0_ROCMFP4,
                    {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
   TestExpertVerify(SUPERROC_FP4_Q4_0_ROCMFP4_FAST,

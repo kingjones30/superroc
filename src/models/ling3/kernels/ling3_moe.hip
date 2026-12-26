@@ -398,7 +398,7 @@ __device__ __forceinline__ lr2_top2 lr2_warp_reduce_top2(lr2_top2 t) {
     return t;
 }
 
-__global__ void k_route_fast(
+__device__ __forceinline__ void lr2_route_fast_body(
         const float * x, const float * gate, const float * bias,
         int k, int n_expert, int n_used, int n_groups, int n_group_used,
         float w_scale, int norm_w,
@@ -525,6 +525,91 @@ __global__ void k_route_fast(
         }
         *rc_out = LING3_OK;
     }
+}
+
+// The same selection for the rows a quicker pick could not settle: CTA t runs it
+// on row t's logits when rc_out[t] == mark and leaves every other row alone.
+__global__ void k_route_fast_marked(
+        const float * bias, int n_expert, int n_used, int n_groups, int n_group_used,
+        float w_scale, int norm_w, int * ids, float * weights,
+        const float * logits_in, int * rc_out, int mark) {
+    const size_t t = (size_t) blockIdx.x;
+    if (rc_out[t] != mark) {
+        return;
+    }
+    // The body writes the status last, from thread 0: hold every thread here until
+    // all have read the mark.
+    __syncthreads();
+    lr2_route_fast_body(nullptr, nullptr, bias, 0, n_expert, n_used, n_groups, n_group_used,
+                        w_scale, norm_w, ids + t * (size_t) n_used,
+                        weights + t * (size_t) n_used,
+                        logits_in + t * (size_t) n_expert, rc_out + t);
+}
+
+extern "C" int ling3_route_fast_marked(const float * bias, int n_tokens, int n_expert,
+                                       int n_used, int n_groups, int n_group_used,
+                                       float w_scale, int norm_w, int * ids,
+                                       float * weights, const float * logits,
+                                       int * rc_out, int mark, hipStream_t stream) {
+    const int nf = ling3_route_nfloat(n_expert, n_groups);
+    const int ni = ling3_route_nint(n_expert, n_groups);
+    if (nf < 0 || ni < 0 || n_tokens <= 0 || ids == nullptr || weights == nullptr ||
+        logits == nullptr || rc_out == nullptr) {
+        return LING3_ERR_ARG;
+    }
+    const size_t smem = ((size_t) nf * sizeof(float) + (size_t) ni * sizeof(int) + 255) & ~(size_t) 255;
+    k_route_fast_marked<<<n_tokens, 256, smem, stream>>>(bias, n_expert, n_used, n_groups,
+                                                         n_group_used, w_scale, norm_w, ids,
+                                                         weights, logits, rc_out, mark);
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    return LING3_OK;
+}
+
+__global__ void k_route_fast(
+        const float * x, const float * gate, const float * bias,
+        int k, int n_expert, int n_used, int n_groups, int n_group_used,
+        float w_scale, int norm_w,
+        int * ids, float * weights,
+        const float * logits_in, int * rc_out) {
+    lr2_route_fast_body(x, gate, bias, k, n_expert, n_used, n_groups, n_group_used,
+                        w_scale, norm_w, ids, weights, logits_in, rc_out);
+}
+
+// k_route_fast for several rows at once: CTA t runs it on row t's logits and
+// writes ids / weights at [t][n_used] and the status at rc_out[t] (the
+// ling3_route_batch layout).
+__global__ void k_route_fast_rows(
+        const float * x, const float * gate, const float * bias,
+        int k, int n_expert, int n_used, int n_groups, int n_group_used,
+        float w_scale, int norm_w,
+        int * ids, float * weights,
+        const float * logits_in, int * rc_out) {
+    const int t = (int) blockIdx.x;
+    lr2_route_fast_body(x, gate, bias, k, n_expert, n_used, n_groups, n_group_used,
+                        w_scale, norm_w, ids + (size_t) t * (size_t) n_used,
+                        weights + (size_t) t * (size_t) n_used,
+                        logits_in + (size_t) t * (size_t) n_expert, rc_out + t);
+}
+
+// ling3_route_batch's selection over n_tokens rows of precomputed logits with
+// k_route_fast's body (the plain step's selection), one CTA per row.
+extern "C" int ling3_route_fast_rows(const float * bias, int n_tokens, int n_expert,
+                                     int n_used, int n_groups, int n_group_used,
+                                     float w_scale, int norm_w, int * ids,
+                                     float * weights, const float * logits,
+                                     int * rc_out, hipStream_t stream) {
+    const int nf = ling3_route_nfloat(n_expert, n_groups);
+    const int ni = ling3_route_nint(n_expert, n_groups);
+    if (nf < 0 || ni < 0 || n_tokens <= 0 || ids == nullptr || weights == nullptr ||
+        logits == nullptr || rc_out == nullptr) {
+        return LING3_ERR_ARG;
+    }
+    const size_t smem = ((size_t) nf * sizeof(float) + (size_t) ni * sizeof(int) + 255) & ~(size_t) 255;
+    k_route_fast_rows<<<n_tokens, 256, smem, stream>>>(nullptr, nullptr, bias, 0, n_expert,
+                                                       n_used, n_groups, n_group_used, w_scale,
+                                                       norm_w, ids, weights, logits, rc_out);
+    if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
+    return LING3_OK;
 }
 
 // Router logits in parallel -- one block per expert, 64 threads stride over k, shared-memory reduce.

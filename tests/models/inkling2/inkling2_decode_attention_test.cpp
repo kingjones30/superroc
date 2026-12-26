@@ -34,6 +34,9 @@
 #include <vector>
 
 #include "src/models/inkling2/hip/inkling2_prefill_attention.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -243,8 +246,8 @@ void RunCase(std::mt19937& rng, const std::string& name, std::uint32_t pos,
   for (std::size_t i = 0; i < scores_elems; ++i) {
     const double d = std::fabs(static_cast<double>(got_scores[i]) -
                                static_cast<double>(ref_scores[i]));
-    if (d > s_diff) {
-      s_diff = d;
+    if (OrInf(d) > s_diff) {
+      s_diff = OrInf(d);
     }
     const double a = std::fabs(static_cast<double>(ref_scores[i]));
     if (a > s_ref) {
@@ -425,8 +428,8 @@ void RunCaseV4vsV3(std::mt19937& rng, const std::string& name,
   for (std::size_t i = 0; i < scores_elems; ++i) {
     const double d = std::fabs(static_cast<double>(sco_v4[i]) -
                                static_cast<double>(sco_v3[i]));
-    if (d > s_maxdiff) {
-      s_maxdiff = d;
+    if (OrInf(d) > s_maxdiff) {
+      s_maxdiff = OrInf(d);
     }
   }
   Report(name + " v4-vs-v3", s_maxdiff == 0.0 && rel_l2 <= kTolRelL2,

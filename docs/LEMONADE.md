@@ -13,14 +13,30 @@ header:
 - a model family Super Roc runs is served by `superroc serve`;
 - anything else — another architecture, embeddings, reranking, a flag the
   shim does not map — is handed to the stock `llama-server` with the
-  original arguments, unchanged.
+  original arguments, unchanged. The shim says so in one line of Lemonade's
+  log and names the reason.
 
 So one Lemonade keeps serving every model it served before; Super Roc
 models just run on the faster engine.
 
-`llama-server`'s `--parallel`/`-np N` maps to `superroc serve`'s `-j N`
-(the pool of parallel request sessions); the other mapped flags keep their
-existing behaviour.
+What Lemonade passes (checked with release 2026.52.0) and what becomes of it:
+
+| Lemonade's argument | On Super Roc |
+| --- | --- |
+| `--parallel`/`-np N` | `-j N`, the pool of parallel request sessions |
+| `--ctx-size C` | `-c C`, the context of each session |
+| `--ctx-size C` with `--no-kv-unified` | `-c C/N`: C is the total for N requests |
+| `--spec-type`, `--model-draft`, `--spec-draft-n-max` | `--speculative`, the drafter file, `-d` |
+| `--mmproj` | `--mmproj`; `--no-mmproj` leaves the image file out. A model whose images Super Roc does not read runs on the stock server. Use the launcher and the `superroc` binary of the same release |
+| `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--presence-penalty` (also `--frequency-penalty`, `--repeat-last-n`, `--seed`) | the same setting, as the default of requests that send none |
+| `--chat-template-kwargs` with `preserve_thinking`, `enable_thinking`, `reasoning_effort` or `reasoning_strength` | `--preserve-thinking`, `--think`, `--reasoning-effort`, `--chat-template-kwargs` |
+| `--jinja`, `--metrics`, `--device`, `-lv`, and tuning of the stock server (`--threads`, `--batch-size`, `--gpu-layers`, `--flash-attn`, `--load-mode`, `--no-mmap` …) | accepted, no effect |
+| `-hf`, `--lora`, `--embeddings`, `--pooling`, `--reranking`, any other flag | stock server, with a line in the log |
+
+Lemonade adds sampler settings of its own for some architectures. Where
+`superroc-models.json` or `SUPERROC_EXTRA_ARGS` sets the same option for a
+model, that value is used, and the log names the ones left out. Values in a
+request always win over both.
 
 ## Requirements
 
@@ -155,6 +171,17 @@ Useful environment variables:
   the ROCm/Vulkan server in Lemonade's cache, then `PATH`).
 - `SUPERROC_EXTRA_ARGS` — extra arguments appended to every
   `superroc serve` command.
+
+The shim writes to Lemonade's log (`log_level` `info` or `debug`; at other
+levels Lemonade discards what its servers print). A model that runs on the
+stock server although Super Roc has its architecture shows this line:
+
+```
+super-roc shim: not running on Super Roc: unknown flag --lora. Starting the stock llama-server ...
+```
+
+Take the named flag out of the model's `llamacpp_args`, or out of Lemonade's
+global ones, and load the model again.
 
 `super-roc shim: no stock llama-server for ...` means a model Super Roc
 does not run was requested but no stock server was found; let Lemonade

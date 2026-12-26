@@ -124,17 +124,40 @@ void CheckDraftHeadPlan() {
           "an empty sidecar head passed as a matching one");
 }
 
-// SUPERROC_FN_DRAFT_HEAD=sidecar keeps the sidecar head; unset or anything
-// else reads the trunk head (the faster default).
+// Unset takes the head with fewer bytes per row; `sidecar` and `trunk` name a
+// head whatever its size; another value is no choice, so the loader says so.
 void CheckDraftHeadSwitch() {
-  Require(!qfn::ParseDraftHeadSidecar(nullptr), "unset left the trunk head");
-  Require(!qfn::ParseDraftHeadSidecar(""), "empty left the trunk head");
-  Require(!qfn::ParseDraftHeadSidecar("trunk"), "trunk left the trunk head");
-  Require(!qfn::ParseDraftHeadSidecar("0"), "0 left the trunk head");
-  Require(!qfn::ParseDraftHeadSidecar("SIDECAR"),
-          "uppercase kept the sidecar head");
-  Require(qfn::ParseDraftHeadSidecar("sidecar"),
+  using qfn::DraftHeadSwitch;
+  using qfn::DraftsReadSidecar;
+  for (const char* unset : {static_cast<const char*>(nullptr), ""})
+    Require(qfn::ParseDraftHeadSwitch(unset) == DraftHeadSwitch::kSmaller,
+            "unset did not compare the heads");
+  for (const char* trunk : {"trunk", "0"})
+    Require(qfn::ParseDraftHeadSwitch(trunk) == DraftHeadSwitch::kTrunk,
+            "trunk did not keep the trunk head");
+  for (const char* unknown : {"SIDECAR", "1", "sidecar ", "target"})
+    Require(!qfn::ParseDraftHeadSwitch(unknown).has_value(),
+            "an unknown value passed as a choice");
+  Require(qfn::ParseDraftHeadSwitch("sidecar") == DraftHeadSwitch::kSidecar,
           "sidecar did not keep the sidecar head");
+
+  // Bytes of a 2560-wide row in the formats the heads ship in.
+  constexpr std::size_t kQ8 = 2720, kQ6K = 2100, kFp4 = 1360, kF32 = 10240;
+  constexpr auto kAuto = DraftHeadSwitch::kSmaller;
+  Require(DraftsReadSidecar(kAuto, kQ6K, kFp4),
+          "a 4-bit sidecar head lost against a Q6_K trunk head");
+  Require(!DraftsReadSidecar(kAuto, kQ6K, kQ8),
+          "a Q8_0 sidecar head won against a Q6_K trunk head");
+  Require(DraftsReadSidecar(kAuto, kF32, kQ8),
+          "a Q8_0 sidecar head lost against an expanded trunk head");
+  Require(!DraftsReadSidecar(kAuto, kFp4, kFp4),
+          "equal heads left the trunk head");
+  Require(!DraftsReadSidecar(kAuto, kQ6K, 0),
+          "a sidecar head in an unreadable format was chosen");
+  Require(!DraftsReadSidecar(DraftHeadSwitch::kTrunk, kQ6K, kFp4),
+          "the trunk head was named and the sidecar read");
+  Require(DraftsReadSidecar(DraftHeadSwitch::kSidecar, kQ6K, kQ8),
+          "the sidecar head was named and the trunk read");
 }
 
 static_assert(qfn::Q4Mtp64Mode(nullptr) == 0 && qfn::Q4Mtp64Mode("") == 0);

@@ -13,6 +13,7 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "tests/models/chat_template_golden_helpers.hpp"
+#include "tests/models/effort_levels_check.hpp"
 
 namespace {
 
@@ -181,6 +182,17 @@ void TestEffortMappingAndToolResults() {
          "xhigh maps to DeepSeek high like the API");
   Expect(DeepSeekReasoningEffortName(ReasoningEffort::kMax) == "max",
          "max selects DeepSeek's highest effort");
+  const std::string wrong = superroc::testing::CheckEffortLevels(
+      superroc::models::deepseek_v4_flash::ReasoningEffortLevels(),
+      [](ReasoningEffort effort) -> std::optional<std::string> {
+        const std::vector<ChatMessage> hello = {
+            {.role = "user", .content = "Hello", .reasoning_content = {}}};
+        return superroc::models::deepseek_v4_flash::RenderChat(
+            hello,
+            superroc::models::deepseek_v4_flash::ResolveDeepSeekChatOptions(
+                {.effort = effort}));
+      });
+  Expect(wrong.empty(), "Listed effort levels: " + wrong);
 
   const std::vector<ChatMessage> messages = {
       {.role = "tool", .content = "one", .reasoning_content = {}},

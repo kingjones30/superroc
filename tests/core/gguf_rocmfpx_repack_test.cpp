@@ -11,6 +11,7 @@
 #include "src/core/gguf_identity.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 namespace {
 
@@ -343,14 +344,105 @@ void TestMetadataRoleSkipsRepack() {
   }
 }
 
+// A model file with two sets of 4-bit steps is refused, a file whose types
+// belong to the third set selects it.
+void TestThirdStepSet() {
+  using superroc::core::GgmlType;
+  using superroc::core::GgufReader;
+  const auto open = [](GgmlType first, GgmlType second, std::string* error) {
+    GgufBuilder builder;
+    builder.AddMetadataString("general.architecture", "gemma4");
+    builder.AddTensor("blk.0.attn_q.weight", {64, 1}, first, 0);
+    builder.AddTensor("blk.0.ffn_up.weight", {64, 1}, second, 64);
+    const auto image = builder.Build(64 + 36);
+    const auto path =
+        std::filesystem::temp_directory_path() / "fp4_step_set_test.gguf";
+    {
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(image.data()),
+                static_cast<std::streamsize>(image.size()));
+      Expect(out.good(), "temp GGUF file writes fully");
+    }
+    auto reader = GgufReader::OpenFile(path, error);
+    std::error_code remove_error;
+    std::filesystem::remove(path, remove_error);
+    return reader;
+  };
+  std::string error;
+  Expect(open(GgmlType::kQ4_0_ROCMFP4_STEPS3,
+              GgmlType::kQ4_0_ROCMFP4_FAST_STEPS2, &error) == nullptr &&
+             error.find("mixes two sets") != std::string::npos,
+         "two sets in one file are refused");
+  error.clear();
+  const auto reader = open(GgmlType::kQ4_0_ROCMFP4_STEPS3,
+                           GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3, &error);
+  Expect(reader != nullptr, "a file of set 3 opens: " + error);
+  const auto* two = reader->FindTensor("blk.0.attn_q.weight");
+  const auto* one = reader->FindTensor("blk.0.ffn_up.weight");
+  Expect(two != nullptr && two->type == GgmlType::kQ4_0_ROCMFP4 &&
+             two->size_bytes == 36 && one != nullptr &&
+             one->type == GgmlType::kQ4_0_ROCMFP4_FAST && one->size_bytes == 34,
+         "types of the third set open as the types the kernels know");
+  Expect(superroc::core::CurrentFp4Steps() == 3, "set 3 after the file");
+}
+
+// (f) a loader that converts type 103 itself opens the model as kModelStored:
+// type 103 stays, while the 4-bit steps of the second set become the types the
+// kernels know and are selected for the process, as for any model file.
+void TestStoredRoleResolvesSteps() {
+  using superroc::core::GgmlType;
+  constexpr std::size_t kStepsBytes = 2 * 18;  // 64 elems, 2 blocks
+  constexpr std::size_t kFpxBytes = 2 * 33;
+  constexpr std::size_t kFpxOffset = 64;
+
+  GgufBuilder builder;
+  builder.AddMetadataString("general.architecture", "gemma4");
+  builder.AddTensor("blk.0.attn_q.weight", {64, 1},
+                    GgmlType::kQ4_0_ROCMFP4_STEPS2, 0);
+  builder.AddTensor("blk.0.ffn_up.weight", {64, 1}, GgmlType::kQ8_0_ROCMFPX,
+                    kFpxOffset);
+  const auto image = builder.Build(kFpxOffset + kFpxBytes);
+  const auto path =
+      std::filesystem::temp_directory_path() / "fpxrepack_kstored_test.gguf";
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(image.data()),
+              static_cast<std::streamsize>(image.size()));
+    Expect(out.good(), "temp GGUF file writes fully");
+  }
+
+  Expect(superroc::core::CurrentFp4Steps() == 1, "set 1 before the file");
+  std::string error;
+  const auto reader = superroc::core::GgufReader::OpenFile(
+      path, &error, superroc::core::GgufReader::FileRole::kModelStored);
+  std::error_code remove_error;
+  std::filesystem::remove(path, remove_error);
+  Expect(reader != nullptr, "kModelStored open succeeds: " + error);
+  const auto* steps = reader->FindTensor("blk.0.attn_q.weight");
+  Expect(steps != nullptr && steps->type == GgmlType::kQ4_0_ROCMFP4 &&
+             steps->size_bytes == kStepsBytes,
+         "a type of the second set opens as the type the kernels know");
+  Expect(superroc::core::CurrentFp4Steps() == 2, "set 2 after the file");
+  const auto* fpx = reader->FindTensor("blk.0.ffn_up.weight");
+  Expect(fpx != nullptr && fpx->type == GgmlType::kQ8_0_ROCMFPX &&
+             fpx->size_bytes == kFpxBytes && !reader->IsRocmFpxRepacked(),
+         "kModelStored keeps type 103");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char**) {
+  if (argc > 1) {  // on its own: a process keeps its set
+    TestThirdStepSet();
+    std::cout << "The third step set passed\n";
+    return 0;
+  }
   TestRepackExactAllExponents();
   TestReaderRepackMemoryImage();
   TestNoFpxReturnsSameReader();
   TestIdentityRegionsRepackTag();
   TestMetadataRoleSkipsRepack();
+  TestStoredRoleResolvesSteps();  // last: a process keeps its set
   std::cout << "All ROCmFPX repack tests passed successfully!\n";
   return 0;
 }

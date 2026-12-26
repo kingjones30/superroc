@@ -251,6 +251,13 @@ bool FlintF16DenseEnabled() {
   return FlintF16DenseMode() == 1;
 }
 
+// Whether a pass of `batch` rows runs its dense projections in F16: from the
+// row on that its routed experts do.
+bool FlintF16DensePass(std::size_t batch) {
+  return FlintF16DenseEnabled() &&
+         batch >= static_cast<std::size_t>(MoeF16MinRows());
+}
+
 // Per-session F16 activation scratch (batch x k __half). hipMalloc on
 // first use, grown when batch*k exceeds it; never freed. This lived
 // in a process-global pointer shared by every session's stream; two
@@ -328,12 +335,8 @@ bool FlintTrafficF16Projected(const models::QwenTensorRef& weight,
 void FlintProject(QwenGpuArena& arena, const models::QwenTensorRef& weight,  // LFM2
                  const float* fp32, const void* bf16, float* y,  // LFM2
                  std::size_t batch, std::size_t m, std::size_t k,  // LFM2
-                 std::size_t weight_elems, bool allow_f16 = true,  // (LFM2)
-                 hipStream_t use_stream = nullptr) {  // F8 (side stream)
-  // The side stream runs the shared-expert down on its own stream;
-  // every launch below uses `stream` instead of arena.stream.
-  hipStream_t stream =
-      (use_stream != nullptr) ? use_stream : arena.stream;
+                 std::size_t weight_elems, bool allow_f16 = true) {  // (LFM2)
+  hipStream_t stream = arena.stream;
   if (m == 0 || k == 0 || batch == 0) {  // LFM2
     throw std::runtime_error("flint prefill projection is empty");  // LFM2
   }  // LFM2
@@ -551,36 +554,31 @@ bool FlintCheckOne(QwenGpuArena& arena, const void* p, bool half, long long n,
   return true;
 }
 
-// Exact side-stream overlap of independent projections (opt-in with
-// SUPERROC_FLINT_SIDE, read once; needs the F16 dense switch and batch >= 128).
-// Same kernels, same inputs, same outputs as the sequential leg.
-// Split switch: "1" = both overlaps, "attn" = only the k/v overlap,
-// "moe" = only the shared-expert overlap; anything else (unset included)
-// is off.
-int FlintSideMode() {
-  static const int mode = [] {
+// SUPERROC_FLINT_SIDE=attn (read once; needs the F16 dense switch and batch >=
+// 128): the k and v projections run beside q on a stream of their own. Same
+// kernels, same inputs, same outputs as one after the other. The shared
+// experts ran beside the router and the routed experts too ("moe", or "1" for
+// both): replies then changed from run to run, so that part is gone.
+bool FlintSideOn() {
+  static const bool on = [] {
     const char* e = std::getenv("SUPERROC_FLINT_SIDE");
-    if (e == nullptr) return 0;
-    if (e[0] == '1' && e[1] == '\0') return 1;
-    if (std::strcmp(e, "attn") == 0) return 2;
-    if (std::strcmp(e, "moe") == 0) return 3;
-    return 0;
+    if (e == nullptr) return false;
+    if (std::strcmp(e, "attn") == 0) return true;
+    const bool both = std::strcmp(e, "1") == 0;
+    if (both || std::strcmp(e, "moe") == 0) {
+      std::fprintf(stderr,
+                   "SUPERROC_FLINT_SIDE=%s refused, runs as %s: the shared "
+                   "experts beside the router gave other replies from run to "
+                   "run\n",
+                   e, both ? "attn" : "0");
+    }
+    return both;
   }();
-  return mode;
+  return on;
 }
-bool FlintSideOn() { return FlintSideMode() != 0; }
-bool FlintSideAttnOn() {
-  const int m = FlintSideMode();
-  return m == 1 || m == 2;
-}
-bool FlintSideMoeOn() {
-  const int m = FlintSideMode();
-  return m == 1 || m == 3;
-}
-// The side stream, its events and its scratch were process-global, so
-// two sessions' side overlaps shared them. One stream plus reusable E0..E3
-// events (timing disabled) per session, created lazily; creation failure
-// disables the side stream (the sequential path below runs instead).
+// One stream plus two reusable events (timing disabled) per session, created
+// lazily; a creation failure disables the side stream (the sequential path
+// below runs instead).
 hipStream_t FlintSideStream(QwenGpuArena& arena) {
   if (arena.flint_side_stream == nullptr) {
     if (hipStreamCreateWithFlags(&arena.flint_side_stream,
@@ -591,7 +589,7 @@ hipStream_t FlintSideStream(QwenGpuArena& arena) {
   return arena.flint_side_stream;
 }
 hipEvent_t FlintSideEvent(QwenGpuArena& arena, int i) {
-  if (i < 0 || i > 3) {
+  if (i < 0 || i > 1) {
     throw std::runtime_error("flint side event index is out of range");
   }
   if (arena.flint_side_event[i] == nullptr) {
@@ -602,36 +600,14 @@ hipEvent_t FlintSideEvent(QwenGpuArena& arena, int i) {
   }
   return arena.flint_side_event[i];
 }
-// Second F16 activation scratch owned by the side stream: the main stream
-// keeps using FlintF16DenseScratch, and sharing one scratch across two
-// streams would race (today each of q/k/v casts again into the same one).
-void* FlintSideScratch(QwenGpuArena& arena, std::size_t elems) {
-  void*& p = arena.d_flint_side_scratch;
-  std::size_t& have = arena.flint_side_scratch_elems;
-  if (p == nullptr || have < elems) {
-    if (p != nullptr) {
-      hipFree(p);
-      p = nullptr;
-      have = 0;
-    }
-    void* fresh = nullptr;
-    if (hipMalloc(&fresh, elems * sizeof(__half)) != hipSuccess ||
-        fresh == nullptr) {
-      throw std::runtime_error("flint side scratch alloc failed");
-    }
-    p = fresh;
-    have = elems;
-  }
-  return p;
-}
 bool FlintF16RouteCapable(core::GgmlType t) {
   return t == core::GgmlType::kQ8_0 || detail::IsNativeWmmaQuant(t);
 }
 
-// SUPERROC_FLINT_TRAFFIC=1 (read once; default off): skip activation
-// packing/conversion writes whose bytes no later kernel reads on the F16
-// path (dead BF16 copies, one repeated F16 cast). Same kernels, same outputs;
-// when off every site below runs exactly as before.
+// SUPERROC_FLINT_TRAFFIC=1 (read once; one of the family's exact switches):
+// skip activation packing/conversion writes whose bytes no later kernel reads
+// on the F16 path (dead BF16 copies, one repeated F16 cast). Same kernels,
+// same outputs.
 bool FlintTrafficEnabled() {
   static const bool on = [] {
     const char* e = std::getenv("SUPERROC_FLINT_TRAFFIC");
@@ -645,15 +621,30 @@ bool FlintTrafficEnabled() {
 // TRAFFIC skip; every TRAFFIC site below pairs with an allow_f16=true call.
 bool FlintTrafficF16Projected(const models::QwenTensorRef& weight,
                               std::size_t batch) {
-  return FlintF16DenseEnabled() && batch >= 128 &&
+  return FlintF16DensePass(batch) &&
          FlintF16RouteCapable(weight.type);
 }
+
+// SUPERROC_FLINT_PF_FUSE=1 (read once; one of the family's exact switches):
+// the residual add, the RMS norm that follows it and its F16 rows are one
+// launch, and so are the sum of the routed experts, the shared expert and the
+// residual with the next layer's norm (QwenMoeRowTail), and the q/k norms with
+// the rotation and the cache rows (LaunchFlintPromptQkKv). Rows nobody reads
+// are not written. Same values.
+bool FlintPfFuseEnabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FLINT_PF_FUSE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
 // Active for a chunk: the switch is on, the batch is large enough that
 // the F16 route is taken, the stream + events exist, and no dump/check hook
 // is armed (the checkers synchronize the stream, which would serialize the
 // legs and hide the overlap).
 bool FlintSideActive(QwenGpuArena& arena, std::size_t batch) {
-  if (!FlintSideOn() || !FlintF16DenseEnabled() || batch < 128) {
+  if (!FlintSideOn() || !FlintF16DensePass(batch)) {
     return false;
   }
   if (FlintMoeF16CheckOn()) {
@@ -662,7 +653,7 @@ bool FlintSideActive(QwenGpuArena& arena, std::size_t batch) {
   if (FlintSideStream(arena) == nullptr) {
     return false;
   }
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < 2; ++i) {
     if (FlintSideEvent(arena, i) == nullptr) {
       return false;
     }
@@ -837,8 +828,33 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
 
   const bool cohere = config.cohere2moe;
   // Only ordinary Flint has the audited shared-expert and router layout.
-  const bool traffic = !cohere && !config.minicpm5 && !w8 &&
-                       batch >= 128 && FlintTrafficEnabled();
+  const bool plain_flint =
+      !cohere && !config.minicpm5 && !w8 &&
+      batch >= static_cast<std::size_t>(MoeF16MinRows());
+  // Every reader of a norm in this pass takes its F16 rows.
+  const bool fused = plain_flint && FlintPfFuseEnabled() &&
+                     !FlintMoeF16CheckOn() && QwenMoeRowTailFits(H) &&
+                     std::ranges::all_of(
+                         std::span(weights_.layers).first(config.num_layers),
+                         [&](const models::QwenLayerWeights& w) {
+    const auto f16 = [&](const models::QwenTensorRef& ref) {
+      return FlintTrafficF16Projected(ref, batch);
+    };
+    if (!f16(w.attn_q) || !f16(w.attn_k) || !f16(w.attn_v)) {
+      return false;
+    }
+    if (!w.is_moe) {
+      return f16(w.ffn_gate) && f16(w.ffn_up);
+    }
+    return f16(w.ffn_gate_shexp) && f16(w.ffn_up_shexp) &&
+           FlintRouterGemmEnabled() && FlintRouterF16PfEnabled() &&
+           arena_.d_flint_router_f16 != nullptr &&
+           arena_.hipblas_handle != nullptr && MoeF16ExpertsOn() &&
+           IsRocmFp4(w.ffn_gate_exps.type) &&
+           w.ffn_gate_exps.type == w.ffn_up_exps.type &&
+           w.ffn_gate_exps.type == w.ffn_down_exps.type;
+  });
+  const bool traffic = plain_flint && (fused || FlintTrafficEnabled());
   if (traffic) {
     static const bool logged = [] {
       std::fprintf(stderr, "SUPERROC_FLINT_TRAFFIC 1 (FP16 prompt path)\n");
@@ -846,8 +862,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
     }();
     (void)logged;
   }
-  // North Mini Code stock-file experts: per-expert group scratch, allocated
-  // once per chunk and owned until the prompt pass returns or throws.
+  // Stock-file experts: per-expert group scratch, allocated by the first layer
+  // that needs it and owned until the prompt pass returns or throws.
   FlintCohereScratch cohere_idx;
   FlintCohereScratch cohere_wts;
   FlintCohereScratch cohere_gather;
@@ -856,7 +872,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
   float* d_cohere_wts = nullptr;
   float* d_cohere_gather = nullptr;
   float* d_cohere_down = nullptr;
-  if (cohere) {
+  const auto prepare_group_scratch = [&] {
+    if (d_cohere_down != nullptr)
+      return;
     const std::size_t slots = batch * static_cast<std::size_t>(n_used);
     if (hipMalloc(&cohere_idx.p, slots * sizeof(int)) != hipSuccess ||
         hipMalloc(&cohere_wts.p, slots * sizeof(float)) != hipSuccess ||
@@ -868,23 +886,21 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
     d_cohere_wts = static_cast<float*>(cohere_wts.p);
     d_cohere_gather = static_cast<float*>(cohere_gather.p);
     d_cohere_down = static_cast<float*>(cohere_down.p);
-  }
+  };
 
   FlintCastOnceInvalidate(arena_);  // (chunks share arena pointers, new contents)
-  // Pre-size both F16 activation scratches once at the arena's max
-  // batch, before the first prefill. The growers hipFree an in-flight
-  // buffer when a chunk exceeds all previous maxima; the side stream reads
-  // the main scratch while the main thread frees it (page fault under
-  // load). Pre-sized, the growers never fire again. The scratches
-  // are per session (arena members), so this also needs no cross-session
-  // coordination.
+  // Pre-size the F16 activation scratch once at the arena's max batch, before
+  // the first prefill. The grower hipFrees an in-flight buffer when a chunk
+  // exceeds all previous maxima; the side stream reads the scratch while the
+  // main thread frees it (page fault under load). Pre-sized, the grower never
+  // fires again. The scratch is per session (an arena member), so this also
+  // needs no cross-session coordination.
   {
     const std::size_t pre_max =
         static_cast<std::size_t>(arena_.GetMaxBatch());
     const std::size_t pre_k = std::max<std::size_t>(
         {H, attn, I, shexp_ff});  // (every batch*k request)
     (void)FlintF16DenseScratch(arena_, pre_max * pre_k);  // F8c (48 MB at 4096)
-    (void)FlintSideScratch(arena_, pre_max * H);  // F8c (16 MB at 4096)
   }
 
   // LFM2: copy tokens to arena_.d_prompt_tokens. // LFM2
@@ -916,6 +932,19 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
   const std::size_t tap_skip = models::flint::FlintTapSkipRows(
       prompt_hidden_first_row_, start_pos, batch);
 
+  // Fused: d_hidden += rows, with the norm that reads the sum as F16.
+  const auto add_rows = [&](const float* rows, const float* norm, void* half) {
+    QwenMoeRowTail tail;
+    tail.hidden = arena_.d_hidden;
+    tail.next_norm = norm;
+    tail.next_half = half;
+    tail.eps = eps;
+    if (LaunchQwenMoeRowTail(rows, tail, static_cast<int>(batch),
+                             static_cast<int>(H), arena_.stream) != 0) {
+      throw std::runtime_error("flint prefill residual and norm failed");
+    }
+  };
+
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {  // LFM2
     PrefillLayerCheckpoint(l);  // LFM2
     const auto& layer = weights_.layers[l];  // LFM2
@@ -928,11 +957,28 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         FlintTrafficF16Projected(layer.attn_k, batch) &&
         FlintTrafficF16Projected(layer.attn_v, batch);
     void* attn_bf16 = traffic_attn_nobf16 ? nullptr : bf16;
-    LaunchBatchedRMSNorm(arena_.d_hidden,  // LFM2
-                         static_cast<const float*>(layer.attn_norm.data),  // LFM2
-                         arena_.d_normed, attn_bf16, batch, H, eps,  // LFM2
-                         arena_.stream);  // LFM2
-    FlintCheckGpu("flint prefill attn norm failed");  // LFM2
+    // Fused: the F16 rows of the attention norm come from the end of the layer
+    // before, those of the second norm lie in d_normed, which holds no F32
+    // rows then.
+    void* attn_half =
+        fused ? FlintF16DenseScratch(arena_, batch * H) : nullptr;
+    void* const ffn_half = fused ? arena_.d_normed : nullptr;
+    if (fused) {
+      FlintCastOnceInvalidate(arena_);
+    }
+    if (!fused) {
+      LaunchBatchedRMSNorm(arena_.d_hidden,  // LFM2
+                           static_cast<const float*>(layer.attn_norm.data),  // LFM2
+                           arena_.d_normed, attn_bf16, batch, H, eps,  // LFM2
+                           arena_.stream);  // LFM2
+      FlintCheckGpu("flint prefill attn norm failed");  // LFM2
+    } else if (l == 0) {
+      LaunchBatchedRMSNormFp16(arena_.d_hidden, nullptr,
+                               static_cast<const float*>(layer.attn_norm.data),
+                               nullptr, attn_half, batch, H, eps,
+                               arena_.stream);
+      FlintCheckGpu("flint prefill attn norm failed");
+    }
     if (w8) {  // LFM2 (like Glimmer, no attn_gate)
       LaunchQuantizeActivationQ8_1(bf16, arena_.d_scratch_q8_act, batch, H,  // LFM2
                                    arena_.stream);  // LFM2
@@ -948,7 +994,6 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                       arena_.d_ssm_gate, batch, attn, H);
       }
     } else if (!cohere && FlintSideActive(arena_, batch) &&  // overlap k/v
-               FlintSideAttnOn() &&  // "attn" or "1"
                FlintF16RouteCapable(layer.attn_q.type) &&
                FlintF16RouteCapable(layer.attn_k.type) &&
                FlintF16RouteCapable(layer.attn_v.type)) {
@@ -957,9 +1002,11 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       // stream waits for k/v before the q/k norms. Same kernels, same
       // inputs, same outputs as the sequential leg.
       void* f16 = FlintF16DenseScratch(arena_, batch * H);
-      LaunchFloatToFp16(arena_.d_normed, f16, batch * H,
-                        arena_.stream);
-      FlintCheckGpu("flint prefill side cast failed");
+      if (!fused) {
+        LaunchFloatToFp16(arena_.d_normed, f16, batch * H,
+                          arena_.stream);
+        FlintCheckGpu("flint prefill side cast failed");
+      }
       hipStream_t side = FlintSideStream(arena_);
       FlintSideCheck(hipEventRecord(FlintSideEvent(arena_, 0), arena_.stream),
                      "flint prefill side record E0 failed");
@@ -979,6 +1026,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       }
       FlintSideCheck(hipStreamWaitEvent(arena_.stream, FlintSideEvent(arena_, 1)),
                      "flint prefill side wait E1 failed");
+    } else if (fused) {
+      FlintGemmFromF16(layer.attn_q, attn_half, arena_.d_q, batch, attn, H,
+                       arena_.stream);
+      FlintGemmFromF16(layer.attn_k, attn_half, arena_.d_k, batch, kv, H,
+                       arena_.stream);
+      FlintGemmFromF16(layer.attn_v, attn_half, arena_.d_v, batch, kv, H,
+                       arena_.stream);
     } else {  // LFM2
       FlintProject(arena_, layer.attn_q, arena_.d_normed, bf16,  // LFM2
                   arena_.d_q, batch, attn, H, weight_elems);  // LFM2
@@ -991,7 +1045,31 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                     arena_.d_ssm_gate, batch, attn, H, weight_elems);
       }
     }  // LFM2
-    if (!config.minicpm5 && !cohere) {  // (no q/k norms on these families)
+    // Decode steps read the half or int8 plane when their switch is on. So
+    // every prompt route writes it, not only the WMMA route below, which reads
+    // the half plane itself. K2 int8 takes precedence over KV16 for the
+    // decode reader; both maintain the F16 plane.
+    const bool prompt_kv8 = FlintKv8DecodeEnabled() &&
+                            arena_.d_flint_kv8_values != nullptr &&
+                            arena_.d_flint_kv8_scales != nullptr;
+    const bool prompt_kv16 =
+        arena_.d_glimmer_kv_f16 != nullptr &&
+        (prompt_kv8 || FlintKv16DecodeEnabled() ||
+         (cohere && Cohere2MoeKvF16Enabled()));
+    // Fused: the norms, the rotation and the cache rows are one launch.
+    const bool fused_qk =
+        fused && FlintWarpNormEnabled() && head_dim == 128U &&
+        layer.attn_q_norm.data != nullptr && layer.attn_k_norm.data != nullptr;
+    if (fused_qk) {
+      FlintRequire(LaunchFlintPromptQkKv(
+          arena_.d_q, arena_.d_k, arena_.d_v,
+          static_cast<const float*>(layer.attn_q_norm.data),
+          static_cast<const float*>(layer.attn_k_norm.data),
+          arena_.d_kv_cache, prompt_kv16 ? arena_.d_glimmer_kv_f16 : nullptr,
+          plane, l, start_pos, static_cast<std::uint32_t>(batch), max_ctx,
+          heads, kv_heads, head_dim, config.LayerUsesRope(l), rope_theta, eps,
+          arena_.stream));
+    } else if (!config.minicpm5 && !cohere) {  // (no q/k norms there)
       if (FlintWarpNormEnabled() && batch >= 64) {
         LaunchBatchedPerHeadRMSNormWarp(
             arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
@@ -1009,7 +1087,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       }
     }
     FlintCheckGpu("flint prefill qk norm failed");  // LFM2
-    if (config.LayerUsesRope(l)) {
+    if (!fused_qk && config.LayerUsesRope(l)) {
       if (cohere) {
         // Adjacent-pair RoPE, the batched form of the one-token step's
         // LaunchRoPENorm (Flint's LaunchBatchedRoPE pairs half-split dims).
@@ -1023,24 +1101,35 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       }
       FlintCheckGpu("flint prefill rope failed");  // LFM2
     }
-    FlintRequire(LaunchGlimmerBatchedWriteKv(
-        arena_.d_k, arena_.d_v, arena_.d_kv_cache, v_cache, l, start_pos,
-        static_cast<std::uint32_t>(batch), max_ctx, kv_heads, head_dim,
-        batch * kv, plane, arena_.stream));
-    if (cohere && Cohere2MoeKvF16Enabled() &&
-        arena_.d_glimmer_kv_f16 != nullptr) {
-      // Decode and the rows pass read the F16 plane for this family, so it
-      // is written for every prompt route, not only the WMMA route below.
+    if (!fused_qk) {
+      FlintRequire(LaunchGlimmerBatchedWriteKv(
+          arena_.d_k, arena_.d_v, arena_.d_kv_cache, v_cache, l, start_pos,
+          static_cast<std::uint32_t>(batch), max_ctx, kv_heads, head_dim,
+          batch * kv, plane, arena_.stream));
+    }
+    if (prompt_kv8 || prompt_kv16) {
       const std::size_t per_layer =
           static_cast<std::size_t>(max_ctx) * kv_heads * head_dim;
       const std::uint32_t plane_layers =
           per_layer == 0 ? 0U : static_cast<std::uint32_t>(plane / per_layer);
-      FlintRequire(LaunchGlimmerCastKvFp16Range(
-          arena_.d_kv_cache, arena_.d_glimmer_kv_f16, /*layers=*/1, max_ctx,
-          kv_heads, head_dim, start_pos, static_cast<std::uint32_t>(end_pos),
-          arena_.stream, l, plane_layers));
+      if (prompt_kv8) {
+        FlintRequire(LaunchFlintKv8QuantRange(
+            arena_.d_kv_cache, arena_.d_flint_kv8_values,
+            arena_.d_flint_kv8_scales, /*layers=*/1, max_ctx, kv_heads,
+            head_dim, start_pos, static_cast<std::uint32_t>(end_pos),
+            arena_.stream, l, plane_layers));
+      }
+      if (prompt_kv16 && !fused_qk) {
+        FlintRequire(LaunchGlimmerCastKvFp16Range(
+            arena_.d_kv_cache, arena_.d_glimmer_kv_f16, /*layers=*/1, max_ctx,
+            kv_heads, head_dim, start_pos, static_cast<std::uint32_t>(end_pos),
+            arena_.stream, l, plane_layers));
+      }
     }
     bool wmma_ok = false;
+    // Fused: the attention kernel stores the F16 rows its output product reads,
+    // in the scratch the q/k/v products are done with.
+    bool attn_out_half = false;
     void* k_f16 = arena_.d_glimmer_kv_f16;
     void* v_f16 =
         k_f16 == nullptr ? nullptr
@@ -1049,32 +1138,12 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
     // GQA group 16 (32 q / 2 kv heads: long prompts loop); it takes the fp32
     // kernel below until a group-16 shape is checked.
     if (FlintWmmaEnabled() && !config.minicpm5 && k_f16 != nullptr) {
-      const std::size_t per_layer =
-          static_cast<std::size_t>(arena_.GetMaxContext()) *
-          config.num_key_value_heads * config.head_dim;
-      const std::uint32_t plane_layers =
-          per_layer == 0 ? 0U : static_cast<std::uint32_t>(plane / per_layer);
-      // K2 int8 takes precedence over KV16 for the decode reader; both
-      // maintain the F16 plane so the WMMA prefill path stays valid.
-      const bool kv8 = FlintKv8DecodeEnabled() &&
-                       arena_.d_flint_kv8_values != nullptr &&
-                       arena_.d_flint_kv8_scales != nullptr;
-      if (kv8) {
-        FlintRequire(LaunchFlintKv8QuantRange(
-            arena_.d_kv_cache, arena_.d_flint_kv8_values,
-            arena_.d_flint_kv8_scales, /*layers=*/1, arena_.GetMaxContext(),
-            config.num_key_value_heads, config.head_dim, start_pos,
-            static_cast<std::uint32_t>(end_pos), arena_.stream, l,
-            plane_layers));
-      }
-      if (FlintKv16DecodeEnabled() || kv8 ||
-          (cohere && Cohere2MoeKvF16Enabled())) {
-        FlintRequire(LaunchGlimmerCastKvFp16Range(
-            arena_.d_kv_cache, k_f16, /*layers=*/1, arena_.GetMaxContext(),
-            config.num_key_value_heads, config.head_dim,
-            start_pos, static_cast<std::uint32_t>(end_pos), arena_.stream, l,
-            plane_layers));
-      } else {
+      if (!prompt_kv16) {
+        const std::size_t per_layer =
+            static_cast<std::size_t>(arena_.GetMaxContext()) *
+            config.num_key_value_heads * config.head_dim;
+        const std::uint32_t plane_layers =
+            per_layer == 0 ? 0U : static_cast<std::uint32_t>(plane / per_layer);
         FlintRequire(LaunchGlimmerCastKvFp16(
             arena_.d_kv_cache, k_f16, /*layers=*/1, arena_.GetMaxContext(),
             config.num_key_value_heads, config.head_dim,
@@ -1087,15 +1156,19 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                            (pf_window != 0U && FlintPfSwaEnabled()))) {
         // Same bytes as the shared kernel below (fast-edge arithmetic),
         // scheduled for this geometry; a refusal falls through to it.
+        const bool half_out =
+            fused && FlintTrafficF16Projected(layer.attn_output, batch);
+        void* attn_rows = half_out ? attn_half : arena_.d_ssm_out;
         wmma_ok =
             LaunchFlintFullAttnPrefill(
-                arena_.d_q, k_f16, v_f16, arena_.d_ssm_out, l, start_pos,
+                arena_.d_q, k_f16, v_f16, attn_rows, l, start_pos,
                 static_cast<std::uint32_t>(batch), max_ctx, heads, kv_heads,
                 head_dim, pf_window,
                 cohere ? nullptr
                        : static_cast<const float*>(layer.attn_sinks.data),
-                arena_.stream)
+                arena_.stream, half_out)
                 .ok;
+        attn_out_half = wmma_ok && half_out;
       }
       if (!wmma_ok) {
         wmma_ok = LaunchQwenWmmaAttention(
@@ -1137,6 +1210,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       FlintCheckGpu("flint prefill attn-out q8 failed");  // LFM2
       FlintProjectQ8(arena_, layer.attn_output, arena_.d_scratch_q8_act,  // LFM2
                     arena_.d_attn_out, batch, H, attn);  // LFM2
+    } else if (attn_out_half) {
+      FlintGemmFromF16(layer.attn_output, attn_half, arena_.d_attn_out, batch,
+                       H, attn, arena_.stream);
     } else {  // LFM2
       // TRAFFIC: the attention-output projection reads fp32 d_ssm_out
       // through the F16 cast on its F16-dense branch, never this BF16 copy
@@ -1151,7 +1227,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       FlintProject(arena_, layer.attn_output, arena_.d_ssm_out, bf16,  // LFM2
                   arena_.d_attn_out, batch, H, attn, weight_elems);  // LFM2
     }  // LFM2
-    if (!cohere) {
+    if (fused) {
+      add_rows(arena_.d_attn_out,
+               static_cast<const float*>(layer.ffn_norm.data), ffn_half);
+    } else if (!cohere) {
       LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_attn_out,  // LFM2
                                arena_.d_hidden, batch, H, arena_.stream);  // LFM2
       FlintCheckGpu("flint prefill attn residual failed");  // LFM2
@@ -1174,6 +1253,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                            arena_.stream);  // LFM2
       FlintCheckGpu("flint prefill ffn norm failed");  // LFM2
     }
+    const float* next_norm =
+        l + 1 < config.num_layers
+            ? static_cast<const float*>(weights_.layers[l + 1].attn_norm.data)
+            : nullptr;
     // North Mini Code: the parallel block has no second norm; the FFN below
     // reads the attention norm output (d_normed) directly, and both branch
     // outputs are added to d_hidden after the FFN.
@@ -1206,10 +1289,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
           // into bf16. The F16-dense route casts d_normed itself; the BF16
           // projections read bf16, so restore the attention-norm output.
           const bool gate_f16 =
-              FlintF16DenseEnabled() && batch >= 128 &&
+              FlintF16DensePass(batch) &&
               FlintF16RouteCapable(layer.ffn_gate.type);
           const bool up_f16 =
-              FlintF16DenseEnabled() && batch >= 128 &&
+              FlintF16DensePass(batch) &&
               FlintF16RouteCapable(layer.ffn_up.type);
           if (!gate_f16 || !up_f16) {
             LaunchFloatToBfloat16(arena_.d_normed, bf16, batch * H,
@@ -1217,12 +1300,20 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
             FlintCheckGpu("flint prefill cohere dense cast failed");
           }
         }
-        FlintProject(arena_, layer.ffn_gate, arena_.d_normed, bf16,  // LFM2
-                    arena_.d_ffn_gate, batch, I, H, weight_elems);  // LFM2
-        FlintProject(arena_, layer.ffn_up, arena_.d_normed, bf16,  // LFM2
-                    arena_.d_ffn_up, batch, I, H, weight_elems);  // LFM2
+        if (fused) {
+          FlintGemmFromF16(layer.ffn_gate, ffn_half, arena_.d_ffn_gate, batch,
+                           I, H, arena_.stream);
+          FlintGemmFromF16(layer.ffn_up, ffn_half, arena_.d_ffn_up, batch, I,
+                           H, arena_.stream);
+        } else {
+          FlintProject(arena_, layer.ffn_gate, arena_.d_normed, bf16,  // LFM2
+                      arena_.d_ffn_gate, batch, I, H, weight_elems);  // LFM2
+          FlintProject(arena_, layer.ffn_up, arena_.d_normed, bf16,  // LFM2
+                      arena_.d_ffn_up, batch, I, H, weight_elems);  // LFM2
+        }
         LaunchBatchedSwiGLUActivation(  // LFM2
-            arena_.d_ffn_gate, arena_.d_ffn_up, arena_.d_ffn_act,  // LFM2
+            arena_.d_ffn_gate, arena_.d_ffn_up,  // LFM2
+            fused ? nullptr : arena_.d_ffn_act,  // (the down reads bf16)
             batch == 1 ? nullptr : static_cast<void*>(bf16),  // LFM2
             batch * I, arena_.stream);  // LFM2
         FlintCheckGpu("flint prefill swiglu failed");  // LFM2
@@ -1346,12 +1437,15 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         }
         expert_off[n_expert] = all_idx.size();
         if (!all_idx.empty()) {
+          prepare_group_scratch();
           HIP_CHECK(hipMemcpyAsync(d_cohere_idx, all_idx.data(),
                                    all_idx.size() * sizeof(std::int32_t),
                                    hipMemcpyHostToDevice, arena_.stream));
           HIP_CHECK(hipMemcpyAsync(d_cohere_wts, all_wts.data(),
                                    all_wts.size() * sizeof(float),
                                    hipMemcpyHostToDevice, arena_.stream));
+          // The vectors above end with this block; the copies must not.
+          HIP_CHECK(hipStreamSynchronize(arena_.stream));
         }
         for (std::uint32_t e = 0; !experts_done && e < n_expert; ++e) {
           const std::size_t group_off = expert_off[e];
@@ -1436,7 +1530,6 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         }
       }
     } else {  // LFM2 MoE layer
-      bool side_moe = false;  // F8 (side stream ran the shared expert)
       if (w8) {
         LaunchQuantizeActivationQ8_1(bf16, arena_.d_scratch_q8_act, batch, H,
                                      arena_.stream);
@@ -1460,47 +1553,21 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         FlintCheckGpu("flint prefill shexp swiglu q8 failed");
         FlintProjectQ8(arena_, layer.ffn_down_shexp, arena_.d_scratch_q8_act,
                       arena_.d_attn_out, batch, H, shexp_ff);
-      } else if (FlintSideActive(arena_, batch) &&  // overlap shared expert
-                 FlintSideMoeOn() &&  // "moe" or "1"
-                 FlintF16RouteCapable(layer.ffn_gate_shexp.type) &&
-                 FlintF16RouteCapable(layer.ffn_up_shexp.type)) {
-        // The side stream runs the whole shared expert (its casts use
-        // the side-owned F16 scratch; the down stays on today's BF16 path);
-        // the main stream below runs router + routed experts. Same kernels,
-        // same inputs, same outputs as the sequential leg.
-        side_moe = true;
-        hipStream_t side = FlintSideStream(arena_);
-        FlintSideCheck(hipEventRecord(FlintSideEvent(arena_, 2), arena_.stream),
-                       "flint prefill side record E2 failed");
-        FlintSideCheck(hipStreamWaitEvent(side, FlintSideEvent(arena_, 2)),
-                       "flint prefill side wait E2 failed");
-        void* side_f16 = FlintSideScratch(arena_, batch * H);
-        LaunchFloatToFp16(arena_.d_normed, side_f16, batch * H, side);
-        FlintCheckGpu("flint prefill side shexp cast failed");
-        FlintGemmFromF16(layer.ffn_gate_shexp, side_f16,
-                         arena_.d_ffn_gate, batch, shexp_ff, H, side);
-        FlintGemmFromF16(layer.ffn_up_shexp, side_f16,
-                         arena_.d_ffn_up, batch, shexp_ff, H, side);
-        // Same temp rule as the main-stream code (batch == 1 ?
-        // nullptr : bf16) so the BF16 copy the down projection reads is
-        // written; batch >= 128 whenever the side path is active.
-        LaunchBatchedSwiGLUActivation(
-            arena_.d_ffn_gate, arena_.d_ffn_up, arena_.d_ffn_act,
-            batch == 1 ? nullptr : static_cast<void*>(bf16),
-            batch * shexp_ff, side);
-        FlintCheckGpu("flint prefill side shexp swiglu failed");
-        FlintProject(arena_, layer.ffn_down_shexp, arena_.d_ffn_act, bf16,
-                     arena_.d_attn_out, batch, H, shexp_ff, weight_elems,
-                     false, side);  // F8 (today's BF16 path, side stream)
-        FlintSideCheck(hipEventRecord(FlintSideEvent(arena_, 3), side),
-                       "flint prefill side record E3 failed");
       } else {
-        FlintProject(arena_, layer.ffn_gate_shexp, arena_.d_normed, bf16,
-                    arena_.d_ffn_gate, batch, shexp_ff, H, weight_elems);
-        FlintProject(arena_, layer.ffn_up_shexp, arena_.d_normed, bf16,
-                    arena_.d_ffn_up, batch, shexp_ff, H, weight_elems);
+        if (fused) {
+          FlintGemmFromF16(layer.ffn_gate_shexp, ffn_half, arena_.d_ffn_gate,
+                           batch, shexp_ff, H, arena_.stream);
+          FlintGemmFromF16(layer.ffn_up_shexp, ffn_half, arena_.d_ffn_up,
+                           batch, shexp_ff, H, arena_.stream);
+        } else {
+          FlintProject(arena_, layer.ffn_gate_shexp, arena_.d_normed, bf16,
+                      arena_.d_ffn_gate, batch, shexp_ff, H, weight_elems);
+          FlintProject(arena_, layer.ffn_up_shexp, arena_.d_normed, bf16,
+                      arena_.d_ffn_up, batch, shexp_ff, H, weight_elems);
+        }
         LaunchBatchedSwiGLUActivation(
-            arena_.d_ffn_gate, arena_.d_ffn_up, arena_.d_ffn_act,
+            arena_.d_ffn_gate, arena_.d_ffn_up,
+            fused ? nullptr : arena_.d_ffn_act,  // (the down reads bf16)
             batch == 1 ? nullptr : static_cast<void*>(bf16), batch * shexp_ff,
             arena_.stream);
         FlintCheckGpu("flint prefill shexp swiglu failed");
@@ -1508,7 +1575,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                     arena_.d_attn_out, batch, H, shexp_ff, weight_elems,
                     false);  // (DOWN stays on today's path)
       }
-      if (FlintRouterGemmEnabled() && batch >= 64 &&
+      // The fused pass left the normed rows in F16; LaunchLfm2MoeRouteBatch
+      // reads F32 rows.
+      if (FlintRouterGemmEnabled() && (fused || batch >= 64) &&
           arena_.hipblas_handle != nullptr) {
         const char* router_f16_layer = nullptr;
         if (FlintRouterF16PfEnabled() &&
@@ -1521,18 +1590,19 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
           // Same (T, N) geometry as today's F32 call below: A is
           // [n_expert][H] half, X is [batch][H] half, Y is row-major
           // [batch][n_expert] F32; only the accumulation differs.
-          void* x_f16 = FlintF16DenseScratch(arena_, batch * H);
+          void* x_f16 =
+              fused ? ffn_half : FlintF16DenseScratch(arena_, batch * H);
           // TRAFFIC: the shared-expert gate/up just cast this exact source
           // into this exact scratch on this stream (same batch and H, so no
           // regrow; the swiglu and the shared down between them touch only
           // d_ffn_act, the BF16 scratch and d_weights_bf16, and d_normed is
           // not rewritten), so the bytes are already here: skip the second
-          // cast. The side-overlap and W8A8 legs never cast here: excluded.
+          // cast. The W8A8 leg never casts here: excluded.
           const bool traffic_router_reuse =
-              traffic && !side_moe &&
+              traffic &&
               FlintTrafficF16Projected(layer.ffn_gate_shexp, batch) &&
               FlintTrafficF16Projected(layer.ffn_up_shexp, batch);
-          if (!traffic_router_reuse) {
+          if (!fused && !traffic_router_reuse) {
             LaunchFloatToFp16(arena_.d_normed, x_f16, batch * H,
                               arena_.stream);
             FlintCheckGpu("flint prefill router f16 cast failed");
@@ -1576,11 +1646,208 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                                        batch * static_cast<std::size_t>(n_used),
                                        arena_.stream));
       }
-      // F16 routed experts behind SUPERROC_MOE_F16_EXPERTS=1 (same block
-      // as the patch's prefill_chunk.cpp hunk): taken only when all three
-      // expert tensors share one type. 0 skips the grouped call, 1 falls
-      // through to it, any other value is an error.
+      const bool flint_stock =
+          !IsRocmFp4(layer.ffn_gate_exps.type) ||
+          !IsRocmFp4(layer.ffn_up_exps.type) ||
+          !IsRocmFp4(layer.ffn_down_exps.type);
       bool expert_y_written = false;
+      bool grouped_ran = false;
+      QwenMoeRowTail tail;
+      if (fused) {
+        tail.x_half = ffn_half;
+        tail.shared = arena_.d_attn_out;
+        tail.hidden = arena_.d_hidden;
+        tail.next_norm = next_norm;
+        tail.next_half = attn_half;
+        tail.eps = eps;
+        const int rc = LaunchQwenMoeRoutedF16(
+            static_cast<int>(layer.ffn_gate_exps.type),
+            layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+            layer.ffn_down_exps.data, nullptr, arena_.d_moe_ids,
+            arena_.d_moe_weights, static_cast<int>(batch),
+            static_cast<int>(n_used), static_cast<int>(n_expert),
+            static_cast<int>(H), static_cast<int>(expert_ff), nullptr,
+            arena_.stream, &tail);
+        if (rc == 1) {
+          // Not taken, or tokens past the largest shift: the residual rows
+          // still to do are as the second norm left them.
+          LaunchBatchedRMSNorm(arena_.d_hidden,
+                               static_cast<const float*>(layer.ffn_norm.data),
+                               arena_.d_normed, nullptr, batch, H, eps,
+                               arena_.stream);
+          if (LaunchKatMoeRoutedGrouped(
+                  static_cast<int>(layer.ffn_gate_exps.type),
+                  layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                  layer.ffn_down_exps.data, arena_.d_normed, arena_.d_moe_ids,
+                  arena_.d_moe_weights, static_cast<int>(batch),
+                  static_cast<int>(n_used), static_cast<int>(n_expert),
+                  static_cast<int>(H), static_cast<int>(expert_ff),
+                  arena_.d_ffn_out, arena_.stream) != 0 ||
+              LaunchQwenMoeRowTail(arena_.d_ffn_out, tail,
+                                   static_cast<int>(batch),
+                                   static_cast<int>(H), arena_.stream) != 0) {
+            throw std::runtime_error("flint grouped prefill experts failed");
+          }
+        } else if (rc != 0) {
+          throw std::runtime_error("flint F16 routed experts failed");
+        }
+        expert_y_written = true;
+      } else if (flint_stock) {
+        const bool stock_helper_served =
+            layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
+            quant::StockExpertsTypeServed(layer.ffn_gate_exps.type, expert_ff,
+                                          H) &&
+            quant::StockExpertsTypeServed(layer.ffn_up_exps.type, expert_ff,
+                                          H) &&
+            quant::StockExpertsTypeServed(layer.ffn_down_exps.type, H,
+                                          expert_ff);
+        if (stock_helper_served) {
+          std::string stock_error;
+          if (!quant::StockExpertsEnsure(
+                  &arena_.stock_experts, arena_.GetMaxBatch(), n_used,
+                  n_expert, static_cast<std::uint32_t>(H),
+                  static_cast<std::uint32_t>(expert_ff),
+                  static_cast<std::uint32_t>(H),
+                  static_cast<std::uint32_t>(expert_ff),
+                  quant::StockActivation::kSwiGlu, arena_.stream,
+                  &stock_error)) {
+            throw std::runtime_error("flint stock experts failed: " +
+                                     stock_error);
+          }
+          quant::StockExpertsRunArgs stock_args;
+          stock_args.up.data = layer.ffn_up_exps.data;
+          stock_args.up.type = layer.ffn_up_exps.type;
+          stock_args.up.rows = expert_ff;
+          stock_args.up.cols = H;
+          stock_args.gate.data = layer.ffn_gate_exps.data;
+          stock_args.gate.type = layer.ffn_gate_exps.type;
+          stock_args.gate.rows = expert_ff;
+          stock_args.gate.cols = H;
+          stock_args.down.data = layer.ffn_down_exps.data;
+          stock_args.down.type = layer.ffn_down_exps.type;
+          stock_args.down.rows = H;
+          stock_args.down.cols = expert_ff;
+          stock_args.ids_device = arena_.d_moe_ids;
+          stock_args.weights_device = arena_.d_moe_weights;
+          stock_args.rows_device = arena_.d_normed;
+          stock_args.rows = static_cast<std::uint32_t>(batch);
+          stock_args.slots = n_used;
+          stock_args.n_experts = n_expert;
+          stock_args.out_device = arena_.d_ffn_out;
+          stock_args.activation = quant::StockActivation::kSwiGlu;
+          stock_args.stream = arena_.stream;
+          if (!quant::StockExpertsRun(&arena_.stock_experts, stock_args,
+                                      &stock_error)) {
+            throw std::runtime_error("flint stock experts failed: " +
+                                     stock_error);
+          }
+          expert_y_written = true;
+        } else {
+        std::vector<std::int32_t> h_ids(batch * n_used);
+        std::vector<float> h_weights(batch * n_used);
+        HIP_CHECK(hipMemcpyAsync(h_ids.data(), arena_.d_moe_ids,
+                                 h_ids.size() * sizeof(std::int32_t),
+                                 hipMemcpyDeviceToHost, arena_.stream));
+        HIP_CHECK(hipMemcpyAsync(h_weights.data(), arena_.d_moe_weights,
+                                 h_weights.size() * sizeof(float),
+                                 hipMemcpyDeviceToHost, arena_.stream));
+        HIP_CHECK(hipStreamSynchronize(arena_.stream));
+        HIP_CHECK(hipMemsetAsync(arena_.d_ffn_out, 0,
+                                 batch * H * sizeof(float), arena_.stream));
+        std::vector<std::int32_t> all_idx;
+        std::vector<float> all_wts;
+        std::vector<std::size_t> expert_off(n_expert + 1, 0);
+        all_idx.reserve(batch * n_used);
+        all_wts.reserve(batch * n_used);
+        for (std::uint32_t e = 0; e < n_expert; ++e) {
+          expert_off[e] = all_idx.size();
+          for (std::size_t t = 0; t < batch; ++t) {
+            for (std::uint32_t j = 0; j < n_used; ++j) {
+              if (h_ids[t * n_used + j] == static_cast<std::int32_t>(e)) {
+                all_idx.push_back(static_cast<std::int32_t>(t));
+                all_wts.push_back(h_weights[t * n_used + j]);
+              }
+            }
+          }
+        }
+        expert_off[n_expert] = all_idx.size();
+        if (!all_idx.empty()) {
+          prepare_group_scratch();
+          HIP_CHECK(hipMemcpyAsync(d_cohere_idx, all_idx.data(),
+                                   all_idx.size() * sizeof(std::int32_t),
+                                   hipMemcpyHostToDevice, arena_.stream));
+          HIP_CHECK(hipMemcpyAsync(d_cohere_wts, all_wts.data(),
+                                   all_wts.size() * sizeof(float),
+                                   hipMemcpyHostToDevice, arena_.stream));
+          // The vectors above end with this block; the copies must not.
+          HIP_CHECK(hipStreamSynchronize(arena_.stream));
+        }
+        for (std::uint32_t e = 0; e < n_expert; ++e) {
+          const std::size_t group_off = expert_off[e];
+          const std::size_t count = expert_off[e + 1] - group_off;
+          if (count == 0) {
+            continue;
+          }
+          int* d_group_idx = d_cohere_idx + group_off;
+          float* d_group_wts = d_cohere_wts + group_off;
+          const std::size_t elems = count * H;
+          FlintCohereGatherKernel<<<
+              static_cast<unsigned>((elems + 255) / 256), 256, 0,
+              arena_.stream>>>(arena_.d_normed, d_group_idx, d_cohere_gather,
+                               static_cast<std::uint32_t>(count),
+                               static_cast<std::uint32_t>(H));
+          FlintCheckGpu("flint prefill stock gather failed");
+          const std::size_t gate_bytes = superroc::quant::EncodedSizeBytes(
+              layer.ffn_gate_exps.type, H * expert_ff);
+          const std::size_t down_bytes = superroc::quant::EncodedSizeBytes(
+              layer.ffn_down_exps.type,
+              static_cast<std::size_t>(expert_ff) * H);
+          const void* gate_ptr =
+              static_cast<const std::uint8_t*>(layer.ffn_gate_exps.data) +
+              e * gate_bytes;
+          const void* up_ptr =
+              static_cast<const std::uint8_t*>(layer.ffn_up_exps.data) +
+              e * gate_bytes;
+          const void* down_ptr =
+              static_cast<const std::uint8_t*>(layer.ffn_down_exps.data) +
+              e * down_bytes;
+          models::QwenTensorRef gate_ref;
+          gate_ref.data = gate_ptr;
+          gate_ref.type = layer.ffn_gate_exps.type;
+          gate_ref.num_elements = H * expert_ff;
+          models::QwenTensorRef up_ref;
+          up_ref.data = up_ptr;
+          up_ref.type = layer.ffn_up_exps.type;
+          up_ref.num_elements = H * expert_ff;
+          models::QwenTensorRef down_ref;
+          down_ref.data = down_ptr;
+          down_ref.type = layer.ffn_down_exps.type;
+          down_ref.num_elements = static_cast<std::size_t>(expert_ff) * H;
+          LaunchFloatToBfloat16(d_cohere_gather, bf16, count * H,
+                                arena_.stream);
+          FlintCheckGpu("flint prefill stock gather cast failed");
+          FlintProject(arena_, gate_ref, d_cohere_gather, bf16,
+                       arena_.d_ffn_gate, count, expert_ff, H, weight_elems);
+          FlintProject(arena_, up_ref, d_cohere_gather, bf16,
+                       arena_.d_ffn_up, count, expert_ff, H, weight_elems);
+          LaunchBatchedSwiGLUActivation(
+              arena_.d_ffn_gate, arena_.d_ffn_up, arena_.d_ffn_act,
+              count == 1 ? nullptr : static_cast<void*>(bf16),
+              count * expert_ff, arena_.stream);
+          FlintCheckGpu("flint prefill stock swiglu failed");
+          FlintProject(arena_, down_ref, arena_.d_ffn_act, bf16, d_cohere_down,
+                       count, H, expert_ff, weight_elems);
+          FlintCohereScatterAddKernel<<<
+              static_cast<unsigned>((elems + 255) / 256), 256, 0,
+              arena_.stream>>>(d_cohere_down, d_group_idx, d_group_wts,
+                               arena_.d_ffn_out,
+                               static_cast<std::uint32_t>(count),
+                               static_cast<std::uint32_t>(H));
+          FlintCheckGpu("flint prefill stock scatter failed");
+        }
+        expert_y_written = true;
+        }
+      } else {
       if (MoeF16ExpertsOn() &&
           layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
           layer.ffn_gate_exps.type == layer.ffn_down_exps.type) {
@@ -1592,26 +1859,24 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
             static_cast<int>(n_used), static_cast<int>(n_expert),
             static_cast<int>(H), static_cast<int>(expert_ff),
             arena_.d_ffn_out, arena_.stream);
-        if (f16_rc == 0) {  // (SUPERROC_FP4_OK)
+        if (f16_rc == 0) {
           expert_y_written = true;
         } else if (f16_rc != 1) {
           throw std::runtime_error("flint F16 routed experts failed");
         }
       }
-      // Same stats on the base path (flag off). One stderr line per
-      // grouped call with a call counter, behind SUPERROC_MOE_F16_CHECK=1.
-      bool grouped_ran = false;
       if (!expert_y_written &&
-          LaunchKatMoeRoutedGrouped(  // LFM2
-              static_cast<int>(layer.ffn_gate_exps.type),  // LFM2
-              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,  // LFM2
-              layer.ffn_down_exps.data, arena_.d_normed, arena_.d_moe_ids,  // LFM2
-              arena_.d_moe_weights, static_cast<int>(batch),  // LFM2
-              static_cast<int>(n_used), static_cast<int>(n_expert),  // LFM2
-              static_cast<int>(H), static_cast<int>(expert_ff),  // LFM2
-              arena_.d_ffn_out, arena_.stream) != 0) {  // LFM2
-        throw std::runtime_error("flint grouped prefill experts failed");  // LFM2
-      }  // LFM2
+          LaunchKatMoeRoutedGrouped(
+              static_cast<int>(layer.ffn_gate_exps.type),
+              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+              layer.ffn_down_exps.data, arena_.d_normed, arena_.d_moe_ids,
+              arena_.d_moe_weights, static_cast<int>(batch),
+              static_cast<int>(n_used), static_cast<int>(n_expert),
+              static_cast<int>(H), static_cast<int>(expert_ff),
+              arena_.d_ffn_out, arena_.stream) != 0) {
+        throw std::runtime_error("flint grouped prefill experts failed");
+      }
+      }
       if (!expert_y_written) {
         grouped_ran = true;
       }
@@ -1638,12 +1903,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                      my_grp, gx_max, gx_nf, gy_max, gy_nf);
         std::fflush(stderr);
       }
-      if (side_moe) {  // shared expert (side stream) done before the add
-        FlintSideCheck(hipStreamWaitEvent(arena_.stream, FlintSideEvent(arena_, 3)),
-                       "flint prefill side wait E3 failed");
+      if (!fused) {
+        LaunchBatchedResidualAdd(arena_.d_ffn_out, arena_.d_attn_out,
+                                 arena_.d_ffn_out, batch, H, arena_.stream);
       }
-      LaunchBatchedResidualAdd(arena_.d_ffn_out, arena_.d_attn_out,
-                               arena_.d_ffn_out, batch, H, arena_.stream);
       FlintCheckGpu("flint prefill shexp residual failed");
     }  // LFM2
     if (cohere) {
@@ -1652,8 +1915,14 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                                arena_.d_hidden, batch, H, arena_.stream);
       FlintCheckGpu("flint prefill attn residual failed");
     }
-    LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,  // LFM2
-                             arena_.d_hidden, batch, H, arena_.stream);  // LFM2
+    if (fused) {
+      if (!layer.is_moe) {
+        add_rows(arena_.d_ffn_out, next_norm, attn_half);
+      }
+    } else {
+      LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,  // LFM2
+                               arena_.d_hidden, batch, H, arena_.stream);  // LFM2
+    }
     FlintCheckGpu("flint prefill ffn residual failed");  // LFM2
     if (capture_prompt_hidden_ && target_layer_count > 0 &&
         tap_skip < batch) {  // LFM2
@@ -1714,6 +1983,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
 
 void QwenGpuExecutor::MaterializeFlintRowLogits(std::size_t row) {  // LFM2
   CheckReset();  // LFM2
+  last_kept_.Clear();
   const auto& config = weights_.config;  // LFM2
   if (!config.flint) {
     throw std::runtime_error("flint row logits called for a non-flint config");

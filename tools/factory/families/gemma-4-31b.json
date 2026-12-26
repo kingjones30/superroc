@@ -1,0 +1,100 @@
+{
+  "schema": "superroc-family/1",
+  "name": "gemma-4-31b",
+  "arch": "gemma4",
+  "match": {
+    "arch": "gemma4",
+    "hparams": {
+      "block_count": 60,
+      "embedding_length": 5376,
+      "feed_forward_length": 21504,
+      "head_count": 32,
+      "vocab_size": 262144
+    },
+    "config": {
+      "model_type": "gemma4",
+      "sig": "ae95085ff90b7da0",
+      "keys": {
+        "eoa_token_index": 258883,
+        "text_config.global_head_dim": 512,
+        "text_config.head_dim": 256,
+        "text_config.hidden_size": 5376,
+        "text_config.hidden_size_per_layer_input": 0,
+        "text_config.intermediate_size": 21504,
+        "text_config.max_position_embeddings": 262144,
+        "text_config.num_attention_heads": 32,
+        "text_config.num_global_key_value_heads": 4,
+        "text_config.num_hidden_layers": 60,
+        "text_config.num_key_value_heads": 16,
+        "text_config.num_kv_shared_layers": 0,
+        "text_config.sliding_window": 1024,
+        "text_config.vocab_size": 262144,
+        "text_config.vocab_size_per_layer_input": 262144,
+        "vision_config.chunk_size_feed_forward": 0,
+        "vision_config.default_output_length": 280,
+        "vision_config.global_head_dim": 72,
+        "vision_config.head_dim": 72,
+        "vision_config.hidden_size": 1152,
+        "vision_config.intermediate_size": 4304,
+        "vision_config.label2id.LABEL_0": 0,
+        "vision_config.label2id.LABEL_1": 1,
+        "vision_config.max_position_embeddings": 131072,
+        "vision_config.num_attention_heads": 16,
+        "vision_config.num_hidden_layers": 27,
+        "vision_config.num_key_value_heads": 16,
+        "vision_config.patch_size": 16,
+        "vision_config.pooling_kernel_size": 3,
+        "vision_config.position_embedding_size": 10240,
+        "vision_soft_tokens_per_image": 280
+      }
+    }
+  },
+  "types": "gemma-4-31b.types.tsv",
+  "reference": {
+    "repo": "kingjones777/Gemma-4-31B-it-ROCmFP4-GGUF",
+    "rev": "97c63026d48b8eabccb1cf7626550045a022e881",
+    "file": "gemma-4-31B-it-Q4_0_ROCMFP4_COHERENT.gguf",
+    "sha256": "d7b61c1c5c1ba19f8c5fea51d4be3425a15d3150c47000952015cc244a9f959a",
+    "tensors": 833,
+    "size": 17651002048
+  },
+  "source": {
+    "repo": "google/gemma-4-31B-it",
+    "file_type": "safetensors",
+    "file": null
+  },
+  "imatrix": {
+    "policy": "none",
+    "repo": null,
+    "rev": null,
+    "file": null,
+    "sha256": null
+  },
+  "mtp": {
+    "repo": "kingjones777/Gemma-4-31B-it-ROCmFP4-GGUF",
+    "file": "mtp-gemma-4-31B-it-Q8_0.gguf",
+    "ship": true,
+    "rev": "97c63026d48b8eabccb1cf7626550045a022e881",
+    "sha256": "5ae8b0117bed601e8924c6305bd5b0585de361d51f0e77091bcb4252cf1f27de",
+    "size": 514687104,
+    "policy": "sidecar"
+  },
+  "drafter": {
+    "ship": false
+  },
+  "mmproj": {
+    "repo": "kingjones777/Gemma-4-31B-it-ROCmFP4-GGUF",
+    "file": "mmproj-BF16.gguf",
+    "ship": true,
+    "rev": "97c63026d48b8eabccb1cf7626550045a022e881",
+    "sha256": "7a4601b12ec680f706a7e0c7e1f78f579b1db64d485a9e352ee87d4b9daa45e4",
+    "size": 1200726496
+  },
+  "file_pattern": "{title}-Q4_0_ROCMFP4_COHERENT.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "types from the published COHERENT file"
+}

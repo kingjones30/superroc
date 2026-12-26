@@ -8,6 +8,9 @@
 #include "src/core/env.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/gemma4/hip/gemma4_ops.hpp"
+#include "src/models/qwen/hip/kernels/gemv_head_row.hpp"
+#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 namespace superroc::models::gemma4::gpu {
 namespace {
@@ -260,10 +263,10 @@ struct G4qvBlk {
 };
 
 __device__ __forceinline__ int2 G4qvCodebook(int q4) {
-  constexpr uint32_t values0 = 0x03020100u;
-  constexpr uint32_t values1 = 0x0a080604u;
-  constexpr uint32_t values2 = 0xfdfeff00u;
-  constexpr uint32_t values3 = 0xf6f8fafcu;
+  const uint32_t values0 = SUPERROC_FP4_STEPS.code[0];
+  const uint32_t values1 = SUPERROC_FP4_STEPS.code[1];
+  const uint32_t values2 = SUPERROC_FP4_STEPS.code[2];
+  const uint32_t values3 = SUPERROC_FP4_STEPS.code[3];
   const uint32_t q_even = static_cast<uint32_t>(q4);
   const uint32_t q_odd = static_cast<uint32_t>(q4) >> 4;
   const uint32_t v_even_low =
@@ -642,6 +645,38 @@ Gemma4Status Gemma4Softcap(float* x, std::size_t n, float cap,
   }
   SoftcapKernel<<<Blocks(n), kThreads, 0, stream>>>(x, n, cap, 1.0F / cap);
   return Launched();
+}
+
+namespace {
+/// SoftcapKernel's cap.
+struct HeadCap : superroc::hip::split_head::CappedRow {
+  float inv_cap;
+  __device__ float Bend(float logit) const {
+    return tanhf(logit * inv_cap) * cap;
+  }
+};
+}  // namespace
+
+std::unique_ptr<superroc::hip::split_head::Rows> Gemma4SplitHeadRows(
+    const void* embd, superroc::core::GgmlType type, std::size_t vocab,
+    std::size_t width, float cap) {
+  if (embd == nullptr || !(cap > 0.0F)) {
+    return nullptr;
+  }
+  return superroc::hip::GemvHeadRows(
+      embd, type, width, HeadCap{{cap}, 1.0F / cap},
+      [=](const float* x, float* logits, int n, hipStream_t stream) {
+        if (n == 1) {
+          superroc::hip::LaunchGEMV(embd, type, x, logits, vocab, width, stream);
+        } else {
+          superroc::hip::LaunchBatchedQuantGEMMFp32(
+              type, embd, x, logits, static_cast<std::size_t>(n), vocab, width,
+              stream);
+        }
+        return hipGetLastError() == hipSuccess &&
+               Gemma4Softcap(logits, static_cast<std::size_t>(n) * vocab, cap,
+                             stream) == Gemma4Status::kOk;
+      });
 }
 
 Gemma4Status Gemma4AttnTail(const float* o, const float* x,

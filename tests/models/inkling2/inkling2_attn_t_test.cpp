@@ -13,8 +13,11 @@
 // before its register fit (inkling2_attn_t_ref.hip, built into this test by
 // the same compiler) and requires the engine kernel's output to be equal bit
 // for bit; a sweep of short passes, pass starts, ring wrap and non-finite /
-// signed-zero inputs is compared the same way. Exit 0 pass, 1 fail, 77 no
-// HIP device.
+// signed-zero inputs is compared the same way. Every compared case also runs
+// the forms the tuned recipe selects (SUPERROC_INK_ATTN_INTERIOR=2 and 4)
+// against the same reference, and the output with the sigmoid gate folded in
+// (one F16 row instead of an F32 row and a second kernel) must be the same
+// for every form. Exit 0 pass, 1 fail, 77 no HIP device.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -244,6 +247,57 @@ bool ExactVsRef(const char* name, const Bufs& b, bool window,
   return pass;
 }
 
+// The forms of the kernel the tuned recipe uses, on the same buffers: equal
+// bytes to the reference output `b.ref` that ExactVsRef left, and equal
+// bytes between the forms when the gate is folded in. Restores the caller's
+// environment value.
+bool FormsMatch(const char* name, const Bufs& b, bool window,
+                std::uint32_t pos0, std::uint32_t T, std::uint32_t plane_rows) {
+  constexpr const char* kVar = "SUPERROC_INK_ATTN_INTERIOR";
+  const char* before = std::getenv(kVar);
+  const std::string saved = before != nullptr ? before : "";
+  const std::uint32_t ring = window ? 1U : 0U;
+  const std::uint32_t win = window ? kWindow : 0U;
+  __half* gated = nullptr;
+  Check(hipMalloc(&gated, b.qn * 2), "m");
+  std::vector<std::uint32_t> want(b.qn);
+  std::vector<std::uint32_t> got(b.qn);
+  std::vector<std::uint16_t> gate_want(b.qn);
+  std::vector<std::uint16_t> gate_got(b.qn);
+  Check(hipMemcpy(want.data(), b.ref, b.qn * 4, hipMemcpyDeviceToHost), "c");
+  bool pass = true;
+  std::uint64_t h = 1469598103934665603ULL;
+  for (const char* form : {"0", "2", "4"}) {
+    setenv(kVar, form, 1);
+    Check(hipMemset(b.out, 0x5A, b.qn * 4), "s");
+    superroc::hip::Inkling2PrefillAttentionT(b.q, b.k, b.v, b.r, b.bias,
+                                             b.sinks, b.out, kExtent, T, pos0,
+                                             plane_rows, ring, win, nullptr);
+    // The query rows stand in for the gate rows: finite random values.
+    Check(hipMemset(gated, form[0] == '0' ? 0x5A : 0xA5, b.qn * 2), "s");
+    superroc::hip::Inkling2PrefillAttentionT(
+        b.q, b.k, b.v, b.r, b.bias, b.sinks, b.out, kExtent, T, pos0,
+        plane_rows, ring, win, nullptr, b.q, gated);
+    Check(hipDeviceSynchronize(), "sync");
+    Check(hipMemcpy(got.data(), b.out, b.qn * 4, hipMemcpyDeviceToHost), "c");
+    std::vector<std::uint16_t>& g = form[0] == '0' ? gate_want : gate_got;
+    Check(hipMemcpy(g.data(), gated, b.qn * 2, hipMemcpyDeviceToHost), "c");
+    pass &= got == want && (form[0] == '0' || gate_got == gate_want);
+  }
+  for (std::uint16_t w : gate_want) {
+    h = (h ^ w) * 1099511628211ULL;
+  }
+  if (before != nullptr) {
+    setenv(kVar, saved.c_str(), 1);
+  } else {
+    unsetenv(kVar);
+  }
+  (void)hipFree(gated);
+  std::printf("%s %s: tuned forms equal, gated output fnv %016llx\n",
+              pass ? "PASS" : "FAIL", name, static_cast<unsigned long long>(h));
+  return pass;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -333,6 +387,7 @@ int main(int argc, char** argv) {
       g_fail |= routed ? 0 : 1;
     }
     g_fail |= ExactVsRef(c.name, bb, c.window, c.pos0, c.T, plane_rows) ? 0 : 1;
+    g_fail |= FormsMatch(c.name, bb, c.window, c.pos0, c.T, plane_rows) ? 0 : 1;
     FreeBufs(bb);
   }
   // Exactness sweep: short and odd passes, pass starts around tile and
@@ -359,6 +414,7 @@ int main(int argc, char** argv) {
                           window ? "window" : "full",
                           special != 0 ? " special" : "", p0, t);
             g_fail |= ExactVsRef(name, sb, window, p0, t, plane) ? 0 : 1;
+            g_fail |= FormsMatch(name, sb, window, p0, t, plane) ? 0 : 1;
             FreeBufs(sb);
             ++n;
           }

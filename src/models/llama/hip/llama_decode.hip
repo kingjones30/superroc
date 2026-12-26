@@ -181,7 +181,7 @@ void ExecuteLlamaDecodeStep(QwenGpuArena& arena,
     }
   }
 
-  if (!compute_logits) {
+  if (!compute_logits || arena.defer_output_head) {
     return;
   }
   LaunchGEMV(weights.output.data, weights.output.type,

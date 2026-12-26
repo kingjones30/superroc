@@ -10,6 +10,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
@@ -269,8 +273,8 @@ void TestFusedQKNormRoPEKvWriteEquivalence() {
   }
   float max_out_diff = 0.0F;
   for (std::size_t i = 0; i < q_size; ++i) {
-    max_out_diff =
-        std::max(max_out_diff, std::abs(res_out_ref[i] - res_out_fus[i]));
+    max_out_diff = std::max(max_out_diff,
+                            OrInf(std::abs(res_out_ref[i] - res_out_fus[i])));
   }
   std::cout << "FusedQKNormRoPEKvWrite decode: exact Q/K/cache match, max out "
                "diff "
@@ -503,8 +507,8 @@ void TestBatchedFusedQKNormRoPEKvWriteEquivalence() {
   }
   float max_out_diff = 0.0F;
   for (std::size_t i = 0; i < q_size; ++i) {
-    max_out_diff =
-        std::max(max_out_diff, std::abs(res_out_ref[i] - res_out_fus[i]));
+    max_out_diff = std::max(max_out_diff,
+                            OrInf(std::abs(res_out_ref[i] - res_out_fus[i])));
   }
   std::cout << "BatchedFusedQKNormRoPEKvWrite prefill: exact Q/K/cache match, "
                "max out diff "

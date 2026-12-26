@@ -10,6 +10,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
@@ -92,13 +96,13 @@ void TestBatchedRoPEEquivalence() {
   float max_q_diff = 0.0F, max_k_diff = 0.0F;
   for (std::size_t i = 0; i < q_size; ++i) {
     const float d = std::abs(res_q_seq[i] - res_q_batch[i]);
-    if (d > max_q_diff)
-      max_q_diff = d;
+    if (OrInf(d) > max_q_diff)
+      max_q_diff = OrInf(d);
   }
   for (std::size_t i = 0; i < kv_size; ++i) {
     const float d = std::abs(res_k_seq[i] - res_k_batch[i]);
-    if (d > max_k_diff)
-      max_k_diff = d;
+    if (OrInf(d) > max_k_diff)
+      max_k_diff = OrInf(d);
   }
   std::cout << "RoPE Seq vs Batch max Q diff: " << max_q_diff
             << " K diff: " << max_k_diff << "\n";
@@ -156,8 +160,8 @@ void TestBatchedPerHeadRMSNormEquivalence() {
   float max_diff = 0.0F;
   for (std::size_t i = 0; i < total_size; ++i) {
     const float d = std::abs(res_seq[i] - res_batch[i]);
-    if (d > max_diff)
-      max_diff = d;
+    if (OrInf(d) > max_diff)
+      max_diff = OrInf(d);
   }
   std::cout << "PerHeadRMSNorm Seq vs Batch max diff: " << max_diff << "\n";
   superroc::test::Expect(max_diff < 1e-4F,

@@ -17,6 +17,9 @@
 #include "src/models/glimmer/hip/glimmer_decode.hpp"
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -111,8 +114,8 @@ void CheckVs(const std::string& cas, const std::vector<float>& got,
   for (std::size_t i = 0; i < got.size(); ++i) {
     const double rel = std::fabs(static_cast<double>(got[i]) - ref[i]) /
                        (1.0 + std::fabs(static_cast<double>(ref[i])));
-    if (rel > worst)
-      worst = rel;
+    if (OrInf(rel) > worst)
+      worst = OrInf(rel);
     if (rel > kTol)
       ++bad;
   }

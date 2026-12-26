@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "src/models/qwen/qwen_fp4_f16_gate.hpp"
+#include "tests/testing/step_set.hpp"
 
 namespace {
 
@@ -67,16 +68,16 @@ QwenFp4F16Decision Decide(int mode,
 }
 
 void TestEnvParse() {
-  static_assert(ParseQwenFp4F16PrefillMode(nullptr) == kQwenFp4F16PrefillGated,
-                "unset is the gated rule");
+  static_assert(ParseQwenFp4F16PrefillMode(nullptr) == kQwenFp4F16PrefillForce,
+                "unset takes the F16 route for every FP4 type");
   static_assert(ParseQwenFp4F16PrefillMode("1") == kQwenFp4F16PrefillGated,
                 "1 is the gated rule");
   static_assert(ParseQwenFp4F16PrefillMode("0") == kQwenFp4F16PrefillOff,
                 "0 is the kill switch");
   static_assert(ParseQwenFp4F16PrefillMode("2") == kQwenFp4F16PrefillForce,
-                "2 forces the tag route");
-  Check(ParseQwenFp4F16PrefillMode("") == kQwenFp4F16PrefillGated,
-        "empty env is the gated rule");
+                "2 is the default by name");
+  Check(ParseQwenFp4F16PrefillMode("") == kQwenFp4F16PrefillForce,
+        "empty env is the default");
   Check(ParseQwenFp4F16PrefillMode("00") == kQwenFp4F16PrefillOff,
         "leading 0 stays off (today's off condition)");
   Check(ParseQwenFp4F16PrefillMode("3") == kQwenFp4F16PrefillGated,
@@ -253,13 +254,34 @@ void TestEdgeCases() {
   CheckRoute(d.route, QwenFp4F16Route::kLegacy, "empty");
 }
 
+// The routed experts: one packed 4-bit type for gate, up and down, or the
+// grouped route.
+void TestExpertTypes() {
+  using superroc::models::qwen::QwenMoeExpertsFitF16;
+  Check(QwenMoeExpertsFitF16(kT101, kT101, kT101), "experts 101");
+  Check(QwenMoeExpertsFitF16(kT100, kT100, kT100), "experts 100");
+  for (const GgmlType other : {GgmlType::kQ6_K, GgmlType::kQ8_0, GgmlType::kF16,
+                               GgmlType::kQ4_0, kKQ}) {
+    Check(!QwenMoeExpertsFitF16(other, other, other), "experts not packed");
+    Check(!QwenMoeExpertsFitF16(other, kT101, kT101) &&
+              !QwenMoeExpertsFitF16(kT101, other, kT101) &&
+              !QwenMoeExpertsFitF16(kT101, kT101, other),
+          "one expert tensor of another type");
+  }
+  Check(!QwenMoeExpertsFitF16(kT101, kT101, kT100), "experts of two types");
+}
+
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   TestEnvParse();
   TestNamedMixes();
   TestSingleFamilySweep();
   TestEdgeCases();
+  TestExpertTypes();
   std::cout << "Qwen FP4 F16 gate tests passed (" << g_checks << " checks).\n";
   return 0;
 }

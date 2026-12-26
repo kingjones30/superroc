@@ -872,28 +872,23 @@ bool LaunchBfloat16Gemv(const void* weights_bfloat16,
           static_cast<const uint4*>(weights_bfloat16),
           static_cast<const uint4*>(inputs_bfloat16), output, packed,
           row_count);
-      if (::superroc::hip_check::LaunchFailed()) return false;
     } else {
       Bfloat16GemvKernel<uint2, kVectors><<<grid, block, 0, stream>>>(
           static_cast<const uint2*>(weights_bfloat16),
           static_cast<const uint2*>(inputs_bfloat16), output, packed,
           row_count);
-      if (::superroc::hip_check::LaunchFailed()) return false;
     }
+    return !::superroc::hip_check::LaunchFailed();
   };
   switch (batch) {
     case 1:
-      launch.operator()<1>();
-      return true;
+      return launch.operator()<1>();
     case 2:
-      launch.operator()<2>();
-      return true;
+      return launch.operator()<2>();
     case 3:
-      launch.operator()<3>();
-      return true;
+      return launch.operator()<3>();
     case 4:
-      launch.operator()<4>();
-      return true;
+      return launch.operator()<4>();
     default:
       return false;
   }
@@ -962,22 +957,18 @@ bool LaunchBfloat16GemvGrouped(const Bfloat16GemvGroup* groups,
         Bfloat16GemvGroupedKernel<Packed, kGroups, kVectors>
             <<<grid, block, 0, stream>>>(
                 args, static_cast<const Packed*>(inputs_bfloat16), packed);
-        if (::superroc::hip_check::LaunchFailed()) return false;
+        return !::superroc::hip_check::LaunchFailed();
       };
   const auto dispatch_vectors = [&]<typename Packed, unsigned int kGroups>() {
     switch (batch) {
       case 1:
-        launch.template operator()<Packed, kGroups, 1>();
-        return true;
+        return launch.template operator()<Packed, kGroups, 1>();
       case 2:
-        launch.template operator()<Packed, kGroups, 2>();
-        return true;
+        return launch.template operator()<Packed, kGroups, 2>();
       case 3:
-        launch.template operator()<Packed, kGroups, 3>();
-        return true;
+        return launch.template operator()<Packed, kGroups, 3>();
       case 4:
-        launch.template operator()<Packed, kGroups, 4>();
-        return true;
+        return launch.template operator()<Packed, kGroups, 4>();
       default:
         return false;
     }

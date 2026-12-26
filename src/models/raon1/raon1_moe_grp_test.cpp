@@ -1,6 +1,8 @@
-// raon1_moe_grp_test: unit gate for the grouped Q4_K, Q5_0 and Q6_K GEMMs.
+// raon1_moe_grp_test: unit gate for the grouped Q4_K, Q5_0, Q6_K and Q8_0
+// GEMMs.
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +11,7 @@
 
 #include "src/models/ling3/kernels/ling3_wmma.hpp"
 #include "src/models/raon1/raon1_kernels.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace rk = superroc::models::raon1::gpu;
 
@@ -106,9 +109,10 @@ void Check(const char* name, const std::vector<float>& got,
   for (std::size_t i = 0; i < got.size(); ++i) {
     double a = std::fabs(ref[i]);
     double d = std::fabs(static_cast<double>(got[i]) - ref[i]);
-    max_abs = d > max_abs ? d : max_abs;
+    // A NaN difference must fail the gate, not read as zero.
+    max_abs = std::max(max_abs, superroc::test::OrInf(d));
     double r = (a > 1e-6) ? d / a : d;
-    max_rel = r > max_rel ? r : max_rel;
+    max_rel = std::max(max_rel, superroc::test::OrInf(r));
   }
   bool ok = max_rel < 2e-6;
   std::printf("%s max_rel=%.3g max_abs=%.3g %s\n", name, max_rel, max_abs,
@@ -438,8 +442,8 @@ int main() {
     double max_abs = 0;
     for (std::size_t i = 0; i < y.size(); ++i) {
       const double d = std::fabs(static_cast<double>(y[i]) - ref[i]);
-      if (d > max_abs)
-        max_abs = d;
+      // A NaN difference must fail the gate, not read as zero.
+      max_abs = std::max(max_abs, superroc::test::OrInf(d));
     }
     std::printf("Q6_K_EXACT max_abs=%.3g %s\n", max_abs,
                 max_abs == 0 ? "PASS" : "FAIL");
@@ -530,8 +534,8 @@ int main() {
     double max_abs = 0;
     for (std::size_t i = 0; i < y.size(); ++i) {
       const double d = std::fabs(static_cast<double>(y[i]) - ref[i]);
-      if (d > max_abs)
-        max_abs = d;
+      // A NaN difference must fail the gate, not read as zero.
+      max_abs = std::max(max_abs, superroc::test::OrInf(d));
     }
     std::printf("Q8_0_EXACT max_abs=%.3g %s\n", max_abs,
                 max_abs == 0 ? "PASS" : "FAIL");

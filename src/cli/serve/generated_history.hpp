@@ -57,31 +57,47 @@ public:
     entries_.push_back({key, std::string(content), std::string(thought)});
   }
 
-  /// The remembered reasoning for the assistant turn at `assistant_index`
-  /// when the conversation before it matches the conversation that produced
-  /// the reply and the echoed content matches. nullopt = restore nothing.
-  [[nodiscard]] std::optional<std::string> Find(
-      std::span<const tokenization::ChatMessage> conversation,
-      std::size_t assistant_index, std::string_view client_id) const {
-    if (assistant_index >= conversation.size())
-      return std::nullopt;
-    for (const auto& message : conversation) {
+  [[nodiscard]] std::optional<std::vector<tokenization::ChatMessage>> Restore(
+      std::span<const tokenization::ChatMessage> messages,
+      std::string_view client_id) const {
+    for (const auto& message : messages) {
       if (!message.images.empty())
-        return std::nullopt;  // vision prompts restore nothing
+        return std::nullopt;
     }
-    const auto key =
-        Fingerprint(conversation.first(assistant_index), client_id);
+    std::optional<std::vector<tokenization::ChatMessage>> patched;
+    // Remember keys the original client echo. Extend that prefix once, never
+    // feeding restored thoughts into the key for the following assistant.
+    auto key = HashBytes(kOffset, client_id);
+    std::size_t consumed = 0;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+      const auto& turn = messages[i];
+      if (turn.role != tokenization::ChatRole::kAssistant ||
+          !turn.thought.empty() || !turn.tool_calls.empty())
+        continue;
+      key = Extend(key, messages.subspan(consumed, i - consumed));
+      consumed = i;
+      auto thought = Lookup(key, turn.content);
+      if (!thought)
+        break;  // Do not restore beyond the first unverified echo.
+      if (!patched)
+        patched.emplace(messages.begin(), messages.end());
+      (*patched)[i].thought = std::move(*thought);
+    }
+    return patched;
+  }
+
+private:
+  [[nodiscard]] std::optional<std::string> Lookup(
+      std::uint64_t key, std::string_view content) const {
     const std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& entry : entries_) {
-      if (entry.key == key &&
-          entry.content == conversation[assistant_index].content) {
+      if (entry.key == key && entry.content == content) {
         return entry.thought;
       }
     }
     return std::nullopt;
   }
 
-private:
   struct Entry {
     std::uint64_t key{0};
     std::string content;
@@ -91,11 +107,16 @@ private:
   // FNV-1a 64 over the conversation's identity fields and the client id.
   // framing_suffix and image bytes are framing the client does not echo and
   // are deliberately left out.
+  static constexpr std::uint64_t kOffset = 0xcbf29ce484222325ULL;
   static std::uint64_t Fingerprint(
       std::span<const tokenization::ChatMessage> conversation,
       std::string_view client_id) {
-    std::uint64_t hash = 0xcbf29ce484222325ULL;
-    hash = HashBytes(hash, client_id);
+    return Extend(HashBytes(kOffset, client_id), conversation);
+  }
+
+  static std::uint64_t Extend(
+      std::uint64_t hash,
+      std::span<const tokenization::ChatMessage> conversation) {
     for (const auto& message : conversation) {
       hash = HashWord(hash, static_cast<std::uint64_t>(message.role));
       hash = HashBytes(hash, message.content);
@@ -150,38 +171,7 @@ private:
 [[nodiscard]] inline std::optional<std::vector<tokenization::ChatMessage>>
 RestoreGeneratedReasoning(std::span<const tokenization::ChatMessage> messages,
                           std::string_view client_id) {
-  if (messages.empty())
-    return std::nullopt;
-  std::vector<tokenization::ChatMessage> patched;
-  bool restored = false;
-  for (std::size_t i = 0; i < messages.size(); ++i) {
-    if (messages[i].role != tokenization::ChatRole::kAssistant) {
-      if (restored)
-        patched.push_back(messages[i]);
-      continue;
-    }
-    const auto& turn = messages[i];
-    // A client that echoes the reasoning itself already renders the
-    // generated prefix; tool-call turns render as to=<tool> segments the
-    // memory never saw. Neither needs the restore, and the chain continues
-    // behind them.
-    if (!turn.thought.empty() || !turn.tool_calls.empty())
-      continue;
-    auto thought = GeneratedHistory::Instance().Find(messages, i, client_id);
-    // The first replayed turn the memory cannot vouch for diverges from the
-    // generated prefix; restoring behind it would build a prompt no client
-    // could have produced, so the chain stops here.
-    if (!thought.has_value())
-      break;
-    if (!restored) {
-      patched.assign(messages.begin(), messages.end());
-      restored = true;
-    }
-    patched[i].thought = std::move(*thought);
-  }
-  if (!restored)
-    return std::nullopt;
-  return patched;
+  return GeneratedHistory::Instance().Restore(messages, client_id);
 }
 
 }  // namespace superroc::server

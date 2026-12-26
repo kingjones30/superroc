@@ -13,6 +13,9 @@
 #include <vector>
 
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace f16 = superroc::models::qwen38_flash_next::rocm;
 
@@ -122,8 +125,8 @@ static int CheckSwiGLU(std::size_t batch, hipStream_t st) {
     const float ref = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
     if (__float2half_rn(ref) == act[i])
       ++exact;
-    mx =
-        std::max(mx, std::abs(static_cast<double>(ref - __half2float(act[i]))));
+    mx = std::max(
+        mx, OrInf(std::abs(static_cast<double>(ref - __half2float(act[i])))));
   }
   // The device expf differs from the host's by ~1 F32 ulp, which flips
   // the F16 rounding of roughly 1 in 10^4 outputs by one F16 ulp. Require
@@ -142,9 +145,22 @@ int main() {
   fail |= CheckShape(2048, 6656, 4096, true, st);
   fail |= CheckShape(2048, 19968, 6656, true, st);
   fail |= CheckShape(2048, 6656, 19968, true, st);
+  // The widest prompt pass: the launch order may depend on the row count.
+  fail |= CheckShape(4096, 4096, 6656, true, st);
+  fail |= CheckShape(4096, 6656, 4096, true, st);
+  fail |= CheckShape(4096, 19968, 6656, true, st);
+  fail |= CheckShape(4096, 6656, 19968, true, st);
   fail |= CheckShape(738, 19968, 6656, true, st);
   fail |= CheckShape(300, 6656, 19968, false, st);
   fail |= CheckShape(260, 4096, 6656, false, st);
+  // Short passes: the last block of 128 tokens without its empty columns.
+  fail |= CheckShape(77, 19968, 6656, true, st);
+  fail |= CheckShape(278, 6656, 19968, true, st);
+  fail |= CheckSwiGLU(1, st);
+  fail |= CheckSwiGLU(77, st);
+  fail |= CheckSwiGLU(128, st);
+  fail |= CheckSwiGLU(129, st);
+  fail |= CheckSwiGLU(278, st);
   fail |= CheckSwiGLU(512, st);
   fail |= CheckSwiGLU(738, st);
   std::printf(fail ? "REGW-FAIL\n" : "REGW-OK\n");

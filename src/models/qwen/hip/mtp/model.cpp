@@ -20,6 +20,7 @@
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
+#include "src/models/qwen/hip/mtp/detail/batch_scratch.hpp"
 #include "src/models/qwen/hip/mtp/kat_mtp_types.hpp"
 #include "src/models/qwen/state.hpp"
 
@@ -397,7 +398,8 @@ QwenMtpGpuModel::QwenMtpGpuModel(
       allocations_(std::move(allocations)),
       packed_weight_bytes_(packed_weight_bytes),
       pack_time_seconds_(pack_time_seconds),
-      target_output_norm_(std::move(target_output_norm)) {}
+      target_output_norm_(std::move(target_output_norm)),
+      batch_scratch_(std::make_shared<QwenMtpBatchScratch>()) {}
 
 QwenMtpGpuModel::~QwenMtpGpuModel() {
   ReleaseAllocations(allocations_);

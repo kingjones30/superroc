@@ -56,8 +56,18 @@ file. Scored as raw text without the chat template, both files lose accuracy pas
 
 ## Notes
 
-- The model's own multi-token-prediction layer can draft (`--speculative mtp -d 1`), but on this machine it made
-  generation slower (37.5 against 44.7 tok/s after the 1,641-token prompt), so the serve command above does not use it.
+- Thinking is on by default, as in the model's own chat template; with a small output limit the whole budget can stay
+  inside the reasoning and leave the answer empty, so allow room or switch thinking off.
+- With this file and `--recipe tuned` a prompt is read 2,048 tokens per pass on half-precision rows: 2,127 tokens per
+  second on a prompt of 2,063 tokens and 2,325 on one of 8,192, where the same machine read 607 and 551 before. The
+  tables above are of release 0.25.0, which did not have this. `LING3_PREFILL_CHUNK=512 SUPERROC_LING3_PF16=0` brings
+  the earlier route back.
+- The model's own multi-token-prediction layer drafts one token ahead when the server is started without speculative
+  options and without `--mmproj`: the same replies, code 9 to 18 % and prose 4 to 9 % faster, for 3.5 GiB more memory and
+  2 to 7 % less prompt speed. With a picture projector loaded, as in the serve command above, it stays off; `--speculative off` turns it off everywhere. In release 0.25.0
+  drafting made this model slower.
+- `--context` goes up to 262,144 tokens, the length the model's position settings are made for. Its configuration names a
+  position scaling for contexts up to 1,048,576; Super Roc does not have it and refuses a longer `--context`.
 - A forced tool call (`tool_choice: "required"` on a request that needs no tool, or a named function) is not enforced
   for this family yet: when the model answers without a tool call the server returns HTTP 502 with
   `tool_choice_unsatisfied`.

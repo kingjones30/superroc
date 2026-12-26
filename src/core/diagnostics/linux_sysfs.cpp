@@ -167,6 +167,12 @@ std::optional<std::string> LinuxSysfs::QueryRocmVersion() const {
   return line;
 }
 
+std::string LinuxSysfs::QueryPowerProfile() const {
+  const auto profile =
+      ReadFile(sys_root_ / "firmware" / "acpi" / "platform_profile");
+  return profile && !profile->empty() ? *profile : "unknown";
+}
+
 std::vector<SysfsGpuDevice> LinuxSysfs::QueryDrmGpuDevices() const {
   std::vector<SysfsGpuDevice> devices;
   const auto drm_path = sys_root_ / "class" / "drm";
@@ -237,6 +243,14 @@ std::vector<SysfsGpuDevice> LinuxSysfs::QueryDrmGpuDevices() const {
   }
 
   return devices;
+}
+
+std::string PowerProfileAdvice(std::string_view profile) {
+  if (profile == "performance" || profile == "unknown") {
+    return {};
+  }
+  return "Power profile is " + std::string(profile) +
+         ". `powerprofilesctl set performance` can make prompts faster.";
 }
 
 }  // namespace superroc::diagnostics

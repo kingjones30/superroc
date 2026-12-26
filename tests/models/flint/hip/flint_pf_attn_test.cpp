@@ -6,8 +6,10 @@
 // layer 0, two on layer 1). Cases: chunk starts 0 .. 36,000,
 // chunk lengths 256 .. 4,096 (whole and partial 32-row blocks), with and
 // without per-head sinks, and the shared kernel's packed (head-major
-// workspace) and unpacked (no workspace) forms.
+// workspace) and unpacked (no workspace) forms. The F16 output of the first
+// must be its F32 output through LaunchFloatToFp16.
 // Exit 0 pass, 1 fail, 77 no HIP device.
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +21,7 @@
 
 #include "src/models/flint/hip/flint_attention.hpp"
 #include "src/models/qwen/hip/ops/attention.hpp"
+#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
 
 #if !defined(ENGINE_ENABLE_HIP)
@@ -224,7 +227,33 @@ int main() {
                 << " flint=" << b[first];
     }
     std::cout << "\n";
-    return diff != 0 ? 1 : 0;
+    // The same rows as F16: the cast of the F32 rows into `a`'s buffer, the
+    // direct ones into `b`'s.
+    superroc::hip::LaunchFloatToFp16(d_out_b, d_out_a, n, nullptr);
+    if (!HipOk(hipDeviceSynchronize(), "sync cast") ||
+        !HipOk(hipMemset(d_out_b, 0xAB, n * 4U), "clear b")) {
+      return 1;
+    }
+    const auto half = superroc::hip::LaunchFlintFullAttnPrefill(
+        d_q, d_kv, d_kv + plane, d_out_b, c.layer, c.start, c.batch, kMaxCtx,
+        kHeads, kKv, kHd, c.window, sinks, nullptr, /*half_out=*/true);
+    if (!half.ok || !HipOk(hipDeviceSynchronize(), "sync half") ||
+        !HipOk(hipMemcpy(a.data(), d_out_a, n * 2U, hipMemcpyDeviceToHost),
+               "read a") ||
+        !HipOk(hipMemcpy(b.data(), d_out_b, n * 4U, hipMemcpyDeviceToHost),
+               "read b")) {
+      return 1;
+    }
+    const auto* bytes = reinterpret_cast<const unsigned char*>(b.data());
+    const bool same = std::memcmp(a.data(), b.data(), n * 2U) == 0;
+    const bool inside = std::all_of(bytes + n * 2U, bytes + n * 4U,
+                                    [](unsigned char v) { return v == 0xAB; });
+    if (!same || !inside) {
+      std::cout << "FAIL F16 rows start=" << c.start << " batch=" << c.batch
+                << " window=" << c.window << " same=" << same
+                << " inside=" << inside << "\n";
+    }
+    return diff != 0 || !same || !inside ? 1 : 0;
   };
   for (const Case& c : cases) {
     fail |= run_case(c, c.packed ? ws_k : none, c.packed ? ws_v : none,

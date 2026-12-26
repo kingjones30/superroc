@@ -160,6 +160,59 @@ void CheckGreedyAcceptance() {
              ds4_dspark_greedy_accept(tops, tokens, 1, eos) == 1,
          "greedy acceptance always keeps the anchor");
 }
+
+/// A reply that is one JSON object. The largest logit of a row is accepted
+/// without a mask exactly when the masked row has the same best token, and a
+/// refused one leaves the grammar where it was.
+void CheckClosedJsonArgmax() {
+  const std::array<std::string, 4> pieces{"{", "\"x\":1", "}", ""};
+  auto constraint = std::make_shared<superroc::sampling::TokenConstraint>();
+  constraint->grammar = superroc::sampling::JsonConstraint::Object();
+  constraint->vocabulary =
+      std::make_shared<superroc::sampling::ConstraintVocabulary>(
+          pieces.size(), [&](std::uint32_t i) {
+            return superroc::sampling::ConstraintVocabulary::Piece{pieces[i],
+                                                                   i == 3};
+          });
+  const SamplerState request({.seed = 19, .constraint = constraint});
+  const std::array<int, 4> reply{0, 1, 2, 3};
+  auto state = constraint->grammar->Start();
+  for (std::size_t written = 0; written < reply.size(); ++written) {
+    const auto mask = constraint->Allowed(state);
+    int legal = 0;
+    for (int top = 0; top < static_cast<int>(pieces.size()); ++top) {
+      // The row's best token is `top`, and behind it the smaller IDs lead.
+      std::array<float, 4> row{4, 3, 2, 1};
+      row[top] = 9;
+      int masked = -1;
+      for (int i = 0; i < static_cast<int>(row.size()); ++i)
+        if ((*mask)[i] != 0 && (masked < 0 || row[i] > row[masked]))
+          masked = i;
+      // Every token of the reply so far came through the same hook, so a
+      // token that was accepted twice would leave another state here.
+      DsparkSamplerBridge bridge(request);
+      const auto* hook = bridge.hook();
+      for (std::size_t i = 0; i < written; ++i)
+        Expect(hook->try_accept_argmax(hook->ctx, reply[i]),
+               "a legal argmax of closed JSON is accepted");
+      const bool accepted = hook->try_accept_argmax(hook->ctx, top);
+      Expect(accepted == (masked == top),
+             "an accepted argmax is the token of the masked selection");
+      legal += accepted;
+      if (!accepted)
+        Expect(hook->sample(hook->ctx, row.data(), row.size()) == masked,
+               "a refused argmax leaves the grammar unchanged");
+      Expect(bridge.rng_state() == request.rng_state(),
+             "closed JSON argmaxes consume no random draws");
+    }
+    Expect(legal >= 1 && legal < static_cast<int>(pieces.size()),
+           "every state of the reply has legal and illegal tokens");
+    state = constraint->vocabulary->Accept(
+        *constraint->grammar, state,
+        static_cast<std::uint32_t>(reply[written]));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -297,16 +350,7 @@ int main() {
     Expect(!hook->try_accept_argmax(hook->ctx, -1) &&
                !hook->try_accept_argmax(hook->ctx, 2),
            "invalid and forbidden argmaxes leave the grammar unchanged");
-    if (!tool) {
-      for (int token = 0; token < 3; ++token) {
-        Expect(!hook->try_accept_argmax(hook->ctx, token),
-               "closed JSON defers selection without advancing the grammar");
-        std::array<float, 3> row{-INFINITY, -INFINITY, -INFINITY};
-        row[token] = 1;
-        Expect(hook->sample(hook->ctx, row.data(), row.size()) == token,
-               "closed JSON masks retain the exact target choice");
-      }
-    } else {
+    if (tool) {
       Expect(hook->try_accept_argmax(hook->ctx, 0) &&
                  !hook->try_accept_argmax(hook->ctx, 0) &&
                  hook->try_accept_argmax(hook->ctx, 1) &&
@@ -319,6 +363,7 @@ int main() {
     Expect(fast.rng_state() == constrained.rng_state(),
            "greedy constraint acceptance consumes no random draws");
   }
+  CheckClosedJsonArgmax();
   std::puts(
       "DSpark sampling: distribution, residual, replay and malformed rows "
       "pass");

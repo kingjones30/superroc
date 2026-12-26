@@ -257,23 +257,28 @@ std::optional<std::string> MiniCpm5Render(
   // Without it the model has no attention sink at position 0 and long
   // greedy replies loop.
   out.append("<s>");
-  const bool first_is_system =
-      !messages.empty() && messages.front().role == ChatRole::kSystem;
+  // The template has no developer role; such a message is a system message.
+  const auto is_system = [](const ChatMessage& message) {
+    return message.role == ChatRole::kSystem ||
+           message.role == ChatRole::kDeveloper;
+  };
+  const bool first_is_system = !messages.empty() && is_system(messages.front());
 
+  const std::string system =
+      first_is_system ? TextWithInstructions(messages.front()) : std::string();
   if (!tools.empty()) {
     const std::string defs = ToolDefinitions(tools);
     out.append("<|im_start|>system\n");
     if (first_is_system) {
-      const auto sep = messages.front().content.find("<tool_def_sep>");
+      const auto sep = system.find("<tool_def_sep>");
       if (sep != std::string::npos) {
-        AppendContent(out, content_spans,
-                      messages.front().content.substr(0, sep));
+        AppendContent(out, content_spans, system.substr(0, sep));
         out.append(defs);
-        AppendContent(out, content_spans,
-                      messages.front().content.substr(
-                          sep + std::string_view("<tool_def_sep>").size()));
+        AppendContent(
+            out, content_spans,
+            system.substr(sep + std::string_view("<tool_def_sep>").size()));
       } else {
-        AppendContent(out, content_spans, messages.front().content);
+        AppendContent(out, content_spans, system);
         out.append("\n\n");
         out.append(defs);
       }
@@ -284,7 +289,7 @@ std::optional<std::string> MiniCpm5Render(
     out.append("<|im_end|>\n");
   } else if (first_is_system) {
     out.append("<|im_start|>system\n");
-    AppendContent(out, content_spans, messages.front().content);
+    AppendContent(out, content_spans, system);
     out.append("<|im_end|>\n");
   }
 
@@ -292,10 +297,9 @@ std::optional<std::string> MiniCpm5Render(
     const ChatMessage& message = messages[index];
     const bool first = index == 0;
     const bool last = index + 1 == messages.size();
-    if (message.role == ChatRole::kUser ||
-        (message.role == ChatRole::kSystem && !first)) {
+    if (message.role == ChatRole::kUser || (is_system(message) && !first)) {
       out.append("<|im_start|>");
-      out.append(message.role == ChatRole::kSystem ? "system" : "user");
+      out.append(is_system(message) ? "system" : "user");
       out.push_back('\n');
       AppendContent(out, content_spans, message.content);
       out.append("<|im_end|>\n");

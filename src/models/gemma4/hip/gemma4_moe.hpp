@@ -46,12 +46,16 @@ Gemma4Status Gemma4ExpertGeluDecode(Gemma4WeightType type, const void* gate_up,
                                     hipStream_t stream);
 
 /// The same for n_rows rows (3.3b): x [n][k], ids / weights [n][n_used],
-/// y [n][k]. n_rows <= 2048.
-Gemma4Status Gemma4ExpertGeluPrefill(
-    Gemma4WeightType type, const void* gate_up, const void* down,
-    const float* x, const std::int32_t* ids, const float* weights,
-    std::uint32_t n_rows, std::uint32_t n_used, std::uint32_t n_expert,
-    std::uint32_t k, std::uint32_t n_ff, float* y, hipStream_t stream);
+/// y [n][k]. n_rows <= 2048. `f16`: passes of 128 rows and more run the experts
+/// on half-precision rows (LaunchGeluMoeRoutedF16) where the shape allows it.
+Gemma4Status Gemma4ExpertGeluPrefill(Gemma4WeightType type, const void* gate_up,
+                                     const void* down, const float* x,
+                                     const std::int32_t* ids,
+                                     const float* weights, std::uint32_t n_rows,
+                                     std::uint32_t n_used,
+                                     std::uint32_t n_expert, std::uint32_t k,
+                                     std::uint32_t n_ff, float* y,
+                                     hipStream_t stream, bool f16 = false);
 
 /// Routed experts of n_rows rows (1..16) reading each distinct expert once
 /// per chunk of up to 8 rows: x [n][k], ids / weights [n][n_used],
@@ -66,8 +70,9 @@ Gemma4Status Gemma4ExpertGeluVerify(
 
 /// Dense GELU feed-forward of n_rows rows (1..16) reading gate, up and down
 /// once per chunk of up to 8 rows: x [n][k], y [n][k]. Every row is
-/// bit-identical to Gemma4DenseGeluDecode of that row (the default expert
-/// entry). kBadArgument (nothing queued) when the geometry is not covered.
+/// bit-identical to Gemma4DenseGeluDecode of that row on the expert kernels
+/// (8-bit weights, or GEMMA4_DENSE_PATH=expert). kBadArgument (nothing queued)
+/// when the geometry is not covered.
 Gemma4Status Gemma4DenseGeluVerify(Gemma4WeightType type, const void* gate,
                                    const void* up, const void* down,
                                    const float* x, std::uint32_t n_rows,

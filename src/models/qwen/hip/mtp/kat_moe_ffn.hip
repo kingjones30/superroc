@@ -74,25 +74,29 @@ void LaunchAxpy(const float* x, float scale, float* out, int n,
   SUPERROC_CHECK_LAUNCH("KatMtpAxpyKernel");
 }
 
-// Per-slot axpy reading the weight on device.
-__global__ void KatMtpAxpySlotKernel(const float* __restrict__ x,
-                                     const float* __restrict__ d_weights,
-                                     int slot, float* __restrict__ out,
-                                     int n) {
+// out = sum over the routed slots, in slot order from zero, of the slot's
+// weight times its row: the arithmetic of one axpy launch per slot.
+__global__ void KatMtpSlotSumKernel(const float* __restrict__ x,
+                                    const float* __restrict__ d_weights,
+                                    int slots, float* __restrict__ out, int n) {
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= n) {
     return;
   }
-  out[index] += d_weights[slot] * x[index];
+  float sum = 0.0F;
+  for (int slot = 0; slot < slots; ++slot) {
+    sum += d_weights[slot] * x[static_cast<std::size_t>(slot) * n + index];
+  }
+  out[index] = sum;
 }
 
-void LaunchAxpySlot(const float* x, const float* d_weights, int slot,
-                    float* out, int n, hipStream_t stream) {
+void LaunchSlotSum(const float* x, const float* d_weights, int slots,
+                   float* out, int n, hipStream_t stream) {
   const int threads = 256;
   const int blocks = (n + threads - 1) / threads;
-  KatMtpAxpySlotKernel<<<blocks, threads, 0, stream>>>(x, d_weights, slot, out,
-                                                       n);
-  SUPERROC_CHECK_LAUNCH("KatMtpAxpySlotKernel");
+  KatMtpSlotSumKernel<<<blocks, threads, 0, stream>>>(x, d_weights, slots, out,
+                                                      n);
+  SUPERROC_CHECK_LAUNCH("KatMtpSlotSumKernel");
 }
 
 // Device-routed Q8_0 GEMV. Bit-identical to
@@ -103,18 +107,23 @@ void LaunchAxpySlot(const float* x, const float* d_weights, int slot,
 // ReduceKQuantWave tail. The only difference is the weight row address,
 // which adds the routed expert's offset on device: base + id *
 // expert_stride_blocks + row * num_blocks + block, with id =
-// d_ids[slot]. expert_stride_blocks (= expert_bytes / 34) comes from the
+// d_ids[slot] and slot = blockIdx.y: every routed slot runs in one launch.
+// Slot s reads x + s * x_stride and writes y + s * m. expert_stride_blocks (= expert_bytes / 34) comes from the
 // host-side KatExpertRowBytes math, so the slice matches KatExpertSlice
 // exactly. An out-of-range id writes zeros for its rows (the step cannot
 // sync to throw); LaunchQwenMoeRoute guarantees 0 <= id < n_expert.
 __launch_bounds__(512, 1) __global__
     void KatMtpIndirectQ8GemmKernel(const Q8_0Block* __restrict__ base,
-                                    const int* __restrict__ d_ids, int slot,
+                                    const int* __restrict__ d_ids,
                                     std::uint32_t expert_stride_blocks,
                                     std::uint32_t n_expert,
                                     const float* __restrict__ x,
+                                    std::uint32_t x_stride,
                                     float* __restrict__ y, std::uint32_t m,
                                     std::uint32_t k) {
+  const std::size_t slot = blockIdx.y;
+  x += slot * x_stride;
+  y += slot * m;
   constexpr std::uint32_t kBlocksPerTile = 32;
   constexpr std::uint32_t kVectorsPerBlock = kQ8_0BlockSize / 4;
   constexpr std::uint32_t kStride = kQ8_0BlockSize;
@@ -219,12 +228,16 @@ __launch_bounds__(512, 1) __global__
 // row address adds the on-device routed offset, as above.
 __launch_bounds__(256, 4) __global__
     void KatMtpIndirectQ8KGemmKernel(const Q8KBlock* __restrict__ base,
-                                     const int* __restrict__ d_ids, int slot,
+                                     const int* __restrict__ d_ids,
                                      std::size_t expert_stride_blocks,
                                      int n_expert,
                                      const float* __restrict__ x,
+                                     std::size_t x_stride,
                                      float* __restrict__ y, std::size_t m,
                                      std::size_t k) {
+  const std::size_t slot = blockIdx.y;
+  x += slot * x_stride;
+  y += slot * m;
   const std::size_t lane = threadIdx.x & 31u;
   const std::size_t warp_id = threadIdx.x >> 5u;
   const std::size_t row = (blockIdx.x * 8u) + warp_id;
@@ -271,18 +284,21 @@ __launch_bounds__(256, 4) __global__
 }
 
 void GemvQ8Device(core::GgmlType type, const void* base, const int* d_ids,
-                  int slot, std::size_t expert_bytes, int n_expert,
-                  const float* x, float* y, int rows, int cols,
+                  int slots, std::size_t expert_bytes, int n_expert,
+                  const float* x, int x_stride, float* y, int rows, int cols,
                   hipStream_t stream) {
   if (type == core::GgmlType::kQ8_0) {
     if (expert_bytes % sizeof(Q8_0Block) != 0) {
       throw std::runtime_error("KAT-MTP: Q8_0 expert stride is not aligned");
     }
-    KatMtpIndirectQ8GemmKernel<<<static_cast<unsigned int>((rows + 31) / 32),
+    KatMtpIndirectQ8GemmKernel<<<dim3(static_cast<unsigned int>((rows + 31) /
+                                                                32),
+                                      static_cast<unsigned int>(slots)),
                                  512, 0, stream>>>(
-        static_cast<const Q8_0Block*>(base), d_ids, slot,
+        static_cast<const Q8_0Block*>(base), d_ids,
         static_cast<std::uint32_t>(expert_bytes / sizeof(Q8_0Block)),
-        static_cast<std::uint32_t>(n_expert), x, y,
+        static_cast<std::uint32_t>(n_expert), x,
+        static_cast<std::uint32_t>(x_stride), y,
         static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(cols));
     SUPERROC_CHECK_LAUNCH("KatMtpIndirectQ8GemmKernel");
     return;
@@ -291,10 +307,13 @@ void GemvQ8Device(core::GgmlType type, const void* base, const int* d_ids,
     if (expert_bytes % sizeof(Q8KBlock) != 0) {
       throw std::runtime_error("KAT-MTP: Q8_K expert stride is not aligned");
     }
-    KatMtpIndirectQ8KGemmKernel<<<static_cast<unsigned int>((rows + 7) / 8),
+    KatMtpIndirectQ8KGemmKernel<<<dim3(static_cast<unsigned int>((rows + 7) /
+                                                                 8),
+                                       static_cast<unsigned int>(slots)),
                                   256, 0, stream>>>(
-        static_cast<const Q8KBlock*>(base), d_ids, slot,
-        expert_bytes / sizeof(Q8KBlock), n_expert, x, y,
+        static_cast<const Q8KBlock*>(base), d_ids,
+        expert_bytes / sizeof(Q8KBlock), n_expert, x,
+        static_cast<std::size_t>(x_stride), y,
         static_cast<std::size_t>(rows), static_cast<std::size_t>(cols));
     SUPERROC_CHECK_LAUNCH("KatMtpIndirectQ8KGemmKernel");
     return;
@@ -302,16 +321,18 @@ void GemvQ8Device(core::GgmlType type, const void* base, const int* d_ids,
   throw std::runtime_error("KAT-MTP: expert matrix must be Q8_0 or Q8_K");
 }
 
-// Device-routed ExpertSwiglu variant. Takes the
-// router's device id array plus the slot instead of a host expert id; each
-// GEMV below resolves base + d_ids[slot] * expert_bytes on device, so the
+// The routed experts, all slots in one launch per stage: an expert matrix is
+// too small to fill the device, so a launch per slot left most of it idle.
+// Each GEMV below resolves base + d_ids[slot] * expert_bytes on device, so the
 // step launches with no D2H readback and no stream sync. Strides use
 // KatExpertRowBytes (the same row math KatExpertSlice applies on the old
-// host-loop path), and the operation order matches that path exactly.
-void ExpertSwiglu(const models::QwenLayerWeights& layer, const int* d_ids,
-                  int slot, const float* x, float* gate, float* up, float* act,
-                  float* hidden, int hidden_size, int ff, int n_expert,
-                  hipStream_t stream) {
+// host-loop path), and every slot's arithmetic matches that path exactly.
+// gate, up and act hold slots * ff values, hidden slots * hidden_size.
+void RoutedExpertsSwiglu(const models::QwenLayerWeights& layer,
+                         const int* d_ids, int slots, const float* x,
+                         float* gate, float* up, float* act, float* hidden,
+                         int hidden_size, int ff, int n_expert,
+                         hipStream_t stream) {
   if (d_ids == nullptr) {
     throw std::runtime_error("KAT-MTP: device expert ids are missing");
   }
@@ -329,16 +350,16 @@ void ExpertSwiglu(const models::QwenLayerWeights& layer, const int* d_ids,
   if (rb_gate == 0 || rb_up == 0 || rb_down == 0) {
     throw std::runtime_error("KAT-MTP: device expert slice stride is zero");
   }
-  GemvQ8Device(layer.ffn_gate_exps.type, layer.ffn_gate_exps.data, d_ids, slot,
-                rb_gate * static_cast<std::size_t>(ff), n_expert, x, gate, ff,
-                hidden_size, stream);
-  GemvQ8Device(layer.ffn_up_exps.type, layer.ffn_up_exps.data, d_ids, slot,
-                rb_up * static_cast<std::size_t>(ff), n_expert, x, up, ff,
-                hidden_size, stream);
-  LaunchSwiglu(gate, up, act, ff, stream);
-  GemvQ8Device(layer.ffn_down_exps.type, layer.ffn_down_exps.data, d_ids, slot,
-                rb_down * static_cast<std::size_t>(hidden_size), n_expert, act,
-                hidden, hidden_size, ff, stream);
+  GemvQ8Device(layer.ffn_gate_exps.type, layer.ffn_gate_exps.data, d_ids,
+               slots, rb_gate * static_cast<std::size_t>(ff), n_expert, x, 0,
+               gate, ff, hidden_size, stream);
+  GemvQ8Device(layer.ffn_up_exps.type, layer.ffn_up_exps.data, d_ids, slots,
+               rb_up * static_cast<std::size_t>(ff), n_expert, x, 0, up, ff,
+               hidden_size, stream);
+  LaunchSwiglu(gate, up, act, slots * ff, stream);
+  GemvQ8Device(layer.ffn_down_exps.type, layer.ffn_down_exps.data, d_ids,
+               slots, rb_down * static_cast<std::size_t>(hidden_size),
+               n_expert, act, ff, hidden, hidden_size, ff, stream);
 }
 
 void LaunchScaleAdd(const float* x, const float* scale, float* out, int n,
@@ -456,26 +477,18 @@ void LaunchKatMtpMoeFfn(const models::QwenLayerWeights& layer,
       n_used <= 0 || n_used > 8) {
     throw std::runtime_error("KAT-MTP: MoE scratch is incomplete");
   }
-  if (hipMemsetAsync(out, 0, static_cast<std::size_t>(hidden) * sizeof(float),
-                     stream) != hipSuccess) {
-    throw std::runtime_error("KAT-MTP: MoE output clear failed");
-  }
   CheckLaunch(LaunchQwenMoeRoute(
                   normed,
                   static_cast<const float*>(layer.ffn_gate_inp.data), hidden,
                   n_expert, n_used, scratch.logits, scratch.ids,
                   scratch.weights, stream),
               "route");
-  // Device-side expert dispatch. The slot kernels below
-  // read the routed ids and weights on device (scratch.ids[slot],
-  // scratch.weights[slot]); the host loop only fixes the launch order
-  // (slot 0..n_used-1 ascending), so there is no D2H readback and no stream
-  // sync on this path.
-  for (int slot = 0; slot < n_used; ++slot) {
-    ExpertSwiglu(layer, scratch.ids, slot, normed, scratch.gate, scratch.up,
-                 scratch.act, scratch.hidden, hidden, ff, n_expert, stream);
-    LaunchAxpySlot(scratch.hidden, scratch.weights, slot, out, hidden, stream);
-  }
+  // The kernels read the routed ids and weights on device, so there is no D2H
+  // readback and no stream sync on this path.
+  RoutedExpertsSwiglu(layer, scratch.ids, n_used, normed, scratch.gate,
+                      scratch.up, scratch.act, scratch.hidden, hidden, ff,
+                      n_expert, stream);
+  LaunchSlotSum(scratch.hidden, scratch.weights, n_used, out, hidden, stream);
   if (!layer.ffn_up_shexp.empty()) {
     if (ff_s <= 0) {
       throw std::runtime_error("KAT-MTP: shared expert width is zero");

@@ -14,6 +14,9 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
@@ -121,6 +124,44 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
                   kDim, kRatio, kBudget, mask_words, max_blocks, nullptr);
   if (Download(d_mask, mask.size()) != mask) {
     throw std::runtime_error("selection replay changed the mask");
+  }
+  if (n_tokens <= 8) {
+    // The launch that also writes the lists: the same marks, and per row the
+    // marked complete blocks in ascending order. Guard words around both
+    // outputs keep their value, and entries past a row's count are untouched.
+    constexpr std::uint32_t kGuard = 256;
+    constexpr std::uint32_t kPoison = 0x5A5A5A5AU;
+    std::uint32_t* d_lists = Upload(std::vector<std::uint32_t>(
+        std::size_t{n_tokens} * kBudget + 2 * kGuard, kPoison));
+    std::uint32_t* d_counts =
+        Upload(std::vector<std::uint32_t>(n_tokens + 2 * kGuard, kPoison));
+    CheckHip(hipMemset(d_mask, 0xA5, mask.size() * sizeof(std::uint32_t)),
+             "poison mask");
+    q::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos, 0, kHeads,
+                    kDim, kRatio, kBudget, mask_words, max_blocks, nullptr, 0,
+                    d_lists + kGuard, d_counts + kGuard, kBudget);
+    CheckHip(hipDeviceSynchronize(), "selection with lists");
+    if (Download(d_mask, mask.size()) != mask)
+      throw std::runtime_error("the launch with lists changed the mask");
+    std::vector<std::uint32_t> lists(
+        std::size_t{n_tokens} * kBudget + 2 * kGuard, kPoison);
+    std::vector<std::uint32_t> counts(n_tokens + 2 * kGuard, kPoison);
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+      const std::uint32_t complete = (start_pos + t + 1) / kRatio;
+      std::uint32_t count = 0;
+      for (std::uint32_t b = 0; b < complete; ++b) {
+        if (((mask[std::size_t{t} * mask_words + b / 32] >> (b % 32)) & 1U) !=
+            0)
+          lists.at(kGuard + std::size_t{t} * kBudget + count++) = b;
+      }
+      counts[kGuard + t] = count;
+    }
+    if (Download(d_lists, lists.size()) != lists)
+      throw std::runtime_error("the marking launch wrote other lists");
+    if (Download(d_counts, counts.size()) != counts)
+      throw std::runtime_error("the marking launch wrote other counts");
+    CheckHip(hipFree(d_lists), "free lists");
+    CheckHip(hipFree(d_counts), "free counts");
   }
   if (n_tokens <= 4) {
     // The bounded prefilter (int8 copies, error bounds, exact rescore and a
@@ -287,7 +328,7 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
       if (got != rounded_total)
         throw std::runtime_error("selector changed the F32 reduction");
       const double err = std::abs(total - got) / std::max(1.0, total);
-      worst_score = std::max(worst_score, err);
+      worst_score = std::max(worst_score, OrInf(err));
     }
     // Selection contract on the GPU's own scores: the budget highest,
     // blocks strictly above the threshold first, ties by lowest index.
@@ -423,7 +464,7 @@ void CheckPooling(unsigned start, unsigned capacity) {
       if (!std::isfinite(value) || error > 1e-3) {
         throw std::runtime_error("pooled F16 key disagrees with FP64 formula");
       }
-      worst = std::max(worst, error);
+      worst = std::max(worst, OrInf(error));
     }
   }
   for (void* pointer :
@@ -564,8 +605,13 @@ int main() {
     ok = Run(3, 300001, 0x13572468U) && ok;         // verify rows, deep
     ok =
         Run(4, 70001, 0x24681357U, false, 0, true, ScoreLayout::kAligned) && ok;
-    ok = Run(40, 2040, 0xDEADBEEFU) && ok;       // straddles the budget
-    ok = Run(3, 6000, 0x5EED5EEDU, true) && ok;  // all scores tie at zero
+    ok = Run(40, 2040, 0xDEADBEEFU) && ok;  // straddles the budget
+    ok = Run(8, 2044, 0xDEADBEE1U) && ok;   // so does a narrow batch
+    ok = Run(8, 4099, 0x31415926U, false, 0, false, ScoreLayout::kAligned) &&
+         ok;                                         // eight verify rows
+    ok = Run(6, 6000, 0x27182818U, true) && ok;      // six rows, all scores tie
+    ok = Run(5, 9001, 0, false, kBudget + 7) && ok;  // ties past the budget
+    ok = Run(3, 6000, 0x5EED5EEDU, true) && ok;      // all scores tie at zero
     // A threshold tie group that fits exactly, then one that needs the
     // lowest-index prefix. Both must produce the same CPU-sorted mask.
     ok = Run(1, 9001, 0, false, kBudget) && ok;

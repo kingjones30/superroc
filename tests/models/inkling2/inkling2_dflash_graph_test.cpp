@@ -16,6 +16,9 @@
 
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/ops/attention.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -68,7 +71,7 @@ bool Download(std::vector<float>& dst, const float* src) {
 float MaxDiff(const std::vector<float>& a, const std::vector<float>& b) {
   float worst = 0.0F;
   for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
-    worst = std::max(worst, std::fabs(a[i] - b[i]));
+    worst = std::max(worst, OrInf(std::fabs(a[i] - b[i])));
   }
   return worst;
 }

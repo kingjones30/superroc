@@ -72,6 +72,12 @@ int qfn_mmq_q8_0_dense_vec_preq(const void* W_q8_0, const void* W_gate,
 int qfn_mmq_hc50_preq(const void* weights, const void* input, float* output,
                       void* low_q8, unsigned* arrivals, int N, hipStream_t stream);
 
+// Q8_0 [256,8192] down with its SiLU + Q8_1 epilogue. Reuse eight
+// zero-initialized counters only in stream order. N in [1,8].
+int qfn_mmq_fuse_down_preq(const void* weights, const void* input,
+                           float* output, void* low_q8, unsigned* arrivals,
+                           int N, hipStream_t stream);
+
 // HC48 planar Q8_0 mixer, N in [1,8], no gate. See hc48.hpp.
 int qfn_mmq_hc48_preq(const void* weights, const void* input, float* output,
                       int M, int N, int K, hipStream_t stream);
@@ -79,6 +85,13 @@ int qfn_mmq_hc48_preq(const void* weights, const void* input, float* output,
 // Narrow Flash Next Q8_0 router (513) and shared SwiGLU (640) from
 // N contiguous quantized K=2560 vectors. Output arrays are token-major.
 int qfn_mmq_router_shared31(const void* router, const void* up,
+                            const void* gate, const void* x,
+                            float* logits, float* activated, int n,
+                            hipStream_t stream);
+
+// The same for the 2048-wide profile: Q8_0 router (257 rows) and shared
+// SwiGLU (512) from N contiguous quantized K=2048 vectors.
+int qfn_mmq_router_shared20(const void* router, const void* up,
                             const void* gate, const void* x,
                             float* logits, float* activated, int n,
                             hipStream_t stream);
@@ -103,6 +116,14 @@ int qfn_mmq_q8_0_dense_vec_one_wave_preq(const void* W_q8_0, const void* X_q8,
 // 1-8 rows of pre-quantized Q8_1 activations. Only N output rows are written.
 int qfn_mmq_fp4_hc_down_vec_preq(const void* W_fp4_fast, const void* X_q8,
                                  float* out_f32, int N, hipStream_t stream);
+
+// Nine to 64 rows of a dense product in one launch that reads each weight row
+// once. Every row has the bits of the 1-8 row forms. Q8_0 takes any shape and
+// an optional gate (output = up * silu(gate)), Q6_K only the 248320-row
+// vocabulary at K 2048 or 2560. Returns -1 for anything else.
+int qfn_mmq_dense_tiles_preq(int weight_type, const void* W, const void* W_gate,
+                             const void* X_q8, float* out_f32, int M, int N,
+                             int K, hipStream_t stream);
 
 // Dense Q6_K GEMV over pre-quantized Q8_1 activations (the ROC LM
 // head on narrow batches). K is a multiple of 256, 1 <= N <= 32.

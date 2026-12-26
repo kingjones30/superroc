@@ -452,13 +452,13 @@ std::optional<std::string> NanbeigeRender(std::span<const ChatMessage> messages,
     const auto& message = messages[index];
     if (message.role == ChatRole::kSystem ||
         message.role == ChatRole::kDeveloper) {
-      // The template renders the first system turn above and refuses any
-      // later one.
+      // The first system turn is written above. The template refuses any later
+      // one, but agent clients send reminders in the middle of a chat. Each
+      // stays where it was sent, so the prompt before it does not change.
       if (index != 0) {
-        if (error_msg != nullptr) {
-          *error_msg = "System message must be at the beginning.";
-        }
-        return std::nullopt;
+        output.append(kImStart).append("system\n");
+        output.append(MessageContent(message));
+        output.append(kImEnd).append("\n");
       }
       continue;
     }

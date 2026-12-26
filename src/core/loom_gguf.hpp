@@ -89,6 +89,139 @@ inline std::vector<std::string> Select(const json::Value& card,
   return chosen;
 }
 
+struct Package {
+  std::vector<std::filesystem::path> target;
+  std::vector<std::filesystem::path> companions;
+};
+
+inline bool CompanionFileName(const json::Value& file, std::string& out) {
+  const auto name = file.is_string() ? file.str() : file.member_str("path");
+  if (name.empty() || name.find_first_of("\\\r\n") != std::string::npos ||
+      name.find('\0') != std::string::npos ||
+      name.find(':') != std::string::npos)
+    return false;
+  const std::filesystem::path path(name);
+  if (path.is_absolute() ||
+      std::find(path.begin(), path.end(), "..") != path.end())
+    return false;
+  if (file.contains("transform") || file.contains("data") ||
+      (file.contains("format") ? file.member_str("format") != "gguf"
+                               : path.extension() != ".gguf"))
+    return false;
+  out = name;
+  return true;
+}
+
+inline Package ResolvePackage(std::string_view spec) {
+  namespace fs = std::filesystem;
+  if (!spec.starts_with(kPrefix))
+    throw std::runtime_error("invalid prefix");
+  spec.remove_prefix(kPrefix.size());
+  const auto hash = spec.find('#');
+  std::string preset;
+  if (hash != std::string_view::npos) {
+    preset = spec.substr(hash + 1);
+    spec = spec.substr(0, hash);
+    if (preset.empty())
+      throw std::runtime_error("empty preset");
+  }
+  if (spec.empty() || spec.find('\0') != spec.npos)
+    throw std::runtime_error(
+        "expected a local package directory or model.json");
+  fs::path card(spec);
+  if (fs::is_directory(card))
+    card /= "model.json";
+  if (card.filename() != "model.json" || !fs::is_regular_file(card) ||
+      fs::is_symlink(card))
+    throw std::runtime_error("expected a regular local model.json");
+  constexpr std::size_t kMaxCardBytes = 8U << 20;
+  const auto size = fs::file_size(card);
+  if (!size || size > kMaxCardBytes)
+    throw std::runtime_error("expected nonempty model.json up to 8 MiB");
+  std::string data(static_cast<std::size_t>(size), '\0');
+  std::ifstream input(card, std::ios::binary);
+  if (!input.read(data.data(), static_cast<std::streamsize>(size)) ||
+      input.peek() != std::char_traits<char>::eof())
+    throw std::runtime_error("failed to read a stable model.json");
+  const auto card_json = json::parse(data);
+  const auto names = Select(card_json, preset);
+  const json::Value* chosen_params = nullptr;
+  const json::Value* preset_binding = nullptr;
+  if (!preset.empty()) {
+    const auto& services = Object(card_json, "services");
+    const auto& variants = Object(card_json, "variants");
+    const auto& selected = Object(Object(card_json, "presets"), preset);
+    const auto svc = selected.member_str("service");
+    const auto& variant = Object(variants, selected.member_str("variant"));
+    if (variant.contains("partitions"))
+      throw std::runtime_error("partitioned Loom variants are unsupported");
+    const auto& binding = Object(Object(variant, "services"), svc);
+    if (Object(services, svc).member_str("kind") != "text")
+      throw std::runtime_error("preset does not select a text service");
+    preset_binding = &binding;
+    chosen_params = &Object(binding, "parameters");
+  } else {
+    const auto& services = Object(card_json, "services");
+    const auto& variants = Object(card_json, "variants");
+    for (const auto& [id, variant] : variants.members()) {
+      if (variant.contains("partitions"))
+        throw std::runtime_error(
+            "partitioned Loom variants require another loader");
+      for (const auto& [svc, binding] : Object(variant, "services").members()) {
+        if (Object(services, svc).member_str("kind") != "text")
+          continue;
+        if (Targets(binding) == names) {
+          chosen_params = &Object(binding, "parameters");
+          break;
+        }
+      }
+      if (chosen_params != nullptr)
+        break;
+    }
+  }
+  const auto root = fs::canonical(card).parent_path();
+  Package package;
+  std::set<fs::path> seen;
+  for (const auto& name : names) {
+    const auto path = fs::canonical(root / name);
+    const auto relative = path.lexically_relative(root);
+    if (relative.empty() || *relative.begin() == ".." ||
+        !fs::is_regular_file(path))
+      throw std::runtime_error("expected a regular file inside the package: " +
+                               name);
+    if (!seen.insert(path).second)
+      throw std::runtime_error("duplicate target file: " + name);
+    package.target.push_back(path);
+  }
+  if (chosen_params != nullptr) {
+    for (const auto& [param, obj] : chosen_params->members()) {
+      if (param == "model" || !obj.is_object())
+        continue;
+      const auto* files = obj.find("files");
+      if (files == nullptr || !files->is_array() || files->size() != 1)
+        continue;
+      std::string one;
+      if (!CompanionFileName(files->items().front(), one))
+        continue;
+      try {
+        const auto path = fs::canonical(root / one);
+        const auto relative = path.lexically_relative(root);
+        if (relative.empty() || *relative.begin() == ".." ||
+            !fs::is_regular_file(path))
+          continue;
+        if (seen.contains(path))
+          continue;
+        seen.insert(path);
+        package.companions.push_back(path);
+      } catch (const std::exception&) {
+        continue;
+      }
+    }
+  }
+  (void)preset_binding;
+  return package;
+}
+
 inline std::vector<std::filesystem::path> Resolve(std::string_view spec) {
   namespace fs = std::filesystem;
   if (!spec.starts_with(kPrefix))

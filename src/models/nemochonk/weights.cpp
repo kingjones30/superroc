@@ -25,6 +25,29 @@ bool IsSupportedType(GgmlType type) {
          type == GgmlType::kQ4_0_ROCMFP4_FAST;
 }
 
+/// Storage types the routed experts run as: MXFP4 pairs on this family's own
+/// kernels, every other type here on the shared expert path. Neither reads
+/// ROCmFP4 experts.
+bool IsExpertType(GgmlType type) {
+  switch (type) {
+    case GgmlType::kQ4_0:
+    case GgmlType::kQ4_1:
+    case GgmlType::kQ5_0:
+    case GgmlType::kQ5_1:
+    case GgmlType::kQ8_0:
+    case GgmlType::kQ4_K:
+    case GgmlType::kQ5_K:
+    case GgmlType::kQ6_K:
+    case GgmlType::kIQ4_NL:
+    case GgmlType::kIQ4_XS:
+    case GgmlType::kMXFP4:
+    case GgmlType::kNVFP4:
+      return true;
+    default:
+      return false;
+  }
+}
+
 /// The failure message for a quantized row whose width is not block
 /// aligned, or empty when the geometry binds. F32 rows are never block
 /// structured.
@@ -52,9 +75,10 @@ struct Binder {
 
   /// Binds `name` and requires it to have exactly the given dimensions, with
   /// the innermost dimension first (GGUF ne order). Every tensor is bound
-  /// once: a second binding of the same name fails.
-  TensorRef Get(std::string_view name,
-                std::initializer_list<std::uint64_t> ne) {
+  /// once: a second binding of the same name fails. The routed experts take
+  /// the wider expert type set; everything else takes the dense set.
+  TensorRef Get(std::string_view name, std::initializer_list<std::uint64_t> ne,
+                bool expert = false) {
     const auto* info = gguf.FindTensor(name);
     if (info == nullptr) {
       Fail("missing tensor " + std::string(name));
@@ -64,9 +88,10 @@ struct Binder {
       Fail(std::string(name) + " is bound twice");
       return {};
     }
-    if (!IsSupportedType(info->type)) {
+    if (expert ? !IsExpertType(info->type) : !IsSupportedType(info->type)) {
       Fail(std::string(name) + " has unsupported type " +
-           std::string(core::ToString(info->type)));
+           std::string(core::ToString(info->type)) +
+           (expert ? std::string("; ") + kExpertTypesText : ""));
       return {};
     }
     // GGUF keeps trailing unit dimensions on tensors the converter wrote in
@@ -142,6 +167,15 @@ struct Binder {
 };
 
 }  // namespace
+
+ExpertPath ExpertPathFor(GgmlType up, GgmlType down) noexcept {
+  if (!IsExpertType(up) || !IsExpertType(down)) {
+    return ExpertPath::kRefused;
+  }
+  return up == GgmlType::kMXFP4 && down == GgmlType::kMXFP4
+             ? ExpertPath::kOwnKernels
+             : ExpertPath::kShared;
+}
 
 std::size_t TensorRef::RowBytes() const noexcept {
   // EncodedSizeBytes covers F32 directly and falls through to QuantizedRowBytes
@@ -262,8 +296,9 @@ std::optional<Weights> Weights::Bind(const core::GgufReader& gguf,
         out->hc_moe_read = b.Vec(p + "hc_moe_read.weight", S);
       }
       out->mlp.ffn_pre_exp_norm = b.Vec(p + "ffn_pre_exp_norm.weight", H);
-      out->mlp.ffn_up_exps = b.Get(p + "ffn_up_exps.weight", {L, ef, E});
-      out->mlp.ffn_down_exps = b.Get(p + "ffn_down_exps.weight", {ef, L, E});
+      out->mlp.ffn_up_exps = b.Get(p + "ffn_up_exps.weight", {L, ef, E}, true);
+      out->mlp.ffn_down_exps =
+          b.Get(p + "ffn_down_exps.weight", {ef, L, E}, true);
       out->mlp.ffn_up_shexp = b.Get(p + "ffn_up_shexp.weight", {H, shexp});
       out->mlp.ffn_down_shexp = b.Get(p + "ffn_down_shexp.weight", {shexp, H});
       out->mlp.ffn_gate_inp = b.MatrixF32(p + "ffn_gate_inp.weight", {H, E});

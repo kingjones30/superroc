@@ -1,12 +1,15 @@
 #ifndef SUPERROC_MODELS_QWEN_HIP_DFLASH_HPP_
 #define SUPERROC_MODELS_QWEN_HIP_DFLASH_HPP_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -24,6 +27,8 @@
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
+
+#include "src/core/hip/direct_program.hpp"
 
 namespace superroc::hip {
 
@@ -221,6 +226,13 @@ public:
     greedy_slot_probabilities_ = enabled;
   }
 
+  /// The same probability for sampled blocks. It does not depend on what was
+  /// drawn, so a width chosen from it leaves the reply's distribution alone;
+  /// without this a sampled slot reports the drawn token's own probability.
+  void SetSampledSlotProbabilities(bool enabled) noexcept {
+    sampled_slot_probabilities_ = enabled;
+  }
+
   /// Applies `x = tanhf(x / cap) * cap` to the draft head's logits before
   /// any consumer reads them (see head_softcap_). 0 disables.
   void SetHeadSoftcap(float cap) noexcept { head_softcap_ = cap; }
@@ -277,6 +289,15 @@ public:
   /// slots are zeroed so a mid-prompt snapshot restored into a shorter
   /// continuation attends defined values instead of stale memory.
   bool SkipTargetContext(std::uint32_t position, std::uint32_t num_tokens);
+
+  /// Commits device rows without projecting them yet: a few rows are copied
+  /// aside and join the cache together at the next FlushStagedRows (which a
+  /// proposal needs first). A drafter that sits out many rounds then costs
+  /// one small copy per round. Large batches inject at once.
+  bool StageDeviceRows(std::span<const float> features, std::uint32_t position,
+                       std::uint32_t rows);
+  /// Projects every row set aside by StageDeviceRows.
+  bool FlushStagedRows();
 
   /// Projects committed features together and writes each private cache at
   /// its original absolute positions. Reuses the coordinator's scalar scratch.
@@ -364,6 +385,18 @@ private:
       bool trimmed, bool use_shortlist, bool use_table, bool selector_p_gate,
       bool want_candidates, bool want_candidate_probabilities, bool path_share,
       const std::uint32_t* presence84, const DFlashTrace& trace);
+  // EnqueueBlock's body on stream_; `captured` runs the graph-captured
+  // form (position read from d_current_pos_, independent projections
+  // marked for the direct scheduler, drafts published to host memory).
+  [[nodiscard]] std::uint32_t EnqueueBlockLaunched(
+      std::uint32_t block_count, std::uint32_t draft_count,
+      std::uint32_t current_pos, float temperature, bool dspark_anchor,
+      bool trimmed, bool use_shortlist, bool use_table, bool selector_p_gate,
+      bool want_candidates, bool want_candidate_probabilities, bool path_share,
+      const std::uint32_t* presence84, const DFlashTrace& trace, bool captured);
+  // Waits for the pass EnqueueBlock just started: the direct queue when
+  // it replayed a program, the draft stream otherwise.
+  [[nodiscard]] bool SettleDraftPass();
   void RunBlockGemm(const models::QwenTensorRef& weight, const float* input,
                     float* output, std::size_t batch_size,
                     std::size_t output_size, std::size_t input_size);
@@ -375,6 +408,10 @@ private:
   std::shared_ptr<const QwenDFlashGpuModel> model_;
   std::uint32_t max_context_{4096};
   std::uint32_t injected_context_len_{0};
+  /// Rows committed but not projected yet (StageDeviceRows).
+  static constexpr std::uint32_t kStagedRows = 64;
+  float* d_staged_{nullptr};
+  std::uint32_t staged_rows_{0};
   std::uint32_t history_capacity_{0};
   std::uint32_t injection_capacity_{0};
   hipStream_t stream_{nullptr};
@@ -422,6 +459,7 @@ private:
   // Trimmed draft vocabulary: rows [0, draft_head_rows_) plus
   // [draft_tail_start_, vocab_size). Zero means the full head.
   bool greedy_slot_probabilities_{false};
+  bool sampled_slot_probabilities_{false};
   // The TARGET's final-logit softcap applied to the draft head's logits
   // (a drafter tied to a softcapped target, the gemma4 31B:
   // tanh(x/30)*30). 0 = off. Monotone, so greedy and the candidate list
@@ -470,6 +508,31 @@ private:
   // Pinned host mirror: [block_size] upload slots, then room for a
   // block_size token readback. The presence bitset, when used, follows.
   std::uint32_t* h_block_io_{nullptr};
+  // Captured draft pass (SUPERROC_DFLASH_DIRECT): one program per
+  // (rows, shape) key, replayed on the direct queue or as a graph. The
+  // pass position is read from d_current_pos_, which the host rewrites
+  // before every replay; keys that fail to capture or build keep the
+  // launched route for the rest of the executor's life.
+  struct DraftProgram {
+    hipGraphExec_t exec{nullptr};
+    std::shared_ptr<DirectProgram> direct;
+    std::uint32_t draft_count{0};
+  };
+  using DraftProgramKey = std::array<std::uint64_t, 14>;
+  std::map<DraftProgramKey, DraftProgram> draft_programs_;
+  std::set<DraftProgramKey> draft_program_failed_;
+  std::uint32_t* d_current_pos_{nullptr};
+  // How the last EnqueueBlock pass completes: 0 stream, 1 graph on the
+  // stream, 2 direct queue (active_direct_ owns the wait).
+  int draft_settle_{0};
+  std::shared_ptr<DirectProgram> active_direct_;
+  // Coherent draft readback: h_publish_ is mapped host memory, d_publish_
+  // its device alias; the publish kernel writes tokens, confidences,
+  // candidate ids and probabilities at block_size-strided offsets.
+  // publish_enqueued_ says the last pass ended with that kernel.
+  std::uint32_t* h_publish_{nullptr};
+  std::uint32_t* d_publish_{nullptr};
+  bool publish_enqueued_{false};
   hip_bfloat16* d_bf16_input_{nullptr};
   unsigned draft77_mode_{0};
   unsigned draft77_seen_{0};
@@ -549,6 +612,10 @@ public:
            static_cast<std::uint32_t>(pending_target_features_.size() / width);
   }
 
+  [[nodiscard]] bool CanStartInsidePrompt() const noexcept override {
+    return cold_append_;
+  }
+
   /// Advances the committed draft context over [position, position +
   /// num_tokens) without injecting those rows (see
   /// QwenDFlashGpuExecutor::SkipTargetContext).
@@ -595,7 +662,11 @@ public:
       std::span<const std::uint8_t> payload) override;
 
   void Reset() noexcept override;
-  void BeginRequest() noexcept override { controller_.Reset(); }
+  void BeginRequest() noexcept override {
+    controller_.Reset();
+    priced_table_.StartReply();
+    priced_sampled_.StartReply();
+  }
   /// The most recent verification has not yet injected these target rows.
   /// Discard them when the target returns to its saved verification frontier.
   void DiscardPendingTargetContext(std::uint32_t position);
@@ -650,6 +721,17 @@ private:
   bool flint_verify_costs_{false};
   DFlashValueWidth value_table_;
   std::vector<float> value_last_p_;
+  // Inkling 2, one request in the pass: widths by its own prices
+  // (DFlashPricedWidth). SUPERROC_INK_DFLASH_WIDTH=table keeps the rule above.
+  bool priced_width_{false};
+  // The next proposal is one of several in its pass.
+  bool shared_pass_{false};
+  // Sampled requests keep their own rates.
+  DFlashPricedWidth priced_table_;
+  DFlashPricedWidth priced_sampled_;
+  bool priced_round_{false};
+  bool priced_round_sampled_{false};
+  std::uint32_t priced_position_{0};
   // Calibrated width (SUPERROC_INK_DFLASH_WIDTH_CAL=1): a
   // calibrated policy with live-measured cycle costs. Default off, so
   // the served path is bit-identical without the env.

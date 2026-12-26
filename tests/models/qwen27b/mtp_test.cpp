@@ -16,8 +16,12 @@
 
 #include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/quant/ggml_gemm.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/mtp_reference.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -113,6 +117,18 @@ int main(int argc, const char* const* argv) {
         superroc::speculative::QwenMtpReference::CreateWithTiedWeights(
             mtp_reader, base_reader, 8, &error);
     Expect(reference != nullptr, error);
+    for (const superroc::core::GgufTensorInfo& tensor :
+         mtp_reader->GetTensors()) {
+      const auto type = tensor.type;
+      if (type != superroc::core::GgmlType::kF32 &&
+          !superroc::quant::IsSupported(type)) {
+        std::cout << "qwen_mtp_gpu_test: skipped, the CPU reference cannot "
+                     "read "
+                  << superroc::core::ToString(type) << " (" << tensor.name
+                  << ")\n";
+        return kSkipped;
+      }
+    }
     auto target_model =
         superroc::hip::QwenGpuModel::CreateFromGguf(base_reader, &error);
     Expect(target_model != nullptr, error);
@@ -169,8 +185,8 @@ int main(int argc, const char* const* argv) {
     float max_logit_error = 0.0F;
     for (const auto selected : kSelectedTokens) {
       const float expected = reference->ComputeLogit(selected);
-      max_logit_error =
-          std::max(max_logit_error, std::abs(logits[selected] - expected));
+      max_logit_error = std::max(max_logit_error,
+                                 OrInf(std::abs(logits[selected] - expected)));
     }
     Expect(max_logit_error < bounds.logit,
            "selected logit error " + std::to_string(max_logit_error));

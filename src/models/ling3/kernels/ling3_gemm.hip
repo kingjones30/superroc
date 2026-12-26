@@ -777,6 +777,61 @@ __global__ void k_route_batch_logits_m(const float * __restrict__ x,
     }
 }
 
+// The plain step's router logits (k_route_logits: one warp per expert row,
+// lane l carrying the series i = l + 64 j and i = l + 32 + 64 j in two
+// registers, then s0 + s1 and the shuffle tree) for M token rows at once:
+// the M activation rows are staged in LDS and each weight element is loaded
+// once for all of them. Per row the statements and their order are
+// k_route_logits'. Used by the verify under SUPERROC_LING3_VERIFY_MT=1.
+template <int M>
+__global__ void k_route_logits_mt(const float * __restrict__ x,
+                                  const float * __restrict__ gate, int n_expert, int k,
+                                  float * __restrict__ logits) {
+    extern __shared__ float xs_m[];
+    const int lane = threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) blockDim.x >> 5;
+    for (int i = (int) threadIdx.x; i < M * k; i += (int) blockDim.x) {
+        xs_m[i] = x[i];
+    }
+    __syncthreads();
+    const int stride = (int) gridDim.x * nwarps;
+    for (int e = blockIdx.x * nwarps + sub; e < n_expert; e += stride) {
+        const float * row = gate + (size_t) e * (size_t) k;
+        float s0[M], s1[M];
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            s0[t] = 0.f;
+            s1[t] = 0.f;
+        }
+        for (int i = lane; i < k; i += 64) {
+            const float w = row[i];
+#pragma unroll
+            for (int t = 0; t < M; ++t) {
+                s0[t] += w * xs_m[t * k + i];
+            }
+        }
+        for (int i = lane + 32; i < k; i += 64) {
+            const float w = row[i];
+#pragma unroll
+            for (int t = 0; t < M; ++t) {
+                s1[t] += w * xs_m[t * k + i];
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            float sv = s0[t] + s1[t];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sv += __shfl_down(sv, off);
+            }
+            if (lane == 0) {
+                logits[(size_t) t * (size_t) n_expert + e] = sv;
+            }
+        }
+    }
+}
+
 __global__ void k_route_batch(
         const float * __restrict__ x, const float * __restrict__ gate,
         const float * __restrict__ bias,
@@ -870,6 +925,23 @@ __global__ void k_route_batch(
     }
 }
 
+extern "C" int ling3_route_fast_rows(const float * bias, int n_tokens, int n_expert,
+                                     int n_used, int n_groups, int n_group_used,
+                                     float w_scale, int norm_w, int * ids,
+                                     float * weights, const float * logits,
+                                     int * rc_out, hipStream_t stream)
+    __attribute__((weak));  // ling3_moe.hip; absent in the standalone kernel tests
+
+// SUPERROC_LING3_VERIFY_MT=1: the verify's 2..4 rows take the plain
+// step's router kernels (logits and selection) in m-row form.
+static bool route_rows_on() {
+    static const bool on = [] {
+        const char * e = getenv("SUPERROC_LING3_VERIFY_MT");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
 extern "C" int ling3_route_batch(const float * x, const float * gate, const float * bias,
                                  int k, int n_tokens, int n_expert, int n_used,
                                  int n_groups, int n_group_used, float w_scale, int norm_w,
@@ -942,8 +1014,23 @@ extern "C" int ling3_route_batch(const float * x, const float * gate, const floa
         // n_tokens == 1 stays on the kernel below. Prefill chunks are
         // 512 and take the GEMM above (LS1_ROUTE_GEMM_MIN_T is 256), so a
         // 4096-token PPL run never enters here.
-        k_route_batch_logits_m<<<n_expert, 64>>>(x, gate, k, n_expert, n_tokens,
-                                                 logits_scratch);
+        const int rows_mt = route_rows_on() && ling3_route_fast_rows != nullptr &&
+                            (size_t) n_tokens * (size_t) k * sizeof(float) <= 48 * 1024;
+        if (rows_mt) {
+            const int nwarps = 8;
+            const unsigned blocks = (unsigned) ((n_expert + nwarps - 1) / nwarps);
+            const size_t smem = (size_t) n_tokens * (size_t) k * sizeof(float);
+            if (n_tokens == 2) {
+                k_route_logits_mt<2><<<blocks, 256, smem>>>(x, gate, n_expert, k, logits_scratch);
+            } else if (n_tokens == 3) {
+                k_route_logits_mt<3><<<blocks, 256, smem>>>(x, gate, n_expert, k, logits_scratch);
+            } else {
+                k_route_logits_mt<4><<<blocks, 256, smem>>>(x, gate, n_expert, k, logits_scratch);
+            }
+        } else {
+            k_route_batch_logits_m<<<n_expert, 64>>>(x, gate, k, n_expert, n_tokens,
+                                                     logits_scratch);
+        }
         if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
         rc = ls3_chk("route_batch logits m");
     } else {
@@ -951,6 +1038,17 @@ extern "C" int ling3_route_batch(const float * x, const float * gate, const floa
                                                                logits_scratch);
         if (::superroc::hip_check::LaunchFailed()) return LING3_ERR_HIP;
         rc = ls3_chk("route_batch logits");
+    }
+    // SUPERROC_LING3_VERIFY_MT=1: the verify's 2..4 rows take the plain
+    // step's selection (k_route_fast's body, one CTA per row) instead of
+    // k_route_batch's per-group bitonic sorts. Same ids, weights and status.
+    const bool route_rows = route_rows_on();
+    if (rc == LING3_OK && route_rows && ling3_route_fast_rows != nullptr && n_tokens > 1 && n_tokens <= 4 && !gemm_on) {
+        rc = ling3_route_fast_rows(bias, n_tokens, n_expert, n_used, n_groups, n_group_used,
+                                   w_scale, norm_w, ids, weights, logits_scratch, rc_out,
+                                   nullptr);
+        if (rc == LING3_OK) rc = ls3_chk("route rows");
+        return rc;
     }
     if (rc == LING3_OK) {
         const size_t smem =

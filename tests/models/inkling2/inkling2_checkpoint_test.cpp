@@ -28,6 +28,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "tests/testing/arguments.hpp"
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -92,7 +93,9 @@ double LogitSum(const std::vector<float>& logits) {
 
 }  // namespace
 
-int main(int argc, const char* const* argv) {
+int main(int argc, char** argv) {
+  if (!superroc::test::ExpandArguments(argc, argv))
+    return kSkipped;
   if (argc < 5) {
     std::cerr << "usage: inkling2_checkpoint_test <gguf> <prompt-text> <N> "
                  "<arm>\n";

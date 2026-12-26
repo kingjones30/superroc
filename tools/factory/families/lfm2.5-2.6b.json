@@ -1,0 +1,52 @@
+{
+  "schema": "superroc-family/1",
+  "name": "lfm2.5-2.6b",
+  "arch": "lfm2",
+  "match": {
+    "arch": "lfm2",
+    "hparams": {
+      "block_count": 30,
+      "embedding_length": 2048,
+      "feed_forward_length": 10752,
+      "head_count": 32,
+      "vocab_size": 128000
+    }
+  },
+  "types": "lfm2.5-2.6b.types.tsv",
+  "reference": {
+    "repo": "kingjones777/LFM2.5-2.6B-ROCmFP4-LEAN-GGUF",
+    "rev": "8949c1e432b2270996225d110e108d1f7e63f951",
+    "file": "LFM2.5-2.6B-Q4_0_ROCMFP4_LEAN.gguf",
+    "sha256": "21f39b01303913955a0fd21d0e6de12605249a73ef1d239a2c541ca2459faa79",
+    "tensors": 266,
+    "size": 1559078944
+  },
+  "source": {
+    "repo": "LiquidAI/LFM2.5-2.6B-GGUF",
+    "file_type": "F16",
+    "file": null
+  },
+  "imatrix": {
+    "policy": "none",
+    "repo": null,
+    "rev": null,
+    "file": null,
+    "sha256": null
+  },
+  "mtp": {
+    "policy": "none"
+  },
+  "drafter": {
+    "ship": false
+  },
+  "mmproj": {
+    "ship": false
+  },
+  "file_pattern": "{title}-Q4_0_ROCMFP4_LEAN.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "source pinned: the F16 upstream file reproduces the published file in every tensor; the BF16 file differs in 41 tensors (measured 2026-12-22)"
+}

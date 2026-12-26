@@ -20,6 +20,13 @@ inline constexpr std::string_view kGlimmer15ChatTemplateSha256 =
 /// True when the GGUF's tokenizer.chat_template is the pinned 1.5 template.
 [[nodiscard]] bool HasGlimmer15Template(const core::GgufReader& reader);
 
+/// The reasoning_effort levels a request can choose between, weakest first:
+/// the 1.0 template's low, medium and high, or the 1.5 template's low, medium
+/// and xhigh ("high" is accepted and renders as the template's default, which
+/// is its xhigh).
+[[nodiscard]] std::vector<std::string> GlimmerReasoningEffortLevels(
+    bool template_15);
+
 /// 1.5 native render: esc() neutralizes control sequences in caller text,
 /// image parts render as <|patch|>, tools carry namespaces and deferral, and
 /// assistant turns open to=self / to=commentary / to=<tool> / to=user.

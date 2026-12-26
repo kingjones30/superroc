@@ -5,6 +5,7 @@
 // relative term <bias[b], r> - sink with RelTable's bias indexing, zero-logit
 // sink in the denominator only. tuning knobs: kPrefillBr / kPrefillBc.
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include "src/models/inkling2/hip/inkling2_prefill_attention.hpp"
 
 #include <hip/hip_fp16.h>
@@ -532,7 +533,7 @@ using inkling2_wmma_v8f =
 
 __device__ __forceinline__ inkling2_wmma_v8f Inkling2Wmma(
     inkling2_wmma_v16h a, inkling2_wmma_v16h b, inkling2_wmma_v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 __device__ __forceinline__ inkling2_wmma_v16h Inkling2LoadFrag(
@@ -2077,7 +2078,13 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
   }
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31U;
-  const std::uint32_t wave = tid >> 5U;
+  // Keep this kernel at or below 240 vector registers: with more, only one
+  // of its groups of twelve waves fits on a WGP instead of two. The wave
+  // index is the same for all 32 lanes, which the compiler cannot see: read
+  // once, it and the row bounds, visibility tests and table offsets that
+  // follow from it live in scalar registers. As vector values they stay
+  // alive across the tile loop.
+  const std::uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5U);
   const std::uint32_t sub = lane & 15U;
   const std::uint32_t half_id = lane >> 4U;
   constexpr std::uint32_t kTileVecs = kTKeys * kWmmaHeadDim / 8;
@@ -2204,9 +2211,14 @@ __launch_bounds__(kTThreads, 1) __global__ void InkAttnTKernel(
   }
   for (std::uint32_t kt = loop_begin; kt < loop_end; kt += kTKeys) {
     __syncthreads();
+    // The thread index passes through an empty asm statement, so the stage
+    // offsets below are formed per tile and do not hold registers through
+    // the score step.
+    std::uint32_t own = tid;
+    asm volatile("" : "+v"(own));
 #pragma unroll
     for (std::uint32_t j = 0; j < kLoads; ++j) {
-      const std::uint32_t idx = tid + kTThreads * j;
+      const std::uint32_t idx = own + kTThreads * j;
       if (kTileVecs % kTThreads != 0 && idx >= kTileVecs) {
         break;
       }

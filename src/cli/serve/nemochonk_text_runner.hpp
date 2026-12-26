@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -10,9 +11,14 @@
 #include <string_view>
 #include <vector>
 
+#include "src/cli/serve/copy_drafts.hpp"
+#include "src/cli/serve/reasoning_tags.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/models/nemochonk/call_names.hpp"
 #include "src/models/nemochonk/chat.hpp"
+#include "src/models/nemochonk/draft_depth.hpp"
 #include "src/models/nemochonk/engine.hpp"
+#include "src/models/nemochonk/vision/prompt.hpp"
 
 namespace superroc::tokenization {
 class QwenTokenizer;
@@ -39,25 +45,26 @@ public:
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
   void set_position(std::uint32_t p) noexcept { position_ = p; }
 
-  // Request-local throughput history. Never serialized into a continuation.
-  struct DraftPolicy {
-    struct Arm {
-      double tokens = 0;
-      double ms = 0;
-    };
-    struct History {
-      Arm arm[2]{};
-      unsigned rounds = 0;
-    };
-    History history[2]{};  // Last round rejected all drafts vs accepted any.
-    bool last_hit = false;
-    [[nodiscard]] unsigned Choose() const noexcept;
-    void Observe(unsigned depth, unsigned committed, double ms) noexcept;
-    /// Back to the empty history. Defined out of line: some compilers reject
-    /// `policy = {}` while the enclosing class is still incomplete.
-    void Reset() noexcept;
-  } policy;
+  // How many tokens to draft. Never serialized into a continuation.
+  models::nemochonk::DraftDepth policy;
 
+  /// The names that a call of this reply may have. Of the request, so it is
+  /// not serialized either.
+  models::nemochonk::CallNames calls;
+
+  /// Drafts copied from the conversation, null without them.
+  std::unique_ptr<CopyDrafts> copies;
+
+  /// Tokens that were copied and kept, each with the row in front of it. The
+  /// prediction block reads them before it drafts again.
+  struct Unread {
+    std::uint32_t position{0};
+    std::vector<std::uint32_t> tokens;
+    std::vector<float> rows;
+  } unread;
+
+  /// The last long prompt was read in short passes for want of memory.
+  bool narrow = false;
   std::optional<std::uint32_t> retained;
   [[nodiscard]] const std::vector<float>& logits() const {
     if (retained && logits_.empty() && !session_->ReadPrior(&logits_)) {
@@ -66,15 +73,41 @@ public:
     }
     return logits_;
   }
+  /// The row with every token's own score. A check pass with the shortlist
+  /// head (SUPERROC_NEMO_SHORT_HEAD) lowers the scores far below the best one:
+  /// that row is good for this reply, not for a saved conversation or a
+  /// request with other settings.
+  [[nodiscard]] const std::vector<float>& full_logits() const {
+    if (shortlist_) {
+      std::string error;
+      if (!session_->HeadRow(hidden, &logits_, &error)) {
+        logits_.clear();
+        throw std::runtime_error("nemochonk head row failed: " + error);
+      }
+      shortlist_ = false;
+    }
+    return logits();
+  }
+  void set_shortlist(bool on) noexcept { shortlist_ = on; }
   std::vector<float>
       hidden;  // Last target head row, absent on snapshot restore.
   void set_logits(std::vector<float> logits) {
     retained.reset();
+    shortlist_ = false;
     logits_ = std::move(logits);
   }
 
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
       const noexcept override;
+
+  /// The image tower polls the check between its blocks. The pool clears it
+  /// where a request ends, however it ends: the pictures go with it instead of
+  /// staying in an idle session. SetPromptContext comes after a new check.
+  void SetCancellationCheck(const CancellationCheck& check) override {
+    session_->SetCancellationCheck(check);
+    if (!check)
+      session_->SetImages(nullptr);
+  }
 
   /// ContinuationState: the scheduler drops a state it no longer needs. The
   /// session is owned outright, so invalidating it is a reset -- there is
@@ -85,6 +118,7 @@ private:
   std::shared_ptr<models::nemochonk::Session> session_;
   std::uint32_t position_{0};
   mutable std::vector<float> logits_;
+  mutable bool shortlist_{false};
 };
 
 /// Adapts the NemoChonk family to the serve text-runner contract.
@@ -115,7 +149,8 @@ public:
       std::shared_ptr<models::nemochonk::Model> model,
       std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
       std::uint32_t max_context, std::string artifact_fingerprint = {},
-      std::uint32_t depth = 0, std::uint32_t draft_limit = 0);
+      std::uint32_t depth = 0, std::uint32_t draft_limit = 0,
+      bool copies = false);
   ~NemochonkTextRunner() override;
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override;
@@ -129,6 +164,8 @@ public:
   [[nodiscard]] std::uint32_t VocabularySize() const override;
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
+      std::string_view text) const override;
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeText(
       std::string_view text) const override;
   /// The family's controls are single vocabulary entries that the tokenizer's
   /// pre-split rule does not register, so control text is their id, never the
@@ -145,18 +182,27 @@ public:
   /// The generation prompt ends the assistant opening with the template's own
   /// closing control; the reply is assistant bytes from the first token. A
   /// turn that thinks opens its thought block itself, so no reasoning phase is
-  /// open in the prompt. A request that asked thinking off has the empty block
-  /// pre-filled in the prompt, so its reply is answer content from the start.
-  /// A request with a reasoning token budget reports a reasoning start so the
-  /// serve path arms the budget; the budget forces [/THINK] when it is spent.
+  /// ever open in the prompt and the reply's own tags split it.
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override;
-  /// The thought block's tags as vocabulary controls: the reasoning budget
-  /// counts generated tokens after [THINK] and closes the block with [/THINK].
-  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
-    return {"[THINK]", "[/THINK]", {"[/THINK]"}};
+  [[nodiscard]] std::vector<std::string> ReasoningEffortLevels()
+      const override {
+    return tokenization::NemoChonkReasoningEffortLevels();
   }
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return NemoChonkReasoningTags();
+  }
+  [[nodiscard]] bool ThinkingTurnedOff(
+      const ChatRequest& request) const override {
+    return tokenization::NemoChonkThinkingDisabled(request.reasoning);
+  }
+  /// A request with pictures needs a loaded projector. Each picture becomes
+  /// rows of image tokens with a break after every row and an end token, and
+  /// the prepared prompt carries the files and the cache identity.
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override;
+  /// Counts the image tokens too, from the headers of the picture files.
+  [[nodiscard]] std::optional<std::size_t> CountImagePromptTokens(
       const ChatRequest& request) const override;
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override;
@@ -172,6 +218,9 @@ public:
   void SetPromptContext(
       TextRunnerState& state,
       std::shared_ptr<const TextPromptContext> context) const override;
+  /// One slice of the image tower, when the prompt has reached a picture.
+  [[nodiscard]] bool PreparePrefill(TextRunnerState& state,
+                                    std::size_t offset) const override;
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override;
@@ -194,10 +243,17 @@ public:
   /// is positioned exactly at the snapshot's tokens and can sample directly.
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override;
+  [[nodiscard]] std::optional<std::size_t> SavedConversationBytes(
+      std::size_t tokens, const TextRunnerState* state) const override;
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const override;
   void RestoreOrFork(TextRunnerState& state,
                      const TextRunnerSnapshot& snapshot) const override;
+  /// A prompt that comes from the cache as a whole gets no prompt step: the
+  /// copies learn its tokens here.
+  void PreparePrefixReuse(
+      TextRunnerState& state,
+      std::span<const TextRunnerToken> prefix) const override;
 
   /// The disk tier (--cache-disk): the payload is the serialized snapshot
   /// (versioned header, frontier logits, engine session image); it validates
@@ -221,12 +277,27 @@ public:
   }
 
 private:
+  /// RenderAndTokenize, with the place of every picture.
+  [[nodiscard]] std::vector<TextRunnerToken> Render(
+      const ChatRequest& request,
+      std::vector<tokenization::NemoChonkImageMarker>* images) const;
+  /// Render for a request with pictures; false for a text request. Throws
+  /// std::invalid_argument when no projector is loaded.
+  [[nodiscard]] bool RenderImages(
+      const ChatRequest& request, std::vector<TextRunnerToken>* tokens,
+      std::vector<tokenization::NemoChonkImageMarker>* images) const;
+
   std::shared_ptr<models::nemochonk::Model> model_;
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
   std::uint32_t max_context_{0};
   std::uint32_t depth_{0};
   std::uint32_t draft_limit_{0};
+  bool copies_{false};
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
+  /// Made at the first call.
+  [[nodiscard]] const models::nemochonk::TokensByText& tokens_by_text() const;
+  mutable std::once_flag tokens_by_text_once_;
+  mutable models::nemochonk::TokensByText tokens_by_text_;
 };
 
 /// Casts with a message that names the runner, matching the other runners.

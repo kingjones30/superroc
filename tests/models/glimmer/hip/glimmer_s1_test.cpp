@@ -11,6 +11,9 @@
 #include "src/models/glimmer/glimmer_oracle.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -39,7 +42,7 @@ float MaxAbs(const std::vector<float>& got, const std::vector<float>& ref) {
   float gap = 0.0F;
   const std::size_t n = got.size() < ref.size() ? got.size() : ref.size();
   for (std::size_t i = 0; i < n; ++i) {
-    gap = std::max(gap, std::fabs(got[i] - ref[i]));
+    gap = std::max(gap, OrInf(std::fabs(got[i] - ref[i])));
   }
   return gap;
 }
@@ -246,7 +249,7 @@ int CheckPrefillBatch() {
     const auto ref = CpuAttention(q_row, g_row, k, v, kStart + row_i, kWindow,
                                   kCtx, kHeads, kKv, kDim, true);
     for (std::size_t i = 0; i < ref.size(); ++i) {
-      gap = std::max(gap, std::fabs(got[row_i * row + i] - ref[i]));
+      gap = std::max(gap, OrInf(std::fabs(got[row_i * row + i] - ref[i])));
     }
   }
   std::cout << "S1 prefill_batch_max_abs=" << gap << '\n';
@@ -376,8 +379,10 @@ int main() {
          kWriteDim);
     for (std::uint32_t d = 0; d < kWriteDim; ++d) {
       const std::size_t src = static_cast<std::size_t>(kv_h) * kWriteDim + d;
-      kv_gap = std::max(kv_gap, std::fabs(back_k[dst + d] - host_k[src]));
-      kv_gap = std::max(kv_gap, std::fabs(back_v[dst + d] - host_v[src]));
+      kv_gap =
+          std::max(kv_gap, OrInf(std::fabs(back_k[dst + d] - host_k[src])));
+      kv_gap =
+          std::max(kv_gap, OrInf(std::fabs(back_v[dst + d] - host_v[src])));
     }
   }
   std::cout << "S1 kv_write_max_abs=" << kv_gap << '\n';
@@ -524,7 +529,7 @@ int main() {
   hipFree(d_out);
   float cap_gap = 0.0F;
   for (int i = 0; i < 4; ++i) {
-    cap_gap = std::max(cap_gap, std::fabs(logits[i] - expect[i]));
+    cap_gap = std::max(cap_gap, OrInf(std::fabs(logits[i] - expect[i])));
   }
   std::cout << "S1 softcap_max_abs=" << cap_gap << '\n';
   if (!(cap_gap < 1.0e-4F)) {

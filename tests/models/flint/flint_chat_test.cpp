@@ -2,6 +2,7 @@
 
 #include "src/models/flint/flint_chat.hpp"
 
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <span>
@@ -125,6 +126,7 @@ int GoldenReasoningCases() {
                           std::string_view expected) {
     ChatTemplateOptions options = ResolveQwenChatOptions(reasoning);
     options.add_generation_prompt = true;
+    options.open_thinking = reasoning.enabled.value_or(false);
     std::string error;
     const auto rendered = superroc::tokenization::FlintRender(
         std::span<const ChatMessage>(messages.data(), messages.size()),
@@ -151,9 +153,19 @@ int GoldenReasoningCases() {
   // (a) A request that sets no reasoning field.
   golden("golden-default", chat, {}, {},
          "<|system|>Be concise.<|user|>What is 2+2?<|assistant|>");
-  // (b) Thinking explicitly off.
+  // (b) Thinking explicitly off: the reply starts behind a closed thought.
+  const auto words = superroc::tokenization::kClosedThought;
   golden("golden-think-off", chat, {}, {.enabled = false},
-         "<|system|>Be concise.<|user|>What is 2+2?<|assistant|>");
+         "<|system|>Be concise.<|user|>What is 2+2?<|assistant|><think>" +
+             std::string(words) + "</think>");
+  if (words.size() < 4) {
+    ++failures;
+    std::cout << "FAIL the closed thought has to say something\n";
+  }
+  // Thinking asked for by name: the prompt opens the thought. Left to itself
+  // the model skips the tag before many math problems.
+  golden("golden-think-on", chat, {}, {.enabled = true},
+         "<|system|>Be concise.<|user|>What is 2+2?<|assistant|><think>");
   // (c) Effort low and high.
   golden("golden-effort-low", chat, {}, {.effort = ReasoningEffort::kLow},
          "<|system|>Be concise.<|user|>What is 2+2?<|assistant|>");
@@ -198,9 +210,75 @@ int GoldenReasoningCases() {
   return failures;
 }
 
+int TestClosedThoughtHistory() {
+  int failures = 0;
+  ChatTool tool;
+  tool.name = "get_weather";
+  tool.description = "Get weather";
+  tool.parameters_json =
+      R"({"type":"object","properties":{"city":{"type":"string"}}})";
+  const std::vector<ChatTool> tools{tool};
+  const std::vector<ChatMessage> p1_messages{{ChatRole::kUser, "A"}};
+  const std::vector<ChatMessage> p2_messages{
+      {ChatRole::kUser, "A"},
+      {ChatRole::kAssistant, "text"},
+      {ChatRole::kUser, "B"},
+  };
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+  ChatTemplateOptions off;
+  off.add_generation_prompt = true;
+  off.enable_thinking = false;
+  std::string error;
+  const auto p1 = superroc::tokenization::FlintRender(
+      std::span<const ChatMessage>(p1_messages.data(), p1_messages.size()),
+      std::span<const ChatTool>(tools.data(), tools.size()), off, &error);
+  const auto p2 = superroc::tokenization::FlintRender(
+      std::span<const ChatMessage>(p2_messages.data(), p2_messages.size()),
+      std::span<const ChatTool>(tools.data(), tools.size()), off, &error);
+  if (!p1.has_value() || !p2.has_value() || p2->rfind(*p1 + "text", 0) != 0) {
+    std::cout << "FAIL flint closed history: P2 does not start with P1+text\n";
+    ++failures;
+  } else {
+    std::cout << "PASS flint closed history: P2 starts with P1+text\n";
+  }
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+  const auto p2_off = superroc::tokenization::FlintRender(
+      std::span<const ChatMessage>(p2_messages.data(), p2_messages.size()),
+      std::span<const ChatTool>(tools.data(), tools.size()), off, &error);
+  const std::string closed =
+      "<think>" + std::string(superroc::tokenization::kClosedThought) +
+      "</think>text";
+  if (!p2_off.has_value() || p2_off->find(closed) != std::string::npos) {
+    std::cout << "FAIL flint switch off: closed thought in earlier turn\n";
+    ++failures;
+  } else {
+    std::cout << "PASS flint switch off: no closed thought in earlier turn\n";
+  }
+  ChatTemplateOptions on;
+  on.add_generation_prompt = true;
+  on.enable_thinking = true;
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+  const auto on0 = superroc::tokenization::FlintRender(
+      std::span<const ChatMessage>(p2_messages.data(), p2_messages.size()),
+      std::span<const ChatTool>(tools.data(), tools.size()), on, &error);
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+  const auto on1 = superroc::tokenization::FlintRender(
+      std::span<const ChatMessage>(p2_messages.data(), p2_messages.size()),
+      std::span<const ChatTool>(tools.data(), tools.size()), on, &error);
+  if (!on0.has_value() || !on1.has_value() || *on0 != *on1) {
+    std::cout << "FAIL flint thinking on: switch changes output\n";
+    ++failures;
+  } else {
+    std::cout << "PASS flint thinking on: switch changes nothing\n";
+  }
+  return failures;
+}
+
 }  // namespace
 
 int main() {
+  // Fixtures stay as the maker's template: no closed thought in earlier turns.
+  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
 #ifndef FLINT_RENDER
   std::cout << "FAIL flint_chat_test: FLINT_RENDER is unset\n";
   return 1;
@@ -221,6 +299,7 @@ int main() {
   int failures = 0;
   int count = 0;
   failures += GoldenReasoningCases();
+  failures += TestClosedThoughtHistory();
   for (const json::Value& entry : cases.items()) {
     ++count;
     const json::Value* messages_node = entry.find("messages");

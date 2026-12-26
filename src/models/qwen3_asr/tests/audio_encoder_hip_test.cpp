@@ -18,6 +18,7 @@
 
 #include "src/models/qwen3_asr/hip/audio_encoder_runtime.hpp"
 #include "src/models/qwen3_asr/hip/audio_ops.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace qwen3_asr_hip = superroc::models::qwen3_asr::hip;
 
@@ -308,7 +309,9 @@ int main() {
     squared_error += static_cast<double>(difference) * difference;
     squared_reference +=
         static_cast<double>(expected.values[index]) * expected.values[index];
-    maximum_error = std::max(maximum_error, std::abs(difference));
+    // A NaN difference must fail the gate, not read as zero.
+    maximum_error =
+        std::max(maximum_error, superroc::test::OrInf(std::abs(difference)));
   }
   const double relative_l2 = std::sqrt(squared_error / squared_reference);
   const double cosine = Cosine(actual.values, expected.values);
@@ -332,7 +335,9 @@ int main() {
       squared_error += static_cast<double>(difference) * difference;
       squared_reference +=
           static_cast<double>(reference[index]) * reference[index];
-      maximum_error = std::max(maximum_error, std::abs(difference));
+      // A NaN difference must fail the gate, not read as zero.
+      maximum_error =
+          std::max(maximum_error, superroc::test::OrInf(std::abs(difference)));
     }
     const double relative_l2 = std::sqrt(squared_error / squared_reference);
     const double cosine = Cosine(actual, reference);

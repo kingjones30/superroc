@@ -1,6 +1,9 @@
 #include "src/core/sampling.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -14,11 +17,14 @@ namespace {
 
 using superroc::sampling::ConstraintVocabulary;
 using superroc::sampling::JsonConstraint;
+using superroc::sampling::PartialLogits;
 using superroc::sampling::ReasoningBudget;
 using superroc::sampling::ReasoningLoopGuard;
+using superroc::sampling::ReasoningOpening;
 using superroc::sampling::ReasoningWordBan;
 using superroc::sampling::SamplerState;
 using superroc::sampling::SamplingConfig;
+using superroc::sampling::SamplingDistribution;
 using superroc::sampling::TokenConstraint;
 using superroc::sampling::TokenId;
 
@@ -86,12 +92,358 @@ void TestReasoningBudgetForcesTheEnd() {
   Expect(!copy.ForcedToken(), "a restart resets the reasoning budget");
 }
 
+// A model that opens its reasoning itself with token 1; token 3 ends a block
+// and {3, 2} also starts the next message.
+void TestReasoningBudgetWaitsForTheModel() {
+  auto budget = std::make_shared<ReasoningBudget>(*Budget(2, {3, 2}));
+  budget->opening.tokens = {1};
+  SamplingConfig config;
+  config.reasoning_budget = budget;
+  // The model wants to think (token 1) and would call a tool (token 7) next.
+  std::vector<float> logits = Logits(1);
+  logits[7] = 1.0F;
+  const auto closes = [&logits](SamplerState& sampler) {
+    for (const TokenId token : {TokenId{3}, TokenId{2}}) {
+      if (sampler.ForcedToken() != token || sampler.Sample(logits) != token)
+        return false;
+      sampler.Accept(token);
+    }
+    return !sampler.ForcedToken().has_value();
+  };
+  SamplerState sampler(config);
+  Expect(sampler.Sample(logits) == 1 && !sampler.ReasoningBanActive(),
+         "the model may open its reasoning");
+  Expect(!sampler.CanUseUnmodifiedArgmax() && sampler.FollowsReasoning(),
+         "every token passes the sampler while the budget may still force");
+  sampler.Accept(std::vector<TokenId>{2, 5, 5, 5, 5});
+  Expect(!sampler.ForcedToken(), "nothing is counted before a block opens");
+  sampler.Accept(std::vector<TokenId>{1, 5});
+  Expect(!sampler.ForcedToken(), "the opening token itself does not count");
+  sampler.Accept(5);
+  auto copy = sampler;
+  Expect(closes(sampler), "a spent budget closes the block");
+  Expect(sampler.IsBanned(1) && !sampler.CanSelectArgmax(1) &&
+             sampler.ReasoningBanActive() && sampler.Sample(logits) == 7 &&
+             sampler.Distribution(logits).best_token() == 7,
+         "then no block opens: the model takes its next choice");
+  const std::vector<TokenId> ids{5, 1, 7};
+  const std::vector<float> compact{0.0F, 5.0F, 1.0F};
+  Expect(sampler.Distribution(compact, ids).best_token() == 2,
+         "a draft shortlist skips the banned token too");
+  config.temperature = 1.0F;
+  config.seed = 7;
+  SamplerState warm(config);
+  warm.Accept(std::vector<TokenId>{1, 5, 5, 3, 2});
+  bool opened = false;
+  for (int draw = 0; draw < 200; ++draw)
+    opened = opened || warm.Sample(logits) == 1;
+  Expect(!opened, "sampling at a temperature never opens one either");
+  config.temperature = 0.0F;
+  sampler.Accept(std::vector<TokenId>{7, 5, 3, 2, 5});
+  Expect(!sampler.ForcedToken() && sampler.IsBanned(1),
+         "the rest of the reply is free, without another block");
+  Expect(sampler.CanUseUnmodifiedArgmax() && !copy.CanUseUnmodifiedArgmax(),
+         "and back on the raw path, where a ban is one lookup");
+  Expect(!copy.IsBanned(1) && closes(copy) && copy.IsBanned(1),
+         "a copy goes on by itself");
+  SamplerState early(config);
+  early.Accept(std::vector<TokenId>{1, 5, 3, 2});
+  Expect(!early.IsBanned(1), "a block that ends by itself bans nothing");
+  early.Accept(std::vector<TokenId>{1, 5});
+  Expect(early.ForcedToken() == TokenId{3},
+         "a second block goes on with what the first one left");
+  Expect(closes(early) && early.IsBanned(1), "and is the last one");
+  early.ResetHistory({});
+  early.Accept(std::vector<TokenId>{1, 5});
+  Expect(!early.ForcedToken() && !early.IsBanned(1),
+         "a restart starts with the whole budget");
+  auto off = std::make_shared<ReasoningBudget>(*budget);
+  off->tokens = 0;
+  config.reasoning_budget = off;
+  SamplerState none(config);
+  Expect(!none.ForcedToken() && !none.IsBanned(1),
+         "thinking off waits for the block as well");
+  none.Accept(std::vector<TokenId>{2, 1});
+  Expect(closes(none) && none.IsBanned(1), "keeps it empty, and the only one");
+}
+
+// Tokens 1 and 2 are the opener, token 3 ends a thought, token 0 is blank.
+std::shared_ptr<ReasoningBudget> OpenedBudget(std::size_t tokens,
+                                              std::vector<TokenId> opener,
+                                              bool leading_only) {
+  auto budget = std::make_shared<ReasoningBudget>(*Budget(tokens));
+  budget->opening.tokens = std::move(opener);
+  budget->opening.leading_only = leading_only;
+  budget->opening.blank = std::make_shared<std::vector<bool>>(
+      std::vector<bool>{true, false, false, false, false, false, false, false});
+  return budget;
+}
+
+// A family whose thought counts only as the first thing of the reply.
+void TestReasoningBudgetLeadingThoughtOnly() {
+  SamplingConfig config;
+  for (const std::size_t tokens : {0U, 2U}) {
+    config.reasoning_budget = OpenedBudget(tokens, {1}, true);
+    SamplerState answer(config);
+    answer.Accept(0);
+    Expect(!answer.CanUseUnmodifiedArgmax() && !answer.IsBanned(1),
+           "blank text in front does not decide how the reply starts");
+    answer.Accept(5);
+    Expect(answer.CanUseUnmodifiedArgmax() && !answer.FollowsReasoning() &&
+               answer.IsBanned(1),
+           "an answer first: no thought can follow and nothing is counted");
+    answer.Accept(std::vector<TokenId>{5, 5, 5, 5, 5});
+    Expect(!answer.ForcedToken(), "no end is forced into an answer");
+    Expect(answer.Sample(Logits(1)) != 1 && answer.Sample(Logits(3)) != 3 &&
+               answer.Sample(Logits(5)) == 5,
+           "only the tags of a thought are out of reach");
+    SamplerState thought(config);
+    thought.Accept(std::vector<TokenId>{0, 0, 1});
+    if (tokens == 0) {
+      Expect(thought.ForcedToken() == TokenId{3},
+             "thinking off closes the thought at once");
+    } else {
+      Expect(!thought.ForcedToken(), "a budget counts behind the opener");
+      thought.Accept(std::vector<TokenId>{5, 5});
+      Expect(thought.ForcedToken() == TokenId{3}, "and ends it when spent");
+    }
+    thought.Accept(3);
+    Expect(thought.CanUseUnmodifiedArgmax() && thought.IsBanned(1) &&
+               thought.IsBanned(3),
+           "the answer runs free, without a second thought or its end");
+  }
+  SamplerState natural(config);
+  natural.Accept(std::vector<TokenId>{1, 5});
+  Expect(!natural.IsBanned(3), "a thought that runs may end");
+  natural.Accept(3);
+  Expect(natural.CanUseUnmodifiedArgmax() && natural.IsBanned(1),
+         "a thought that ends by itself is the only one too");
+  natural.Accept(std::vector<TokenId>{5, 5, 5, 5});
+  Expect(!natural.ForcedToken(), "nothing is counted in the answer");
+}
+
+void TestReasoningBudgetOpenerOfSeveralTokens() {
+  SamplingConfig config;
+  config.reasoning_budget = OpenedBudget(1, {1, 2}, false);
+  SamplerState sampler(config);
+  sampler.Accept(std::vector<TokenId>{1, 5, 5, 2, 5, 5});
+  Expect(!sampler.ForcedToken(), "half an opener opens nothing");
+  sampler.Accept(std::vector<TokenId>{1, 1, 2});
+  Expect(!sampler.ForcedToken(), "the opener is not counted");
+  sampler.Accept(5);
+  Expect(sampler.ForcedToken() == TokenId{3}, "the text behind it is");
+  sampler.Accept(3);
+  Expect(sampler.IsBanned(1) && !sampler.IsBanned(2),
+         "the first token of the opener is out of reach afterwards");
+
+  // A message header is ordinary text. Tokens: 1 "to", 2 "=self", 3 the end,
+  // 4 "=", 5 a word, 6 "self", 7 the control token that closes a header, 8 one
+  // that starts a message.
+  auto header = OpenedBudget(1, {1, 2, 7}, false);
+  auto words = std::make_shared<ReasoningOpening::Header>();
+  words->text = "to=self|";
+  words->named = 7;
+  words->pieces = {{1, "to"}, {2, "=self"}, {4, "="}, {6, "self"}, {7, "|"}};
+  words->text_start = 7;
+  words->text_end = 3;
+  header->opening.header = words;
+  config.reasoning_budget = header;
+  for (const std::vector<TokenId>& opener : {std::vector<TokenId>{1, 2, 7},
+                                             {0, 1, 2, 7},
+                                             {1, 4, 6, 7},
+                                             {1, 4, 0, 6, 7},
+                                             {1, 0, 2, 0, 7},
+                                             {1, 5, 1, 1, 2, 7}}) {
+    SamplerState reads(config);
+    reads.Accept(opener);
+    Expect(!reads.ForcedToken() && !reads.ReasoningBanActive(),
+           "the header is not counted");
+    reads.Accept(5);
+    Expect(reads.ForcedToken() == TokenId{3}, "however it is written");
+  }
+  for (const std::vector<TokenId>& other :
+       {std::vector<TokenId>{1, 5, 7}, {1, 4, 5, 7}, {2, 7}, {1, 2, 5}}) {
+    SamplerState reads(config);
+    reads.Accept(other);
+    reads.Accept(5);
+    Expect(!reads.ForcedToken() && !reads.IsBanned(2),
+           "another header opens nothing");
+  }
+  // Behind the forced end the reply goes on with a header of the model's
+  // choice, and a further thought is refused at the word that makes it one.
+  SamplerState again(config);
+  again.Accept(std::vector<TokenId>{1, 2, 7, 5, 3});
+  Expect(!again.ForcedToken() && again.ReasoningBanActive() &&
+             !again.IsBanned(1) && !again.IsBanned(2) && !again.IsBanned(6),
+         "the words of the header alone mean nothing");
+  again.Accept(1);
+  Expect(again.IsBanned(2) && !again.IsBanned(4) && !again.IsBanned(5),
+         "no further thought");
+  const std::vector<float> logits{0, 1, 9, 1, 8, 3, 1, 1};
+  Expect(again.Sample(logits) == 4, "the best other token is taken");
+  again.Accept(std::vector<TokenId>{4, 0});
+  Expect(again.IsBanned(6) && !again.IsBanned(5), "nor with other tokens");
+  again.Accept(std::vector<TokenId>{5, 7, 5, 5});
+  Expect(!again.ForcedToken() && !again.IsBanned(6), "the answer runs free");
+  // Its words in a text are no header, however they are spelled.
+  again.Accept(1);
+  Expect(!again.IsBanned(2) && !again.ReasoningBanActive(), "to=self");
+  again.Accept(std::vector<TokenId>{0, 4, 0});
+  Expect(!again.IsBanned(6), "to = self");
+  again.Accept(std::vector<TokenId>{6, 7, 5, 5});
+  Expect(!again.ForcedToken(), "and open no thought");
+  again.Accept(std::vector<TokenId>{8, 1});
+  Expect(!again.IsBanned(2), "nor behind the start of a message in the text");
+  again.Accept(std::vector<TokenId>{2, 7, 5});
+  Expect(!again.ForcedToken(), "which is a quote and no message");
+  again.Accept(std::vector<TokenId>{3, 8, 1});
+  Expect(again.IsBanned(2), "the next message has a header again");
+  // A tool whose name goes on behind the word can be called: the end of the
+  // header is refused instead.
+  auto whole = std::make_shared<ReasoningOpening::Header>(*words);
+  whole->named = whole->text.size();
+  header->opening.header = whole;
+  SamplerState tool(config);
+  tool.Accept(std::vector<TokenId>{1, 2, 7, 5, 3, 1});
+  Expect(!tool.IsBanned(2), "the word may begin a longer name");
+  SamplerState bare = tool;
+  bare.Accept(2);
+  Expect(bare.IsBanned(7) && !bare.IsBanned(5), "but not end the header");
+  tool.Accept(std::vector<TokenId>{2, 5});
+  Expect(!tool.IsBanned(7), "a longer name is no thought");
+  tool.Accept(std::vector<TokenId>{7, 5, 5});
+  Expect(!tool.ForcedToken(), "and is not counted");
+  header->opening.header = words;
+  // The loop guard closes a thought for good as well, with or without a budget.
+  auto guard = std::make_shared<ReasoningLoopGuard>();
+  guard->min_period = 1;
+  guard->max_period = 1;
+  guard->repeats = 3;
+  guard->forced = {3};
+  guard->ends = {3};
+  guard->opening = header->opening;
+  for (const bool budget : {false, true}) {
+    SamplingConfig loops;
+    loops.reasoning_loop_guard = guard;
+    if (budget) {
+      auto wide = std::make_shared<ReasoningBudget>(*header);
+      wide->tokens = 100;
+      loops.reasoning_budget = wide;
+    }
+    SamplerState looped(loops);
+    looped.Accept(std::vector<TokenId>{1, 2, 7, 5, 3, 1});
+    Expect(!looped.IsBanned(2), "a thought that ended itself may be followed");
+    looped.Accept(std::vector<TokenId>{2, 7, 5, 5, 5});
+    Expect(looped.ForcedToken() == TokenId{3}, "a loop is closed");
+    looped.Accept(3);
+    Expect(!looped.ForcedToken() && !looped.IsBanned(1) && !looped.IsBanned(2),
+           "the next message is the model's");
+    looped.Accept(1);
+    Expect(looped.IsBanned(2) && !looped.IsBanned(4) && !looped.IsBanned(5) &&
+               looped.ReasoningBanActive() && looped.FollowsReasoning(),
+           "but no further thought");
+    looped.Accept(std::vector<TokenId>{5, 7, 5, 5, 5, 5});
+    looped.Accept(1);
+    Expect(!looped.ForcedToken() && !looped.IsBanned(2) &&
+               !looped.ReasoningBanActive(),
+           "the answer runs free");
+    looped.Accept(std::vector<TokenId>{3, 8, 1});
+    Expect(looped.IsBanned(2), "the next header does not");
+  }
+  // The forced end may write a part of the next header itself.
+  header->forced = {3, 1, 4};
+  SamplerState open(config);
+  open.Accept(std::vector<TokenId>{1, 2, 7, 5, 3, 1, 4});
+  Expect(!open.ForcedToken() && open.IsBanned(6) && !open.IsBanned(5),
+         "a header that is open already");
+  // A budget of nothing.
+  header->tokens = 0;
+  SamplerState none(config);
+  none.Accept(1);
+  Expect(none.IsBanned(2) && !none.IsBanned(4), "no thought from the start");
+  header->opening.in_message = true;
+  SamplerState answer(config);
+  answer.Accept(1);
+  Expect(!answer.IsBanned(2) && !answer.ReasoningBanActive(),
+         "a prompt that ends in the header of the answer");
+
+  // Off for a leading thought with an opener of several tokens.
+  config.reasoning_budget = OpenedBudget(0, {1, 2}, true);
+  SamplerState off(config);
+  off.Accept(1);
+  Expect(!off.ForcedToken(), "the opener is written to its end");
+  off.Accept(2);
+  Expect(off.ForcedToken() == TokenId{3}, "then the thought is closed");
+  SamplerState other(config);
+  other.Accept(std::vector<TokenId>{1, 5});
+  Expect(other.IsBanned(1) && other.CanUseUnmodifiedArgmax(),
+         "a reply that leaves the opener half-way starts with its answer");
+
+  // The line end that closes the header may come joined with the next one.
+  auto lines = OpenedBudget(0, {1, 2}, true);
+  lines->opening.blank = std::make_shared<const std::vector<bool>>(
+      std::vector<bool>{false, false, true, false, false, true});
+  config.reasoning_budget = lines;
+  SamplerState joined(config);
+  joined.Accept(std::vector<TokenId>{1, 5});
+  Expect(joined.ForcedToken() == TokenId{3},
+         "a header that ends in more white space is one as well");
+}
+
+// The loop guard and the word ban look at the thought only, also where the
+// model opens it itself.
+void TestReasoningGuardAndBanWaitForTheModel() {
+  auto guard = std::make_shared<ReasoningLoopGuard>();
+  guard->min_period = 1;
+  guard->max_period = 2;
+  guard->repeats = 3;
+  guard->forced = {3};
+  guard->ends = {3};
+  guard->opening = OpenedBudget(0, {1}, true)->opening;
+  auto ban = std::make_shared<ReasoningWordBan>();
+  ban->banned.assign(8, false);
+  ban->banned[6] = true;
+  ban->ends = {3};
+  ban->opening = guard->opening;
+  SamplingConfig config;
+  config.reasoning_loop_guard = guard;
+  config.reasoning_word_ban = ban;
+  SamplerState answer(config);
+  Expect(!answer.IsBanned(6) && answer.FollowsReasoning(),
+         "a word is banned in the thought, not before it");
+  answer.Accept(std::vector<TokenId>{5, 5, 5, 5, 5, 5});
+  Expect(!answer.ForcedToken() && !answer.IsBanned(6) &&
+             !answer.FollowsReasoning(),
+         "an answer that repeats itself is the model's own");
+  SamplerState thought(config);
+  thought.Accept(std::vector<TokenId>{0, 1});
+  Expect(thought.IsBanned(6), "the ban starts with the thought");
+  thought.Accept(std::vector<TokenId>{5, 5});
+  Expect(!thought.ForcedToken(), "two copies are not a loop yet");
+  thought.Accept(5);
+  Expect(thought.ForcedToken() == TokenId{3} && thought.LoopGuardFired() &&
+             thought.LoopGuardReasoningTokens() == 3,
+         "the guard counts from the opener");
+  thought.Accept(3);
+  Expect(!thought.IsBanned(6) && thought.IsBanned(1) &&
+             !thought.FollowsReasoning(),
+         "a thought the guard closed is the last one");
+  thought.Accept(std::vector<TokenId>(9, 5));
+  Expect(!thought.ForcedToken(), "the answer is not scanned");
+  auto copy = SamplerState(config);
+  copy.Accept(1);
+  const auto kept = copy;
+  copy.Accept(std::vector<TokenId>{5, 5, 5});
+  Expect(copy.ForcedToken() && !kept.ForcedToken() && kept.IsBanned(6),
+         "a copy goes on by itself");
+}
+
 void TestEarlyEndAndNoBudget() {
   SamplingConfig config;
   config.reasoning_budget = Budget(4);
   SamplerState sampler(config);
   sampler.Accept(std::vector<TokenId>{1, 3, 1, 1, 1, 1});
-  Expect(!sampler.ForcedToken(),
+  Expect(!sampler.ForcedToken() && sampler.CanUseUnmodifiedArgmax(),
          "a reasoning end within the budget closes the phase for good");
   SamplerState unlimited(SamplingConfig{});
   unlimited.Accept(std::vector<TokenId>(100, 1));
@@ -331,6 +683,53 @@ void TestLoopGuardForcesEndThenAnswers() {
          "the answer tokens are not scanned, even when they repeat");
 }
 
+// A drafted step hands over several tokens at once. The guard can fire on any
+// of them; those behind it were not forced and must not use up the end.
+void TestForcedEndSurvivesTheRestOfAStep() {
+  const auto block = TwentyBlock();
+  std::vector<TokenId> step;
+  for (int copy = 0; copy < 4; ++copy)
+    step.insert(step.end(), block.begin(), block.end());
+  for (const std::size_t extra : {0U, 1U, 5U, 19U}) {
+    SamplingConfig config;
+    config.reasoning_loop_guard = Guard(16, 512, 3, {4, 3});
+    SamplerState sampler(config);
+    sampler.Accept(std::span(step).first(60 + extra));
+    Expect(sampler.LoopGuardFired() && sampler.ForcedToken() == TokenId{4},
+           "tokens behind the firing do not count as the forced end");
+    sampler.Accept(4);
+    Expect(sampler.ForcedToken() == TokenId{3}, "the end emits in order");
+    sampler.Accept(3);
+    Expect(!sampler.ForcedToken(), "and then the answer is free");
+  }
+  // Those tokens may hold the first forced one: it does not count alone.
+  {
+    SamplingConfig config;
+    config.reasoning_loop_guard = Guard(16, 512, 3, {10, 3});
+    SamplerState sampler(config);
+    sampler.Accept(std::span(step).first(62));
+    Expect(sampler.ForcedToken() == TokenId{10},
+           "a sequence the model did not finish starts over");
+  }
+  // An end that starts the forced header (`<|eom|>` ... `to=user`), and the
+  // model goes on to a tool call instead: its own header stands.
+  {
+    SamplingConfig config;
+    config.reasoning_loop_guard = Guard(16, 512, 3, {3, 4, 5, 6});
+    SamplerState sampler(config);
+    sampler.Accept(std::span(step).first(60));
+    sampler.Accept(std::vector<TokenId>{3, 4, 5, 9});
+    Expect(!sampler.ForcedToken(), "a natural exit is not patched up");
+  }
+  // The model ended its reasoning itself within that step.
+  SamplingConfig config;
+  config.reasoning_loop_guard = Guard(16, 512, 3, {4, 3});
+  SamplerState sampler(config);
+  sampler.Accept(std::span(step).first(62));
+  sampler.Accept(3);
+  Expect(!sampler.ForcedToken(), "a natural end leaves nothing to force");
+}
+
 void TestLoopGuardEndsNaturally() {
   SamplingConfig config;
   config.reasoning_loop_guard = Guard(16, 512, 3);
@@ -398,6 +797,121 @@ void TestLoopGuardWithBudget() {
   }
 }
 
+// The answer watch is the guard's other reason to end a thought. Tokens 10 to
+// 15 spell statements, the others say nothing.
+std::shared_ptr<const ReasoningLoopGuard> AnswerGuard(
+    std::uint32_t times, std::uint32_t gap, std::uint32_t max_period = 0,
+    std::vector<TokenId> forced = {4, 3}) {
+  auto guard = std::make_shared<ReasoningLoopGuard>(*Guard(
+      max_period == 0 ? 0 : 1, max_period, max_period == 0 ? 0 : 3, forced));
+  guard->answer = {.times = times, .gap = gap};
+  auto texts = std::make_shared<superroc::sampling::TokenTexts>();
+  for (const std::string_view text :
+       {"", "", "", "", "", "", "", "", "", "", "The answer", " is", " B", ". ",
+        " C", "\xCF"})
+    texts->Add(text);
+  guard->texts = texts;
+  return guard;
+}
+
+void TestAnswerWatchEndsTheThought() {
+  const std::vector<TokenId> say = {10, 11, 12, 13};
+  SamplingConfig config;
+  config.reasoning_loop_guard = AnswerGuard(3, 5);
+  config.Validate();
+  Expect(config.can_use_unmodified_argmax(),
+         "the watch leaves a request on the fast argmax path");
+  SamplerState sampler(config);
+  Expect(sampler.FollowsReasoning(), "a step of several tokens is looked at");
+  sampler.Accept(say);
+  sampler.Accept(say);
+  sampler.Accept(std::span(say).first(3));
+  Expect(!sampler.ForcedToken(), "a statement is known behind its end");
+  auto copy = sampler;
+  sampler.Accept(13);
+  Expect(sampler.ForcedToken() == TokenId{4} && sampler.AnswerWatchFired() &&
+             !sampler.LoopGuardFired() &&
+             sampler.LoopGuardReasoningTokens() == 12,
+         "the third statement ends the thought, and the reason is told");
+  sampler.Accept(std::vector<TokenId>{4, 3});
+  for (int i = 0; i < 4; ++i)
+    sampler.Accept(say);
+  Expect(!sampler.ForcedToken() && !sampler.FollowsReasoning(),
+         "nobody reads the answer behind it");
+  copy.Accept(1);
+  Expect(!copy.ForcedToken(), "a copy goes on from where it was made");
+  copy.Accept(13);
+  Expect(copy.ForcedToken() == TokenId{4}, "and counts what it had read");
+
+  // Another answer in between, and a thought that the model ends itself.
+  sampler.ResetHistory({});
+  sampler.Accept(say);
+  sampler.Accept(say);
+  sampler.Accept(std::vector<TokenId>{10, 11, 14, 13});
+  sampler.Accept(say);
+  sampler.Accept(say);
+  Expect(!sampler.ForcedToken(), "another answer starts the count again");
+  sampler.Accept(3);
+  sampler.Accept(say);
+  Expect(!sampler.ForcedToken() && !sampler.AnswerWatchFired(),
+         "a thought that ended is not watched any more");
+}
+
+void TestAnswerWatchBesideTheOthers() {
+  const std::vector<TokenId> say = {10, 11, 12, 13};
+  // A character that is not complete is finished first.
+  auto guard = std::make_shared<ReasoningLoopGuard>(*AnswerGuard(2, 0));
+  auto partial = std::make_shared<std::vector<bool>>(20, false);
+  (*partial)[13] = true;
+  guard->partial_utf8 = partial;
+  SamplingConfig config;
+  config.reasoning_loop_guard = guard;
+  SamplerState cut(config);
+  cut.Accept(say);
+  cut.Accept(say);
+  Expect(!cut.ForcedToken() && !cut.AnswerWatchFired(),
+         "no end is forced into a character");
+  cut.Accept(15);
+  Expect(cut.ForcedToken() == TokenId{4} && cut.AnswerWatchFired(),
+         "it waits for the end of the character");
+
+  // Whichever reason comes first counts, and only that one is told.
+  config.reasoning_loop_guard = AnswerGuard(9, 0, 8);
+  SamplerState loop(config);
+  for (int i = 0; i < 3; ++i)
+    loop.Accept(say);
+  Expect(loop.LoopGuardFired() && !loop.AnswerWatchFired(),
+         "three copies are a loop before nine answers are said");
+  config.reasoning_loop_guard = AnswerGuard(2, 0);
+  config.reasoning_budget = Budget(100);
+  SamplerState both(config);
+  both.Accept(say);
+  both.Accept(say);
+  both.Accept(std::vector<TokenId>{4, 3});
+  for (int i = 0; i < 100; ++i)
+    both.Accept(1);
+  Expect(both.AnswerWatchFired() && !both.ReasoningBudgetFired() &&
+             !both.ForcedToken(),
+         "a budget that is left does not spend in the answer");
+  config.reasoning_budget = Budget(2);
+  SamplerState spent(config);
+  spent.Accept(std::vector<TokenId>{1, 1});
+  Expect(spent.ReasoningBudgetFired() && !spent.AnswerWatchFired(),
+         "a budget that is spent first is told as well");
+
+  config.reasoning_budget.reset();
+  auto broken = std::make_shared<ReasoningLoopGuard>(*AnswerGuard(2, 0));
+  broken->texts.reset();
+  config.reasoning_loop_guard = broken;
+  bool threw = false;
+  try {
+    config.Validate();
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  Expect(threw, "a watch without the texts of the tokens is refused");
+}
+
 void TestLoopGuardPeriodParsing() {
   const auto parsed =
       superroc::sampling::ParseReasoningLoopGuardPeriods("16:512:3");
@@ -455,6 +969,47 @@ void TestReasoningCloseMessageWithBudget() {
          "message then forced end, each exactly once");
   Expect(!sampler.ForcedToken() && sampler.Sample(Logits(6)) == 6,
          "the closed budget answers normally");
+}
+
+// Words that begin with a space are written without it where the thought
+// already ends in one: token 2 is such a token here.
+void TestReasoningCloseMessageBehindWhiteSpace() {
+  auto blank = std::make_shared<std::vector<bool>>(8, false);
+  (*blank)[2] = true;
+  const auto closing = [](SamplerState sampler) {
+    std::vector<TokenId> emitted;
+    while (sampler.ForcedToken()) {
+      emitted.push_back(sampler.Sample(Logits(1)));
+      sampler.Accept(emitted.back());
+    }
+    return emitted;
+  };
+  auto budget = std::make_shared<ReasoningBudget>(*Budget(2, {7, 3}));
+  budget->forced_spaced = {6, 3};
+  budget->ends_blank = blank;
+  SamplingConfig config;
+  config.reasoning_budget = budget;
+  for (const TokenId last : {TokenId{1}, TokenId{2}}) {
+    SamplerState sampler(config);
+    sampler.Accept(std::vector<TokenId>{1, last});
+    Expect(closing(sampler) == std::vector<TokenId>{last == 2 ? 6U : 7U, 3},
+           "a budget closes with the words that fit behind the thought");
+  }
+  auto guard =
+      std::make_shared<ReasoningLoopGuard>(*Guard(16, 512, 3, {7, 4, 3}));
+  guard->forced_spaced = {6, 4, 3};
+  guard->ends_blank = blank;
+  SamplingConfig looping;
+  looping.reasoning_loop_guard = guard;
+  for (const TokenId last : {TokenId{1}, TokenId{2}}) {
+    auto block = TwentyBlock();
+    block.back() = last;
+    SamplerState sampler(looping);
+    for (int copy = 0; copy < 3; ++copy)
+      sampler.Accept(block);
+    Expect(closing(sampler) == std::vector<TokenId>{last == 2 ? 6U : 7U, 4, 3},
+           "so does the loop guard");
+  }
 }
 
 void TestReasoningCloseMessageWithGuard() {
@@ -737,6 +1292,55 @@ void TestConstraintToleratesPaddedLogits() {
   Expect(sampled_narrow, "a sampled row narrower than the mask still throws");
 }
 
+// Exercise a nucleus that crosses both the shortlist and successive
+// partition boundaries, with ties spanning the cut and a masked tail.
+void TestWideNucleus() {
+  constexpr std::size_t n = 32768;
+  std::vector<float> logits(n + 1, 0.0F);
+  logits.back() = -std::numeric_limits<float>::infinity();
+  for (float p : {0.125F, 0.25F, 0.75F}) {
+    SamplingConfig cfg;
+    cfg.temperature = 1.0F;
+    cfg.top_p = p;
+    cfg.seed = 5;
+    const auto result = SamplerState(cfg).Distribution(logits);
+    const auto count = static_cast<std::size_t>(n * p);
+    Expect(result.entries().size() == count, "wrong nucleus size");
+    for (std::size_t i = 0; i < count; ++i)
+      Expect(result.entries()[i].token == i &&
+                 result.entries()[i].value == 1.0 / count,
+             "wide nucleus changed a tie or probability");
+  }
+}
+
+void TestSparsePenaltiesWithMaskedTokens() {
+  SamplingConfig config;
+  config.temperature = 0.75F;
+  config.frequency_penalty = 0.5F;
+  config.repeat_penalty = 2.0F;
+  const std::vector<TokenId> generated{0, 1, 3, 3, 4, 6};
+  const auto inf = std::numeric_limits<float>::infinity();
+  const std::vector<float> logits{-inf, 2, 1, -2, inf, 0, 4};
+  const std::vector<float> adjusted{-inf, 0.5F, 1, -5, inf, 0, 1.5F};
+  for (float min_p : {0.0F, 0.25F}) {
+    config.min_p = min_p;
+    SamplerState sampler(config);
+    sampler.Accept(generated);
+    const auto actual = sampler.Distribution(logits);
+    auto plain = config;
+    plain.repeat_penalty = 1.0F;
+    plain.frequency_penalty = 0.0F;
+    const auto expected = SamplerState(plain).Distribution(adjusted);
+    Expect(actual.entries().size() == expected.entries().size(),
+           "masked penalty changed candidate count");
+    for (std::size_t i = 0; i < actual.entries().size(); ++i) {
+      Expect(actual.entries()[i].token == expected.entries()[i].token &&
+                 actual.entries()[i].value == expected.entries()[i].value,
+             "sparse penalty changed order or probability");
+    }
+  }
+}
+
 void TestMinPLargeVocabulary() {
   for (float p : {0.005F, 0.2F, 1.0F}) {
     SamplingConfig cfg;
@@ -745,7 +1349,9 @@ void TestMinPLargeVocabulary() {
     cfg.min_p = p;
     std::vector<float> small{-1.0F, 0.0F, 0.0F, -3.99F, -2.0F, -0.7F};
     auto padded = small;
-    padded.resize(262144, -1000.0F);
+    padded.resize(262147, -1000.0F);
+    padded[7] = std::numeric_limits<float>::infinity();
+    padded.back() = std::numeric_limits<float>::quiet_NaN();
     padded[2000] = std::numeric_limits<float>::quiet_NaN();
     padded[2100] = std::numeric_limits<float>::infinity();
     SamplerState a(cfg), b(cfg);
@@ -760,9 +1366,424 @@ void TestMinPLargeVocabulary() {
   }
 }
 
+// A row holding only the tokens at or above `floor` decides the same
+// distribution and draw as the complete row, or decides nothing.
+struct PartialRow {
+  std::vector<TokenId> ids;
+  std::vector<float> values;
+  PartialLogits row;
+  PartialRow(const std::vector<float>& logits, float floor) {
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      if (logits[i] >= floor) {
+        ids.push_back(static_cast<TokenId>(i));
+        values.push_back(logits[i]);
+      }
+    }
+    row = {ids, values, floor, logits.size()};
+  }
+};
+
+bool SameDistribution(const SamplingDistribution& a,
+                      const SamplingDistribution& b) {
+  if (a.entries().size() != b.entries().size())
+    return false;
+  for (std::size_t i = 0; i < a.entries().size(); ++i) {
+    if (a.entries()[i].token != b.entries()[i].token ||
+        a.entries()[i].value != b.entries()[i].value)
+      return false;
+  }
+  return true;
+}
+
+void TestPartialLogitsMatchTheCompleteRow() {
+  struct Case {
+    float temperature;
+    int top_k;
+    float top_p, min_p, presence;
+    std::size_t min_keep;
+  };
+  const Case cases[] = {
+      {0.0F, 0, 1.0F, 0.0F, 0.0F, 0},   {0.0F, 20, 0.8F, 0.0F, 1.5F, 0},
+      {1.0F, 20, 0.95F, 0.0F, 0.0F, 0}, {0.7F, 20, 0.8F, 0.0F, 1.5F, 0},
+      {0.7F, 40, 0.9F, 0.05F, 0.0F, 3}, {1.2F, 20, 0.95F, 0.0F, 0.0F, 0},
+      {0.8F, 0, 1.0F, 0.05F, 0.0F, 0},  {0.8F, 0, 1.0F, 0.02F, 0.5F, 0},
+      {0.6F, 1, 1.0F, 0.0F, 0.0F, 0},   {0.9F, 50, 1.0F, 0.1F, 0.0F, 0},
+  };
+  std::uint64_t random = 7;
+  for (const auto& c : cases) {
+    SamplingConfig config;
+    config.seed = 11;
+    config.temperature = c.temperature;
+    config.top_k = c.top_k;
+    config.top_p = c.top_p;
+    config.min_p = c.min_p;
+    config.presence_penalty = c.presence;
+    config.min_keep = c.min_keep;
+    int decided = 0;
+    constexpr int kRows = 60;
+    for (int trial = 0; trial < kRows; ++trial) {
+      std::vector<float> logits(4096);
+      for (auto& value : logits) {
+        const double u = superroc::sampling::Uniform(&random);
+        value = static_cast<float>(-3.0 * std::log(u + 1e-9) - 20.0);
+      }
+      // Ties, and from a flat to a peaked top.
+      logits[100] = logits[3000] = logits[40];
+      const auto top =
+          static_cast<std::size_t>(superroc::sampling::Uniform(&random) * 4096);
+      logits[top] += static_cast<float>(trial % 12);
+      float best = logits[0];
+      for (const float value : logits)
+        best = std::max(best, value);
+      SamplerState sampler(config);
+      sampler.Accept(std::vector<TokenId>{static_cast<TokenId>(top), 40, 7});
+      const auto expected = sampler.Distribution(logits);
+      const auto slack = sampler.PartialLogitSlack();
+      Expect(slack.has_value(), "partial rows serve these settings");
+      for (const float below : {0.0F, 0.5F, 1.0F, 2.0F, 4.0F, *slack}) {
+        const PartialRow part(logits, best - below);
+        const auto actual = sampler.Distribution(part.row);
+        Expect(!actual || SameDistribution(*actual, expected),
+               "a partial row changed the distribution");
+        auto a = sampler, b = sampler;
+        const auto drawn = a.Sample(part.row);
+        Expect(drawn.has_value() == actual.has_value(),
+               "draw and distribution disagree");
+        if (drawn) {
+          Expect(*drawn == b.Sample(logits) && a.rng_state() == b.rng_state(),
+                 "a partial row changed the draw");
+        } else {
+          Expect(a.rng_state() == sampler.rng_state(),
+                 "an undecided row consumed randomness");
+        }
+        if (below == *slack && actual)
+          ++decided;
+      }
+    }
+    Expect(decided >= kRows * 3 / 4, "partial rows rarely decide");
+  }
+}
+
+void TestPartialLogitsRefuseWhatTheyCannotDecide() {
+  // Three of four candidates known: the fourth lies anywhere below 1, so the
+  // nucleus ends after one or two tokens depending on it.
+  SamplingConfig config;
+  config.seed = 3;
+  config.temperature = 1.0F;
+  config.top_k = 4;
+  std::vector<float> logits{5.0F, 4.0F, 2.0F, 0.999F, -9.0F, -9.0F};
+  const auto nucleus = [&](float fourth, float top_p) {
+    auto row = logits;
+    row[3] = fourth;
+    config.top_p = top_p;
+    return SamplerState(config).Distribution(row).entries().size();
+  };
+  // The share of the best token with the fourth at -inf and at the floor.
+  const double one = 1.0 + std::exp(-1.0) + std::exp(-3.0);
+  const float between =
+      static_cast<float>(0.5 / one + 0.5 / (one + std::exp(-4.0)));
+  Expect(nucleus(-9.0F, between) == 1 && nucleus(0.999F, between) == 2,
+         "the hidden token decides this nucleus");
+  config.top_p = between;
+  const PartialRow part(logits, 1.0F);
+  Expect(!SamplerState(config).Distribution(part.row),
+         "an open nucleus was reported as decided");
+  config.top_p = 0.5F;
+  Expect(SamplerState(config).Distribution(part.row).has_value(),
+         "a closed nucleus was refused");
+  // Without a nucleus the hidden fourth candidate belongs to the support.
+  config.top_p = 1.0F;
+  Expect(!SamplerState(config).Distribution(part.row), "a missing candidate");
+  Expect(!SamplerState(config).PartialLogitSlack(), "top-k alone has no floor");
+  // A penalty takes the only known token below the floor.
+  config = {};
+  config.presence_penalty = 3.0F;
+  SamplerState greedy(config);
+  greedy.Accept(TokenId{0});
+  greedy.Accept(TokenId{1});
+  Expect(!greedy.Sample(PartialRow(logits, 3.0F).row), "a penalized argmax");
+  Expect(greedy.Sample(PartialRow(logits, 1.0F).row) == TokenId{0},
+         "a decided penalized argmax");
+  // Penalties that can raise a logit, and settings that read every token.
+  config.presence_penalty = -1.0F;
+  Expect(!SamplerState(config).PartialLogitSlack() &&
+             !SamplerState(config).Distribution(PartialRow(logits, 1.0F).row),
+         "a raising penalty");
+  config = {};
+  config.temperature = 1.0F;
+  Expect(!SamplerState(config).PartialLogitSlack(), "the plain softmax");
+  config.top_p = 0.9F;
+  Expect(!SamplerState(config).PartialLogitSlack(), "a full nucleus");
+  config = {};
+  config.logprobs = true;
+  Expect(!SamplerState(config).PartialLogitSlack(), "logprobs");
+}
+
+// In the text of an argument a grammar refuses few tokens. The upper part of a
+// row then decides as the complete row does, also when a refused token leads.
+void TestPartialLogitsUnderAGrammar() {
+  constexpr std::size_t kVocab = 640;
+  const std::vector<std::string> pieces{"{", "\"a\"", ":", "\"", "\n", "\t"};
+  auto binding = std::make_shared<TokenConstraint>();
+  binding->grammar = JsonConstraint::Object();
+  binding->vocabulary =
+      std::make_shared<ConstraintVocabulary>(kVocab, [&](std::uint32_t i) {
+        return ConstraintVocabulary::Piece{
+            i < pieces.size() ? pieces[i]
+                              : std::string(1 + i % 3, 'a' + i % 26),
+            i == 6};
+      });
+  struct Kind {
+    float temperature, top_p, presence;
+    std::int32_t top_k;
+  };
+  for (const Kind kind :
+       {Kind{0.0F, 1.0F, 0.0F, 0}, Kind{0.0F, 1.0F, 1.5F, 0},
+        Kind{0.7F, 0.8F, 0.0F, 20}, Kind{0.7F, 0.8F, 1.5F, 20},
+        Kind{1.0F, 0.95F, 0.0F, 20}}) {
+    SamplingConfig config;
+    config.seed = 11;
+    config.temperature = kind.temperature;
+    config.top_p = kind.top_p;
+    config.presence_penalty = kind.presence;
+    config.top_k = kind.top_k;
+    config.constraint = binding;
+    SamplerState complete(config);
+    for (const TokenId token : {0, 1, 2, 3})
+      complete.Accept(token);  // {"a":" and on into the string
+    auto split = complete;
+    std::uint64_t random = 7;
+    int decided = 0, refused_leads = 0;
+    constexpr int kSteps = 300;
+    for (int step = 0; step < kSteps; ++step) {
+      std::vector<float> logits(kVocab);
+      for (auto& value : logits)
+        value = static_cast<float>(
+            -2.5 * std::log(superroc::sampling::Uniform(&random) + 1e-9));
+      // The string may not end here, and these two may not stand in one.
+      logits[3] = -50.0F;
+      const float allowed = *std::ranges::max_element(logits);
+      for (const std::size_t refused : {4, 5, 6})
+        logits[refused] =
+            superroc::sampling::Uniform(&random) < 0.1 ? allowed + 1.0F : 0.0F;
+      const float best = *std::ranges::max_element(logits);
+      refused_leads += best > allowed;
+      const auto slack = split.PartialLogitSlack();
+      Expect(slack.has_value(), "a row in the text of an argument");
+      const PartialRow part(logits, best - *slack);
+      // A proposal is judged by the whole distribution.
+      const auto expected_odds = complete.Distribution(logits);
+      if (const auto odds = split.Distribution(part.row))
+        for (std::size_t i = 0; i < kVocab; ++i)
+          Expect(odds->probability(static_cast<TokenId>(i)) ==
+                     expected_odds.probability(static_cast<TokenId>(i)),
+                 "the odds of the complete row");
+      auto token = split.Sample(part.row);
+      decided += token.has_value();
+      if (!token)
+        token = split.Sample(logits);
+      const auto expected = complete.Sample(logits);
+      Expect(*token == expected && (*token < 3 || *token > 6) &&
+                 split.rng_state() == complete.rng_state(),
+             "the token of the complete row");
+      split.Accept(*token);
+      complete.Accept(expected);
+    }
+    Expect(refused_leads > 20 && refused_leads < kSteps / 2,
+           "a refused token leads some rows");
+    // Greedy asks about its best token only and leaves these to the complete
+    // row; a draw finds the allowed tokens below.
+    Expect(decided >= (kind.temperature == 0.0F ? kSteps - refused_leads - 5
+                                                : kSteps * 9 / 10),
+           "nearly every row is decided");
+  }
+}
+
+// Every kind of request ends on one of two routes: no slack, and the complete
+// row serves the step, or a slack, and each row is decided from its upper part
+// or left to the complete row. Tokens, logprobs and random state stay those of
+// the complete rows over a whole reply.
+void TestEveryRequestKindHasOneRoute() {
+  constexpr std::size_t kVocab = 512;
+  const std::vector<TokenId> close{3};
+  const auto budget = [&](std::size_t tokens) {
+    auto b = std::make_shared<ReasoningBudget>();
+    b->tokens = tokens;
+    b->forced = {8, 3};
+    b->ends = close;
+    return b;
+  };
+  auto ban = std::make_shared<ReasoningWordBan>();
+  ban->banned.resize(kVocab);
+  for (std::size_t i = 0; i < kVocab; i += 3)
+    ban->banned[i] = true;
+  ban->ends = close;
+  // Token i is a letter; 0 to 5 build an object. After "{" the grammar
+  // restricts every row.
+  const auto grammar = [&](bool reasoning) {
+    const std::vector<std::string> json{"{",        "\"a\"", ":",
+                                        "</think>", "1",     "}"};
+    auto binding = std::make_shared<TokenConstraint>();
+    binding->grammar =
+        reasoning ? JsonConstraint::WithReasoning(JsonConstraint::Object())
+                  : JsonConstraint::Object();
+    binding->vocabulary =
+        std::make_shared<ConstraintVocabulary>(kVocab, [&](std::uint32_t i) {
+          return ConstraintVocabulary::Piece{
+              i < json.size() ? json[i] : std::string(1, 'a' + i % 26), i == 6};
+        });
+    return binding;
+  };
+  enum class Route { kComplete, kPartial, kEither };
+  struct Kind {
+    std::string_view name;
+    Route route;
+    std::function<void(SamplingConfig&)> set;
+  };
+  const auto preset = [](SamplingConfig& c) {
+    c.temperature = 0.7F;
+    c.top_k = 20;
+    c.top_p = 0.8F;
+  };
+  const Kind kinds[] = {
+      {"greedy", Route::kPartial, [](auto&) {}},
+      {"preset", Route::kPartial, preset},
+      {"greedy logprobs", Route::kComplete, [](auto& c) { c.logprobs = true; }},
+      {"top_logprobs", Route::kComplete,
+       [&](auto& c) {
+         preset(c);
+         c.logprobs = true;
+         c.logprobs_top_n = 5;
+       }},
+      {"top_k 0", Route::kComplete,
+       [&](auto& c) {
+         preset(c);
+         c.top_k = 0;
+       }},
+      {"top_k 0, min_p", Route::kPartial,
+       [](auto& c) {
+         c.temperature = 0.8F;
+         c.min_p = 0.05F;
+       }},
+      {"plain softmax", Route::kComplete,
+       [](auto& c) { c.temperature = 1.0F; }},
+      {"top_k alone", Route::kComplete,
+       [](auto& c) {
+         c.temperature = 0.7F;
+         c.top_k = 20;
+       }},
+      {"temperature 1", Route::kPartial,
+       [&](auto& c) {
+         preset(c);
+         c.temperature = 1.0F;
+         c.top_p = 0.95F;
+         c.presence_penalty = 2.0F;
+       }},
+      {"temperature 1.5", Route::kComplete,
+       [&](auto& c) {
+         preset(c);
+         c.temperature = 1.5F;
+         c.top_p = 0.95F;
+       }},
+      {"presence penalty", Route::kPartial,
+       [&](auto& c) {
+         preset(c);
+         c.presence_penalty = 1.5F;
+       }},
+      {"negative presence penalty", Route::kComplete,
+       [](auto& c) { c.presence_penalty = -0.5F; }},
+      {"repeat penalty", Route::kComplete,
+       [](auto& c) { c.repeat_penalty = 1.1F; }},
+      {"frequency penalty", Route::kComplete,
+       [&](auto& c) {
+         preset(c);
+         c.frequency_penalty = 0.5F;
+       }},
+      {"schema", Route::kEither,
+       [&](auto& c) { c.constraint = grammar(false); }},
+      // The mask starts to restrict once the reasoning is closed.
+      {"schema after thinking", Route::kEither,
+       [&](auto& c) {
+         preset(c);
+         c.constraint = grammar(true);
+         c.reasoning_budget = budget(9);
+       }},
+      {"thinking budget", Route::kEither,
+       [&](auto& c) { c.reasoning_budget = budget(12); }},
+      {"thinking budget, sampled", Route::kEither,
+       [&](auto& c) {
+         preset(c);
+         c.reasoning_budget = budget(12);
+       }},
+      {"loop guard", Route::kPartial,
+       [&](auto& c) { c.reasoning_loop_guard = Guard(16, 512, 3); }},
+      {"banned words", Route::kPartial,
+       [&](auto& c) { c.reasoning_word_ban = ban; }},
+      {"banned words, sampled", Route::kPartial,
+       [&](auto& c) {
+         preset(c);
+         c.reasoning_word_ban = ban;
+       }},
+  };
+  for (const auto& kind : kinds) {
+    SamplingConfig config;
+    config.seed = 5;
+    kind.set(config);
+    SamplerState complete(config), split(config);
+    std::uint64_t random = 99;
+    int partial = 0, undecided = 0;
+    for (int step = 0; step < 60; ++step) {
+      std::vector<float> logits(kVocab);
+      for (auto& value : logits)
+        value = static_cast<float>(
+            -2.5 * std::log(superroc::sampling::Uniform(&random) + 1e-9));
+      const auto slack = split.PartialLogitSlack();
+      std::optional<TokenId> token;
+      if (slack) {
+        ++partial;
+        const PartialRow part(logits,
+                              *std::ranges::max_element(logits) - *slack);
+        token = split.Sample(part.row);
+        undecided += !token;
+      }
+      if (!token)
+        token = split.Sample(logits);
+      const auto expected = complete.Sample(logits);
+      if (config.logprobs) {
+        const auto a = split.CaptureLogprobs(logits, *token, 5);
+        const auto b = complete.CaptureLogprobs(logits, expected, 5);
+        Expect(a.logprob == b.logprob && a.top.size() == b.top.size(),
+               kind.name);
+      }
+      Expect(*token == expected && split.rng_state() == complete.rng_state() &&
+                 split.ForcedToken() == complete.ForcedToken(),
+             kind.name);
+      split.Accept(*token);
+      complete.Accept(expected);
+      if (*token == 6)
+        break;  // the end of the schema's reply
+    }
+    Expect(kind.route == Route::kEither ||
+               (partial != 0) == (kind.route == Route::kPartial),
+           kind.name);
+    // This schema leaves one or two tokens at a time, anywhere in the row.
+    Expect(config.constraint || undecided <= partial / 3 + 1, kind.name);
+  }
+}
+
 int main() {
+  TestEveryRequestKindHasOneRoute();
+  TestPartialLogitsMatchTheCompleteRow();
+  TestPartialLogitsRefuseWhatTheyCannotDecide();
+  TestPartialLogitsUnderAGrammar();
+  TestWideNucleus();
+  TestSparsePenaltiesWithMaskedTokens();
   TestMinPLargeVocabulary();
   TestReasoningBudgetForcesTheEnd();
+  TestReasoningBudgetWaitsForTheModel();
+  TestReasoningBudgetLeadingThoughtOnly();
+  TestReasoningBudgetOpenerOfSeveralTokens();
+  TestReasoningGuardAndBanWaitForTheModel();
   TestEarlyEndAndNoBudget();
   TestReasoningBudgetMatchesLlamaCpp();
   TestReasoningBudgetKeepsLiteralAnswer();
@@ -773,12 +1794,16 @@ int main() {
   TestLoopGuardIgnoresCorruptedCopy();
   TestLoopGuardHonoursMinPeriod();
   TestLoopGuardForcesEndThenAnswers();
+  TestForcedEndSurvivesTheRestOfAStep();
   TestLoopGuardEndsNaturally();
   TestLoopGuardUnsetIsUnchanged();
   TestLoopGuardWithBudget();
   TestLoopGuardPeriodParsing();
+  TestAnswerWatchEndsTheThought();
+  TestAnswerWatchBesideTheOthers();
   TestReasoningCloseMessageWithBudget();
   TestReasoningCloseMessageWithGuard();
+  TestReasoningCloseMessageBehindWhiteSpace();
   TestReasoningWordBanGreedy();
   TestReasoningWordBanSampled();
   TestReasoningWordBanEndsAfterReasoning();

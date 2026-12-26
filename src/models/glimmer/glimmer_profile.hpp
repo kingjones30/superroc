@@ -32,7 +32,7 @@ struct GlimmerProfile {
   bool split_k{true};
   /// Rows from which the F16 route takes over
   /// (SUPERROC_GLIMMER_F16_MIN_ROWS).
-  std::size_t f16_min_rows{16};
+  std::size_t f16_min_rows{2};
   /// fp16 K/V mirror for decode and verify attention (SUPERROC_GLIMMER_KV16).
   bool kv16{true};
   /// Register-weight prompt path on the F16 route

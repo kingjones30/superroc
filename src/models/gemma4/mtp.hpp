@@ -36,6 +36,12 @@ namespace superroc::models::gemma4 {
 [[nodiscard]] std::uint32_t DrafterSlidingLo(std::uint32_t pos,
                                              std::uint32_t window);
 
+/// The vocabulary rows worth scoring in a draft step, sorted: 32,768 of
+/// Gemma 4's 262,144, the ones that cover 99.8 % of prose, code and other
+/// languages (hip/gemma4_head_rows.inc). The head is most of what a draft
+/// step reads. Empty for any other vocabulary size.
+[[nodiscard]] std::vector<std::int32_t> DraftHeadRows(std::uint32_t vocab_size);
+
 /// `gemma4-assistant.*` metadata. Fails closed like Config::FromGguf.
 struct MtpConfig {
   std::uint32_t block_count{0};               ///< 4

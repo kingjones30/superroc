@@ -17,6 +17,7 @@
 #include "src/cli/serve/environment.hpp"
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
+#include "src/core/json.hpp"
 
 namespace superroc::server {
 
@@ -98,12 +99,12 @@ struct HttpResponse {
 using Handler =
     std::function<HttpResponse(const HttpRequest&, TextGenerationBackend&)>;
 
-/// Bounds for the opt-in POST /v1/subagents endpoint. Disabled by
-/// default: the route is not registered and answers like any unknown
-/// path until an operator enables it (serve llm --enable-subagents).
+/// Bounds for POST /v1/subagents and POST /v1/orchestrations. Enabled by
+/// default: both routes exist. --no-orchestrator removes both routes.
+/// --enable-subagents is accepted for compatibility and changes nothing.
 /// Every limit must be positive when enabled.
 struct SubagentOptions {
-  bool enabled{false};
+  bool enabled{true};
   /// Maximum tasks accepted in one request.
   std::size_t max_tasks{16};
   /// Maximum tasks generating at once. The scheduler still applies its
@@ -120,7 +121,31 @@ struct SubagentOptions {
   std::size_t max_task_prompt_bytes{65536};
   /// Maximum messages in the shared context.
   std::size_t max_shared_messages{256};
+  /// Request timeout. The HTTP layer turns it into the executor deadline.
+  std::chrono::milliseconds timeout{std::chrono::seconds(600)};
+  /// Highest best_of a task may ask for (1..4).
+  std::size_t max_best_of{4};
 };
+
+/// Handles POST /v1/orchestrations: a DAG of dependent text tasks over one
+/// shared context, with optional SSE streaming. Declared here so the route
+/// table sees it without touching the subagent header. With `literal_text` the
+/// tasks carry text nobody wrote as a plan: `{{ID}}` in it is text like any
+/// other, not a reference to check.
+HttpResponse HandleOrchestrations(const HttpRequest& request,
+                                  TextGenerationBackend& backend,
+                                  const SubagentOptions& options,
+                                  bool literal_text = false);
+
+/// Team model routing for the compatibility APIs. Strips a trailing
+/// ":team" model suffix in place: kPlain leaves the body alone, kTeam
+/// rewrote it to the base model, kUnknown means 404 model_not_found
+/// (disabled orchestrator, or a base model this process does not serve).
+enum class TeamModelRoute : std::uint8_t { kPlain, kTeam, kUnknown };
+TeamModelRoute RouteTeamModel(json::Value* body,
+                              TextGenerationBackend& backend);
+/// The `NAME:team` entry `GET /v1/models` lists next to the base model.
+json::Value TeamModelEntry(TextGenerationBackend& backend);
 
 struct HttpServerOptions {
   std::size_t max_request_body_bytes{static_cast<std::size_t>(8) * 1024 * 1024};

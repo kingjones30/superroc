@@ -45,6 +45,9 @@ enum class ContinuationDiskEventReason : std::uint8_t {
   /// identity names a different version + source revision than the binary
   /// that read it. Retained for LRU eviction, never restored.
   kOtherBuild,
+  /// The caller holds a shorter prefix, and the read of this one would cost
+  /// more time than its tokens save. A read given up halfway names its time.
+  kSlower,
 };
 
 /// Sanitized disk-cache event. Prompt contents, token values, paths, model
@@ -97,6 +100,20 @@ public:
     std::size_t token_count{0};
     std::size_t file_bytes{0};
     std::size_t payload_bytes{0};
+    /// The model refused a verified copy halfway: the state is invalid. After
+    /// any other miss the state is as it was.
+    bool state_lost{false};
+    /// The read was given up because it would have ended too late.
+    bool given_up{false};
+  };
+
+  /// A prefix the state holds already. Only a longer stored one replaces it,
+  /// and only within the seconds `seconds` allows for a copy of that many
+  /// tokens and file bytes; zero refuses it unread.
+  struct HeldPrefix {
+    std::size_t token_count{0};
+    std::function<double(std::size_t token_count, std::size_t file_bytes)>
+        seconds;
   };
 
   explicit ContinuationDiskStore(ContinuationDiskStoreOptions options,
@@ -174,12 +191,15 @@ public:
   /// Restores the longest exact saved prefix of prompt into state. When a
   /// stable boundary is supplied, a later checkpoint requires an earlier
   /// saved prefix too, so legacy full-prompt files cannot bypass migration.
+  /// With `held`, a miss leaves the prefix in state usable unless the result
+  /// says that the state is lost.
   [[nodiscard]] RestoreResult RestoreLongestPrefix(
       const TextModelRunner& runner, TextRunnerState& state,
       std::span<const TextRunnerToken> prompt,
       std::span<const std::uint8_t> input_identity = {},
       std::size_t stable_prefix_tokens = 0,
-      std::span<const ContinuationInputPrefix> input_prefixes = {});
+      std::span<const ContinuationInputPrefix> input_prefixes = {},
+      const HeldPrefix* held = nullptr);
 
   /// Prefix lengths that prompt shares with stored entries but that no entry
   /// holds exactly.

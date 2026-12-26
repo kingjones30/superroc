@@ -205,6 +205,76 @@ std::vector<float> Recurrent(const QwenGpuArena& arena) {
   return values;
 }
 
+void TestGlimmerSegments() {
+  auto c = superroc::models::qwen::make_small_qwen_config();
+  c.full_attention_interval = 1;
+  c.attention_only = true;
+  c.use_rope = {1, 0, 1, 0};
+  c.swa_window = 8;
+  const auto policy = PolicyFor(QwenKvCacheStorage::kFp32);
+  QwenGpuArena live(c, kContext, policy);
+  QwenGpuArena flat(c, kContext, policy);
+  QwenGpuArena restored(c, kContext, policy);
+  live.SetIncrementalSnapshots(true);
+  flat.SetIncrementalSnapshots(false);
+  restored.SetIncrementalSnapshots(false);
+  const auto bytes = live.GetAttentionKvPlaneElements() * 2 * sizeof(float);
+  HostImage image{std::vector<std::uint8_t>(bytes), {}};
+  const auto load = [&](QwenGpuArena& a) {
+    HIP_CHECK(hipStreamSynchronize(a.stream));
+    Upload(image, {a.d_kv_cache, bytes, nullptr, 0});
+  };
+  const auto verify = [&](const QwenGpuSnapshot& snap,
+                          const std::vector<std::uint8_t>& expected) {
+    Expect(Serialize(snap) == expected, "Glimmer disk bytes");
+    restored.RestoreSnapshot(snap);
+    Expect(Serialize(*restored.SaveSnapshot(snap.ValidContext())) == expected,
+           "Glimmer segmented restore");
+    restored.RestoreCompactSnapshot(expected, snap.ValidContext());
+    Expect(Serialize(*restored.SaveSnapshot(snap.ValidContext())) == expected,
+           "Glimmer host restore");
+  };
+  std::unique_ptr<QwenGpuSnapshot> prev;
+  std::unique_ptr<QwenGpuSnapshot> fork;
+  std::vector<std::uint8_t> original;
+  unsigned salt = 0;
+  for (unsigned n : {5U, 17U, 31U, 31U, 23U, 50U}) {
+    const unsigned begin = prev ? std::min(n, prev->ValidContext()) : 0;
+    live.ClipSnapshotLineage(begin);
+    ++salt;
+    std::size_t off = 0;
+    for (unsigned layer = 0; layer < c.num_layers; ++layer) {
+      const auto rows = c.LayerKvRows(layer, kContext);
+      const auto pitch = c.head_dim * sizeof(float);
+      for (unsigned h = 0; h < c.num_key_value_heads; ++h) {
+        for (unsigned r = rows == kContext ? begin : 0; r < rows; ++r) {
+          for (unsigned half = 0; half < 2; ++half) {
+            const auto pos = half * bytes / 2 + off + r * pitch;
+            for (std::size_t i = 0; i < pitch; ++i)
+              image.rows[pos + i] =
+                  (salt + i + r + 7 * layer + h + 3 * half) % 57;
+          }
+        }
+        off += rows * pitch;
+      }
+    }
+    load(live);
+    load(flat);
+    auto next = live.SaveSnapshot(n);
+    auto expected = Serialize(*flat.SaveSnapshot(n));
+    verify(*next, expected);
+    if (n == 17) {
+      fork = std::move(next);
+      original = expected;
+      live.RestoreSnapshot(*fork);
+      prev = live.SaveSnapshot(n);
+    } else {
+      prev = std::move(next);
+    }
+  }
+  verify(*fork, original);
+}
+
 void TestStorage(QwenKvCacheStorage storage) {
   const auto config = superroc::models::qwen::make_small_qwen_config();
   const auto policy = PolicyFor(storage);
@@ -213,6 +283,8 @@ void TestStorage(QwenKvCacheStorage storage) {
   QwenGpuArena target(config, kContext, policy);
   live.SetIncrementalSnapshots(true);
   reference.SetIncrementalSnapshots(false);
+  // The checks write over the target's rows directly: it must copy them all.
+  target.SetRestoreSkip(false);
   HIP_CHECK(hipStreamSynchronize(live.stream));
   const auto planes = PlanesOf(live, storage);
   const auto main = MainLayout(live, storage);
@@ -395,6 +467,8 @@ void TestCompact() {
   QwenGpuArena expected(config, kContext, policy);
   live.SetIncrementalSnapshots(true);
   reference.SetIncrementalSnapshots(false);
+  // The checks write over the target's rows directly: it must copy them all.
+  target.SetRestoreSkip(false);
   HIP_CHECK(hipStreamSynchronize(live.stream));
   const auto planes = PlanesOf(live, storage);
   const auto main = MainLayout(live, storage);
@@ -456,6 +530,20 @@ void TestCompact() {
          "compact skipped restore differs from a copying one");
   Expect(Recurrent(live) == Recurrent(expected),
          "compact skipped restore recurrent state differs");
+  // A state a few rows past the snapshot, as after a saved prompt end, holds
+  // the snapshot's windows as well.
+  SetRecurrent(live, 5.5F);
+  stamp(41, 46, 140);
+  const auto tail = live.SaveSnapshot(46);
+  Expect(tail->KvSharedRows() == 41, "compact tail chains on the snapshot");
+  Expect(live.HoldsSnapshotRows(*third), "the tail's state holds the snapshot");
+  live.RestoreSnapshot(*third);
+  Expect(SameReadRows(Download(planes).rows,
+                      Download(PlanesOf(expected, storage)).rows, config, main,
+                      41),
+         "a restore from a few rows further differs from a copying one");
+  Expect(Recurrent(live) == Recurrent(expected),
+         "a restore from a few rows further: recurrent state differs");
 
   // A copying restore of a later snapshot clears the window rows below its
   // own windows. A held restore of an earlier snapshot on that state must
@@ -613,6 +701,7 @@ int main(int argc, char** argv) {
     else
       TestCompact();
   } else {
+    TestGlimmerSegments();
     for (const auto storage :
          {QwenKvCacheStorage::kFp32, QwenKvCacheStorage::kFp16,
           QwenKvCacheStorage::kInt8})

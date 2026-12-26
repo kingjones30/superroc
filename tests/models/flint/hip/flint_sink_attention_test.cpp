@@ -12,6 +12,9 @@
 
 #include "src/models/glimmer/hip/glimmer_decode.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -92,7 +95,7 @@ void CpuAttend(const float* q, const float* k, const float* v,
 float MaxAbs(const float* got, const float* ref, std::size_t n) {
   float gap = 0.0F;
   for (std::size_t i = 0; i < n; ++i) {
-    gap = std::max(gap, std::fabs(got[i] - ref[i]));
+    gap = std::max(gap, OrInf(std::fabs(got[i] - ref[i])));
   }
   return gap;
 }

@@ -229,6 +229,10 @@ struct QwenLayerWeights {
   QwenTensorRef attn_v_inp_norm;
   /// The MoE's merged gate and up experts: [hidden, 2 * expert_ff, experts].
   QwenTensorRef ffn_gate_up_exps;
+  /// A stock file's per-expert output scales (F32 [experts]); empty when the
+  /// file carries none.
+  QwenTensorRef ffn_gate_up_exps_scale;
+  QwenTensorRef ffn_down_exps_scale;
   /// Re-entered core: the four cross-pass message queries and the down, gain
   /// and forget projections of each controller. Index order is q, k, v, ffn.
   QwenTensorRef loop_msg_query;                   // F32 [hidden, 4]
@@ -236,6 +240,18 @@ struct QwenLayerWeights {
   std::array<QwenTensorRef, 4> loop_ctrl_gain;    // [gate_rank, hidden]
   std::array<QwenTensorRef, 4> loop_ctrl_forget;  // [gate_rank, hidden]
 };
+
+/// The first layer that carries experts, or null: LFM2 MoE, Flint and MiniCPM5
+/// begin with dense layers.
+template<typename Layers>
+[[nodiscard]] auto FirstExpertLayer(const Layers& layers) noexcept
+    -> decltype(&*layers.begin()) {
+  for (const auto& layer : layers) {
+    if (layer.is_moe)
+      return &layer;
+  }
+  return nullptr;
+}
 
 /// Full model tensor references mapped directly from GGUF storage.
 struct QwenModelWeights {

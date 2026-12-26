@@ -29,6 +29,9 @@
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/reference.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace q = superroc::models::qwen38_flash_next;
 
@@ -63,7 +66,8 @@ Stats Compare(const float* a, const float* b, std::size_t n) {
     pb[i] = std::exp(static_cast<double>(b[i] - mb));
     sa += pa[i];
     sb += pb[i];
-    max_abs = std::max(max_abs, std::fabs(static_cast<double>(a[i] - b[i])));
+    max_abs =
+        std::max(max_abs, OrInf(std::fabs(static_cast<double>(a[i] - b[i]))));
   }
   double kl = 0.0;
   for (std::size_t i = 0; i < n; ++i) {

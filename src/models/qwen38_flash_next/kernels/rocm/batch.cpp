@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -7,6 +8,7 @@
 #include "qfn_mmq.h"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
+#include "src/models/qwen38_flash_next/batch_switches.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
@@ -17,6 +19,36 @@ namespace {
 
 constexpr std::uint32_t kBatchSessions = 8;
 constexpr std::uint32_t kDecodeRows = 8;
+constexpr std::uint32_t kOnceRows = kBatchSessions * kDecodeRows;
+constexpr std::uint32_t kOnceExpertRows = 32;
+/// Key-tile splits of a narrow attention row, as in Executor::Attention.
+constexpr std::uint32_t kBatchAttentionSplits = 8;
+
+/// SUPERROC_FN_BATCH_ATTENTION: the attention steps of all requests share one
+/// launch each instead of one per request. A row keeps its bits.
+bool BatchAttention(const Config& c) {
+  return BatchOn(BatchSwitch::kAttention, c.hidden_size);
+}
+
+/// The geometry BatchedAttention is written for.
+bool BatchAttentionGeometry(const Config& c) {
+  return c.compress_ratio == 4 && c.head_dim == 256 && c.num_kv_heads != 0 &&
+         c.num_heads % c.num_kv_heads == 0 &&
+         (c.num_heads / c.num_kv_heads) % 4 == 0 && c.indexer_heads == 4 &&
+         c.indexer_head_dim == 128;
+}
+
+/// SUPERROC_FN_BATCH_ONCE: a pass of nine to 64 rows takes one launch per
+/// weight matrix instead of one per eight rows, so each weight is read once
+/// for all requests. A row keeps the bits of the eight-row launches.
+bool BatchOnce(const Config& c) {
+  return BatchOn(BatchSwitch::kOnce, c.hidden_size);
+}
+
+bool IsFp4(const DeviceTensor& w) {
+  return w.type == core::GgmlType::kQ4_0_ROCMFP4 ||
+         w.type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+}
 
 bool Fail(std::string* error, const std::string& message) {
   if (error != nullptr) {
@@ -126,6 +158,7 @@ void Executor::UseScratch(const Scratch& scratch) const {
   xn_half_ = false;
   moe_pending_ = false;
   moe_fuse_pending_ = false;
+  moe8_fuse_pending_ = false;
 }
 
 bool Executor::AllocateBatch(std::string* error) const {
@@ -136,6 +169,194 @@ bool Executor::AllocateBatch(std::string* error) const {
                        std::min(kDecodeRows, options_.max_logit_rows) *
                        config().vocab_size * sizeof(float)),
                error);
+}
+
+std::size_t Executor::BatchAttentionBytes() const {
+  const auto& c = config();
+  if (batch_attention_counts_ != nullptr || !BatchAttention(c) ||
+      !BatchAttentionGeometry(c))
+    return 0;
+  const std::size_t rows = std::min(kOnceRows, options_.max_batch);
+  return std::size_t{c.num_layers + 1} * kBatchSessions *
+             sizeof(*batch_attention_) +
+         rows *
+             (std::size_t{c.num_heads} * kBatchAttentionSplits *
+                  (c.head_dim + 2) * sizeof(float) +
+              (c.indexer_top_k / c.compress_ratio + 1) * sizeof(std::uint32_t));
+}
+
+bool Executor::AllocateBatchAttention() const {
+  if (batch_attention_counts_ != nullptr)
+    return true;
+  const auto& c = config();
+  const std::size_t items = std::size_t{c.num_layers + 1} * kBatchSessions *
+                            sizeof(*batch_attention_);
+  const std::size_t rows = std::min(kOnceRows, options_.max_batch);
+  const std::size_t budget = c.indexer_top_k / c.compress_ratio;
+  // `counts` goes last: it marks the set complete.
+  const bool complete =
+      (batch_attention_host_ != nullptr ||
+       host_allocations_.Allocate(&batch_attention_host_, items) ==
+           hipSuccess) &&
+      (batch_attention_ != nullptr ||
+       hip::AllocateDevice(&batch_attention_, items) == hipSuccess) &&
+      (batch_attention_partials_ != nullptr ||
+       hip::AllocateDevice(&batch_attention_partials_,
+                           rows * c.num_heads * kBatchAttentionSplits *
+                               (c.head_dim + 2) * sizeof(float)) ==
+           hipSuccess) &&
+      (batch_attention_lists_ != nullptr ||
+       hip::AllocateDevice(&batch_attention_lists_,
+                           rows * budget * sizeof(std::uint32_t)) ==
+           hipSuccess) &&
+      hip::AllocateDevice(&batch_attention_counts_,
+                          rows * sizeof(std::uint32_t)) == hipSuccess;
+  // The caller goes on without the shared launch. The error would stay set and
+  // fail the next checked launch.
+  if (!complete)
+    (void)hipGetLastError();
+  return complete;
+}
+
+bool Executor::PlanBatchAttention(
+    std::uint32_t slot, std::span<const BatchAttentionRequest> requests,
+    BatchAttentionShape* shape) const {
+  const auto& c = config();
+  *shape = {};
+  if (requests.size() < 2 || requests.size() > kBatchSessions)
+    return false;
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    const auto& r = requests[i];
+    // Requests past the depth gate select through the bounded prefilter.
+    if (r.state == nullptr || r.state->k_cache == nullptr ||
+        r.state->v_cache == nullptr || r.state->index_k == nullptr ||
+        r.state->block_k == nullptr || r.state->block_k8 != nullptr ||
+        r.first != shape->rows)
+      return false;
+    batch_attention_host_[slot * kBatchSessions + i] = {
+        r.state->k_cache,
+        r.state->v_cache,
+        r.state->index_k,
+        r.state->block_k,
+        r.state->rope,
+        r.first,
+        r.rows,
+        r.position,
+        r.position - r.first,
+        std::bit_ceil(
+            std::min(r.max_context, c.indexer_top_k + options_.max_batch)),
+        shape->pool_blocks,
+        r.pool,
+        r.blocks - shape->pool_blocks,
+        r.sparse ? 1U : 0U};
+    shape->rows += r.rows;
+    shape->pool_blocks += r.pool;
+    if (r.sparse)
+      shape->live_blocks = std::max(shape->live_blocks,
+                                    (r.position + r.rows) / c.compress_ratio);
+  }
+  const auto stride = (shape->live_blocks + 31) / 32 * 32;
+  return shape->rows <= std::min(kOnceRows, options_.max_batch) &&
+         stride <= mask_words_ * 32 &&
+         std::size_t{stride} * shape->rows <= select_score_floats_;
+}
+
+bool Executor::UploadBatchAttention(std::uint32_t first, std::uint32_t count,
+                                    std::string* error) const {
+  const auto at = std::size_t{first} * kBatchSessions;
+  return Check(hipMemcpyAsync(batch_attention_ + at, batch_attention_host_ + at,
+                              std::size_t{count} * kBatchSessions *
+                                  sizeof(*batch_attention_),
+                              hipMemcpyHostToDevice, stream_),
+               error);
+}
+
+bool Executor::RunBatchAttention(const DeviceLayer& l, std::uint32_t slot,
+                                 const BatchAttentionShape& shape,
+                                 std::uint32_t count, std::uint32_t active,
+                                 std::string* error) const {
+  const auto& c = config();
+  const auto rows = shape.rows;
+  const bool sparse = shape.live_blocks != 0;
+  // The indexer keys and queries read the mixed rows of every request.
+  bool shared = false;
+  if (sparse && BatchOnce(config()) && rows > kDecodeRows &&
+      IsFp4(l.indexer_k) && IsFp4(l.indexer_q) &&
+      l.indexer_k.cols == c.hidden_size && l.indexer_q.cols == c.hidden_size) {
+    const std::int8_t* xq = nullptr;
+    const float* xd = nullptr;
+    if (!QuantizeOnce(s_.mixed, rows, c.hidden_size, &xq, &xd, error))
+      return false;
+    for (const auto& [w, out] :
+         {std::pair{&l.indexer_k, s_.ik}, std::pair{&l.indexer_q, s_.iq}})
+      if (superroc_fp4_gemv_q8_tiles(static_cast<int>(w->type), w->data, xq, xd,
+                                     out, w->cols, w->rows, rows, stream_) != 0)
+        return Fail(error, "read-once indexer projection failed");
+    shared = true;
+  }
+  if (!shared &&
+      (!DenseBatch(l.indexer_k, s_.mixed, s_.ik, rows, error) ||
+       (sparse && !DenseBatch(l.indexer_q, s_.mixed, s_.iq, rows, error))))
+    return false;
+  const bool stacked = !l.attn_qkv.empty();
+  BatchedAttentionPlan p{};
+  p.batch = {batch_attention_ + std::size_t{slot} * kBatchSessions, count,
+             active};
+  p.rows = rows;
+  p.qg = s_.qg;
+  p.qg_stride = stacked ? static_cast<std::uint32_t>(l.attn_qkv.rows)
+                        : 2 * c.AttentionQDim();
+  p.k_in = stacked ? nullptr : s_.k;
+  p.v_in = stacked ? nullptr : s_.v;
+  p.q_gamma = l.attn_q_norm.f32();
+  p.k_gamma = l.attn_k_norm.f32();
+  p.q = s_.q;
+  p.gate = s_.attn_gate;
+  p.index_rows = s_.ik;
+  p.index_queries = s_.iq;
+  p.index_q_gamma = l.indexer_q_norm.f32();
+  p.index_k_gamma = l.indexer_k_norm.f32();
+  p.scores = s_.scores;
+  p.score_stride = (shape.live_blocks + 31) / 32 * 32;
+  p.live_blocks = shape.live_blocks;
+  p.pool_blocks = shape.pool_blocks;
+  p.mask = s_.mask;
+  p.mask_words = mask_words_;
+  p.lists = batch_attention_lists_;
+  p.counts = batch_attention_counts_;
+  p.budget = c.indexer_top_k / c.compress_ratio;
+  p.dense_below = c.indexer_top_k;
+  p.partials = batch_attention_partials_;
+  p.splits = kBatchAttentionSplits;
+  p.out = s_.ctx;
+  p.heads = c.num_heads;
+  p.kv_heads = c.num_kv_heads;
+  p.d = c.head_dim;
+  p.rotary_dim = c.rotary_dim;
+  p.indexer_heads = c.indexer_heads;
+  p.indexer_dim = c.indexer_head_dim;
+  p.ratio = c.compress_ratio;
+  p.theta = c.rope_theta;
+  p.eps = c.rms_eps;
+  return BatchedAttention(p, stream_) ||
+         Fail(error, "batched attention launch failed");
+}
+
+template<class Items>
+bool Executor::ClearInactiveContext(const Items& items,
+                                    std::span<const std::uint32_t> offsets,
+                                    std::uint32_t active,
+                                    std::string* error) const {
+  const std::size_t row = config().AttentionQDim();
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (((active >> i) & 1U) == 0 &&
+        !Check(hipMemsetAsync(s_.ctx + offsets[i] * row, 0,
+                              items[i].tokens.size() * row * sizeof(float),
+                              stream_),
+               error))
+      return false;
+  }
+  return true;
 }
 
 bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
@@ -281,9 +502,54 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   }
   const Scratch base = s_;
   const auto& l = model_->mtp();
+  // The draft block's descriptors follow the trunk layers' in the table.
+  const auto attention_state = [](const Session& session) {
+    Session::AttentionState attention;
+    attention.rope = session.vision_input_.rope();
+    attention.k_cache = session.mtp_.k_cache;
+    attention.v_cache = session.mtp_.v_cache;
+    attention.index_k = session.mtp_.index_k;
+    attention.block_k = session.mtp_.block_k;
+    attention.block_k8 = session.mtp_.block_k8;
+    attention.block_meta = session.mtp_.block_meta;
+    return attention;
+  };
+  BatchAttentionShape attention_shape;
+  bool batch_attention =
+      BatchAttention(config()) && rows <= kOnceRows &&
+      BatchAttentionGeometry(c) &&
+      (l.attn_qkv.empty() ||
+       l.attn_qkv.rows == 2 * (c.AttentionQDim() + c.AttentionKvDim())) &&
+      std::none_of(items.begin(), items.end(),
+                   [](const auto& item) { return item.session->mtp_reuse_; });
+  batch_attention = batch_attention && AllocateBatchAttention();
+  if (batch_attention) {
+    std::array<Session::AttentionState, kBatchSessions> states;
+    std::array<BatchAttentionRequest, kBatchSessions> requests;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const auto& session = *items[i].session;
+      const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+      const bool sparse = MtpSparse(session.mtp_.position + n);
+      const auto complete = (session.mtp_.position + n) / c.compress_ratio;
+      states[i] = attention_state(session);
+      requests[i] = {&states[i],
+                     session.max_context_,
+                     offsets[i],
+                     n,
+                     session.mtp_.position,
+                     session.mtp_.blocks,
+                     sparse ? complete - session.mtp_.blocks : 0,
+                     sparse};
+    }
+    batch_attention = PlanBatchAttention(
+        c.num_layers, std::span(requests).first(items.size()),
+        &attention_shape);
+  }
   const auto body = [&]() {
     if (!AnyActive(items))
       return true;
+    if (batch_attention && !UploadBatchAttention(c.num_layers, 1, error))
+      return false;
     if (!Check(hipMemcpyAsync(base.tokens, tokens_host_,
                               rows * sizeof(std::int32_t),
                               hipMemcpyHostToDevice, stream_),
@@ -330,7 +596,25 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                !DenseBatch(l.attn_v, base.mixed, base.v, rows, error)) {
       return false;
     }
-    for (std::size_t i = 0; i < items.size(); ++i) {
+    if (batch_attention) {
+      std::uint32_t active = 0;
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        auto& session = *items[i].session;
+        if (!session.CheckCancellation(nullptr))
+          continue;
+        active |= 1U << i;
+        ++session.mutation_epoch_;
+        session.mtp_.residual_valid = false;
+      }
+      if (active != 0 &&
+          !RunBatchAttention(l, c.num_layers, attention_shape,
+                             static_cast<std::uint32_t>(items.size()), active,
+                             error))
+        return false;
+      if (!ClearInactiveContext(items, offsets, active, error))
+        return false;
+    }
+    for (std::size_t i = 0; i < items.size() && !batch_attention; ++i) {
       auto& session = *items[i].session;
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
       auto view = RowScratch(base, offsets[i]);
@@ -348,14 +632,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       }
       ++session.mutation_epoch_;
       session.mtp_.residual_valid = false;
-      Session::AttentionState attention;
-      attention.rope = session.vision_input_.rope();
-      attention.k_cache = session.mtp_.k_cache;
-      attention.v_cache = session.mtp_.v_cache;
-      attention.index_k = session.mtp_.index_k;
-      attention.block_k = session.mtp_.block_k;
-      attention.block_k8 = session.mtp_.block_k8;
-      attention.block_meta = session.mtp_.block_meta;
+      auto attention = attention_state(session);
       const bool sparse = MtpSparse(session.mtp_.position + n);
       const auto complete = (session.mtp_.position + n) / c.compress_ratio;
       const auto pool = sparse ? complete - session.mtp_.blocks : 0;
@@ -381,15 +658,18 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     if (cache_only)
       return true;
     // Attention retains every catch-up KV row. Only each final residual
-    // contributes to the next proposal, so compact those rows into idle
-    // trunk scratch before the output projection and FFN. A one-row tail
-    // in the original eight-row projection has different scalar rounding.
+    // contributes to the next proposal, so compact those rows before the
+    // output projection and FFN. A one-row tail in the original eight-row
+    // projection has different scalar rounding.
     const bool compact_tail = rows > kDecodeRows && rows % kDecodeRows != 1;
     Scratch tail = base;
     if (compact_tail) {
       tail.mtp_res = base.res;
       tail.ctx = base.qg;
-      tail.inject = base.mtp_h;
+      // In place, like mtp_res: final_rows[i] >= i, and the copies run one
+      // after another. Not in mtp_h: that is xn, which the first combine
+      // writes while its later work groups still read their partials.
+      tail.inject = base.inject;
       for (std::size_t i = 0; i < items.size(); ++i) {
         const auto r = final_rows[i];
         const auto copy = [&](float* dst, const float* src, std::size_t width) {
@@ -627,10 +907,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
       // DecodeBatchImpl requests both outputs only for gated greedy rows.
       // Sampled rows need the full candidate distribution even in a mixed
       // cohort. The one-row fallback above keeps its original token path.
-      static const bool gate10 = [] {
-        const char* value = std::getenv("SUPERROC_FN_GATE10");
-        return value && value[0] == '1' && value[1] == '\0';
-      }();
+      const bool gate10 = BatchOn(BatchSwitch::kGate, config().hidden_size);
       const bool gate_only = gate10 && items[i].output.token != nullptr;
       const auto count = std::min<std::size_t>(
           rows, gate_only ? kMtpGateCandidates : kMtpCandidates);
@@ -713,10 +990,75 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
          Fail(error, "batched activation quantization failed");
 }
 
+bool Executor::DenseOnce(const DeviceTensor& w, const DeviceTensor* gate,
+                         const float* x, float* out, std::uint32_t rows,
+                         bool* done, std::string* error) const {
+  *done = false;
+  if (!BatchOnce(config()) || rows <= kDecodeRows || rows > kOnceRows ||
+      !w.data || w.experts != 1 || w.row_group != 1)
+    return true;
+  const bool fp4 = !gate && IsFp4(w);
+  const bool q8 = w.type == core::GgmlType::kQ8_0 &&
+                  // These shapes have matrix kernels of their own.
+                  !(w.cols == 2560 && w.rows >= 1024) &&
+                  !(w.cols == 320 && w.rows == 10240) &&
+                  !(w.cols == 10240 && w.rows == 320);
+  const bool head = !gate && w.type == core::GgmlType::kQ6_K &&
+                    w.rows == 248320 && (w.cols == 2048 || w.cols == 2560);
+  if (gate && (gate->type != w.type || !gate->data || gate->rows != w.rows ||
+               gate->cols != w.cols))
+    return true;
+  if (!fp4 && !q8 && !head)
+    return true;
+  if (fp4) {
+    const std::int8_t* xq = nullptr;
+    const float* xd = nullptr;
+    if (!QuantizeOnce(x, rows, w.cols, &xq, &xd, error))
+      return false;
+    if (superroc_fp4_gemv_q8_tiles(static_cast<int>(w.type), w.data, xq, xd,
+                                   out, w.cols, w.rows, rows, stream_) != 0)
+      return Fail(error, "read-once FP4 projection failed");
+  } else {
+    if (!QuantizeRows(x, rows, w.cols, error))
+      return false;
+    if (qfn_mmq_dense_tiles_preq(static_cast<int>(w.type), w.data,
+                                 gate ? gate->data : nullptr, s_.x_q8t, out,
+                                 w.rows, rows, w.cols, stream_) != 0)
+      return Fail(error, "read-once projection failed");
+  }
+  *done = true;
+  return true;
+}
+
+bool Executor::QuantizeRows(const float* x, std::uint32_t rows,
+                            std::uint32_t cols, std::string* error) const {
+  if (qfn_mmq_q8_1_bytes(rows, cols) >
+      Q8TiledBytes(options_.max_batch, model_->max_q8_cols()))
+    return Fail(error, "batched projection exceeds activation scratch");
+  q8t_src_ = nullptr;
+  return qfn_mmq_quantize_q8_1(x, s_.x_q8t, rows, cols, stream_) == 0 ||
+         Fail(error, "batched activation quantization failed");
+}
+
+bool Executor::QuantizeOnce(const float* x, std::uint32_t rows,
+                            std::uint32_t cols, const std::int8_t** xq,
+                            const float** xd, std::string* error) const {
+  if (std::size_t{rows} * (cols + cols / 8) >
+      Q8TiledBytes(options_.max_batch, model_->max_q8_cols()))
+    return Fail(error, "batched projection exceeds activation scratch");
+  q8t_src_ = nullptr;
+  return superroc_fp4_quant_tiles(x, rows, cols, s_.x_q8t, stream_, xq, xd) ==
+             0 ||
+         Fail(error, "batched FP4 activation quantization failed");
+}
+
 bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t rows, std::string* error) const {
   if (rows <= kDecodeRows)
     return Dense(w, x, out, rows, error);
+  bool done = false;
+  if (!DenseOnce(w, nullptr, x, out, rows, &done, error) || done)
+    return done;
   // Pair two 8-row waves on the same vocabulary row. QuantizeBatch
   // reserves and clears partial rows up to the next eight-token boundary.
   static const bool head129 = [] {
@@ -828,6 +1170,9 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
 bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
                                const float* x, float* out, std::uint32_t rows,
                                std::string* error) const {
+  bool done = false;
+  if (!DenseOnce(up, &gate, x, out, rows, &done, error) || done)
+    return done;
   const Scratch base = s_;
   const bool q8 = up.type == core::GgmlType::kQ8_0 &&
                   gate.type == core::GgmlType::kQ8_0 && up.rows == gate.rows &&
@@ -856,6 +1201,35 @@ bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
   return true;
 }
 
+bool Executor::PlansExperts(const DeviceLayer& l) const {
+  // A pass of up to eight rows must use the same read-once, split-down kernels.
+  const auto flag = [](const char* key, char value) {
+    const char* v = std::getenv(key);
+    return v && v[0] == value && !v[1];
+  };
+  static const bool split_down = flag("SUPERROC_Q4_WIDE65", '3') &&
+                                 flag("SUPERROC_Q4_VERIFY83", '2') &&
+                                 !std::getenv("SUPERROC_MOE_ONCE_MIN_ROWS") &&
+                                 (!std::getenv("SUPERROC_MOE_READ_ONCE") ||
+                                  flag("SUPERROC_MOE_READ_ONCE", '1'));
+  const auto fast128 = [](const DeviceTensor& w, unsigned m, unsigned k) {
+    return w.type == core::GgmlType::kQ4_0_ROCMFP4_FAST && w.data &&
+           w.rows == m && w.cols == k && w.row_group == 2 && w.experts == 256;
+  };
+  const auto& c = config();
+  return split_down && c.num_layers == 40 && c.hidden_size == 2048 &&
+         c.expert_ff == 512 && c.num_experts == 256 &&
+         c.num_experts_used == 8 && c.num_experts_file >= 8 &&
+         fast128(l.ffn_gate_exps, 512, 2048) &&
+         fast128(l.ffn_up_exps, 512, 2048) &&
+         fast128(l.ffn_down_exps, 2048, 512);
+}
+
+bool Executor::BatchReadsExpertsOnce() const {
+  return BatchStepOnce(BatchSwitch::kExperts, config().hidden_size) &&
+         !model_->layers().empty() && PlansExperts(model_->layers().front());
+}
+
 bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                         std::uint32_t rows, std::string* error) const {
   // CombineBatch, not Combine, consumes this route's block output, so
@@ -876,57 +1250,70 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   if (rows <= kDecodeRows)
     return Moe(l, x, out, rows, error);
   const Scratch base = s_;
-  if (!DenseBatch(l.router, x, base.router, rows, error))
+  // The router and the shared expert's gate and up read the same rows.
+  const auto q8 = [](const DeviceTensor& w) {
+    return w.type == core::GgmlType::kQ8_0 && w.data && w.experts == 1 &&
+           w.row_group == 1;
+  };
+  const bool shared_once =
+      BatchOnce(config()) && rows <= kOnceRows && c.hidden_size == 2048 &&
+      q8(l.router) && q8(l.shexp_up) && q8(l.shexp_gate) &&
+      l.router.cols == c.hidden_size && l.shexp_up.cols == c.hidden_size &&
+      l.shexp_gate.cols == c.hidden_size &&
+      l.shexp_gate.rows == l.shexp_up.rows;
+  if (shared_once) {
+    if (!QuantizeRows(x, rows, c.hidden_size, error))
+      return false;
+    const int type = static_cast<int>(l.router.type);
+    if (qfn_mmq_dense_tiles_preq(type, l.router.data, nullptr, base.x_q8t,
+                                 base.router, l.router.rows, rows,
+                                 c.hidden_size, stream_) != 0 ||
+        qfn_mmq_dense_tiles_preq(type, l.shexp_up.data, l.shexp_gate.data,
+                                 base.x_q8t, base.shexp_up, l.shexp_up.rows,
+                                 rows, c.hidden_size, stream_) != 0)
+      return Fail(error, "read-once router and shared expert failed");
+  } else if (!DenseBatch(l.router, x, base.router, rows, error)) {
     return false;
+  }
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, c.num_experts_file, stream_);
-  if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
-                       error) ||
+  if ((!shared_once && !GatedDenseBatch(l.shexp_up, l.shexp_gate, x,
+                                        base.shexp_up, rows, error)) ||
       !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
     return false;
-  // Both old chunks must use the same read-once, split-down kernels.
   // Share one expert plan without widening a session's recurrent state.
-  static const bool expert128 = [] {
-    const auto flag = [](const char* key, char value) {
-      const char* v = std::getenv(key);
-      return v && v[0] == value && !v[1];
-    };
-    return flag("SUPERROC_Q4_BATCH_EXPERT128", '1') &&
-           flag("SUPERROC_Q4_WIDE65", '3') &&
-           flag("SUPERROC_Q4_VERIFY83", '2') &&
-           !std::getenv("SUPERROC_MOE_ONCE_MIN_ROWS") &&
-           (!std::getenv("SUPERROC_MOE_READ_ONCE") ||
-            flag("SUPERROC_MOE_READ_ONCE", '1'));
-  }();
-  const auto fast128 = [](const DeviceTensor& w, unsigned m, unsigned k) {
-    return w.type == core::GgmlType::kQ4_0_ROCMFP4_FAST && w.data &&
-           w.rows == m && w.cols == k && w.row_group == 2 && w.experts == 256;
-  };
+  const bool requested = BatchOn(BatchSwitch::kExperts, c.hidden_size);
   static const bool deep129 = [] {
     const char* v = std::getenv("SUPERROC_MTP_DEEP129");
     return v && *v == '1' && !v[1];
   }();
-  if (expert128 && rows >= 12 && rows <= (deep129 ? 24u : 16u) &&
-      rows <= options_.max_batch && c.num_layers == 40 &&
-      c.hidden_size == 2048 && c.expert_ff == 512 && c.num_experts == 256 &&
-      c.num_experts_used == 8 && c.num_experts_file >= 8 &&
-      &l != &model_->mtp() && fast128(l.ffn_gate_exps, 512, 2048) &&
-      fast128(l.ffn_up_exps, 512, 2048) &&
-      fast128(l.ffn_down_exps, 2048, 512)) {
+  const bool once =
+      BatchStepOnce(BatchSwitch::kExperts, c.hidden_size) && rows <= kOnceRows;
+  if ((once || (requested && rows >= 12 && rows <= (deep129 ? 24u : 16u))) &&
+      rows <= options_.max_batch && &l != &model_->mtp() && PlansExperts(l)) {
     // Only the opt-in trunk upload can populate all three views.
     // Wider speculative plans and every partial layout stay on expert128.
     const bool panel129 = rows <= 16 && l.gate129 && l.up129 && l.down129;
     const auto verify = panel129 ? superroc_fp4_q4_batch_panel129
                                  : superroc_fp4_q4_batch_expert128;
-    if (verify(panel129 ? l.gate129 : l.ffn_gate_exps.data,
-               panel129 ? l.up129 : l.ffn_up_exps.data,
-               panel129 ? l.down129 : l.ffn_down_exps.data, x, base.ids,
-               base.weights, rows, base.gate_e, base.up_e, base.down_e,
-               stream_) != 0)
-      return Fail(error, "Q4 batched expert verification failed");
-    MoeEpilogue(base.gate_e, base.up_e, base.shexp_out,
-                base.router + c.num_experts, c.num_experts + 1, out, rows, 1,
-                c.hidden_size, stream_);
+    // One plan covers 32 rows. Longer passes take equal parts.
+    const auto parts = (rows + kOnceExpertRows - 1) / kOnceExpertRows;
+    for (std::uint32_t part = 0, first = 0; part < parts; ++part) {
+      const auto count = (rows - first + parts - part - 1) / (parts - part);
+      const auto at = std::size_t{first};
+      if (verify(panel129 ? l.gate129 : l.ffn_gate_exps.data,
+                 panel129 ? l.up129 : l.ffn_up_exps.data,
+                 panel129 ? l.down129 : l.ffn_down_exps.data,
+                 x + at * c.hidden_size, base.ids + at * c.num_experts_used,
+                 base.weights + at * c.num_experts_used, count, base.gate_e,
+                 base.up_e, base.down_e, stream_) != 0)
+        return Fail(error, "Q4 batched expert verification failed");
+      MoeEpilogue(base.gate_e, base.up_e, base.shexp_out + at * c.hidden_size,
+                  base.router + at * (c.num_experts + 1) + c.num_experts,
+                  c.num_experts + 1, out + at * c.hidden_size, count, 1,
+                  c.hidden_size, stream_);
+      first += count;
+    }
     fp4_x_ready_ = nullptr;
     if (panel129) {
       static const int trace =
@@ -1020,10 +1407,7 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
   }
   if (!AnyActive(items))
     return true;
-  static const bool batch_verify = [] {
-    const char* v = std::getenv("SUPERROC_FN_BATCH_VERIFY");
-    return v && v[0] == '1' && v[1] == '\0';
-  }();
+  const bool batch_verify = BatchOn(BatchSwitch::kVerify, c.hidden_size);
   constexpr std::uint32_t max_verify = kBatchSessions * kDecodeRows;
   static_assert(max_verify <= kArgmaxParts && max_verify <= kMtpCandidates);
   static_assert(max_verify <=
@@ -1135,8 +1519,9 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
              error)) {
     return false;
   }
-  const bool batch_gdn =
-      items.size() > 1 && c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4;
+  // With row logs each request has a launch of its own.
+  const bool batch_gdn = items.size() > 1 && c.ssm_head_dim == 128 &&
+                         c.ssm_conv_kernel == 4 && !KeepsRowLog();
   if (batch_gdn) {
     const std::size_t bytes =
         std::size_t{c.num_layers} * kBatchSessions * sizeof(GdnBatchItem);
@@ -1161,8 +1546,13 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
     ++session.mutation_epoch_;
     session.spec_base_ = session.position_;
     session.spec_tokens_ = item.speculative ? item.tokens.size() : 0;
-    batch_controls_[i] = {session.position_, session.blocks_,
-                          session.mtp_.position, -1, session.mtp_.blocks};
+    batch_controls_[i] = {session.position_,     session.blocks_,
+                          session.mtp_.position, -1,
+                          session.mtp_.blocks,   {}};
+    if (!BeginRecurrence(session,
+                         static_cast<std::uint32_t>(item.tokens.size()),
+                         &batch_controls_[i].recurrent, error))
+      return false;
     std::copy(item.tokens.begin(), item.tokens.end(),
               tokens_host_ + offsets[i]);
     if (c.ple_layer >= 0) {
@@ -1193,6 +1583,37 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
     ple_pending_ = true;
   }
 
+  // One descriptor table for the pass. Requests keep their positions and
+  // selection state for all layers; only the caches differ.
+  bool batch_attention = BatchAttention(config()) && items.size() > 1 &&
+                         rows <= kOnceRows && BatchAttentionGeometry(c) &&
+                         AllocateBatchAttention();
+  BatchAttentionShape attention_shape;
+  for (std::uint32_t il = 0; il < c.num_layers && batch_attention; ++il) {
+    const auto& l = model_->layers()[il];
+    if (l.linear)
+      continue;
+    std::array<BatchAttentionRequest, kBatchSessions> requests;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const auto& session = *items[i].session;
+      requests[i] = {&session.attention_[il],
+                     session.max_context_,
+                     offsets[i],
+                     static_cast<std::uint32_t>(items[i].tokens.size()),
+                     session.position_,
+                     session.blocks_,
+                     sparse[i] && complete[i] > session.blocks_
+                         ? complete[i] - session.blocks_
+                         : 0,
+                     sparse[i]};
+    }
+    batch_attention =
+        PlanBatchAttention(il, std::span(requests).first(items.size()),
+                           &attention_shape) &&
+        (l.attn_qkv.empty() ||
+         l.attn_qkv.rows == 2 * (c.AttentionQDim() + c.AttentionKvDim()));
+  }
+
   const Scratch base = s_;
   // Every exit restores the ordinary single-session scratch view. Enqueued
   // work is drained before a caller can reuse its pinned staging buffers.
@@ -1213,6 +1634,8 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
                error)) {
       return false;
     }
+    if (batch_attention && !UploadBatchAttention(0, c.num_layers, error))
+      return false;
     EmbedTokens(model_->token_embd().data,
                 EmbeddingType(model_->token_embd().type), base.tokens, base.res,
                 rows, c.hidden_size, c.hc_count, stream_);
@@ -1225,16 +1648,10 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
     // The split Qwen4 projections read the same mixed rows. The FP4
     // quantizer owns one pair of buffers per stream, so consume every
     // projection of a tile before the next tile overwrites that pair.
-    static const bool reuse_enabled = [] {
-      const char* value = std::getenv("SUPERROC_FN_BATCH_REUSE");
-      return value && value[0] == '1' && value[1] == '\0';
-    }();
-    const bool reuse =
-        reuse_enabled && items.size() > 1 && c.hidden_size == 2048;
-    static const int gain129 = [] {
-      const char* v = std::getenv("SUPERROC_Q4_GAIN129");
-      return v && v[0] >= '1' && v[0] <= '3' && !v[1] ? v[0] - '0' : 0;
-    }();
+    const bool reuse = BatchOn(BatchSwitch::kReuse, c.hidden_size) &&
+                       items.size() > 1 && c.hidden_size == 2048;
+    const int gain = BatchLevel(BatchSwitch::kGain, c.hidden_size);
+    const int gain129 = gain <= 3 ? gain : 0;
     const bool pair129 = gain129 && reuse && rows >= 9 && rows <= 16 &&
                          rows <= options_.max_batch && c.num_layers == 40 &&
                          c.num_experts == 256;
@@ -1261,6 +1678,21 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
         for (const auto& [weight, output] : projections)
           if (!DenseBatch(weight, base.mixed, output, rows, error))
             return false;
+        return true;
+      }
+      if (BatchOnce(config()) && rows > kDecodeRows && rows <= kOnceRows &&
+          std::ranges::all_of(projections, [](const Projection& projection) {
+            return projection.weight.row_group == 1;
+          })) {
+        const std::int8_t* xq = nullptr;
+        const float* xd = nullptr;
+        if (!QuantizeOnce(base.mixed, rows, c.hidden_size, &xq, &xd, error))
+          return false;
+        for (const auto& [weight, output] : projections)
+          if (superroc_fp4_gemv_q8_tiles(
+                  static_cast<int>(weight.type), weight.data, xq, xd, output,
+                  weight.cols, weight.rows, rows, stream_) != 0)
+            return Fail(error, "read-once split projection failed");
         return true;
       }
       // Keep DenseBatch's tile order within each projection, including
@@ -1323,13 +1755,13 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
                              dflash_taps_, stream_);
         }
       }
-      static const int dense129 = [] {
-        const char* v = std::getenv("SUPERROC_Q4_DENSE129");
-        return v && (v[0] == '1' || v[0] == '2') && !v[1] ? v[0] - '0' : 0;
-      }();
+      const int dense = BatchLevel(BatchSwitch::kDense, c.hidden_size);
+      const int dense129 = dense <= 2 ? dense : 0;
       const auto& ab = l.ssm_alpha_beta;
-      if (dense129 && reuse && l.linear && l.dense69 && l.ssm_in.empty() &&
-          rows > 8 && rows <= 24 && rows <= options_.max_batch &&
+      const bool once = BatchOnce(c) && rows <= kOnceRows;
+      if (dense129 && (once || (reuse && rows <= 24)) && l.linear &&
+          l.dense69 && l.ssm_in.empty() && rows > 8 &&
+          rows <= options_.max_batch && c.hidden_size == 2048 &&
           c.num_layers == 40 && c.num_experts == 256 &&
           c.num_experts_used == 8 && c.expert_ff == 512 &&
           l.ssm_qkv.row_group == 1 && l.ssm_gate.row_group == 1 &&
@@ -1343,7 +1775,7 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
               0) {
         // The loader validates the packed QKV and gate geometry. The
         // pending GDN output buffer has 4096 floats per row, 576 needed.
-        if (dense129 == 2 && rows <= 16) {
+        if (dense129 == 2 && (once || rows <= 16)) {
           if (superroc_fp4_q4_dense129(l.dense69, base.mixed, base.gdn_out,
                                        base.qkv, base.z, ab.data,
                                        base.alpha_beta, rows, stream_) != 0)
@@ -1362,10 +1794,10 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
               return Fail(error, "batched Qwen4 packed input failed");
           }
         }
-        static const int once = std::fprintf(
-            stderr, "SUPERROC_Q4_DENSE129 active mode=%d rows=%u\n", dense129,
-            rows);
-        (void)once;
+        static const int logged = std::fprintf(
+            stderr, "SUPERROC_Q4_DENSE129 active mode=%d once=%d rows=%u\n",
+            dense129, once, rows);
+        (void)logged;
       } else if (l.linear) {
         if ((!l.ssm_in.empty()
                  ? !DenseBatch(l.ssm_in, base.mixed, base.qkvz, rows, error)
@@ -1380,7 +1812,7 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
         if (!DenseBatch(l.attn_qkv, base.mixed, base.qg, rows, error)) {
           return false;
         }
-      } else if (pair129 && (gain129 & 2) &&
+      } else if (!once && pair129 && (gain129 & 2) &&
                  match129(l.attn_q, 8192, 2048, true) &&
                  match129(l.attn_k, 512, 2048, false) &&
                  match129(l.attn_v, 512, 2048, false)) {
@@ -1403,7 +1835,25 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
         }
       }
       std::uint32_t gdn_active = 0;
-      for (std::size_t i = 0; i < items.size(); ++i) {
+      if (!l.linear && batch_attention) {
+        std::uint32_t active = 0;
+        for (std::size_t i = 0; i < items.size(); ++i)
+          active |= items[i].session->CheckCancellation(nullptr) ? 1U << i : 0U;
+        UseScratch(base);
+        if (active != 0 &&
+            !RunBatchAttention(l, il, attention_shape,
+                               static_cast<std::uint32_t>(items.size()), active,
+                               error))
+          return false;
+        if (!ClearInactiveContext(items, offsets, active, error))
+          return false;
+        static const int logged = std::fprintf(
+            stderr, "SUPERROC_FN_BATCH_ATTENTION active requests=%zu\n",
+            items.size());
+        (void)logged;
+      }
+      for (std::size_t i = 0;
+           i < items.size() && (l.linear || !batch_attention); ++i) {
         const auto& item = items[i];
         auto& session = *item.session;
         const auto n = static_cast<std::uint32_t>(item.tokens.size());
@@ -1470,7 +1920,8 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
       UseScratch(base);
       const auto& output129 = l.linear ? l.ssm_out : l.attn_out;
       const auto* source129 = l.linear ? base.gdn_out : base.ctx;
-      if (pair129 && (gain129 & 1) && match129(output129, 2048, 4096, true)) {
+      if (!once && pair129 && (gain129 & 1) &&
+          match129(output129, 2048, 4096, true)) {
         // The attention input is now dead. mixed has 2048 floats per row
         // and is written anew by the FFN mixer after CombineBatch.
         if (superroc_fp4_q4_gain129(output129.data, nullptr, nullptr, source129,

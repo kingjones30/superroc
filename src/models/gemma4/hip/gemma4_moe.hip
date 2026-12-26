@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <mutex>
 
@@ -35,6 +36,9 @@
 #include "src/core/rocm_fp4/superroc_fp4_wmma.hpp"
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
+#include "src/models/qwen/moe/qwen_moe_prefill.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 namespace superroc::models::gemma4::gpu {
 namespace {
@@ -414,13 +418,17 @@ __global__ void Gemma4GeluSplitKernel(const float* __restrict__ gate,
   }
 }
 
-// GEMMA4_DENSE_PATH=gemv selects gate GEMV + up GEMV (one shared activation
-// slot) + GELU + down GEMV. Unset, or any other value, keeps the split
-// expert entry.
-bool DensePathGemv() {
+// The dense feed-forward runs as three matrix products and an activation, for
+// one row and for the rows of a check alike, so a row has the same bits in
+// both. GEMMA4_DENSE_PATH=expert brings the expert kernels back for all of
+// them: they add in another order. The expert kernels also keep 8-bit weights.
+bool DensePathGemv(Gemma4WeightType type) {
+  if (type != Gemma4WeightType::kQ4_0Rocmfp4 &&
+      type != Gemma4WeightType::kQ4_0Rocmfp4Fast) {
+    return false;
+  }
   const char* e = std::getenv("GEMMA4_DENSE_PATH");
-  return e != nullptr && e[0] == 'g' && e[1] == 'e' && e[2] == 'm' &&
-         e[3] == 'v' && e[4] == '\0';
+  return e == nullptr || std::strcmp(e, "expert") != 0;
 }
 
 // One-row gate, up and GELU scratch for the plain GEMV path. Grown on first
@@ -502,6 +510,37 @@ Gemma4Status DenseGeluGemv(Gemma4WeightType type, const void* gate,
   return Gemma4Status::kOk;
 }
 
+// The same feed-forward for several rows: each of the three matrices is read
+// once for all of them, and a row gets the bits it gets alone.
+Gemma4Status DenseGeluRows(int qtype, const void* gate, const void* up,
+                           const void* down, const float* x, int rows, int k,
+                           int n_ff, float* y, hipStream_t stream) {
+  constexpr std::uint32_t kMostRows = 16;
+  GemvFfScratch& s = GemvFf();
+  const std::lock_guard<std::mutex> lock(s.mu);
+  if (!EnsureGemvFf(s, kMostRows * static_cast<std::uint32_t>(n_ff), stream)) {
+    return Gemma4Status::kLaunchFailed;
+  }
+  if (superroc_fp4_gemv_verify_m(qtype, gate, x, s.gate, k, n_ff, rows,
+                                 stream) != SUPERROC_FP4_OK ||
+      superroc_fp4_gemv_verify_m_xq(qtype, up, x, s.up, k, n_ff, rows,
+                                    stream) != SUPERROC_FP4_OK) {
+    return Gemma4Status::kBadArgument;
+  }
+  const std::size_t n =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(n_ff);
+  Gemma4GeluSplitKernel<<<static_cast<unsigned>((n + kElemThreads - 1) /
+                                                kElemThreads),
+                          kElemThreads, 0, stream>>>(s.gate, s.up, s.h, n);
+  if (hipGetLastError() != hipSuccess) {
+    return Gemma4Status::kLaunchFailed;
+  }
+  return superroc_fp4_gemv_verify_m(qtype, down, s.h, y, n_ff, k, rows,
+                                    stream) == SUPERROC_FP4_OK
+             ? Gemma4Status::kOk
+             : Gemma4Status::kBadArgument;
+}
+
 }  // namespace
 
 Gemma4Status Gemma4ExpertGeluDecode(Gemma4WeightType type, const void* gate_up,
@@ -530,7 +569,8 @@ Gemma4Status Gemma4ExpertGeluPrefill(
     Gemma4WeightType type, const void* gate_up, const void* down,
     const float* x, const std::int32_t* ids, const float* weights,
     std::uint32_t n_rows, std::uint32_t n_used, std::uint32_t n_expert,
-    std::uint32_t k, std::uint32_t n_ff, float* y, hipStream_t stream) {
+    std::uint32_t k, std::uint32_t n_ff, float* y, hipStream_t stream,
+    bool f16) {
   if (!TypeOk(type) || gate_up == nullptr || down == nullptr || x == nullptr ||
       ids == nullptr || weights == nullptr || y == nullptr) {
     return Gemma4Status::kBadArgument;
@@ -540,6 +580,17 @@ Gemma4Status Gemma4ExpertGeluPrefill(
       n_used > n_expert || k == 0 || k > 16384 || (k % 32) != 0 || n_ff == 0 ||
       n_ff > kMaxDenseFf || (n_ff % 32) != 0) {
     return Gemma4Status::kBadArgument;
+  }
+  if (f16) {
+    // 1 = a shape or a row count that route does not take, nothing launched.
+    const int rc = LaunchGeluMoeRoutedF16(
+        static_cast<int>(type), gate_up, down, x, ids, weights,
+        static_cast<int>(n_rows), static_cast<int>(n_used),
+        static_cast<int>(n_expert), static_cast<int>(k), static_cast<int>(n_ff),
+        y, stream);
+    if (rc != 1) {
+      return FromFp4(rc);
+    }
   }
   return FromFp4(superroc_fp4_moe_prefill_gelu(
       static_cast<int>(type), gate_up, down, x, ids, weights,
@@ -561,9 +612,11 @@ Gemma4Status Gemma4DenseGeluDecode(Gemma4WeightType type, const void* gate,
       (n_ff % 32) != 0) {
     return Gemma4Status::kBadArgument;
   }
-  if (DensePathGemv() && (type == Gemma4WeightType::kQ4_0Rocmfp4 ||
-                          type == Gemma4WeightType::kQ4_0Rocmfp4Fast)) {
-    return DenseGeluGemv(type, gate, up, down, x, k, n_ff, y, stream);
+  // A refused launch (no shared activation slot) leaves the row to the expert
+  // kernels, which write y again.
+  if (DensePathGemv(type) && DenseGeluGemv(type, gate, up, down, x, k, n_ff, y,
+                                           stream) == Gemma4Status::kOk) {
+    return Gemma4Status::kOk;
   }
   const Gemma4Status st = EnsureRoute1();
   if (st != Gemma4Status::kOk) {
@@ -614,6 +667,9 @@ Gemma4Status Gemma4DenseGeluPrefill(Gemma4WeightType type, const void* gate,
     const auto f16_gemm = [&](const void* w, float* out, std::uint32_t m,
                               std::uint32_t kk) {
       namespace qfn = ::superroc::models::qwen38_flash_next::rocm;
+      if (type == Gemma4WeightType::kQ8_0) {
+        return qfn::DenseF16Gemm(w, f16, out, n_rows, m, kk, stream);
+      }
       const bool down_type = down_order != qfn::kTokGroupDefault && kk > m;
       if (kernel_mode != 0 && (n_rows % 128) == 0 && (m % 256) == 0 &&
           (kk % 256) == 0) {
@@ -661,7 +717,8 @@ Gemma4Status Gemma4DenseGeluPrefill(Gemma4WeightType type, const void* gate,
   }
   // The rocm_fp4 quantiser and dense GEMM launch on the null stream: drain
   // the caller's stream first, and make it wait for the null stream after.
-  if (hipStreamSynchronize(stream) != hipSuccess) {
+  // A caller on the null stream is in order with them already.
+  if (stream != nullptr && hipStreamSynchronize(stream) != hipSuccess) {
     return Gemma4Status::kLaunchFailed;
   }
   const int t = static_cast<int>(type);
@@ -691,8 +748,9 @@ Gemma4Status Gemma4DenseGeluPrefill(Gemma4WeightType type, const void* gate,
   }
   // Also after a failed stage: the caller's stream must not run ahead of
   // stages that were already queued.
-  if (hipEventRecord(d.order, nullptr) != hipSuccess ||
-      hipStreamWaitEvent(stream, d.order, 0) != hipSuccess) {
+  if (stream != nullptr &&
+      (hipEventRecord(d.order, nullptr) != hipSuccess ||
+       hipStreamWaitEvent(stream, d.order, 0) != hipSuccess)) {
     return Gemma4Status::kLaunchFailed;
   }
   return FromFp4(rc);
@@ -710,10 +768,10 @@ namespace {
 // load is shared by the pairs of one distinct expert.
 
 __device__ __forceinline__ int2 GvCodebook16(int q4) {
-  constexpr std::uint32_t values0 = 0x03020100u;
-  constexpr std::uint32_t values1 = 0x0a080604u;
-  constexpr std::uint32_t values2 = 0xfdfeff00u;
-  constexpr std::uint32_t values3 = 0xf6f8fafcu;
+  const std::uint32_t values0 = SUPERROC_FP4_STEPS.code[0];
+  const std::uint32_t values1 = SUPERROC_FP4_STEPS.code[1];
+  const std::uint32_t values2 = SUPERROC_FP4_STEPS.code[2];
+  const std::uint32_t values3 = SUPERROC_FP4_STEPS.code[3];
   const std::uint32_t q_even = static_cast<std::uint32_t>(q4);
   const std::uint32_t q_odd = static_cast<std::uint32_t>(q4) >> 4;
   const std::uint32_t v_even_low =
@@ -1579,8 +1637,8 @@ Gemma4Status GeluVerifyChunk(int qtype, const std::uint8_t* gate,
   if (timed) {
     GvStageMark(1, stream);
   }
-  st = FromFp4(superroc_fp4_moe_union_plan_only(ids, rows, n_used, n_expert,
-                                                s.plan, s.rc, stream));
+  st = FromFp4(superroc_fp4_moe_union_plan_planes(ids, rows, n_used, n_expert,
+                                                  s.plan, s.rc, stream));
   if (st != Gemma4Status::kOk) {
     return st;
   }
@@ -1922,6 +1980,15 @@ Gemma4Status Gemma4DenseGeluVerifyFast(Gemma4WeightType type, const void* gate,
   if (superroc_fp4_row_bytes(qtype, static_cast<int>(k)) == 0 ||
       superroc_fp4_row_bytes(qtype, static_cast<int>(n_ff)) == 0) {
     return Gemma4Status::kBadArgument;
+  }
+  if (DensePathGemv(type)) {
+    // A refusal leaves the rows to the caller's single steps.
+    return n_rows < 2 ? Gemma4DenseGeluDecode(type, gate, up, down, x, k, n_ff,
+                                              y, stream)
+                      : DenseGeluRows(qtype, gate, up, down, x,
+                                      static_cast<int>(n_rows),
+                                      static_cast<int>(k),
+                                      static_cast<int>(n_ff), y, stream);
   }
   GvScratch& s = Gv();
   {

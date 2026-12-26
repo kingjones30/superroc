@@ -17,6 +17,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,8 +26,10 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "census.hpp"
@@ -583,7 +586,7 @@ void Part4(const std::string& superroc_quant,
     Expect(c2.find("output.weight") != std::string::npos &&
                c2.find("Q6_K x1") != std::string::npos,
            "P4: census head row");
-    Expect(c2.find("superroc.quant.tool = superroc-quant 0.9.1") !=
+    Expect(c2.find("superroc.quant.tool = superroc-quant 0.10") !=
                std::string::npos,
            "P4: census provenance");
     Expect(c2.find("BPW=") != std::string::npos, "P4: census BPW");
@@ -664,6 +667,471 @@ void Part4(const std::string& superroc_quant,
   std::cout << "Part 4 binary end-to-end PASS\n";
 }
 
+// ---- Part FQ1: threads default, input hashes, like/types, reuse ----
+void PartFQ1(const std::string& superroc_quant,
+             const std::filesystem::path& dir) {
+  const std::string Q = "\"" + superroc_quant + "\"";
+  const std::string src = MakeSynth(dir, "fq1-bf16.gguf", true);
+  const std::string log = (dir / "fq1.log").string();
+
+  // Part 1: default threads = hardware_concurrency, printed as threads=N.
+  {
+    unsigned hc = std::thread::hardware_concurrency();
+    if (hc == 0)
+      hc = 1;
+    const std::string o1 = (dir / "fq1-t1.gguf").string();
+    Expect(Run(Q + " \"" + src + "\" \"" + o1 + "\" FAST > \"" + log +
+               "\" 2>&1") == 0,
+           "FQ1: default-threads run");
+    std::string lg = ReadFile(log);
+    Expect(lg.find("threads=" + std::to_string(hc)) != std::string::npos,
+           "FQ1: default threads=" + std::to_string(hc) + ", got: " + lg);
+    const std::string o2 = (dir / "fq1-t2.gguf").string();
+    Expect(Run(Q + " \"" + src + "\" \"" + o2 + "\" FAST 2 > \"" + log +
+               "\" 2>&1") == 0,
+           "FQ1: explicit-threads run");
+    Expect(ReadFile(log).find("threads=2") != std::string::npos,
+           "FQ1: explicit threads=2");
+    Expect(ReadFile(o1) == ReadFile(o2), "FQ1: threads do not change bytes");
+  }
+
+  // --sampling: what the maker recommends stands in the file, as the number
+  // types a reader expects; anything else than a known KEY=NUMBER is refused.
+  {
+    const auto value = [](const std::string& file, const std::string& key,
+                          std::uint32_t type) {
+      const auto at = file.find(key);
+      std::array<char, 8> field{};
+      if (at == std::string::npos ||
+          file.find(key, at + 1) != std::string::npos)
+        return std::string("missing or twice");
+      file.copy(field.data(), field.size(), at + key.size());
+      std::uint32_t stored = 0;
+      std::memcpy(&stored, field.data(), sizeof stored);
+      if (stored != type)
+        return "type " + std::to_string(stored);
+      return std::string(field.data() + 4, 4);
+    };
+    const auto bytes = [](auto x) {
+      static_assert(sizeof x == 4);
+      std::string s(4, '\0');
+      std::memcpy(s.data(), &x, 4);
+      return s;
+    };
+    const std::string first = (dir / "sampling-1.gguf").string();
+    const std::string second = (dir / "sampling-2.gguf").string();
+    Expect(Run(Q +
+               " --sampling temp=0.7 --sampling top_p=0.95 --sampling "
+               "top_k=20 \"" +
+               src + "\" \"" + first + "\" FAST 2 > \"" + log + "\" 2>&1") == 0,
+           "sampling: run");
+    const std::string one = ReadFile(first);
+    Expect(value(one, "general.sampling.temp", 6) == bytes(0.7F),
+           "sampling: temp");
+    Expect(value(one, "general.sampling.top_p", 6) == bytes(0.95F),
+           "sampling: top_p");
+    Expect(value(one, "general.sampling.top_k", 5) == bytes(std::int32_t{20}),
+           "sampling: top_k");
+    for (const char* bad : {"temp=", "temp=warm", "=1", "nope", "heat=1"})
+      Expect(ExitCode(Q + " --sampling " + bad + " \"" + src + "\" \"" +
+                      second + "\" FAST 2 > \"" + log + "\" 2>&1") == 2,
+             std::string("sampling: refuses ") + bad);
+    Expect(!std::filesystem::exists(second),
+           "sampling: a refused run writes no file");
+  }
+
+  // Part 3: --input-sha256, cache, --rehash (manifest source fields).
+  {
+    const std::string cache_home = (dir / "cachehome").string();
+    std::filesystem::create_directories(cache_home);
+    const std::string o = (dir / "fq1-h.gguf").string();
+    const std::string m1 = (dir / "fq1-h1.json").string();
+    // First run hashes (source hashed) and populates the cache.
+    Expect(Run("XDG_CACHE_HOME=\"" + cache_home + "\" " + Q + " --manifest \"" +
+               m1 + "\" \"" + src + "\" \"" + o + "\" FAST 2 > \"" + log +
+               "\" 2>&1") == 0,
+           "FQ1: hash run: " + ReadFile(log));
+    std::string mj = ReadFile(m1);
+    Expect(mj.find("\"source\": \"hashed\"") != std::string::npos,
+           "FQ1: hashed source");
+    // Second run hits the cache (no hashing).
+    const std::string m2 = (dir / "fq1-h2.json").string();
+    const std::string o2 = (dir / "fq1-hb.gguf").string();
+    Expect(Run("XDG_CACHE_HOME=\"" + cache_home + "\" " + Q + " --manifest \"" +
+               m2 + "\" \"" + src + "\" \"" + o2 + "\" FAST 2 > \"" + log +
+               "\" 2>&1") == 0,
+           "FQ1: cache run");
+    Expect(ReadFile(m2).find("\"source\": \"cache\"") != std::string::npos,
+           "FQ1: cache source");
+    // --input-sha256 supplies the value (source given, no hashing).
+    const std::string given = (dir / "given.sha").string();
+    Expect(Run("sha256sum \"" + src + "\" | sed 's| .*|  " +
+               std::filesystem::path(src).filename().string() + "|' > \"" +
+               given + "\"") == 0,
+           "FQ1: sha256sum");
+    const std::string m3 = (dir / "fq1-h3.json").string();
+    const std::string o3 = (dir / "fq1-hc.gguf").string();
+    Expect(Run("XDG_CACHE_HOME=\"" + cache_home + "\" " + Q + " --manifest \"" +
+               m3 + "\" --input-sha256 \"" + given + "\" \"" + src + "\" \"" +
+               o3 + "\" FAST 2 > \"" + log + "\" 2>&1") == 0,
+           "FQ1: given run: " + ReadFile(log));
+    Expect(ReadFile(m3).find("\"source\": \"given\"") != std::string::npos,
+           "FQ1: given source");
+    // --rehash ignores both (back to hashed).
+    const std::string m4 = (dir / "fq1-h4.json").string();
+    const std::string o4 = (dir / "fq1-hd.gguf").string();
+    Expect(Run("XDG_CACHE_HOME=\"" + cache_home + "\" " + Q + " --manifest \"" +
+               m4 + "\" --input-sha256 \"" + given + "\" --rehash \"" + src +
+               "\" \"" + o4 + "\" FAST 2 > \"" + log + "\" 2>&1") == 0,
+           "FQ1: rehash run");
+    Expect(ReadFile(m4).find("\"source\": \"hashed\"") != std::string::npos,
+           "FQ1: rehash source");
+    Expect(ReadFile(o) == ReadFile(o3), "FQ1: given sha, same bytes");
+  }
+
+  // Part 4: --like (gguf + tsv), donor fallback, missing exits 2, override
+  // wins, `types` subcommand.
+  {
+    const std::string ref = (dir / "fq1-ref.gguf").string();
+    Expect(Run(Q + " \"" + src + "\" \"" + ref + "\" FAST 2 > \"" + log +
+               "\" 2>&1") == 0,
+           "FQ1: like ref build");
+    // types subcommand prints the tsv --like accepts.
+    const std::string tsv = (dir / "fq1-ref.tsv").string();
+    Expect(Run(Q + " types \"" + ref + "\" > \"" + tsv + "\" 2> \"" + log +
+               "\"") == 0,
+           "FQ1: types run: " + ReadFile(log));
+    std::string tt = ReadFile(tsv);
+    Expect(tt.find("#file_type\t") != std::string::npos, "FQ1: types ftype");
+    Expect(tt.find("blk.0.attn_q.weight\t") != std::string::npos,
+           "FQ1: types entry");
+    // --like REF.gguf with recipe omitted derives the recipe.
+    const std::string o1 = (dir / "fq1-like1.gguf").string();
+    Expect(Run(Q + " --dry-run \"" + src + "\" \"" + o1 + "\" --like \"" + ref +
+               "\" 2 > \"" + log + "\" 2>&1") == 0,
+           "FQ1: like gguf dry: " + ReadFile(log));
+    // --like TSV likewise.
+    const std::string o2 = (dir / "fq1-like2.gguf").string();
+    Expect(Run(Q + " --dry-run \"" + src + "\" \"" + o2 + "\" --like \"" + tsv +
+               "\" 2 > \"" + log + "\" 2>&1") == 0,
+           "FQ1: like tsv dry");
+    // Every file type a reference can carry names a recipe the tool knows.
+    const std::string body = tt.substr(tt.find('\n') + 1);
+    for (int ft = 100; ft <= 106; ++ft) {
+      const std::string ftsv =
+          (dir / ("fq1-ft" + std::to_string(ft) + ".tsv")).string();
+      WriteFile(ftsv, "#file_type\t" + std::to_string(ft) + "\n" + body);
+      Expect(
+          Run(Q + " --dry-run \"" + src + "\" \"" + o2 + "\" --like \"" + ftsv +
+              "\" 2 > \"" + log + "\" 2>&1") == 0,
+          "FQ1: like file_type " + std::to_string(ft) + ": " + ReadFile(log));
+    }
+    // --tensor-type wins over --like.
+    const std::string o3 = (dir / "fq1-like3.gguf").string();
+    Expect(Run(Q +
+               " --dry-run --tensor-type-trace --tensor-type "
+               "=blk.0.attn_q.weight=Q8_0 \"" +
+               src + "\" \"" + o3 + "\" --like \"" + tsv + "\" 2 > \"" + log +
+               "\" 2>&1") == 0,
+           "FQ1: like override dry");
+    Expect(ReadFile(log).find("via rule") != std::string::npos,
+           "FQ1: override wins");
+    // Donor fallback: drop a blk.1 entry, expect a printed donor notice.
+    std::string slim;
+    {
+      std::istringstream in(tt);
+      std::string line;
+      while (std::getline(in, line)) {
+        if (line.find("blk.1.ssm_alpha.weight\t") == 0)
+          continue;
+        slim += line + "\n";
+      }
+    }
+    const std::string slim_p = (dir / "fq1-slim.tsv").string();
+    WriteFile(slim_p, slim);
+    Expect(Run(Q + " --dry-run \"" + src + "\" \"" + o1 + "\" --like \"" +
+               slim_p + "\" 2 > \"" + log + "\" 2>&1") == 0,
+           "FQ1: like donor dry: " + ReadFile(log));
+    Expect(
+        ReadFile(log).find("blk.1.ssm_alpha.weight") != std::string::npos &&
+            ReadFile(log).find("blk.0.ssm_alpha.weight") != std::string::npos,
+        "FQ1: donor printed");
+    // Missing with no lower donor exits 2 naming the tensor.
+    std::string slow;
+    {
+      std::istringstream in(tt);
+      std::string line;
+      while (std::getline(in, line)) {
+        if (line.find("blk.0.") == 0)
+          continue;
+        slow += line + "\n";
+      }
+    }
+    const std::string slow_p = (dir / "fq1-slow.tsv").string();
+    WriteFile(slow_p, slow);
+    Expect(ExitCode(Q + " --dry-run \"" + src + "\" \"" + o1 + "\" --like \"" +
+                    slow_p + "\" 2 > \"" + log + "\" 2>&1") == 2,
+           "FQ1: like missing exits 2");
+    Expect(ReadFile(log).find("blk.0.") != std::string::npos,
+           "FQ1: like missing names tensor");
+  }
+
+  // Part 5: --reuse copies byte-identically; manifest always written with
+  // an encoder id; --no-manifest disables it.
+  {
+    const std::string prev = (dir / "fq1-prev.gguf").string();
+    Expect(Run(Q + " \"" + src + "\" \"" + prev + "\" FAST 2 > \"" + log +
+               "\" 2>&1") == 0,
+           "FQ1: reuse prev build");
+    // Default manifest was written beside the output.
+    Expect(std::filesystem::exists(prev + ".manifest.json"),
+           "FQ1: default manifest");
+    Expect(ReadFile(prev + ".manifest.json").find("\"encoder\"") !=
+               std::string::npos,
+           "FQ1: encoder id");
+    const std::string full = (dir / "fq1-full.gguf").string();
+    Expect(Run(Q + " --tensor-type =blk.0.attn_q.weight=Q8_0 \"" + src +
+               "\" \"" + full + "\" FAST 2 > \"" + log + "\" 2>&1") == 0,
+           "FQ1: reuse full build");
+    const std::string re = (dir / "fq1-re.gguf").string();
+    Expect(Run(Q + " --reuse \"" + prev +
+               "\" --tensor-type "
+               "=blk.0.attn_q.weight=Q8_0 \"" +
+               src + "\" \"" + re + "\" FAST 2 > \"" + log + "\" 2>&1") == 0,
+           "FQ1: reuse run: " + ReadFile(log));
+    Expect(ReadFile(log).find("reused ") != std::string::npos,
+           "FQ1: reuse printed");
+    Expect(ReadFile(re) == ReadFile(full), "FQ1: reuse byte-identical");
+    // --no-manifest disables the default.
+    const std::string nm = (dir / "fq1-nm.gguf").string();
+    std::filesystem::remove(nm + ".manifest.json");
+    Expect(Run(Q + " --no-manifest \"" + src + "\" \"" + nm + "\" FAST 2 > \"" +
+               log + "\" 2>&1") == 0,
+           "FQ1: no-manifest run");
+    Expect(!std::filesystem::exists(nm + ".manifest.json"),
+           "FQ1: no manifest file");
+  }
+
+  std::cout << "Part FQ1 (threads/hashes/like/reuse) PASS\n";
+}
+
+// ---- Part FQ3: provenance, seconds, verify-manifest ----
+void PartFQ3(const std::string& superroc_quant,
+             const std::filesystem::path& dir) {
+  const std::string Q = "\"" + superroc_quant + "\"";
+  const std::string src = MakeSynth(dir, "fq3-bf16.gguf", true);
+  const std::string log = (dir / "fq3.log").string();
+  auto q = [&](const std::string& out, const std::string& opts) {
+    return Run(Q + " " + opts + " \"" + src + "\" \"" + out +
+               "\" STRIX 2 > \"" + log + "\" 2>&1");
+  };
+
+  // 1. Flag accepted: KV stored after the tool keys, in command-line order,
+  // with the exact values; manifest lists them under "provenance" and in
+  // "quant_keys".
+  {
+    const std::string o = (dir / "fq3-p.gguf").string();
+    const std::string m = (dir / "fq3-p.json").string();
+    // NOTE: run first, THEN read the log (C++ argument order is unspecified).
+    int fq3prc = q(o, "--manifest \"" + m +
+                          "\" --provenance z.last=1 --provenance a.first=2");
+    Expect(fq3prc == 0, "FQ3: provenance run: " + ReadFile(log));
+    gqt::GgufFile f = gqt::LoadGgufHeaderOnly(o);
+    std::vector<std::string> qkeys;
+    std::map<std::string, std::string> qvals;
+    for (auto& [k, v] : f.kv) {
+      if (k.rfind("superroc.quant.", 0) == 0) {
+        qkeys.push_back(k);
+        if (v.type == gqt::ValType::kString)
+          qvals[k] = v.str;
+      }
+    }
+    Expect(qkeys.size() >= 5, "FQ3: quant key count");
+    Expect(qkeys[0] == "superroc.quant.tool", "FQ3: tool first");
+    Expect(qkeys[1] == "superroc.quant.recipe", "FQ3: recipe second");
+    Expect(qkeys[2] == "superroc.quant.format_version", "FQ3: version third");
+    Expect(qkeys[qkeys.size() - 2] == "superroc.quant.z.last",
+           "FQ3: provenance order 1");
+    Expect(qkeys[qkeys.size() - 1] == "superroc.quant.a.first",
+           "FQ3: provenance order 2");
+    Expect(qvals["superroc.quant.z.last"] == "1", "FQ3: prov value 1");
+    Expect(qvals["superroc.quant.a.first"] == "2", "FQ3: prov value 2");
+    const std::string mj = ReadFile(m);
+    Expect(mj.find("\"z.last\": \"1\"") != std::string::npos,
+           "FQ3: manifest provenance 1");
+    Expect(mj.find("\"a.first\": \"2\"") != std::string::npos,
+           "FQ3: manifest provenance 2");
+    Expect(mj.find("\"superroc.quant.z.last\": \"1\"") != std::string::npos,
+           "FQ3: manifest quant_keys 1");
+    Expect(mj.find("\"superroc.quant.a.first\": \"2\"") != std::string::npos,
+           "FQ3: manifest quant_keys 2");
+  }
+
+  // 2. Refusals: bad key, bad value, duplicate, collision — each exit 2
+  // naming the key. VALUE with '=' inside is accepted (split at the first).
+  {
+    const std::string o = (dir / "fq3-r.gguf").string();
+    auto refuse = [&](const std::string& prov, const std::string& named) {
+      const std::string cmd = Q + " --provenance \"" + prov + "\" \"" + src +
+                              "\" \"" + o + "\" STRIX 2 > \"" + log + "\" 2>&1";
+      // NOTE: run first, THEN read the log (argument order is unspecified).
+      int rrc = ExitCode(cmd);
+      std::string rlg = ReadFile(log);
+      Expect(rrc == 2, "FQ3: refuse " + prov + ": " + rlg);
+      Expect(rlg.find(named) != std::string::npos,
+             "FQ3: refusal names " + named + ": " + rlg);
+    };
+    refuse("ABC=1", "ABC");                                     // uppercase key
+    refuse("a b=1", "a b");                                     // space in key
+    refuse("=v", "bad key");                                    // empty key
+    refuse(std::string(49, 'a') + "=1", std::string(49, 'a'));  // too long
+    refuse("novalue", "novalue");                               // missing '='
+    std::string longval(513, 'x');
+    refuse("k=" + longval, "k");  // value too long
+    refuse("bad\tkey=1", "bad");  // control char in value path
+    refuse("tool=1", "tool");     // collisions with tool keys
+    refuse("recipe=1", "recipe");
+    refuse("format_version=1", "format_version");
+    refuse("like=1", "like");
+    refuse("imatrix.sha256=1", "imatrix.sha256");
+    refuse("imatrix=1", "imatrix");
+    refuse("post_pass=1", "post_pass");
+    refuse("output_tensor_type=1", "output_tensor_type");
+    refuse("token_embedding_type=1", "token_embedding_type");
+    refuse("lora.scale=1", "lora.scale");
+    refuse("lorax=1", "lorax");
+    // Duplicate key.
+    const std::string cmd = Q + " --provenance dup=1 --provenance dup=2 \"" +
+                            src + "\" \"" + o + "\" STRIX 2 > \"" + log +
+                            "\" 2>&1";
+    Expect(ExitCode(cmd) == 2, "FQ3: duplicate exits 2");
+    Expect(ReadFile(log).find("dup") != std::string::npos,
+           "FQ3: duplicate names key");
+    // '=' inside VALUE is fine.
+    // NOTE: run first, THEN read the log (argument order is unspecified).
+    int eqrc = q(o, "--provenance eq=a=b=c");
+    Expect(eqrc == 0, "FQ3: equals in value: " + ReadFile(log));
+    gqt::GgufFile f = gqt::LoadGgufHeaderOnly(o);
+    bool found = false;
+    for (auto& [k, v] : f.kv)
+      if (k == "superroc.quant.eq" && v.str == "a=b=c")
+        found = true;
+    Expect(found, "FQ3: equals value stored whole");
+  }
+
+  // 3. Bytes unchanged without the flag: two plain runs are identical and
+  // carry no user provenance keys; the manifest still has inputs source and
+  // the seconds split.
+  {
+    const std::string cache_home = (dir / "fq3cache").string();
+    std::filesystem::create_directories(cache_home);
+    const std::string o1 = (dir / "fq3-b1.gguf").string();
+    const std::string m1 = (dir / "fq3-b1.json").string();
+    const std::string o2 = (dir / "fq3-b2.gguf").string();
+    const std::string m2 = (dir / "fq3-b2.json").string();
+    // NOTE: run first, THEN read the log (argument order is unspecified).
+    int b1rc = Run("XDG_CACHE_HOME=\"" + cache_home + "\" " + Q +
+                   " --manifest \"" + m1 + "\" \"" + src + "\" \"" + o1 +
+                   "\" STRIX 2 > \"" + log + "\" 2>&1");
+    Expect(b1rc == 0, "FQ3: plain run 1: " + ReadFile(log));
+    Expect(Run("XDG_CACHE_HOME=\"" + cache_home + "\" " + Q + " --manifest \"" +
+               m2 + "\" \"" + src + "\" \"" + o2 + "\" STRIX 2 > \"" + log +
+               "\" 2>&1") == 0,
+           "FQ3: plain run 2");
+    Expect(ReadFile(o1) == ReadFile(o2), "FQ3: plain bytes identical");
+    gqt::GgufFile f = gqt::LoadGgufHeaderOnly(o1);
+    for (auto& [k, v] : f.kv) {
+      (void)v;
+      Expect(k.rfind("superroc.quant.z.", 0) != 0 &&
+                 k.rfind("superroc.quant.a.", 0) != 0 &&
+                 k != "superroc.quant.eq",
+             "FQ3: no user key without the flag");
+    }
+    const std::string mj = ReadFile(m1);
+    Expect(mj.find("\"source\": \"hashed\"") != std::string::npos,
+           "FQ3: inputs source present");
+    Expect(mj.find("\"seconds\"") != std::string::npos, "FQ3: seconds present");
+    for (const char* k : {"\"fetch\"", "\"encode\"", "\"write\"", "\"hash\""})
+      Expect(mj.find(k) != std::string::npos,
+             std::string("FQ3: seconds has ") + k);
+    Expect(mj.find("\"provenance\": {}") != std::string::npos,
+           "FQ3: empty provenance object");
+  }
+
+  // 4. verify-manifest passes on a good pair (explicit and default paths).
+  {
+    const std::string o = (dir / "fq3-v.gguf").string();
+    const std::string m = (dir / "fq3-v.json").string();
+    // NOTE: run first, THEN read the log (argument order is unspecified).
+    int vbrc = q(o, "--manifest \"" + m +
+                        "\" --provenance who=test --provenance why=fq3");
+    Expect(vbrc == 0, "FQ3: verify build: " + ReadFile(log));
+    const std::string vlog = (dir / "fq3-v.log").string();
+    // NOTE: run first, THEN read the log (argument order is unspecified).
+    int vrc = ExitCode(Q + " verify-manifest \"" + o + "\" \"" + m + "\" > \"" +
+                       vlog + "\" 2>&1");
+    Expect(vrc == 0, "FQ3: verify explicit pass: " + ReadFile(vlog));
+    // Default manifest path (OUT.manifest.json).
+    const std::string o2 = (dir / "fq3-vd.gguf").string();
+    Expect(q(o2, "--provenance who=test") == 0, "FQ3: verify default build");
+    int vdrc =
+        ExitCode(Q + " verify-manifest \"" + o2 + "\" > \"" + vlog + "\" 2>&1");
+    Expect(vdrc == 0, "FQ3: verify default pass: " + ReadFile(vlog));
+  }
+
+  // 5. verify-manifest fails (exit 4, one line per mismatch) on a tampered
+  // sha, size, and header key.
+  {
+    const std::string o = (dir / "fq3-v.gguf").string();
+    const std::string m = (dir / "fq3-v.json").string();
+    std::uint64_t bb = 0;
+    const std::string sha = gqt::Sha256File(o, &bb);
+    const std::string vlog = (dir / "fq3-vf.log").string();
+    // Tampered sha.
+    const std::string bad1 = (dir / "fq3-bad1.json").string();
+    {
+      std::string mj = ReadFile(m);
+      std::string needle = "\"sha256\": \"" + sha + "\"";
+      Expect(mj.find(needle) != std::string::npos,
+             "FQ3: output sha in manifest");
+      size_t p = mj.find(needle);
+      mj.replace(p + 11, 64, std::string(64, '0'));
+      WriteFile(bad1, mj);
+    }
+    int rc = ExitCode(Q + " verify-manifest \"" + o + "\" \"" + bad1 +
+                      "\" > \"" + vlog + "\" 2>&1");
+    Expect(rc == 4, "FQ3: bad sha exits 4, got " + std::to_string(rc));
+    Expect(ReadFile(vlog).find("output.sha256") != std::string::npos,
+           "FQ3: bad sha names field");
+    // Tampered provenance value.
+    const std::string bad2 = (dir / "fq3-bad2.json").string();
+    {
+      std::string mj = ReadFile(m);
+      Expect(mj.find("\"why\": \"fq3\"") != std::string::npos,
+             "FQ3: provenance in manifest");
+      size_t p = mj.find("\"why\": \"fq3\"");
+      mj.replace(p, std::string("\"why\": \"fq3\"").size(),
+                 "\"why\": \"tampered\"");
+      WriteFile(bad2, mj);
+    }
+    rc = ExitCode(Q + " verify-manifest \"" + o + "\" \"" + bad2 + "\" > \"" +
+                  vlog + "\" 2>&1");
+    Expect(rc == 4, "FQ3: bad key exits 4, got " + std::to_string(rc));
+    Expect(ReadFile(vlog).find("superroc.quant.why") != std::string::npos,
+           "FQ3: bad key names key: " + ReadFile(vlog));
+    // Crossed pair: another output's manifest.
+    const std::string o3 = (dir / "fq3-vx.gguf").string();
+    Expect(q(o3, "--provenance who=other") == 0, "FQ3: cross build");
+    rc = ExitCode(Q + " verify-manifest \"" + o3 + "\" \"" + m + "\" > \"" +
+                  vlog + "\" 2>&1");
+    Expect(rc == 4, "FQ3: crossed pair exits 4");
+    Expect(ReadFile(vlog).find("mismatch") != std::string::npos,
+           "FQ3: crossed pair reports mismatch");
+  }
+
+  std::cout << "Part FQ3 (provenance/seconds/verify-manifest) PASS\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -689,6 +1157,8 @@ int main(int argc, char** argv) {
   Part2(dir);
   Part3();
   Part4(superroc_quant, dir);
+  PartFQ1(superroc_quant, dir);
+  PartFQ3(superroc_quant, dir);
 
   std::filesystem::remove_all(dir, ec);
   std::cout << "superroc_quant_rules_test PASS\n";

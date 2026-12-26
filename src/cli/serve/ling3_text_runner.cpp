@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/native_messages.hpp"
 #include "src/core/canonical.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_identity.hpp"
@@ -33,8 +34,11 @@ namespace lgchat = superroc::models::ling3::chat;
 /// Stability identity for a saved Ling continuation. The recurrent state and
 /// the MLA latent cache are both layout-sensitive, so this covers the model
 /// family, the tokenizer, the template and the payload version.
-constexpr std::string_view kLing3StateAbi = "ling3-bailingmoe3-session-v1";
-constexpr std::uint32_t kLing3PayloadVersion = 1;
+/// v2: an image's rows and columns are counted from its middle and the text
+/// after it goes on one position later; an older state with an image in it
+/// holds other rotations and must not be continued.
+constexpr std::string_view kLing3StateAbi = "ling3-bailingmoe3-session-v2";
+constexpr std::uint32_t kLing3PayloadVersion = 2;
 
 bool IsLing3Sha256Hex(std::string_view value) noexcept {
   return value.size() == 64 &&
@@ -108,21 +112,6 @@ struct LingImagePlan final : TextPromptContext {
   models::ling3::vision::PreparedPrompt prepared;
 };
 
-std::string ToLingRoleName(tokenization::ChatRole role) {
-  switch (role) {
-    case tokenization::ChatRole::kSystem:
-    case tokenization::ChatRole::kDeveloper:
-      return "system";
-    case tokenization::ChatRole::kUser:
-      return "user";
-    case tokenization::ChatRole::kAssistant:
-      return "assistant";
-    case tokenization::ChatRole::kTool:
-      return "tool";
-  }
-  return "user";
-}
-
 }  // namespace
 
 TextRunnerMeasuredResources Ling3RunnerState::MeasuredResources()
@@ -186,6 +175,8 @@ TextRunnerDescriptor Ling3TextRunner::Descriptor() const {
       model_->backend() == models::ling3::BackendKind::kRocm;
   d.capabilities.snapshot = can_snapshot;
   d.capabilities.fork = can_snapshot;
+  // Every copy is a host buffer of its own: dropping one frees its memory.
+  d.capabilities.snapshot_device_copies = can_snapshot;
   // Prompt-prefix reuse was turned OFF while speculative decoding is on,
   // because a speculative step advances the runner position by 1..n per
   // scheduler step and the reuse path validates that position against
@@ -246,11 +237,9 @@ TextRunnerResourceClaim Ling3TextRunner::ResourceClaim() const {
   // session bytes (MeasuredResources) are far above the placeholder.
   c.per_request_state_bytes = std::nullopt;
   c.temporary_scratch_bytes = scratch;
-  // Eight prompt-end snapshots of about 3K tokens: the KDA states are fixed
-  // (tens of MB) and the MLA rows grow by kv_a floats per MLA layer and
-  // token. Snapshots larger than the room left are refused by the pool.
-  c.retained_snapshot_capacity_bytes =
-      8 * (model_->SessionSnapshotBytesAt(/*position=*/3200));
+  // The copies are host buffers of their own, so free memory limits them. With
+  // little of it, eight conversations of 3,200 tokens stay.
+  ClaimHostSnapshots(c, 8 * model_->SessionSnapshotBytesAt(3200));
   c.requires_device_runtime_lock =
       model_->backend() == models::ling3::BackendKind::kRocm;
   return c;
@@ -282,13 +271,20 @@ std::vector<TextRunnerToken> Ling3TextRunner::Tokenize(
   return std::vector<TextRunnerToken>(ids.begin(), ids.end());
 }
 
+std::vector<TextRunnerToken> Ling3TextRunner::TokenizeText(
+    std::string_view text) const {
+  const auto ids = model_->tokenizer().Encode(text, /*add_bos=*/false,
+                                              /*parse_special=*/false);
+  return std::vector<TextRunnerToken>(ids.begin(), ids.end());
+}
+
 TextGenerationBackend::InitialOutputState Ling3TextRunner::InitialOutputState(
     const ChatRequest& request) const {
   // The thinking-on generation prompt ends in an open <think>, so the reply
   // starts in reasoning and the API surface routes that text to
   // reasoning_content until the block closes. Off keeps the base runner's
   // auto state.
-  return request.reasoning.enabled.value_or(false)
+  return request.reasoning.enabled.value_or(lgchat::kThinksByDefault)
              ? TextGenerationBackend::InitialOutputState::kReasoning
              : TextGenerationBackend::InitialOutputState::kAuto;
 }
@@ -297,13 +293,8 @@ std::optional<std::vector<TextRunnerToken>> Ling3TextRunner::RenderAndTokenize(
     const ChatRequest& request) const {
   std::vector<lgchat::Message> messages;
   messages.reserve(request.messages.size());
-  for (const auto& m : request.messages) {
-    lgchat::Message out;
-    out.role = ToLingRoleName(m.role);
-    out.content = m.content;
-    out.reasoning = m.thought;
-    messages.push_back(std::move(out));
-  }
+  for (const auto& m : request.messages)
+    messages.push_back(NativeMessage<lgchat::Message>(m));
 
   std::vector<lgchat::Tool> tools;
   tools.reserve(request.tools.size());
@@ -325,7 +316,8 @@ std::optional<std::vector<TextRunnerToken>> Ling3TextRunner::RenderAndTokenize(
   std::vector<core::TextSpan> spans;
   auto rendered = lgchat::RenderChat(
       messages, tools,
-      /*enable_thinking=*/request.reasoning.enabled.value_or(false),
+      /*enable_thinking=*/
+      request.reasoning.enabled.value_or(lgchat::kThinksByDefault),
       /*add_generation_prompt=*/true, &error, &spans);
   if (!rendered.has_value()) {
     return std::nullopt;
@@ -397,8 +389,8 @@ TextPrefillStep Ling3TextRunner::Prefill(
           prompt.begin() + static_cast<std::ptrdiff_t>(i + take));
       std::string error;
       // Only the chunk that ends the prompt has its logits read (the
-      // decode below); with SUPERROC_LING3_HEAD_LAST=1 Session::EvaluateBatch
-      // skips the LM head for the others.
+      // decode below); Session::EvaluateBatch skips the LM head for the
+      // others.
       const bool last_chunk = end == prompt.size();
       if (!session.EvaluateBatch(chunk, &error, last_chunk)) {
         std::fprintf(stderr,
@@ -611,6 +603,7 @@ TextDecodeStep Ling3TextRunner::DecodeStep(
   }
   // `drafted_now` counts what the head produced; the accepted ones are the
   // selections after the first that we actually emitted.
+  step.draft_rounds = drafted_now > 0 ? 1 : 0;
   step.draft_tokens = drafted_now;
   step.draft_accepted_tokens = consumed.empty() ? 0 : consumed.size() - 1;
   return step;
@@ -641,6 +634,11 @@ struct Ling3RunnerSnapshot final : public TextRunnerSnapshot {
 std::size_t Ling3TextRunner::SnapshotPayloadBytes(
     const TextRunnerState& state) const {
   return RequireLing3State(state).session().SnapshotBytes();
+}
+
+std::optional<std::size_t> Ling3TextRunner::SavedConversationBytes(
+    std::size_t tokens, const TextRunnerState*) const {
+  return model_->SessionSnapshotBytesAt(static_cast<std::uint32_t>(tokens));
 }
 
 std::unique_ptr<TextRunnerSnapshot> Ling3TextRunner::Snapshot(
@@ -835,7 +833,7 @@ std::optional<TextPreparedPrompt> Ling3TextRunner::PreparePrompt(
     std::sort(parts.begin(), parts.end(), [](const auto* a, const auto* b) {
       return a->offset < b->offset;
     });
-    std::string content = message.content;
+    std::string content = tokenization::TextWithInstructions(message);
     for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
       const auto& image = **it;
       if (!image.bytes || image.bytes->empty()) {
@@ -874,10 +872,8 @@ std::optional<TextPreparedPrompt> Ling3TextRunner::PreparePrompt(
       std::reverse(plan->grids.begin() + static_cast<std::ptrdiff_t>(base),
                    plan->grids.end());
     }
-    lgchat::Message out;
-    out.role = ToLingRoleName(message.role);
+    auto out = NativeMessage<lgchat::Message>(message);
     out.content = std::move(content);
-    out.reasoning = message.thought;
     messages.push_back(std::move(out));
   }
 
@@ -893,7 +889,8 @@ std::optional<TextPreparedPrompt> Ling3TextRunner::PreparePrompt(
   std::string error;
   auto rendered = lgchat::RenderChat(
       messages, tools,
-      /*enable_thinking=*/request.reasoning.enabled.value_or(false),
+      /*enable_thinking=*/
+      request.reasoning.enabled.value_or(lgchat::kThinksByDefault),
       /*add_generation_prompt=*/true, &error);
   if (!rendered.has_value()) {
     throw std::invalid_argument(error.empty() ? "Ling chat render failed"
@@ -936,7 +933,9 @@ std::optional<TextPreparedPrompt> Ling3TextRunner::PreparePrompt(
   }
 
   crypto::Sha256Hasher hasher;
-  const std::uint8_t tag[] = {'l', 'v', 'v', '2'};
+  // The token ids, the sizes and the pixels decide the positions; the tag
+  // stands for the rule that turns them into positions.
+  const std::uint8_t tag[] = {'l', 'v', 'v', '3'};
   hasher.Update(tag);
   std::vector<std::uint8_t> running;
   std::size_t cursor = 0;

@@ -17,6 +17,7 @@
 #include "src/core/mapped_prefetch.hpp"
 #include "src/core/model_config.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/text_sampling_defaults.hpp"
 
 namespace {
 
@@ -490,6 +491,9 @@ void TestTensorOverlay() {
   const auto base_path = temp_dir / "model.gguf";
   const auto overlay_path = temp_dir / "overlay.gguf";
   const auto wrong_path = temp_dir / "wrong.gguf";
+  const auto first_path = temp_dir / "first.gguf";
+  const auto second_path = temp_dir / "second.gguf";
+  const auto none_path = temp_dir / "none.gguf";
 
   GgufBuilder base;
   base.AddMetadataString("general.architecture", "qwen35");
@@ -503,9 +507,23 @@ void TestTensorOverlay() {
                     superroc::core::GgmlType::kF32, 128);
   GgufBuilder wrong;
   wrong.AddTensor("output_norm.weight", {8}, superroc::core::GgmlType::kF32, 0);
+  GgufBuilder first;
+  first.AddTensor("blk.0.attn_output.weight", {8, 4},
+                  superroc::core::GgmlType::kF32, 0);
+  GgufBuilder second;
+  second.AddTensor("blk.0.attn_output.weight", {8, 4},
+                   superroc::core::GgmlType::kF16, 0);
+  second.AddTensor("output_norm.weight", {4}, superroc::core::GgmlType::kBF16,
+                   64);
+  GgufBuilder none;
+  none.AddTensor("blk.99.not_in_the_model.weight", {4},
+                 superroc::core::GgmlType::kF32, 0);
   WriteBinaryFile(base_path, base.Build(128));
   WriteBinaryFile(overlay_path, overlay.Build(256));
   WriteBinaryFile(wrong_path, wrong.Build(64));
+  WriteBinaryFile(first_path, first.Build(128));
+  WriteBinaryFile(second_path, second.Build(256));
+  WriteBinaryFile(none_path, none.Build(64));
 
   std::string err;
   setenv("SUPERROC_TENSOR_OVERLAY", overlay_path.c_str(), 1);
@@ -552,6 +570,84 @@ void TestTensorOverlay() {
              base_path, &err, superroc::core::GgufReader::FileRole::kSidecar) !=
              nullptr,
          "A sidecar is not checked against the overlay: " + err);
+  // Two files with different tensors: both replace the model's copies.
+  setenv("SUPERROC_TENSOR_OVERLAY",
+         (first_path.string() + ";" + second_path.string()).c_str(), 1);
+  {
+    err.clear();
+    const auto reader = superroc::core::GgufReader::OpenFile(base_path, &err);
+    Expect(reader != nullptr, "Two overlay files open: " + err);
+    Expect(reader->FindTensor("blk.0.attn_output.weight")->type ==
+               superroc::core::GgmlType::kF16,
+           "Two files holding one tensor: the later file wins");
+    Expect(reader->FindTensor("output_norm.weight")->type ==
+               superroc::core::GgmlType::kBF16,
+           "Two files with different tensors: both replace");
+    Expect(reader->GetTensorCount() == 2, "Two files keep the tensor count");
+    Expect(reader->GetMappedRegions().size() == 3,
+           "Two files add two mapped regions");
+  }
+  // The other order: the first file now wins the shared tensor.
+  setenv("SUPERROC_TENSOR_OVERLAY",
+         (second_path.string() + ";" + first_path.string()).c_str(), 1);
+  {
+    err.clear();
+    const auto reader = superroc::core::GgufReader::OpenFile(base_path, &err);
+    Expect(reader != nullptr, "Swapped overlay files open: " + err);
+    Expect(reader->FindTensor("blk.0.attn_output.weight")->type ==
+               superroc::core::GgmlType::kF32,
+           "Swapped files: the later file wins again");
+    Expect(reader->FindTensor("output_norm.weight")->type ==
+               superroc::core::GgmlType::kBF16,
+           "Swapped files keep the tensor only one file holds");
+  }
+  // A wrong dimension in the second file fails the load.
+  setenv("SUPERROC_TENSOR_OVERLAY",
+         (first_path.string() + ";" + wrong_path.string()).c_str(), 1);
+  {
+    err.clear();
+    Expect(superroc::core::GgufReader::OpenFile(base_path, &err) == nullptr &&
+               err.find("output_norm.weight") != std::string::npos,
+           "A wrong dimension in the second file is refused: " + err);
+  }
+  // A missing second file fails the load with its name in the message.
+  const std::string missing = (temp_dir / "missing.gguf").string();
+  setenv("SUPERROC_TENSOR_OVERLAY",
+         (first_path.string() + ";" + missing).c_str(), 1);
+  {
+    err.clear();
+    Expect(superroc::core::GgufReader::OpenFile(base_path, &err) == nullptr &&
+               err.find(missing) != std::string::npos,
+           "A missing second file is refused with its name: " + err);
+  }
+  // A file with no fitting tensor is dropped: the load reads as one file.
+  setenv("SUPERROC_TENSOR_OVERLAY",
+         (none_path.string() + ";" + first_path.string()).c_str(), 1);
+  {
+    err.clear();
+    const auto reader = superroc::core::GgufReader::OpenFile(base_path, &err);
+    Expect(reader != nullptr,
+           "A fitting file after a dropped one opens: " + err);
+    Expect(reader->FindTensor("blk.0.attn_output.weight")->type ==
+               superroc::core::GgmlType::kF32,
+           "The dropped file changes nothing");
+    Expect(reader->GetMappedRegions().size() == 2,
+           "The dropped file adds no mapped region");
+  }
+  // A trailing or leading ';' adds no file: both read exactly like one file.
+  for (const std::string value :
+       {first_path.string() + ";", ";" + first_path.string()}) {
+    setenv("SUPERROC_TENSOR_OVERLAY", value.c_str(), 1);
+    err.clear();
+    const auto reader = superroc::core::GgufReader::OpenFile(base_path, &err);
+    Expect(reader != nullptr,
+           "An overlay list with an empty piece opens: " + err);
+    Expect(reader->FindTensor("blk.0.attn_output.weight")->type ==
+                   superroc::core::GgmlType::kF32 &&
+               reader->GetTensorCount() == 2 &&
+               reader->GetMappedRegions().size() == 2,
+           "An empty piece behaves like the single file");
+  }
   unsetenv("SUPERROC_TENSOR_OVERLAY");
   std::filesystem::remove_all(temp_dir);
 }
@@ -760,6 +856,92 @@ void TestVisionMetadataArrays() {
          "deepstack flags are retained");
 }
 
+void TestFileSampling() {
+  using superroc::sampling::FileSampling;
+  using superroc::sampling::ReadFileSampling;
+  using superroc::sampling::ResolveTextSampling;
+  using superroc::sampling::SamplingConfig;
+  using superroc::sampling::SamplingOverrides;
+  using superroc::sampling::TextModelPreset;
+  const auto read = [](GgufBuilder& builder) {
+    auto bytes = builder.Build();
+    auto reader =
+        superroc::core::GgufReader::OpenMemory(bytes.data(), bytes.size());
+    Expect(reader != nullptr, "a file with sampling keys parses");
+    return ReadFileSampling(*reader);
+  };
+  GgufBuilder full;
+  full.AddMetadataInt32("general.sampling.top_k", 64);
+  full.AddMetadataFloat32("general.sampling.top_p", 0.95F);
+  full.AddMetadataFloat32("general.sampling.temp", 1.0F);
+  const FileSampling file = read(full);
+  Expect(file.temperature == 1.0F && file.top_k == 64 && file.top_p == 0.95F &&
+             !file.min_p && !file.repeat_penalty && !file.repeat_last_n,
+         "the file's recommendation is read, what it leaves out stays empty");
+
+  // A family without a preset takes the file's values.
+  auto got = ResolveTextSampling(TextModelPreset::kUnspecified, false,
+                                 SamplingConfig{}, SamplingOverrides{}, file);
+  Expect(got.temperature == 1.0F && got.top_k == 64 && got.top_p == 0.95F &&
+             got.min_p == 0.0F && got.repeat_penalty == 1.0F,
+         "a server without sampling flags follows the file");
+  // The operator's own flags win one by one.
+  SamplingOverrides supplied;
+  supplied.temperature = true;
+  got = ResolveTextSampling(TextModelPreset::kUnspecified, true,
+                            SamplingConfig{}, supplied, file);
+  Expect(got.temperature == 0.0F && got.top_k == 64 &&
+             got.can_use_unmodified_argmax(),
+         "--temperature 0 stays greedy");
+  // Presets know what changes without thinking; a file does not.
+  got = ResolveTextSampling(TextModelPreset::kQwen38, false, SamplingConfig{},
+                            SamplingOverrides{}, file);
+  Expect(got.temperature == 0.7F && got.top_k == 20 && got.top_p == 0.8F,
+         "a preset is not touched by the file");
+
+  GgufBuilder none;
+  none.AddMetadataString("general.architecture", "gemma4");
+  got = ResolveTextSampling(TextModelPreset::kUnspecified, true,
+                            SamplingConfig{}, SamplingOverrides{}, read(none));
+  Expect(got.temperature == 0.0F && got.top_k == 0 && got.top_p == 1.0F,
+         "a file without the keys stays greedy");
+
+  // Two families whose files carry no keys: their makers' values.
+  GgufBuilder flint;
+  flint.AddMetadataString("general.architecture", "flint");
+  const FileSampling flint_values = read(flint);
+  Expect(flint_values.temperature == 1.0F && flint_values.top_k == 20 &&
+             flint_values.top_p == 0.95F && !flint_values.min_p,
+         "a Flint file without keys");
+  GgufBuilder nemochonk;
+  nemochonk.AddMetadataString("general.architecture", "nemochonk");
+  const FileSampling nemochonk_values = read(nemochonk);
+  Expect(nemochonk_values.temperature == 1.0F && !nemochonk_values.top_k &&
+             nemochonk_values.top_p == 1.0F && nemochonk_values.min_p == 0.005F,
+         "a NemoChonk file without keys");
+  GgufBuilder own;
+  own.AddMetadataString("general.architecture", "flint");
+  own.AddMetadataFloat32("general.sampling.temp", 0.5F);
+  const FileSampling own_values = read(own);
+  Expect(
+      own_values.temperature == 0.5F && !own_values.top_k && !own_values.top_p,
+      "a file with a key of its own is taken as it is");
+
+  GgufBuilder bad;
+  bad.AddMetadataFloat32("general.sampling.temp",
+                         std::numeric_limits<float>::quiet_NaN());
+  bad.AddMetadataFloat32("general.sampling.top_p", 0.0F);
+  bad.AddMetadataFloat32("general.sampling.min_p", 1.5F);
+  bad.AddMetadataInt32("general.sampling.top_k", -1);
+  bad.AddMetadataFloat32("general.sampling.penalty_repeat", 0.0F);
+  bad.AddMetadataString("general.sampling.penalty_last_n", "64");
+  const FileSampling refused = read(bad);
+  Expect(!refused.temperature && !refused.top_p && !refused.min_p &&
+             !refused.top_k && !refused.repeat_penalty &&
+             !refused.repeat_last_n,
+         "values that no request could use are left out");
+}
+
 void TestNarrowIntegerArrays() {
   // Writers store small integer lists in the narrowest type. Each width must
   // decode, and an array must never read back as a scalar.
@@ -856,6 +1038,7 @@ int main() {
   TestIntegerRoutingTensor();
   TestVisionMetadataArrays();
   TestNarrowIntegerArrays();
+  TestFileSampling();
   std::cout << "Running GgufReader unit tests...\n";
   TestBasicGgufParsing();
   TestQwen38_27BParsing();

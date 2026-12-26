@@ -586,6 +586,9 @@ void CommittedBackingPool::WaitForGrowth() {
   if (ahead_.joinable())
     ahead_.join();
 }
+std::size_t CommittedBackingPool::CapacityBytes() const noexcept {
+  return state_->capacity * state_->block_bytes;
+}
 std::size_t CommittedBackingPool::BlockCount() const noexcept {
   return state_->committed.load(std::memory_order_acquire);
 }

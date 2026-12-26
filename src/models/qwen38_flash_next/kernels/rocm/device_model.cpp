@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,11 +31,13 @@
 #include "src/core/rocm_fp4/q4_dense69.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "src/models/qwen38_flash_next/batch_switches.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/q4route74.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
+#include "src/models/qwen38_flash_next/staging_limits.hpp"
 
 namespace superroc::models::qwen38_flash_next::rocm {
 namespace {
@@ -125,79 +129,82 @@ void QuantizeRowQ8_0(const float* x, std::uint8_t* out, std::size_t k) {
   }
 }
 
-// FLASHNEXT: expand one tensor's rows to plain F32 on the host. Covers the
-// ROC artifact's Q5_K token_embd, Q6_K output and F16 ple_conv1d; the device
-// tensors then carry kF32 and every existing float-reading kernel works.
-bool HostF32Rows(const TensorRef& t, std::vector<float>* rows) {
-  if (t.empty() || rows == nullptr) {
-    return false;
-  }
-  const std::size_t cols = static_cast<std::size_t>(t.cols);
-  const std::size_t count = cols * static_cast<std::size_t>(t.rows);
-  rows->assign(count, 0.0F);
-  const auto* base = static_cast<const std::uint8_t*>(t.data);
-  switch (t.type) {
+// FLASHNEXT: the formats HostF32Rows expands to plain F32 on the host. Covers
+// the ROC artifact's Q5_K token_embd, Q6_K output and F16 ple_conv1d; the
+// device tensors then carry kF32 and every existing float-reading kernel works.
+bool HasHostF32(core::GgmlType type) {
+  switch (type) {
     case core::GgmlType::kQ4_K:
     case core::GgmlType::kQ5_K:
-    case core::GgmlType::kQ6_K: {
-      const std::size_t row_bytes = t.RowBytes();
-      for (std::size_t r = 0; r < static_cast<std::size_t>(t.rows); ++r) {
-        if (t.type == core::GgmlType::kQ4_K) {
-          // Qwen4 Q4_K_M embedding table.
-          superroc::quant::DequantizeQ4_K(base + r * row_bytes,
-                                          rows->data() + r * cols, cols);
-        } else if (t.type == core::GgmlType::kQ5_K) {
-          superroc::quant::DequantizeQ5_K(base + r * row_bytes,
-                                          rows->data() + r * cols, cols);
-        } else {
-          superroc::quant::DequantizeQ6_K(base + r * row_bytes,
-                                          rows->data() + r * cols, cols);
-        }
-      }
-      return true;
-    }
+    case core::GgmlType::kQ6_K:
+    case core::GgmlType::kIQ4_NL:
+    case core::GgmlType::kIQ4_XS:
+    case core::GgmlType::kQ4_0:
+    case core::GgmlType::kQ4_1:
+    case core::GgmlType::kQ5_0:
+    case core::GgmlType::kQ8_0:
     case core::GgmlType::kQ4_0_ROCMFP4:
-    case core::GgmlType::kQ4_0_ROCMFP4_FAST: {
-      const std::size_t row_bytes = t.RowBytes();
-      for (std::size_t r = 0; r < static_cast<std::size_t>(t.rows); ++r) {
-        if (t.type == core::GgmlType::kQ4_0_ROCMFP4) {
-          superroc::quant::DequantizeROCMFP4_Dual(
-              base + r * row_bytes, rows->data() + r * cols, cols);
-        } else {
-          superroc::quant::DequantizeROCMFP4_Fast(
-              base + r * row_bytes, rows->data() + r * cols, cols);
-        }
-      }
+    case core::GgmlType::kQ4_0_ROCMFP4_FAST:
+    case core::GgmlType::kF16:
+    case core::GgmlType::kBF16:
       return true;
-    }
-    case core::GgmlType::kF16: {
-      const auto* bits =
-          static_cast<const std::uint16_t*>(static_cast<const void*>(base));
-      for (std::size_t i = 0; i < count; ++i) {
-        (*rows)[i] = superroc::quant::Fp16ToFloat(bits[i]);
-      }
-      return true;
-    }
-    case core::GgmlType::kQ8_0: {
-      const std::size_t row_bytes = t.RowBytes();
-      for (std::size_t r = 0; r < static_cast<std::size_t>(t.rows); ++r) {
-        superroc::quant::DequantizeQ8_0(base + r * row_bytes,
-                                        rows->data() + r * cols, cols);
-      }
-      return true;
-    }
-    case core::GgmlType::kBF16: {
-      // Qwen4 stores ple_conv1d as BF16: exact widening to F32.
-      for (std::size_t i = 0; i < count; ++i) {
-        std::uint16_t bits = 0;
-        std::memcpy(&bits, base + 2 * i, sizeof(bits));
-        const std::uint32_t f = static_cast<std::uint32_t>(bits) << 16;
-        std::memcpy(rows->data() + i, &f, sizeof(float));
-      }
-      return true;
-    }
     default:
       return false;
+  }
+}
+
+/// Expands `count` rows from `first` of a tensor whose type HasHostF32 knows.
+void HostF32Rows(const TensorRef& t, std::size_t first, std::size_t count,
+                 float* out) {
+  const auto cols = static_cast<std::size_t>(t.cols);
+  const std::size_t row_bytes = t.RowBytes();
+  const auto* base =
+      static_cast<const std::uint8_t*>(t.data) + first * row_bytes;
+  const auto decode = [&](auto row) {
+    for (std::size_t r = 0; r < count; ++r)
+      row(base + r * row_bytes, out + r * cols, cols);
+  };
+  switch (t.type) {
+    case core::GgmlType::kQ4_K:
+      return decode(superroc::quant::DequantizeQ4_K);
+    case core::GgmlType::kQ5_K:
+      return decode(superroc::quant::DequantizeQ5_K);
+    case core::GgmlType::kQ6_K:
+      return decode(superroc::quant::DequantizeQ6_K);
+    case core::GgmlType::kIQ4_NL:
+      return decode(superroc::quant::DequantizeIQ4_NL);
+    case core::GgmlType::kIQ4_XS:
+      return decode(superroc::quant::DequantizeIQ4_XS);
+    case core::GgmlType::kQ4_0:
+      return decode(superroc::quant::DequantizeQ4_0);
+    case core::GgmlType::kQ4_1:
+      return decode(superroc::quant::DequantizeQ4_1);
+    case core::GgmlType::kQ5_0:
+      return decode(superroc::quant::DequantizeQ5_0);
+    case core::GgmlType::kQ8_0:
+      return decode(superroc::quant::DequantizeQ8_0);
+    case core::GgmlType::kQ4_0_ROCMFP4:
+      return decode(superroc::quant::DequantizeROCMFP4_Dual);
+    case core::GgmlType::kQ4_0_ROCMFP4_FAST:
+      return decode(superroc::quant::DequantizeROCMFP4_Fast);
+    case core::GgmlType::kF16:
+      return decode([](const std::uint8_t* in, float* to, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+          std::uint16_t bits = 0;
+          std::memcpy(&bits, in + 2 * i, sizeof(bits));
+          to[i] = superroc::quant::Fp16ToFloat(bits);
+        }
+      });
+    default:
+      // BF16: exact widening.
+      return decode([](const std::uint8_t* in, float* to, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+          std::uint16_t bits = 0;
+          std::memcpy(&bits, in + 2 * i, sizeof(bits));
+          const std::uint32_t f = static_cast<std::uint32_t>(bits) << 16;
+          std::memcpy(to + i, &f, sizeof(float));
+        }
+      });
   }
 }
 
@@ -263,6 +270,8 @@ std::size_t DeviceRowBytes(const DeviceTensor& t) noexcept {
       return static_cast<std::size_t>(t.cols) * 2;
     case core::GgmlType::kQ8_0:
       return static_cast<std::size_t>(t.cols / 32) * 34;
+    case core::GgmlType::kIQ4_XS:
+      return static_cast<std::size_t>(t.cols / 256) * 136;
     case core::GgmlType::kQ4_K:
       return static_cast<std::size_t>(t.cols / 256) * 144;
     case core::GgmlType::kQ5_K:
@@ -305,6 +314,8 @@ struct Uploader {
   bool ok{true};
   std::uint32_t shard_base{0};
   std::uint64_t requested{0};
+  /// max_half_cols before the first drafter tensor (staging_limits.hpp).
+  std::size_t trunk_half_cols{1};
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
 
@@ -315,12 +326,57 @@ struct Uploader {
     ok = false;
   }
 
+  /// `what` could not be queued, often because an earlier job of the upload
+  /// failed: then its own text is in *error and stays.
+  void UploadFailed(const std::string& what) {
+    if (error != nullptr && !error->empty()) {
+      ok = false;
+    } else {
+      Fail("upload failed for " + what);
+    }
+  }
+
   [[nodiscard]] hipError_t Allocate(void** pointer, std::size_t size) {
     requested += size;
     if (Measuring()) {
       return hipSuccess;
     }
     return weights->Allocate(pointer, size);
+  }
+
+  /// Allocates `size` bytes for a second form of file tensors, `what` in
+  /// error messages, and queues `pack` to write it. `pack` runs on a thread of
+  /// the upload and reads the mapped file, which outlives Finish.
+  template<class Pack>
+  const void* View(const char* what, std::size_t size, Pack pack) {
+    void* ptr = nullptr;
+    if (!ok) {
+      return nullptr;
+    }
+    if (Allocate(&ptr, size) != hipSuccess) {
+      Fail(std::string("allocation failed for ") + what);
+      return nullptr;
+    }
+    if (Measuring()) {
+      return nullptr;
+    }
+    allocations.push_back(ptr);
+    bytes += size;
+    const auto fill = [name = std::string(what),
+                       pack = std::move(pack)](std::uint8_t* out) {
+      if constexpr (std::is_same_v<decltype(pack(out)), std::string>) {
+        const std::string failure = pack(out);
+        return failure.empty() ? failure : name + ": " + failure;
+      } else {
+        pack(out);
+        return std::string();
+      }
+    };
+    if (!stager.Build(size, ptr, fill, error)) {
+      UploadFailed(what);
+      return nullptr;
+    }
+    return ptr;
   }
 
   DeviceTensor Copy(const TensorRef& t) {
@@ -384,18 +440,20 @@ struct Uploader {
     return d;
   }
 
-  // FLASHNEXT: upload rows already dequantised to F32 on the host (see
-  // HostF32Rows). Same contract as Copy -- tail margin included so the
-  // 256-wide GEMM tier's row over-read stays inside the allocation -- but
-  // the payload comes from host memory instead of a mapped shard.
-  DeviceTensor CopyHostF32(const TensorRef& t, const float* rows) {
+  /// Rows the host converts, `row_bytes` each on the device, in an allocation
+  /// of their own: the measure pass plans no pool bytes for them. Same contract
+  /// as Copy: the tail margin keeps the 256-wide GEMM tier's row over-read
+  /// inside the allocation. `convert(first, count, out)` runs on the threads
+  /// of the upload, a piece of the tensor in each call.
+  template<class Convert>
+  DeviceTensor CopyConverted(const TensorRef& t, core::GgmlType type,
+                             std::size_t row_bytes, Convert convert) {
     DeviceTensor d;
-    if (t.empty() || !ok) {
+    if (!ok || Measuring()) {
       return d;
     }
-    const std::size_t count =
-        static_cast<std::size_t>(t.rows) * static_cast<std::size_t>(t.cols);
-    const std::size_t size = count * sizeof(float);
+    const auto rows = static_cast<std::size_t>(t.rows);
+    const std::size_t size = row_bytes * rows;
     void* ptr = nullptr;
     if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess) {
       Fail("hipMalloc failed for host-converted " + std::string(t.name));
@@ -403,18 +461,46 @@ struct Uploader {
     }
     allocations.push_back(ptr);
     bytes += size + kTailMargin;
-    if (hipMemcpy(ptr, rows, size, hipMemcpyHostToDevice) != hipSuccess) {
-      Fail("host-converted upload failed for " + std::string(t.name));
-      return d;
+    const std::size_t piece =
+        std::max<std::size_t>(1, (std::size_t{16} << 20) / row_bytes);
+    for (std::size_t first = 0; first < rows; first += piece) {
+      const std::size_t count = std::min(piece, rows - first);
+      const auto fill = [convert, first, count](std::uint8_t* out) {
+        convert(first, count, out);
+        return std::string();
+      };
+      if (!stager.Build(count * row_bytes,
+                        static_cast<std::uint8_t*>(ptr) + first * row_bytes,
+                        fill, error)) {
+        UploadFailed(std::string(t.name));
+        return d;
+      }
     }
     (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin,
                          nullptr);
     d.data = ptr;
-    d.type = core::GgmlType::kF32;
+    d.type = type;
     d.cols = static_cast<std::uint32_t>(t.cols);
     d.rows = static_cast<std::uint32_t>(t.rows);
     d.experts = static_cast<std::uint32_t>(t.experts);
     return d;
+  }
+
+  // FLASHNEXT: a tensor whose device kernels read floats only.
+  DeviceTensor CopyHostF32(const TensorRef& t) {
+    if (t.empty() || !ok) {
+      return DeviceTensor{};
+    }
+    if (!HasHostF32(t.type)) {
+      Fail("host dequantisation failed for " + std::string(t.name));
+      return DeviceTensor{};
+    }
+    return CopyConverted(
+        t, core::GgmlType::kF32, std::size_t{t.cols} * sizeof(float),
+        [t](std::size_t first, std::size_t count, std::uint8_t* out) {
+          HostF32Rows(t, first, count,
+                      static_cast<float*>(static_cast<void*>(out)));
+        });
   }
 
   // GGUF packs [fc_embedding | fc_hidden] across each row. Split on a
@@ -571,36 +657,24 @@ struct Uploader {
       // measured weight pool: the measuring pass counts nothing for it.
       return DeviceTensor{};
     }
-    std::vector<float> rows;
-    if (!HostF32Rows(t, &rows)) {
+    if (!HasHostF32(t.type)) {
       Fail("host dequantisation failed for " + std::string(t.name));
       return DeviceTensor{};
     }
     const std::size_t row_bytes = static_cast<std::size_t>(t.cols) / 32 * 34;
-    const std::size_t size = row_bytes * static_cast<std::size_t>(t.rows);
-    std::vector<std::uint8_t> q(size);
-    for (std::size_t r = 0; r < static_cast<std::size_t>(t.rows); ++r) {
-      QuantizeRowQ8_0(rows.data() + r * t.cols, q.data() + r * row_bytes,
-                      t.cols);
+    DeviceTensor d = CopyConverted(
+        t, core::GgmlType::kQ8_0, row_bytes,
+        [t, row_bytes](std::size_t first, std::size_t count,
+                       std::uint8_t* out) {
+          std::vector<float> row(t.cols);
+          for (std::size_t r = 0; r < count; ++r) {
+            HostF32Rows(t, first + r, 1, row.data());
+            QuantizeRowQ8_0(row.data(), out + r * row_bytes, t.cols);
+          }
+        });
+    if (!ok) {
+      return DeviceTensor{};
     }
-    DeviceTensor d;
-    void* ptr = nullptr;
-    if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess) {
-      Fail("hipMalloc failed for Q8_0-converted " + std::string(t.name));
-      return d;
-    }
-    allocations.push_back(ptr);
-    bytes += size + kTailMargin;
-    if (hipMemcpy(ptr, q.data(), size, hipMemcpyHostToDevice) != hipSuccess) {
-      Fail("Q8_0-converted upload failed for " + std::string(t.name));
-      return d;
-    }
-    (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin,
-                         nullptr);
-    d.data = ptr;
-    d.type = core::GgmlType::kQ8_0;
-    d.cols = static_cast<std::uint32_t>(t.cols);
-    d.rows = static_cast<std::uint32_t>(t.rows);
     d.experts = 1;
     max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
     return d;
@@ -650,21 +724,10 @@ struct Uploader {
         t.RowBytes() != (hc ? 8704u : 2176u) ||
         t.SizeBytes() != t.rows * t.RowBytes())
       return;
-    const auto size = core::down91::Bytes(hc);
-    void* ptr = nullptr;
-    if (Allocate(&ptr, size) != hipSuccess) {
-      Fail("Q4_DOWN91 allocation failed");
-    } else if (!Measuring()) {
-      allocations.push_back(ptr);
-      bytes += size;
-      std::vector<std::uint8_t> packed(size);
-      core::down91::Pack(packed.data(), t.data, hc);
-      if (hipMemcpy(ptr, packed.data(), size, hipMemcpyHostToDevice) !=
-          hipSuccess)
-        Fail("Q4_DOWN91 upload failed");
-      else
-        dest = ptr;
-    }
+    dest = View("Q4_DOWN91", core::down91::Bytes(hc),
+                [data = t.data, hc](std::uint8_t* out) {
+                  core::down91::Pack(out, data, hc);
+                });
   }
 
   unsigned hc48_count = 0;
@@ -686,27 +749,13 @@ struct Uploader {
         m.up.SizeBytes() == hc48::kBytes) {
       ++hc48_count;
       const auto upload = [&](const TensorRef& tensor, const void*& dest) {
-        if (!ok)
-          return;
-        void* ptr = nullptr;
-        if (Allocate(&ptr, hc48::kBytes) != hipSuccess) {
-          Fail(pack56 ? "FUSE56 mixer allocation failed"
-                      : "HC48 mixer allocation failed");
-        } else if (!Measuring()) {
-          allocations.push_back(ptr);
-          bytes += hc48::kBytes;
-          std::vector<std::uint8_t> packed(hc48::kBytes);
-          if (pack56)
-            hc56::Pack(packed.data(), tensor.data);
-          else
-            hc48::Pack(packed.data(), tensor.data);
-          if (hipMemcpy(ptr, packed.data(), packed.size(),
-                        hipMemcpyHostToDevice) != hipSuccess)
-            Fail(pack56 ? "FUSE56 mixer upload failed"
-                        : "HC48 mixer upload failed");
-          else
-            dest = ptr;
-        }
+        dest = View(pack56 ? "FUSE56 mixer" : "HC48 mixer", hc48::kBytes,
+                    [data = tensor.data, pack56](std::uint8_t* out) {
+                      if (pack56)
+                        hc56::Pack(out, data);
+                      else
+                        hc48::Pack(out, data);
+                    });
       };
       if (mode & 1)
         upload(m.down, d.down48);
@@ -725,22 +774,11 @@ struct Uploader {
         m.inject.rows == 4 && m.inject.cols == 8192 &&
         m.inject.SizeBytes() == hc85::kBytes) {
       ++q4inject85_count;
-      void* ptr = nullptr;
-      if (Allocate(&ptr, hc85::kBytes) != hipSuccess) {
-        Fail("Q4_HC85 view allocation failed");
-      } else if (!Measuring()) {
-        allocations.push_back(ptr);
-        bytes += hc85::kBytes;
-        std::vector<std::uint8_t> packed(hc85::kBytes);
-        if (!hc85::Pack(packed.data(), m.inject.data)) {
-          Fail("Q4_HC85 non-finite scale");
-        } else if (hipMemcpy(ptr, packed.data(), packed.size(),
-                             hipMemcpyHostToDevice) != hipSuccess) {
-          Fail("Q4_HC85 upload failed");
-        } else {
-          d.inject85 = ptr;
-        }
-      }
+      d.inject85 = View(
+          "Q4_HC85", hc85::kBytes, [data = m.inject.data](std::uint8_t* out) {
+            return std::string(
+                hc85::Pack(out, data) ? "" : "Q4_HC85 non-finite scale");
+          });
     }
     // Native Qwen4 stores the last four rows of the down tensor as
     // Q8_0 inject rows. Keep the original F32 expansion below.
@@ -752,20 +790,9 @@ struct Uploader {
         m.up.cols == 256 && m.up.rows == 8192 && m.inject.rows == 4 &&
         m.inject.cols == 8192 && m.up.SizeBytes() == q4mix62::kBytes) {
       ++q4up62_count;
-      void* ptr = nullptr;
-      if (Allocate(&ptr, q4mix62::kBytes) != hipSuccess) {
-        Fail("Q4MIX62 allocation failed");
-      } else if (!Measuring()) {
-        allocations.push_back(ptr);
-        bytes += q4mix62::kBytes;
-        std::vector<std::uint8_t> packed(q4mix62::kBytes);
-        q4mix62::Pack(packed.data(), m.up.data);
-        if (hipMemcpy(ptr, packed.data(), packed.size(),
-                      hipMemcpyHostToDevice) != hipSuccess)
-          Fail("Q4MIX62 upload failed");
-        else
-          d.up62 = ptr;
-      }
+      d.up62 = View(
+          "Q4MIX62", q4mix62::kBytes,
+          [data = m.up.data](std::uint8_t* out) { q4mix62::Pack(out, data); });
     }
     // Qwen4 GGUFs merge the inject rows into the down projection, so they
     // arrive as BF16 or Q8_0 views. Four rows: expand them to F32 so the
@@ -778,12 +805,7 @@ struct Uploader {
       if (Measuring()) {
         return d;
       }
-      std::vector<float> rows;
-      if (!HostF32Rows(m.inject, &rows)) {
-        Fail("inject expansion failed for " + std::string(m.inject.name));
-        return d;
-      }
-      d.inject = CopyHostF32(m.inject, rows.data());
+      d.inject = CopyHostF32(m.inject);
       return d;
     }
     d.inject = Copy(m.inject);
@@ -856,29 +878,16 @@ struct Uploader {
     }
     if (mode69 && l.linear) {
       const auto upload69 = [&](const void*& target, bool input) {
-        if (!ok)
-          return;
-        void* ptr = nullptr;
-        const auto size =
-            input ? core::q4dense69::kBytes : core::q4dense69::kOutBytes;
-        if (Allocate(&ptr, size) != hipSuccess) {
-          Fail("allocation failed for Qwen4 DENSE69");
-        } else if (!Measuring()) {
-          allocations.push_back(ptr);
-          bytes += size;
-          std::vector<std::uint8_t> packed(size);
-          if (input)
-            core::q4dense69::Pack(packed.data(), l.ssm_qkv.data,
-                                  l.ssm_gate.data);
-          else
-            core::attn48::Pack(packed.data(), l.ssm_out.data, 2048 * 128,
-                               false);
-          if (hipMemcpy(ptr, packed.data(), size, hipMemcpyHostToDevice) !=
-              hipSuccess)
-            Fail("upload failed for Qwen4 DENSE69");
-          else
-            target = ptr;
-        }
+        target =
+            View("Qwen4 DENSE69",
+                 input ? core::q4dense69::kBytes : core::q4dense69::kOutBytes,
+                 [qkv = l.ssm_qkv.data, gate = l.ssm_gate.data,
+                  out = l.ssm_out.data, input](std::uint8_t* packed) {
+                   if (input)
+                     core::q4dense69::Pack(packed, qkv, gate);
+                   else
+                     core::attn48::Pack(packed, out, 2048 * 128, false);
+                 });
       };
       if ((mode69 & 1) && !l.ssm_qkv.empty() && !l.ssm_gate.empty() &&
           l.ssm_qkv.type == core::GgmlType::kQ4_0_ROCMFP4 &&
@@ -913,21 +922,10 @@ struct Uploader {
         l.ssm_gate.RowBytes() == 1360) {
       // Charge the copy to the normal pool in both measurement and upload.
       // Keep the original files and resident prefill views intact.
-      void* ptr = nullptr;
-      constexpr auto size = core::dense47::kBytes;
-      if (Allocate(&ptr, size) != hipSuccess) {
-        Fail("allocation failed for dense47 linear projection");
-      } else if (!Measuring()) {
-        allocations.push_back(ptr);
-        bytes += size;
-        std::vector<std::uint8_t> packed(size);
-        core::dense47::Pack(packed.data(), l.ssm_qkv.data, l.ssm_gate.data);
-        if (hipMemcpy(ptr, packed.data(), size, hipMemcpyHostToDevice) !=
-            hipSuccess)
-          Fail("upload failed for dense47 linear projection");
-        else
-          d.dense47 = ptr;
-      }
+      d.dense47 =
+          View("dense47 linear projection", core::dense47::kBytes,
+               [qkv = l.ssm_qkv.data, gate = l.ssm_gate.data](
+                   std::uint8_t* out) { core::dense47::Pack(out, qkv, gate); });
     }
     d.ssm_conv1d = Copy(l.ssm_conv1d);
     if (l.linear) {
@@ -954,21 +952,11 @@ struct Uploader {
             t.cols != cols || t.rows != rows ||
             t.RowBytes() != cols / 32 * (q8 ? 34 : 17))
           return;
-        const std::size_t size = t.RowBytes() * rows;
-        void* ptr = nullptr;
-        if (Allocate(&ptr, size) != hipSuccess) {
-          Fail("allocation failed for ATTN48 projection");
-        } else if (!Measuring()) {
-          allocations.push_back(ptr);
-          bytes += size;
-          std::vector<std::uint8_t> packed(size);
-          core::attn48::Pack(packed.data(), t.data, rows * (cols / 32), q8);
-          if (hipMemcpy(ptr, packed.data(), size, hipMemcpyHostToDevice) !=
-              hipSuccess)
-            Fail("upload failed for ATTN48 projection");
-          else
-            dst = ptr;
-        }
+        dst = View("ATTN48 projection", t.RowBytes() * rows,
+                   [data = t.data, blocks = std::size_t{rows} * (cols / 32),
+                    q8](std::uint8_t* out) {
+                     core::attn48::Pack(out, data, blocks, q8);
+                   });
       };
       if (l.linear) {
         if (mask48 & 1)
@@ -1002,12 +990,7 @@ struct Uploader {
     if ((l.ple_conv1d.type == core::GgmlType::kF16 ||
          l.ple_conv1d.type == core::GgmlType::kBF16) &&
         !l.ple_conv1d.empty()) {
-      std::vector<float> conv;
-      if (!HostF32Rows(l.ple_conv1d, &conv)) {
-        Fail("ple_conv1d F16/BF16 conversion failed");
-      } else {
-        d.ple_conv1d = CopyHostF32(l.ple_conv1d, conv.data());
-      }
+      d.ple_conv1d = CopyHostF32(l.ple_conv1d);
     } else {
       d.ple_conv1d = Copy(l.ple_conv1d);
     }
@@ -1029,7 +1012,6 @@ struct Uploader {
   Uploaded Model(const ModelWeights& w, const MtpWeights* mtp,
                  std::uint32_t trunk_shards) {
     Uploaded u;
-    std::vector<float> host_rows;
     // FLASHNEXT: host-dequantise the ROC artifact's Q5_K embedding (and any
     // Q6_K tensor the head gate below declines) into F32 device tensors; the
     // tied-weight shortcut keys on the host refs, before any conversion.
@@ -1047,18 +1029,20 @@ struct Uploader {
       const bool fp4_embedding =
           !is_head && (t.type == core::GgmlType::kQ4_0_ROCMFP4 ||
                        t.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+      const bool block_embedding =
+          !is_head &&
+          (t.type == core::GgmlType::kIQ4_NL ||
+           t.type == core::GgmlType::kIQ4_XS ||
+           t.type == core::GgmlType::kQ4_0 || t.type == core::GgmlType::kQ4_1 ||
+           t.type == core::GgmlType::kQ5_0);
       if (t.type == core::GgmlType::kQ4_K || t.type == core::GgmlType::kQ5_K ||
-          t.type == core::GgmlType::kQ6_K || fp4_embedding) {
+          t.type == core::GgmlType::kQ6_K || fp4_embedding || block_embedding) {
         // The real pass expands the table to host F32 and uploads it into
         // its own allocation: the measure pass plans no pool bytes for it.
         if (Measuring()) {
           return DeviceTensor{};
         }
-        if (!HostF32Rows(t, &host_rows)) {
-          Fail("host dequantisation failed for " + std::string(t.name));
-          return DeviceTensor{};
-        }
-        return CopyHostF32(t, host_rows.data());
+        return CopyHostF32(t);
       }
       return Copy(t);
     };
@@ -1097,7 +1081,7 @@ struct Uploader {
     };
     const bool panel129 =
         exact("SUPERROC_Q4_PANEL129", "1") &&
-        exact("SUPERROC_Q4_BATCH_EXPERT128", "1") &&
+        BatchOn(BatchSwitch::kExperts, w.config.hidden_size) &&
         exact("SUPERROC_Q4_WIDE65", "3") &&
         exact("SUPERROC_Q4_VERIFY83", "2") &&
         !std::getenv("SUPERROC_MOE_ONCE_MIN_ROWS") &&
@@ -1112,36 +1096,19 @@ struct Uploader {
                  eligible129(l.ffn_up_exps, 512, 2048) &&
                  eligible129(l.ffn_down_exps, 2048, 512);
         });
-    std::vector<std::uint8_t> plane129;
     const auto upload129 = [&](const TensorRef& t, const void*& dest) {
-      if (!ok)
-        return;
-      void* ptr = nullptr;
-      if (Allocate(&ptr, bytes129) != hipSuccess) {
-        Fail("Q4_PANEL129 allocation failed for " + std::string(t.name));
-        return;
-      }
-      if (Measuring())
-        return;
-      allocations.push_back(ptr);
-      bytes += bytes129;
       // Mapped type-101 blocks are in file order, before device row
       // grouping. Copy all 16 code bytes verbatim and keep the original
       // UE4M3 scale at the same linear block index in the second plane.
-      plane129.resize(bytes129);
-      const auto* src = static_cast<const std::uint8_t*>(t.data);
-      auto* codes = plane129.data();
-      auto* scales = codes + blocks129 * 16;
-      for (std::size_t i = 0; i < blocks129; ++i) {
-        std::memcpy(codes + i * 16, src + i * 17, 16);
-        scales[i] = src[i * 17 + 16];
-      }
-      if (hipMemcpy(ptr, codes, bytes129, hipMemcpyHostToDevice) !=
-          hipSuccess) {
-        Fail("Q4_PANEL129 upload failed for " + std::string(t.name));
-        return;
-      }
-      dest = ptr;
+      dest = View("Q4_PANEL129", bytes129,
+                  [src = static_cast<const std::uint8_t*>(t.data)](
+                      std::uint8_t* codes) {
+                    auto* scales = codes + blocks129 * 16;
+                    for (std::size_t i = 0; i < blocks129; ++i) {
+                      std::memcpy(codes + i * 16, src + i * 17, 16);
+                      scales[i] = src[i * 17 + 16];
+                    }
+                  });
     };
     const bool expert48 = exact("SUPERROC_FN_EXPERT48", "1") &&
                           exact("SUPERROC_FN_HALF37", "3") &&
@@ -1231,28 +1198,18 @@ struct Uploader {
           l.ssm_gate.RowBytes() == 1152 &&
           l.ssm_qkv.SizeBytes() == 8192u * 1152 &&
           l.ssm_gate.SizeBytes() == 4096u * 1152) {
-        void* ptr = nullptr;
-        const auto size = expand86 ? core::ssm86::kSize : core::ssm78::kSize;
-        if (Allocate(&ptr, size) != hipSuccess) {
-          Fail(expand86 ? "allocation failed for Q4_SSM86"
-                        : "allocation failed for Q4_SSM78");
-        } else if (!Measuring()) {
-          allocations.push_back(ptr);
-          bytes += size;
-          std::vector<std::uint8_t> packed(size);
-          if (expand86)
-            core::ssm86::Pack(packed.data(), l.ssm_qkv.data, l.ssm_gate.data);
-          else
-            core::ssm78::Pack(packed.data(), l.ssm_qkv.data, l.ssm_gate.data);
-          if (hipMemcpy(ptr, packed.data(), size, hipMemcpyHostToDevice) !=
-              hipSuccess) {
-            Fail(expand86 ? "upload failed for Q4_SSM86"
-                          : "upload failed for Q4_SSM78");
-          } else {
-            u.layers.back().ssm78 = ptr;
-            ++count78;
-          }
-        }
+        u.layers.back().ssm78 =
+            View(expand86 ? "Q4_SSM86" : "Q4_SSM78",
+                 expand86 ? core::ssm86::kSize : core::ssm78::kSize,
+                 [qkv = l.ssm_qkv.data, gate = l.ssm_gate.data,
+                  expand86](std::uint8_t* out) {
+                   if (expand86)
+                     core::ssm86::Pack(out, qkv, gate);
+                   else
+                     core::ssm78::Pack(out, qkv, gate);
+                 });
+        if (u.layers.back().ssm78 != nullptr)
+          ++count78;
       }
       const auto& g = l.ffn_gate_exps;
       const auto& up = l.ffn_up_exps;
@@ -1326,6 +1283,7 @@ struct Uploader {
       std::fprintf(stderr, "SUPERROC_FN_EXPERT48 layers=%zu bytes=%zu\n", views,
                    views * view_bytes);
     }
+    trunk_half_cols = max_half_cols;
     if (mtp != nullptr) {
       shard_base = trunk_shards;
       u.mtp = Layer(mtp->block);
@@ -1379,7 +1337,7 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-    std::string* error_msg) {
+    std::string* error_msg, bool keep_file_cached) {
   // FLASHNEXT: token_embd (Q5_K) and output (Q6_K) from the ROC artifact
   // are dequantised to F32 on the host below, so Q6_K is rejected only
   // where the routed expert kernels still cannot read it.
@@ -1431,7 +1389,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const auto extra = mtp_reader->GetMappedRegions();
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
-  auto stager = hip::WeightUpload::Create(shards, error_msg);
+  auto stager = hip::WeightUpload::Create(shards, error_msg, keep_file_cached);
   if (!stager) {
     return nullptr;
   }
@@ -1480,9 +1438,13 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   // projection) through the same batched Q8 staging. Flash-Next's Q8_0
   // mixers already size it past hc_count x hidden; Qwen4 Q4_K_M has no Q8_0
   // trunk tensor that wide, so a prompt chunk's catch-up overran it.
-  if (mtp != nullptr && m->max_q8_cols_ < w.config.HcDim()) {
-    m->max_q8_cols_ = w.config.HcDim();
-  }
+  // The limits are the same without the drafter, F16 routes included.
+  const StagingLimits limits =
+      PlanStagingLimits(w.config.hidden_size, w.config.HcDim(),
+                        up.trunk_half_cols, m->max_half_cols_, m->max_q8_cols_);
+  m->max_half_cols_ = limits.half_route;
+  m->half_buffer_cols_ = limits.half_buffer;
+  m->max_q8_cols_ = limits.q8;
   m->token_embd_ = uploaded.token_embd;
   m->output_ = uploaded.output;
   m->output_row_bytes_ = DeviceRowBytes(m->output_);
@@ -1499,9 +1461,22 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   m->mtp_output_ = uploaded.mtp_output;
   m->compact_proj_ = uploaded.mtp_compact_proj;
   m->compact_head_ = uploaded.mtp_compact_head;
-  m->draft_row_bytes_ = (m->mtp_output_.empty() || !DraftHeadSidecar())
-                            ? m->output_row_bytes_
-                            : DeviceRowBytes(m->mtp_output_);
+  const char* head_value = std::getenv("SUPERROC_FN_DRAFT_HEAD");
+  const auto head_named = ParseDraftHeadSwitch(head_value);
+  const auto head_switch = head_named.value_or(DraftHeadSwitch::kTrunk);
+  if (!head_named && mtp != nullptr) {
+    std::fprintf(stderr,
+                 "SUPERROC_FN_DRAFT_HEAD=%s is not sidecar or trunk; drafts "
+                 "read the model's own head\n",
+                 head_value);
+  }
+  const std::size_t sidecar_row_bytes =
+      m->mtp_output_.empty() ? 0 : DeviceRowBytes(m->mtp_output_);
+  m->drafts_read_sidecar_ =
+      !m->mtp_output_.empty() &&
+      DraftsReadSidecar(head_switch, m->output_row_bytes_, sidecar_row_bytes);
+  m->draft_row_bytes_ =
+      m->drafts_read_sidecar_ ? sidecar_row_bytes : m->output_row_bytes_;
   if (m->draft_row_bytes_ == 0) {
     if (error_msg != nullptr) {
       *error_msg = "unsupported MTP output head format " +
@@ -1510,12 +1485,15 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     return nullptr;
   }
   if (!m->mtp_output_.empty()) {
-    std::fprintf(stderr,
-                 "LFN_MTP draft head %s row_bytes=%zu (trunk head %zu); "
-                 "drafts read the %s copy\n",
-                 std::string(core::ToString(m->mtp_output_.type)).c_str(),
-                 m->draft_row_bytes_, m->output_row_bytes_,
-                 DraftHeadSidecar() ? "sidecar" : "trunk");
+    std::fprintf(
+        stderr,
+        "LFN_MTP draft head %s row_bytes=%zu (trunk head %s %zu); "
+        "drafts read the %s copy (%s)\n",
+        std::string(core::ToString(m->mtp_output_.type)).c_str(),
+        sidecar_row_bytes, std::string(core::ToString(m->output_.type)).c_str(),
+        m->output_row_bytes_, m->drafts_read_sidecar_ ? "sidecar" : "trunk",
+        head_switch == DraftHeadSwitch::kSmaller ? "the smaller head"
+                                                 : "SUPERROC_FN_DRAFT_HEAD");
   }
   m->has_mtp_ = mtp != nullptr;
   for (const auto& c : conversions) {

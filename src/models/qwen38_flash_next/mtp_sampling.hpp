@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 
@@ -74,23 +75,16 @@ struct MtpVerification {
   bool accepted;
 };
 
-/// The same FP64 target distribution drives AR draws, support, acceptance
-/// and residual correction. Only proposal q uses the compact F32 masses.
-/// When `capture` is non-null, it receives the target model's report for the
-/// emitted token (the accepted proposal or the residual correction).
-inline MtpVerification VerifyMtpProposal(
-    std::span<const float> logits, const MtpProposal& proposal,
-    sampling::SamplerState& sampler,
-    sampling::CapturedTokenLogprobs* capture = nullptr) {
+/// Rejects a proposal whose masses do not describe its own draw.
+inline void CheckMtpProposal(const MtpProposal& proposal, std::size_t vocab) {
   if (proposal.size == 0 || proposal.size > kMtpCandidates ||
-      proposal.token >= logits.size() || !std::isfinite(proposal.probability) ||
+      proposal.token >= vocab || !std::isfinite(proposal.probability) ||
       proposal.probability <= 0 || proposal.probability > 1)
     throw std::invalid_argument("invalid MTP proposal");
   double total = 0;
   double selected = 0;
   for (std::size_t i = 0; i < proposal.size; ++i) {
-    if (proposal.ids[i] >= logits.size() ||
-        !std::isfinite(proposal.probabilities[i]) ||
+    if (proposal.ids[i] >= vocab || !std::isfinite(proposal.probabilities[i]) ||
         proposal.probabilities[i] < 0)
       throw std::invalid_argument("invalid MTP proposal mass");
     total += proposal.probabilities[i];
@@ -99,7 +93,13 @@ inline MtpVerification VerifyMtpProposal(
   }
   if (total != 1 || selected != proposal.probability)
     throw std::invalid_argument("MTP proposal masses do not match the draw");
-  const auto target = sampler.Distribution(logits);
+}
+
+/// Accepts a checked proposal, or draws the residual correction, against the
+/// target distribution.
+inline MtpVerification DecideMtpProposal(
+    const sampling::SamplingDistribution& target, const MtpProposal& proposal,
+    sampling::SamplerState& sampler, sampling::CapturedTokenLogprobs* capture) {
   const auto report = [&](sampling::TokenId emitted) {
     if (capture == nullptr)
       return;
@@ -124,6 +124,47 @@ inline MtpVerification VerifyMtpProposal(
   return {correction, false};
 }
 
+/// The same FP64 target distribution drives AR draws, support, acceptance
+/// and residual correction. Only proposal q uses the compact F32 masses.
+/// When `capture` is non-null, it receives the target model's report for the
+/// emitted token (the accepted proposal or the residual correction).
+inline MtpVerification VerifyMtpProposal(
+    std::span<const float> logits, const MtpProposal& proposal,
+    sampling::SamplerState& sampler,
+    sampling::CapturedTokenLogprobs* capture = nullptr) {
+  CheckMtpProposal(proposal, logits.size());
+  return DecideMtpProposal(sampler.Distribution(logits), proposal, sampler,
+                           capture);
+}
+
+/// The same decision from the upper part of the row, or nothing (and no draw)
+/// when the row does not decide the target distribution.
+inline std::optional<MtpVerification> VerifyMtpProposal(
+    const sampling::PartialLogits& row, const MtpProposal& proposal,
+    sampling::SamplerState& sampler) {
+  CheckMtpProposal(proposal, row.vocab);
+  const auto target = sampler.Distribution(row);
+  if (!target)
+    return std::nullopt;
+  return DecideMtpProposal(*target, proposal, sampler, nullptr);
+}
+
+/// Judges a draft by the target's sample; `rng` is the state before it.
+template<typename IsStop>
+DraftDecision DecideDraft(sampling::TokenId token, std::int32_t draft,
+                          std::uint64_t rng, sampling::SamplerState& sampler,
+                          IsStop is_stop) {
+  if (is_stop(static_cast<std::int32_t>(token))) {
+    return DraftDecision::kStop;
+  }
+  if (token != static_cast<sampling::TokenId>(draft)) {
+    sampler.SetRngState(rng);
+    return DraftDecision::kReject;
+  }
+  sampler.Accept(token);
+  return DraftDecision::kAccept;
+}
+
 /// The draft is deterministic, so an exact target sample decides acceptance.
 /// A rejected draw is deferred to the next cycle: restore its RNG so that
 /// stopping at this prefix consumes exactly the draws made by ordinary decode.
@@ -138,15 +179,21 @@ DraftDecision VerifyDraft(std::span<const float> logits, std::int32_t draft,
   if (capture != nullptr) {
     *capture = sampler.CaptureLogprobs(logits, token, sampler.logprobs_top_n());
   }
-  if (is_stop(static_cast<std::int32_t>(token))) {
-    return DraftDecision::kStop;
-  }
-  if (token != static_cast<sampling::TokenId>(draft)) {
-    sampler.SetRngState(rng);
-    return DraftDecision::kReject;
-  }
-  sampler.Accept(token);
-  return DraftDecision::kAccept;
+  return DecideDraft(token, draft, rng, sampler, is_stop);
+}
+
+/// The same decision from the upper part of the row, or nothing (and no draw)
+/// when the row does not decide the sample.
+template<typename IsStop>
+std::optional<DraftDecision> VerifyDraft(const sampling::PartialLogits& row,
+                                         std::int32_t draft,
+                                         sampling::SamplerState& sampler,
+                                         IsStop is_stop) {
+  const auto rng = sampler.rng_state();
+  const auto token = sampler.Sample(row);
+  if (!token)
+    return std::nullopt;
+  return DecideDraft(*token, draft, rng, sampler, is_stop);
 }
 
 /// Fork MTP (`sample_draft_top_k`, MTP_DRAFT_TOP_K = 10) reports
@@ -169,6 +216,25 @@ inline float ForkDraftTopProbability(const MtpCandidateLogits& candidates,
     return 0.f;
   }
   return static_cast<float>(1.0 / sum);
+}
+
+/// Settles the frontier row of the last step for a reader. `pending`: its copy
+/// is still under way, `wait` ends it. `partial`: the step kept only the tokens
+/// near the top, and `complete` computes the row when it is still `current`.
+/// After a failure the flags stay, so that no later reader takes an older row
+/// for this one.
+template<typename Wait, typename Complete>
+[[nodiscard]] bool SettleFrontier(bool& pending, bool& partial, bool current,
+                                  const Wait& wait, const Complete& complete) {
+  if (!pending && !partial)
+    return true;
+  if (!wait())
+    return false;
+  pending = false;
+  if (partial && current && !complete())
+    return false;
+  partial = false;
+  return true;
 }
 
 }  // namespace superroc::models::qwen38_flash_next

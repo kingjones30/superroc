@@ -221,8 +221,13 @@ int main() {
   {
     std::string error;
     const std::vector<ChatMessage> messages{{ChatRole::kDeveloper, "d"}};
-    ExpectRefuse("developer role",
-                 vision::Format(messages, {}, Options(), &error), error);
+    const std::vector<ChatMessage> system{{ChatRole::kSystem, "d"}};
+    const auto developer = vision::Format(messages, {}, Options(), &error);
+    if (!developer || developer != vision::Format(system, {}, Options())) {
+      ++g_failures;
+      std::cout << "FAIL developer message is a system message: " << error
+                << "\n";
+    }
   }
 
   if (g_failures != 0) {

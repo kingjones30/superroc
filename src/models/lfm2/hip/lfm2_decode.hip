@@ -24,6 +24,8 @@
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"  // LFM2 (LaunchRoPE)
+#include "src/models/qwen/moe/qwen_moe_ffn.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen/vision/device_input.hpp"
 
 namespace superroc::hip {
@@ -239,14 +241,54 @@ void ExecuteLfm2DecodeStep(QwenGpuArena& arena,
           static_cast<std::uint32_t>(hidden), n_expert, n_used,
           arena.d_moe_logits, arena.d_moe_ids, arena.d_moe_weights,
           arena.stream));
-      if (superroc_fp4_expert_ffn_dev(
-              static_cast<int>(layer.ffn_gate_exps.type),
-              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-              layer.ffn_down_exps.data, scratch.decode.normed.data(),
-              arena.d_moe_ids, arena.d_moe_weights, static_cast<int>(n_used),
-              static_cast<int>(n_expert), static_cast<int>(hidden),
-              static_cast<int>(expert_ff), 0.0F, scratch.ffn.out.data(),
-              arena.stream) != SUPERROC_FP4_OK) {
+      const bool stock_moe =
+          !IsRocmFp4(layer.ffn_gate_exps.type) ||
+          !IsRocmFp4(layer.ffn_up_exps.type) ||
+          !IsRocmFp4(layer.ffn_down_exps.type);
+      if (stock_moe) {
+        if (arena.d_moe_gate_e == nullptr || arena.d_moe_slot_y == nullptr ||
+            arena.d_moe_shexp_y == nullptr || arena.d_moe_sig == nullptr) {
+          throw std::runtime_error("lfm2moe decode K-quant scratch missing");
+        }
+        if (qfn_mmq_moe_gated_vec(
+                static_cast<int>(layer.ffn_gate_exps.type),
+                layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                scratch.decode.normed.data(), arena.d_moe_ids,
+                arena.d_moe_gate_e, static_cast<int>(expert_ff),
+                static_cast<int>(hidden), 1, static_cast<int>(n_expert),
+                static_cast<int>(n_used), arena.stream) != 0) {
+          throw std::runtime_error("lfm2moe decode experts failed");
+        }
+        if (qfn_mmq_moe_vec(
+                static_cast<int>(layer.ffn_down_exps.type),
+                layer.ffn_down_exps.data, arena.d_moe_gate_e, arena.d_moe_ids,
+                arena.d_moe_slot_y, static_cast<int>(hidden),
+                static_cast<int>(expert_ff), static_cast<int>(n_used),
+                static_cast<int>(n_expert), 1, arena.stream) != 0) {
+          throw std::runtime_error("lfm2moe decode experts failed");
+        }
+        if (hipMemsetAsync(arena.d_moe_shexp_y, 0, hidden * sizeof(float),
+                            arena.stream) != hipSuccess ||
+            hipMemsetAsync(arena.d_moe_sig, 0, sizeof(float), arena.stream) !=
+                hipSuccess) {
+          throw std::runtime_error("lfm2moe decode experts failed");
+        }
+        if (LaunchQwenMoeCombineSlots(
+                arena.d_moe_slot_y, arena.d_moe_weights, arena.d_moe_shexp_y,
+                arena.d_moe_sig, static_cast<int>(n_used),
+                static_cast<int>(hidden), 1, scratch.ffn.out.data(),
+                arena.stream) != 0) {
+          throw std::runtime_error("lfm2moe decode combine failed");
+        }
+      } else if (superroc_fp4_expert_ffn_dev(
+                     static_cast<int>(layer.ffn_gate_exps.type),
+                     layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
+                     layer.ffn_down_exps.data, scratch.decode.normed.data(),
+                     arena.d_moe_ids, arena.d_moe_weights,
+                     static_cast<int>(n_used), static_cast<int>(n_expert),
+                     static_cast<int>(hidden), static_cast<int>(expert_ff), 0.0F,
+                     scratch.ffn.out.data(),
+                     arena.stream) != SUPERROC_FP4_OK) {
         throw std::runtime_error("lfm2moe decode experts failed");
       }
     }
@@ -279,10 +321,10 @@ void ExecuteLfm2DecodeStep(QwenGpuArena& arena,
     }
   }
 
-  if (!compute_logits) {
+  // LFM2: normed already holds output_norm(hidden).
+  if (!compute_logits || arena.defer_output_head) {
     return;
   }
-  // LFM2: normed already holds output_norm(hidden).
   LaunchGEMV(weights.output.data, weights.output.type,
              scratch.decode.normed.data(), scratch.decode.logits.data(),
              config.vocab_size, hidden, arena.stream);

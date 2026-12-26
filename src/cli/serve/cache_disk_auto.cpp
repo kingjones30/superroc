@@ -12,8 +12,6 @@
 namespace superroc::server {
 namespace {
 
-/// The automatic budget when --cache-disk-bytes is not given.
-constexpr std::uint64_t kAutoDefaultBytes = std::uint64_t{8} << 30;
 /// The automatic budget always leaves this much free: a tenth of the
 /// filesystem, at least 10 GiB and at most 32 GiB (a large disk that is mostly
 /// full of models still has room for an 8 GiB cache).
@@ -43,8 +41,11 @@ std::string SanitizeModelId(const std::string& model_id) {
 }  // namespace
 
 FsProbe ProbeCacheDiskDirectory(const std::string& directory) {
-  FsProbe probe{
-      .writable = false, .read_only = false, .total_bytes = 0, .free_bytes = 0};
+  FsProbe probe{.writable = false,
+                .read_only = false,
+                .total_bytes = 0,
+                .free_bytes = 0,
+                .held_bytes = 0};
   struct statvfs fs{};
   if (statvfs(directory.c_str(), &fs) == 0) {
     probe.read_only = (fs.f_flag & ST_RDONLY) != 0;
@@ -58,6 +59,17 @@ FsProbe ProbeCacheDiskDirectory(const std::string& directory) {
     std::fclose(handle);
     std::remove(probe_file.c_str());
     probe.writable = true;
+  }
+  std::error_code error;
+  using Walk = std::filesystem::recursive_directory_iterator;
+  for (Walk entry(directory, error), end; !error && entry != end;
+       entry.increment(error)) {
+    std::error_code gone;  // a file can disappear between the two calls
+    if (entry->is_regular_file(gone) && !gone) {
+      const auto bytes = entry->file_size(gone);
+      if (!gone)
+        probe.held_bytes += bytes;
+    }
   }
   return probe;
 }
@@ -86,13 +98,14 @@ CacheDiskAutoResult ResolveCacheDisk(
       input.xdg_cache_home.has_value()
           ? *input.xdg_cache_home
           : (input.home.has_value() ? *input.home : "") + "/.cache";
-  CacheDiskAutoResult result{
-      .enabled = true,
-      .automatic = true,
-      .directory =
-          base + "/superroc/kvcache/" + SanitizeModelId(input.model_id),
-      .bytes = input.bytes_supplied ? input.requested_bytes : kAutoDefaultBytes,
-      .reason = "ok"};
+  CacheDiskAutoResult result{.enabled = true,
+                             .automatic = true,
+                             .directory = base + "/superroc/kvcache/" +
+                                          SanitizeModelId(input.model_id),
+                             .bytes = input.bytes_supplied
+                                          ? input.requested_bytes
+                                          : kCacheDiskLeastBytes,
+                             .reason = "ok"};
   std::error_code error;
   std::filesystem::create_directories(result.directory, error);
   if (!error) {
@@ -117,7 +130,10 @@ CacheDiskAutoResult ResolveCacheDisk(
   }
   const std::uint64_t floor = std::max(
       kAutoFloorBytes, std::min(fs.total_bytes / 10, kAutoFloorCapBytes));
-  const std::uint64_t room = fs.free_bytes > floor ? fs.free_bytes - floor : 0;
+  // What the directory holds already counts as room: a restart would
+  // otherwise shrink a well-filled cache, or turn it off.
+  const std::uint64_t available = fs.free_bytes + fs.held_bytes;
+  const std::uint64_t room = available > floor ? available - floor : 0;
   if (room < result.bytes) {
     result.bytes = room;
   }
@@ -126,6 +142,11 @@ CacheDiskAutoResult ResolveCacheDisk(
     result.reason = "low_space";
     return result;
   }
+  // Every served model has its own directory, so one may not take most of the
+  // disk: a quarter of what is free, but the least budget where that fits.
+  if (!input.bytes_supplied)
+    result.room_bytes =
+        std::min(room, std::max(kCacheDiskLeastBytes, available / 4));
   return result;
 }
 

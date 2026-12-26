@@ -14,6 +14,9 @@
 #include "src/models/deepseek_v4_flash/kernels/rocm/detail/ds4_rocm_decode_attention.hip.hpp"
 #include "src/models/deepseek_v4_flash/kernels/rocm/detail/ds4_rocm_indexer_score.hip.hpp"
 #include "src/models/deepseek_v4_flash/runtime/dspark_internal.h"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 void check_indexer_selection(bool benchmark);
 void check_dspark_candidates();
@@ -751,8 +754,9 @@ void check_dspark_window() {
             double sum = 0;
             for (size_t r = 0; r < rows.size(); ++r)
               sum += scores[r] * rows[r][d];
-            max_error = std::max(max_error,
-                                 std::abs(sum / denominator - out[offset + d]));
+            max_error =
+                std::max(max_error,
+                         OrInf(std::abs(sum / denominator - out[offset + d])));
           }
         }
       if (max_error > 1e-5 || !std::all_of(out.begin(), out.end(), [](float v) {
@@ -839,7 +843,7 @@ int main(int argc, char** argv) {
         if (!std::isfinite(out[i]) || !std::isfinite(ref[i]))
           return 2;
         const float err = std::abs(out[i] - ref[i]);
-        maxerr = std::max(maxerr, err);
+        maxerr = std::max(maxerr, OrInf(err));
         squared += double(err) * err;
       }
       const double rmse = std::sqrt(squared / out.size());
@@ -868,7 +872,8 @@ int main(int argc, char** argv) {
               sum += scores[r] * kv[((start + r) % cap) * dim + d];
             oracle_err = std::max(
                 oracle_err,
-                std::abs(sum / denom - out[(token * heads + head) * dim + d]));
+                OrInf(std::abs(sum / denom -
+                               out[(token * heads + head) * dim + d])));
           }
         }
       if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) !=

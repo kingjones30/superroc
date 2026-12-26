@@ -5,6 +5,7 @@
 // 1/sqrt(head_dim), table holds <bias, r> - sink, zero-logit sink in the
 // denominator); only the summation order changes.
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include "src/models/inkling2/hip/inkling2_decode_attention.hpp"
 
 #include <hip/hip_fp16.h>
@@ -17,7 +18,9 @@
 #include <stdexcept>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/models/inkling2/hip/inkling2_full_attention.hpp"
 #include "src/models/inkling2/hip/inkling2_kfast.hpp"
+#include "src/models/inkling2/hip/inkling2_qfold.hpp"
 
 namespace superroc::hip {
 namespace {
@@ -38,42 +41,6 @@ constexpr float kV2NegInf = -3.402823466e+38F;
 void V2CheckLaunch(const char* name) {
   HIP_CHECK(hipGetLastError());
   (void)name;
-}
-
-// QFOLD_ATTN: write the Q8_1 block a wave owns, from the wave's own 32
-// final out values. `out_index` is this lane's element index in the float
-// buffer (blocks are out_index/32); every lane of the wave holds one
-// consecutive, 32-aligned element, so lane j == element j of the block.
-// The reduction reproduces superroc_fp4_k_q8_1_quant / the shared
-// superroc_fp4_q8_1_quant_block byte for byte: amax starts at 0 and only
-// updates on a strict |v| > amax, so zeros and NaN never compete (the (a > 0)
-// guard is that rule); |v| ties resolve to the lowest lane = the serial
-// first-wins order; d = signed_max / 127; codes = roundf(v * 1/d); no sum.
-// Caller guarantees the whole wave is active (the launch sites keep
-// block/warp strides 32-aligned and the pair count a multiple of 32).
-__device__ __forceinline__ void Inkling2QFoldAttnWave(
-    float v, std::uint32_t out_index, std::int8_t* qs, float* ds) {
-  const float a = fabsf(v);
-  const float ai = (a > 0.0F) ? a : 0.0F;  // serial amax's competitor
-  float m = ai;
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    m = fmaxf(m, __shfl_xor_sync(0xffffffffULL, m, off));
-  }
-  const unsigned ballot =
-      static_cast<unsigned>(__ballot_sync(0xffffffffULL, ai == m));
-  const int winner = __ffs(ballot) - 1;
-  const float vmax = __shfl_sync(0xffffffffULL, v, winner);
-  const float mx = (m > 0.0F) ? vmax : 0.0F;  // all-zero block: max stays +0
-  const float d = mx / 127.0F;
-  const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
-  const std::uint32_t b = out_index >> 5;
-  const std::uint32_t lane = out_index & 31U;
-  if (lane == 0U) {
-    ds[b] = d;
-  }
-  qs[static_cast<std::size_t>(b) * 32U + lane] =
-      static_cast<std::int8_t>(roundf(v * id));
 }
 
 // Split-K two-phase split kernel (occupancy rewrite). One block serves
@@ -907,7 +874,7 @@ using inkling2_dattn_v6_v8f =
 __device__ __forceinline__ inkling2_dattn_v6_v8f Inkling2DattnV6Wmma(
     inkling2_dattn_v6_v16h a, inkling2_dattn_v6_v16h b,
     inkling2_dattn_v6_v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 __device__ __forceinline__ inkling2_dattn_v6_v16h Inkling2DattnV6LoadFrag(
@@ -6361,6 +6328,10 @@ bool LaunchInkling2DecodeAttentionV2(
   if (partials == nullptr) {
     throw std::runtime_error("inkling2 decode v2: partials is null");
   }
+  if (!UseDattnV6(n_cells, head_dim) && (k_base == nullptr || v_base == nullptr)) {
+    throw std::runtime_error(
+        "inkling2 decode v2: rows this short read the half-precision planes");
+  }
   // Path by cell count. n <= 1024 now runs the M1 kernel with
   // fine slices (16 splits: 32 cells each at n=512, 64 at n=1024, so
   // 16*8 = 128 blocks >= 3 blocks/CU resident). The old S1 range (512-cell
@@ -6452,6 +6423,29 @@ bool LaunchInkling2DecodeAttentionV2(
   }
   const float inv_scale =
       1.0F / std::sqrt(static_cast<float>(head_dim));
+  if (use_v6 && !UseDattnV6s() && ring == 0 && n_cells == pos + 1U) {
+    Inkling2FullAttention full;
+    full.q = q;
+    full.k = k8;
+    full.v = v8;
+    full.k_scale = k8_scales;
+    full.v_scale = v8_scales;
+    full.table = table;
+    full.gate = gate;
+    full.partials = partials;
+    full.out = out;
+    full.codes = ds != nullptr ? qs : nullptr;
+    full.deltas = ds;
+    full.heads = heads;
+    full.kv_heads = kv_heads;
+    full.head_dim = head_dim;
+    full.plane_rows = plane_rows;
+    full.pos0 = pos;
+    full.extent = extent;
+    if (LaunchInkling2FullAttentionRows(full, stream)) {
+      return full.codes != nullptr;
+    }
+  }
   const dim3 grid(n_splits, kv_heads);
   // QFOLD_ATTN: the caller mapped the GENERIC Q8_1 slot (qs/ds). The kernel
   // that writes `out` also writes it when every wave owns a whole 32-aligned
@@ -6903,6 +6897,33 @@ bool LaunchInkling2DecodeAttentionV6SharedRows(
   const std::uint32_t group = heads / kv_heads;
   if (group == 0 || group > 3U || UseDattnV6s()) {
     return false;
+  }
+  if (UseDattnV6(pos0 + 1U, head_dim)) {
+    Inkling2FullAttention full;
+    full.q = q;
+    full.q_stride = q_stride;
+    full.k = k8;
+    full.v = v8;
+    full.k_scale = k8_scales;
+    full.v_scale = v8_scales;
+    full.table = table;
+    full.table_stride = table_stride;
+    full.gate = gate;
+    full.gate_stride = gate_stride;
+    full.partials = partials;
+    full.partials_stride = partials_row_stride;
+    full.out = out;
+    full.out_stride = out_stride;
+    full.heads = heads;
+    full.kv_heads = kv_heads;
+    full.head_dim = head_dim;
+    full.plane_rows = plane_rows;
+    full.pos0 = pos0;
+    full.extent = extent;
+    full.rows = rows;
+    if (LaunchInkling2FullAttentionRows(full, stream)) {
+      return true;
+    }
   }
   std::uint32_t n_splits = 0;
   // Largest per-row attended length. The rows of one call differ by at

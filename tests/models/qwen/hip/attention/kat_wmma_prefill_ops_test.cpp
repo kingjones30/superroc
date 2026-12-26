@@ -47,6 +47,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
@@ -88,8 +92,9 @@ void Compare(const char* label, const std::vector<float>& got,
       ++non_finite;
       continue;
     }
-    max_abs = std::fmax(max_abs, std::fabs(static_cast<double>(got[i]) -
-                                           static_cast<double>(want[i])));
+    max_abs =
+        std::fmax(max_abs, OrInf(std::fabs(static_cast<double>(got[i]) -
+                                           static_cast<double>(want[i]))));
     magnitude = std::fmax(magnitude, std::fabs(static_cast<double>(want[i])));
   }
   if (row_stride != 0 && want.size() % row_stride == 0) {
@@ -457,9 +462,11 @@ void RunCase(std::uint32_t start_pos, std::size_t batch_size, bool want_lse,
 // HIP-event timing of one full-attention layer on production chunk shapes:
 // baseline vs WMMA canonical-cache vs WMMA packed (single-group and grouped).
 // Informational only (like the route test's us_per_call); the only aborts
-// are rejected launches. Multiply by 10 (KAT attention layers) for a chunk's
-// attention-stage total.
+// are rejected launches. The baseline takes up to 6 s per launch, so it runs
+// once; SUPERROC_TEST_TIMING=1 adds a warmup and repetitions. Multiply by 10
+// (KAT attention layers) for a chunk's attention-stage total.
 void BenchTiming() {
+  const bool repeat_slow = std::getenv("SUPERROC_TEST_TIMING") != nullptr;
   // The baseline-compare gate reads the device block-LDS limit,
   // like the launcher guard does, not a hardcoded 64 KiB.
   int bench_device = 0;
@@ -529,7 +536,7 @@ void BenchTiming() {
     HIP_CHECK(hipEventCreate(&t0));
     HIP_CHECK(hipEventCreate(&t1));
     const auto time_it = [&](const char* what, int iters, auto&& fn) {
-      for (int i = 0; i < 2; ++i)
+      for (int i = 0; i < 2 && iters > 1; ++i)
         fn();  // warmup
       HIP_CHECK(hipEventRecord(t0));
       for (int i = 0; i < iters; ++i)
@@ -556,7 +563,7 @@ void BenchTiming() {
         static_cast<std::size_t>(bench_lds_limit);
     float base_ms = 0;
     if (baseline_fits) {
-      base_ms = time_it("baseline", 3, [&] {
+      base_ms = time_it("baseline", repeat_slow ? 3 : 1, [&] {
         superroc::hip::LaunchBatchedAttention(
             d_q, d_k, d_v, d_gate, d_cache, v_cache, d_cache_f16, cache_f16_v,
             d_out, 0, start_pos, batch_size, kMaxContext, kNumHeads,

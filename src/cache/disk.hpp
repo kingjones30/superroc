@@ -248,6 +248,13 @@ public:
           consume,
       DiskReadStats* observation = nullptr);
   [[nodiscard]] DiskReadPin Pin(CheckpointId, std::uint64_t epoch = 0) const;
+  // Metadata a publication of this manifest reserves before it writes a file.
+  [[nodiscard]] static std::size_t PublicationMetadataBytes(
+      const DiskManifest&);
+  // Metadata that retiring this checkpoint gives back with its description;
+  // zero while it is missing or pinned.
+  [[nodiscard]] std::size_t RetirableMetadataBytes(
+      const DiskDescription&) const;
   // Short logical quarantine; keeps filesystem references until retirement.
   void Invalidate(CheckpointId, std::uint64_t epoch);
   // Includes provisional writers, without acquiring the I/O lock. New claims

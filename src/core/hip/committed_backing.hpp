@@ -101,6 +101,8 @@ public:
   // zero does nothing and oversized reserves are bounded by capacity.
   void GrowAhead(std::size_t reserve_bytes);
   void WaitForGrowth();
+  // Payload bytes of every block, committed or not.
+  [[nodiscard]] std::size_t CapacityBytes() const noexcept;
   // Committed blocks and bytes; both grow with on-demand segments.
   [[nodiscard]] std::size_t BlockCount() const noexcept;
   [[nodiscard]] std::size_t CommittedBytes() const noexcept;

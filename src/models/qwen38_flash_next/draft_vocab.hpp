@@ -3,7 +3,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -92,25 +91,39 @@ struct DraftHeadPlan {
   bool valid{true};
 };
 
-/// SUPERROC_FN_DRAFT_HEAD=sidecar keeps drafts on the MTP file's own output
-/// head when it carries one; unset or any other value reads the trunk head.
-/// The trunk head is the faster form here: its Q6_K prefix rows are ~30%
-/// fewer bytes than the sidecar's Q8_0 copy for the same row count, and
-/// every draft proposal scores a 98,304-row prefix GEMV. Drafts only steer
+/// SUPERROC_FN_DRAFT_HEAD names the output head drafts read when the MTP file
+/// carries its own: unset takes the smaller one, `sidecar` the MTP file's,
+/// `trunk` or `0` the trunk's; nothing for any other value. Drafts only steer
 /// speed: the trunk verifies every token either way, so greedy bytes are
 /// unchanged by the choice.
-[[nodiscard]] inline bool ParseDraftHeadSidecar(const char* value) noexcept {
-  return value != nullptr && std::string_view(value) == "sidecar";
+enum class DraftHeadSwitch : std::uint8_t { kSmaller, kTrunk, kSidecar };
+
+[[nodiscard]] inline std::optional<DraftHeadSwitch> ParseDraftHeadSwitch(
+    const char* value) noexcept {
+  const std::string_view name = value == nullptr ? "" : value;
+  if (name.empty())
+    return DraftHeadSwitch::kSmaller;
+  if (name == "sidecar")
+    return DraftHeadSwitch::kSidecar;
+  if (name == "trunk" || name == "0")
+    return DraftHeadSwitch::kTrunk;
+  return std::nullopt;
 }
 
-/// Whether draft reads use the sidecar head. Read once per process.
-[[nodiscard]] inline bool DraftHeadSidecar() {
-  static const bool sidecar =
-      ParseDraftHeadSidecar(std::getenv("SUPERROC_FN_DRAFT_HEAD"));
-  return sidecar;
+/// Whether drafts read the MTP file's own head, from the bytes of one row of
+/// each head on the device (0 = the kernels cannot read that format). A draft
+/// token scores 98,304 rows or more, and that read is most of its cost, so the
+/// head with fewer bytes per row drafts faster: ROCmFP4 before Q6_K before
+/// Q8_0. Equal heads stay on the trunk's.
+[[nodiscard]] constexpr bool DraftsReadSidecar(
+    DraftHeadSwitch choice, std::size_t trunk_row_bytes,
+    std::size_t sidecar_row_bytes) noexcept {
+  if (choice != DraftHeadSwitch::kSmaller)
+    return choice == DraftHeadSwitch::kSidecar;
+  return sidecar_row_bytes != 0 && sidecar_row_bytes < trunk_row_bytes;
 }
 
-/// Chooses the head drafts read. `mtp_present` says the sidecar bound its own
+/// Checks the sidecar's head. `mtp_present` says the sidecar bound its own
 /// `output.weight`. That head must have the trunk head's exact shape (rows =
 /// vocabulary, cols = hidden): drafts only ever propose, and a mismatched
 /// copy would score rows the target does not know. Without one, drafts read

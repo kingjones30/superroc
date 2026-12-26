@@ -13,12 +13,12 @@ set(superroc_pr_targets
   cache_streaming_test
   cache_tiered_test
   cache_retention_test
-  arg_parser_test json_test model_family_test json_constraint_test gguf_reader_test gguf_identity_test
+  arg_parser_test json_test model_family_test json_constraint_test grammar_draft_test gguf_reader_test gguf_identity_test
   recipe_test logprobs_json_test int4_route_file_test int4_down_route_file_test
   heap_placement_test
   logit_sampler_test ggml_dequant_test
   quote_tracker_test
-  openai_chat_test openai_chat_cut_test http_server_test trace_test audio_websocket_test
+  openai_chat_test openai_chat_cut_test reasoning_wire_test http_server_test trace_test audio_websocket_test
   text_generation_scheduler_test
   component_text_cache_test text_model_runner_test continuation_disk_store_test
   bench_cli_test prompt_cli_test eval_http_client_test

@@ -87,6 +87,10 @@ public:
   static void Error(std::string_view component, std::string_view message) {
     Log(LogLevel::kError, component, message);
   }
+
+  /// A warning about something a client may repeat with every request: each
+  /// message is written once per process, and after 64 different ones no more.
+  static void WarnOnce(std::string_view component, std::string_view message);
 };
 
 }  // namespace superroc::server

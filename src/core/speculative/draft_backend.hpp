@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/speculative/wide_check.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 namespace superroc::speculative {
@@ -43,7 +44,19 @@ struct DraftTargetContext {
   /// host-span path. A backend that opts in via SupportsDeviceTargetHidden
   /// reads these instead of the host span whenever both are non-null.
   const float* hidden_device{nullptr};
+  /// The rows one verification pass committed, for a drafter that did not
+  /// propose them (a copied draft, text a grammar fixed). A request that is
+  /// cancelled gives up its last pass, so a backend that keeps the rows of a
+  /// pass pending until the next proposal keeps these pending too.
+  bool verified_rows{false};
+  /// The rows continue a pass whose first rows the backend already took with
+  /// UpdateTargetHidden and AcceptFeedback: they stay pending together.
+  bool same_pass{false};
 };
+
+/// What LastProposerChild returns when the proposal was copied from the
+/// request's own text.
+inline constexpr std::uint32_t kLookupProposer = 2U;
 
 class IDraftBackend;
 
@@ -187,6 +200,14 @@ public:
     return std::nullopt;
   }
 
+  /// Whether AppendTargetContext, after Reset, also takes a prompt up in the
+  /// middle, without the rows before it. A state saved while such a backend
+  /// had no rows can be continued; with any other one the next request that
+  /// drafts would stop at its first append.
+  [[nodiscard]] virtual bool CanStartInsidePrompt() const noexcept {
+    return false;
+  }
+
   /// Appends externally supplied tokens and their target features to an
   /// already primed draft. Position is the first new target input position.
   [[nodiscard]] virtual bool AppendTargetContext(
@@ -287,15 +308,21 @@ public:
   /// Rows the target can verify in one chunk. Wide-capable targets let copy
   /// backends widen their drafts; the default keeps today's depth.
   virtual void SetTargetRowLimit(std::uint32_t rows) noexcept { (void)rows; }
+  /// What a check of all those rows costs, see WideCheck. Not told, a copy that
+  /// stood earns the full width.
+  virtual void SetWideCheck(const WideCheck& check) noexcept { (void)check; }
+  /// Whether the next proposal is checked in a pass of its own. Requests that
+  /// share a pass hold eight rows each.
+  virtual void SetAloneInPass(bool alone) noexcept { (void)alone; }
   /// True when the proposal being verified did not come from the adaptive
   /// drafter.
   [[nodiscard]] virtual bool ProposalBypassesAdaptiveLength() const noexcept {
     return false;
   }
   /// Identifies the proposer of the most recent proposal, for the
-  /// draft-step trace switch. A single drafter returns 0; a multi-child
-  /// backend returns the child index that proposed; a wrapping copy
-  /// backend returns 2 when its own copy proposed.
+  /// draft-step trace switch and the prompt-lookup counters. A single drafter
+  /// returns 0; a multi-child backend returns the child index that proposed; a
+  /// wrapping copy backend returns kLookupProposer when its own copy proposed.
   [[nodiscard]] virtual std::uint32_t LastProposerChild() const noexcept {
     return 0;
   }

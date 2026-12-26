@@ -6,6 +6,8 @@
 #include <cstring>
 #include <limits>
 
+#include "src/core/rocm_fp4/fp4_steps.hpp"
+
 namespace superroc::quant {
 
 // Standard half-precision float to single-precision float conversion
@@ -173,9 +175,13 @@ std::size_t QuantizedRowBytes(core::GgmlType type,
       block_bytes = 18;
       break;
     case core::GgmlType::kQ4_0_ROCMFP4:
+    case core::GgmlType::kQ4_0_ROCMFP4_STEPS2:
+    case core::GgmlType::kQ4_0_ROCMFP4_STEPS3:
       block_bytes = 18;
       break;
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
+    case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS2:
+    case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3:
       block_bytes = 17;
       break;
     case core::GgmlType::kQ4_1:
@@ -219,6 +225,9 @@ std::size_t QuantizedRowBytes(core::GgmlType type,
       break;
     case core::GgmlType::kMXFP4:
       block_bytes = sizeof(block_mxfp4);
+      break;
+    case core::GgmlType::kNVFP4:
+      block_bytes = sizeof(block_nvfp4);
       break;
     case core::GgmlType::kIQ4_NL:
       block_bytes = sizeof(block_iq4_nl);
@@ -442,6 +451,37 @@ void DequantizeMXFP4(const void* src, float* dst, std::size_t k) {
   }
 }
 
+float Nvfp4ScaleToFloat(std::uint8_t x) noexcept {
+  if (x == 0 || x == 0x7F) {
+    return 0.0F;
+  }
+  const int e = (x >> 3) & 15;
+  const int m = x & 7;
+  if (e == 0) {
+    return 0.5F * std::ldexp(static_cast<float>(m), -9);
+  }
+  return 0.5F * std::ldexp(1.0F + static_cast<float>(m) / 8.0F, e - 7);
+}
+
+void DequantizeNVFP4(const void* src, float* dst, std::size_t k) {
+  const auto* blocks = static_cast<const block_nvfp4*>(src);
+  const std::size_t nb = k / 64;
+
+  for (std::size_t b = 0; b < nb; ++b) {
+    const std::size_t base = b * 64;
+    for (std::size_t s = 0; s < 4; ++s) {
+      const float scale = Nvfp4ScaleToFloat(blocks[b].d[s]);
+      for (std::size_t j = 0; j < 8; ++j) {
+        const std::uint8_t packed = blocks[b].qs[(s * 8) + j];
+        dst[base + (s * 16) + j] =
+            static_cast<float>(kValuesMxfp4[packed & 0x0FU]) * scale;
+        dst[base + (s * 16) + 8 + j] =
+            static_cast<float>(kValuesMxfp4[packed >> 4U]) * scale;
+      }
+    }
+  }
+}
+
 std::uint16_t FloatToFp16(float f) noexcept {
   std::uint32_t x = 0;
   std::memcpy(&x, &f, sizeof(x));
@@ -598,6 +638,28 @@ void DequantizeQ5_0(const void* src, float* dst, std::size_t k) {
           static_cast<std::int8_t>(((blocks[b].qs[j] >> 4U) | xh1) - 16));
       dst[(b * 32) + j] = static_cast<float>(low) * d;
       dst[(b * 32) + j + 16] = static_cast<float>(high) * d;
+    }
+  }
+}
+
+// ggml's dequantize_row_q5_1, in the association dequantize_row_q4_1 uses:
+// y = code * d + m with the 5-bit code's high bit from qh.
+void DequantizeQ5_1(const void* src, float* dst, std::size_t k) {
+  const auto* blocks = static_cast<const block_q5_1*>(src);
+  const std::size_t nb = k / 32;
+
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float d = Fp16ToFloat(blocks[b].d);
+    const float m = Fp16ToFloat(blocks[b].m);
+    std::uint32_t qh = 0;
+    std::memcpy(&qh, blocks[b].qh, sizeof(qh));
+    for (std::size_t j = 0; j < 16; ++j) {
+      const int low = static_cast<int>((blocks[b].qs[j] & 0x0FU) |
+                                       (((qh >> j) & 1U) << 4U));
+      const int high = static_cast<int>((blocks[b].qs[j] >> 4U) |
+                                        (((qh >> (j + 16U)) & 1U) << 4U));
+      dst[(b * 32) + j] = static_cast<float>(low) * d + m;
+      dst[(b * 32) + j + 16] = static_cast<float>(high) * d + m;
     }
   }
 }
@@ -1065,9 +1127,6 @@ float DotProductIQ3_XXS(const void* row_data, std::span<const float> vec,
 
 namespace {
 
-constexpr std::int8_t kRocmFp4Code[16] = {0, 1,  2,  3,  4,  6,  8,  10,
-                                          0, -1, -2, -3, -4, -6, -8, -10};
-
 float RocmFp4Bits(std::uint32_t bits) noexcept {
   union {
     std::uint32_t u;
@@ -1085,10 +1144,12 @@ float RocmFp4Ue4m3Half(std::uint8_t e) noexcept {
   const int exp = (e >> 3) & 0xF;
   const int man = e & 0x7;
   if (exp == 0) {
-    return static_cast<float>(man) * (1.0F / 1024.0F);
+    return static_cast<float>(man) * SUPERROC_FP4_STEPS.low;
   }
-  const std::uint32_t bits = (static_cast<std::uint32_t>(exp) + 119U) << 23 |
-                             (static_cast<std::uint32_t>(man) << 20);
+  const std::uint32_t bits =
+      (static_cast<std::uint32_t>(exp) + SUPERROC_FP4_STEPS.float_exponent)
+          << 23 |
+      (static_cast<std::uint32_t>(man) << 20);
   return RocmFp4Bits(bits);
 }
 
@@ -1097,7 +1158,7 @@ float RocmFp4Element(bool fast, const std::uint8_t* blk, int local) noexcept {
   const std::uint8_t byte = blk[static_cast<std::size_t>(qs_i)];
   const unsigned nib = local < 16 ? (byte & 0x0FU) : (byte >> 4);
   const int eoff = (!fast && local >= 16) ? 17 : 16;
-  return static_cast<float>(kRocmFp4Code[nib]) *
+  return static_cast<float>(core::Fp4StepOf(SUPERROC_FP4_STEPS, nib)) *
          RocmFp4Ue4m3Half(blk[static_cast<std::size_t>(eoff)]);
 }
 

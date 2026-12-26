@@ -17,6 +17,9 @@
 #include <vector>
 
 #include "src/models/qwen/hip/detail/int4_route_file.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -327,7 +330,8 @@ void TestRotation() {
     RotateRow(row.data(), row.size(), block);
     double worst = 0.0;
     for (std::size_t c = 0; c < row.size(); ++c) {
-      worst = std::max(worst, std::fabs(static_cast<double>(row[c]) - orig[c]));
+      worst = std::max(worst,
+                       OrInf(std::fabs(static_cast<double>(row[c]) - orig[c])));
     }
     Check(worst < 1e-5, "H^2 restores the row for block " +
                             std::to_string(block) + ", worst " +
@@ -342,8 +346,9 @@ void TestRotation() {
     FwhtBlock(twice.data(), block);
     double worst_block = 0.0;
     for (std::size_t c = 0; c < block; ++c) {
-      worst_block = std::max(
-          worst_block, std::fabs(static_cast<double>(twice[c]) - orig[c]));
+      worst_block =
+          std::max(worst_block,
+                   OrInf(std::fabs(static_cast<double>(twice[c]) - orig[c])));
     }
     Check(worst_block < 1e-5,
           "a block transformed twice restores the input for block " +

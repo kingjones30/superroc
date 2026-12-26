@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -11,14 +13,13 @@
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
+#include "src/models/closed_thought_history.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
 
 namespace superroc::tokenization {
 namespace {
 
 constexpr std::string_view kImageContentError = "invalid message image content";
-constexpr std::string_view kToolNameError =
-    "tool message has no name and no matching tool_call_id";
 
 constexpr std::string_view kEmptyObjectSchema =
     "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": "
@@ -167,7 +168,7 @@ bool ImagesValid(const ChatMessage& message, std::string* error_msg) {
 // (strings raw, every other JSON type in tojson spelling), esc'd uniformly
 // here exactly as the template esc's each branch's output.
 void AppendAtemCall(std::string& out, const ChatMessage::ToolCall& call) {
-  out.append("<atem:function_calls>\n<atem:invoke name=\"");
+  out.append(kGlimmerCallStart);
   out.append(EscAttr(call.name));
   out.append("\">\n");
   for (const auto& argument : call.arguments) {
@@ -452,13 +453,26 @@ std::string_view RoleText(ChatRole role) noexcept {
 }
 
 // The tool message's name: message.name, else the tool_call whose id matches
-// tool_call_id (last match wins, as the template's search loop overwrites).
+// tool_call_id (last match wins, as the template's search loop overwrites),
+// else that id: a client that drops old messages sends results whose call is
+// gone. The template refuses a result without any of them; it is still worth
+// reading.
 std::string ToolMessageName(std::span<const ChatMessage> messages,
                             const ChatMessage& message) {
-  std::string name = message.name;
-  if (!name.empty() || message.tool_call_id.empty()) {
-    return name;
+  if (!message.name.empty()) {
+    return message.name;
   }
+  if (message.tool_call_id.empty()) {
+    static std::once_flag said;
+    std::call_once(said, [] {
+      std::fputs(
+          "event=tool_result_without_name reason=\"a tool result has no name "
+          "and no tool_call_id; the prompt calls its tool unknown\"\n",
+          stderr);
+    });
+    return "unknown";
+  }
+  std::string name = message.tool_call_id;
   for (const ChatMessage& other : messages) {
     for (const auto& call : other.tool_calls) {
       if (call.id == message.tool_call_id) {
@@ -480,6 +494,10 @@ bool HasGlimmer15Template(const core::GgufReader& reader) {
       reinterpret_cast<const std::uint8_t*>(template_str->data());
   return crypto::Sha256Hex({begin, template_str->size()}) ==
          kGlimmer15ChatTemplateSha256;
+}
+
+std::vector<std::string> GlimmerReasoningEffortLevels(bool template_15) {
+  return {"low", "medium", template_15 ? "xhigh" : "high"};
 }
 
 std::optional<std::string> Glimmer15Render(
@@ -519,8 +537,9 @@ std::optional<std::string> Glimmer15Render(
   if (!messages.empty() && (messages[0].role == ChatRole::kSystem ||
                             messages[0].role == ChatRole::kDeveloper)) {
     rest_start = 1;
-    AppendMessageText(instructions, &instruction_spans, messages[0].content,
-                      messages[0].images, &instruction_markers,
+    AppendMessageText(instructions, &instruction_spans,
+                      TextWithInstructions(messages[0]), messages[0].images,
+                      &instruction_markers,
                       /*instructions=*/true);
   }
 
@@ -573,9 +592,13 @@ std::optional<std::string> Glimmer15Render(
         "adhere to the following json schema: " +
         Esc(options.json_schema_json));
   }
-  // Thinking off keeps the reasoning-strength line at the low level.
-  const int strength = options.enable_thinking ? ReasoningStrength(options) : 8;
-  if (!options.enable_thinking || !ContainsReasoningStrength(instructions)) {
+  // Thinking off is the generation prompt's business. The line is the
+  // template's own then, whatever level the request or the server names: at the
+  // low level the model calls tools for questions that need none, and its plain
+  // answers are longer, not better.
+  const int strength = ReasoningStrength(
+      options.enable_thinking ? options : ChatTemplateOptions{});
+  if (!ContainsReasoningStrength(instructions)) {
     append_part("Reasoning strength: " + std::to_string(strength) + ".");
   }
   std::string recipients;
@@ -613,12 +636,6 @@ std::optional<std::string> Glimmer15Render(
     }
     if (message.role == ChatRole::kTool) {
       const std::string name = ToolMessageName(messages, message);
-      if (name.empty()) {
-        if (error_msg != nullptr) {
-          *error_msg = std::string(kToolNameError);
-        }
-        return std::nullopt;
-      }
       out.append("<|start|>tool ");
       out.append(EscHeader(name));
       out.append("<|message|><tool_output name=\"");
@@ -631,6 +648,10 @@ std::optional<std::string> Glimmer15Render(
     }
     // Assistant. Reasoning renders with esc (not render_content); the body
     // is built first because the empty-body decision gates the turn shape.
+    if (!tools.empty() && message.thought.empty() && !options.enable_thinking &&
+        superroc::models::KeepsClosedThought()) {
+      out.append(kGlimmerClosedThought);
+    }
     if (!message.thought.empty()) {
       out.append("<|start|>assistant to=self<|message|>");
       AppendContent(out, content_spans, Esc(message.thought));

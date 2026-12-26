@@ -26,7 +26,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
+#include "src/core/amd/wmma.hpp"
 #include "src/models/gemma4/hip/gemma4_attention.hpp"
 
 namespace superroc::models::gemma4::gpu {
@@ -188,8 +190,13 @@ __device__ __forceinline__ float ReduceScatter(float (&v)[kN], int lane) {
 #pragma unroll
       for (int i = 0; i < kN / 2; ++i) {
         if (i < half) {
-          const float send = upper ? v[i] : v[i + half];
-          const float keep = upper ? v[i + half] : v[i];
+          // Read both entries, then select between the values. Written as
+          // upper ? v[i] : v[i + half] the choice is between two addresses,
+          // and the compiler then keeps the array in memory.
+          const float lower_sum = v[i];
+          const float upper_sum = v[i + half];
+          const float send = upper ? lower_sum : upper_sum;
+          const float keep = upper ? upper_sum : lower_sum;
           v[i] = keep + __shfl_xor(send, bit, kWave);
         }
       }
@@ -1158,11 +1165,20 @@ __global__ void __launch_bounds__(kRows * 2 * kWave)
   if (!active) {
     return;
   }
-  float* outrow = a.out + static_cast<std::size_t>(rr) * a.q_heads * kFullDim;
-  float* pacc = a.part_acc + static_cast<std::size_t>(rr) * a.acc_stride;
-  float* pml = a.part_ml + static_cast<std::size_t>(rr) * a.ml_stride;
+  // Where the wave writes, formed again from the thread index behind an empty
+  // asm statement: addresses taken from the values above are computed at the
+  // start and hold vector registers through the whole key loop, which has
+  // none to spare.
+  std::uint32_t tid = threadIdx.x;
+  asm volatile("" : "+v"(tid));
+  const std::uint32_t wave_out = tid / kWave;
+  const std::size_t row_out = blockIdx.z * kRows + wave_out / hpr;
+  const std::uint32_t head_out = g * group + (wave_out % hpr) * kH;
+  float* outrow = a.out + row_out * a.q_heads * kFullDim;
+  float* pacc = a.part_acc + row_out * a.acc_stride;
+  float* pml = a.part_ml + row_out * a.ml_stride;
   const std::uint32_t off[2] = {d0, kHalf + d0};
-  WriteSplit<kH, 2>(acc, m, l, off, head0, a.q_heads, kFullDim, blockIdx.x,
+  WriteSplit<kH, 2>(acc, m, l, off, head_out, a.q_heads, kFullDim, blockIdx.x,
                     gridDim.x, lane, outrow, pacc, pml);
 }
 
@@ -1191,7 +1207,7 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 __device__ __forceinline__ v16h LoadHalfFrag(const std::uint16_t* p) {
@@ -1241,14 +1257,13 @@ struct WmmaPrefillArgs {
   const std::uint16_t* vplane;  // full: V-hat plane; sliding: ring V
   const float* k_norm;          // full only
   const float* factors;         // full only
-  const std::uint16_t* krot;    // full fast path: pre-formed K halves
+  const std::uint16_t* krot;    // FullPromptKernel: pre-formed K halves
   float* out;
   float theta_scale;
   std::uint32_t pos0;
   std::uint32_t n_rows;
   std::uint32_t q_heads;
   std::uint32_t kv_heads;
-  std::uint32_t rot_pairs;  // full fast path: rotating pairs (1 .. 256)
   std::uint32_t ring_rows;  // sliding: ring rows; full: 0
   std::uint32_t window;     // sliding: window; full: 0
 };
@@ -1345,13 +1360,6 @@ __global__ void KrotFormKernel(const KrotFormArgs a) {
   }
 }
 
-/// Scratch offset of stored k-step `ks` (low steps first, then the high
-/// steps).
-__device__ __forceinline__ std::uint32_t KrotStepOff(std::uint32_t ks,
-                                                     std::uint32_t rot_steps) {
-  return ks < 16 ? ks * 16 : 16 * rot_steps + (ks - 16) * 16;
-}
-
 /// Column fragment of a transposed tile t[dim][key]: element e is
 /// t[(dim0 + e) * stride + key].
 __device__ __forceinline__ void LoadColumn(const std::uint16_t* t,
@@ -1417,7 +1425,10 @@ __device__ __forceinline__ void LdsBarrier() {
   __atomic_signal_fence(__ATOMIC_SEQ_CST);
 }
 
-template<bool kFull, bool kPreformed = false>
+/// kLean: queries, keys and weights as one half each. Otherwise a second half
+/// carries what the first one rounds away, and every product runs twice (three
+/// times where the key rotates).
+template<bool kFull, bool kLean>
 __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
     WmmaPrefillKernel(const WmmaPrefillArgs a) {
   using S = WmmaShape<kFull>;
@@ -1436,16 +1447,15 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
       aligned(16))) std::uint16_t kt[kFull ? 1 : kDim * S::kVtStride];
   __shared__
       __attribute__((aligned(16))) std::uint16_t p_hi[kWmmaRows * S::kPStride];
-  __shared__
-      __attribute__((aligned(16))) std::uint16_t p_lo[kWmmaRows * S::kPStride];
+  __shared__ __attribute__((
+      aligned(16))) std::uint16_t p_lo[kLean ? 1 : kWmmaRows * S::kPStride];
   __shared__ float spart[S::kWaves][16][17];
   __shared__ float row_m[kWmmaRows];
   __shared__ float row_l[kWmmaRows];
   __shared__ float row_alpha[kWmmaRows];
-  __shared__ float2
-      table[(kFull && !kPreformed) ? (kWmmaKeys + 1) * kWmmaMaxTableRot : 1];
-  __shared__ float s_kn[(kFull && !kPreformed) ? kDim : 1];
-  __shared__ float s_fac[(kFull && !kPreformed) ? kHalf : 1];
+  __shared__ float2 table[kFull ? (kWmmaKeys + 1) * kWmmaMaxTableRot : 1];
+  __shared__ float s_kn[kFull ? kDim : 1];
+  __shared__ float s_fac[kFull ? kHalf : 1];
   __shared__ int s_rot;
 
   const std::uint32_t tid = threadIdx.x;
@@ -1462,19 +1472,15 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
 
   std::uint32_t rot = 0;
   if constexpr (kFull) {
-    if constexpr (kPreformed) {
-      rot = a.rot_pairs;
-    } else {
-      // k_norm and the factors in LDS: the tile loop reads them between
-      // barriers, where a global load would stall every wave.
-      for (std::uint32_t i = tid; i < kDim; i += blockDim.x) {
-        s_kn[i] = a.k_norm[i];
-        if (i < kHalf) {
-          s_fac[i] = a.factors != nullptr ? a.factors[i] : 1.0F;
-        }
+    // k_norm and the factors in LDS: the tile loop reads them between
+    // barriers, where a global load would stall every wave.
+    for (std::uint32_t i = tid; i < kDim; i += blockDim.x) {
+      s_kn[i] = a.k_norm[i];
+      if (i < kHalf) {
+        s_fac[i] = a.factors != nullptr ? a.factors[i] : 1.0F;
       }
-      rot = RotatingPairs(a.factors, kHalf, &s_rot);
     }
+    rot = RotatingPairs(a.factors, kHalf, &s_rot);
   }
   [[maybe_unused]] const float* factors_lds =
       a.factors != nullptr ? s_fac : nullptr;
@@ -1595,15 +1601,10 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
     if (tb + kWmmaKeys < t_end) {
       prefetch(tb + kWmmaKeys);
     }
-    if constexpr (!kPreformed) {
-      if (use_table) {
-        FillRopeTable(table, tb, te, kWmmaKeys, rot, factors_lds,
-                      a.theta_scale);
-      }
-      // The preformed score reads no LDS, so it needs no barrier here; the
-      // staged tile becomes visible to PV through the two barriers below.
-      LdsBarrier();
+    if (use_table) {
+      FillRopeTable(table, tb, te, kWmmaKeys, rot, factors_lds, a.theta_scale);
     }
+    LdsBarrier();
 
     // Partial scores of this wave's k-steps for key tb + sub.
     {
@@ -1622,120 +1623,89 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
             chunk + static_cast<std::uint32_t>(ml) * kChunks;
         const std::uint32_t ks_h =
             chunk + static_cast<std::uint32_t>(mh) * kChunks;
-        if constexpr (kPreformed) {
-          // Score operands straight from memory: the pre-formed f16 halves
-          // of a rotating step, the stored V-hat f16 of a plain step.
+        std::uint16_t bl_bits[16];
+        std::uint16_t bh_bits[16];
+        if constexpr (kFull) {
+          // The key's V-hat row itself: the tile holds the same rows, so
+          // the fragments are bit-identical to LoadColumn's from the tile,
+          // without the 16 scalar LDS reads per fragment.
+          const std::uint16_t* krow = a.vplane + (tb + key_l) * row_stride +
+                                      static_cast<std::size_t>(g) * kDim;
+          LoadRow16(krow + ks_l * 16, bl_bits);
+          LoadRow16(krow + ks_h * 16, bh_bits);
+        } else {
+          LoadColumn(ktile, ks_l * 16, key_l, S::kVtStride, bl_bits);
+          LoadColumn(ktile, ks_h * 16, key_l, S::kVtStride, bh_bits);
+        }
+        if (kFull && rot_slot[ml]) {
+          // K of pairs ks_l * 16 .. + 15, both halves, as FormFullKey
+          // forms it, then scaled by 16.
+          float kl[16];
+          float kh[16];
+#pragma unroll
+          for (int e = 0; e < 16; ++e) {
+            kl[e] = __fmul_rn(HalfBitsToFloat(bl_bits[e]), s_kn[ks_l * 16 + e]);
+            kh[e] = __fmul_rn(HalfBitsToFloat(bh_bits[e]), s_kn[ks_h * 16 + e]);
+          }
+          const std::uint32_t p0 = ks_l * 16;
           const std::uint32_t key_t = tb + key_l;
-          if (rot_slot[ml]) {
-            const std::uint32_t rot_steps = (a.rot_pairs + 15) / 16;
-            const std::uint32_t rot_dims = 32 * rot_steps;
-            const std::uint32_t off_l = KrotStepOff(ks_l, rot_steps);
-            const std::uint32_t off_h = KrotStepOff(ks_h, rot_steps);
-            const std::uint16_t* base =
-                a.krot + (static_cast<std::size_t>(key_t) * a.kv_heads + g) *
-                             2 * rot_dims;
-            const v16h bh_l = LoadHalfFrag(base + off_l);
-            const v16h bl_l = LoadHalfFrag(base + rot_dims + off_l);
-            c = Wmma(q_hi[ml], bh_l, c);
-            c = Wmma(q_hi[ml], bl_l, c);
-            c = Wmma(q_lo[ml], bh_l, c);
-            const v16h bh_h = LoadHalfFrag(base + off_h);
-            const v16h bl_h = LoadHalfFrag(base + rot_dims + off_h);
-            c = Wmma(q_hi[mh], bh_h, c);
-            c = Wmma(q_hi[mh], bl_h, c);
-            c = Wmma(q_lo[mh], bh_h, c);
+          if (use_table) {
+            const float2* tr = table + key_l;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+              if (p0 + e < rot) {
+                const float2 cs = tr[(p0 + e) * (kWmmaKeys + 1)];
+                RotatePair(kl[e], kh[e], cs.x, cs.y);
+              }
+            }
           } else {
-            const std::uint16_t* vrow =
-                a.vplane + static_cast<std::size_t>(key_t) * row_stride +
-                static_cast<std::size_t>(g) * kDim;
-            const v16h bl = LoadHalfFrag(vrow + ks_l * 16);
-            const v16h bh = LoadHalfFrag(vrow + ks_h * 16);
+            float theta = RopeTheta(key_t, p0, a.theta_scale);
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+              if (p0 + e < rot) {
+                const float factor =
+                    factors_lds != nullptr ? factors_lds[p0 + e] : 1.0F;
+                // More than 64 rotating pairs (not this model's factors):
+                // the library sincosf keeps this kernel's registers in
+                // bounds; K differs from the table path by about one ulp.
+                float cs = 1.0F;
+                float sn = 0.0F;
+                if (!(factor > kIdentityFactor)) {
+                  sincosf(theta / factor, &sn, &cs);
+                }
+                RotatePair(kl[e], kh[e], cs, sn);
+              }
+              theta = __fmul_rn(theta, a.theta_scale);
+            }
+          }
+#pragma unroll
+          for (int e = 0; e < 16; ++e) {
+            kl[e] *= kWmmaScoreScale;
+            kh[e] *= kWmmaScoreScale;
+          }
+          v16h bh;
+          v16h bl;
+          SplitFrag(kl, bh, bl);
+          c = Wmma(q_hi[ml], bh, c);
+          if constexpr (!kLean) {
             c = Wmma(q_hi[ml], bl, c);
-            c = Wmma(q_lo[ml], bl, c);
-            c = Wmma(q_hi[mh], bh, c);
+            c = Wmma(q_lo[ml], bh, c);
+          }
+          SplitFrag(kh, bh, bl);
+          c = Wmma(q_hi[mh], bh, c);
+          if constexpr (!kLean) {
+            c = Wmma(q_hi[mh], bl, c);
             c = Wmma(q_lo[mh], bh, c);
           }
         } else {
-          std::uint16_t bl_bits[16];
-          std::uint16_t bh_bits[16];
-          if constexpr (kFull) {
-            // The key's V-hat row itself: the tile holds the same rows, so
-            // the fragments are bit-identical to LoadColumn's from the tile,
-            // without the 16 scalar LDS reads per fragment.
-            const std::uint16_t* krow = a.vplane + (tb + key_l) * row_stride +
-                                        static_cast<std::size_t>(g) * kDim;
-            LoadRow16(krow + ks_l * 16, bl_bits);
-            LoadRow16(krow + ks_h * 16, bh_bits);
-          } else {
-            LoadColumn(ktile, ks_l * 16, key_l, S::kVtStride, bl_bits);
-            LoadColumn(ktile, ks_h * 16, key_l, S::kVtStride, bh_bits);
-          }
-          if (kFull && rot_slot[ml]) {
-            // K of pairs ks_l * 16 .. + 15, both halves, as FormFullKey
-            // forms it, then scaled by 16.
-            float kl[16];
-            float kh[16];
-#pragma unroll
-            for (int e = 0; e < 16; ++e) {
-              kl[e] =
-                  __fmul_rn(HalfBitsToFloat(bl_bits[e]), s_kn[ks_l * 16 + e]);
-              kh[e] =
-                  __fmul_rn(HalfBitsToFloat(bh_bits[e]), s_kn[ks_h * 16 + e]);
-            }
-            const std::uint32_t p0 = ks_l * 16;
-            const std::uint32_t key_t = tb + key_l;
-            if (use_table) {
-              const float2* tr = table + key_l;
-#pragma unroll
-              for (int e = 0; e < 16; ++e) {
-                if (p0 + e < rot) {
-                  const float2 cs = tr[(p0 + e) * (kWmmaKeys + 1)];
-                  RotatePair(kl[e], kh[e], cs.x, cs.y);
-                }
-              }
-            } else {
-              float theta = RopeTheta(key_t, p0, a.theta_scale);
-#pragma unroll
-              for (int e = 0; e < 16; ++e) {
-                if (p0 + e < rot) {
-                  const float factor =
-                      factors_lds != nullptr ? factors_lds[p0 + e] : 1.0F;
-                  // More than 64 rotating pairs (not this model's factors):
-                  // the library sincosf keeps this kernel's registers in
-                  // bounds; K differs from the table path by about one ulp.
-                  float cs = 1.0F;
-                  float sn = 0.0F;
-                  if (!(factor > kIdentityFactor)) {
-                    sincosf(theta / factor, &sn, &cs);
-                  }
-                  RotatePair(kl[e], kh[e], cs, sn);
-                }
-                theta = __fmul_rn(theta, a.theta_scale);
-              }
-            }
-#pragma unroll
-            for (int e = 0; e < 16; ++e) {
-              kl[e] *= kWmmaScoreScale;
-              kh[e] *= kWmmaScoreScale;
-            }
-            v16h bh;
-            v16h bl;
-            SplitFrag(kl, bh, bl);
-            c = Wmma(q_hi[ml], bh, c);
-            c = Wmma(q_hi[ml], bl, c);
-            c = Wmma(q_lo[ml], bh, c);
-            SplitFrag(kh, bh, bl);
-            c = Wmma(q_hi[mh], bh, c);
-            c = Wmma(q_hi[mh], bl, c);
-            c = Wmma(q_lo[mh], bh, c);
-          } else {
-            const v16h bl = BitsToFrag(bl_bits);
-            c = Wmma(q_hi[ml], bl, c);
+          const v16h bl = BitsToFrag(bl_bits);
+          c = Wmma(q_hi[ml], bl, c);
+          if constexpr (!kLean)
             c = Wmma(q_lo[ml], bl, c);
-            const v16h bh = BitsToFrag(bh_bits);
-            c = Wmma(q_hi[mh], bh, c);
+          const v16h bh = BitsToFrag(bh_bits);
+          c = Wmma(q_hi[mh], bh, c);
+          if constexpr (!kLean)
             c = Wmma(q_lo[mh], bh, c);
-          }
         }
       }
 #pragma unroll
@@ -1789,7 +1759,9 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
       const _Float16 h = static_cast<_Float16>(ps);
       const _Float16 lo = static_cast<_Float16>(ps - static_cast<float>(h));
       p_hi[ar * S::kPStride + key] = __builtin_bit_cast(std::uint16_t, h);
-      p_lo[ar * S::kPStride + key] = __builtin_bit_cast(std::uint16_t, lo);
+      if constexpr (!kLean) {
+        p_lo[ar * S::kPStride + key] = __builtin_bit_cast(std::uint16_t, lo);
+      }
       if (key == 0) {
         row_m[ar] = m_new;
         row_l[ar] = row_l[ar] * alpha + sum;
@@ -1806,7 +1778,10 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
         al[i] = row_alpha[rb * 16 + 2 * i + half_id];
       }
       const v16h ah = LoadHalfFrag(p_hi + (rb * 16 + sub) * S::kPStride);
-      const v16h alo = LoadHalfFrag(p_lo + (rb * 16 + sub) * S::kPStride);
+      [[maybe_unused]] v16h alo;
+      if constexpr (!kLean) {
+        alo = LoadHalfFrag(p_lo + (rb * 16 + sub) * S::kPStride);
+      }
       // The tile that holds this block's own positions also holds keys past
       // them and, sliding, below the window start: masked for these rows but
       // real or absent depending on where the launch ends. The matrix unit's
@@ -1837,18 +1812,20 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
             const bool neg =
                 (__builtin_bit_cast(std::uint16_t, v) & 0x8000U) != 0;
             bp[e] = neg ? static_cast<_Float16>(0.0F) : v;
-            bn[e] = neg ? static_cast<_Float16>(-v)
-                        : static_cast<_Float16>(0.0F);
+            bn[e] =
+                neg ? static_cast<_Float16>(-v) : static_cast<_Float16>(0.0F);
           }
           c = Wmma(ah, bp, c);
-          c = Wmma(alo, bp, c);
+          if constexpr (!kLean)
+            c = Wmma(alo, bp, c);
           v8f cn;
 #pragma unroll
           for (int i = 0; i < 8; ++i) {
             cn[i] = 0.0F;
           }
           cn = Wmma(ah, bn, cn);
-          cn = Wmma(alo, bn, cn);
+          if constexpr (!kLean)
+            cn = Wmma(alo, bn, cn);
 #pragma unroll
           for (int i = 0; i < 8; ++i) {
             c[i] = c[i] - cn[i];
@@ -1856,7 +1833,8 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
         } else {
           const v16h b = LoadHalfFrag(vt + dim * S::kVtStride);
           c = Wmma(ah, b, c);
-          c = Wmma(alo, b, c);
+          if constexpr (!kLean)
+            c = Wmma(alo, b, c);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -1890,6 +1868,750 @@ __global__ void __launch_bounds__(WmmaShape<kFull>::kThreads)
 }
 
 // ---------------------------------------------------------------------------
+// The full prompt pass over pre-formed keys, from global memory to registers.
+//
+// The products, their order and the softmax are those of WmmaPrefillKernel
+// <true>, so the output has the same bits. What differs is how the operands
+// travel. The keys of the pairs that do not rotate are the stored values
+// themselves, so one read of a cache row serves both; the block reads every row
+// once, one tile ahead, and holds few enough registers that two blocks share a
+// work-group processor.
+// ---------------------------------------------------------------------------
+
+// One tile holds 16 x 16 values, a fragment per lane of a half wave: the first
+// eight values of the fragments and the last eight lie in two runs of 16 x 16
+// bytes, so neighbouring lanes read different memory banks; eight more halves
+// per tile keep the stores of one cache row off a single bank.
+constexpr std::uint32_t kTileHalf = 128;
+constexpr std::uint32_t kTile = 264;
+
+__device__ __forceinline__ v16h LoadTileRow(const std::uint16_t* p) {
+  union {
+    v16h f;
+    uint4 u[2];
+  } cvt;
+  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
+  cvt.u[1] = *reinterpret_cast<const uint4*>(p + kTileHalf);
+  return cvt.f;
+}
+
+/// The scheduler moves nothing across: loads for the next tile stay behind the
+/// last use of the registers they fill.
+__device__ __forceinline__ void KeepOrder() {
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+/// Finishes a fragment here. Left alone, the compiler keeps sixteen halves in
+/// registers of their own, or the parts of a sum, until the end of the block.
+template<typename T>
+__device__ __forceinline__ void Finish(T& f) {
+  using v8u =
+      __attribute__((__vector_size__(8 * sizeof(std::uint32_t)))) std::uint32_t;
+  v8u w = __builtin_bit_cast(v8u, f);
+  asm volatile("" : "+v"(w));
+  f = __builtin_bit_cast(T, w);
+}
+
+/// Zeros for one sum, written where they are used: the first product overwrites
+/// them. Zeros the compiler places itself move out of the loop and hold eight
+/// registers per sum for good.
+__device__ __forceinline__ v8f Zeros() {
+  v8f z;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float x;
+    asm volatile("v_mov_b32_e32 %0, 0" : "=v"(x));
+    z[i] = x;
+  }
+  return z;
+}
+
+/// Two 16-row blocks of (prompt row, query head) pairs, eight waves each: four
+/// prompt rows under the eight query heads of one KV head. The first
+/// 16 * kRotSteps pairs rotate.
+constexpr std::uint32_t kRotSteps = 4;
+
+/// kLean as in WmmaPrefillKernel: 8 products per wave and tile instead of 17.
+template<bool kLean>
+__global__ void __launch_bounds__(512, 8)
+    FullPromptKernel(const WmmaPrefillArgs a) {
+  constexpr std::uint32_t kDim = kFullDim;
+  constexpr std::uint32_t kGroup = 8;   // query heads per KV head
+  constexpr std::uint32_t kChunks = 8;  // waves per 16-row block
+  constexpr std::uint32_t kRows = 32;
+  constexpr std::uint32_t kQueryRows = kRows / kGroup;
+  constexpr std::uint32_t kPStride = kWmmaKeys + 8;
+  constexpr std::uint32_t kPvTiles = 4;  // dim tiles per wave
+
+  // Values [dim][key], and keys [key][dim]: 32 steps of 16 dims, then the low
+  // parts of the steps that rotate.
+  __shared__ __attribute__((aligned(16))) std::uint16_t vt[32 * kTile];
+  __shared__ __attribute__((aligned(
+      16))) std::uint16_t kt[(32 + (kLean ? 0 : 2 * kRotSteps)) * kTile];
+  // Weights: the high parts of all rows, then the low parts.
+  __shared__ __attribute__((
+      aligned(16))) std::uint16_t p_lds[(kLean ? 1 : 2) * kRows * kPStride];
+  __shared__ float spart[2 * kChunks][16][17];
+  __shared__ float row_m[kRows];
+  __shared__ float row_l[kRows];
+  __shared__ float row_alpha[kRows];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t sub = tid % 16;
+  const std::uint32_t half_id = (tid % kWave) / 16;
+  // One value for all lanes, which the compiler cannot see: what follows from
+  // it stays in scalar registers.
+  const std::uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+  const std::uint32_t rb = wave / kChunks;
+  const std::uint32_t chunk = wave % kChunks;
+  const std::uint32_t g = blockIdx.y;
+  const std::uint32_t abs_start =
+      (a.pos0 / kQueryRows + blockIdx.x) * kQueryRows;
+  const std::uint32_t t_end = min(abs_start + kQueryRows, a.pos0 + a.n_rows);
+  const std::size_t row_stride = static_cast<std::size_t>(a.kv_heads) * kDim;
+  if (tid < kRows) {
+    row_m[tid] = -INFINITY;
+    row_l[tid] = 0.0F;
+  }
+
+  // The wave's 4 k-steps j, j + 8, j + 16, j + 24: the low and high halves of
+  // pair groups j and j + 8. Only group j can rotate.
+  const bool rot = chunk < kRotSteps;
+  const std::uint32_t arow = rb * 16 + sub;
+  const std::uint32_t a_abs = abs_start + arow / kGroup;
+  const bool a_live = a_abs >= a.pos0 && a_abs < a.pos0 + a.n_rows;
+  const float* qrow =
+      a.q + (static_cast<std::size_t>(a_live ? a_abs - a.pos0 : 0) * a.q_heads +
+             g * kGroup + arow % kGroup) *
+                kDim;
+  v16h q_hi[4];
+  v16h q_lo[4];
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    // A step that rotates takes its scale from the key (KrotFormKernel); the
+    // others carry it here. A row outside this pass counts as zeros.
+    const std::uint32_t ks = chunk + static_cast<std::uint32_t>(m) * kChunks;
+    const bool scaled = m % 2 != 0 || !rot;
+    float x[16];
+#pragma unroll
+    for (int e = 0; e < 16; e += 4) {
+      const float4 v = *reinterpret_cast<const float4*>(qrow + ks * 16 + e);
+      const float4 n = *reinterpret_cast<const float4*>(a.k_norm + ks * 16 + e);
+      const float vs[4] = {v.x, v.y, v.z, v.w};
+      const float ns[4] = {n.x, n.y, n.z, n.w};
+#pragma unroll
+      for (int f = 0; f < 4; ++f) {
+        const float y = a_live ? vs[f] : 0.0F;
+        x[e + f] = scaled ? __fmul_rn(y, ns[f]) * kWmmaScoreScale : y;
+      }
+    }
+    SplitFrag(x, q_hi[m], q_lo[m]);
+    Finish(q_hi[m]);
+    if constexpr (!kLean)
+      Finish(q_lo[m]);
+  }
+
+  v8f o[kPvTiles];
+#pragma unroll
+  for (int t = 0; t < static_cast<int>(kPvTiles); ++t) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      o[t][i] = 0.0F;
+    }
+  }
+
+  // A thread reads eight values of keys 2n and 2n + 1 of a tile, and eight
+  // halves of one key's rotated steps.
+  const std::uint32_t v_key = tid % 8 * 2;
+  const std::uint32_t v_run = tid / 8;   // of 64
+  const std::uint32_t r_run = tid / 16;  // of 32: 16 high parts, 16 low ones
+  const std::uint32_t v_step = v_run / 2;
+  const std::uint32_t r_step = r_run % 16 / 2;  // steps 0 .. 3 and 16 .. 19
+  // Plain vectors: one compiler keeps a uint4 that a lambda captures in stack
+  // memory.
+  using v4u =
+      __attribute__((__vector_size__(4 * sizeof(std::uint32_t)))) std::uint32_t;
+  v4u pv0;
+  v4u pv1;
+  v4u pr;
+  const auto fetch = [&](std::uint32_t tb) {
+    const std::uint32_t last = t_end - 1;
+    const std::uint16_t* col =
+        a.vplane + static_cast<std::size_t>(g) * kDim + v_run * 8;
+    pv0 =
+        *reinterpret_cast<const v4u*>(col + min(tb + v_key, last) * row_stride);
+    pv1 = *reinterpret_cast<const v4u*>(col +
+                                        min(tb + v_key + 1, last) * row_stride);
+    // The low parts of the rotated keys stay where they are in a lean pass.
+    if (kLean && r_run >= 16) {
+      return;
+    }
+    pr = *reinterpret_cast<const v4u*>(
+        a.krot +
+        ((static_cast<std::size_t>(min(tb + sub, last)) * a.kv_heads + g) * 32 +
+         r_run) *
+            8);
+  };
+
+  // One pointer per use of shared memory; the steps and tiles are constant
+  // offsets from it.
+  std::uint16_t* const v_to =
+      vt + v_step * kTile + v_key / 8 * kTileHalf + v_run % 2 * 64 + v_key % 8;
+  std::uint16_t* const k_to =
+      kt + v_step * kTile + v_run % 2 * kTileHalf + v_key * 8;
+  std::uint16_t* const r_to = kt +
+                              (r_run >= 16          ? 32 + r_step
+                               : r_step < kRotSteps ? r_step
+                                                    : 16 + r_step - kRotSteps) *
+                                  kTile +
+                              r_run % 2 * kTileHalf + sub * 8;
+  const std::uint16_t* const key = kt + chunk * kTile + sub * 8;
+  const std::uint16_t* const value = vt + chunk * kPvTiles * kTile + sub * 8;
+  float* const part_to = &spart[wave][half_id][sub];
+  const std::uint32_t ar = tid / kWmmaKeys;
+  const float* const part = &spart[ar / 16 * kChunks][ar % 16][sub];
+  std::uint16_t* const p_to = p_lds + ar * kPStride + sub;
+  const std::uint16_t* const weight = p_lds + arow * kPStride;
+  const float* const scale = row_alpha + rb * 16 + half_id;
+  const std::uint32_t abs_pos = abs_start + ar / kGroup;
+
+  const std::uint32_t own = abs_start / kWmmaKeys * kWmmaKeys;
+  fetch(0);
+  // The block's own positions lie in the last tile, which needs the split by
+  // sign of WmmaPrefillKernel and nothing of the next one.
+  const auto tile = [&](std::uint32_t tb, auto last) {
+    constexpr bool kLast = decltype(last)::value;
+    LdsBarrier();
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      *reinterpret_cast<std::uint32_t*>(v_to + e * 16) =
+          (pv0[e] & 0xFFFFU) | (pv1[e] << 16);
+      *reinterpret_cast<std::uint32_t*>(v_to + e * 16 + 8) =
+          (pv0[e] >> 16) | (pv1[e] & 0xFFFF0000U);
+    }
+    if (v_step % 16 >= kRotSteps) {
+      *reinterpret_cast<v4u*>(k_to) = pv0;
+      *reinterpret_cast<v4u*>(k_to + 8) = pv1;
+    }
+    if (!kLean || r_run < 16) {
+      *reinterpret_cast<v4u*>(r_to) = pr;
+    }
+    KeepOrder();
+    if constexpr (!kLast) {
+      fetch(tb + kWmmaKeys);
+    }
+    LdsBarrier();
+
+    // Partial scores of this wave's k-steps for key tb + sub.
+    {
+      v8f c = Zeros();
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        const v16h h = LoadTileRow(key + m * 16 * kTile);
+        c = Wmma(q_hi[2 * m], h, c);
+        if constexpr (!kLean) {
+          if (rot) {
+            c = Wmma(q_hi[2 * m],
+                     LoadTileRow(key + (32 + m * kRotSteps) * kTile), c);
+          }
+          c = Wmma(q_lo[2 * m], h, c);
+        }
+        KeepOrder();
+      }
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        const v16h h = LoadTileRow(key + (8 + m * 16) * kTile);
+        c = Wmma(q_hi[2 * m + 1], h, c);
+        if constexpr (!kLean)
+          c = Wmma(q_lo[2 * m + 1], h, c);
+        KeepOrder();
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        part_to[2 * i * 17] = c[i];
+      }
+    }
+    LdsBarrier();
+
+    // Online softmax: 16 lanes per row, one per key.
+    {
+      const std::uint32_t t = tb + sub;
+      const bool valid = abs_pos >= a.pos0 && abs_pos < a.pos0 + a.n_rows &&
+                         t < t_end && t <= abs_pos;
+      float s = 0.0F;
+#pragma unroll
+      for (std::uint32_t j = 0; j < kChunks; ++j) {
+        s += part[j * 16 * 17];
+      }
+      s *= 1.0F / kWmmaScoreScale;
+      s = valid ? s : -INFINITY;
+      float mx = s;
+#pragma unroll
+      for (int bit = 8; bit >= 1; bit >>= 1) {
+        mx = fmaxf(mx, __shfl_xor(mx, bit, 16));
+      }
+      const float m_old = row_m[ar];
+      const float m_new = fmaxf(m_old, mx);
+      float alpha = 1.0F;
+      float p = 0.0F;
+      if (m_new != -INFINITY) {
+        alpha = expf(m_old - m_new);
+        p = valid ? expf(s - m_new) : 0.0F;
+      }
+      float sum = p;
+#pragma unroll
+      for (int bit = 8; bit >= 1; bit >>= 1) {
+        sum += __shfl_xor(sum, bit, 16);
+      }
+      const float ps = p * kWmmaPScale;
+      const _Float16 h = static_cast<_Float16>(ps);
+      const _Float16 lo = static_cast<_Float16>(ps - static_cast<float>(h));
+      p_to[0] = __builtin_bit_cast(std::uint16_t, h);
+      if constexpr (!kLean) {
+        p_to[kRows * kPStride] = __builtin_bit_cast(std::uint16_t, lo);
+      }
+      if (sub == 0) {
+        row_m[ar] = m_new;
+        row_l[ar] = row_l[ar] * alpha + sum;
+        row_alpha[ar] = alpha;
+      }
+    }
+    LdsBarrier();
+
+    // Values: this wave's 4 dim tiles of row block rb.
+    {
+      float al[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        al[i] = scale[2 * i];
+      }
+      const v16h ah = LoadHalfFrag(weight);
+      [[maybe_unused]] v16h alo;
+      if constexpr (!kLean)
+        alo = LoadHalfFrag(weight + kRows * kPStride);
+#pragma unroll
+      for (int t = 0; t < static_cast<int>(kPvTiles); ++t) {
+        const v16h b = LoadTileRow(value + t * kTile);
+        v8f c = Zeros();
+        if constexpr (kLast) {
+          v16h part;
+#pragma unroll
+          for (int e = 0; e < 16; ++e) {
+            const bool neg =
+                (__builtin_bit_cast(std::uint16_t, _Float16(b[e])) & 0x8000U) !=
+                0;
+            part[e] = neg ? static_cast<_Float16>(0.0F) : b[e];
+          }
+          c = Wmma(ah, part, c);
+          if constexpr (!kLean)
+            c = Wmma(alo, part, c);
+          Finish(c);
+#pragma unroll
+          for (int e = 0; e < 16; ++e) {
+            const bool neg =
+                (__builtin_bit_cast(std::uint16_t, _Float16(b[e])) & 0x8000U) !=
+                0;
+            part[e] = neg ? static_cast<_Float16>(-b[e])
+                          : static_cast<_Float16>(0.0F);
+          }
+          v8f cn = Wmma(ah, part, Zeros());
+          if constexpr (!kLean)
+            cn = Wmma(alo, part, cn);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            c[i] = c[i] - cn[i];
+          }
+        } else {
+          c = Wmma(ah, b, c);
+          if constexpr (!kLean)
+            c = Wmma(alo, b, c);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          o[t][i] = o[t][i] * al[i] + c[i];
+        }
+        Finish(o[t]);
+      }
+    }
+  };
+  for (std::uint32_t tb = 0; tb < own; tb += kWmmaKeys) {
+    tile(tb, std::false_type{});
+  }
+  tile(own, std::true_type{});
+  __syncthreads();
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const std::uint32_t row = rb * 16 + 2 * i + half_id;
+    const std::uint32_t at = abs_start + row / kGroup;
+    if (at < a.pos0 || at >= a.pos0 + a.n_rows) {
+      continue;
+    }
+    const float inv = 1.0F / (row_l[row] * kWmmaPScale);
+    float* orow = a.out + (static_cast<std::size_t>(at - a.pos0) * a.q_heads +
+                           g * kGroup + row % kGroup) *
+                              kDim;
+#pragma unroll
+    for (int t = 0; t < static_cast<int>(kPvTiles); ++t) {
+      orow[(chunk * kPvTiles + static_cast<std::uint32_t>(t)) * 16 + sub] =
+          o[t][i] * inv;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reply steps over long conversations on the matrix units: up to four query
+// rows of one KV head over one split of the keys, for the decode step and the
+// verify pass alike.
+//
+// The products are the lean ones of FullPromptKernel: queries, keys and
+// weights as one half each. The keys that rotate are formed here, two pairs of
+// one key per thread and tile; their angles start from the reference rule at
+// the split's first tile and advance by 16 positions a tile. A split leaves its
+// maximum, its sum and its weighted values for CombineKernel.
+//
+// A row's bits do not depend on the rows beside it: the splits, the tiles and
+// the order of every sum follow from its position. The tile that holds the
+// row's own position takes the split by sign of WmmaPrefillKernel, every tile
+// before it the plain product, whichever the other rows of the block need.
+// ---------------------------------------------------------------------------
+
+struct FullSplitArgs {
+  const float* q;
+  const std::uint16_t* vplane;
+  const float* k_norm;
+  const float* factors;
+  float* part_acc;  // n_rows regions, acc_stride floats apart
+  float* part_ml;   // n_rows regions, ml_stride floats apart
+  float theta_scale;
+  std::uint32_t pos0;
+  std::uint32_t n_rows;
+  std::uint32_t chunk;  // keys a split, a multiple of kWmmaKeys
+  std::uint32_t q_heads;
+  std::uint32_t kv_heads;
+  std::uint32_t acc_stride;
+  std::uint32_t ml_stride;
+};
+
+constexpr std::uint32_t kSplitRows = 4;         // query rows a block
+constexpr std::uint32_t kFullSplitFrom = 256;   // keys from which it is used
+
+__global__ void __launch_bounds__(512, 8)
+    FullSplitKernel(const FullSplitArgs a) {
+  constexpr std::uint32_t kDim = kFullDim;
+  constexpr std::uint32_t kGroup = 8;   // query heads per KV head
+  constexpr std::uint32_t kChunks = 8;  // waves per 16-row block
+  constexpr std::uint32_t kRows = kSplitRows * kGroup;
+  constexpr std::uint32_t kPStride = kWmmaKeys + 8;
+  constexpr std::uint32_t kPvTiles = 4;  // dim tiles per wave
+
+  // Values [dim][key] and keys [key][dim] in the layout of FullPromptKernel.
+  __shared__ __attribute__((aligned(16))) std::uint16_t vt[32 * kTile];
+  __shared__ __attribute__((aligned(16))) std::uint16_t kt[32 * kTile];
+  __shared__ __attribute__((aligned(16))) std::uint16_t p_lds[kRows * kPStride];
+  __shared__ float spart[2 * kChunks][16][17];
+  __shared__ float row_m[kRows];
+  __shared__ float row_l[kRows];
+  __shared__ float row_alpha[kRows];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t sub = tid % 16;
+  const std::uint32_t half_id = (tid % kWave) / 16;
+  const std::uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+  const std::uint32_t rb = wave / kChunks;
+  const std::uint32_t chunk = wave % kChunks;
+  const std::uint32_t g = blockIdx.y;
+  const std::uint32_t row0 = blockIdx.z * kSplitRows;  // of the launch
+  const std::uint32_t t_begin = blockIdx.x * a.chunk;
+  const std::uint32_t t_end = min(t_begin + a.chunk, a.pos0 + a.n_rows);
+  const std::size_t row_stride = static_cast<std::size_t>(a.kv_heads) * kDim;
+  if (tid < kRows) {
+    row_m[tid] = -INFINITY;
+    row_l[tid] = 0.0F;
+  }
+
+  const bool rot = chunk < kRotSteps;
+  const std::uint32_t arow = rb * 16 + sub;
+  const std::uint32_t a_row = row0 + arow / kGroup;
+  const bool a_live = a_row < a.n_rows;
+  const float* qrow =
+      a.q + (static_cast<std::size_t>(a_live ? a_row : 0) * a.q_heads +
+             g * kGroup + arow % kGroup) *
+                kDim;
+  v16h q_hi[4];
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    // As in FullPromptKernel: a step that rotates takes its scale from the
+    // key, the others carry it here. A row outside the launch counts as zeros.
+    const std::uint32_t ks = chunk + static_cast<std::uint32_t>(m) * kChunks;
+    const bool scaled = m % 2 != 0 || !rot;
+    float x[16];
+#pragma unroll
+    for (int e = 0; e < 16; e += 4) {
+      const float4 v = *reinterpret_cast<const float4*>(qrow + ks * 16 + e);
+      const float4 n = *reinterpret_cast<const float4*>(a.k_norm + ks * 16 + e);
+      const float vs[4] = {v.x, v.y, v.z, v.w};
+      const float ns[4] = {n.x, n.y, n.z, n.w};
+#pragma unroll
+      for (int f = 0; f < 4; ++f) {
+        const float y = a_live ? vs[f] : 0.0F;
+        x[e + f] = scaled ? __fmul_rn(y, ns[f]) * kWmmaScoreScale : y;
+      }
+    }
+    v16h rest;
+    SplitFrag(x, q_hi[m], rest);
+    Finish(q_hi[m]);
+  }
+
+  v8f o[kPvTiles];
+#pragma unroll
+  for (int t = 0; t < static_cast<int>(kPvTiles); ++t) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      o[t][i] = 0.0F;
+    }
+  }
+
+  // Two pairs of the key tb + sub for each thread: 32 runs of 2 pairs.
+  const std::uint32_t pair0 = tid / 16 * 2;
+  float cs[2];
+  float sn[2];
+  float cs16[2];
+  float sn16[2];
+  float kn_lo[2];
+  float kn_hi[2];
+#pragma unroll
+  for (int e = 0; e < 2; ++e) {
+    const std::uint32_t p = pair0 + static_cast<std::uint32_t>(e);
+    const float factor = a.factors != nullptr ? a.factors[p] : 1.0F;
+    PairCosSin(RopeTheta(t_begin + sub, p, a.theta_scale), factor, cs[e],
+               sn[e]);
+    PairCosSin(RopeTheta(kWmmaKeys, p, a.theta_scale), factor, cs16[e],
+               sn16[e]);
+    kn_lo[e] = a.k_norm[p] * kWmmaScoreScale;
+    kn_hi[e] = a.k_norm[kDim / 2 + p] * kWmmaScoreScale;
+  }
+
+  // A thread reads eight values of keys 2n and 2n + 1 of a tile, and the two
+  // pairs it rotates.
+  const std::uint32_t v_key = tid % 8 * 2;
+  const std::uint32_t v_run = tid / 8;  // of 64
+  const std::uint32_t v_step = v_run / 2;
+  using v4u =
+      __attribute__((__vector_size__(4 * sizeof(std::uint32_t)))) std::uint32_t;
+  v4u pv0;
+  v4u pv1;
+  std::uint32_t pr_lo;
+  std::uint32_t pr_hi;
+  const auto fetch = [&](std::uint32_t tb) {
+    const std::uint32_t last = t_end - 1;
+    const std::uint16_t* head =
+        a.vplane + static_cast<std::size_t>(g) * kDim;
+    const std::uint16_t* col = head + v_run * 8;
+    pv0 =
+        *reinterpret_cast<const v4u*>(col + min(tb + v_key, last) * row_stride);
+    pv1 = *reinterpret_cast<const v4u*>(col +
+                                        min(tb + v_key + 1, last) * row_stride);
+    const std::uint16_t* pair = head + min(tb + sub, last) * row_stride + pair0;
+    pr_lo = *reinterpret_cast<const std::uint32_t*>(pair);
+    pr_hi = *reinterpret_cast<const std::uint32_t*>(pair + kDim / 2);
+  };
+
+  std::uint16_t* const v_to =
+      vt + v_step * kTile + v_key / 8 * kTileHalf + v_run % 2 * 64 + v_key % 8;
+  std::uint16_t* const k_to =
+      kt + v_step * kTile + v_run % 2 * kTileHalf + v_key * 8;
+  std::uint16_t* const r_to = kt + pair0 / 16 * kTile +
+                              pair0 % 16 / 8 * kTileHalf + sub * 8 + pair0 % 8;
+  const std::uint16_t* const key = kt + chunk * kTile + sub * 8;
+  const std::uint16_t* const value = vt + chunk * kPvTiles * kTile + sub * 8;
+  float* const part_to = &spart[wave][half_id][sub];
+  const std::uint32_t ar = tid / kWmmaKeys;
+  const float* const part = &spart[ar / 16 * kChunks][ar % 16][sub];
+  std::uint16_t* const p_to = p_lds + ar * kPStride + sub;
+  const std::uint16_t* const weight = p_lds + arow * kPStride;
+  const float* const scale = row_alpha + rb * 16 + half_id;
+  const std::uint32_t s_row = row0 + ar / kGroup;
+  const std::uint32_t s_pos = a.pos0 + s_row;
+
+  // The first tile that holds a position of this block's rows.
+  const std::uint32_t own = (a.pos0 + row0) / kWmmaKeys * kWmmaKeys;
+  fetch(t_begin);
+  const auto tile = [&](std::uint32_t tb, auto ending) {
+    constexpr bool kEnding = decltype(ending)::value;
+    LdsBarrier();
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      *reinterpret_cast<std::uint32_t*>(v_to + e * 16) =
+          (pv0[e] & 0xFFFFU) | (pv1[e] << 16);
+      *reinterpret_cast<std::uint32_t*>(v_to + e * 16 + 8) =
+          (pv0[e] >> 16) | (pv1[e] & 0xFFFF0000U);
+    }
+    if (v_step % 16 >= kRotSteps) {
+      *reinterpret_cast<v4u*>(k_to) = pv0;
+      *reinterpret_cast<v4u*>(k_to + 8) = pv1;
+    }
+    {
+      float lo[2] = {HalfBitsToFloat(pr_lo & 0xFFFFU) * kn_lo[0],
+                     HalfBitsToFloat(pr_lo >> 16) * kn_lo[1]};
+      float hi[2] = {HalfBitsToFloat(pr_hi & 0xFFFFU) * kn_hi[0],
+                     HalfBitsToFloat(pr_hi >> 16) * kn_hi[1]};
+      std::uint32_t w[2] = {0, 0};
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        RotatePair(lo[e], hi[e], cs[e], sn[e]);
+        w[0] |= FloatToHalfBits(lo[e]) << (16 * e);
+        w[1] |= FloatToHalfBits(hi[e]) << (16 * e);
+        RotatePair(cs[e], sn[e], cs16[e], sn16[e]);
+      }
+      *reinterpret_cast<std::uint32_t*>(r_to) = w[0];
+      *reinterpret_cast<std::uint32_t*>(r_to + 16 * kTile) = w[1];
+    }
+    KeepOrder();
+    if (tb + kWmmaKeys < t_end) {
+      fetch(tb + kWmmaKeys);
+    }
+    LdsBarrier();
+
+    // Partial scores of this wave's k-steps for key tb + sub.
+    {
+      v8f c = Zeros();
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        c = Wmma(q_hi[2 * m], LoadTileRow(key + m * 16 * kTile), c);
+        KeepOrder();
+      }
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        c = Wmma(q_hi[2 * m + 1], LoadTileRow(key + (8 + m * 16) * kTile), c);
+        KeepOrder();
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        part_to[2 * i * 17] = c[i];
+      }
+    }
+    LdsBarrier();
+
+    // Online softmax: 16 lanes per row, one per key.
+    {
+      const std::uint32_t t = tb + sub;
+      const bool valid = s_row < a.n_rows && t < t_end && t <= s_pos;
+      float s = 0.0F;
+#pragma unroll
+      for (std::uint32_t j = 0; j < kChunks; ++j) {
+        s += part[j * 16 * 17];
+      }
+      s *= 1.0F / kWmmaScoreScale;
+      s = valid ? s : -INFINITY;
+      float mx = s;
+#pragma unroll
+      for (int bit = 8; bit >= 1; bit >>= 1) {
+        mx = fmaxf(mx, __shfl_xor(mx, bit, 16));
+      }
+      const float m_old = row_m[ar];
+      const float m_new = fmaxf(m_old, mx);
+      float alpha = 1.0F;
+      float p = 0.0F;
+      if (m_new != -INFINITY) {
+        alpha = expf(m_old - m_new);
+        p = valid ? expf(s - m_new) : 0.0F;
+      }
+      float sum = p;
+#pragma unroll
+      for (int bit = 8; bit >= 1; bit >>= 1) {
+        sum += __shfl_xor(sum, bit, 16);
+      }
+      p_to[0] = static_cast<std::uint16_t>(FloatToHalfBits(p * kWmmaPScale));
+      if (sub == 0) {
+        row_m[ar] = m_new;
+        row_l[ar] = row_l[ar] * alpha + sum;
+        row_alpha[ar] = alpha;
+      }
+    }
+    LdsBarrier();
+
+    // Values: this wave's 4 dim tiles of row block rb.
+    {
+      float al[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        al[i] = scale[2 * i];
+      }
+      const v16h ah = LoadHalfFrag(weight);
+#pragma unroll
+      for (int t = 0; t < static_cast<int>(kPvTiles); ++t) {
+        const v16h b = LoadTileRow(value + t * kTile);
+        v8f c = Wmma(ah, b, Zeros());
+        if constexpr (kEnding) {
+          v16h side;
+#pragma unroll
+          for (int e = 0; e < 16; ++e) {
+            const bool neg =
+                (__builtin_bit_cast(std::uint16_t, _Float16(b[e])) & 0x8000U) !=
+                0;
+            side[e] = neg ? static_cast<_Float16>(0.0F) : b[e];
+          }
+          v8f cp = Wmma(ah, side, Zeros());
+          Finish(cp);
+#pragma unroll
+          for (int e = 0; e < 16; ++e) {
+            const bool neg =
+                (__builtin_bit_cast(std::uint16_t, _Float16(b[e])) & 0x8000U) !=
+                0;
+            side[e] = neg ? static_cast<_Float16>(-b[e])
+                          : static_cast<_Float16>(0.0F);
+          }
+          const v8f cn = Wmma(ah, side, Zeros());
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            const std::uint32_t at =
+                a.pos0 + row0 + (rb * 16 + 2 * i + half_id) / kGroup;
+            c[i] = at / kWmmaKeys * kWmmaKeys == tb ? cp[i] - cn[i] : c[i];
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          o[t][i] = o[t][i] * al[i] + c[i];
+        }
+        Finish(o[t]);
+      }
+    }
+  };
+  std::uint32_t tb = t_begin;
+  for (; tb < t_end && tb < own; tb += kWmmaKeys) {
+    tile(tb, std::false_type{});
+  }
+  for (; tb < t_end; tb += kWmmaKeys) {
+    tile(tb, std::true_type{});
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const std::uint32_t row = rb * 16 + 2 * i + half_id;
+    const std::uint32_t at = row0 + row / kGroup;
+    if (at >= a.n_rows) {
+      continue;
+    }
+    const std::size_t slot = static_cast<std::size_t>(blockIdx.x) * a.q_heads +
+                             g * kGroup + row % kGroup;
+    if (chunk == 0 && sub == 0) {
+      float* pml = a.part_ml + static_cast<std::size_t>(at) * a.ml_stride;
+      pml[slot * 2] = row_m[row];
+      pml[slot * 2 + 1] = row_l[row];
+    }
+    float* pacc =
+        a.part_acc + static_cast<std::size_t>(at) * a.acc_stride + slot * kDim;
+#pragma unroll
+    for (int t = 0; t < static_cast<int>(kPvTiles); ++t) {
+      pacc[(chunk * kPvTiles + static_cast<std::uint32_t>(t)) * 16 + sub] =
+          o[t][i] * (1.0F / kWmmaPScale);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Split combine: out = sum_s e^(m_s - M) acc_s / sum_s e^(m_s - M) l_s.
 // ---------------------------------------------------------------------------
 
@@ -1897,10 +2619,16 @@ __global__ void __launch_bounds__(kCombineThreads)
     CombineKernel(const float* __restrict__ part_acc,
                   const float* __restrict__ part_ml, std::uint32_t n_splits,
                   std::uint32_t q_heads, std::uint32_t dim,
+                  std::uint32_t acc_stride, std::uint32_t ml_stride,
                   float* __restrict__ out) {
   __shared__ float wts[kMaxCombineSplits];
   __shared__ float s_inv;
   const std::uint32_t h = blockIdx.x;
+  // One block per query head and row; the rows lie a stride apart.
+  const std::size_t row = blockIdx.y;
+  part_acc += row * acc_stride;
+  part_ml += row * ml_stride;
+  out += row * q_heads * dim;
   float mx = -INFINITY;
   for (std::uint32_t s = 0; s < n_splits; ++s) {
     mx = fmaxf(mx, part_ml[(static_cast<std::size_t>(s) * q_heads + h) * 2]);
@@ -1948,6 +2676,36 @@ struct SplitPlan {
   return {chunk, (n_keys + chunk - 1) / chunk};
 }
 
+/// Work-group processors of the current device, which is what HIP counts as
+/// multiprocessors on this family (20 on a GPU of 40 compute units).
+[[nodiscard]] std::uint32_t WorkGroupProcessors() {
+  thread_local int last = -1;
+  thread_local std::uint32_t processors = 20;
+  int device = 0;
+  if (hipGetDevice(&device) == hipSuccess && device != last) {
+    int count = 0;
+    if (hipDeviceGetAttribute(&count, hipDeviceAttributeMultiprocessorCount,
+                              device) == hipSuccess &&
+        count > 0) {
+      processors = static_cast<std::uint32_t>(count);
+      last = device;
+    }
+  }
+  return processors;
+}
+
+/// The splits of FullSplitKernel: as many as let the blocks of one row group
+/// run at once, two on a work-group processor. With more, some wait for a whole
+/// block, and every split adds its partial sums to what CombineKernel reads.
+[[nodiscard]] SplitPlan MatrixSplits(std::uint32_t n_keys,
+                                     std::uint32_t kv_heads) {
+  const std::uint32_t most =
+      std::clamp(2U * WorkGroupProcessors() / kv_heads, 1U, kFullMaxSplits);
+  std::uint32_t chunk = (n_keys + most - 1) / most;
+  chunk = std::max((chunk + 31U) / 32U * 32U, kFullMinChunk);
+  return {chunk, (n_keys + chunk - 1) / chunk};
+}
+
 [[nodiscard]] SplitPlan SlidingSplits(std::uint32_t n_keys) {
   return {kSlidingChunk, (n_keys + kSlidingChunk - 1) / kSlidingChunk};
 }
@@ -1991,12 +2749,68 @@ Gemma4Status LaunchNormRope(const NormRopeArgs& a, std::uint32_t dim,
   return LaunchStatus();
 }
 
+/// n_rows rows whose partials lie acc_stride and ml_stride floats apart.
 Gemma4Status LaunchCombine(float* part_acc, float* part_ml,
                            std::uint32_t splits, std::uint32_t q_heads,
-                           std::uint32_t dim, float* out, hipStream_t stream) {
-  hipLaunchKernelGGL(CombineKernel, dim3(q_heads), dim3(kCombineThreads), 0,
-                     stream, part_acc, part_ml, splits, q_heads, dim, out);
+                           std::uint32_t dim, float* out, hipStream_t stream,
+                           std::uint32_t n_rows = 1,
+                           std::uint32_t acc_stride = 0,
+                           std::uint32_t ml_stride = 0) {
+  hipLaunchKernelGGL(CombineKernel, dim3(q_heads, n_rows),
+                     dim3(kCombineThreads), 0, stream, part_acc, part_ml,
+                     splits, q_heads, dim, acc_stride, ml_stride, out);
   return LaunchStatus();
+}
+
+/// SUPERROC_G4_SPLIT_ATTENTION, read once: 0 keeps the full attention of the
+/// reply steps on the one-row and shared-row kernels at every length.
+[[nodiscard]] bool SplitAttentionOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_G4_SPLIT_ATTENTION");
+    return e == nullptr || e[0] != '0' || e[1] != '\0';
+  }();
+  return on;
+}
+
+/// Whether a row over `n_keys` keys takes FullSplitKernel. A function of the
+/// row's own length, so the decode step and every verify pass agree on it.
+[[nodiscard]] bool TakesFullSplit(std::uint32_t n_keys,
+                                  const Gemma4RopeParams& rope,
+                                  std::uint32_t group) {
+  return n_keys >= kFullSplitFrom && group == 8 && rope.rot_pairs != 0 &&
+         rope.rot_pairs <= 16 * kRotSteps && SplitAttentionOn();
+}
+
+Gemma4Status LaunchFullSplit(const float* q, const Gemma4FullPlaneView& plane,
+                             const float* k_norm, const Gemma4RopeParams& rope,
+                             std::uint32_t pos0, std::uint32_t n_rows,
+                             std::uint32_t q_heads, const SplitPlan& plan,
+                             float* part_acc, float* part_ml, float* out,
+                             hipStream_t stream) {
+  FullSplitArgs a{};
+  a.q = q;
+  a.vplane = plane.vhat;
+  a.k_norm = k_norm;
+  a.factors = rope.factors;
+  a.part_acc = part_acc;
+  a.part_ml = part_ml;
+  a.theta_scale = ThetaScale(rope);
+  a.pos0 = pos0;
+  a.n_rows = n_rows;
+  a.chunk = plan.chunk;
+  a.q_heads = q_heads;
+  a.kv_heads = plane.kv_heads;
+  a.acc_stride = plan.splits * q_heads * kFullDim;
+  a.ml_stride = plan.splits * q_heads * 2;
+  hipLaunchKernelGGL(
+      FullSplitKernel,
+      dim3(plan.splits, plane.kv_heads, (n_rows + kSplitRows - 1) / kSplitRows),
+      dim3(512), 0, stream, a);
+  const Gemma4Status st = LaunchStatus();
+  return st != Gemma4Status::kOk
+             ? st
+             : LaunchCombine(part_acc, part_ml, plan.splits, q_heads, kFullDim,
+                             out, stream, n_rows, a.acc_stride, a.ml_stride);
 }
 
 }  // namespace
@@ -2142,7 +2956,7 @@ Gemma4Status Gemma4AttnSlidingPrefill(const float* q,
                                       const Gemma4RingView& ring,
                                       std::uint32_t pos0, std::uint32_t n_rows,
                                       std::uint32_t q_heads, float* out,
-                                      hipStream_t stream) {
+                                      hipStream_t stream, bool lean) {
   if (q == nullptr || out == nullptr || ring.k == nullptr ||
       ring.v == nullptr || !Aligned16(q) || !Aligned16(out) ||
       !Aligned16(ring.k) || !Aligned16(ring.v) ||
@@ -2170,8 +2984,13 @@ Gemma4Status Gemma4AttnSlidingPrefill(const float* q,
   const std::uint32_t n_blocks =
       (pos0 % S::kQueryRows + n_rows + S::kQueryRows - 1) / S::kQueryRows;
   const dim3 grid(n_blocks, ring.kv_heads);
-  hipLaunchKernelGGL(WmmaPrefillKernel<false>, grid, dim3(S::kThreads), 0,
-                     stream, a);
+  if (lean) {
+    hipLaunchKernelGGL((WmmaPrefillKernel<false, true>), grid,
+                       dim3(S::kThreads), 0, stream, a);
+  } else {
+    hipLaunchKernelGGL((WmmaPrefillKernel<false, false>), grid,
+                       dim3(S::kThreads), 0, stream, a);
+  }
   return LaunchStatus();
 }
 
@@ -2189,7 +3008,8 @@ Gemma4Status Gemma4AttnFullDecode(
     return Gemma4Status::kBadArgument;
   }
   const std::uint32_t n_keys = pos + 1;
-  const SplitPlan plan = FullSplits(n_keys);
+  const bool split = TakesFullSplit(n_keys, rope, q_heads / plane.kv_heads);
+  const SplitPlan plan = split ? MatrixSplits(n_keys, plane.kv_heads) : FullSplits(n_keys);
   float* part_acc = nullptr;
   float* part_ml = nullptr;
   if (plan.splits > 1) {
@@ -2201,6 +3021,9 @@ Gemma4Status Gemma4AttnFullDecode(
     part_acc = static_cast<float*>(scratch);
     part_ml =
         part_acc + static_cast<std::size_t>(plan.splits) * q_heads * kFullDim;
+    if (split)
+      return LaunchFullSplit(q, plane, k_norm, rope, pos, 1, q_heads, plan,
+                             part_acc, part_ml, out, stream);
   }
   FullDecodeArgs a{};
   a.q = q;
@@ -2307,17 +3130,8 @@ Gemma4Status Gemma4AttnSlidingVerify(const float* q, const Gemma4RingView& ring,
   if (st != Gemma4Status::kOk || plan.splits == 1) {
     return st;
   }
-  for (std::uint32_t r = 0; r < n_rows; ++r) {
-    float* pacc = part_acc + static_cast<std::size_t>(r) * acc_stride;
-    float* pml = part_ml + static_cast<std::size_t>(r) * ml_stride;
-    float* orow = out + static_cast<std::size_t>(r) * q_heads * kSlidingDim;
-    const Gemma4Status cs = LaunchCombine(pacc, pml, plan.splits, q_heads,
-                                          kSlidingDim, orow, stream);
-    if (cs != Gemma4Status::kOk) {
-      return cs;
-    }
-  }
-  return Gemma4Status::kOk;
+  return LaunchCombine(part_acc, part_ml, plan.splits, q_heads, kSlidingDim,
+                       out, stream, n_rows, acc_stride, ml_stride);
 }
 
 Gemma4Status Gemma4AttnFullVerify(
@@ -2335,12 +3149,19 @@ Gemma4Status Gemma4AttnFullVerify(
       static_cast<std::uint64_t>(pos0) + n_rows > plane.capacity) {
     return Gemma4Status::kBadArgument;
   }
-  const SplitPlan plan = FullSplits(pos0 + n_rows);
-  // Rows share one chunk unless the window straddles a chunk step; then the
-  // rows run one at a time, which is the single-row result by construction.
+  const std::uint32_t group = q_heads / plane.kv_heads;
+  const bool split = TakesFullSplit(pos0 + n_rows, rope, group);
+  const auto plan_of = [&](std::uint32_t n_keys) {
+    return split ? MatrixSplits(n_keys, plane.kv_heads) : FullSplits(n_keys);
+  };
+  const SplitPlan plan = plan_of(pos0 + n_rows);
+  // Rows share one chunk and one kernel unless the window straddles a step of
+  // either; then the rows run one at a time, which is the single-row result by
+  // construction.
   bool shared = true;
   for (std::uint32_t r = 0; r < n_rows; ++r) {
-    if (FullSplits(pos0 + r + 1).chunk != plan.chunk) {
+    if (plan_of(pos0 + r + 1).chunk != plan.chunk ||
+        TakesFullSplit(pos0 + r + 1, rope, group) != split) {
       shared = false;
       break;
     }
@@ -2348,7 +3169,7 @@ Gemma4Status Gemma4AttnFullVerify(
   // The shared kernel runs one head wave (4 query heads) per row per 8 heads
   // of the group, two at most (its launch bound); a wider group keeps the
   // one-row pass.
-  const std::uint32_t hpr = (q_heads / plane.kv_heads) / kFullHeadsPerWave;
+  const std::uint32_t hpr = group / kFullHeadsPerWave;
   if (hpr > 2) {
     shared = false;
   }
@@ -2380,6 +3201,9 @@ Gemma4Status Gemma4AttnFullVerify(
     }
     part_acc = static_cast<float*>(scratch);
     part_ml = part_acc + static_cast<std::size_t>(n_rows) * acc_stride;
+    if (split)
+      return LaunchFullSplit(q, plane, k_norm, rope, pos0, n_rows, q_heads,
+                             plan, part_acc, part_ml, out, stream);
   }
   constexpr std::uint32_t kRows = 4;
   FullVerifyArgs a{};
@@ -2410,17 +3234,8 @@ Gemma4Status Gemma4AttnFullVerify(
   if (st != Gemma4Status::kOk || plan.splits == 1) {
     return st;
   }
-  for (std::uint32_t r = 0; r < n_rows; ++r) {
-    float* pacc = part_acc + static_cast<std::size_t>(r) * acc_stride;
-    float* pml = part_ml + static_cast<std::size_t>(r) * ml_stride;
-    float* orow = out + static_cast<std::size_t>(r) * q_heads * kFullDim;
-    const Gemma4Status cs =
-        LaunchCombine(pacc, pml, plan.splits, q_heads, kFullDim, orow, stream);
-    if (cs != Gemma4Status::kOk) {
-      return cs;
-    }
-  }
-  return Gemma4Status::kOk;
+  return LaunchCombine(part_acc, part_ml, plan.splits, q_heads, kFullDim, out,
+                       stream, n_rows, acc_stride, ml_stride);
 }
 
 std::size_t Gemma4AttnFullPrefillScratchBytes(std::uint32_t n_keys,
@@ -2435,7 +3250,7 @@ Gemma4Status Gemma4AttnFullPrefill(
     const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
     const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,
     std::uint32_t q_heads, float* out, void* scratch, std::size_t scratch_bytes,
-    std::uint32_t rot_pairs, hipStream_t stream) {
+    std::uint32_t rot_pairs, hipStream_t stream, bool lean) {
   using S = WmmaShape<true>;
   if (q == nullptr || out == nullptr || k_norm == nullptr ||
       plane.vhat == nullptr || !Aligned16(q) || !Aligned16(out) ||
@@ -2452,9 +3267,11 @@ Gemma4Status Gemma4AttnFullPrefill(
   const std::uint32_t n_blocks =
       (pos0 % S::kQueryRows + n_rows + S::kQueryRows - 1) / S::kQueryRows;
   const dim3 grid(n_blocks, plane.kv_heads);
+  // The fast form takes keys formed beforehand and the 4 rotating steps of
+  // both model sizes; anything else forms each key where it is read.
   const bool preformed =
-      scratch != nullptr && Aligned16(scratch) && rot_pairs >= 1 &&
-      rot_pairs <= 256 &&
+      scratch != nullptr && Aligned16(scratch) &&
+      (rot_pairs + 15) / 16 == kRotSteps &&
       scratch_bytes >=
           Gemma4AttnFullPrefillScratchBytes(n_keys, plane.kv_heads, rot_pairs);
   WmmaPrefillArgs a{};
@@ -2469,10 +3286,14 @@ Gemma4Status Gemma4AttnFullPrefill(
   a.n_rows = n_rows;
   a.q_heads = q_heads;
   a.kv_heads = plane.kv_heads;
-  a.rot_pairs = preformed ? rot_pairs : 0;
   if (!preformed) {
-    hipLaunchKernelGGL((WmmaPrefillKernel<true, false>), grid,
-                       dim3(S::kThreads), 0, stream, a);
+    if (lean) {
+      hipLaunchKernelGGL((WmmaPrefillKernel<true, true>), grid,
+                         dim3(S::kThreads), 0, stream, a);
+    } else {
+      hipLaunchKernelGGL((WmmaPrefillKernel<true, false>), grid,
+                         dim3(S::kThreads), 0, stream, a);
+    }
     return LaunchStatus();
   }
   std::uint16_t* krot = static_cast<std::uint16_t*>(scratch);
@@ -2494,17 +3315,20 @@ Gemma4Status Gemma4AttnFullPrefill(
   if (st != Gemma4Status::kOk) {
     return st;
   }
-  hipLaunchKernelGGL((WmmaPrefillKernel<true, true>), grid, dim3(S::kThreads),
-                     0, stream, a);
+  if (lean) {
+    hipLaunchKernelGGL(FullPromptKernel<true>, grid, dim3(512), 0, stream, a);
+  } else {
+    hipLaunchKernelGGL(FullPromptKernel<false>, grid, dim3(512), 0, stream, a);
+  }
   return LaunchStatus();
 }
 
 Gemma4Status Gemma4AttnFullPrefill(
     const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
     const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,
-    std::uint32_t q_heads, float* out, hipStream_t stream) {
+    std::uint32_t q_heads, float* out, hipStream_t stream, bool lean) {
   return Gemma4AttnFullPrefill(q, plane, k_norm, rope, pos0, n_rows, q_heads,
-                               out, nullptr, 0, 0, stream);
+                               out, nullptr, 0, 0, stream, lean);
 }
 
 }  // namespace superroc::models::gemma4::gpu

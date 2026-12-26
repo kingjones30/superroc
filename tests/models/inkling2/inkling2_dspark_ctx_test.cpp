@@ -26,6 +26,9 @@
 #include "src/models/inkling2/dspark/dspark_forward.hpp"
 #include "src/models/inkling2/dspark/dspark_gpu.hpp"
 #include "src/models/inkling2/dspark/dspark_weights.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -691,14 +694,14 @@ int main(int argc, char** argv) {
         for (std::uint32_t t = 0; t < kVocab; ++t) {
           amax = std::max(
               amax,
-              std::abs(
+              OrInf(std::abs(
                   static_cast<double>(
                       gpu_rows[static_cast<std::size_t>(link) * kVocab + t]) -
-                  ref_rows[link][t]));
+                  ref_rows[link][t])));
         }
-        rel_max = std::max(rel_max, rel);
+        rel_max = std::max(rel_max, OrInf(rel));
         abs_max = std::max(abs_max, amax);
-        block_rel = std::max(block_rel, rel);
+        block_rel = std::max(block_rel, OrInf(rel));
         if (link == 0) {
           std::cout << ref_ids[0];
         }

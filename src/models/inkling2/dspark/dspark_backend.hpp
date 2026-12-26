@@ -13,7 +13,9 @@
 #include <vector>
 
 #include "src/core/speculative/draft_backend.hpp"
+#include "src/core/speculative/round_cost.hpp"
 #include "src/models/inkling2/dspark/dspark_gpu.hpp"
+#include "src/models/inkling2/dspark/dspark_value.hpp"
 #include "src/models/inkling2/dspark/dspark_weights.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -131,6 +133,9 @@ public:
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state) override;
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override;
+  [[nodiscard]] bool CanStartInsidePrompt() const noexcept override {
+    return true;
+  }
 
   [[nodiscard]] bool SupportsDeviceTargetHidden() const noexcept override;
   void UpdateTargetHiddenDevice(const float* device_row,
@@ -288,12 +293,11 @@ private:
   // dspark_value.hpp).
   bool width_value_{false};
   double value_gain_{0.5};
-  int value_since_{0};
-  // Measured costs per depth bucket, seeded from the tables in
-  // dspark_value.hpp and updated from the wall clock.
-  double value_plain_ms_[4] = {};
-  double value_verify_ms_[4][9] = {};
-  double value_draft_ms_[4][8] = {};
+  ValueProbe value_probe_;
+  // Measured costs per depth bucket: a plain step (row 1) and a check pass of
+  // 2 to 8 rows. The tables in dspark_value.hpp are their prior.
+  std::array<speculative::RoundCosts<8>, 4> value_costs_{};
+  std::uint64_t value_round_{0};
   double value_acc_[7][12] = {};
   double value_tot_[7][12] = {};
   std::array<float, 7> value_last_pmax_{};

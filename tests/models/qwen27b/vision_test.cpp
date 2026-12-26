@@ -156,13 +156,47 @@ void TestWebpDecoding() {
   auto truncated = bytes;
   truncated.resize(24);
   rejects(truncated, "invalid WebP");
-  // VP8L's packed dimensions: 8192x8192 exceeds the decoded pixel budget.
+  // VP8L's packed dimensions: 8192x16384 exceeds the decoded pixel budget.
   auto oversized = bytes;
   assert(oversized[20] == 0x2f);
-  const std::uint32_t dimensions = 8191U | (8191U << 14);
+  const std::uint32_t dimensions = 8191U | (16383U << 14);
   for (std::size_t i = 0; i < 4; ++i)
     oversized[21 + i] = static_cast<std::uint8_t>(dimensions >> (8 * i));
   rejects(oversized, "decoded pixel limit");
+
+  // A photo that was turned: the extended file carries the EXIF orientation
+  // of the camera, with or without the marker of the JPEG segment.
+  const auto chunk = [](std::string_view name,
+                        std::span<const std::uint8_t> data) {
+    std::vector<std::uint8_t> out(name.begin(), name.end());
+    for (std::size_t i = 0; i < 4; ++i)
+      out.push_back(static_cast<std::uint8_t>(data.size() >> (8 * i)));
+    out.insert(out.end(), data.begin(), data.end());
+    if (data.size() % 2 != 0)
+      out.push_back(0);
+    return out;
+  };
+  const std::vector<std::uint8_t> tiff{'I', 'I',  42, 0, 8, 0, 0, 0, 1,
+                                       0,   0x12, 1,  3, 0, 1, 0, 0, 0,
+                                       6,   0,    0,  0, 0, 0, 0, 0};
+  std::vector<std::uint8_t> marked{'E', 'x', 'i', 'f', 0, 0};
+  marked.insert(marked.end(), tiff.begin(), tiff.end());
+  const std::vector<std::uint8_t> turned{10, 20,  30, 255, 0,  0,  40, 50, 60,
+                                         0,  255, 0,  70,  80, 90, 0,  0,  255};
+  for (const auto& exif : {tiff, marked}) {
+    const std::array<std::uint8_t, 10> features{8, 0, 0, 0, 2, 0, 0, 1, 0, 0};
+    std::vector<std::uint8_t> body{'W', 'E', 'B', 'P'};
+    for (const auto& part :
+         {chunk("VP8X", features),
+          std::vector<std::uint8_t>(bytes.begin() + 12, bytes.end()),
+          chunk("EXIF", exif)})
+      body.insert(body.end(), part.begin(), part.end());
+    const auto photo = chunk("RIFF", body);
+    const auto image = superroc::core::DecodeImage(photo);
+    assert(image.width == 2 && image.height == 3 && image.pixels == turned);
+    const auto size = superroc::core::ReadImageSize(photo);
+    assert(size.width == 2 && size.height == 3);
+  }
 }
 
 void TestImageTransportLimits() {

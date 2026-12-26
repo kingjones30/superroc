@@ -19,6 +19,8 @@
 //   Part C  SHA-256 known answers (empty / "abc" / 1M 'a') through the tool's
 //           own sha256.hpp class, exercising whichever compression block the
 //           runtime picked (scalar, or SHA-NI where the CPU has it).
+//   Part D  --input-part: a source that is still arriving gives the same
+//           bytes, and no output at all when it does not arrive whole.
 //
 // The end-to-end proof that this streaming writer reproduces the pre-streaming
 // writer byte-for-byte on make_synth / make_moe_synth / 2-shard fixtures is a
@@ -26,8 +28,11 @@
 //
 // Usage: superroc_quant_stream_test <path-to-superroc-quant> [workdir]
 
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +41,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gguf.hpp"
@@ -317,6 +323,23 @@ void PartB(const std::string& superroc_quant,
   // v0.6: chunk tasks + the persistent pool must not move a byte at any
   // thread count (the big tensor splits into chunks, the small ones steal).
   Expect(b1 == b8, "Part B: output depends on thread count (1 vs 8)");
+  // FQ1 part 1: default threads = hardware_concurrency, same bytes.
+  {
+    const std::string outd = (dir / "synth-strix-d.gguf").string();
+    const std::string cmd = superroc_quant + " " + src_path + " " + outd +
+                            " STRIX > " + log + " 2>&1";
+    Expect(std::system(cmd.c_str()) == 0, "Part B: default-threads run");
+    const std::vector<std::uint8_t> bd = gqt::ReadFileBytes(outd);
+    Expect(bd == b1, "Part B: default threads change bytes");
+    std::ifstream lf(log, std::ios::binary);
+    std::string lg((std::istreambuf_iterator<char>(lf)),
+                   std::istreambuf_iterator<char>());
+    unsigned hc = std::thread::hardware_concurrency();
+    if (hc == 0)
+      hc = 1;
+    Expect(lg.find("threads=" + std::to_string(hc)) != std::string::npos,
+           "Part B: default threads not printed");
+  }
   std::ifstream in(out1, std::ios::binary);
   gqt::HeaderResult hr = gqt::LoadHeaderStream(in);
   Expect(hr.tensors.size() == src.tensors.size(),
@@ -326,6 +349,92 @@ void PartB(const std::string& superroc_quant,
          "Part B: data region not aligned");
   std::cout << "Part B superroc-quant STRIX: threads 1/4/8 byte-identical, "
             << b1.size() << " bytes, tensors=" << hr.tensors.size() << "\n";
+}
+
+// ---- Part D: --input-part, a source that is still arriving ------------------
+// The sender writes the file piece by piece, says after each piece how much is
+// there, renames it and then says "ok". The output must be the bytes of a plain
+// run. Without the "ok" (a download that broke off, or the wrong file) the run
+// fails and leaves nothing.
+void PartD(const std::string& superroc_quant,
+           const std::filesystem::path& dir) {
+  std::signal(SIGPIPE, SIG_IGN);  // a quantizer that refuses stops listening
+  const std::string src = (dir / "synth-bf16.gguf").string();
+  const std::vector<std::uint8_t> whole = gqt::ReadFileBytes(src);
+  const std::vector<std::uint8_t> plain =
+      gqt::ReadFileBytes((dir / "synth-strix-4.gguf").string());
+  const std::filesystem::path arrive = dir / "arrive";
+  std::filesystem::create_directories(arrive);
+  const std::string in = (arrive / "in.gguf").string(), part = in + ".part";
+  const std::string sums = (dir / "sums.txt").string();
+  std::ofstream(sums) << Sha256Hex(whole) << "  in.gguf\n";
+  // Sends the pieces that end at `ends`; returns the exit code.
+  auto send = [&](const std::string& out, const std::string& options,
+                  std::vector<std::size_t> ends, bool ok, bool rename_first) {
+    std::filesystem::remove(in);
+    std::filesystem::remove(part);
+    std::filesystem::create_directories((dir / out).parent_path());
+    FILE* pipe = popen((superroc_quant + " --input-part " + part + options +
+                        " " + in + " " + (dir / out).string() + " STRIX 4 > " +
+                        (dir / "arrive.log").string() + " 2>&1")
+                           .c_str(),
+                       "w");
+    Expect(pipe != nullptr, "Part D: the quantizer starts");
+    std::ofstream file(part, std::ios::binary);
+    std::filesystem::resize_file(part,
+                                 whole.size());  // zeros until it is there
+    std::size_t at = 0;
+    for (const std::size_t end : ends) {
+      file.write((const char*)whole.data() + at, (std::streamsize)(end - at));
+      file.flush();
+      at = end;
+      if (rename_first && at == whole.size())
+        std::filesystem::rename(part, in);
+      std::fprintf(pipe, "%zu\n", at);
+      std::fflush(pipe);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (ok) {
+      if (!rename_first)
+        std::filesystem::rename(part, in);
+      std::fprintf(pipe, "ok\n");
+    }
+    const int rc = pclose(pipe);
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+  };
+  const std::string given = " --input-sha256 " + sums;
+  // The first piece ends inside the header, later ones inside tensors.
+  std::vector<std::size_t> ends = {100, 500};
+  for (std::size_t e = 4000; e < whole.size(); e += whole.size() / 23)
+    ends.push_back(e);
+  ends.push_back(whole.size());
+  Expect(send("d1/out.gguf", given, ends, true, false) == 0,
+         "Part D: an arriving source is quantized");
+  Expect(gqt::ReadFileBytes((dir / "d1/out.gguf").string()) == plain,
+         "Part D: the same bytes as from a file that was there");
+  Expect(std::filesystem::exists(dir / "d1/out.gguf.manifest.json"),
+         "Part D: with its manifest");
+  // Renamed before the first word about it: a small file is there at once.
+  Expect(send("d2/out.gguf", given, {whole.size()}, true, true) == 0 &&
+             gqt::ReadFileBytes((dir / "d2/out.gguf").string()) == plain,
+         "Part D: a source that is renamed before it is opened");
+  auto nothing = [&](const std::string& sub, const std::string& what) {
+    Expect(std::filesystem::is_empty(dir / sub), "Part D: " + what);
+  };
+  Expect(send("d3/out.gguf", given, ends, false, false) == 2,
+         "Part D: all bytes but no ok is a failure");
+  nothing("d3", "no output without the ok");
+  Expect(send("d4/out.gguf", given, {100, 500, whole.size() / 2}, false,
+              false) == 2,
+         "Part D: a download that breaks off is a failure");
+  nothing("d4", "no output from half a source");
+  Expect(send("d5/out.gguf", given, {100}, true, false) == 2,
+         "Part D: a source that ends inside its header is a failure");
+  nothing("d5", "no output from a cut header");
+  Expect(send("d6/out.gguf", "", ends, true, false) == 2,
+         "Part D: the input's hash must be given");
+  nothing("d6", "no output without the input's hash");
+  std::cout << "Part D an arriving source: same bytes, or no output\n";
 }
 
 // ---- Part C: SHA-256 known answers (FIPS 180-4 / NIST examples) ---------
@@ -387,6 +496,7 @@ int main(int argc, char** argv) {
   PartA(dir);
   PartB(superroc_quant, dir);
   PartC();
+  PartD(superroc_quant, dir);
 
   std::filesystem::remove_all(dir, ec);
   std::cout << "superroc_quant_stream_test PASS\n";

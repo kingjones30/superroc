@@ -145,6 +145,36 @@ struct ModelWeights {
       const core::GgufReader& reader, std::string* error_msg = nullptr);
 };
 
+/// Whether a file drafts with its own MTP block when no speculative option was
+/// given: only the layout this was measured on, routed experts in ROCmFP4 with
+/// the block's experts in Q8_0. Other files draft on request.
+[[nodiscard]] inline bool DraftsByDefault(const ModelWeights& weights) {
+  const auto stored = [](const MoeWeights& moe, auto&& type_ok) {
+    for (const TensorRef* t : {&moe.gate_exps, &moe.up_exps, &moe.down_exps}) {
+      if (t->empty() || !type_ok(t->type))
+        return false;
+    }
+    return true;
+  };
+  const auto fp4 = [](core::GgmlType type) {
+    return type == core::GgmlType::kQ4_0_ROCMFP4 ||
+           type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+  };
+  const auto q8 = [](core::GgmlType type) {
+    return type == core::GgmlType::kQ8_0;
+  };
+  bool any = false;
+  for (const LayerWeights& layer : weights.layers) {
+    if (layer.moe.gate_exps.empty())
+      continue;  // a dense layer
+    if (!stored(layer.moe, fp4))
+      return false;
+    any = true;
+  }
+  return any && !weights.mtp_head.eh_proj.empty() &&
+         stored(weights.mtp.moe, q8);
+}
+
 }  // namespace superroc::models::ling3
 
 #endif  // SUPERROC_MODELS_LING3_WEIGHTS_HPP_

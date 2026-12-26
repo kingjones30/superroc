@@ -1,0 +1,69 @@
+{
+  "schema": "superroc-family/1",
+  "name": "qwen4-35b-a3b-abliterated",
+  "arch": "qwen4exp",
+  "match": {
+    "arch": "qwen4exp",
+    "hparams": {
+      "block_count": 40,
+      "embedding_length": 2048,
+      "expert_count": 256,
+      "expert_used_count": 8,
+      "head_count": 16
+    }
+  },
+  "types": "qwen4-35b-a3b-abliterated.types.tsv",
+  "reference": {
+    "repo": "kingjones777/Qwen4-35B-A3B-abliterated-ROCmFP4-GGUF",
+    "rev": "3e6bdd8fce83eed7066de91cd0c6012673bbf88f",
+    "file": "Qwen4-35B-A3B-abliterated-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf",
+    "sha256": "6e5e5ee200d75f679ab9e581d2c630e7ea83de962bb65b6e93c5c9aaba1d5ac9",
+    "tensors": 882,
+    "size": 34510233440
+  },
+  "source": {
+    "repo": "orcarouter/Qwen4-35B-A3B-abliterated-GGUF",
+    "file_type": null,
+    "file": null
+  },
+  "imatrix": {
+    "policy": "required",
+    "repo": "kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF",
+    "rev": "9bc9d991255753e5dd1b06c56ebdae43f22d4eda",
+    "file": "imatrix-Qwen4-35B-A3B.gguf_file",
+    "sha256": "bd4c409505b8062f87b5262a5d3ea50d31c972548384e7bfe9b758c640868910"
+  },
+  "mtp": {
+    "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+    "file": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+    "ship": false,
+    "rev": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+    "sha256": "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
+    "size": 2006806176,
+    "policy": "sidecar"
+  },
+  "drafter": {
+    "ship": false
+  },
+  "mmproj": {
+    "repo": "kingjones777/Qwen4-35B-A3B-abliterated-ROCmFP4-GGUF",
+    "file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+    "ship": true,
+    "rev": "3e6bdd8fce83eed7066de91cd0c6012673bbf88f",
+    "sha256": "1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab",
+    "size": 902822368
+  },
+  "file_pattern": "{title}-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "skeleton from family-from",
+  "quant": {
+    "tool": "superroc-quant 0.9.1",
+    "recipe": "STRIX_LEAN",
+    "post_pass": "off",
+    "output_tensor_type": "Q6_K"
+  }
+}

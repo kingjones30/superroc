@@ -5,19 +5,70 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "src/core/answer_watch.hpp"
+#include "src/core/grammar_draft.hpp"
 #include "src/core/json_constraint.hpp"
 
 namespace superroc::sampling {
 
 using TokenId = std::uint32_t;
+
+/// How a thought starts when the model opens it itself instead of the prompt.
+/// Shared by everything that acts on the thought only: the budget, the loop
+/// guard and the word ban.
+struct ReasoningOpening {
+  /// The opener, token by token. Empty where only the prompt opens thoughts:
+  /// the reply starts inside one.
+  std::vector<TokenId> tokens;
+  /// The prompt ends inside a thought although the model opens its own: the
+  /// reply starts inside it too.
+  bool written{false};
+  /// The family reads a thought only as the first thing of a reply. Once the
+  /// reply starts with anything else, or the thought ended, no other is read
+  /// as one: `tokens.front()` is banned for the rest and nothing is counted.
+  bool leading_only{false};
+  /// Indexed by token: white space only, which decides nothing about how a
+  /// reply starts.
+  std::shared_ptr<const std::vector<bool>> blank;
+  /// An opener of ordinary words, such as the header of a message to the model
+  /// itself. It is read as text, because a model writes it with other tokens
+  /// and other white space now and then. No single token starts it, so once
+  /// the thoughts are used up the word that makes it one is refused. It can
+  /// only stand where a message begins: its words in an answer are just words.
+  struct Header {
+    /// The opener without its white space.
+    std::string text;
+    /// Where the word is complete that makes this header a thought's, or the
+    /// whole text where another header may go on behind that word.
+    std::size_t named{0};
+    /// The tokens that spell a part of `text`, without their white space.
+    std::unordered_map<TokenId, std::string> pieces;
+    /// The control tokens around a message's text. Any other between them is
+    /// part of the text, also one that starts a message elsewhere: a reply is
+    /// read that way too.
+    TokenId text_start{0};
+    TokenId text_end{0};
+  };
+  /// Null where `tokens.front()` is a tag, which starts nothing but a thought.
+  std::shared_ptr<const Header> header;
+  /// The prompt ends in the text of a message, so the reply starts behind a
+  /// header of the prompt.
+  bool in_message{false};
+  /// The reply does not start inside a thought.
+  [[nodiscard]] bool waits() const noexcept {
+    return !tokens.empty() && !written;
+  }
+};
 
 /// A reasoning token budget, enforced like llama.cpp's reasoning-budget
 /// sampler (#266). Tokens are counted after the reasoning start, including
@@ -29,10 +80,19 @@ using TokenId = std::uint32_t;
 struct ReasoningBudget {
   std::size_t tokens{0};
   std::vector<TokenId> forced;
+  /// The same behind a thought that ends in white space: words in front of the
+  /// end begin without a space there. Empty where it makes no difference.
+  std::vector<TokenId> forced_spaced;
   std::vector<TokenId> ends;
   std::vector<TokenId> prompt;
   /// Indexed by token: its text ends inside a UTF-8 character.
   std::shared_ptr<const std::vector<bool>> partial_utf8;
+  /// Indexed by token: its text ends in white space.
+  std::shared_ptr<const std::vector<bool>> ends_blank;
+  /// Where the model opens its reasoning itself, counting starts behind the
+  /// opener; a later block goes on with what is left. After `forced` closed a
+  /// block no other opens: a model that is only told to stop opens the next.
+  ReasoningOpening opening;
 };
 
 /// Opt-in exact-repetition detector for the reasoning phase, armed per
@@ -42,14 +102,27 @@ struct ReasoningBudget {
 /// `SamplingConfig::can_use_unmodified_argmax()` ignores it, and the sampler
 /// reports `ForcedToken()` only after the guard fires. Only tokens generated
 /// in this request are scanned, never prompt history.
+///
+/// `SUPERROC_REASONING_ANSWER_WATCH` arms the same guard with a second reason
+/// to end a thought: the same answer was stated often enough. Either reason
+/// may stand alone.
 struct ReasoningLoopGuard {
+  /// All zero where only answers are watched.
   std::uint32_t min_period{0};
   std::uint32_t max_period{0};
   std::uint32_t repeats{0};
+  /// Zero times where only repetition is.
+  ReasoningAnswerRule answer;
+  /// The text of the tokens, for `answer`.
+  std::shared_ptr<const TokenTexts> texts;
   std::vector<TokenId> forced;
+  std::vector<TokenId> forced_spaced;
   std::vector<TokenId> ends;
   /// Indexed by token: its text ends inside a UTF-8 character.
   std::shared_ptr<const std::vector<bool>> partial_utf8;
+  /// Indexed by token: its text ends in white space.
+  std::shared_ptr<const std::vector<bool>> ends_blank;
+  ReasoningOpening opening;
 };
 
 /// Periods of `SUPERROC_REASONING_LOOP_GUARD=<min_period>:<max_period>:
@@ -79,6 +152,7 @@ struct ReasoningLoopGuardPeriods {
 struct ReasoningWordBan {
   std::vector<bool> banned;
   std::vector<TokenId> ends;
+  ReasoningOpening opening;
 };
 
 /// Model-independent controls for selecting a token from a logit row.
@@ -105,15 +179,15 @@ struct SamplingConfig {
   float frequency_penalty{0.0F};
   float presence_penalty{0.0F};
   std::shared_ptr<const TokenConstraint> constraint;
-  /// Set only for requests that start in their reasoning phase.
+  /// Set only for requests whose reply can hold a thought.
   std::shared_ptr<const ReasoningBudget> reasoning_budget;
-  /// Set only for requests that start in their reasoning phase when the
+  /// Set only for requests whose reply can hold a thought when the
   /// operator armed `SUPERROC_REASONING_LOOP_GUARD`. Unlike `reasoning_budget`
   /// this never diverts the fast argmax path: `can_use_unmodified_argmax()`
   /// ignores it, and every sampling path keeps its raw selection until the
   /// sampler reports `ForcedToken()` after the guard fires.
   std::shared_ptr<const ReasoningLoopGuard> reasoning_loop_guard;
-  /// Set only for requests that start in their reasoning phase when the
+  /// Set only for requests whose reply can hold a thought when the
   /// operator armed `SUPERROC_REASONING_BAN`. Like the loop guard this never
   /// diverts the fast argmax path by itself: `can_use_unmodified_argmax()`
   /// ignores it, and only a step whose raw argmax is banned falls back to a
@@ -170,6 +244,9 @@ public:
       std::span<const TokenId> candidate_ids,
       std::span<const float> candidate_probabilities,
       std::uint64_t* rng_state) const;
+  /// Draws add the odds up by token id from now on instead of best first. The
+  /// odds stay the same; one random number then gives another token.
+  void OrderByToken();
 
 private:
   friend class SamplerState;
@@ -223,6 +300,28 @@ struct PendingSample {
   std::optional<CapturedTokenLogprobs> logprobs;
 };
 
+/// The upper part of one logit row. `ids` ascend without repeats and
+/// `logits` are their exact values. Every other token of the vocabulary has a
+/// finite logit strictly below `floor`.
+struct PartialLogits {
+  std::span<const TokenId> ids;
+  std::span<const float> logits;
+  float floor{0.0F};
+  std::size_t vocab{0};
+};
+
+/// Storage for one PartialLogits row. An incomplete row holds nothing.
+struct PartialLogitRow {
+  bool complete{false};
+  float floor{0.0F};
+  std::size_t vocab{0};
+  std::vector<TokenId> ids;
+  std::vector<float> logits;
+  [[nodiscard]] PartialLogits View() const noexcept {
+    return {ids, logits, floor, vocab};
+  }
+};
+
 /// Request-owned controls, repetition window, full generated counts and RNG.
 ///
 /// Call Accept only for committed tokens. The type is copyable so speculative
@@ -252,15 +351,38 @@ public:
   /// set, or reasoning already ended) and for every answer token. One
   /// bitset lookup on the token when armed, one branch when not.
   [[nodiscard]] bool IsBanned(TokenId token) const noexcept;
+  /// True while a reasoning budget may still force a token. Before that ends
+  /// every token has to pass through this sampler; afterwards the request is
+  /// as free as one without a budget, except for `IsBanned`.
+  [[nodiscard]] bool ReasoningBudgetActive() const noexcept {
+    return reasoning_phase_ != ReasoningPhase::kOff;
+  }
+  /// True while the tokens accepted next can change what may follow them: a
+  /// budget is running, a loop guard or a word ban is armed. A step that
+  /// commits several tokens then has to advance a copy of this state token by
+  /// token and ask it for `ForcedToken()` and `IsBanned()` before each one.
+  [[nodiscard]] bool FollowsReasoning() const noexcept {
+    return ReasoningBudgetActive() || loop_guard_armed_ ||
+           loop_guard_pending_ || loop_guard_forcing_ || ban_armed_;
+  }
+  /// `SamplingConfig::can_use_unmodified_argmax()` for the next token: a
+  /// budget keeps a request off the raw path only while it is active.
+  [[nodiscard]] bool CanUseUnmodifiedArgmax() const noexcept;
   /// Whether the reasoning word ban currently diverts banned raw argmaxes.
   /// True only while reasoning with a non-empty ban armed; installing a
   /// sampler bridge (DeepSeek) on this, rather than on the config, keeps
   /// answer tokens on the raw path.
-  [[nodiscard]] bool ReasoningBanActive() const noexcept { return ban_armed_; }
+  [[nodiscard]] bool ReasoningBanActive() const noexcept {
+    return ban_armed_ || RefusedHeader().first != nullptr ||
+           banned_opener_.has_value();
+  }
   /// A lazy tool grammar can admit the entire vocabulary before a call.
   /// Retain ordinary CPU/GPU sampling while its mask makes no restriction.
   /// Also true while ForcedToken() is set, so GPU samplers defer to the host.
   [[nodiscard]] bool NeedsConstraintMask() const;
+  /// Whether the upper part of a row is likely to hold what the grammar allows
+  /// here. True without a grammar.
+  [[nodiscard]] bool GrammarLeavesMostTokens() const;
   [[nodiscard]] std::span<const TokenId> history() const noexcept;
   /// The token every sampling path returns next, if any: an exhausted
   /// reasoning budget forces its end sequence.
@@ -269,7 +391,17 @@ public:
   /// Stays false when the variable is unset, when no loop is found, and when
   /// reasoning ends or the token budget fires first.
   [[nodiscard]] bool LoopGuardFired() const noexcept {
-    return loop_guard_fired_;
+    return loop_guard_fired_ && !answer_met_;
+  }
+  /// The same for the guard's other reason: the thought stated one answer as
+  /// often as `ReasoningLoopGuard::answer` asks for.
+  [[nodiscard]] bool AnswerWatchFired() const noexcept {
+    return loop_guard_fired_ && answer_met_;
+  }
+  /// Latched when a spent token budget started emitting its forced end. Not
+  /// set by a budget of nothing, which is thinking turned off.
+  [[nodiscard]] bool ReasoningBudgetFired() const noexcept {
+    return budget_fired_;
   }
   /// The repetition period that fired, valid only when `LoopGuardFired()`.
   [[nodiscard]] std::uint32_t LoopGuardPeriod() const noexcept {
@@ -279,8 +411,8 @@ public:
   [[nodiscard]] std::uint32_t LoopGuardRepeats() const noexcept {
     return loop_guard_repeats_;
   }
-  /// Generated reasoning tokens accepted when the loop was found, valid only
-  /// when `LoopGuardFired()`.
+  /// Generated reasoning tokens accepted when the loop was found or the answer
+  /// watch met, valid only when `LoopGuardFired()` or `AnswerWatchFired()`.
   [[nodiscard]] std::size_t LoopGuardReasoningTokens() const noexcept {
     return loop_guard_reasoning_tokens_;
   }
@@ -309,12 +441,28 @@ public:
   void ResetHistory(std::span<const TokenId> tokens);
   void Accept(TokenId token);
   void Accept(std::span<const TokenId> tokens);
+  /// Tokens this request's schema or tool grammar expects after `drafted`,
+  /// for a draft that has its own tokens first (or none). Empty without a
+  /// constraint, where the grammar leaves a choice, and with
+  /// SUPERROC_GRAMMAR_DRAFT=0. The target still decides about each token.
+  [[nodiscard]] GrammarProposal GrammarDraft(std::span<const TokenId> drafted,
+                                             std::size_t max_tokens) const;
 
   [[nodiscard]] SamplingDistribution Distribution(
       std::span<const float> logits) const;
   /// Compact logits use token_ids for penalties; returned IDs index logits.
   [[nodiscard]] SamplingDistribution Distribution(
       std::span<const float> logits, std::span<const TokenId> token_ids) const;
+  /// How far below the best raw logit the floor of a PartialLogits row should
+  /// lie so that the overloads below almost always answer, or nothing when
+  /// these settings read the whole row (logprobs, a grammar that refuses most
+  /// tokens here, a nucleus over the whole vocabulary, penalties that can raise
+  /// a logit).
+  [[nodiscard]] std::optional<float> PartialLogitSlack() const;
+  /// The distribution of the complete row, bit for bit, or nothing when a
+  /// token below the floor could change it.
+  [[nodiscard]] std::optional<SamplingDistribution> Distribution(
+      const PartialLogits& row) const;
   /// The target model's logprobs for an emitted token: its log-probability
   /// plus the top `top_n` entries of the distribution the sampler draws
   /// from (sampling.cpp `SamplerState::Distribution`). Greedy decoding has
@@ -346,6 +494,9 @@ public:
     return pending_sample_;
   }
   [[nodiscard]] TokenId Sample(std::span<const float> logits);
+  /// The token `Sample` draws from the complete row, with the same effect on
+  /// this state, or nothing (and no effect) when the row does not decide it.
+  [[nodiscard]] std::optional<TokenId> Sample(const PartialLogits& row);
   [[nodiscard]] TokenId SampleResidual(
       std::span<const float> target_logits,
       std::span<const TokenId> candidate_ids,
@@ -357,30 +508,91 @@ private:
       std::span<const float> logits, std::span<const TokenId> ids = {}) const;
   void TrimHistory();
   void RebuildPenaltyCounts();
+  [[nodiscard]] std::optional<TokenId> PresetToken(std::size_t vocab);
+  /// Every penalty leaves a logit where it is or lowers it.
+  [[nodiscard]] bool PenaltiesOnlyLower() const noexcept {
+    return config_.repeat_penalty >= 1.0F &&
+           config_.frequency_penalty >= 0.0F &&
+           config_.presence_penalty >= 0.0F;
+  }
   [[nodiscard]] double AdjustedLogit(TokenId token, float logit) const noexcept;
   [[nodiscard]] TokenId SampleGreedy(std::span<const float> logits) const;
   [[nodiscard]] TokenId SampleConstrainedGreedy(
       std::span<const float> logits) const;
+  /// Whether the constraint admits this one token next, without its mask.
+  [[nodiscard]] bool ConstraintAdmits(TokenId token) const;
+  /// The greedy choice of a constrained reply, when it is the best token of the
+  /// whole row; that takes no mask.
+  [[nodiscard]] std::optional<TokenId> LegalArgmax(
+      std::span<const float> logits) const;
   [[nodiscard]] SamplingDistribution LinearDistribution(
       std::span<const float> logits) const;
-  void PrepareSelected(std::span<const float> logits);
+  [[nodiscard]] std::vector<Probability> PrepareSelected(
+      std::span<const float> logits) const;
   void StartReasoning();
-  void AdvanceReasoning(TokenId token);
-  void AdvanceLoopGuard(TokenId token);
+  /// One accepted token, after the grammar took it: `place` is where the
+  /// reply stands then.
+  using Thought = JsonConstraint::Thought;
+  void AdvanceReasoning(TokenId token, Thought place = Thought::kUnknown);
+  void AdvanceLoopGuard(TokenId token, Thought place);
+  /// The guard has its reason to end the thought.
+  void FireLoopGuard(TokenId token, Thought place) noexcept;
   [[nodiscard]] bool LoopGuardCharComplete(TokenId token) const noexcept;
-  void AdvanceBan(TokenId token);
+  void AdvanceBan(TokenId token, Thought place);
+  enum class Opening : std::uint8_t { kWaiting, kOpened, kNever };
+  /// The text of a message, where no header can stand.
+  static constexpr std::size_t kInMessage =
+      std::numeric_limits<std::size_t>::max();
+  /// One token of a reply that has not opened its thought. `matched` counts
+  /// what is written of the opener: its tokens, or the bytes of its header. Or
+  /// it is kInMessage.
+  [[nodiscard]] static Opening AdvanceOpening(const ReasoningOpening& opening,
+                                              TokenId token,
+                                              std::size_t* matched) noexcept;
+  /// No further thought may open in this reply, and none that never opened can
+  /// close.
+  void BanTags(const ReasoningOpening& opening, std::span<const TokenId> ends);
+  /// `forced` closed the thought for the model.
+  void CloseThoughts(const ReasoningOpening& opening,
+                     std::span<const TokenId> forced,
+                     std::span<const TokenId> ends);
+  /// What closes the thought that `control` cut.
+  template<typename Control>
+  [[nodiscard]] std::span<const TokenId> ForcedEnd(
+      const Control& control) const noexcept {
+    return cut_spaced_ && !control.forced_spaced.empty() ? control.forced_spaced
+                                                         : control.forced;
+  }
+  /// The header of a further thought, and how much of it is written, once the
+  /// budget is spent or the loop guard ended a thought. Null before that, and
+  /// in the text of a message.
+  [[nodiscard]] std::pair<const ReasoningOpening::Header*, std::size_t>
+  RefusedHeader() const noexcept {
+    if (reasoning_phase_ == ReasoningPhase::kWaitingOpen &&
+        reasoning_remaining_ == 0 && reasoning_opener_ != kInMessage)
+      return {config_.reasoning_budget->opening.header.get(),
+              reasoning_opener_};
+    if (loop_guard_waiting_ && loop_guard_fired_ &&
+        loop_guard_opener_ != kInMessage)
+      return {config_.reasoning_loop_guard->opening.header.get(),
+              loop_guard_opener_};
+    return {};
+  }
 
   SamplingConfig config_;
   JsonConstraint::State constraint_state_;
+  /// The JSON whitespace of this reply so far; only GrammarDraft reads it.
+  JsonLayout constraint_layout_;
   mutable std::shared_ptr<const std::vector<std::uint8_t>> constraint_mask_;
   mutable bool constraint_restricts_{false};
   std::vector<TokenId> history_;
   std::vector<TokenPenalty> penalty_counts_;
-  std::vector<Probability> candidate_scratch_;
   std::uint64_t rng_state_{0};
   std::optional<PendingSample> pending_sample_;
   enum class ReasoningPhase : std::uint8_t {
     kOff,
+    /// The model has not opened its (next) reasoning block.
+    kWaitingOpen,
     kCounting,
     kWaitingUtf8,
     kForcing,
@@ -388,6 +600,14 @@ private:
   ReasoningPhase reasoning_phase_{ReasoningPhase::kOff};
   std::size_t reasoning_remaining_{0};
   std::size_t reasoning_forced_{0};
+  std::size_t reasoning_opener_{0};
+  /// The cut thought ends in white space: `forced_spaced` closes it.
+  bool cut_spaced_{false};
+  /// The reply had the thoughts it may have: these tokens would open another
+  /// or close one that is not there. They are control tokens: an answer about
+  /// the tags still spells them in letters.
+  std::optional<TokenId> banned_opener_;
+  std::optional<TokenId> banned_end_;
   /// Exact-repetition loop guard: while armed, every accepted reasoning token
   /// extends a bounded window of the most recent generated reasoning tokens.
   /// Detection scans periods smallest-first with early exit, capped at
@@ -397,6 +617,9 @@ private:
   /// the token budget would, then disarms: answer tokens are never scanned.
   std::vector<TokenId> loop_guard_window_;
   bool loop_guard_armed_{false};
+  /// Armed, but the model has not opened its (next) thought.
+  bool loop_guard_waiting_{false};
+  std::size_t loop_guard_opener_{0};
   /// A loop was found but the last token ends inside a UTF-8 character, so
   /// forcing waits for the completing token, exactly as the budget does.
   bool loop_guard_pending_{false};
@@ -407,11 +630,18 @@ private:
   std::uint32_t loop_guard_period_{0};
   std::uint32_t loop_guard_repeats_{0};
   std::size_t loop_guard_reasoning_tokens_{0};
+  /// The answers of the running thought, and whether they were the reason.
+  AnswerScanner answer_scanner_;
+  bool answer_met_{false};
+  bool budget_fired_{false};
   /// Reasoning word ban: armed at request start when the config carries a
   /// non-empty ban, disarmed when reasoning ends (an `ends` token, a spent
   /// budget or a fired guard completing). While armed, banned raw argmaxes
   /// divert to masked host selections; every other step keeps its raw path.
   bool ban_armed_{false};
+  /// Armed, but the model has not opened its (next) thought.
+  bool ban_waiting_{false};
+  std::size_t ban_opener_{0};
 };
 
 [[nodiscard]] std::uint64_t NextRandom(std::uint64_t* state);

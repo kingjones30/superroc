@@ -2,6 +2,7 @@
 #include <hip/hip_runtime.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -97,7 +99,8 @@ int main() {
     slice(static_cast<std::uint32_t>(i % 2), i * 4093 + 7, i * 71 + 1);
   }
   Device device(expected.size());
-  Require(hipMemset(device.data, 0xa5, expected.size()) == hipSuccess,
+  Require(hipMemset(device.data, 0xa5, expected.size()) == hipSuccess &&
+              hipDeviceSynchronize() == hipSuccess,
           "initialize guards");
   std::string error;
   auto upload = WeightUpload::Create(regions, &error);
@@ -116,6 +119,52 @@ int main() {
                     hipMemcpyDeviceToHost) == hipSuccess,
           "download uploaded bytes");
   Require(actual == expected, "all shard bytes and destination guards match");
+
+  // Bytes the host works out, small and larger than a staging buffer, between
+  // reads of the file.
+  // The fill of device memory returns before it is done, and the uploads run on
+  // a stream of their own.
+  Require(hipMemset(device.data, 0xa5, expected.size()) == hipSuccess &&
+              hipDeviceSynchronize() == hipSuccess,
+          "reset the destination");
+  for (std::size_t i = 0; i < slices.size(); ++i) {
+    const auto& s = slices[i];
+    auto* to = static_cast<char*>(device.data) + s.destination;
+    const auto* from = source[s.shard].data() + s.offset;
+    const bool queued =
+        i % 3 == 1 ? upload->Copy(s.shard, s.offset, s.size, to, &error)
+                   : upload->Build(
+                         s.size, to,
+                         [from, size = s.size](std::uint8_t* bytes) {
+                           std::copy_n(from, size, bytes);
+                           return std::string();
+                         },
+                         &error);
+    Require(queued, error);
+  }
+  Require(upload->Build(0, nullptr, {}, &error), "nothing to build");
+  Require(upload->Finish(&error), error);
+  Require(hipMemcpy(actual.data(), device.data, actual.size(),
+                    hipMemcpyDeviceToHost) == hipSuccess,
+          "download built bytes");
+  Require(actual == expected, "built and read bytes and guards match");
+  for (const bool thrown : {false, true}) {
+    auto failing = WeightUpload::Create(regions, &error);
+    Require(failing != nullptr, error);
+    (void)failing->Build(
+        64, device.data,
+        [thrown](std::uint8_t*) -> std::string {
+          if (thrown)
+            throw std::runtime_error("no such row");
+          return "no such row";
+        },
+        &error);
+    Require(!failing->Finish(&error) &&
+                error.find("no such row") != std::string::npos,
+            "a builder's error reaches the caller");
+    Require(!failing->Copy(0, 0, 64, device.data, &error),
+            "nothing is queued after a failure");
+  }
 
   // A rejected range cancels queued reads and still drains active transfers.
   for (int i = 0; i < 32; ++i) {

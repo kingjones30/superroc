@@ -116,6 +116,32 @@ inline bool PrepareRocmFp4Act(const float* x, std::size_t k, int slot,
          SUPERROC_FP4_OK;
 }
 
+// The Q8 rows of a check pass's x for a launch that writes them itself, two to
+// eight rows of k values; the calls that then read x as "coded" take them. Null
+// when they cannot. SUPERROC_VERIFY_Q8_REUSE=0: never.
+struct RocmFp4Rows {
+  std::int8_t* codes{nullptr};
+  float* scales{nullptr};
+};
+
+[[nodiscard]] inline RocmFp4Rows MapRocmFp4Rows(const float* x, std::size_t k,
+                                                std::size_t rows,
+                                                hipStream_t stream) {
+  static const bool on = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_VERIFY_Q8_REUSE");
+    return e == nullptr || e[0] != '0';
+  }();
+  RocmFp4Rows out;
+  if (!on || rows < 2 || rows > 8 || SuperROCFp4ForceRefuse() ||
+      !RocmFp4ShapeOk(1, k) ||
+      superroc_fp4_verify_xq_map(x, static_cast<int>(k), static_cast<int>(rows),
+                                 &out.codes, &out.scales,
+                                 stream) != SUPERROC_FP4_OK) {
+    return {};
+  }
+  return out;
+}
+
 // Gate and up scratch for the fused SwiGLU intercept, one pair per slot
 // set. Streams attach 1:1 under the same rule as the Q8 slots (see
 // superroc_fp4_gemv_q8.hpp); the intercept names its stream, so two decode

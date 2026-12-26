@@ -2,9 +2,15 @@
 
 #include <array>
 #include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 void TestDefaultOptions() {
   const std::array<const char*, 2> args = {"Hello", "world"};
@@ -212,6 +218,19 @@ void TestSamplingAndReasoningFlags() {
   assert(opt->prompt_text == "Explicit prompt text");
 }
 
+void TestImagesOff() {
+  const std::array<const char*, 5> off = {"--model", "model.gguf", "--mmproj",
+                                          "off", "hi"};
+  const auto opt = superroc::cli::ParsePromptOptions(off);
+  assert(opt.has_value() && opt->vision_off && opt->vision_model_path.empty());
+  const std::array<const char*, 7> both = {
+      "--model", "model.gguf",  "--mmproj",   "off",
+      "--image", "picture.png", "describe it"};
+  std::string error;
+  assert(!superroc::cli::ParsePromptOptions(both, &error).has_value());
+  assert(error.find("--mmproj is off") != std::string::npos);
+}
+
 void TestChatTemplateFamily() {
   using superroc::cli::ChatTemplateFamily;
   using superroc::cli::ChatTemplateFamilyForArchitecture;
@@ -232,6 +251,61 @@ void TestChatTemplateFamily() {
   assert(ChatTemplateFamilyForArchitecture("") == ChatTemplateFamily::kQwen);
 }
 
+// A model file that has string metadata and no tensors.
+std::vector<std::uint8_t> MetadataGguf(
+    std::initializer_list<std::pair<std::string_view, std::string_view>>
+        strings) {
+  std::vector<std::uint8_t> bytes{'G', 'G', 'U', 'F'};
+  const auto number = [&](auto value) {
+    const std::size_t at = bytes.size();
+    bytes.resize(at + sizeof(value));
+    std::memcpy(bytes.data() + at, &value, sizeof(value));
+  };
+  const auto text = [&](std::string_view value) {
+    number(std::uint64_t{value.size()});
+    bytes.insert(bytes.end(), value.begin(), value.end());
+  };
+  number(std::uint32_t{3});
+  number(std::uint64_t{0});
+  number(std::uint64_t{strings.size()});
+  for (const auto& [key, value] : strings) {
+    text(key);
+    number(static_cast<std::uint32_t>(superroc::core::GgufValueType::kString));
+    text(value);
+  }
+  bytes.resize((bytes.size() + 31) / 32 * 32);
+  return bytes;
+}
+
+void TestQwen4FileGetsItsOwnTemplate() {
+  using superroc::ReasoningEffort;
+  const auto render = [](std::string_view pre,
+                         const superroc::ReasoningOptions& reasoning) {
+    const auto file = MetadataGguf(
+        {{"general.architecture", "qwen35moe"}, {"tokenizer.ggml.pre", pre}});
+    std::string error;
+    const auto reader = superroc::core::GgufReader::OpenMemory(
+        file.data(), file.size(), &error);
+    assert(reader != nullptr);
+    std::vector<superroc::tokenization::ContentSpan> spans;
+    const auto prompt = superroc::cli::RenderChatForModel(
+        *reader, nullptr,
+        {{superroc::tokenization::ChatRole::kUser, "Hi", "", ""}}, reasoning,
+        false, &spans);
+    assert(prompt.has_value());
+    return *prompt;
+  };
+  const auto says = [](const std::string& prompt, std::string_view text) {
+    return prompt.find(text) != std::string::npos;
+  };
+  assert(says(render("qwen4", {}), "Reasoning effort is set to high."));
+  assert(says(render("qwen4", {.effort = ReasoningEffort::kLow}),
+              "Reasoning effort is set to low."));
+  assert(says(render("qwen4", {.effort = ReasoningEffort::kMedium}),
+              "Reasoning effort is set to high."));
+  assert(!says(render("qwen35", {}), "Reasoning effort is set to high."));
+}
+
 int main() {
   TestDefaultOptions();
   TestExplicitFlags();
@@ -239,7 +313,9 @@ int main() {
   TestFlashMtpFlags();
   TestImageFlags();
   TestInvalidFlags();
+  TestImagesOff();
   TestChatTemplateFamily();
+  TestQwen4FileGetsItsOwnTemplate();
   std::cout << "All prompt CLI tests passed.\n";
   return 0;
 }

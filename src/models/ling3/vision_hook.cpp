@@ -33,6 +33,10 @@ ArmedPlan& Plan() {
 int* g_dev = nullptr;
 int g_cap = 0;
 
+// A pass also publishes the positions of the tokens behind it: the draft head
+// runs ahead of the model and reads the same table.
+constexpr int kRowsAhead = 32;
+
 void Ensure(int n_phys) {
   if (n_phys <= g_cap)
     return;
@@ -109,12 +113,13 @@ void OnHidden(float* hidden, int pos0, int n, int width, void* stream) {
   }
   if (!plan.bind_rope)
     return;
-  const int end = pos0 + n;
+  const int rows = n + kRowsAhead;
+  const int end = pos0 + rows;
   Ensure(end);
   if (g_dev == nullptr || end > g_cap)
     return;
-  std::vector<int> host(static_cast<std::size_t>(n) * 3);
-  for (int i = 0; i < n; ++i) {
+  std::vector<int> host(static_cast<std::size_t>(rows) * 3);
+  for (int i = 0; i < rows; ++i) {
     const int phys = pos0 + i;
     int t;
     int h;

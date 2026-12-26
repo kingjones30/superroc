@@ -140,21 +140,25 @@ inline void RecordRequestMetrics(const TextGenerationBackend::Result& result) {
   }
 }
 
+/// How a reply ended, as the logs name it.
+[[nodiscard]] inline std::string_view FinishName(
+    const TextGenerationBackend::Result& result) {
+  using Reason = TextGenerationBackend::FinishReason;
+  if (result.cancelled || result.finish_reason == Reason::kCancelled)
+    return "cancelled";
+  return result.finish_reason == Reason::kLength         ? "length"
+         : result.finish_reason == Reason::kStopSequence ? "stop_sequence"
+                                                         : "stop";
+}
+
 inline std::string GenerationLogDetails(
     const TextGenerationBackend::Result& result) {
   std::ostringstream out;
   out << std::fixed << std::setprecision(1)
       << "prompt_tokens=" << result.prompt_tokens
       << " prefill_tokens=" << result.prefill_tokens
-      << " generated_tokens=" << result.completion_tokens << " finish="
-      << (result.cancelled ? "cancelled"
-          : result.finish_reason == TextGenerationBackend::FinishReason::kLength
-              ? "length"
-          : result.finish_reason ==
-                  TextGenerationBackend::FinishReason::kStopSequence
-              ? "stop_sequence"
-              : "stop")
-      << " cache="
+      << " generated_tokens=" << result.completion_tokens
+      << " finish=" << FinishName(result) << " cache="
       << (result.cache_disk_hit ? "disk"
           : result.cache_hit    ? "memory"
                                 : "miss")
@@ -189,6 +193,9 @@ inline std::string GenerationLogDetails(
   if (result.lookup_tokens > 0)
     out << " lookup_accepted=" << result.lookup_accepted_tokens
         << " lookup_proposed=" << result.lookup_tokens;
+  if (result.grammar_tokens > 0)
+    out << " grammar_accepted=" << result.grammar_accepted_tokens
+        << " grammar_proposed=" << result.grammar_tokens;
   if (result.ngram_rows > 0)
     out << " ngram_rows=" << result.ngram_rows
         << " ngram_dedup_rows=" << result.ngram_dedup_rows
@@ -202,7 +209,8 @@ inline std::string GenerationLogDetails(
     out << " cache_miss_reason=" << result.cache_miss_reason
         << " common_prefix_tokens=" << result.cache_common_prefix_tokens
         << " nearest_checkpoint_tokens=" << result.cache_checkpoint_tokens;
-  out << " loop_guard_fired=" << (result.loop_guard_fired ? 1 : 0);
+  out << " loop_guard_fired=" << (result.loop_guard_fired ? 1 : 0)
+      << " answer_watch_fired=" << (result.answer_watch_fired ? 1 : 0);
   return out.str();
 }
 
@@ -245,6 +253,10 @@ inline json::Value GenerationTimings(
   if (result.lookup_tokens > 0) {
     timings["lookup_n"] = result.lookup_tokens;
     timings["lookup_n_accepted"] = result.lookup_accepted_tokens;
+  }
+  if (result.grammar_tokens > 0) {
+    timings["grammar_n"] = result.grammar_tokens;
+    timings["grammar_n_accepted"] = result.grammar_accepted_tokens;
   }
   return timings;
 }

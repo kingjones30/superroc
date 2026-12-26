@@ -45,6 +45,52 @@ void LaunchWideFfn(const void* w, const float* x, float* y, std::size_t batch,
     grouped.template operator()<16>();
 }
 
+// The 2048-wide family's recurrence projections, nine to sixteen rows. The
+// kernel of the eight-row launches, on 64-lane waves so the partials of the
+// extra rows stay in registers.
+template<core::GgmlType Type>
+void LaunchFp4WideRows(const void* w, const float* x, float* y,
+                       std::size_t batch, std::size_t m, hipStream_t stream) {
+  const auto launch = [&]<std::size_t Batch>() {
+    // The widest row count per wave that keeps every value in a register.
+    constexpr std::size_t kRows = Batch == 9                              ? 6
+                                  : Batch == 10 || Batch == 12            ? 3
+                                  : Batch >= 13 && Batch <= 15            ? 6
+                                                                          : 4;
+    SmallBatchKQuantExactFp32GEMMKernel<8, Batch, kRows, Type, 1, 4, 1, true, 1,
+                                        64>
+        <<<(m + 8 * kRows - 1) / (8 * kRows), 256, 0, stream>>>(w, x, y, m,
+                                                                2048);
+    SUPERROC_CHECK_LAUNCH("SmallBatchKQuantExactFp32GEMMKernel<8, Batch, kRows, Type, 1, 4, 1, true, 1, 64>");
+  };
+  switch (batch) {
+    case 9:
+      launch.template operator()<9>();
+      break;
+    case 10:
+      launch.template operator()<10>();
+      break;
+    case 11:
+      launch.template operator()<11>();
+      break;
+    case 12:
+      launch.template operator()<12>();
+      break;
+    case 13:
+      launch.template operator()<13>();
+      break;
+    case 14:
+      launch.template operator()<14>();
+      break;
+    case 15:
+      launch.template operator()<15>();
+      break;
+    case 16:
+      launch.template operator()<16>();
+      break;
+  }
+}
+
 template<core::GgmlType Type, std::size_t Batch, std::size_t Groups = 1>
 void Launch(const void* w, const float* x, float* y, std::size_t m,
             std::size_t k, hipStream_t stream) {
@@ -301,21 +347,21 @@ bool TryLaunchQ8SmallBatchWave64(const void* w, const float* x, float* y,
                                            Groups, Step, Distributed, true>
           <<<((m + 16 * Rows - 1) / (16 * Rows)) * Groups, 512, 0, stream>>>(
               w, x, y, m, k, batch);
-      if (::superroc::hip_check::LaunchFailed()) return false;
+      SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0ExactFp32VecGEMMKernel");
+      return true;
     };
     if (batch <= 24) {
-      launch.template operator()<12, 2, 4>();
+      return launch.template operator()<12, 2, 4>();
     } else if (batch <= 32) {
       if (k == 5120)
-        launch.template operator()<16, 2, 3, 1, true>();
+        return launch.template operator()<16, 2, 3, 1, true>();
       else if (k == 17408)
-        launch.template operator()<16, 2, 3, 1, false>();
+        return launch.template operator()<16, 2, 3, 1, false>();
       else
-        launch.template operator()<16, 2, 3, 16, true>();
+        return launch.template operator()<16, 2, 3, 16, true>();
     } else {
-      launch.template operator()<12, 3, 4>();
+      return launch.template operator()<12, 3, 4>();
     }
-    return true;
   }
   if (batch == 16 && groups >= 1 && groups <= 4 && (up || down || medium)) {
     const auto launch = [&]<std::size_t Groups>() {
@@ -323,50 +369,47 @@ bool TryLaunchQ8SmallBatchWave64(const void* w, const float* x, float* y,
         SmallBatchQ8_0ExactFp32VecGEMMKernel<16, 16, 3, true, true, 64, Groups,
                                              Step, Distributed>
             <<<((m + 47) / 48) * Groups, 512, 0, stream>>>(w, x, y, m, k);
-        if (::superroc::hip_check::LaunchFailed()) return false;
+        SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0ExactFp32VecGEMMKernel");
+        return true;
       };
       if constexpr (Groups == 1) {
         if (up || (m == 10240 && k == 5120))
-          launch_shape.template operator()<1, true>();
+          return launch_shape.template operator()<1, true>();
         else
-          launch_shape.template operator()<1, false>();
+          return launch_shape.template operator()<1, false>();
       } else {
         if (up)
-          launch_shape.template operator()<1, true>();
+          return launch_shape.template operator()<1, true>();
         else if (down)
-          launch_shape.template operator()<1, false>();
+          return launch_shape.template operator()<1, false>();
         else
-          launch_shape.template operator()<16, true>();
+          return launch_shape.template operator()<16, true>();
       }
     };
     switch (groups) {
       case 1:
-        launch.template operator()<1>();
-        break;
+        return launch.template operator()<1>();
       case 2:
-        launch.template operator()<2>();
-        break;
+        return launch.template operator()<2>();
       case 3:
-        launch.template operator()<3>();
-        break;
+        return launch.template operator()<3>();
       case 4:
-        launch.template operator()<4>();
-        break;
+        return launch.template operator()<4>();
     }
-    return true;
+    return false;
   }
   if (groups != 1)
     return false;
   if (batch == 12 && grouped_projection) {
     SmallBatchQ8_0ExactFp32VecGEMMKernel<16, 12, 4, true, true, 64>
         <<<(m + 63) / 64, 512, 0, stream>>>(w, x, y, m, k);
-    if (::superroc::hip_check::LaunchFailed()) return false;
+    SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0ExactFp32VecGEMMKernel");
     return true;
   }
   if (batch == 6 && m == 5120 && k == 17408) {
     SmallBatchQ8_0ExactFp32VecGEMMKernel<8, 6, 4, true, false, 64>
         <<<(m + 31) / 32, 256, 0, stream>>>(w, x, y, m, k);
-    if (::superroc::hip_check::LaunchFailed()) return false;
+    SUPERROC_CHECK_LAUNCH("SmallBatchQ8_0ExactFp32VecGEMMKernel");
     return true;
   }
   return false;
@@ -389,36 +432,34 @@ bool TryLaunchBf16SmallBatchWave64(const void* w, const float* x, float* y,
         BatchedExactBf16GEMMFp32VecKernel<16, 16, Rows, false, 64, 1, true>
             <<<dim3(groups, (m + 16 * Rows - 1) / (16 * Rows)), 512, 0,
                stream>>>(static_cast<const hip_bfloat16*>(w), x, y, m, k);
-        if (::superroc::hip_check::LaunchFailed()) return false;
+        SUPERROC_CHECK_LAUNCH("BatchedExactBf16GEMMFp32VecKernel");
+        return true;
       };
-      launch.template operator()<3>();
-      return true;
+      return launch.template operator()<3>();
     }
     const auto launch = [&]<std::size_t Groups, std::size_t Rows>() {
       // Neighboring token groups reuse the same weight rows through cache.
       BatchedExactBf16GEMMFp32VecKernel<16, 16, Rows, false, 64, Groups>
           <<<((m + 16 * Rows - 1) / (16 * Rows)) * Groups, 512, 0, stream>>>(
               static_cast<const hip_bfloat16*>(w), x, y, m, k);
-      if (::superroc::hip_check::LaunchFailed()) return false;
+      SUPERROC_CHECK_LAUNCH("BatchedExactBf16GEMMFp32VecKernel");
+      return true;
     };
     const auto launch_shape = [&]<std::size_t Groups>() {
       if (down)
-        launch.template operator()<Groups, 2>();
+        return launch.template operator()<Groups, 2>();
       else
-        launch.template operator()<Groups, 3>();
+        return launch.template operator()<Groups, 3>();
     };
     switch (groups) {
       case 2:
-        launch_shape.template operator()<2>();
-        break;
+        return launch_shape.template operator()<2>();
       case 3:
-        launch_shape.template operator()<3>();
-        break;
+        return launch_shape.template operator()<3>();
       case 4:
-        launch_shape.template operator()<4>();
-        break;
+        return launch_shape.template operator()<4>();
     }
-    return true;
+    return false;
   }
   if (m == 0 || k == 0 || groups == 0 ||
       !((batch >= 9 && batch <= 15 && batch != 12) || batch == 24))
@@ -428,46 +469,39 @@ bool TryLaunchBf16SmallBatchWave64(const void* w, const float* x, float* y,
     BatchedExactBf16GEMMFp32VecKernel<Waves, Batch, Rows, true, 64>
         <<<(m + Waves * Rows - 1) / (Waves * Rows), Waves * 32, 0, stream>>>(
             static_cast<const hip_bfloat16*>(w), x, y, m, k);
-    if (::superroc::hip_check::LaunchFailed()) return false;
+    SUPERROC_CHECK_LAUNCH("BatchedExactBf16GEMMFp32VecKernel");
+    return true;
   };
   const auto launch_shape = [&]<std::size_t Batch>() {
     if constexpr (Batch <= 11) {
-      launch.template operator()<Batch, 8>();
+      return launch.template operator()<Batch, 8>();
     } else if constexpr (Batch == 13 || Batch == 14) {
       if (m == 248320 && k == 5120)
-        launch.template operator()<Batch, 8, 3>();
+        return launch.template operator()<Batch, 8, 3>();
       else
-        launch.template operator()<Batch>();
+        return launch.template operator()<Batch>();
     } else {
-      launch.template operator()<Batch>();
+      return launch.template operator()<Batch>();
     }
   };
   switch (batch) {
     case 9:
-      launch_shape.template operator()<9>();
-      break;
+      return launch_shape.template operator()<9>();
     case 10:
-      launch_shape.template operator()<10>();
-      break;
+      return launch_shape.template operator()<10>();
     case 11:
-      launch_shape.template operator()<11>();
-      break;
+      return launch_shape.template operator()<11>();
     case 13:
-      launch_shape.template operator()<13>();
-      break;
+      return launch_shape.template operator()<13>();
     case 14:
-      launch_shape.template operator()<14>();
-      break;
+      return launch_shape.template operator()<14>();
     case 15:
-      launch_shape.template operator()<15>();
-      break;
+      return launch_shape.template operator()<15>();
     case 24:
-      launch_shape.template operator()<24>();
-      break;
+      return launch_shape.template operator()<24>();
     default:
       return false;
   }
-  return true;
 }
 
 bool TryLaunchKQuantSmallBatchWave64(core::GgmlType type, const void* w,
@@ -487,6 +521,18 @@ bool TryLaunchKQuantSmallBatchWave64(core::GgmlType type, const void* w,
       LaunchWideFfn<core::GgmlType::kIQ4_NL>(w, x, y, batch, groups, stream);
       return true;
     }
+  }
+  if ((type == core::GgmlType::kQ4_0_ROCMFP4 ||
+       type == core::GgmlType::kQ4_0_ROCMFP4_FAST) &&
+      k == 2048 && (m == 8192 || m == 4096) && batch > 8 && batch <= 16 &&
+      groups == 1) {
+    if (type == core::GgmlType::kQ4_0_ROCMFP4)
+      LaunchFp4WideRows<core::GgmlType::kQ4_0_ROCMFP4>(w, x, y, batch, m,
+                                                       stream);
+    else
+      LaunchFp4WideRows<core::GgmlType::kQ4_0_ROCMFP4_FAST>(w, x, y, batch, m,
+                                                            stream);
+    return true;
   }
   const bool individual_up14 =
       batch == 14 && groups <= 3 && m == 17408 && k == 5120 &&
@@ -511,7 +557,7 @@ bool TryLaunchKQuantSmallBatchWave64(core::GgmlType type, const void* w,
     // Preserve scalar accumulation while reusing each weight row across more
     // verification tokens on the native 64-lane wave.
     if (type == core::GgmlType::kQ6_K) {
-      const bool head = m == 248320 && k == 5120;
+      const bool head = m == 248320 && (k == 5120 || k == 2048);
       const bool projection = up || down || medium_down;
       if (!head && !((batch == 14 || batch == 16) && projection))
         return false;
@@ -612,32 +658,28 @@ bool TryLaunchPackedQuantSwiGLUFp32(core::GgmlType type, const void* gate_up,
                                             true, 1, 64, kLanes, true, true>
             <<<((34816 + kRowsPerBlock - 1) / kRowsPerBlock) * Groups, 256, 0,
                stream>>>(gate_up, input, output, 34816, 5120);
-        if (::superroc::hip_check::LaunchFailed()) return false;
+        SUPERROC_CHECK_LAUNCH("SmallBatchKQuantExactFp32GEMMKernel");
+        return true;
       };
   if (type == core::GgmlType::kQ4_K) {
-    launch.template operator()<core::GgmlType::kQ4_K, 14, 1>();
+    return launch.template operator()<core::GgmlType::kQ4_K, 14, 1>();
   } else if (type == core::GgmlType::kQ5_K) {
-    launch.template operator()<core::GgmlType::kQ5_K, 14, 1>();
+    return launch.template operator()<core::GgmlType::kQ5_K, 14, 1>();
   } else {
     switch (batch_size) {
       case 14:
-        launch.template operator()<core::GgmlType::kIQ4_XS, 14, 1>();
-        break;
+        return launch.template operator()<core::GgmlType::kIQ4_XS, 14, 1>();
       case 16:
-        launch.template operator()<core::GgmlType::kIQ4_XS, 16, 1>();
-        break;
+        return launch.template operator()<core::GgmlType::kIQ4_XS, 16, 1>();
       case 32:
-        launch.template operator()<core::GgmlType::kIQ4_XS, 16, 2>();
-        break;
+        return launch.template operator()<core::GgmlType::kIQ4_XS, 16, 2>();
       case 48:
-        launch.template operator()<core::GgmlType::kIQ4_XS, 16, 3>();
-        break;
+        return launch.template operator()<core::GgmlType::kIQ4_XS, 16, 3>();
       case 64:
-        launch.template operator()<core::GgmlType::kIQ4_XS, 16, 4>();
-        break;
+        return launch.template operator()<core::GgmlType::kIQ4_XS, 16, 4>();
     }
   }
-  return true;
+  return false;
 }
 
 }  // namespace superroc::hip

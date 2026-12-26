@@ -14,41 +14,14 @@
 
 #include "src/core/rocm_fp4/superroc_fp4_q8_row.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 namespace {
 
 // ---- Copies of the FP4 device helpers the separate kernels use. Kept
 // identical so the arithmetic is the same instruction for instruction.
 
-__device__ __forceinline__ int2 xp_fp4_codebook16(int q4) {
-  constexpr uint32_t values0 = 0x03020100u;
-  constexpr uint32_t values1 = 0x0a080604u;
-  constexpr uint32_t values2 = 0xfdfeff00u;
-  constexpr uint32_t values3 = 0xf6f8fafcu;
-
-  const uint32_t q_even = (uint32_t)q4;
-  const uint32_t q_odd = (uint32_t)q4 >> 4;
-
-  const uint32_t v_even_low =
-      __builtin_amdgcn_perm(values1, values0, q_even & 0x07070707u);
-  const uint32_t v_odd_low =
-      __builtin_amdgcn_perm(values1, values0, q_odd & 0x07070707u);
-  const uint32_t v_even_high =
-      __builtin_amdgcn_perm(values3, values2, q_even & 0x07070707u);
-  const uint32_t v_odd_high =
-      __builtin_amdgcn_perm(values3, values2, q_odd & 0x07070707u);
-
-  const uint32_t mask_even = 0x03020100u | ((q_even & 0x08080808u) >> 1);
-  const uint32_t mask_odd = 0x03020100u | ((q_odd & 0x08080808u) >> 1);
-
-  return make_int2(__builtin_amdgcn_perm(v_even_high, v_even_low, mask_even),
-                   __builtin_amdgcn_perm(v_odd_high, v_odd_low, mask_odd));
-}
-
-__device__ __forceinline__ int xp_ld32(const uint8_t* p) {
-  return (int)((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-               ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
-}
+#include "fp4_block_bytes.hpp"
 
 struct xp_blk32 {
   int vx[4], vy[4];
@@ -313,6 +286,7 @@ __global__ void __launch_bounds__(32 * (32 / R))
   static_assert(!Rank31 || (Thin && R == 2 && ParallelPack && !WaveMax));
   const int t = s / n_used;
   const int id = ids[s];
+  if (id == SUPERROC_FP4_NO_EXPERT) return;
   const bool ok = (id >= 0 && id < n_expert);
   if (!ok && threadIdx.x == 0) {
     *rc = SUPERROC_FP4_ERR_ARG;
@@ -454,6 +428,7 @@ __global__ void __launch_bounds__(32 * Waves)
   const int t = (int)blockIdx.x, s = t * 7 + (int)blockIdx.y;
   const int tile = (int)blockIdx.z * 32;
   const int id = ids[s];
+  if (id == SUPERROC_FP4_NO_EXPERT) return;
   const bool ok = id >= 0 && id < n_expert;
   if (!ok && threadIdx.x == 0) *rc = SUPERROC_FP4_ERR_ARG;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -511,6 +486,7 @@ __global__ void __launch_bounds__(32 * Waves)
   const int t = (int)blockIdx.x, s = t * Used + (int)blockIdx.y;
   const int tile = (int)blockIdx.z * 32;
   const int id = ids[s];
+  if (id == SUPERROC_FP4_NO_EXPERT) return;
   const bool ok = id >= 0 && id < n_expert;
   if (!ok && threadIdx.x == 0) *rc = SUPERROC_FP4_ERR_ARG;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -625,6 +601,7 @@ __global__ void __launch_bounds__(128)
   const int t = (int)blockIdx.x, s = t * 7 + (int)blockIdx.y;
   const int tile = (int)blockIdx.z * 32;
   const int id = ids[s];
+  if (id == SUPERROC_FP4_NO_EXPERT) return;
   const bool ok = id >= 0 && id < n_expert;
   if (!ok && threadIdx.x == 0) *rc = SUPERROC_FP4_ERR_ARG;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -712,6 +689,7 @@ __global__ void __launch_bounds__(128)
   const int t = (int)blockIdx.x, s = t * 7 + (int)blockIdx.y;
   const int tile = (int)blockIdx.z * 32;
   const int id = ids[s];
+  if (id == SUPERROC_FP4_NO_EXPERT) return;
   const bool ok = id >= 0 && id < n_expert;
   if (!ok && threadIdx.x == 0) *rc = SUPERROC_FP4_ERR_ARG;
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -842,6 +820,7 @@ __global__ void __launch_bounds__(32 * Waves)
   const int tile = (int)blockIdx.z * 32;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int id = ids[s];
+  if (id == SUPERROC_FP4_NO_EXPERT) return;
   const bool ok = id >= 0 && id < n_expert;
   if (!ok && threadIdx.x == 0) *rc = SUPERROC_FP4_ERR_ARG;
   // Consecutive occurrences pair in slot order, even across rank changes.
@@ -934,6 +913,7 @@ __global__ void __launch_bounds__(512)
                       int8_t* hq, float* hd, float limit, int n_expert, int* rc) {
   const int s = (int)blockIdx.x * 7 + (int)blockIdx.y;
   const int id = ids[s];
+  if (id == SUPERROC_FP4_NO_EXPERT) return;
   const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5;
   const int tile = (int)blockIdx.z * 32;
   const bool valid = id >= 0 && id < n_expert;
@@ -1014,6 +994,7 @@ __global__ void __launch_bounds__(512)
   constexpr int k = 2560, ff = 640, used = 7;
   const int s = (int)blockIdx.y;
   const int id = ids[s];
+  if (id == SUPERROC_FP4_NO_EXPERT) return;
   const int lane = (int)threadIdx.x & 31;
   const int w = (int)threadIdx.x >> 5;
   const int jb = (int)blockIdx.x * 32;
@@ -1095,8 +1076,9 @@ __global__ void __launch_bounds__(32)
       for (int sp = 0; sp < pairs; ++sp) {
         const int s = s_tok + (sp << 1) + half;
         const int id = ids[s];
+        const bool none = id == SUPERROC_FP4_NO_EXPERT;
         const bool ok = (id >= 0 && id < n_expert);
-        if (!ok && hl == 0) {
+        if (!ok && !none && hl == 0) {
           *rc = SUPERROC_FP4_ERR_ARG;
         }
         const size_t base0 =
@@ -1106,7 +1088,7 @@ __global__ void __launch_bounds__(32)
                                  : base0;
         float e0[1] = {0.f};
         float e1[1] = {0.f};
-        if (hl < nb) {
+        if (hl < nb && !none) {
           xp_dot2(qtype, down + base0, down + base1, has1,
                   hq + (size_t)s * (size_t)n_ff, hd + (size_t)s * (size_t)nb,
                   stride, hl, e0, e1);
@@ -1175,8 +1157,9 @@ __global__ void __launch_bounds__(32)
       for (int sp = 0; sp < pairs; ++sp) {
         const int s = s_tok + (sp << 1) + half;
         const int id = ids[s];
+        const bool none = id == SUPERROC_FP4_NO_EXPERT;
         const bool ok = (id >= 0 && id < n_expert);
-        if (!ok && hl == 0) {
+        if (!ok && !none && hl == 0) {
           *rc = SUPERROC_FP4_ERR_ARG;
         }
         const size_t base0 =
@@ -1186,7 +1169,7 @@ __global__ void __launch_bounds__(32)
                                  : base0;
         float e0[1] = {0.f};
         float e1[1] = {0.f};
-        if (hl < nb) {
+        if (hl < nb && !none) {
           xp_dot2(qtype, down + base0, down + base1, has1,
                   hq + (size_t)s * (size_t)n_ff, hd + (size_t)s * (size_t)nb,
                   tsz * group, hl, e0, e1);
@@ -1210,8 +1193,9 @@ __global__ void __launch_bounds__(32)
         // One slot left: the walk, one row of blocks per wave.
         const int s = s_tok + (n_used - 1);
         const int id = ids[s];
+        const bool none = id == SUPERROC_FP4_NO_EXPERT;
         const bool ok = (id >= 0 && id < n_expert);
-        if (!ok && lane == 0) {
+        if (!ok && !none && lane == 0) {
           *rc = SUPERROC_FP4_ERR_ARG;
         }
         const size_t base0 =
@@ -1223,7 +1207,8 @@ __global__ void __launch_bounds__(32)
         float e1 = 0.f;
         float o0 = 0.f;
         float o1 = 0.f;
-        xp_wave_walk2(qtype, down + base0, down + base1, has1,
+        if (!none)
+          xp_wave_walk2(qtype, down + base0, down + base1, has1,
                       hq + (size_t)s * (size_t)n_ff,
                       hd + (size_t)s * (size_t)nb, nb, tsz * group, lane, e0,
                       e1, o0, o1);
@@ -1267,8 +1252,9 @@ __global__ void __launch_bounds__(32)
       float a1 = 0.f;
       for (int slot = 0; slot < n_used; ++slot, ++s) {
         const int id = ids[s];
+        const bool none = id == SUPERROC_FP4_NO_EXPERT;
         const bool ok = (id >= 0 && id < n_expert);
-        if (!ok && lane == 0) {
+        if (!ok && !none && lane == 0) {
           *rc = SUPERROC_FP4_ERR_ARG;
         }
         const size_t base0 =
@@ -1280,7 +1266,8 @@ __global__ void __launch_bounds__(32)
         float e1 = 0.f;
         float o0 = 0.f;
         float o1 = 0.f;
-        xp_wave_walk2(qtype, down + base0, down + base1, has1,
+        if (!none)
+          xp_wave_walk2(qtype, down + base0, down + base1, has1,
                       hq + (size_t)s * (size_t)n_ff,
                       hd + (size_t)s * (size_t)nb, nb, tsz * group, lane, e0,
                       e1, o0, o1);
@@ -1323,14 +1310,16 @@ __global__ void __launch_bounds__(32 * TokenWaves)
   for (int i = 0; i < used; ++i) {
     const int s = t * used + i;
     const int id = ids[s];
+    const bool none = id == SUPERROC_FP4_NO_EXPERT;
     const bool ok = id >= 0 && id < n_expert;
-    if (!ok && lane == 0) *rc = SUPERROC_FP4_ERR_ARG;
+    if (!ok && !none && lane == 0) *rc = SUPERROC_FP4_ERR_ARG;
     const size_t b0 =
         ok ? xp_grouped_row(id, k, j, nb * tsz, tsz, group) : 0;
     const size_t b1 =
         ok ? xp_grouped_row(id, k, j + 1, nb * tsz, tsz, group) : 0;
     float e0 = 0.f, e1 = 0.f, o0 = 0.f, o1 = 0.f;
-    xp_wave_walk2(type, down + b0, down + b1, true, hq + s * n_ff,
+    if (!none)
+      xp_wave_walk2(type, down + b0, down + b1, true, hq + s * n_ff,
                   hd + s * nb, nb, tsz * group, lane, e0, e1, o0, o1);
     const float p0 = xp_row_sum(e0, o0, nb);
     const float p1 = xp_row_sum(e1, o1, nb);
@@ -1394,10 +1383,11 @@ __global__ void __launch_bounds__(224) xp_k_moe_quarter45(
   for (int i = wave; i < slots; i += 7) {
     const int s = (i % Rows) * 7 + i / Rows;
     const int id = ids[s];
+    const bool none = id == SUPERROC_FP4_NO_EXPERT;
     const bool ok = id >= 0 && id < n_expert;
-    if (!ok && lane == 0) *rc = SUPERROC_FP4_ERR_ARG;
+    if (!ok && !none && lane == 0) *rc = SUPERROC_FP4_ERR_ARG;
     const size_t b = xp_grouped_row(ok ? id : 0, k, j + col, 340, 17, 2);
-    const float z = xp_quarter45_dot<Lanes>(down + b, hq + s*640, hd + s*20, l);
+    const float z = none ? 0.f : xp_quarter45_dot<Lanes>(down + b, hq + s*640, hd + s*20, l);
     if (!l) parts[col][s] = z;
   }
   __syncthreads();
@@ -1492,11 +1482,13 @@ __global__ void xp_k_moe_slots34(
   for (int i = wave; i < slots; i += waves) {
     const int s = (i % Rows) * used + i / Rows;
     const int id = ids[s];
+    const bool none = id == SUPERROC_FP4_NO_EXPERT;
     const bool ok = id >= 0 && id < n_expert;
-    if (!ok && lane == 0) *rc = SUPERROC_FP4_ERR_ARG;
+    if (!ok && !none && lane == 0) *rc = SUPERROC_FP4_ERR_ARG;
     const size_t base = xp_grouped_row(ok ? id : 0, k, j, nb * tsz, tsz, 2);
     float e0 = 0.f, e1 = 0.f, o0 = 0.f, o1 = 0.f;
-    xp_wave_walk2<Int35>(type, down + base, down + base + tsz, true,
+    if (!none)
+      xp_wave_walk2<Int35>(type, down + base, down + base + tsz, true,
                   hq + s * ff, hd + s * nb, nb, 2 * tsz, lane, e0, e1, o0, o1);
     const float p0 = xp_row_sum(e0, o0, nb);
     const float p1 = xp_row_sum(e1, o1, nb);
@@ -1539,6 +1531,7 @@ __global__ void __launch_bounds__(32 * Waves)
   const int t = (int)blockIdx.x, s = t * 8 + (int)blockIdx.y;
   const int tile = (int)blockIdx.z * 32;
   const int id = ids[s];
+  if (id == SUPERROC_FP4_NO_EXPERT) return;
   const bool ok = id >= 0 && id < n_expert;
   if (!ok && threadIdx.x == 0) *rc = SUPERROC_FP4_ERR_ARG;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -1598,11 +1591,13 @@ xp_down93(const uint8_t* __restrict__ d, const int* __restrict__ ids,
     const int slot = z * 2 + (lane >> 4);
     const int s = t * 8 + slot;
     const int id = ids[s];
+    const bool none = id == SUPERROC_FP4_NO_EXPERT;
     const bool ok = (unsigned)id < 256;
-    if (!ok && !hl) *rc = SUPERROC_FP4_ERR_ARG;
+    if (!ok && !none && !hl) *rc = SUPERROC_FP4_ERR_ARG;
     const size_t b = ok ? xp_grouped_row(id,2048,j,272,17,2) : 0;
     float x = 0.f, u = 0.f;
-    xp_dot2(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, d+b, d+b+(ok ? 17 : 0), true,
+    if (!none)
+      xp_dot2(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, d+b, d+b+(ok ? 17 : 0), true,
             hq+s*512,hd+s*16,34,hl,&x,&u);
     const float f0 = 0.f + xp_row16_sum(x);
     const float f1 = 0.f + xp_row16_sum(u);
@@ -1635,7 +1630,14 @@ xp_down93(const uint8_t* __restrict__ d, const int* __restrict__ ids,
   }
 }
 
+// Row counts this thread launched the narrow kernels for, one bit each.
+thread_local unsigned xp_seen93 = 0;
+
 }  // namespace
+
+// Test only: bit m is set once this thread launched the narrow kernels
+// (SUPERROC_Q4_NARROW93) for m rows.
+extern "C" unsigned superroc_xpert_narrow93_rows(void) { return xp_seen93; }
 
 // Test-only launch of the same two kernels and grids as PACK32 + GU4.
 // Allows alternating a captured native graph and the opt-in graph.
@@ -1643,7 +1645,7 @@ extern "C" int superroc_xpert_control93(
     const uint8_t* g, const uint8_t* u, const uint8_t* d,
     const int8_t* xq, const float* xd, const int* ids, const float* weights,
     int rows, float limit, float* y, int8_t* hq, float* hd, int* rc, hipStream_t stream) {
-  if (rows < 2 || rows > 3) return 1;
+  if (rows < 1 || rows > 3) return 1;
   constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
   xp_k_moe_gu_q<4,true><<<dim3(16,rows*8),256,0,stream>>>(
       type,g,u,1088,xq,xd,ids,hq,hd,limit,8,256,2048,512,rc,2);
@@ -1738,7 +1740,7 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
                         k == 2560 && n_ff == 640 && n_used == 7 && n_tokens <= 3;
   const bool thin_gu = eligible && (thin & 1) && pack && !wave && gu_rows == 2;
   const bool thin_down = eligible && (thin & 2);
-  // SUPERROC_FN_XPERT_SLOTS: 6 or 10 slots at 1-3 rows without the shared
+  // SUPERROC_FN_XPERT_SLOTS: 6, 8 or 10 slots at 1-3 rows without the shared
   // overlay take the slot-parallel kernels the MOE50 route uses (same
   // bytes). 1 = gate/up and down, 2 = gate/up only, 3 = down only.
   static const int xslots = [] {
@@ -1751,7 +1753,7 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
                            qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
                            k == 2560 && n_ff == 640 && group == 2 &&
                            n_tokens >= 1 && n_tokens <= 3 &&
-                           (n_used == 6 || n_used == 10);
+                           (n_used == 6 || n_used == 8 || n_used == 10);
   const bool slots_gu = slots_route && xslots != 3;
   const bool slots_down = slots_route && xslots != 2;
   static const bool pair = [] {
@@ -1819,7 +1821,7 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
     const char* v = std::getenv("SUPERROC_Q4_NARROW93");
     return v && *v >= '1' && *v <= '8' && !v[1] ? *v-'0' : 0;
   }();
-  const int mode93 = request93 && n_tokens >= 2 && n_tokens <= 3 &&
+  const int mode93 = request93 && n_tokens >= 1 && n_tokens <= 3 &&
       qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && k == 2048 && n_ff == 512 &&
       n_expert == 256 && n_used == 8 && group == 2 && gu_rows == 4 &&
       rb_k == 1088 && rb_ff == 272 && pack && !wave && !gu48 ? request93 : 0;
@@ -1828,17 +1830,19 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
   const int down93 = mode93 == 3 || mode93 == 5 || mode93 == 6 ? 4 :
                      mode93 == 4 || mode93 >= 7 ? 1 : 0;
   if (mode93) {
-    static thread_local unsigned seen93 = 0;
-    if (!(seen93 & (1u << n_tokens))) {
+    if (!(xp_seen93 & (1u << n_tokens))) {
       std::fprintf(stderr, "SUPERROC_Q4_NARROW93 rows=%d mode=%d gu=%d down=%d\n",
                    n_tokens, mode93, gu93 ? (gu93 & 1 ? 4 : 8) : 0, down93);
-      seen93 |= 1u << n_tokens;
+      xp_seen93 |= 1u << n_tokens;
     }
   }
   if (slots_gu) {
     const dim3 by_rank((unsigned)n_tokens, (unsigned)n_used, 20);
     if (n_used == 10)
       xp_k_moe_half37<4, 0, 10><<<by_rank, 128, 0, stream>>>(
+          g, u, xq, xd, ids_d, hq, hd, limit, n_expert, rc);
+    else if (n_used == 8)
+      xp_k_moe_half37<4, 0, 8><<<by_rank, 128, 0, stream>>>(
           g, u, xq, xd, ids_d, hq, hd, limit, n_expert, rc);
     else
       xp_k_moe_half37<4, 0, 6><<<by_rank, 128, 0, stream>>>(
@@ -2056,6 +2060,15 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
         case 3: xp_k_moe_slots34<3, false, false, 10><<<grid, threads, 0, stream>>>(
             d, ids_d, weights_d, hq, hd, y, n_expert, rc, xp_shared50{}); break;
       }
+    } else if (n_used == 8) {
+      switch (n_tokens) {
+        case 1: xp_k_moe_slots34<1, false, false, 8><<<grid, threads, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, n_expert, rc, xp_shared50{}); break;
+        case 2: xp_k_moe_slots34<2, false, false, 8><<<grid, threads, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, n_expert, rc, xp_shared50{}); break;
+        case 3: xp_k_moe_slots34<3, false, false, 8><<<grid, threads, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, n_expert, rc, xp_shared50{}); break;
+      }
     } else {
       switch (n_tokens) {
         case 1: xp_k_moe_slots34<1, false, false, 6><<<grid, threads, 0, stream>>>(
@@ -2168,7 +2181,7 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
   if (!gate || !up || !down || !xq || !xd || !ids || !weights || !y ||
       !hq || !hd || !rc || !shared_w || !shared_q || !shared_out ||
       shared_out == y || rows < 1 || rows > 3 || stride < 20 ||
-      (used != 6 && used != 7 && used != 10) ||
+      (used != 6 && used != 7 && used != 8 && used != 10) ||
       experts < 1 || experts > 512 ||
       ((reinterpret_cast<uintptr_t>(shared_w) |
         reinterpret_cast<uintptr_t>(shared_q)) & 1u)) return SUPERROC_FP4_ERR_ARG;
@@ -2178,6 +2191,10 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
   const dim3 by_rank(static_cast<unsigned>(rows), static_cast<unsigned>(used), 20);
   if (used == 10) {
     xp_k_moe_half37<4, 0, 10><<<by_rank,128,0,stream>>>(
+        static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+        xq, xd, ids, hq, hd, 0.0f, experts, rc);
+  } else if (used == 8) {
+    xp_k_moe_half37<4, 0, 8><<<by_rank,128,0,stream>>>(
         static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
         xq, xd, ids, hq, hd, 0.0f, experts, rc);
   } else if (used == 6) {
@@ -2194,6 +2211,9 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
       if (used == 10)
         xp_k_moe_slots34<1, false, true, 10><<<1646, 224, 0, stream>>>(
             d, ids, weights, hq, hd, y, experts, rc, shared);
+      else if (used == 8)
+        xp_k_moe_slots34<1, false, true, 8><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
       else if (used == 6)
         xp_k_moe_slots34<1, false, true, 6><<<1646, 224, 0, stream>>>(
             d, ids, weights, hq, hd, y, experts, rc, shared);
@@ -2205,6 +2225,9 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
       if (used == 10)
         xp_k_moe_slots34<2, false, true, 10><<<1646, 224, 0, stream>>>(
             d, ids, weights, hq, hd, y, experts, rc, shared);
+      else if (used == 8)
+        xp_k_moe_slots34<2, false, true, 8><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
       else if (used == 6)
         xp_k_moe_slots34<2, false, true, 6><<<1646, 224, 0, stream>>>(
             d, ids, weights, hq, hd, y, experts, rc, shared);
@@ -2215,6 +2238,9 @@ extern "C" int superroc_xpert_moe50(const void* gate, const void* up, const void
     case 3:
       if (used == 10)
         xp_k_moe_slots34<3, false, true, 10><<<1646, 224, 0, stream>>>(
+            d, ids, weights, hq, hd, y, experts, rc, shared);
+      else if (used == 8)
+        xp_k_moe_slots34<3, false, true, 8><<<1646, 224, 0, stream>>>(
             d, ids, weights, hq, hd, y, experts, rc, shared);
       else if (used == 6)
         xp_k_moe_slots34<3, false, true, 6><<<1646, 224, 0, stream>>>(

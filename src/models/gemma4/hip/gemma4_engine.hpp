@@ -16,10 +16,12 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "src/core/sampling.hpp"
 #include "src/models/gemma4/config.hpp"
 
 namespace superroc::models::gemma4::gpu {
@@ -97,11 +99,49 @@ struct EngineOptions {
 using EngineTrace = std::function<void(std::int32_t, const char*, const float*,
                                        std::size_t, std::size_t)>;
 
+/// One saved conversation: the CONTRACT header and geometry on the host,
+/// the ring and plane rows on the device. Move-only; the destructor frees
+/// the device rows and logs nothing.
+class StateCopy {
+public:
+  StateCopy() = default;
+  ~StateCopy();
+  StateCopy(const StateCopy&) = delete;
+  StateCopy& operator=(const StateCopy&) = delete;
+  StateCopy(StateCopy&& other) noexcept;
+  StateCopy& operator=(StateCopy&& other) noexcept;
+
+  /// Header and geometry: exactly the bytes in front of the rows today.
+  std::vector<std::uint8_t> head;
+  // Optional immutable full-attention prefix. rows then holds the rings
+  // and only the suffix of each full plane. row_bytes stays logical.
+  struct Prefix;
+  std::shared_ptr<const Prefix> prefix;
+  void* rows{nullptr};
+  std::size_t row_bytes{0};
+  /// Device this copy was allocated on; -1 when it holds no rows.
+  int device{-1};
+
+  [[nodiscard]] std::size_t size() const noexcept {
+    return head.size() + row_bytes;
+  }
+  /// The same bytes in the same order as the vector form: head, then rows.
+  [[nodiscard]] bool CopyTo(std::span<std::uint8_t> out,
+                            std::string* error = nullptr) const;
+  [[nodiscard]] static bool FromBytes(std::span<const std::uint8_t> in,
+                                      std::size_t head_bytes, StateCopy* out,
+                                      std::string* error = nullptr);
+};
+
 class Engine {
 public:
-  /// Rows one Verify commits (the drafted cycle verifies depth + 1 of them,
-  /// so a drafter chain holds at most kVerifyRows - 1 proposals).
-  static constexpr std::uint32_t kVerifyRows = 16;
+  /// Rows one Verify commits.
+  static constexpr std::uint32_t kVerifyRows = 48;
+  /// Of those, the most that run as decode steps do, each row with the bits of
+  /// its own step. A drafted cycle verifies depth + 1 rows, so a drafter chain
+  /// holds at most kStepRows - 1 proposals. A longer check, for copied text,
+  /// runs as a prompt pass does.
+  static constexpr std::uint32_t kStepRows = 16;
 
   ~Engine();
   Engine(const Engine&) = delete;
@@ -110,9 +150,9 @@ public:
   /// Opens the GGUF, binds every tensor (G1 binder), uploads the weights
   /// (Q8_0_ROCMFPX repacked to Q8_0), warms the FP4 GEMV slots for the
   /// largest reduction width (8192), allocates the session state, and (with
-  /// options.warm_up) runs one 64-token prompt pass, then resets: the
-  /// lazy prompt scratch and the prompt-only code objects are paid here
-  /// and the session is returned at position 0.
+  /// options.warm_up) runs one prompt pass of up to 128 tokens, then resets:
+  /// the lazy prompt scratch and the prompt-only code objects are paid here and
+  /// the session is returned at position 0.
   [[nodiscard]] static std::unique_ptr<Engine> Load(
       const std::string& path, const EngineOptions& options,
       std::string* error_msg = nullptr);
@@ -129,14 +169,22 @@ public:
   /// The prompt prefill numerics routes this process runs (the
   /// SUPERROC_G4_F16_PROMPT / SUPERROC_G4_F16_KERNEL / SUPERROC_G4_DOWN_ORDER
   /// switches, read once at first use):
-  /// "prompt=<0|1|2> kernel=<dense|split|split2> down_order=<0x..>". The
+  /// "prompt=<0|1|2|3> kernel=<dense|split|split2> down_order=<0x..>". The
   /// continuation snapshots hold rows those routes wrote, so a cache names
   /// this and refuses to restore into a server running other routes.
   [[nodiscard]] static std::string PromptRouteIdentity();
+  /// Which part of the prompt pass runs on half-precision activations and what
+  /// that takes, for the load log. Known after the first prompt pass, which the
+  /// warm-up of Load does.
+  [[nodiscard]] std::string PromptRouteReport() const;
 
   // State entry points (CONTRACT section 3).
   void Reset() noexcept;
   [[nodiscard]] std::uint32_t Position() const noexcept;
+  /// Asked between the layers of a prompt pass: once it is true, Prefill
+  /// returns false. The rows of that pass are lost and the position is the one
+  /// before it, so the caller resets or restores the engine.
+  void SetCancellationCheck(std::function<bool()> check);
   /// Rolls back r committed positions (r <= 2048).
   [[nodiscard]] bool Rollback(std::uint32_t r) noexcept;
   /// The state at the current token boundary (CONTRACT section 3): header
@@ -149,11 +197,31 @@ public:
   /// P - 1. F16 as stored.
   [[nodiscard]] bool SaveSnapshot(std::vector<std::uint8_t>& out,
                                   std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool SaveSnapshot(StateCopy& out,
+                                  std::string* error_msg = nullptr) const;
+  /// Whether a prompt chunk of the rows [begin, end) leaves behind it what a
+  /// snapshot at position `p` needs: the output row before `p`, and the rows
+  /// of p's window in the rings.
+  [[nodiscard]] bool PromptChunkHolds(std::uint32_t begin, std::uint32_t end,
+                                      std::uint32_t p) const noexcept;
+  /// The state as it was at position `p` inside the last prompt chunk, as
+  /// SaveSnapshot writes it, and the logits after the token before `p`. The
+  /// position stays where it is. Refused where PromptChunkHolds says no and
+  /// once any other pass has run.
+  [[nodiscard]] bool SaveSnapshotBehind(std::uint32_t p,
+                                        std::vector<std::uint8_t>& out,
+                                        std::span<float> logits,
+                                        std::string* error_msg = nullptr);
+  [[nodiscard]] bool SaveSnapshotBehind(std::uint32_t p, StateCopy& out,
+                                        std::span<float> logits,
+                                        std::string* error_msg = nullptr);
   /// Restores a snapshot written by the same model geometry; refuses one
   /// whose position does not fit this session or whose header geometry
   /// (ring rows, window, block count, block pattern, per-layer KV heads
   /// and head dims) differs, including older layout versions.
   [[nodiscard]] bool RestoreSnapshot(const std::vector<std::uint8_t>& in,
+                                     std::string* error_msg = nullptr);
+  [[nodiscard]] bool RestoreSnapshot(const StateCopy& in,
                                      std::string* error_msg = nullptr);
   /// Tests only: fills both planes of every sliding block's ring with the
   /// half pattern 0x7e7e (a NaN) so that a read of a row RestoreSnapshot
@@ -164,8 +232,21 @@ public:
 
   /// One token at Position(); writes the vocabulary's softcapped logits to
   /// `logits` (host) when it is non-null, then commits the position.
+  ///
+  /// With `kept` and a `slack` (SamplerState::PartialLogitSlack) the step goes
+  /// through the two-stage head, if there is one: a complete `kept` replaces
+  /// `logits`, which StepLogits still gives. An incomplete one means that
+  /// `logits` was written as ever.
   [[nodiscard]] bool DecodeStep(std::int32_t token, float* logits,
-                                std::string* error_msg = nullptr);
+                                std::string* error_msg = nullptr,
+                                std::optional<float> slack = std::nullopt,
+                                sampling::PartialLogitRow* kept = nullptr);
+  /// The whole row of the last DecodeStep, computed from its head row.
+  [[nodiscard]] bool StepLogits(float* host,
+                                std::string* error_msg = nullptr) const;
+  /// The engine has a two-stage head (on; SUPERROC_G4_SPLIT_HEAD=0 leaves the
+  /// whole one).
+  [[nodiscard]] bool HasTwoStageHead() const noexcept;
 
   /// Greedy decoding of `count` tokens from `token` at Position(): each step
   /// takes its input token from the device and leaves the argmax there for
@@ -180,16 +261,35 @@ public:
   /// every row's logits are bit-identical to the single step's). argmax[i]
   /// = the greedy token after
   /// row i; logits (host, n x vocab) when non-null. Commits n positions: the
-  /// caller rolls back the rejected rows (Rollback). n <= 16.
-  [[nodiscard]] bool Verify(const std::int32_t* tokens, std::uint32_t n,
-                            std::int32_t* argmax, float* logits,
-                            std::string* error_msg = nullptr);
+  /// caller rolls back the rejected rows (Rollback). n <= kVerifyRows; past
+  /// kStepRows the rows run as a prompt pass does and agree with a decode
+  /// step's within the rounding of its half-precision products.
+  ///
+  /// With a `slack` and no `logits` the pass goes through the two-stage head,
+  /// if there is one: argmax is the same, and `kept`, if any, gets each row's
+  /// tokens near its best one (incomplete rows where that head decided
+  /// nothing).
+  [[nodiscard]] bool Verify(
+      const std::int32_t* tokens, std::uint32_t n, std::int32_t* argmax,
+      float* logits, std::string* error_msg = nullptr,
+      std::optional<float> slack = std::nullopt,
+      std::vector<sampling::PartialLogitRow>* kept = nullptr);
+  /// Copies the logits [vocab] of verify row `row` of the last Verify to the
+  /// host, for a caller that gave it no logits buffer and needs one row after
+  /// all; behind the two-stage head it computes them first. Valid as long as
+  /// VerifyHidden's rows are.
+  [[nodiscard]] bool CopyVerifyLogits(std::uint32_t row, float* host,
+                                      std::string* error_msg = nullptr) const;
   /// Device pointer to the pre-output-norm hidden row (block 29's output) of
   /// verify row `row` of the last Verify, or null; valid until the next
   /// DecodeStep / Generate / Verify / Rollback. Reset, RestoreSnapshot and
   /// a failed Verify clear the rows, so they never describe another
   /// session's tokens.
   [[nodiscard]] const float* VerifyHidden(std::uint32_t row) const noexcept;
+  /// The same for the prompt's last row while the session stands right behind
+  /// the last Prefill: the row its first token is drawn from. Null after any
+  /// step, Verify, Rollback, Reset or RestoreSnapshot.
+  [[nodiscard]] const float* PromptHidden() const noexcept;
 
   /// DFlash2 tap capture: arms the capture of the block-output rows of
   /// `layers` (the residual stream the shared-target drafter reads) in the
@@ -203,10 +303,10 @@ public:
   /// Verify row `row`'s taps ([tap][hidden]) of the last Verify, device
   /// memory; null when capture is off or the row is out of range.
   [[nodiscard]] const float* VerifyTapsRow(std::uint32_t row) const noexcept;
-  /// The last prefill chunk's captured taps ([row][tap][hidden]) copied to
-  /// `out` (PromptTapRows() x TapWidth() floats); false when capture is off
-  /// or the span is short.
-  [[nodiscard]] bool CopyPromptTaps(std::span<float> out,
+  /// Captured taps ([row][tap][hidden]) of the last prefill chunk, from row
+  /// `first_row` on, as many as `out` holds; false when capture is off or the
+  /// chunk has fewer rows.
+  [[nodiscard]] bool CopyPromptTaps(std::size_t first_row, std::span<float> out,
                                     std::string* error_msg = nullptr) const;
   /// Prompt rows captured in the last prefill chunk (0 outside a capture).
   [[nodiscard]] std::uint32_t PromptTapRows() const noexcept;

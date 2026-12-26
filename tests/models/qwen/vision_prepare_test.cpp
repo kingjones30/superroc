@@ -11,6 +11,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/image.hpp"
 #include "src/models/qwen/vision/encoder.hpp"
+#include "tests/testing/arguments.hpp"
 
 namespace {
 bool observe_upload{};
@@ -57,6 +58,8 @@ std::size_t FreeDeviceBytes() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (!superroc::test::ExpandArguments(argc, argv))
+    return 77;
   if (argc != 2) {
     std::cout << "usage: qwen_vision_prepare_test MMPROJ_BF16_GGUF\n";
     return 77;
@@ -65,14 +68,16 @@ int main(int argc, char** argv) {
     std::string error;
     const auto reader = superroc::core::GgufReader::OpenFile(argv[1], &error);
     Require(reader != nullptr, error);
-    // Every tensor except the two F32 patch embeddings, which upload as one
-    // converted BF16 tensor.
+    // Every tensor except the two patch embeddings, which upload as one
+    // converted BF16 tensor. Matrices are BF16 on the device whatever the file
+    // stores (F32, F16, BF16 or Q8_0).
     std::size_t expected = std::size_t{1152} * 3 * 2 * 16 * 16 * 2;
     for (const auto& tensor : reader->GetTensors()) {
       if (tensor.name != "v.patch_embd.weight" &&
           tensor.name != "v.patch_embd.weight.1") {
-        expected += tensor.ElementCount() *
-                    (tensor.type == superroc::core::GgmlType::kF32 ? 4 : 2);
+        const bool matrix = tensor.dimensions.size() == 2 &&
+                            tensor.name != "v.position_embd.weight";
+        expected += tensor.ElementCount() * (matrix ? 2 : 4);
       }
     }
     const auto width = static_cast<std::uint32_t>(

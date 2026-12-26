@@ -152,6 +152,95 @@ void TestBatchedFusedProjectionsEquivalence() {
   HIP_CHECK(hipFree(d_beta_batch));
 }
 
+// Several rows must get the alpha and beta bits that each row gets when it is
+// decoded alone (one launch for all four projections). The general F32 product
+// adds in another order; the data has to show that, or the test says nothing.
+void TestControlRowsMatchOneRow(std::size_t hidden_size) {
+  using superroc::core::GgmlType;
+  constexpr std::size_t kRows = 8;
+  constexpr std::size_t kQkv = 64;
+  constexpr std::size_t kGate = 32;
+  constexpr std::size_t kControls = 32;
+  std::uint32_t seed = 0x2545F491U;
+  const auto random = [&seed](std::size_t count) {
+    std::vector<float> values(count);
+    for (float& value : values) {
+      seed = (seed * 1664525U) + 1013904223U;
+      value = (static_cast<float>(seed >> 8U) / 8388608.0F) - 1.0F;
+    }
+    return values;
+  };
+  const auto upload = [](const std::vector<float>& values) {
+    float* device = nullptr;
+    HIP_CHECK(hipMalloc(&device, values.size() * sizeof(float)));
+    HIP_CHECK(hipMemcpy(device, values.data(), values.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    return device;
+  };
+  float* const x = upload(random(kRows * hidden_size));
+  float* const qkv_w = upload(random(kQkv * hidden_size));
+  float* const gate_w = upload(random(kGate * hidden_size));
+  float* const control_w[2] = {upload(random(kControls * hidden_size)),
+                               upload(random(kControls * hidden_size))};
+  const std::vector<float> zeros(kRows * kQkv, 0.0F);
+  float* const qkv = upload(zeros);
+  float* const gate = upload(zeros);
+  float* alone[2];
+  float* together[2];
+  float* general[2];
+  for (int c = 0; c < 2; ++c) {
+    alone[c] = upload(zeros);
+    together[c] = upload(zeros);
+    general[c] = upload(zeros);
+  }
+  for (std::size_t row = 0; row < kRows; ++row) {
+    superroc::hip::LaunchFusedSSMInputProjections(
+        qkv_w, GgmlType::kF32, gate_w, GgmlType::kF32, control_w[0],
+        GgmlType::kF32, control_w[1], GgmlType::kF32, x + row * hidden_size,
+        qkv + row * kQkv, gate + row * kGate, alone[0] + row * kControls,
+        alone[1] + row * kControls, hidden_size, kQkv, kGate, kControls);
+    for (int c = 0; c < 2; ++c) {
+      superroc::hip::LaunchGEMV(
+          control_w[c], GgmlType::kF32, x + row * hidden_size,
+          general[c] + row * kControls, kControls, hidden_size);
+    }
+  }
+  superroc::hip::LaunchSsmControlRows(control_w[0], control_w[1], x,
+                                      together[0], together[1], kRows,
+                                      hidden_size, kControls);
+  HIP_CHECK(hipDeviceSynchronize());
+  const auto download = [&](const float* device) {
+    std::vector<float> values(kRows * kControls);
+    HIP_CHECK(hipMemcpy(values.data(), device, values.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    return values;
+  };
+  for (int c = 0; c < 2; ++c) {
+    const auto want = download(alone[c]);
+    const auto got = download(together[c]);
+    const auto other = download(general[c]);
+    std::size_t wrong = 0;
+    std::size_t other_order = 0;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      wrong += std::memcmp(&want[i], &got[i], sizeof(float)) != 0 ? 1U : 0U;
+      other_order += want[i] != other[i] ? 1U : 0U;
+    }
+    std::cout << "hidden " << hidden_size << (c == 0 ? " alpha" : " beta")
+              << ": " << wrong << " of " << want.size()
+              << " values differ from the row alone; the general product: "
+              << other_order << "\n";
+    superroc::test::Expect(wrong == 0,
+                           "control rows differ from the row decoded alone");
+    superroc::test::Expect(other_order > 0,
+                           "the data does not show the order of the additions");
+  }
+  for (float* const device :
+       {x, qkv_w, gate_w, control_w[0], control_w[1], qkv, gate, alone[0],
+        alone[1], together[0], together[1], general[0], general[1]}) {
+    HIP_CHECK(hipFree(device));
+  }
+}
+
 #endif  // defined(ENGINE_ENABLE_HIP)
 
 int main() {
@@ -164,6 +253,8 @@ int main() {
   }
 
   TestBatchedFusedProjectionsEquivalence();
+  TestControlRowsMatchOneRow(2048);
+  TestControlRowsMatchOneRow(2052);
   std::cout << "Qwen attention projection ops test passed on gfx1151.\n";
   return 0;
 #else

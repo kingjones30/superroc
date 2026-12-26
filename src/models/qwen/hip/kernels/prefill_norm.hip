@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/models/qwen/hip/kernels/held_row_norm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/quant_ops.hpp"
 #include "src/core/hip_launch_check.hpp"
@@ -110,6 +111,10 @@ void LaunchBatchedRMSNorm(const float* x, const float* weight, float* out,
                           std::size_t dim, float eps, hipStream_t stream) {
   // Verification and draft rows can retain the hidden vector across the
   // reduction. Large prefill batches keep the generic occupancy profile.
+  if (batch_size <= 64 && TryLaunchHeldRMSNorm(x, weight, out, out_bf16,
+                                               batch_size, dim, eps, stream)) {
+    return;
+  }
   if (dim == 5120 && batch_size <= 64) {
     BatchedRMSNormKernel<5120><<<batch_size, 256, 0, stream>>>(
         x, weight, out, static_cast<hip_bfloat16*>(out_bf16), batch_size, dim,

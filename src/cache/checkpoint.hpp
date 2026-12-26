@@ -28,6 +28,8 @@ struct CheckpointId {
   std::uint64_t value{};
   bool operator==(const CheckpointId&) const = default;
 };
+// Name of a complete chunk in the store that holds a copy of it.
+using StoredChunkName = std::array<std::uint8_t, 16>;
 struct PayloadRequest {
   ComponentId component;
   ResourceCategory category;
@@ -159,6 +161,9 @@ public:
   [[nodiscard]] ComponentId Component() const;
   [[nodiscard]] Rows First() const;
   [[nodiscard]] Rows End() const;
+  // Set when the rows had a stored copy before this chunk was captured, as
+  // after a restore from disk. Saving the chunk refers to that copy.
+  [[nodiscard]] const std::optional<StoredChunkName>& StoredName() const;
   [[nodiscard]] const Payload& Storage() const;
   [[nodiscard]] ChunkReferences References() const;
   [[nodiscard]] ChunkReference PinReader() const;
@@ -191,6 +196,11 @@ struct CheckpointRequest {
   std::vector<ComponentPosition> positions;
   CheckpointPurpose purpose;
   std::uint32_t rank;
+  // Asked for every complete chunk this capture creates, by its number within
+  // the component: the name of a stored copy of the same rows of this same
+  // execution, if there is one. Equal tokens are not enough.
+  std::function<std::optional<StoredChunkName>(ComponentId, std::size_t chunk)>
+      stored_name{};
 };
 class Checkpoint {
 public:
@@ -240,11 +250,12 @@ public:
   static ExecutionHistory Cold(ResourceLedger&,
                                std::span<const ComponentDescriptor>, Identity);
   static ExecutionHistory Restored(ResourceLedger&, const Checkpoint&);
-  // A validated durable restore with no resident chunk owners starts a fresh
-  // branch. Future captures copy its rows rather than infer hash sharing.
-  static ExecutionHistory RestoredUnshared(ResourceLedger&,
-                                           std::span<const ComponentDescriptor>,
-                                           Identity);
+  // A validated durable restore with no resident chunk owners. Future captures
+  // copy its rows rather than infer hash sharing, and belong to the lineage of
+  // the stored checkpoint, so they can refer to its chunk files.
+  static ExecutionHistory RestoredDurable(ResourceLedger&,
+                                          std::span<const ComponentDescriptor>,
+                                          Identity, LineageId);
   // Startup discovery calls this before creating histories. IDs of retained
   // durable checkpoints cannot be reused after a process restart.
   static void ObserveDurableId(CheckpointId);

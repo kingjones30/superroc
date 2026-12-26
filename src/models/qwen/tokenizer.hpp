@@ -2,6 +2,7 @@
 #define SUPERROC_TOKENIZATION_QWEN_TOKENIZER_HPP_
 
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -16,6 +17,8 @@
 namespace superroc::core {
 class GgufReader;
 }
+
+#include "src/models/qwen/token_memo.hpp"
 
 namespace superroc::tokenization {
 
@@ -150,6 +153,10 @@ public:
   /// Pieces before BPE. Round-trip alone does not prove the splitter.
   [[nodiscard]] std::vector<std::string> PreTokenizePieces(
       std::string_view text) const;
+  /// Whether text[begin, end) shares a byte with the spelling of a special
+  /// token anywhere in `text`, also one that begins before or ends behind it.
+  [[nodiscard]] bool SpecialOverlaps(std::string_view text, std::size_t begin,
+                                     std::size_t end) const;
   /// Vocabulary entries the tokenizer matches before BPE. Text that spells one
   /// of these is a control token only where the server itself writes it.
   [[nodiscard]] const std::vector<std::pair<std::string, TokenId>>&
@@ -207,6 +214,9 @@ private:
   };
 
   QwenTokenizer() = default;
+  // SUPERROC_TOKEN_MEMO_MB: memory for the tokens of long stretches of text
+  // that come back with every turn. 32 by default, 0 keeps nothing.
+  [[nodiscard]] static std::size_t MemoBytes();
 
   void InitializeByteTokens(bool eager_decoded_tokens = true);
   std::optional<TokenId> TryIgnoreMergesToken(std::string_view piece) const;
@@ -215,7 +225,9 @@ private:
   /// code points and fall back to `<0xXX>` for a symbol the vocabulary lacks.
   std::vector<TokenId> BpeMergeGemma4Piece(std::string_view piece) const;
   std::vector<TokenId> BpeEncodeGemma4(std::string_view text) const;
+  // Through the memo; EncodeStretch does the work.
   std::vector<TokenId> BpeEncodeText(std::string_view text) const;
+  std::vector<TokenId> EncodeStretch(std::string_view text) const;
 
   std::vector<std::string> id_to_token_;
   std::vector<std::string> id_to_decoded_token_;
@@ -224,6 +236,28 @@ private:
   std::unordered_map<std::string, TokenId> special_token_to_id_;
   /// Special tokens in one contiguous list, scanned per Encode call.
   std::vector<std::pair<std::string, TokenId>> special_token_list_;
+  // By first byte, longest first: the lengths of the special tokens and the
+  // bytes they end with. Text that fits none of them needs no look-up.
+  struct SpecialShape {
+    std::size_t length{};
+    std::bitset<256> last;
+  };
+  std::array<std::vector<SpecialShape>, 256> special_shapes_;
+  std::size_t longest_special_{0};
+  // Null in a tokenizer that was moved from.
+  std::unique_ptr<TokenMemo> memo_{std::make_unique<TokenMemo>(MemoBytes())};
+  struct SpecialMatch {
+    std::size_t pos{std::string_view::npos};
+    std::size_t length{};
+    TokenId id{kInvalidTokenId};
+  };
+  // The longest special token that starts at `pos`; length 0 when none does.
+  [[nodiscard]] SpecialMatch SpecialAt(std::string_view text,
+                                       std::size_t pos) const;
+  // The first special token at or after `pos`, the longest where two start
+  // together; pos == npos when there is none.
+  [[nodiscard]] SpecialMatch NextSpecial(std::string_view text,
+                                         std::size_t pos) const;
   std::unordered_map<TokenId, bool> is_special_token_;
 
   std::array<TokenId, 256> byte_tokens_{};

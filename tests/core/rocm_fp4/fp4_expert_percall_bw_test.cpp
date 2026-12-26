@@ -25,6 +25,7 @@
 #include "src/core/model_config.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
+#include "tests/testing/step_set.hpp"
 
 namespace {
 
@@ -228,6 +229,9 @@ int RunFile(const std::string& path) {
 }  // namespace
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   const char* split = std::getenv("SUPERROC_INK_EXPERT_SPLIT");
   if (split == nullptr || split[0] != '1') {
     std::printf("SKIP: expert_percall_bw needs SUPERROC_INK_EXPERT_SPLIT=1\n");

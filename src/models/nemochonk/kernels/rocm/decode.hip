@@ -389,7 +389,8 @@ __global__ void MoeRouterTopKDecodeKernel(const float* __restrict__ sc,
                                           const float* __restrict__ bias,
                                           std::int32_t* __restrict__ ids,
                                           float* __restrict__ weights,
-                                          const float* scores) {
+                                          const float* scores, float floor,
+                                          bool leave_out) {
   sc += blockIdx.x * kMoeRouterIn;
   ids += blockIdx.x * kMoeTopK;
   weights += blockIdx.x * kMoeTopK;
@@ -525,11 +526,15 @@ __global__ void MoeRouterTopKDecodeKernel(const float* __restrict__ sc,
         }
       }
       const float norm = sum > 0.0f ? kMoeWeightsScale / sum : 0.0f;
+      // A slot below floor * sum counts as nothing, as in the generic
+      // router: weight 0, and id -2 when the caller leaves such slots out.
+      const float limit = floor * sum;
       for (std::uint32_t k = 0; k < kMoeTopK; ++k) {
         const std::uint32_t e = static_cast<std::uint32_t>(
             s_ids[k] >= 0 ? s_ids[k] : 0);
-        ids[k] = static_cast<std::int32_t>(e);
-        weights[k] = s_prob[e] * norm;
+        const bool kept = MoeFloorKept(s_prob[e], limit);
+        ids[k] = kept || !leave_out ? static_cast<std::int32_t>(e) : -2;
+        weights[k] = kept ? s_prob[e] * norm : 0.0f;
       }
     }
   }
@@ -648,11 +653,14 @@ __global__ void MoeRouterTopKDecodeKernel(const float* __restrict__ sc,
       }
     }
     const float norm = sum > 0.0f ? kMoeWeightsScale / sum : 0.0f;
+    // As above, over the exact recheck probabilities.
+    const float limit = floor * sum;
     for (std::uint32_t k = 0; k < kMoeTopK; ++k) {
       const std::uint32_t e = static_cast<std::uint32_t>(
           s_ids[k] >= 0 ? s_ids[k] : 0);
-      ids[k] = static_cast<std::int32_t>(e);
-      weights[k] = s_eprob[e] * norm;
+      const bool kept = MoeFloorKept(s_eprob[e], limit);
+      ids[k] = kept || !leave_out ? static_cast<std::int32_t>(e) : -2;
+      weights[k] = kept ? s_eprob[e] * norm : 0.0f;
     }
   }
 }
@@ -740,9 +748,11 @@ bool RouterToFp16(const float* src, __half* dst, std::size_t count,
 bool MoeRouterVerify(const float* sc, const float* gate_inp,
                      const __half* gate_fp16, const float* bias,
                      std::int32_t* ids, float* weights, float* scores,
-                     unsigned rows, hipStream_t stream) {
+                     unsigned rows, hipStream_t stream, float floor,
+                     bool leave_out) {
   if (!sc || !gate_inp || !gate_fp16 || !bias || !ids || !weights ||
       !scores || rows < 2 || rows > 4) return false;
+  floor = MoeClampFloor(floor);
   constexpr unsigned blocks = kMoeExperts / kRouterWarps;
   if (rows == 2)
     MoeRouterScoreRowsKernel<2><<<blocks, kRouterThreads, 0, stream>>>(
@@ -755,17 +765,19 @@ bool MoeRouterVerify(const float* sc, const float* gate_inp,
         sc, gate_fp16, bias, scores);
   if (hipGetLastError() != hipSuccess) return false;
   MoeRouterTopKDecodeKernel<<<rows, kRouterThreads, 0, stream>>>(
-      sc, gate_inp, bias, ids, weights, scores);
+      sc, gate_inp, bias, ids, weights, scores, floor, leave_out);
   return hipGetLastError() == hipSuccess;
 }
 
 bool MoeRouterDecode(const float* sc, const float* gate_inp,
                      const __half* gate_fp16, const float* bias,
-                     std::int32_t* ids, float* weights, hipStream_t stream) {
+                     std::int32_t* ids, float* weights, hipStream_t stream,
+                     float floor, bool leave_out) {
   if (sc == nullptr || gate_inp == nullptr || bias == nullptr ||
       ids == nullptr || weights == nullptr) {
     return false;
   }
+  floor = MoeClampFloor(floor);
   constexpr unsigned kBlocks = kMoeExperts / kRouterWarps;
   if (gate_fp16 != nullptr) {
     MoeRouterScoreDecodeFp16Kernel<<<kBlocks, kRouterThreads, 0, stream>>>(
@@ -778,7 +790,7 @@ bool MoeRouterDecode(const float* sc, const float* gate_inp,
     return false;
   }
   MoeRouterTopKDecodeKernel<<<1, kRouterThreads, 0, stream>>>(
-      sc, gate_inp, bias, ids, weights, nullptr);
+      sc, gate_inp, bias, ids, weights, nullptr, floor, leave_out);
   return hipGetLastError() == hipSuccess;
 }
 

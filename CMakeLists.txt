@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(superroc LANGUAGES C CXX)
 if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-  message(FATAL_ERROR "SuperROC requires Linux x86-64 with an AMD gfx1151 GPU")
+  message(FATAL_ERROR "SuperROC requires Linux x86-64")
 endif()
 if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
@@ -62,12 +62,8 @@ set(SUPERROC_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
 set(SUPERROC_FFPROBE_EXECUTABLE "ffprobe" CACHE STRING
   "FFprobe executable used to validate generated media")
 
-# CPU-only builds exist for host checks; production targets gfx1151 only.
-option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ON)
-set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "HIP architecture")
-if (ENGINE_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
-  message(FATAL_ERROR "SuperROC kernels require CMAKE_HIP_ARCHITECTURES=gfx1151")
-endif()
+option(ENGINE_ENABLE_HIP "Build the AMD HIP backend" ON)
+include(cmake/AmdTarget.cmake)
 # Standard ROCm installations; custom prefixes use CMAKE_PREFIX_PATH.
 if (EXISTS /opt/rocm)
   list(APPEND CMAKE_PREFIX_PATH /opt/rocm)
@@ -131,6 +127,17 @@ if (ENGINE_ENABLE_HIP)
   add_library(superroc_hip_host STATIC src/core/hip/host_allocations.cpp)
   target_link_libraries(superroc_hip_host PUBLIC hip::host)
   target_include_directories(superroc_hip_host PUBLIC ${PROJECT_SOURCE_DIR})
+  add_library(superroc_direct_program STATIC src/core/hip/direct_program.hip)
+  target_link_libraries(superroc_direct_program PUBLIC hip::host PRIVATE ${CMAKE_DL_LIBS})
+  target_include_directories(superroc_direct_program PUBLIC ${PROJECT_SOURCE_DIR})
+  target_compile_definitions(superroc_direct_program PUBLIC ENGINE_ENABLE_HIP=1)
+  # The two-stage output head every family can use: the common stages here,
+  # each family's rows beside its own kernels (split_head_rows.hpp).
+  add_library(superroc_split_head STATIC src/core/hip/split_head.hip
+    src/core/hip/split_head.cpp)
+  target_link_libraries(superroc_split_head PUBLIC hip::host superroc_core)
+  target_include_directories(superroc_split_head PUBLIC ${PROJECT_SOURCE_DIR})
+  target_compile_definitions(superroc_split_head PUBLIC ENGINE_ENABLE_HIP=1)
   add_library(superroc_cache_hip STATIC
     src/core/hip/committed_backing.cpp
     src/core/hip/staging.cpp
@@ -174,13 +181,19 @@ if (ENGINE_ENABLE_HIP)
 endif()
 
 add_library(superroc_core STATIC
+  src/core/speculative/numbered_source.cpp
+  src/core/host_memory.cpp
   src/core/image.cpp
   src/core/crypto/sha256.cpp
   src/core/gguf_reader.cpp
+  src/core/rocm_fp4/fp4_steps.cpp
+  src/core/answer_watch.cpp
   src/core/gguf_identity.cpp
+  src/core/grammar_draft.cpp
   src/core/json_constraint.cpp
   src/core/json_schema_lexeme.cpp
   src/core/json_schema_regex.cpp
+  src/core/reasoning_fields.cpp
   src/core/sampling.cpp
   src/models/minimax_h3/audio_vae.cpp
   src/models/minimax_h3/denoiser.cpp
@@ -228,6 +241,7 @@ add_executable(minicpm5_tokenize
   tests/minicpm5_tokenize.cpp
   src/models/qwen/tokenizer.cpp
   src/core/gguf_reader.cpp
+  src/core/rocm_fp4/fp4_steps.cpp
   src/core/quant/ggml_dequant.cpp)
 target_include_directories(minicpm5_tokenize PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(minicpm5_tokenize PRIVATE ICU::uc ICU::i18n Threads::Threads)
@@ -254,6 +268,7 @@ add_executable(north_tokenize
   tests/north_tokenize.cpp
   src/models/qwen/tokenizer.cpp
   src/core/gguf_reader.cpp
+  src/core/rocm_fp4/fp4_steps.cpp
   src/core/quant/ggml_dequant.cpp)
 target_include_directories(north_tokenize PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(north_tokenize PRIVATE ICU::uc ICU::i18n Threads::Threads)
@@ -288,13 +303,17 @@ if (ENGINE_ENABLE_HIP)
     src/models/minimax_h3/sampling.hip
     src/models/minimax_h3/video_vae.hip
     src/models/minimax_h3/attention.hip
+    src/core/hip/state_memory.cpp
     src/core/hip/weight_upload.cpp
     src/core/speculative/speculative_verifier.cpp
+    src/core/quant/stock_experts.hip
   )
+  target_link_libraries(superroc_core PUBLIC superroc_qwen38_flash_next_xpert)
   target_compile_definitions(superroc_core PUBLIC ENGINE_ENABLE_HIP=1)
   target_include_directories(superroc_core SYSTEM PRIVATE
     ${HIPCUB_INCLUDE_DIR}
     ${ROCPRIM_INCLUDE_DIR})
+  target_link_libraries(superroc_core PUBLIC superroc_split_head)
   target_link_libraries(superroc_core PUBLIC superroc_hip_host hip::host roc::hipblas
     roc::hipblaslt roc::rocblas)
 endif()
@@ -302,19 +321,22 @@ endif()
 add_library(superroc_llm_cli STATIC
   src/cli/bench/bench.cpp
   src/cli/prompt/prompt.cpp)
-target_link_libraries(superroc_llm_cli PUBLIC superroc_core)
+target_link_libraries(superroc_llm_cli PUBLIC superroc_core
+  PRIVATE superroc_diagnostics)
 if(ENGINE_ENABLE_HIP)
   target_link_libraries(superroc_llm_cli PUBLIC superroc_deepseek_v4_flash
     superroc_qwen38_flash_next)
 endif()
 
-add_library(superroc_logging STATIC src/cli/serve/logging.cpp src/cli/serve/trace.cpp)
+add_library(superroc_logging STATIC src/cli/serve/logging.cpp
+  src/cli/serve/thought_log.cpp src/cli/serve/trace.cpp)
 target_include_directories(superroc_logging PUBLIC ${PROJECT_SOURCE_DIR})
 target_compile_features(superroc_logging PUBLIC cxx_std_20)
 
 # Super Roc recipe (--recipe): pure file/env/argv logic shared by main()'s
 # early pre-scan, the serve llm path, GET /props, and the unit test.
-add_library(superroc_recipe STATIC src/cli/serve/recipe.cpp)
+add_library(superroc_recipe STATIC src/cli/serve/recipe.cpp
+                                   src/cli/serve/bundle.cpp)
 target_link_libraries(superroc_recipe PUBLIC superroc_core)
 
 # The imported DeepSeek V4 Flash runtime routes its informational messages
@@ -338,6 +360,11 @@ add_library(superroc_http STATIC
   src/cli/serve/tts_websocket.cpp
   src/cli/serve/openai_chat.cpp
   src/cli/serve/subagent_api.cpp
+  src/cli/serve/chat_duplicates.cpp
+  src/cli/serve/local_api.cpp
+  src/cli/serve/text_tools_api.cpp
+  src/cli/serve/orchestration.cpp
+  src/cli/serve/team.cpp
   src/cli/serve/lfm2_tool_parse.cpp  # LFM2
   # The DeepSeek tool-call scanner lives with its model; its renderer stays in
   # the engine library, so no translation unit is linked twice.
@@ -482,6 +509,16 @@ add_executable(kv_swap tools/superroc-quant/kv_swap.cpp)
 target_include_directories(kv_swap PRIVATE tools/superroc-quant)
 target_compile_features(kv_swap PRIVATE cxx_std_17)
 
+# Quality lab CPU tools (EXCLUDE_FROM_ALL; built explicitly for the lab).
+add_executable(qlab_cpu EXCLUDE_FROM_ALL tools/quality/qlab_cpu.cpp)
+target_include_directories(qlab_cpu PRIVATE ${CMAKE_SOURCE_DIR} tools/superroc-quant)
+target_link_libraries(qlab_cpu PRIVATE superroc_core)
+target_compile_features(qlab_cpu PRIVATE cxx_std_20)
+add_executable(qscan EXCLUDE_FROM_ALL tools/quality/qscan.cpp)
+target_include_directories(qscan PRIVATE ${CMAKE_SOURCE_DIR} tools/superroc-quant)
+target_link_libraries(qscan PRIVATE superroc_core)
+target_compile_features(qscan PRIVATE cxx_std_20)
+
 if (BUILD_TESTING OR SUPERROC_BUILD_TOOLS)
   add_library(superroc_kernel_bench_support STATIC
     src/cli/bench/kernel_bench.cpp)
@@ -552,9 +589,11 @@ if (BUILD_TESTING)
   add_subdirectory(tests/models/llama)
   add_subdirectory(tests/models/ling3)
   add_subdirectory(tests/models/north)
+  add_subdirectory(tests/models/raon1)
   superroc_qwen3_asr_register_tests()
   superroc_qwen_image_21_register_tests()
   superroc_gemma4_register_tests()
+  superroc_raon1_register_tests()
 
   add_test(NAME superroc_version COMMAND superroc --version)
   set_tests_properties(superroc_version PROPERTIES
@@ -607,8 +646,15 @@ if (BUILD_TESTING)
 
   add_executable(recipe_test tests/cli/recipe_test.cpp)
   target_link_libraries(recipe_test PRIVATE superroc_recipe)
-  add_test(NAME recipe_test COMMAND recipe_test)
+  # The argument: the model pages whose recipe files the test loads.
+  add_test(NAME recipe_test
+    COMMAND recipe_test ${CMAKE_CURRENT_SOURCE_DIR}/docs/models)
   set_tests_properties(recipe_test PROPERTIES LABELS "cpu;cli")
+
+  add_executable(bundle_test tests/cli/bundle_test.cpp)
+  target_link_libraries(bundle_test PRIVATE superroc_recipe)
+  add_test(NAME bundle_test COMMAND bundle_test)
+  set_tests_properties(bundle_test PROPERTIES LABELS "cpu;cli")
 
   add_executable(cache_disk_auto_test
     tests/cli/cache_disk_auto_test.cpp
@@ -639,12 +685,22 @@ if (BUILD_TESTING)
             --check --root ${PROJECT_SOURCE_DIR})
   set_tests_properties(recipe_env_keys_check PROPERTIES LABELS "cpu;cli")
 
+  add_executable(host_memory_test tests/core/host_memory_test.cpp)
+  target_link_libraries(host_memory_test PRIVATE superroc_core)
+  add_test(NAME host_memory_test COMMAND host_memory_test)
+  set_tests_properties(host_memory_test PROPERTIES LABELS "cpu;core")
+
   add_executable(json_constraint_test tests/core/json_constraint_test.cpp)
   target_link_libraries(json_constraint_test PRIVATE superroc_core)
   target_compile_definitions(json_constraint_test PRIVATE
     SUPERROC_LLAMA_TOOL_GRAMMAR_GOLDENS="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/llama_cpp_tool_grammar.json")
   add_test(NAME json_constraint_test COMMAND json_constraint_test)
   set_tests_properties(json_constraint_test PROPERTIES LABELS "cpu;json;sampling")
+
+  add_executable(grammar_draft_test tests/core/grammar_draft_test.cpp)
+  target_link_libraries(grammar_draft_test PRIVATE superroc_core)
+  add_test(NAME grammar_draft_test COMMAND grammar_draft_test)
+  set_tests_properties(grammar_draft_test PROPERTIES LABELS "cpu;json;sampling")
 
   add_executable(content_spans_test tests/core/content_spans_test.cpp)
   target_link_libraries(content_spans_test PRIVATE superroc_core)
@@ -659,6 +715,10 @@ if (BUILD_TESTING)
   target_include_directories(spec_controller_test PRIVATE ${CMAKE_SOURCE_DIR})
   add_test(NAME spec_controller_test COMMAND spec_controller_test)
   set_tests_properties(spec_controller_test PROPERTIES LABELS "cpu;core")
+  add_executable(launch_schedule_test tests/core/launch_schedule_test.cpp)
+  target_include_directories(launch_schedule_test PRIVATE ${CMAKE_SOURCE_DIR})
+  add_test(NAME launch_schedule_test COMMAND launch_schedule_test)
+  set_tests_properties(launch_schedule_test PROPERTIES LABELS "cpu;core")
   add_executable(env_test tests/core/env_test.cpp)
   target_include_directories(env_test PRIVATE ${CMAKE_SOURCE_DIR})
   add_test(NAME env_test COMMAND env_test)
@@ -671,6 +731,22 @@ if (BUILD_TESTING)
     COMMAND gpu_runtime_environment_test)
   set_tests_properties(gpu_runtime_environment_test PROPERTIES
     LABELS "cpu;core")
+  if(ENGINE_ENABLE_HIP)
+    add_executable(gpu_runtime_copies_test
+      tests/core/gpu_runtime_copies_test.cpp)
+    target_include_directories(gpu_runtime_copies_test PRIVATE
+      ${CMAKE_SOURCE_DIR})
+    target_link_libraries(gpu_runtime_copies_test PRIVATE hip::host)
+    add_test(NAME gpu_runtime_copies_test COMMAND gpu_runtime_copies_test)
+    set_tests_properties(gpu_runtime_copies_test PROPERTIES
+      LABELS "gpu;core" SKIP_RETURN_CODE 77 TIMEOUT 120)
+    add_test(NAME gpu_runtime_defaults_check
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/tools/gpu_runtime_defaults_check.py
+        ${CMAKE_BINARY_DIR})
+    set_tests_properties(gpu_runtime_defaults_check PROPERTIES
+      LABELS "cpu;core" TIMEOUT 120)
+  endif()
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE superroc_core)
   add_test(NAME model_family_test COMMAND model_family_test)
@@ -688,6 +764,10 @@ if (BUILD_TESTING)
   add_test(NAME heap_placement_test COMMAND heap_placement_test)
   set_tests_properties(heap_placement_test PROPERTIES LABELS "cpu;hip;core")
 
+  add_executable(answer_watch_test tests/core/answer_watch_test.cpp)
+  target_link_libraries(answer_watch_test PRIVATE superroc_core)
+  add_test(NAME answer_watch_test COMMAND answer_watch_test)
+  set_tests_properties(answer_watch_test PROPERTIES LABELS "cpu;sampling")
   add_executable(sampling_test tests/core/sampling_test.cpp)
   target_link_libraries(sampling_test PRIVATE superroc_core)
   add_test(NAME sampling_test COMMAND sampling_test)
@@ -699,6 +779,24 @@ if (BUILD_TESTING)
   add_test(NAME sampling_padded_tail_test COMMAND sampling_padded_tail_test)
   set_tests_properties(sampling_padded_tail_test PROPERTIES
     LABELS "cpu;sampling")
+
+  add_executable(parallel_ranges_test tests/testing/parallel_ranges_test.cpp)
+  target_include_directories(parallel_ranges_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_features(parallel_ranges_test PRIVATE cxx_std_20)
+  target_link_libraries(parallel_ranges_test PRIVATE Threads::Threads)
+  add_test(NAME parallel_ranges_test COMMAND parallel_ranges_test)
+  set_tests_properties(parallel_ranges_test PROPERTIES LABELS "cpu;tools")
+  add_executable(arguments_test tests/testing/arguments_test.cpp)
+  target_include_directories(arguments_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_features(arguments_test PRIVATE cxx_std_20)
+  add_test(NAME arguments_test COMMAND arguments_test)
+  set_tests_properties(arguments_test PROPERTIES LABELS "cpu;tools")
+
+  add_executable(prompt_pass_test tests/testing/prompt_pass_test.cpp)
+  target_include_directories(prompt_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_features(prompt_pass_test PRIVATE cxx_std_20)
+  add_test(NAME prompt_pass_test COMMAND prompt_pass_test)
+  set_tests_properties(prompt_pass_test PROPERTIES LABELS "cpu;tools")
 
   # The speculative target interface is HIP-only.
   if(ENGINE_ENABLE_HIP)
@@ -715,6 +813,8 @@ if (BUILD_TESTING)
     tests/cli/openai_chat_test.cpp
     src/cli/serve/logging.cpp
     src/cli/serve/openai_chat.cpp
+    src/cli/serve/team.cpp
+    src/cli/serve/orchestration.cpp
     src/cli/serve/lfm2_tool_parse.cpp  # LFM2
     src/models/deepseek_v4_flash/chat_template.cpp
     src/models/deepseek_v4_flash/tool_calls.cpp
@@ -729,6 +829,8 @@ if (BUILD_TESTING)
     tests/cli/openai_chat_cut_test.cpp
     src/cli/serve/logging.cpp
     src/cli/serve/openai_chat.cpp
+    src/cli/serve/team.cpp
+    src/cli/serve/orchestration.cpp
     src/cli/serve/lfm2_tool_parse.cpp
     src/models/deepseek_v4_flash/chat_template.cpp
     src/models/deepseek_v4_flash/tool_calls.cpp
@@ -739,11 +841,35 @@ if (BUILD_TESTING)
   set_tests_properties(openai_chat_cut_test PROPERTIES
     LABELS "cpu;server;api;openai;streaming;tools")
 
+  add_executable(reply_spans_test tests/cli/reply_spans_test.cpp)
+  target_link_libraries(reply_spans_test PRIVATE superroc_core)
+  add_test(NAME reply_spans_test COMMAND reply_spans_test)
+  set_tests_properties(reply_spans_test PROPERTIES LABELS "cpu;server;api")
+
+  add_executable(reply_split_test
+    tests/cli/reply_split_test.cpp
+    src/cli/serve/logging.cpp
+    src/cli/serve/openai_chat.cpp
+    src/cli/serve/team.cpp
+    src/cli/serve/orchestration.cpp
+    src/cli/serve/lfm2_tool_parse.cpp
+    src/models/deepseek_v4_flash/chat_template.cpp
+    src/models/deepseek_v4_flash/tool_calls.cpp
+    src/models/gemma4/reasoning.cpp
+  )
+  target_link_libraries(reply_split_test PRIVATE superroc_core)
+  add_test(NAME reply_split_test COMMAND reply_split_test)
+  set_tests_properties(reply_split_test PROPERTIES
+    LABELS "cpu;server;api;openai;streaming;tools")
+
   add_executable(subagent_api_test
     tests/cli/subagent_api_test.cpp
     src/cli/serve/logging.cpp
     src/cli/serve/subagent_api.cpp
+    src/cli/serve/chat_duplicates.cpp
+    src/cli/serve/orchestration.cpp
     src/cli/serve/openai_chat.cpp
+    src/cli/serve/team.cpp
     src/cli/serve/lfm2_tool_parse.cpp
     src/models/deepseek_v4_flash/chat_template.cpp
     src/models/deepseek_v4_flash/tool_calls.cpp
@@ -753,6 +879,77 @@ if (BUILD_TESTING)
   add_test(NAME subagent_api_test COMMAND subagent_api_test)
   set_tests_properties(subagent_api_test PROPERTIES
     LABELS "cpu;server;api;subagents")
+  add_executable(chat_duplicates_test
+    tests/cli/chat_duplicates_test.cpp
+    src/cli/serve/logging.cpp
+    src/cli/serve/subagent_api.cpp
+    src/cli/serve/chat_duplicates.cpp
+    src/cli/serve/orchestration.cpp
+    src/cli/serve/openai_chat.cpp
+    src/cli/serve/team.cpp
+    src/cli/serve/lfm2_tool_parse.cpp
+    src/models/deepseek_v4_flash/chat_template.cpp
+    src/models/deepseek_v4_flash/tool_calls.cpp
+    src/models/gemma4/reasoning.cpp
+  )
+  target_link_libraries(chat_duplicates_test PRIVATE superroc_core)
+  add_test(NAME chat_duplicates_test COMMAND chat_duplicates_test)
+  set_tests_properties(chat_duplicates_test PROPERTIES
+    LABELS "cpu;server;api;subagents")
+  add_executable(local_api_test
+    tests/cli/local_api_test.cpp
+    src/cli/serve/logging.cpp
+    src/cli/serve/local_api.cpp
+    src/cli/serve/openai_chat.cpp
+    src/cli/serve/orchestration.cpp
+    src/cli/serve/team.cpp
+    src/cli/serve/lfm2_tool_parse.cpp
+    src/models/deepseek_v4_flash/chat_template.cpp
+    src/models/deepseek_v4_flash/tool_calls.cpp
+    src/models/gemma4/reasoning.cpp
+  )
+  target_link_libraries(local_api_test PRIVATE superroc_core)
+  add_test(NAME local_api_test COMMAND local_api_test)
+  set_tests_properties(local_api_test PROPERTIES
+    LABELS "cpu;server;api")
+  add_executable(text_tools_api_test
+    tests/cli/text_tools_api_test.cpp
+    src/cli/serve/logging.cpp
+    src/cli/serve/text_tools_api.cpp
+    src/cli/serve/openai_chat.cpp
+    src/cli/serve/orchestration.cpp
+    src/cli/serve/team.cpp
+    src/cli/serve/lfm2_tool_parse.cpp
+    src/models/deepseek_v4_flash/chat_template.cpp
+    src/models/deepseek_v4_flash/tool_calls.cpp
+    src/models/gemma4/reasoning.cpp
+  )
+  target_link_libraries(text_tools_api_test PRIVATE superroc_core)
+  add_test(NAME text_tools_api_test COMMAND text_tools_api_test)
+  set_tests_properties(text_tools_api_test PROPERTIES
+    LABELS "cpu;server;api")
+  add_executable(orchestration_test
+    tests/cli/orchestration_test.cpp
+    src/cli/serve/logging.cpp
+    src/cli/serve/subagent_api.cpp
+    src/cli/serve/chat_duplicates.cpp
+    src/cli/serve/orchestration.cpp
+    src/cli/serve/openai_chat.cpp
+    src/cli/serve/team.cpp
+    src/cli/serve/lfm2_tool_parse.cpp
+    src/models/deepseek_v4_flash/chat_template.cpp
+    src/models/deepseek_v4_flash/tool_calls.cpp
+    src/models/gemma4/reasoning.cpp
+  )
+  target_link_libraries(orchestration_test PRIVATE superroc_core)
+  add_test(NAME orchestration_test COMMAND orchestration_test)
+  set_tests_properties(orchestration_test PROPERTIES
+    LABELS "cpu;server;api;orchestrations")
+  add_executable(team_test tests/cli/team_test.cpp)
+  target_link_libraries(team_test PRIVATE superroc_http)
+  add_test(NAME team_test COMMAND team_test)
+  set_tests_properties(team_test PROPERTIES
+    LABELS "cpu;server;api;team" TIMEOUT 120)
   # Gemma 4: the template's tool_call blocks become OpenAI tool_calls.
   # Recorded and handwritten gemma4 replies, buffered and split across
   # streaming pieces, against the OpenAI reply JSON.
@@ -760,6 +957,8 @@ if (BUILD_TESTING)
     tests/cli/gemma4_tool_parse_test.cpp
     src/cli/serve/logging.cpp
     src/cli/serve/openai_chat.cpp
+    src/cli/serve/team.cpp
+    src/cli/serve/orchestration.cpp
     src/cli/serve/lfm2_tool_parse.cpp
     src/models/gemma4/reasoning.cpp
     src/models/deepseek_v4_flash/chat_template.cpp
@@ -779,10 +978,49 @@ if (BUILD_TESTING)
   set_tests_properties(gemma4_draft_auto_test PROPERTIES
     LABELS "cpu;server;gemma4")
 
+  # What the Gemma 4 block drafter holds after the prompt steps of a chat:
+  # restored, edited, live and cancelled turns.
+  add_executable(gemma4_draft_context_test
+    tests/cli/gemma4_draft_context_test.cpp)
+  target_link_libraries(gemma4_draft_context_test PRIVATE superroc_core)
+  add_test(NAME gemma4_draft_context_test COMMAND gemma4_draft_context_test)
+  set_tests_properties(gemma4_draft_context_test PROPERTIES
+    LABELS "cpu;server;gemma4")
+
+  # The constraint vocabulary the Gemma 4 runner serves response_format
+  # through: piece spellings (word mark, byte token), the control tokens that
+  # hold no text, the thought channel a reply may still open and close, and a
+  # schema walked through the mask. Reads a GGUF written into memory, so it
+  # needs no model file and no device.
+  add_executable(gemma4_text_runner_test
+    tests/cli/gemma4_text_runner_test.cpp)
+  target_link_libraries(gemma4_text_runner_test PRIVATE superroc_gemma4)
+  add_test(NAME gemma4_text_runner_test COMMAND gemma4_text_runner_test)
+  set_tests_properties(gemma4_text_runner_test PROPERTIES
+    LABELS "cpu;server;runner;gemma4")
+
+  # What a Gemma 4 reply copies out of its conversation: fresh, restored,
+  # cancelled and sampled turns.
+  add_executable(copy_drafts_test tests/cli/copy_drafts_test.cpp)
+  target_link_libraries(copy_drafts_test PRIVATE superroc_core)
+  add_test(NAME copy_drafts_test COMMAND copy_drafts_test)
+  set_tests_properties(copy_drafts_test PROPERTIES
+    LABELS "cpu;server;gemma4")
+
+  add_executable(generated_history_test tests/cli/generated_history_test.cpp)
+  target_link_libraries(generated_history_test PRIVATE superroc_core)
+  add_test(NAME generated_history_test COMMAND generated_history_test)
+  set_tests_properties(generated_history_test PROPERTIES LABELS "cpu;server;api")
+
   add_executable(quote_tracker_test tests/cli/quote_tracker_test.cpp)
   target_link_libraries(quote_tracker_test PRIVATE superroc_core)
   add_test(NAME quote_tracker_test COMMAND quote_tracker_test)
   set_tests_properties(quote_tracker_test PROPERTIES LABELS "cpu;server;api")
+
+  add_executable(thought_log_test tests/cli/thought_log_test.cpp)
+  target_link_libraries(thought_log_test PRIVATE superroc_logging superroc_core)
+  add_test(NAME thought_log_test COMMAND thought_log_test)
+  set_tests_properties(thought_log_test PROPERTIES LABELS "cpu;server;trace")
 
   add_executable(trace_test tests/cli/trace_test.cpp)
   target_link_libraries(trace_test PRIVATE superroc_logging)
@@ -796,6 +1034,12 @@ if (BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/loom_fake_worker.py)
   set_tests_properties(loom_runtime_test PROPERTIES LABELS "cpu;server;loom" TIMEOUT 30)
 
+  # Every spelling of a thinking wish, on every endpoint and as a flag.
+  add_executable(reasoning_wire_test tests/cli/reasoning_wire_test.cpp)
+  target_link_libraries(reasoning_wire_test PRIVATE superroc_http)
+  add_test(NAME reasoning_wire_test COMMAND reasoning_wire_test)
+  set_tests_properties(reasoning_wire_test PROPERTIES
+    LABELS "cpu;server;api;reasoning" TIMEOUT 60)
   add_executable(http_server_test tests/cli/http_server_test.cpp)
   target_link_libraries(http_server_test PRIVATE superroc_http)
   add_test(NAME http_server_test COMMAND http_server_test)
@@ -805,6 +1049,14 @@ if (BUILD_TESTING)
   add_test(NAME http_server_test_canonical COMMAND http_server_test)
   set_tests_properties(http_server_test_canonical PROPERTIES LABELS "cpu;server;http" TIMEOUT 30
                        ENVIRONMENT "SUPERROC_CANONICAL_CACHE=1")
+  # Every file of examples/orchestrator, run as a user would run it.
+  add_executable(orchestrator_examples_test tests/cli/orchestrator_examples_test.cpp)
+  target_link_libraries(orchestrator_examples_test PRIVATE superroc_http)
+  add_test(NAME orchestrator_examples_test
+    COMMAND orchestrator_examples_test ${CMAKE_CURRENT_SOURCE_DIR}/examples/orchestrator
+      ${Python3_EXECUTABLE})
+  set_tests_properties(orchestrator_examples_test PROPERTIES
+    LABELS "cpu;server;api;subagents" TIMEOUT 60)
   # LFM2: pythonic tool-call parser unit test.
   add_executable(lfm2_tool_parse_test tests/cli/lfm2_tool_parse_test.cpp src/cli/serve/lfm2_tool_parse.cpp)
   target_link_libraries(lfm2_tool_parse_test PRIVATE superroc_core)
@@ -833,15 +1085,75 @@ if (BUILD_TESTING)
   set_tests_properties(onboard_like_test PROPERTIES
     LABELS "cpu;cli" TIMEOUT 300)
 
+  add_test(NAME compare_builds_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/compare_builds_test.py)
+  set_tests_properties(compare_builds_test PROPERTIES
+    LABELS "cpu;tools" TIMEOUT 60)
+
+  add_test(NAME build_model_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/build_model_test.py)
+  set_tests_properties(build_model_test PROPERTIES
+    LABELS "cpu;cli" TIMEOUT 300)
+
   add_test(NAME check_docs_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_docs_test.py)
   set_tests_properties(check_docs_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
 
+  add_test(NAME check_dependencies_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_dependencies_test.py)
+  set_tests_properties(check_dependencies_test PROPERTIES
+    LABELS "cpu;tools" TIMEOUT 30)
+
   add_test(NAME check_pr_title_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_pr_title_test.py)
   set_tests_properties(check_pr_title_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
+
+  add_test(NAME quality_alloc_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/quality_alloc_test.py)
+  set_tests_properties(quality_alloc_test PROPERTIES LABELS "cpu;tools;quality" TIMEOUT 60)
+  add_test(NAME factory_sources_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/factory_sources_test.py)
+  set_tests_properties(factory_sources_test PROPERTIES LABELS "cpu;tools;factory" TIMEOUT 60)
+  add_test(NAME factory_handoff_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/factory_handoff_test.py)
+  set_tests_properties(factory_handoff_test PROPERTIES LABELS "cpu;tools;factory" TIMEOUT 60)
+  add_test(NAME factory_split_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/factory_split_test.py)
+  set_tests_properties(factory_split_test PROPERTIES LABELS "cpu;tools;factory" TIMEOUT 60)
+  add_test(NAME factory_verify_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/factory_verify_test.py)
+  set_tests_properties(factory_verify_test PROPERTIES LABELS "cpu;tools;factory" TIMEOUT 60)
+  add_test(NAME factory_fetch_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/factory_fetch_test.py)
+  set_tests_properties(factory_fetch_test PROPERTIES LABELS "cpu;tools;factory" TIMEOUT 60)
+  add_test(NAME factory_smoke_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/factory_smoke_test.py)
+  set_tests_properties(factory_smoke_test PROPERTIES LABELS "cpu;tools;factory" TIMEOUT 60)
+  add_test(NAME factory_tune_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/factory_tune_test.py)
+  # It compares speeds, so nothing else may run beside it.
+  set_tests_properties(factory_tune_test PROPERTIES LABELS "cpu;tools;factory" TIMEOUT 180 RUN_SERIAL TRUE)
+  add_test(NAME factory_vision_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/factory_vision_test.py)
+  set_tests_properties(factory_vision_test PROPERTIES LABELS "cpu;tools;factory" TIMEOUT 60)
+  add_test(NAME factory_ready_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/factory_ready_test.py)
+  set_tests_properties(factory_ready_test PROPERTIES LABELS "cpu;tools;factory" TIMEOUT 180)
 
   if(ENGINE_ENABLE_HIP)
     # A compiler update can make a kernel spill with no source change. Clang 23
@@ -862,6 +1174,19 @@ if (BUILD_TESTING)
   add_subdirectory(tests/models/deepseek_v4_flash)
   add_subdirectory(tests/models/qwen38_flash_next)
   add_subdirectory(tests/models/nemochonk)
+
+  # One contract for every chat family's system and developer messages. The
+  # renderers are plain sources, so no engine library is needed for them.
+  add_executable(chat_contract_test
+    tests/models/chat_contract_test.cpp
+    src/cli/serve/nanbeige_chat.cpp
+    src/models/ling3/chat_template.cpp
+    src/models/raon1/chat_template.cpp)
+  target_link_libraries(chat_contract_test PRIVATE
+    superroc_core superroc_gemma4 superroc_nemochonk)
+  add_test(NAME chat_contract_test COMMAND chat_contract_test)
+  set_tests_properties(chat_contract_test PROPERTIES
+    LABELS "cpu;tokenization;chat_template")
 
   if(ENGINE_ENABLE_HIP)
     add_executable(chat_template_hf_token_golden_test
@@ -967,6 +1292,13 @@ if (BUILD_TESTING)
     COMMAND text_generation_scheduler_test)
   set_tests_properties(text_generation_scheduler_test PROPERTIES
     LABELS "cpu;server;scheduler;queue;state;lifecycle;cancellation")
+  # The switches of a server with several sessions: shared turns are cut short
+  # while other requests are admitted.
+  add_test(NAME text_generation_scheduler_capped_turns_test
+    COMMAND text_generation_scheduler_test)
+  set_tests_properties(text_generation_scheduler_capped_turns_test PROPERTIES
+    LABELS "cpu;server;scheduler"
+    ENVIRONMENT "SUPERROC_SHARED_PREFILL=2;SUPERROC_BATCH_START_PAIR=1;SUPERROC_STREAM_RAMP=1;SUPERROC_STREAM_ADMISSION_CAP=2")
 
   add_executable(prompt_cli_test
     tests/cli/prompt_test.cpp
@@ -1134,7 +1466,8 @@ if (BUILD_TESTING)
   target_link_libraries(gguf_rocmfpx_repack_test PRIVATE superroc_core)
 
   add_test(NAME gguf_rocmfpx_repack_test COMMAND gguf_rocmfpx_repack_test)
-  set_tests_properties(gguf_rocmfpx_repack_test
+  add_test(NAME gguf_step_set3_test COMMAND gguf_rocmfpx_repack_test steps3)
+  set_tests_properties(gguf_rocmfpx_repack_test gguf_step_set3_test
     PROPERTIES LABELS "cpu;core;gguf")
 
   add_executable(gguf_qwen_moe_expert_repack_test
@@ -1187,7 +1520,7 @@ if (BUILD_TESTING)
   target_link_libraries(qwen3_tts_tokenizer_test PRIVATE superroc_qwen3_tts)
   add_test(NAME qwen3_tts_tokenizer_test COMMAND qwen3_tts_tokenizer_test)
   set_tests_properties(qwen3_tts_tokenizer_test PROPERTIES
-    SKIP_RETURN_CODE 77)
+    LABELS "cpu;models;qwen3-tts" SKIP_RETURN_CODE 77)
   set_tests_properties(qwen3_tts_config_test PROPERTIES
     LABELS "cpu;models;qwen3-tts;config;quality")
 
@@ -1256,6 +1589,9 @@ if (BUILD_TESTING)
   add_executable(rocmfp4_oracle_test tests/core/rocmfp4_oracle_test.cpp)
   target_link_libraries(rocmfp4_oracle_test PRIVATE superroc_core)
 
+  add_executable(fp4_steps_test tests/core/fp4_steps_test.cpp)
+  target_link_libraries(fp4_steps_test PRIVATE superroc_core)
+
   add_executable(glimmer_g1_test tests/models/glimmer/glimmer_g1_test.cpp)  # GLIMMER
   target_link_libraries(glimmer_g1_test PRIVATE superroc_core)
   add_test(NAME glimmer_g1_test COMMAND glimmer_g1_test)
@@ -1268,6 +1604,10 @@ if (BUILD_TESTING)
   set_tests_properties(lfm2_config_test PROPERTIES  # LFM2
     LABELS "cpu;models;lfm2;external-model"  # LFM2
     SKIP_RETURN_CODE 77)  # LFM2
+  add_executable(lfm2_stock_bind_test tests/models/lfm2/lfm2_stock_bind_test.cpp)
+  target_link_libraries(lfm2_stock_bind_test PRIVATE superroc_core)
+  add_test(NAME lfm2_stock_bind_test COMMAND lfm2_stock_bind_test)
+  set_tests_properties(lfm2_stock_bind_test PROPERTIES LABELS "cpu;models;lfm2")
   if (ENGINE_ENABLE_HIP)
     add_executable(lfm2_verify_test tests/models/lfm2/lfm2_verify_test.cpp)  # LFM2
     target_link_libraries(lfm2_verify_test PRIVATE superroc_core)  # LFM2
@@ -1290,6 +1630,8 @@ if (BUILD_TESTING)
   endif ()
   add_test(NAME rocmfp4_oracle_test COMMAND rocmfp4_oracle_test)
   set_tests_properties(rocmfp4_oracle_test PROPERTIES LABELS "cpu;core;quant")
+  add_test(NAME fp4_steps_test COMMAND fp4_steps_test)
+  set_tests_properties(fp4_steps_test PROPERTIES LABELS "cpu;core;quant")
 
   add_executable(kat_bind_test tests/models/qwen/kat_bind_test.cpp)  # KAT:
   target_link_libraries(kat_bind_test PRIVATE superroc_core)
@@ -1355,6 +1697,53 @@ if (BUILD_TESTING)
     set_tests_properties(kat_moe_ffn_test PROPERTIES LABELS "gpu;models;qwen;kat"
       SKIP_RETURN_CODE 77)
 
+    # A model's own output head, full and in two stages, on its own inputs:
+    # speed, rows computed, and the bound's error model. Built by name.
+    add_executable(split_head_bench EXCLUDE_FROM_ALL
+      tools/bench/split_head_bench.hip)
+    set_source_files_properties(tools/bench/split_head_bench.hip
+      TARGET_DIRECTORY split_head_bench PROPERTIES LANGUAGE HIP)
+    target_link_libraries(split_head_bench PRIVATE superroc_core
+      superroc_nemochonk_kernels superroc_gemma4_gpu)
+
+    add_executable(split_head_test tests/core/split_head_test.hip)
+    set_source_files_properties(tests/core/split_head_test.hip
+      TARGET_DIRECTORY split_head_test PROPERTIES LANGUAGE HIP)
+    target_link_libraries(split_head_test PRIVATE superroc_core)
+    add_test(NAME core.split_head COMMAND split_head_test)
+    set_tests_properties(core.split_head PROPERTIES LABELS "hip;gpu;gfx1151")
+
+    add_executable(glimmer_split_head_test tests/core/glimmer_split_head_test.hip)
+    set_source_files_properties(tests/core/glimmer_split_head_test.hip
+      TARGET_DIRECTORY glimmer_split_head_test PROPERTIES LANGUAGE HIP)
+    target_link_libraries(glimmer_split_head_test PRIVATE superroc_core)
+    add_test(NAME core.glimmer_split_head COMMAND glimmer_split_head_test)
+    set_tests_properties(core.glimmer_split_head PROPERTIES LABELS "hip;gpu;gfx1151")
+
+    add_executable(prompt_router_test tests/core/prompt_router_test.hip)
+    set_source_files_properties(tests/core/prompt_router_test.hip
+      TARGET_DIRECTORY prompt_router_test PROPERTIES LANGUAGE HIP)
+    target_link_libraries(prompt_router_test PRIVATE superroc_core)
+    add_test(NAME core.prompt_router COMMAND prompt_router_test)
+    set_tests_properties(core.prompt_router PROPERTIES LABELS "hip;gpu;gfx1151"
+      SKIP_RETURN_CODE 77)
+
+    # The BF16 multiply's numbers against the CPU for every shape in use.
+    add_executable(bf16_gemm_values_test
+      tests/models/qwen/hip/bf16_gemm_values_test.cpp)
+    target_link_libraries(bf16_gemm_values_test PRIVATE superroc_core hip::host)
+    add_test(NAME bf16_gemm_values_test COMMAND bf16_gemm_values_test)
+    set_tests_properties(bf16_gemm_values_test PROPERTIES
+      LABELS "gpu;models;qwen" SKIP_RETURN_CODE 77)
+
+    # Image encoder rows of a real image file; its paths come from the environment.
+    add_executable(qwen_vision_rows_test
+      tests/models/qwen/hip/qwen_vision_rows_test.cpp)
+    target_link_libraries(qwen_vision_rows_test PRIVATE superroc_core hip::host)
+    add_test(NAME qwen_vision_rows_test COMMAND qwen_vision_rows_test)
+    set_tests_properties(qwen_vision_rows_test PROPERTIES
+      LABELS "gpu;models;qwen;external-model" SKIP_RETURN_CODE 77)
+
     # The F16 routed-expert route's overflow guard, on synthetic experts.
     add_executable(moe_f16_guard_test tests/models/qwen/hip/moe_f16_guard_test.hip)
     target_link_libraries(moe_f16_guard_test PRIVATE superroc_core)
@@ -1368,6 +1757,14 @@ if (BUILD_TESTING)
       PROPERTIES LABELS "gpu;models;qwen")
     set_tests_properties(moe_f16_guard_off_test
       PROPERTIES ENVIRONMENT "SUPERROC_MOE_F16_GUARD=0")
+
+    # The prompt route's name in the identity of saved conversations.
+    add_executable(moe_prompt_route_test tests/models/qwen/moe_prompt_route_test.cpp)
+    target_link_libraries(moe_prompt_route_test PRIVATE superroc_core)
+    foreach(mode off experts mixers both)
+      add_test(NAME moe_prompt_route_${mode}_test COMMAND moe_prompt_route_test ${mode})
+      set_tests_properties(moe_prompt_route_${mode}_test PROPERTIES LABELS "cpu;models;qwen")
+    endforeach()
 
     add_executable(mtp_prime_route_test tests/models/qwen/hip/mtp_prime_route_test.hip)
     target_link_libraries(mtp_prime_route_test PRIVATE superroc_core)
@@ -1436,6 +1833,16 @@ if (BUILD_TESTING)
     set_tests_properties(fp4_regw_test PROPERTIES
       LABELS "gpu;core;rocm_fp4")
 
+    add_executable(fp4_short_rows_test tests/core/rocm_fp4/fp4_short_rows_test.cpp)
+    target_link_libraries(fp4_short_rows_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/core/rocm_fp4/fp4_short_rows_test.cpp
+      TARGET_DIRECTORY fp4_short_rows_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME fp4_short_rows_test COMMAND fp4_short_rows_test)
+    set_tests_properties(fp4_short_rows_test PROPERTIES
+      LABELS "gpu;core;rocm_fp4")
+
     # Rows-per-wave gate/down variants vs defaults (bit-identity + timing).
     # SKIPs (77) unless SUPERROC_INK_FP4_GGUF + SUPERROC_INK_FP4FAST_GGUF name
     # the two ROCmFP4 files.
@@ -1471,7 +1878,7 @@ if (BUILD_TESTING)
       PROPERTIES LANGUAGE HIP)
     add_test(NAME read_bandwidth_bench COMMAND read_bandwidth_bench)
     set_tests_properties(read_bandwidth_bench PROPERTIES
-      LABELS "gpu;core;rocm_fp4"
+      LABELS "bench;core;rocm_fp4"
       SKIP_RETURN_CODE 77)
 
     # 64-token grouped GEMM bit-identity gate.
@@ -1524,6 +1931,38 @@ if (BUILD_TESTING)
     add_test(NAME kat_mtp_writekv_test COMMAND kat_mtp_writekv_test)
     set_tests_properties(kat_mtp_writekv_test PROPERTIES LABELS "gpu;models;qwen;kat")
 
+    # Sessions that draft together propose what each proposes alone.
+    add_executable(mtp_batch_draft_test
+      tests/models/qwen/hip/mtp_batch_draft_test.cpp)
+    target_link_libraries(mtp_batch_draft_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/models/qwen/hip/mtp_batch_draft_test.cpp
+      TARGET_DIRECTORY mtp_batch_draft_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME mtp_batch_draft_test COMMAND mtp_batch_draft_test)
+    set_tests_properties(mtp_batch_draft_test PROPERTIES
+      LABELS "gpu;models;qwen;kat" SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+    # The two-stage output head against the whole one, on a model file.
+    add_executable(qwen_two_stage_head_model_test
+      tests/models/qwen/hip/two_stage_head_model_test.cpp)
+    target_link_libraries(qwen_two_stage_head_model_test PRIVATE superroc_core)
+    add_test(NAME qwen_two_stage_head_model_test
+      COMMAND qwen_two_stage_head_model_test)
+    set_tests_properties(qwen_two_stage_head_model_test PROPERTIES
+      LABELS "gpu;models;qwen;external-model" SKIP_RETURN_CODE 77 TIMEOUT 600)
+    # Its draws and the device's against the exact probabilities.
+    add_executable(qwen_draw_odds_test
+      tests/models/qwen/hip/draw_odds_test.hip)
+    target_link_libraries(qwen_draw_odds_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/models/qwen/hip/draw_odds_test.hip
+      TARGET_DIRECTORY qwen_draw_odds_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME qwen_draw_odds_test COMMAND qwen_draw_odds_test)
+    set_tests_properties(qwen_draw_odds_test PROPERTIES
+      LABELS "gpu;models;qwen" TIMEOUT 600)
+
     # Super Roc QKS: the Qwen fp16 KV store saturates instead of overflowing.
     add_executable(qwen_kv_f16_test tests/models/qwen/hip/qwen_kv_f16_test.hip)
     target_link_libraries(qwen_kv_f16_test PRIVATE superroc_core)
@@ -1540,6 +1979,15 @@ if (BUILD_TESTING)
 
   add_test(NAME ggml_gemm_parity_test COMMAND ggml_gemm_parity_test)
   set_tests_properties(ggml_gemm_parity_test PROPERTIES LABELS "cpu;core;quant")
+
+  # Field order of the quantized block structs against the raw bytes.
+  add_executable(ggml_block_layout_parity_test
+    tests/core/ggml_block_layout_parity_test.cpp)
+  target_link_libraries(ggml_block_layout_parity_test PRIVATE superroc_core)
+  add_test(NAME ggml_block_layout_parity_test
+    COMMAND ggml_block_layout_parity_test)
+  set_tests_properties(ggml_block_layout_parity_test PROPERTIES
+    LABELS "cpu;core;quant")
 
   # superroc-quant tool tests. The quantizer and kv_swap are standalone
   # C++17 tools with no engine dependency, so these tests are standalone too:
@@ -1566,6 +2014,16 @@ if (BUILD_TESTING)
   set_tests_properties(superroc_quant_rules_test PROPERTIES
     LABELS "cpu;tools;superroc-quant;rules")
 
+  # superroc-quant steps-2 test: the 130/131 encoder against a plain
+  # reference search, the zeros row, the decode-error comparison, and --steps.
+  add_executable(superroc_quant_steps2_test tests/tools/superroc_quant_steps2_test.cpp)
+  target_include_directories(superroc_quant_steps2_test PRIVATE tools/superroc-quant ${CMAKE_SOURCE_DIR})
+  target_compile_features(superroc_quant_steps2_test PRIVATE cxx_std_17)
+  add_test(NAME superroc_quant_steps2_test
+    COMMAND superroc_quant_steps2_test $<TARGET_FILE:superroc-quant>)
+  set_tests_properties(superroc_quant_steps2_test PROPERTIES
+    LABELS "cpu;tools;superroc-quant;steps2")
+
   # superroc-quant v0.9 failure test: pool error
   # callback and the (a)-(f) failure paths through the real binary.
   #
@@ -1590,12 +2048,43 @@ if (BUILD_TESTING)
   set_tests_properties(superroc_quant_failure_test PROPERTIES
     LABELS "cpu;tools;superroc-quant;failure")
 
+  add_executable(superroc_quant_lora_test tests/tools/superroc_quant_lora_test.cpp)
+  target_include_directories(superroc_quant_lora_test PRIVATE tools/superroc-quant)
+  target_compile_features(superroc_quant_lora_test PRIVATE cxx_std_17)
+  add_test(NAME superroc_quant_lora_test
+    COMMAND superroc_quant_lora_test $<TARGET_FILE:superroc-quant>)
+  set_tests_properties(superroc_quant_lora_test PROPERTIES
+    LABELS "cpu;tools;superroc-quant;lora")
+
+  # superroc-quant requantize test: Q8_0 sources are read back and encoded
+  # again under --allow-requantize; other quantized sources are refused.
+  add_executable(superroc_quant_requant_test tests/tools/superroc_quant_requant_test.cpp)
+  target_include_directories(superroc_quant_requant_test PRIVATE tools/superroc-quant)
+  target_compile_features(superroc_quant_requant_test PRIVATE cxx_std_17)
+  add_test(NAME superroc_quant_requant_test
+    COMMAND superroc_quant_requant_test $<TARGET_FILE:superroc-quant>)
+  set_tests_properties(superroc_quant_requant_test PROPERTIES
+    LABELS "cpu;tools;superroc-quant;requant")
+
+  add_executable(scale_search_test tests/tools/scale_search_test.cpp)
+  target_include_directories(scale_search_test PRIVATE tools/superroc-quant)
+  target_compile_features(scale_search_test PRIVATE cxx_std_20)
+  add_test(NAME scale_search_test COMMAND scale_search_test)
+  set_tests_properties(scale_search_test PROPERTIES LABELS "cpu")
+
   add_executable(kv_swap_test tests/tools/kv_swap_test.cpp)
   target_include_directories(kv_swap_test PRIVATE tools/superroc-quant)
   target_compile_features(kv_swap_test PRIVATE cxx_std_17)
   add_test(NAME kv_swap_test COMMAND kv_swap_test $<TARGET_FILE:kv_swap>)
   set_tests_properties(kv_swap_test PROPERTIES
     LABELS "cpu;tools;superroc-quant;kv-swap")
+
+  # stock_header_check -- loader bind check for stock headers, no GPU and no
+  # weight reads (headers carry empty weight data). Built by name only, not
+  # a ctest: it needs the header files, which live outside the tree.
+  add_executable(stock_header_check tests/tools/stock_header_check.cpp)
+  target_link_libraries(stock_header_check PRIVATE superroc_core
+    superroc_qwen38_flash_next superroc_gemma4 superroc_nemochonk)
 
   add_executable(draft_route_test tests/core/speculative/draft_route_test.cpp)
   target_include_directories(draft_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -1608,6 +2097,11 @@ if (BUILD_TESTING)
   target_compile_features(draft_capability_test PRIVATE cxx_std_20)
   add_test(NAME draft_capability_test COMMAND draft_capability_test)
   set_tests_properties(draft_capability_test PROPERTIES LABELS "cpu;speculative")
+  add_executable(wide_check_test tests/core/speculative/wide_check_test.cpp)
+  target_include_directories(wide_check_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_features(wide_check_test PRIVATE cxx_std_20)
+  add_test(NAME wide_check_test COMMAND wide_check_test)
+  set_tests_properties(wide_check_test PROPERTIES LABELS "cpu;speculative")
 
   add_executable(strict_lookup_test tests/core/speculative/strict_lookup_test.cpp)
   target_link_libraries(strict_lookup_test PRIVATE superroc_core)
@@ -1819,6 +2313,13 @@ if (BUILD_TESTING)
       LABELS "gpu;hip;gfx1151;minimax-h3;audio;vae;quality;external-model;very-slow"
       SKIP_RETURN_CODE 77)
 
+    add_executable(direct_pm4_test tests/core/direct_pm4_test.hip)
+    target_link_libraries(direct_pm4_test PRIVATE
+      superroc_direct_program hip::host)
+    add_test(NAME direct_pm4_test COMMAND direct_pm4_test)
+    set_tests_properties(direct_pm4_test PROPERTIES
+      LABELS "gpu;hip;gfx1151" SKIP_RETURN_CODE 77 TIMEOUT 120)
+
     add_executable(hip_memory_visibility_test
       tests/core/hip_memory_visibility_test.hip)
     target_link_libraries(hip_memory_visibility_test PRIVATE superroc_core hip::host)
@@ -1833,10 +2334,21 @@ if (BUILD_TESTING)
       LABELS "gpu;hip;gfx1151"
       ENVIRONMENT "HSA_USERPTR_FOR_PAGED_MEM=0")
 
+    add_executable(pass_pacer_test tests/core/pass_pacer_test.cpp)
+    target_link_libraries(pass_pacer_test PRIVATE superroc_core hip::host)
+    add_test(NAME pass_pacer_test COMMAND pass_pacer_test)
+    set_tests_properties(pass_pacer_test PROPERTIES
+      LABELS "gpu;hip;gfx1151" SKIP_RETURN_CODE 77)
+
     add_executable(hip_runtime_pin_test tests/core/hip_runtime_pin_test.cpp)
     target_link_libraries(hip_runtime_pin_test PRIVATE superroc_hip_host)
     add_test(NAME hip_runtime_pin_test COMMAND hip_runtime_pin_test)
     set_tests_properties(hip_runtime_pin_test PROPERTIES LABELS "cpu;hip;core")
+
+    add_executable(state_memory_test tests/core/state_memory_test.cpp)
+    target_link_libraries(state_memory_test PRIVATE superroc_core)
+    add_test(NAME state_memory_test COMMAND state_memory_test)
+    set_tests_properties(state_memory_test PROPERTIES LABELS "cpu;cache;core")
 
     add_executable(hip_weight_upload_test tests/core/hip_weight_upload_test.cpp)
     target_link_libraries(hip_weight_upload_test PRIVATE superroc_core)
@@ -1867,12 +2379,12 @@ if (BUILD_TESTING)
     add_executable(speculative_verification_test tests/core/test_speculative_verification.cpp)
     target_link_libraries(speculative_verification_test PRIVATE superroc_core hip::host roc::hipblas roc::rocblas)
     add_test(NAME speculative_verification_test COMMAND speculative_verification_test)
-    set_tests_properties(speculative_verification_test PROPERTIES LABELS "hip;gpu;speculative")
+    set_tests_properties(speculative_verification_test PROPERTIES LABELS "hip;speculative")
 
     add_executable(lookup_draft_backend_test tests/core/test_lookup_draft_backend.cpp)
     target_link_libraries(lookup_draft_backend_test PRIVATE superroc_core hip::host roc::hipblas roc::rocblas)
     add_test(NAME lookup_draft_backend_test COMMAND lookup_draft_backend_test)
-    set_tests_properties(lookup_draft_backend_test PROPERTIES LABELS "hip;gpu;speculative")
+    set_tests_properties(lookup_draft_backend_test PROPERTIES LABELS "hip;speculative")
 
     add_executable(alternating_draft_backend_test tests/core/test_alternating_draft_backend.cpp)
     target_link_libraries(alternating_draft_backend_test PRIVATE superroc_core hip::host)
@@ -1897,5 +2409,72 @@ if (BUILD_TESTING)
 endif()
 
 if (BUILD_TESTING)
+  # ctest -j starts the tests with the highest COST first. Without this a new
+  # build folder starts a long test last, and all others wait for it. The
+  # numbers are seconds on a 12-core machine; only their order matters. The
+  # tests with GPU labels run one at a time, so they need no order.
+  foreach(entry IN ITEMS scale_search_test=95 build_model_test=55
+      component_text_cache_test=45 sampling_padded_tail_test=25
+      factory_smoke_test=23 serve_cli_test=22 onboard_like_test=21
+      http_server_test=14)
+    string(REPLACE "=" ";" entry "${entry}")
+    list(GET entry 0 name)
+    list(GET entry 1 seconds)
+    set_tests_properties(${name} PROPERTIES COST ${seconds})
+  endforeach()
+
   include(cmake/Checks.cmake)
 endif()
+
+if(BUILD_TESTING)
+  add_executable(superroc-amd-placement-test tests/core/amd_placement.cpp)
+  target_include_directories(superroc-amd-placement-test PRIVATE ${PROJECT_SOURCE_DIR})
+  add_test(NAME superroc-amd-placement COMMAND superroc-amd-placement-test)
+  add_executable(superroc-amd-layout-test tests/core/amd_layout.cpp)
+  target_include_directories(superroc-amd-layout-test PRIVATE ${PROJECT_SOURCE_DIR})
+  add_test(NAME superroc-amd-layout COMMAND superroc-amd-layout-test)
+  set_tests_properties(superroc-amd-placement superroc-amd-layout PROPERTIES
+    LABELS "cpu;core")
+endif()
+if(ENGINE_ENABLE_HIP)
+  foreach(wave IN ITEMS 32 64)
+    set(probe superroc-amd-check${wave})
+    add_executable(${probe} EXCLUDE_FROM_ALL tests/core/amd_matrix.hip)
+    set_target_properties(${probe} PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON)
+    target_include_directories(${probe} PRIVATE ${PROJECT_SOURCE_DIR})
+    target_compile_definitions(${probe} PRIVATE SR_TEST_WAVE=${wave})
+    target_link_libraries(${probe} PRIVATE hip::host)
+    if(wave EQUAL 64)
+      target_compile_options(${probe} PRIVATE -mwavefrontsize64)
+    endif()
+  endforeach()
+endif()
+
+# The kernel tests of the 4-bit types once more, with the second set of steps
+# (file types 130 and 131) and with the third (132 and 133).
+if(BUILD_TESTING AND ENGINE_ENABLE_HIP)
+  foreach(name IN ITEMS
+      fp4_grp64_test fp4_situ_union_test fp4_verify_xq_test split_head_test
+      gemma4_ops_test gemma4_moe_test inkling2_moe_f16_test
+      inkling2_verify_shared_test ling3_prefill16_test
+      nemochonk_dense_panel_kernels_test nemochonk_gemv_kernels_test
+      moe_f16_guard_test qwen38_flash_next_projection_ops_test
+      qwen38_flash_next_routed_wmma_ops_test
+      qwen38_flash_next_xpert_moe_ops_test
+      qwen38_flash_next_fused_decode_ops_test
+      qwen38_flash_next_batch_once_ops_test flint_ffn_fuse_test
+      flint_rows_fused_test lfm2_half_rows_test step_fuse_test
+      qwen_moe_routed_f16_repeat_test)
+    if(TARGET ${name})
+      foreach(set IN ITEMS 2 3)
+        add_test(NAME steps${set}.${name} COMMAND ${name})
+        set_tests_properties(steps${set}.${name} PROPERTIES
+          LABELS "gpu;core;rocm_fp4" SKIP_RETURN_CODE 77
+          ENVIRONMENT "SUPERROC_TEST_STEPS${set}=1")
+      endforeach()
+    endif()
+  endforeach()
+endif()
+
+# After the last target.
+include(cmake/GpuRuntimeDefaults.cmake)

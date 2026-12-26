@@ -1,3 +1,4 @@
+#include "src/core/amd/wmma.hpp"
 #include "src/models/inkling2/vision/encoder.hpp"
 
 #include <hip/hip_bfloat16.h>
@@ -559,7 +560,7 @@ using VisWmmaF32 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ VisWmmaF32 VisWmma(VisWmmaF16 a, VisWmmaF16 b,
                                              VisWmmaF32 c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return SR_WMMA_F16(a, b, c);
 }
 
 __device__ __forceinline__ VisWmmaF16 VisLoadFrag(const __half* p) {

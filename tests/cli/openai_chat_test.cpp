@@ -125,6 +125,9 @@ class FakeBackend final : public superroc::server::TextGenerationBackend {
 public:
   [[nodiscard]] std::string model_id() const override { return "test-model"; }
   [[nodiscard]] bool ready() const override { return true; }
+  [[nodiscard]] bool gemma4_channel_parse() const override {
+    return gemma4_channels;
+  }
   [[nodiscard]] SamplingDefaults sampling_defaults() const override {
     return defaults;
   }
@@ -271,6 +274,7 @@ public:
     condition.notify_all();
   }
 
+  bool gemma4_channels{false};
   std::vector<std::string> pieces;
   std::vector<PromptProgress> progress;
   std::optional<superroc::sampling::JsonConstraint::ToolFormat> tool_format;
@@ -621,6 +625,49 @@ void TestChatStreamingLogprobsHeldMarkerSuffix() {
          "held-back reports quote each token in order");
 }
 
+// White space that may end a thought, or an answer of Gemma 4, waits for what
+// follows. The report of its token goes out with it, or with neither.
+void TestChatStreamingLogprobsFollowHeldWhiteSpace() {
+  using State = superroc::server::TextGenerationBackend::InitialOutputState;
+  using Texts = std::vector<std::vector<std::string>>;
+  const auto check = [](FakeBackend& backend, const Texts& want) {
+    auto response =
+        superroc::server::HandleOpenAiChat(Request(R"({"model":"test-model",
+        "messages":[{"role":"user","content":"hi"}],
+        "stream":true,"logprobs":true})"),
+                                           backend);
+    Texts got;
+    for (const auto& chunk : CollectChunks(response)) {
+      for (const auto& choice : chunk.find("choices")->items()) {
+        const auto* delta = choice.find("delta");
+        const auto text = delta->member_str("reasoning_content") +
+                          delta->member_str("content");
+        if (text.empty())
+          continue;
+        std::string reported;
+        got.emplace_back();
+        for (const auto& entry :
+             choice.find("logprobs")->find("content")->items()) {
+          got.back().push_back(entry.member_str("token"));
+          reported += got.back().back();
+        }
+        Expect(reported == text, "the reports cover the text of their chunk: " +
+                                     reported + " for " + text);
+      }
+    }
+    Expect(got == want, "white space at the end has no report");
+  };
+  FakeBackend gemma4;
+  gemma4.gemma4_channels = true;
+  gemma4.initial_output_state_override = State::kContent;
+  gemma4.pieces = {"\n", "One", "\n", "two", ".", "\n", "\n"};
+  check(gemma4, {{"One"}, {"\n", "two"}, {"."}});
+  FakeBackend tags;
+  tags.initial_output_state_override = State::kReasoning;
+  tags.pieces = {"I", "\n", "think.", "\n", "</think>", "\n\n", "Yes."};
+  check(tags, {{"I"}, {"\n", "think."}, {"Yes."}});
+}
+
 void TestChatSupportListIsAccepted() {
   FakeBackend backend;
   backend.pieces = {R"({"a": 1})"};
@@ -639,6 +686,9 @@ void TestChatSupportListIsAccepted() {
     "response_format": {"type": "json_object"},
     "thinking": {"type": "disabled"}, "reasoning_effort": "none",
     "reasoning_budget_tokens": -1, "thinking_budget_tokens": -1,
+    "reasoning_budget_message": "Done.",
+    "reasoning": {"effort": "none"}, "enable_thinking": false,
+    "think": false, "thinking_budget": -1, "thinking_token_budget": -1,
     "chat_template_kwargs": {"enable_thinking": false},
     "modalities": ["text"],
     "cache_prompt": true, "return_progress": false,
@@ -1632,8 +1682,8 @@ void TestInklingBlockStreamServing() {
   }
   // The payload names the call. A header that carries another verb than the
   // payload's "name" still calls the tool the payload names, on both
-  // transports; a payload naming an undeclared tool is no call, whatever the
-  // header says.
+  // transports; a payload naming an undeclared tool is a call with auto,
+  // whatever the header says.
   for (const bool stream : {false, true}) {
     FakeBackend backend;
     backend.inkling = true;
@@ -1670,8 +1720,36 @@ void TestInklingBlockStreamServing() {
     const auto response = superroc::server::HandleOpenAiChat(
         Request(tool_body("auto", stream)), backend);
     const auto parsed = collect(response, stream);
-    Expect(parsed.calls.empty(),
-           "a payload naming an undeclared tool is not a call");
+    Expect(parsed.finish == "tool_calls" && parsed.calls.size() == 1 &&
+               parsed.content.empty(),
+           "a payload naming an undeclared tool is a call with auto");
+    if (parsed.calls.size() == 1) {
+      const auto& function = *parsed.calls[0].find("function");
+      Expect(function.member_str("name") == "lookup" &&
+                 superroc::json::parse(function.member_str("arguments"))
+                         .member_str("city") == "Oslo",
+             "an undeclared call keeps its name and arguments");
+    }
+  }
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.inkling = true;
+    backend.pieces = {
+        "<|message_model|>get_weather"
+        "<|content_invoke_tool_json|>"
+        "{\"name\":\"lookup\",\"args\":{\"city\":\"Oslo\"}}"
+        "<|end_message|>"};
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(tool_body("required", stream)), backend);
+    if (!stream) {
+      Expect(response.status == 502 &&
+                 response.body.find("tool_choice_unsatisfied") !=
+                     std::string::npos,
+             "an undeclared call cannot satisfy a required choice");
+    } else {
+      const auto parsed = collect(response, stream);
+      Expect(parsed.calls.empty(), "required keeps only declared names");
+    }
   }
   // A cut-off block of an unknown kind that is not a tool name still
   // fail-closes to content, as a closed one does.
@@ -2543,6 +2621,26 @@ void TestQwenToolBoundariesAndSchema() {
              1, R"({"text":"42","count":42})"},
         Case{"<tool_call><function=f><parameter=text>unclosed" + good, 1,
              R"({"text":"42","count":42})"},
+        // The same in the template's own form: the closing tag behind the
+        // second opener is the second call's.
+        Case{"<tool_call>\n<function=f>\n<parameter=text>broken\n"
+             "<tool_call>\n<function=f>\n<parameter=text>\nok\n</parameter>\n"
+             "</function>\n</tool_call>",
+             1, R"({"text":"ok"})"},
+        Case{"<tool_call>\n<function=f>\n<parameter=text>broken" + good, 1,
+             R"({"text":"42","count":42})"},
+        // An opener the value only quotes is text.
+        Case{
+            "<tool_call>\n<function=f>\n<parameter=text>it starts with "
+            "<tool_call><function=NAME></parameter>\n</function>\n</tool_call>",
+            1, R"({"text":"it starts with <tool_call><function=NAME>"})"},
+        // The line break behind a closing tag may be the other kind.
+        Case{"<tool_call>\n<function=f>\n<parameter=text>\nUTC\n"
+             "</parameter>\r\n</function>\n</tool_call>",
+             1, R"({"text":"UTC"})"},
+        Case{"<tool_call>\n<function=f>\n<parameter=text>\nUTC</parameter>\r\n"
+             "<parameter=count>\n7\n</parameter>\r\n</function>\n</tool_call>",
+             1, R"({"text":"UTC","count":7})"},
         Case{"<tool_call><function=f><parameter=text>literal </think>"
              "</parameter></function></tool_call>",
              1, R"({"text":"literal </think>"})"},
@@ -2714,11 +2812,14 @@ void TestToolChoiceEnforcement() {
               output += part;
               return true;
             });
-          const bool allowed = std::string_view(declared) == "f" &&
-                               std::string_view(choice) != "none";
+          const bool is_auto = std::string_view(choice) == "auto";
+          const bool allowed =
+              std::string_view(choice) != "none" &&
+              (std::string_view(declared) == "f" ||
+               (is_auto && std::string_view(declared) == "other"));
           Expect(
               (output.find("\"tool_calls\":") != std::string::npos) == allowed,
-              "only declared, enabled tool calls can enter API output");
+              "auto keeps unknown calls, required keeps only declared");
           if (required && !allowed)
             Expect(
                 output.find("tool_choice_unsatisfied") != std::string::npos &&
@@ -4590,7 +4691,7 @@ void TestReasoningAnswerSeparator() {
             }
 }
 
-void TestConflictingReasoningControlsAreRejected() {
+void TestOffWinsOverAnEffort() {
   FakeBackend backend;
   const auto response = superroc::server::HandleOpenAiChat(Request(R"({
         "model":"test-model",
@@ -4599,11 +4700,12 @@ void TestConflictingReasoningControlsAreRejected() {
         "chat_template_kwargs":{"enable_thinking":false}
       })"),
                                                            backend);
-  Expect(response.status == 400, "Conflicting reasoning controls are rejected");
-  Expect(response.body.find("invalid_reasoning") != std::string::npos,
-         "Reasoning conflict has a stable error code");
-  Expect(backend.chat_calls.load() == 0,
-         "Invalid reasoning request never reaches generation");
+  Expect(response.status == 200,
+         "Fields that contradict each other do not refuse a request");
+  Expect(backend.chat_calls.load() == 1 &&
+             backend.last_request.reasoning.enabled == false &&
+             !backend.last_request.reasoning.effort.has_value(),
+         "Off wins over an effort");
 }
 
 void TestWrongModelIsRejected() {
@@ -4619,6 +4721,21 @@ void TestWrongModelIsRejected() {
          "Unknown model returns a stable error code");
   Expect(backend.chat_calls.load() == 0,
          "Rejected request never reaches the backend");
+}
+
+void TestARequestWithoutAModelNameMeansTheLoadedOne() {
+  for (const char* const field : {"", "\"model\":null,", "\"model\":\"\","}) {
+    FakeBackend backend;
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(std::string("{") + field +
+                R"("messages":[{"role":"user","content":"hello"}]})"),
+        backend);
+    Expect(response.status == 200 && backend.chat_calls.load() == 1,
+           "A request without a model name is answered");
+    Expect(superroc::json::parse(response.body).member_str("model") ==
+               backend.model_id(),
+           "The reply names the loaded model");
+  }
 }
 
 void TestAnyModelNameAcceptedWhenAllowed() {
@@ -4726,6 +4843,8 @@ void TestImageDetailAcceptsStandardValues() {
     Expect(response.status == 200 &&
                backend.last_request.messages.size() == 1 &&
                backend.last_request.messages.front().images.size() == 1 &&
+               backend.last_request.messages.front().images[0].low_detail ==
+                   (std::string_view(detail) == "low") &&
                *backend.last_request.messages.front().images[0].bytes ==
                    std::vector<std::uint8_t>({1, 2, 3}),
            std::string("image detail '") + detail + "' reaches the backend");
@@ -6212,11 +6331,21 @@ void TestJsonToolStringOwnership() {
       const auto* calls =
           output.find("choices")->items()[0].find("message")->find(
               "tool_calls");
-      Expect(
-          calls && calls->size() == 1 &&
-              calls->items()[0].find("function")->member_str("arguments") ==
-                  arguments.dump(),
-          "rejected JSON envelopes cannot invoke quoted XML during recovery");
+      if (rejected_shape == 0) {
+        Expect(
+            calls && calls->size() == 2 &&
+                calls->items()[0].find("function")->member_str("name") ==
+                    "undeclared" &&
+                calls->items()[1].find("function")->member_str("arguments") ==
+                    arguments.dump(),
+            "an undeclared JSON name is a call with auto, then recovery");
+      } else {
+        Expect(
+            calls && calls->size() == 1 &&
+                calls->items()[0].find("function")->member_str("arguments") ==
+                    arguments.dump(),
+            "rejected JSON envelopes cannot invoke quoted XML during recovery");
+      }
     }
   }
 }
@@ -7352,6 +7481,48 @@ void TestResponsesOutput() {
                "Responses includes new-cache and actual reasoning usage");
       }
     }
+  }
+}
+
+void TestThinkingTokensInUsage() {
+  // Chat and Messages say how many of the generated tokens were thinking, each
+  // in its own field, buffered and at the end of a stream.
+  for (const std::size_t thinking : {std::size_t{0}, std::size_t{2}}) {
+    FakeBackend backend;
+    backend.pieces = {"plan", " it</think>", "Answer"};
+    backend.reasoning_tokens = thinking;
+    const auto chat = superroc::json::parse(
+        superroc::server::HandleOpenAiChat(Request(R"({"model":"test-model",
+                "messages":[{"role":"user","content":"hi"}]})"),
+                                           backend)
+            .body);
+    const auto* details = chat.find("usage")->find("completion_tokens_details");
+    Expect(details != nullptr &&
+               details->member_size("reasoning_tokens") == thinking,
+           "a chat reply counts its thinking tokens");
+    const auto streamed = superroc::server::HandleOpenAiChat(
+        Request(R"({"model":"test-model","stream":true,
+            "stream_options":{"include_usage":true},
+            "messages":[{"role":"user","content":"hi"}]})"),
+        backend);
+    std::string body;
+    streamed.streaming_body([&](std::string_view chunk) {
+      body += chunk;
+      return true;
+    });
+    Expect(body.find("\"completion_tokens_details\":{\"reasoning_tokens\":" +
+                     std::to_string(thinking) + "}") != std::string::npos,
+           "the usage chunk counts the thinking tokens");
+    superroc::server::ChatRequest request;
+    request.reasoning.enabled = true;
+    const auto messages = superroc::json::parse(
+        superroc::server::CreateAnthropicMessage(Request("{}"), backend,
+                                                 request, 20, {}, false)
+            .body);
+    const auto* output = messages.find("usage")->find("output_tokens_details");
+    Expect(
+        output != nullptr && output->member_size("thinking_tokens") == thinking,
+        "a Messages reply counts its thinking tokens");
   }
 }
 
@@ -8917,7 +9088,505 @@ void TestNemochonkStreamedReasoningSplit() {
   run({"...[/TH", "INK]ans", "wer"}, Initial::kReasoning, "...", "answer");
 }
 
+// A constrained Gemma 4 turn (response_format) still splits the thought
+// channel into reasoning_content, but its content channel is the JSON alone:
+// the markers the JSON spells are data, so it comes back byte for byte in
+// both transports, and without thinking there is no reasoning at all.
+void TestGemma4StructuredReplyKeepsItsChannels() {
+  using State = superroc::server::TextGenerationBackend::InitialOutputState;
+  const std::string thought = "plan the answer";
+  const std::string json =
+      R"({"answer":"a \"b\" <.>",)"
+      R"("note":"a <|channel> and a <|tool_call> stay as data","n":-12.5,)"
+      R"("example":"<|tool_call>call:ping{}<tool_call|>"})";
+  const std::string reply =
+      "<|channel>thought\n" + thought + "\n<channel|>" + json + "\n";
+  struct Seen {
+    std::string content;
+    std::string reasoning;
+    std::size_t content_deltas{0};
+    std::size_t reasoning_deltas{0};
+    bool reasoning_first{false};
+    bool has_reasoning{false};
+  };
+  // Offered tools change nothing: the grammar leaves no room for a call.
+  bool tools = false;
+  const auto read = [&](bool stream, std::vector<std::string> pieces,
+                        State state) {
+    FakeBackend backend;
+    backend.gemma4_channels = true;
+    backend.initial_output_state_override = state;
+    backend.pieces = std::move(pieces);
+    const std::string body =
+        R"({"model":"test-model",)"
+        R"("messages":[{"role":"user","content":"hi"}],)"
+        R"("response_format":{"type":"json_object"},)" +
+        std::string(tools ? R"("parallel_tool_calls":false,"tools":[{"type":)"
+                            R"("function","function":{"name":"ping",)"
+                            R"("parameters":{"type":"object",)"
+                            R"("properties":{}}}}],)"
+                          : "") +
+        std::string(stream ? R"("stream":true})" : R"("stream":false})");
+    auto response = superroc::server::HandleOpenAiChat(Request(body), backend);
+    Expect(response.status == 200, "a constrained Gemma turn is accepted");
+    Seen seen;
+    if (!stream) {
+      const auto output = superroc::json::parse(response.body);
+      const auto& message = *output.find("choices")->items()[0].find("message");
+      seen.content = message.member_str("content");
+      seen.has_reasoning = message.find("reasoning_content") != nullptr;
+      seen.reasoning = message.member_str("reasoning_content");
+      Expect(message.find("tool_calls") == nullptr,
+             "a constrained Gemma turn completes no call");
+      return seen;
+    }
+    std::size_t reasoning_deltas = 0;
+    std::size_t content_deltas = 0;
+    for (const auto& chunk : CollectChunks(response)) {
+      for (const auto& choice : chunk.find("choices")->items()) {
+        const auto* delta = choice.find("delta");
+        if (delta == nullptr)
+          continue;
+        Expect(delta->find("tool_calls") == nullptr,
+               "a constrained Gemma stream completes no call");
+        if (const auto* content = delta->find("content");
+            content != nullptr && content->is_string()) {
+          seen.content += content->get_str();
+          if (++content_deltas == 1)
+            seen.reasoning_first = reasoning_deltas > 0;
+        }
+        if (const auto* reasoning = delta->find("reasoning_content");
+            reasoning != nullptr && reasoning->is_string()) {
+          seen.reasoning += reasoning->get_str();
+          if (++reasoning_deltas == 1 && seen.content_deltas == 0)
+            seen.reasoning_first = true;
+        }
+      }
+    }
+    seen.content_deltas = content_deltas;
+    seen.reasoning_deltas = reasoning_deltas;
+    seen.has_reasoning = reasoning_deltas > 0;
+    return seen;
+  };
+  // One byte per piece: every marker splits, the channels still add up.
+  std::vector<std::string> bytes;
+  for (const char character : reply)
+    bytes.emplace_back(1, character);
+  for (const int turn : {0, 1, 2, 3}) {
+    const bool stream = turn % 2 != 0;
+    tools = turn >= 2;
+    const auto seen = read(stream, {reply}, State::kReasoning);
+    Expect(seen.content == json, std::string(stream ? "streamed" : "plain") +
+                                     " content is the JSON alone: [" +
+                                     seen.content + "]");
+    Expect(seen.has_reasoning && seen.reasoning == thought,
+           std::string(stream ? "streamed" : "plain") +
+               " thought stands in reasoning_content: [" + seen.reasoning +
+               "]");
+    if (stream) {
+      // The thought reaches the client first, and both channels stream.
+      Expect(seen.reasoning_deltas > 0 && seen.content_deltas > 0,
+             "both channels of a Gemma turn stream as deltas");
+      Expect(seen.reasoning_first,
+             "the thought of a Gemma turn streams before its answer");
+    }
+    const auto split = read(stream, bytes, State::kReasoning);
+    Expect(split.content == json && split.reasoning == thought,
+           std::string(stream ? "streamed" : "plain") +
+               " pieces keep the channels byte for byte");
+    // Thinking off: the prompt closes the thought itself, the reply carries
+    // no channel and the JSON alone is content.
+    const auto plain = read(stream, {json}, State::kContent);
+    Expect(plain.content == json && !plain.has_reasoning,
+           std::string(stream ? "streamed" : "plain") +
+               " content without thinking is the JSON and nothing else");
+  }
+}
+
+// Gemma 4 and NemoChonk have no grammar for their calls. A call that opens with
+// the template's own token is reported while the model writes it.
+void TestOwnCallsStreamWhileWritten() {
+  struct Seen {
+    std::vector<std::string> names;
+    std::vector<std::string> arguments;
+    std::string content;
+    std::string finish;
+    std::size_t deltas{0};
+    std::string first_arguments;
+    bool failed{false};
+  };
+  // `control` stays one piece, every other byte is one of its own.
+  const auto split = [](std::string_view raw,
+                        std::initializer_list<std::string_view> control) {
+    std::vector<std::string> pieces;
+    while (!raw.empty()) {
+      std::size_t size = 1;
+      for (const auto token : control)
+        if (raw.starts_with(token))
+          size = token.size();
+      // A character of several bytes comes whole.
+      while (size < raw.size() &&
+             (static_cast<unsigned char>(raw[size]) & 0xC0U) == 0x80U)
+        ++size;
+      pieces.emplace_back(raw.substr(0, size));
+      raw.remove_prefix(size);
+    }
+    return pieces;
+  };
+  bool nemochonk = false;
+  const auto run = [&](std::vector<std::string> pieces,
+                       std::string_view extra = "") {
+    FakeBackend backend;
+    backend.gemma4_channels = !nemochonk;
+    backend.nemochonk = nemochonk;
+    backend.initial_output_state_override =
+        FakeBackend::InitialOutputState::kContent;
+    backend.pieces = std::move(pieces);
+    auto response = superroc::server::HandleOpenAiChat(
+        Request(std::string(R"({"model":"test-model",)") + std::string(extra) +
+                R"("messages":[{"role":"user","content":"hi"}],"stream":true,
+          "tools":[{"type":"function","function":{"name":"write",
+            "parameters":{"type":"object","properties":{
+              "path":{"type":"string"},"text":{"type":"string"},
+              "mode":{"type":"integer"},"tags":{"type":"array"}}}}}]})"),
+        backend);
+    Expect(response.status == 200 && static_cast<bool>(response.streaming_body),
+           "a request with a tool streams");
+    Seen seen;
+    response.streaming_body([&](std::string_view chunk) {
+      if (chunk == "data: [DONE]\n\n" || !chunk.starts_with("data: "))
+        return true;
+      const auto event = superroc::json::parse(chunk.substr(6));
+      if (event.find("error") != nullptr) {
+        seen.failed = true;
+        return true;
+      }
+      for (const auto& choice : event.find("choices")->items()) {
+        if (const auto* finish = choice.find("finish_reason");
+            finish != nullptr && finish->is_string())
+          seen.finish = finish->get_str();
+        const auto* delta = choice.find("delta");
+        if (delta == nullptr)
+          continue;
+        if (const auto* content = delta->find("content");
+            content != nullptr && content->is_string())
+          seen.content += content->get_str();
+        const auto* calls = delta->find("tool_calls");
+        if (calls == nullptr)
+          continue;
+        for (const auto& call : calls->items()) {
+          const auto index = call.member_size("index");
+          const auto* function = call.find("function");
+          if (const auto* name = function->find("name")) {
+            Expect(index == seen.names.size(), "calls open in order");
+            seen.names.push_back(name->get_str());
+            seen.arguments.emplace_back();
+            if (index == 0)
+              seen.first_arguments = function->member_str("arguments");
+          }
+          seen.arguments.at(index) += function->member_str("arguments");
+          ++seen.deltas;
+        }
+      }
+      return true;
+    });
+    return seen;
+  };
+  const std::initializer_list<std::string_view> control = {
+      "<|tool_call>", "<tool_call|>", "<|\"|>"};
+
+  const std::string expected =
+      R"({"path":"a \"b\".txt","mode":-12.5,"tags":["x",{"y":"}"}],"text":"one\ntwo: 😀 {,}"})";
+  const std::string raw =
+      "<|tool_call>call:write{path:<|\"|>a \"b\".txt<|\"|>,mode:-12.5,tags:["
+      "<|\"|>x<|\"|>,{y:<|\"|>}<|\"|>}],text:<|\"|>one\ntwo: 😀 "
+      "{,}<|\"|>}<tool_call|>";
+  auto seen = run(split("I write it." + raw, control));
+  Expect(seen.names == std::vector<std::string>{"write"} &&
+             seen.arguments == std::vector<std::string>{expected},
+         "the pieces of a call add up to its arguments");
+  Expect(seen.first_arguments == "{" && seen.deltas > 20,
+         "a call is reported from its name on and grows");
+  Expect(seen.content == "I write it." && seen.finish == "tool_calls",
+         "the text in front of it stays the answer");
+  // Two calls; one for a client that takes one at a time.
+  seen = run(split(raw + raw, control));
+  Expect(seen.names.size() == 2 && seen.arguments[0] == expected &&
+             seen.arguments[1] == expected,
+         "two calls keep their places");
+  seen = run(split(raw + raw, control), R"("parallel_tool_calls":false,)");
+  Expect(seen.names.size() == 1 && seen.arguments[0] == expected,
+         "one call at a time");
+  // The same letters as prose, or in one piece with other text: no token of
+  // the template opened the call, so it is reported when it is complete.
+  seen = run(split(raw, {}));
+  Expect(seen.names.size() == 1 && seen.arguments[0] == expected &&
+             seen.deltas == 1,
+         "a call without its token is reported once it is complete");
+  // A tool nobody offered is reported with auto, so the client can answer
+  // unknown and the model can fix itself.
+  std::string other = raw;
+  other.replace(other.find("write"), 5, "erase");
+  seen = run(split(other + raw, control));
+  Expect(seen.names == std::vector<std::string>{"erase", "write"} &&
+             seen.arguments[0] == expected && seen.arguments[1] == expected,
+         "a call of an unknown tool is kept with auto");
+  // A call that turns out to be none cannot be taken back.
+  seen =
+      run(split("<|tool_call>call:write{path:<|\"|>a<|\"|> "
+                "oops}<tool_call|>",
+                control));
+  Expect(seen.failed && seen.names.size() == 1,
+         "a call that breaks off ends the reply with an error");
+
+  // NemoChonk: JSON arguments, and no token that ends a call.
+  nemochonk = true;
+  const std::initializer_list<std::string_view> tags = {
+      "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]"};
+  const std::string json_arguments =
+      R"({"path": "a \"b\".txt", "mode": -12.5, "tags": ["x", {"y": "}"}],)"
+      R"( "text": "one\ntwo: \ud83d\ude00 \u00e9 {,} [TOOL_CALLS]write[ARGS]{}"})";
+  const std::string json_expected =
+      R"({"path":"a \"b\".txt","mode":-12.5,"tags":["x",{"y":"}"}],)"
+      R"("text":"one\ntwo: 😀 é {,} [TOOL_CALLS]write[ARGS]{}"})";
+  const std::string call = "[TOOL_CALLS]write[ARGS]" + json_arguments;
+  seen = run(split("[THINK]I write.[/THINK]I write it." + call, tags));
+  Expect(seen.names == std::vector<std::string>{"write"} &&
+             seen.arguments == std::vector<std::string>{json_expected},
+         "the pieces of a JSON call add up to its arguments");
+  Expect(seen.first_arguments == "{" && seen.deltas > 20 && !seen.failed,
+         "a JSON call is reported from its name on and grows");
+  Expect(seen.content == "I write it." && seen.finish == "tool_calls",
+         "the text in front of a JSON call stays the answer");
+  seen =
+      run(split("[TOOL_CALLS]write[ARGS]{}[TOOL_CALLS]functions.write[ARGS] "
+                "{\"text\": \"a\"}\n",
+                tags));
+  Expect(
+      seen.names == std::vector<std::string>{"write", "write"} &&
+          seen.arguments == std::vector<std::string>{"{}", R"({"text":"a"})"} &&
+          seen.content.empty(),
+      "two JSON calls, one without arguments");
+  seen = run(split(call + call, tags), R"("parallel_tool_calls":false,)");
+  Expect(seen.names.size() == 1 && seen.arguments[0] == json_expected,
+         "one JSON call at a time");
+  seen = run(split(call + " Done.", tags));
+  Expect(seen.names.size() == 1 && seen.arguments[0] == json_expected &&
+             seen.content == " Done." && !seen.failed,
+         "what the model writes behind a JSON call is the answer's");
+  seen = run(split("`" + call + "` writes a file.", {}));
+  Expect(seen.names.empty() && seen.content == "`" + call + "` writes a file.",
+         "a JSON call in a quotation is an example");
+  seen = run(split("`" + call + "` writes a file.", tags));
+  Expect(!seen.failed && seen.names.empty() &&
+             seen.content == "`" + call + "` writes a file.",
+         "also when it opens with the token");
+  seen = run(split(call, {}));
+  Expect(seen.names.size() == 1 && seen.arguments[0] == json_expected &&
+             seen.deltas == 1,
+         "a JSON call without its token is reported once it is complete");
+  seen = run(split("[TOOL_CALLS]erase[ARGS]{\"path\": \"a\"}" + call, tags));
+  Expect(seen.names == std::vector<std::string>{"erase", "write"} &&
+             seen.arguments[0] == R"({"path":"a"})" &&
+             seen.arguments[1] == json_expected,
+         "a JSON call of an unknown tool is kept with auto");
+  seen = run(split("[TOOL_CALLS]write[ARGS]{\"path\": \"a\" oops}", tags));
+  Expect(seen.failed && seen.names.size() == 1,
+         "a JSON call that breaks off ends the reply with an error");
+}
+
+void TestUnknownToolNamesKeptWithAuto() {
+  const std::string tools =
+      R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}])";
+  const auto body_for = [&](const char* choice, bool stream) {
+    auto body = superroc::json::parse(
+        R"({"model":"test-model","messages":[{"role":"user","content":"hi"}]})");
+    body["tools"] = superroc::json::parse(tools);
+    body["tool_choice"] = choice;
+    body["stream"] = stream;
+    return body.dump();
+  };
+  struct Case {
+    const char* name;
+    std::string call;
+    bool muse;
+    bool lfm2;
+    bool inkling;
+    bool gemma4;
+    bool nemochonk;
+  };
+  std::vector<Case> cases = {
+      {"qwen-native",
+       "<tool_call>\n<function=lookup>\n<parameter=city>\nOslo\n</"
+       "parameter>\n</function>\n</tool_call>",
+       false, false, false, false, false},
+      {"qwen-json",
+       "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"city\":\"Oslo\"}}</"
+       "tool_call>",
+       false, false, false, false, false},
+      {"lfm2", "<|tool_call_start|>[lookup(city='Oslo')]<|tool_call_end|>",
+       false, true, false, false, false},
+      {"inkling",
+       "<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":"
+       "\"lookup\",\"args\":{\"city\":\"Oslo\"}}<|end_message|>",
+       false, false, true, false, false},
+      {"gemma4", "<|tool_call>call:lookup{city:<|\"|>Oslo<|\"|>}<tool_call|>",
+       false, false, false, true, false},
+      {"nemochonk", "[TOOL_CALLS]lookup[ARGS]{\"city\":\"Oslo\"}", false, false,
+       false, false, true},
+      {"muse",
+       "<|start|>assistant "
+       "to=lookup<|message|><atem:function_calls>\n<atem:invoke "
+       "name=\"lookup\">\n<atem:parameter "
+       "name=\"city\">Oslo</atem:parameter>\n</atem:invoke>\n</"
+       "atem:function_calls><|eot|>",
+       true, false, false, false, false},
+  };
+  for (const auto& item : cases) {
+    for (bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.muse = item.muse;
+      backend.native_tools = item.muse || item.gemma4;
+      backend.lfm2 = item.lfm2;
+      backend.inkling = item.inkling;
+      backend.gemma4_channels = item.gemma4;
+      backend.nemochonk = item.nemochonk;
+      if (item.gemma4 || item.nemochonk)
+        backend.initial_output_state_override =
+            FakeBackend::InitialOutputState::kContent;
+      backend.pieces = {item.call};
+      auto response = superroc::server::HandleOpenAiChat(
+          Request(body_for("auto", stream)), backend);
+      Expect(response.status == 200, std::string("unknown kept ") + item.name);
+      std::string finish;
+      std::string content;
+      std::vector<superroc::json::Value> calls;
+      if (!stream) {
+        const auto output = superroc::json::parse(response.body);
+        const auto& choice = output.find("choices")->items()[0];
+        finish = choice.member_str("finish_reason");
+        const auto& message = *choice.find("message");
+        content = message.member_str("content");
+        if (const auto* found = message.find("tool_calls"))
+          calls.assign(found->items().begin(), found->items().end());
+      } else {
+        std::string output;
+        response.streaming_body([&](std::string_view part) {
+          output += part;
+          return true;
+        });
+        std::size_t cursor = 0;
+        while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+          const auto begin = cursor + 6;
+          cursor = output.find('\n', begin);
+          const auto payload = output.substr(begin, cursor - begin);
+          if (payload == "[DONE]")
+            break;
+          const auto event = superroc::json::parse(payload);
+          const auto* choices = event.find("choices");
+          if (!choices || choices->empty())
+            continue;
+          const auto& choice = choices->items()[0];
+          if (!choice.member_str("finish_reason").empty())
+            finish = choice.member_str("finish_reason");
+          const auto* delta = choice.find("delta");
+          if (!delta)
+            continue;
+          content += delta->member_str("content");
+          if (const auto* found = delta->find("tool_calls"))
+            AppendToolDeltas(calls, *found, true);
+        }
+      }
+      Expect(finish == "tool_calls" && calls.size() == 1 && content.empty(),
+             std::string("unknown is a call ") + item.name +
+                 (stream ? ", streamed" : ", plain") + ": finish " + finish +
+                 ", " + std::to_string(calls.size()) + " calls, content [" +
+                 content + "]");
+      if (calls.size() == 1) {
+        const auto& function = *calls[0].find("function");
+        Expect(function.member_str("name") == "lookup",
+               std::string("unknown name kept ") + item.name);
+        Expect(superroc::json::parse(function.member_str("arguments"))
+                       .member_str("city") == "Oslo",
+               std::string("unknown args kept ") + item.name);
+      }
+    }
+  }
+  {
+    FakeBackend backend;
+    backend.pieces = {
+        "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"city\":\"Oslo\"}}</"
+        "tool_call>"};
+    auto response = superroc::server::HandleOpenAiChat(
+        Request(body_for("required", false)), backend);
+    Expect(
+        response.status == 502 &&
+            response.body.find("tool_choice_unsatisfied") != std::string::npos,
+        "required drops unknown");
+  }
+  {
+    FakeBackend backend;
+    backend.pieces = {
+        "<tool_call>{\"name\":\"bad<name\",\"arguments\":{\"city\":\"Oslo\"}}</"
+        "tool_call>"};
+    auto response = superroc::server::HandleOpenAiChat(
+        Request(body_for("auto", false)), backend);
+    const auto output = superroc::json::parse(response.body);
+    Expect(output.find("choices")->items()[0].find("message")->find(
+               "tool_calls") == nullptr,
+           "invalid names are no call");
+  }
+  {
+    FakeBackend backend;
+    backend.pieces = {
+        "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"city\":\"Oslo\"}}</"
+        "tool_call>"};
+    auto plain = superroc::json::parse(
+        R"({"model":"test-model","messages":[{"role":"user","content":"hi"}]})");
+    auto response =
+        superroc::server::HandleOpenAiChat(Request(plain.dump()), backend);
+    const auto output = superroc::json::parse(response.body);
+    const auto& choice = output.find("choices")->items()[0];
+    Expect(choice.find("message")->find("tool_calls") == nullptr,
+           "no tools keeps markup as text");
+  }
+  {
+    FakeBackend backend;
+    backend.pieces = {
+        "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"city\":\"Oslo\"}}</"
+        "tool_call>"};
+    auto response = superroc::server::HandleOpenAiChat(
+        Request(body_for("none", false)), backend);
+    const auto output = superroc::json::parse(response.body);
+    Expect(output.find("choices")->items()[0].find("message")->find(
+               "tool_calls") == nullptr,
+           "none keeps no calls test");
+  }
+  // An offered tool may have any printable name.
+  for (const char* choice : {"auto", "required"}) {
+    FakeBackend backend;
+    backend.pieces = {
+        "<tool_call>{\"name\":\"t+1@b\",\"arguments\":{\"city\":\"Oslo\"}}</"
+        "tool_call>"};
+    auto body = superroc::json::parse(body_for(choice, false));
+    body["tools"] = superroc::json::parse(
+        R"([{"type":"function","function":{"name":"t+1@b","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}])");
+    auto response =
+        superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200, "an offered name with signs is accepted");
+    const auto output = superroc::json::parse(response.body);
+    const auto* calls =
+        output.find("choices")->items()[0].find("message")->find("tool_calls");
+    Expect(
+        calls != nullptr && calls->items().size() == 1 &&
+            calls->items()[0].find("function")->member_str("name") == "t+1@b",
+        std::string("an offered name with signs is called, ") + choice);
+  }
+}
 int main() {
+  TestGemma4StructuredReplyKeepsItsChannels();
+  TestOwnCallsStreamWhileWritten();
+  TestUnknownToolNamesKeptWithAuto();
   TestToolCallRenderParseRoundTrip();
   TestLing3NativeToolCallsParseWithoutGrammar();
   TestInklingBlockStreamServing();
@@ -8951,6 +9620,7 @@ int main() {
   TestNativeUnionToolTypes();
   TestNativeArgumentTypingMatrix();
   TestToolMetadataAndFraming();
+  TestThinkingTokensInUsage();
   TestResponsesLiveAndCancellation();
   TestCancelledBufferedReplyIsAnError();
   TestCachePromptOption();
@@ -8960,6 +9630,7 @@ int main() {
   TestChatLogprobsNonStreamingShape();
   TestChatLogprobsStreamingShape();
   TestChatStreamingLogprobsHeldMarkerSuffix();
+  TestChatStreamingLogprobsFollowHeldWhiteSpace();
   TestChatSupportListIsAccepted();
   TestLessThanProseStreamsBeforeCompletion();
   TestStreamingWithoutUsage();
@@ -8980,7 +9651,7 @@ int main() {
   TestStreamingPromptOpenedReasoning();
   TestInitialOutputPhases();
   TestReasoningAnswerSeparator();
-  TestConflictingReasoningControlsAreRejected();
+  TestOffWinsOverAnEffort();
   TestToolCallsAreStructured();
   TestPromptNumbersKeepTheirRendering();
   TestToolArgumentNumbersKeepTheirSpelling();
@@ -9011,6 +9682,7 @@ int main() {
   TestNorthReplyEquality();
   TestStreamingStopsAtRejectedParameter();
   TestWrongModelIsRejected();
+  TestARequestWithoutAModelNameMeansTheLoadedOne();
   TestAnyModelNameAcceptedWhenAllowed();
   TestClientIdentityReachesBackend();
   TestStreamingOverloadIsRejectedBeforeHeaders();

@@ -32,9 +32,11 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_MMQ_DIR}/moe_wave64.hip.cpp
     ${QFN_MMQ_DIR}/quantize.hip.cpp
     ${QFN_MMQ_DIR}/hc50.hip.cpp
+    ${QFN_MMQ_DIR}/fused_decode.hip.cpp
     ${QFN_MMQ_DIR}/hc55.hip.cpp
     ${QFN_MMQ_DIR}/hc56.hip.cpp
     ${QFN_MMQ_DIR}/hc59.hip.cpp
+    ${QFN_MMQ_DIR}/split_head.hip.cpp
     ${QFN_MMQ_DIR}/q4mix62.hip.cpp)
 
   add_library(superroc_qwen38_flash_next_mmq STATIC ${QFN_MMQ_SOURCES})
@@ -50,7 +52,8 @@ if (ENGINE_ENABLE_HIP)
   target_compile_options(superroc_qwen38_flash_next_mmq PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
   target_include_directories(superroc_qwen38_flash_next_mmq SYSTEM PUBLIC ${QFN_MMQ_DIR})
-  target_link_libraries(superroc_qwen38_flash_next_mmq PUBLIC hip::host roc::hipblas)
+  target_link_libraries(superroc_qwen38_flash_next_mmq PUBLIC superroc_split_head
+    hip::host roc::hipblas)
 
   # Small-batch routed-expert FFN. Its own library so it compiles with the
   # FP4 kernels' flags (no fast-math): its outputs must equal theirs bit for bit.
@@ -69,6 +72,7 @@ if (ENGINE_ENABLE_HIP)
   set(QFN_HIP_SOURCES
     continuation_adapter.cpp
     ${QFN_ROCM_DIR}/kernels.hip.cpp
+    ${QFN_ROCM_DIR}/attention_rows.hip.cpp
     ${QFN_ROCM_DIR}/norm60.hip
     ${QFN_ROCM_DIR}/pack63.hip
     ${QFN_ROCM_DIR}/gdn_wmma.hip
@@ -82,7 +86,8 @@ if (ENGINE_ENABLE_HIP)
     dflash_bridge.cpp
     engine.cpp)
   target_sources(superroc_qwen38_flash_next PRIVATE ${QFN_HIP_SOURCES})
-  set_source_files_properties(${QFN_ROCM_DIR}/kernels.hip.cpp PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(${QFN_ROCM_DIR}/kernels.hip.cpp
+    ${QFN_ROCM_DIR}/attention_rows.hip.cpp PROPERTIES LANGUAGE HIP)
   set_source_files_properties(${QFN_ROCM_DIR}/w8a8_wave64.hip
     PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   target_compile_definitions(superroc_qwen38_flash_next PRIVATE QFN_ROCM_BUILD=1)
@@ -94,7 +99,7 @@ if (ENGINE_ENABLE_HIP)
     ${ROCPRIM_INCLUDE_DIR}
     ${ROCWMMA_INCLUDE_DIR})
   target_link_libraries(superroc_qwen38_flash_next PUBLIC
-    superroc_cache_hip
+    superroc_cache_hip superroc_direct_program
     superroc_qwen38_flash_next_mmq superroc_qwen38_flash_next_xpert
     hip::host roc::hipblas roc::hipblaslt)
 

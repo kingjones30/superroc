@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "src/core/json.hpp"
+#include "src/models/closed_thought_history.hpp"
 
 namespace superroc::tokenization {
 namespace {
@@ -140,11 +141,13 @@ std::optional<std::string> FlintRender(
     switch (message.role) {
       case ChatRole::kSystem:
         out.append("<|system|>");
-        AppendContent(out, content_spans, FlintText(message.content));
+        AppendContent(out, content_spans,
+                      FlintText(TextWithInstructions(message)));
         break;
       case ChatRole::kDeveloper:
         out.append("<|developer|>");
-        AppendContent(out, content_spans, FlintText(message.content));
+        AppendContent(out, content_spans,
+                      FlintText(TextWithInstructions(message)));
         break;
       case ChatRole::kUser:
         out.append("<|user|>");
@@ -155,6 +158,11 @@ std::optional<std::string> FlintRender(
         if (!message.thought.empty()) {
           out.append("<think>");
           AppendContent(out, content_spans, message.thought);
+          out.append("</think>");
+        } else if (superroc::models::KeepsClosedThought() &&
+                   !options.enable_thinking) {
+          out.append("<think>");
+          out.append(kClosedThought);
           out.append("</think>");
         }
         if (!message.content.empty()) {
@@ -187,6 +195,15 @@ std::optional<std::string> FlintRender(
   }
   if (options.add_generation_prompt) {
     out.append("<|assistant|>");
+    if (!options.enable_thinking) {
+      // The template has no switch for it. Behind an empty thought the model
+      // thinks in the answer and closes it there with a tag.
+      out.append("<think>");
+      out.append(kClosedThought);
+      out.append("</think>");
+    } else if (options.open_thinking) {
+      out.append("<think>");
+    }
   }
   return out;
 }

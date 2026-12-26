@@ -85,6 +85,7 @@ struct Chunk {
   ComponentId component;
   Rows first, end;
   Payload storage;
+  std::optional<StoredChunkName> stored_name;
   std::array<std::atomic<std::size_t>, 3> references{};
   Chunk(ResourceCharge metadata, std::shared_ptr<const Lineage> lineage,
         ComponentId component, Rows first, Rows end, Payload storage)
@@ -306,6 +307,9 @@ Rows CheckpointChunk::First() const {
 Rows CheckpointChunk::End() const {
   return chunk_->end;
 }
+const std::optional<StoredChunkName>& CheckpointChunk::StoredName() const {
+  return chunk_->stored_name;
+}
 const Payload& CheckpointChunk::Storage() const {
   return chunk_->storage;
 }
@@ -359,10 +363,17 @@ ExecutionHistory ExecutionHistory::Cold(
   return ExecutionHistory(ledger, descriptors, std::move(compatibility),
                           std::move(lineage));
 }
-ExecutionHistory ExecutionHistory::RestoredUnshared(
+ExecutionHistory ExecutionHistory::RestoredDurable(
     ResourceLedger& ledger, std::span<const ComponentDescriptor> descriptors,
-    Identity compatibility) {
-  return Cold(ledger, descriptors, std::move(compatibility));
+    Identity compatibility, LineageId id) {
+  ValidateDescriptors(descriptors);
+  auto reservation =
+      ledger.Reserve(ResourceCategory::kMetadata, sizeof(detail::Lineage));
+  auto lineage = std::make_shared<detail::Lineage>();
+  lineage->metadata = reservation.Convert();
+  lineage->id = id;
+  return ExecutionHistory(ledger, descriptors, std::move(compatibility),
+                          std::move(lineage));
 }
 CheckpointId ExecutionHistory::AllocateCheckpointId() {
   return {NextId()};
@@ -564,6 +575,9 @@ std::shared_ptr<const Checkpoint> ExecutionHistory::Capture(
               ResourceCategory::kMetadata, ChunkMetadataBytes());
           chunk = std::make_shared<detail::Chunk>(
               ResourceCharge{}, lineage_, d.id, r.first, r.end, Payload{});
+          if (request.stored_name)
+            chunk->stored_name =
+                request.stored_name(d.id, first / d.rows_per_chunk);
           save(chunk->storage, r);
           chunk->metadata = metadata_reservation.Convert();
         } else if (!chunk->storage.IsValid())

@@ -36,6 +36,7 @@
 
 #include "src/models/ling3/kernels/ling3_mla.hpp"
 #include "src/models/raon1/raon1_kernels.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace rk = superroc::models::raon1::gpu;
 
@@ -416,11 +417,14 @@ int main() {
     double host_vs_abs = 0.0;
     double host_vs_e8 = 0.0;
     for (int i = 0; i < o_dim; ++i) {
-      host_vs_abs =
-          std::max(host_vs_abs,
-                   std::fabs(static_cast<double>(out_host[i]) - out_abs[i]));
-      host_vs_e8 = std::max(
-          host_vs_e8, std::fabs(static_cast<double>(out_host[i]) - out_e8[i]));
+      // A NaN difference must fail the gate, not read as zero.
+      host_vs_abs = std::max(
+          host_vs_abs, superroc::test::OrInf(std::fabs(
+                           static_cast<double>(out_host[i]) - out_abs[i])));
+      // A NaN difference must fail the gate, not read as zero.
+      host_vs_e8 = std::max(host_vs_e8,
+                            superroc::test::OrInf(std::fabs(
+                                static_cast<double>(out_host[i]) - out_e8[i])));
     }
     std::printf(
         "ABSORB_LAT_HOST n_pos %d host_vs_absorb %.9e host_vs_e8 %.9e "
@@ -436,8 +440,9 @@ int main() {
     for (int i = 0; i < o_dim; ++i) {
       const double d = std::fabs(static_cast<double>(out_abs[i]) -
                                  static_cast<double>(out_e8[i]));
-      if (d > max_abs) {
-        max_abs = d;
+      // A NaN difference must fail the gate, not read as zero.
+      if (superroc::test::OrInf(d) > max_abs) {
+        max_abs = superroc::test::OrInf(d);
         argmax = i;
       }
       if (d > 1e-6) {

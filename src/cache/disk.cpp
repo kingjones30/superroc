@@ -220,6 +220,20 @@ MetadataPlan PlanMetadata(std::span<const std::uint8_t> bytes) {
     Invalid();
   return plan;
 }
+// What a publication holds while it encodes, validates and maps its files.
+std::size_t WorkingMetadata(const DiskManifest& m) {
+  std::uint64_t estimate =
+      Add(128, Add(m.input.size(), Multiply(m.tokens.size(), 4)));
+  std::size_t references{};
+  for (const auto& c : m.components) {
+    estimate = Add(estimate, Add(128, Multiply(c.chunks.size(), 32)));
+    references =
+        Add(references, c.chunks.size() + bool(c.tail) + bool(c.private_state));
+  }
+  return Add(Multiply(estimate, 2), Multiply(references, 256));
+}
+constexpr std::size_t kAvailabilityMetadata =
+    sizeof(detail::DiskAvailability) + 64;
 class Fd {
 public:
   explicit Fd(int value = -1) : value_(value) {}
@@ -952,8 +966,8 @@ struct DiskStore::Impl {
     throw DiskDependencyError(private_file, file);
   }
   std::shared_ptr<detail::DiskAvailability> NewAvailability() {
-    auto admission = ledger->Reserve(ResourceCategory::kMetadata,
-                                     sizeof(detail::DiskAvailability) + 64);
+    auto admission =
+        ledger->Reserve(ResourceCategory::kMetadata, kAvailabilityMetadata);
     auto result = std::make_shared<detail::DiskAvailability>();
     result->metadata = admission.Convert();
     return result;
@@ -1064,17 +1078,8 @@ struct DiskStore::Impl {
     RequireRecovered();
     // Admission covers vector growth, encoding, validation and dependency map
     // before allocating them. Host buffers remain caller-owned.
-    std::uint64_t estimate =
-        Add(128, Add(m.input.size(), Multiply(m.tokens.size(), 4)));
-    std::size_t references{};
-    for (const auto& c : m.components) {
-      estimate = Add(estimate, Add(128, Multiply(c.chunks.size(), 32)));
-      references = Add(references,
-                       c.chunks.size() + bool(c.tail) + bool(c.private_state));
-    }
     auto working =
-        ledger->Reserve(ResourceCategory::kMetadata,
-                        Add(Multiply(estimate, 2), Multiply(references, 256)));
+        ledger->Reserve(ResourceCategory::kMetadata, WorkingMetadata(m));
     auto bytes = EncodeManifest(m);
     auto plan = PlanMetadata(bytes);
     auto retained = ledger->Reserve(ResourceCategory::kMetadata, plan.retained);
@@ -1695,6 +1700,30 @@ DiskReadPin DiskStore::Pin(CheckpointId id, std::uint64_t epoch) const {
       break;
     }
   return pin;
+}
+std::size_t DiskStore::PublicationMetadataBytes(const DiskManifest& m) {
+  // The entry retains what PlanMetadata reads from the encoded manifest.
+  auto bytes = Add(WorkingMetadata(m),
+                   Add(kAvailabilityMetadata, sizeof(ResourceCharge)));
+  bytes =
+      Add(bytes, Add(m.input.size(), Multiply(m.tokens.size(), sizeof(Token))));
+  for (const auto& c : m.components)
+    bytes = Add(bytes, Add(sizeof(DiskComponent),
+                           Multiply(c.chunks.size(), sizeof(DiskPayload))));
+  return bytes;
+}
+std::size_t DiskStore::RetirableMetadataBytes(
+    const DiskDescription& description) const {
+  std::lock_guard guard(impl_->index_mutex);
+  for (const auto& entry : impl_->entries)
+    if (entry.manifest_.checkpoint == description.manifest_.checkpoint &&
+        entry.epoch_ == description.epoch_)
+      return entry.pin_.use_count() > 1
+                 ? 0
+                 : entry.metadata_.Info().bytes +
+                       description.metadata_.Info().bytes +
+                       kAvailabilityMetadata + sizeof(ResourceCharge);
+  return 0;
 }
 DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
   RequireRecovered();

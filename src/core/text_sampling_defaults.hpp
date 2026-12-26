@@ -1,8 +1,12 @@
 #ifndef SUPERROC_CORE_TEXT_SAMPLING_DEFAULTS_HPP_
 #define SUPERROC_CORE_TEXT_SAMPLING_DEFAULTS_HPP_
 
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 
+#include "src/core/gguf_reader.hpp"
 #include "src/core/model_config.hpp"
 #include "src/core/model_family.hpp"
 #include "src/core/sampling.hpp"
@@ -37,6 +41,52 @@ struct SamplingOverrides {
   }
 };
 
+/// The sampling that a model file recommends (its general.sampling.* keys).
+/// A field is empty when the file does not name it or names a value that no
+/// request could use. Files of two families were made before those keys came
+/// into use: for a file with none of them, their makers' values stand here.
+struct FileSampling {
+  std::optional<float> temperature;
+  std::optional<std::int32_t> top_k;
+  std::optional<float> top_p;
+  std::optional<float> min_p;
+  std::optional<float> repeat_penalty;
+  std::optional<std::size_t> repeat_last_n;
+};
+
+inline FileSampling ReadFileSampling(const core::GgufReader& reader) {
+  const auto number = [&](const char* key, float low,
+                          float high) -> std::optional<float> {
+    const auto value = reader.GetMetadataFloat32(key);
+    return value && std::isfinite(*value) && *value >= low && *value <= high
+               ? value
+               : std::nullopt;
+  };
+  const auto count = [&](const char* key) -> std::optional<std::uint32_t> {
+    const auto value = reader.GetMetadataUint32(key);
+    return value && *value <= 1U << 20U ? value : std::nullopt;
+  };
+  FileSampling file;
+  file.temperature = number("general.sampling.temp", 0.0F, 5.0F);
+  if (const auto k = count("general.sampling.top_k"))
+    file.top_k = static_cast<std::int32_t>(*k);
+  file.top_p = number("general.sampling.top_p", 0.01F, 1.0F);
+  file.min_p = number("general.sampling.min_p", 0.0F, 0.99F);
+  file.repeat_penalty = number("general.sampling.penalty_repeat", 0.1F, 10.0F);
+  if (const auto n = count("general.sampling.penalty_last_n"))
+    file.repeat_last_n = *n;
+  if (file.temperature || file.top_k || file.top_p || file.min_p ||
+      file.repeat_penalty || file.repeat_last_n)
+    return file;
+  const auto architecture =
+      reader.GetMetadataString("general.architecture").value_or("");
+  if (core::IsModelFamily(architecture, core::ModelFamilyId::kFlint))
+    return {.temperature = 1.0F, .top_k = 20, .top_p = 0.95F};
+  if (core::IsModelFamily(architecture, core::ModelFamilyId::kNemoChonk))
+    return {.temperature = 1.0F, .top_p = 1.0F, .min_p = 0.005F};
+  return file;
+}
+
 inline TextModelPreset TextPreset(const core::ModelConfig& config) {
   if (superroc::core::IsModelFamily(config.architecture,
                                     superroc::core::ModelFamilyId::kDeepSeek4))
@@ -52,9 +102,26 @@ inline TextModelPreset TextPreset(const core::ModelConfig& config) {
 inline SamplingConfig ResolveTextSampling(TextModelPreset model,
                                           std::optional<bool> thinking,
                                           const SamplingConfig& configured,
-                                          const SamplingOverrides& supplied) {
-  if (model == TextModelPreset::kUnspecified)
-    return configured;
+                                          const SamplingOverrides& supplied,
+                                          const FileSampling& file = {}) {
+  // A family without a preset takes what its file recommends. The presets know
+  // more than a file: what changes when thinking is off.
+  if (model == TextModelPreset::kUnspecified) {
+    SamplingConfig result = configured;
+    if (file.temperature && !supplied.temperature)
+      result.temperature = *file.temperature;
+    if (file.top_k && !supplied.top_k)
+      result.top_k = *file.top_k;
+    if (file.top_p && !supplied.top_p)
+      result.top_p = *file.top_p;
+    if (file.min_p && !supplied.min_p)
+      result.min_p = *file.min_p;
+    if (file.repeat_penalty && !supplied.repeat_penalty)
+      result.repeat_penalty = *file.repeat_penalty;
+    if (file.repeat_last_n && !supplied.repeat_last_n)
+      result.repeat_last_n = *file.repeat_last_n;
+    return result;
+  }
   SamplingConfig result;
   // Presets change sampling controls, never the caller's output grammar.
   result.constraint = configured.constraint;

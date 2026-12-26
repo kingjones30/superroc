@@ -4,8 +4,10 @@
 #define SUPERROC_MODELS_INKLING2_HIP_INKLING2_DECODE_HPP_
 
 #include <cstdint>
+#include <memory>
 #include <span>
 
+#include "src/core/hip/split_head.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -68,10 +70,27 @@ struct Inkling2DecodeRow {
 /// argmax into .sampled. For K >= 2 the rows conv and fused DattnV2 attention
 /// families (SUPERROC_INK_ROWS_MULTI bits 32 and 64) must be on. Throws before
 /// any kernel on an illegal shape or a session without the loop caches.
+/// With `head_rows` the output head is left to the caller, who gets its input
+/// rows [K][hidden]; LandInkling2DecodeRows does the rest for whole logits.
 void ExecuteInkling2DecodeRowsMulti(QwenGpuArena& coordinator,
                                     const models::QwenModelWeights& weights,
                                     std::span<const Inkling2DecodeRow> sessions,
-                                    float* logits_staging);
+                                    float* logits_staging,
+                                    float* taps = nullptr,
+                                    const float** head_rows = nullptr);
+
+/// Copies row r of the whole logits in `logits_staging` to session r and picks
+/// its token there.
+void LandInkling2DecodeRows(QwenGpuArena& coordinator,
+                            const models::QwenModelWeights& weights,
+                            std::span<const Inkling2DecodeRow> sessions,
+                            const float* logits_staging);
+
+/// The rows of this family's output head, its cap included, for the two-stage
+/// head (src/core/hip/split_head.hpp). Null for a head without row code.
+[[nodiscard]] std::unique_ptr<split_head::Rows> Inkling2SplitHeadRows(
+    const void* weights, core::GgmlType type, std::size_t rows,
+    std::size_t width, float cap);
 
 /// Zeroes the SUPERROC_INK_DUMP accumulators: call once per prompt, before its
 /// first token, when the sums are being recorded.

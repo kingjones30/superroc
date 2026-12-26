@@ -22,6 +22,7 @@
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"    // KAT:
 #include "src/models/qwen/gemm_route.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/models/qwen/hip/detail/cpu_prefix.hpp"
 #include "src/models/qwen/hip/detail/int4_plan.hpp"
 #include "src/models/qwen/hip/detail/kv_q8_store.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -80,7 +81,15 @@ struct Int4Route {
   // prefill on their own streams, and a pack queued on one must not write
   // under a GEMM that the other still has queued.
   std::unordered_map<hipStream_t, Int4Scratch> scratch;
-  bool announced = false;
+  bool reported = false;
+
+  // Says once what the route does with this model.
+  void Report(const detail::Int4RouteUse& use) {
+    if (reported)
+      return;
+    reported = true;
+    std::fprintf(stderr, "%s\n", detail::Int4RouteLine(use).c_str());
+  }
 
   // Whether this tensor of this layer runs here. SUPERROC_INT4_TENSORS narrows
   // the list, and a weights file leaves out what it does not hold.
@@ -103,19 +112,6 @@ struct Int4Route {
   const Int4Input& Input(std::uint32_t set, std::uint32_t layer) {
     Int4Input& in = inputs[std::size_t{set} * layers + layer];
     if (in.order == nullptr) {
-      if (!announced) {
-        announced = true;
-        if (weights_file != nullptr) {
-          std::fprintf(stderr,
-                       "prefill int4: on, %u layers, %u columns, %zu fine\n",
-                       layers, cols, fine_columns);
-        } else {
-          std::fprintf(stderr,
-                       "prefill int4: on, %u layers, %u columns, %zu fine, "
-                       "scale file\n",
-                       layers, cols, fine_columns);
-        }
-      }
       const detail::Int4Plan plan = detail::MakeInt4Plan(
           sigma.data() + (std::size_t{set} * layers + layer) * cols, cols,
           fine_columns);
@@ -829,9 +825,8 @@ bool IsQwenFp4(core::GgmlType type) {
          type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
 }
 
-// SUPERROC_QWEN_FP4_F16_PREFILL is tri-state now. Unset/1 = the
-// fail-closed gate, 0 = today's kill switch (unchanged), 2 = force the tag
-// engine's F16 route for every FP4 file (one controlled experiment later).
+// SUPERROC_QWEN_FP4_F16_PREFILL: unset or 2 = the F16 route for every FP4
+// file, 1 = refuse files with type 100 on a fused epilogue, 0 = off.
 int QwenFp4F16PrefillMode() {
   static const int mode = models::qwen::ParseQwenFp4F16PrefillMode(
       ::superroc::core::GetEnv("SUPERROC_QWEN_FP4_F16_PREFILL"));
@@ -860,14 +855,13 @@ bool MoeF16MixersOn() {
   return on;
 }
 
-// SUPERROC_F16_MIN_ROWS: lower the F16 prefill route's row gate. Default 128;
-// accepted range 33..128, anything else keeps 128. Read once.
+// SUPERROC_F16_MIN_ROWS: the F16 prefill route's row gate, 2 to 128. Default 2:
+// 23 rows of the 27B take 153 ms there and 212 ms on the W8A8 route. Read once.
 std::size_t F16PrefillMinRows() {
   static const std::size_t rows = [] {
     const char* e = std::getenv("SUPERROC_F16_MIN_ROWS");
-    const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 128;
-    return (v >= 33 && v <= 128) ? static_cast<std::size_t>(v)
-                                 : std::size_t{128};
+    const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 2;
+    return (v >= 2 && v <= 128) ? static_cast<std::size_t>(v) : std::size_t{2};
   }();
   return rows;
 }
@@ -889,12 +883,11 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
   const auto& config = weights.config;
   // Large Qwen27B low-bit prefill is qualified independently from the Q8
   // target and from the small-batch decode/verification kernels.
-  // Below this the W8A8 route's 64 or 128 token tile is cheaper. From here the
-  // F16 route's 256 token tile reads the weights half as often: 800 new tokens
-  // prefill 48 % faster, with the same quality.
-  // Canonical cache: the two routes round differently, so every pass takes
-  // the F16 route whatever its size. A prompt's state then does not depend on
-  // where earlier requests cut it.
+  // From here the F16 route's 256 token tile reads the weights half as often as
+  // the W8A8 route's tile of 64 or 128: 800 new tokens prefill 48 % faster,
+  // with the same quality. Canonical cache: the two routes round differently,
+  // so every pass takes the F16 route whatever its size. A prompt's state then
+  // does not depend on where earlier requests cut it.
   if (batch < F16PrefillMinRows() && !::superroc::core::CanonicalCacheOn())
     return false;
   const auto supported = [](const models::QwenTensorRef& tensor) {
@@ -1046,7 +1039,47 @@ bool Lfm2VerifyBatchOn() {
   }();
   return on;
 }
+
+// With the canonical cache a reply does not depend on where its prompt was
+// cut, so there every pass takes the grouped experts.
+bool MoeF16PromptExpertsOn() {
+  return MoeF16ExpertsOn() && !::superroc::core::CanonicalCacheOn();
+}
 }  // namespace
+
+std::size_t MoeF16PromptMinRows(const models::QwenModelWeights& weights) {
+  if (weights.config.lfm2)
+    return Lfm2PromptMinRows(weights);
+  return MoeF16PromptRoute(weights).empty()
+             ? 0
+             : std::max<std::size_t>(MoeF16MinRows(), F16PrefillMinRows());
+}
+
+std::string MoeF16PromptRoute(const models::QwenModelWeights& weights) {
+  if (weights.config.lfm2)
+    return Lfm2PromptRoute(weights);
+  const auto* layer = models::FirstExpertLayer(weights.layers);
+  // Flint reads its prompts in passes of its own.
+  if (layer == nullptr || layer->moe_kquant || weights.config.flint)
+    return {};
+  const bool experts = MoeF16PromptExpertsOn() &&
+                       models::qwen::QwenMoeExpertsFitF16(
+                           layer->ffn_gate_exps.type, layer->ffn_up_exps.type,
+                           layer->ffn_down_exps.type);
+  const bool mixers =
+      UseQwen27bFp16Prefill(weights, QwenExecutionPolicy::kPromptBatch);
+  if (!experts && !mixers)
+    return {};
+  return std::string("f16") + (experts ? "-experts" : "") +
+         (mixers ? "-mixers" : "") + "-v1";
+}
+
+bool QwenGpuExecutor::VerifiesRowsInOnePass() const noexcept {
+  const auto& config = weights_.config;
+  // Mirrors the routes of ForwardVerificationChunk.
+  return !(config.lfm2 || config.flint) ||
+         (Lfm2VerifyBatchOn() && !config.minicpm5);
+}
 
 void QwenGpuExecutor::PrepareInt4Route() {
   if (const char* down_weights =
@@ -1081,49 +1114,68 @@ void QwenGpuExecutor::PrepareInt4Route() {
         " columns, model has " + std::to_string(config.num_layers) + " x " +
         std::to_string(config.hidden_size));
   }
-  if (!int4.on || !UseQwen27bFp16Prefill(weights_, 512))
+  if (!int4.on)
     return;
+  detail::Int4RouteUse use;
+  use.layers = int4.layers;
+  use.columns = int4.cols;
+  use.fine_columns = int4.fine_columns;
+  use.weights_file = int4.weights_file != nullptr;
+  use.half_precision_pass = UseQwen27bFp16Prefill(weights_, 512);
+  if (!use.half_precision_pass) {
+    int4.Report(use);
+    return;
+  }
+  // Whether a pass reads this tensor on the route; the same rule as the
+  // passes' own. The first type it refuses is kept for the message.
+  const auto takes = [&](detail::Int4Tensor which, std::uint32_t l,
+                         const models::QwenTensorRef& tensor) {
+    if (tensor.data == nullptr || int4.cols != config.hidden_size ||
+        !int4.Has(which, l))
+      return false;
+    if (IsQwenFp4(tensor.type) || int4.Supplies(which, l))
+      return true;
+    if (use.refused_type.empty())
+      use.refused_type = core::ToString(tensor.type);
+    return false;
+  };
   const char* down_weights =
       ::superroc::core::GetEnv("SUPERROC_INT4_DOWN_WEIGHTS");
   const bool prepare_down = down_weights != nullptr && down_weights[0] != '\0';
-  for (std::uint32_t l = 0; l < config.num_layers && l < int4.layers; ++l) {
+  for (std::uint32_t l = model_->CpuLayers();
+       l < config.num_layers && l < int4.layers; ++l) {
     const auto& layer = weights_.layers[l];
     // K-quant MoE layers never use the int4 route file (it carries
     // gate/up only, no down projections).
     if (layer.moe_kquant)
       continue;
+    const auto build = [&](detail::Int4Tensor which, const Int4Input& in,
+                           const models::QwenTensorRef& tensor,
+                           std::size_t rows) {
+      (void)int4.Matrix(tensor, in, rows, arena_.stream, l, which);
+      ++use.products;
+    };
+    // Gate and up run as one pair, so both have to be there.
+    if (takes(detail::kInt4FfnGate, l, layer.ffn_gate) &&
+        takes(detail::kInt4FfnUp, l, layer.ffn_up)) {
+      const Int4Input& in = int4.Input(0, l);
+      build(detail::kInt4FfnGate, in, layer.ffn_gate, config.intermediate_size);
+      build(detail::kInt4FfnUp, in, layer.ffn_up, config.intermediate_size);
+    }
+    if (layer.is_full_attention) {
+      if (takes(detail::kInt4AttnQ, l, layer.attn_q))
+        build(detail::kInt4AttnQ, int4.Input(1, l), layer.attn_q,
+              2 * config.AttentionSize());
+    } else {
+      if (takes(detail::kInt4AttnQkv, l, layer.attn_qkv))
+        build(detail::kInt4AttnQkv, int4.Input(1, l), layer.attn_qkv,
+              config.SsmQkvSize());
+      if (takes(detail::kInt4AttnGate, l, layer.attn_gate))
+        build(detail::kInt4AttnGate, int4.Input(1, l), layer.attn_gate,
+              config.ssm_inner_size);
+    }
     if (int4.cols != config.hidden_size)
       continue;
-    if (int4.Has(detail::kInt4FfnGate, l) && int4.Has(detail::kInt4FfnUp, l) &&
-        (IsQwenFp4(layer.ffn_gate.type) ||
-         int4.Supplies(detail::kInt4FfnGate, l)) &&
-        (IsQwenFp4(layer.ffn_up.type) ||
-         int4.Supplies(detail::kInt4FfnUp, l))) {
-      const Int4Input& in = int4.Input(0, l);
-      (void)int4.Matrix(layer.ffn_gate, in, config.intermediate_size,
-                        arena_.stream, l, detail::kInt4FfnGate);
-      (void)int4.Matrix(layer.ffn_up, in, config.intermediate_size,
-                        arena_.stream, l, detail::kInt4FfnUp);
-    }
-    const Int4Input& attn = int4.Input(1, l);
-    if (layer.is_full_attention) {
-      if (int4.Has(detail::kInt4AttnQ, l) &&
-          (IsQwenFp4(layer.attn_q.type) ||
-           int4.Supplies(detail::kInt4AttnQ, l)))
-        (void)int4.Matrix(layer.attn_q, attn, 2 * config.AttentionSize(),
-                          arena_.stream, l, detail::kInt4AttnQ);
-    } else {
-      if (int4.Has(detail::kInt4AttnQkv, l) &&
-          (IsQwenFp4(layer.attn_qkv.type) ||
-           int4.Supplies(detail::kInt4AttnQkv, l)))
-        (void)int4.Matrix(layer.attn_qkv, attn, config.SsmQkvSize(),
-                          arena_.stream, l, detail::kInt4AttnQkv);
-      if (int4.Has(detail::kInt4AttnGate, l) &&
-          (IsQwenFp4(layer.attn_gate.type) ||
-           int4.Supplies(detail::kInt4AttnGate, l)))
-        (void)int4.Matrix(layer.attn_gate, attn, config.ssm_inner_size,
-                          arena_.stream, l, detail::kInt4AttnGate);
-    }
     // Build the rotated down matrices now, as the main route's are built
     // above: left lazy, their file reads land in the first long prompt.
     if (prepare_down && !layer.is_moe) {
@@ -1137,6 +1189,7 @@ void QwenGpuExecutor::PrepareInt4Route() {
     }
   }
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
+  int4.Report(use);
 }
 
 bool QwenGpuExecutor::CanCheckpointPromptInPass() const noexcept {
@@ -1148,17 +1201,19 @@ bool QwenGpuExecutor::CanCheckpointPromptInPass() const noexcept {
   }
   // LFM2: the only per-layer recurrent state is the short-conv state, which
   // the prefill pass captures at the armed row (no images: vision rows are
-  // unsupported on this path).
-  if (config.lfm2) {
-    return vision_input_.layout().images.empty();
-  }
-  return !config.attention_only && !config.flint && !config.llama &&
-         vision_input_.layout().images.empty() &&
-         detail::ShouldUseSsmRowSplitRecurrence(
-             IsDeltaNetRowSplitSupported(config.ssm_state_size,
-                                         config.SsmValueSize()),
-             arena_.d_ssm_kq_scales != nullptr &&
-                 arena_.d_ssm_alpha_beta != nullptr);
+  // unsupported on this path). The other families keep any number of rows of a
+  // pass (ArmPromptRows).
+  return config.lfm2 && vision_input_.layout().images.empty();
+}
+
+void QwenGpuExecutor::LaunchPromptRowHead(std::size_t row) {
+  const auto& config = weights_.config;
+  LaunchRMSNorm(arena_.d_hidden + (row * config.hidden_size),
+                static_cast<const float*>(weights_.output_norm.data),
+                arena_.d_normed, config.hidden_size, 1e-6F, arena_.stream);
+  LaunchGEMV(weights_.output.data, weights_.output.type, arena_.d_normed,
+             arena_.d_logits, config.vocab_size, config.hidden_size,
+             arena_.stream);
 }
 
 tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
@@ -1316,20 +1371,24 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   };
 
   KatPrefillProf kat_prof(arena_.stream);  // KAT:
-  // A prompt checkpoint inside this chunk: the recurrence leaves its state at
-  // that row, and the head below reads that row's logits.
-  const std::uint32_t checkpoint_rows =
-      prompt_checkpoint_position_ > start_pos &&
-              prompt_checkpoint_position_ < start_pos + batch_size
-          ? prompt_checkpoint_position_ - start_pos
-          : 0U;
-  const SsmPassCheckpoint pass_checkpoint{
-      checkpoint_rows, static_cast<float*>(d_prompt_checkpoint_conv_.get()),
-      d_prompt_checkpoint_recurrent_.get()};
+  // Saved rows inside this chunk: the recurrence leaves its state at them.
+  std::vector<SsmPassCheckpoint> pass_checkpoints;
+  for (const auto& row : prompt_rows_) {
+    if (row.position > start_pos && row.position < start_pos + batch_size)
+      pass_checkpoints.push_back({row.position - start_pos,
+                                  static_cast<float*>(row.conv.get()),
+                                  row.recurrent.get()});
+  }
   // 3. Layer stack
   // 3. Layer stack. One recurrent pass per chunk.
+  arena_.SettleRecurrentState(arena_.stream);
   const auto recurrent_state = arena_.BeginRecurrentWrite();
-  for (std::uint32_t l = 0; l < config.num_layers; ++l) {
+  const unsigned first_gpu =
+      cpu_prefix_
+          ? cpu_prefix_->Run(weights_, start_pos, batch_size,
+                             scratch.decode.hidden.data(), arena_.stream)
+          : 0;
+  for (std::uint32_t l = first_gpu; l < config.num_layers; ++l) {
     PrefillLayerCheckpoint(l);
     const auto& layer = weights_.layers[l];
     const auto route_resolution = ResolveQwenLayerRouteWithReasons(
@@ -1702,9 +1761,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
             config.ssm_group_count, config.ssm_time_step_rank,
             config.ssm_state_size, config.SsmValueSize(), arena_.stream,
             arena_.GetRecurrentStateStorage(),
-            half_prefill ? arena_.d_scratch_bf16 : nullptr, pass_checkpoint);
+            half_prefill ? arena_.d_scratch_bf16 : nullptr, pass_checkpoints);
       } else {
-        if (checkpoint_rows != 0) {
+        if (!pass_checkpoints.empty()) {
           throw std::logic_error(
               "prompt checkpoint needs the row-split recurrence");
         }
@@ -1974,13 +2033,14 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       } else if (KatMoeGrouped(moe_expert, moe_used)) {
         kat_prof.Arm();
         // F16 routed experts behind SUPERROC_MOE_F16_EXPERTS=1, taken only
-        // when all three expert tensors share one type. A "not taken" return
-        // (1) falls through to the grouped path; any other non-OK value is an
-        // error. The shared-expert call below is unchanged.
+        // when all three expert tensors share one packed 4-bit type. A "not
+        // taken" return (1) falls through to the grouped path; any other
+        // non-OK value is an error. The shared-expert call below is unchanged.
         bool expert_y_written = false;
-        if (MoeF16ExpertsOn() &&
-            layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
-            layer.ffn_gate_exps.type == layer.ffn_down_exps.type) {
+        if (MoeF16PromptExpertsOn() &&
+            models::qwen::QwenMoeExpertsFitF16(layer.ffn_gate_exps.type,
+                                               layer.ffn_up_exps.type,
+                                               layer.ffn_down_exps.type)) {
           const int f16_rc = LaunchQwenMoeRoutedF16(
               static_cast<int>(layer.ffn_gate_exps.type),
               layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
@@ -2173,10 +2233,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                               batch_size * intermediate_size, arena_.stream);
             ffn_down_input = arena_.d_ffn_up;
           } else {
-            const bool paired = TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
-                layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
-                layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up,
-                batch_size, intermediate_size, hidden_size, arena_.stream);
+            const bool paired =
+                TryLaunchShortRowsPair(
+                    layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
+                    layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up,
+                    arena_.d_ffn_gate, batch_size, intermediate_size,
+                    hidden_size, arena_.stream) ||
+                TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+                    layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
+                    layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up,
+                    batch_size, intermediate_size, hidden_size, arena_.stream);
             if (!paired) {
               gemm_weight(layer.ffn_gate, arena_.d_scratch_bf16,
                           arena_.d_normed, arena_.d_ffn_gate, intermediate_size,
@@ -2349,42 +2415,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   }
   kat_prof.Arm();  // KAT:
 
-  if (checkpoint_rows != 0) {
-    // Runs ahead of the final token's head, whose logits stay readable below.
-    LaunchRMSNorm(
-        scratch.decode.hidden.data() + ((checkpoint_rows - 1) * hidden_size),
-        static_cast<const float*>(weights_.output_norm.data),
-        scratch.decode.normed.data(), hidden_size, eps, arena_.stream);
-    LaunchGEMV(weights_.output.data, weights_.output.type,
-               scratch.decode.normed.data(), scratch.decode.logits.data(),
-               vocab_size, hidden_size, arena_.stream);
-    LaunchGPUArgmax(scratch.decode.logits.data(),
-                    scratch.decode.sampled_token.data(), vocab_size,
-                    arena_.stream);
-    h_prompt_checkpoint_logits_.resize(vocab_size);
-    std::uint32_t checkpoint_token = 0;
-    HIP_CHECK(hipMemcpyAsync(
-        h_prompt_checkpoint_logits_.data(), scratch.decode.logits.data(),
-        vocab_size * sizeof(float), hipMemcpyDeviceToHost, arena_.stream));
-    HIP_CHECK(hipMemcpyAsync(
-        &checkpoint_token, scratch.decode.sampled_token.data(),
-        sizeof(std::uint32_t), hipMemcpyDeviceToHost, arena_.stream));
-    HIP_CHECK(hipStreamSynchronize(arena_.stream));
-    prompt_checkpoint_frontier_ =
-        CheckedSampleToken(checkpoint_token, config.vocab_size);
-  }
-
-  // 4. Output Norm for final token
-  const float* final_hidden =
-      scratch.decode.hidden.data() + ((batch_size - 1) * hidden_size);
-  LaunchRMSNorm(final_hidden,
-                static_cast<const float*>(weights_.output_norm.data),
-                scratch.decode.normed.data(), hidden_size, eps, arena_.stream);
-
-  // 5. LM Head Logits GEMV on final token
-  LaunchGEMV(weights_.output.data, weights_.output.type,
-             scratch.decode.normed.data(), scratch.decode.logits.data(),
-             vocab_size, hidden_size, arena_.stream);
+  // 4-5. Output norm and LM head of the final token.
+  LaunchPromptRowHead(batch_size - 1);
 
   // 6. GPU Argmax. The sampled-token view enters its documented alias epoch
   // only after all SSM layer uses of alpha have completed.
@@ -2417,11 +2449,11 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardVerificationChunk(
     return ForwardInkling2VerificationRows(candidate_tokens, start_pos,
                                            capture_logits);
   }
-  // Muse Glimmer (attention_only): rows 2..8 run the exact batched
-  // ForwardGlimmerVerificationChunk (shared FP4 weight reads, decode's
+  // Muse Glimmer (attention_only): 2 to kGlimmerVerifyRows rows run the exact
+  // batched ForwardGlimmerVerificationChunk (shared FP4 weight reads, decode's
   // kernels per row); other sizes take the exact per-row loop below.
   if (weights_.config.attention_only && candidate_tokens.size() >= 2 &&
-      candidate_tokens.size() <= 8 &&
+      candidate_tokens.size() <= kGlimmerVerifyRows &&
       candidate_tokens.size() <= arena_.GetMaxBatch()) {
     return ForwardGlimmerVerificationChunk(candidate_tokens, start_pos,
                                            capture_logits);
@@ -2430,6 +2462,11 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardVerificationChunk(
       !weights_.config.attention_only) {
     return ForwardDecodeEquivalentVerificationChunk(candidate_tokens, start_pos,
                                                     capture_logits);
+  }
+  if (weights_.config.flint && !weights_.config.minicpm5 &&
+      !weights_.config.cohere2moe && candidate_tokens.size() > 8 &&
+      candidate_tokens.size() <= kFlintVerifyRows) {
+    return ForwardFlintCopiedRows(candidate_tokens, start_pos, capture_logits);
   }
   // LFM2, Flint and Muse Glimmer: the batched verifier kernels assume the
   // Qwen DeltaNet layer stack. Verify with the exact single-token decode
@@ -2452,9 +2489,13 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardVerificationChunk(
   h_verification_hidden_.clear();
   h_verification_logits_.clear();
   last_verification_rows_ = candidate_tokens.size();
+  verification_kept_.Clear();
   if (candidate_tokens.empty()) {
     return {};
   }
+  // The rows below are read from the decode step's slot: only a single one may
+  // stay there as its top.
+  const WholeRows whole(*this, candidate_tokens.size() > 1 || capture_logits);
   EnsureVerificationLogits(candidate_tokens.size());
   const std::size_t vocab_size = weights_.config.vocab_size;
   std::vector<tokenization::TokenId> predictions;
@@ -2463,6 +2504,7 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardVerificationChunk(
     predictions.push_back(
         ForwardToken(candidate_tokens[row],
                      start_pos + static_cast<std::uint32_t>(row), true));
+    verification_kept_.Take(last_kept_, 0);
     if (capture_prompt_hidden_) {
       const auto hidden = CopyLastHidden();
       h_verification_hidden_.insert(h_verification_hidden_.end(),
@@ -2536,8 +2578,9 @@ void QwenGpuExecutor::CommitVerificationChunk(
            arena_.CanReplaySsmPosition(start_pos +
                                        static_cast<std::uint32_t>(replayed)))
       ++replayed;
-    if (replayed != 0)
-      ReplaySsmState(start_pos, static_cast<std::uint32_t>(replayed));
+    const auto rows = static_cast<std::uint32_t>(replayed);
+    if (replayed != 0 && !arena_.KeepLoggedRows(start_pos, rows))
+      ReplaySsmState(start_pos, rows);
   }
   replaying_ssm_state_ = false;
   // The verified rows already wrote the KV entries of every

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <span>
@@ -18,6 +19,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/models/qwen/hip/detail/two_stage_head.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
 #include "src/models/qwen/hip/mtp/kat_moe_ffn.hpp"
@@ -73,6 +75,15 @@ struct DraftStepProf {
     return ms;
   }
 };
+
+[[nodiscard]] const DraftStepProf& StepProf() {
+  static const DraftStepProf prof;
+  return prof;
+}
+
+/// How far below the best token the two-stage head still takes exact logits:
+/// the rest enters the drafted token's probability as an estimate.
+constexpr float kDraftSlack = 3.0F;
 
 [[nodiscard]] std::size_t DraftWeightBytes(core::GgmlType type,
                                            std::size_t rows,
@@ -255,6 +266,15 @@ void QwenMtpGpuExecutor::ConfigureDraftVocab() {
       "(%.1f %%)\n",
       head, tail, vocab, draft_rows_, vocab,
       100.0 * static_cast<double>(draft_rows_) / static_cast<double>(vocab));
+  const char* split = ::superroc::core::GetEnv("SUPERROC_MTP_SPLIT_HEAD");
+  const auto& target = model_->GetTargetModel();
+  if ((split == nullptr || std::strcmp(split, "0") != 0) &&
+      target.MadeTwoStageHead() != nullptr &&
+      target.GetWeights().output.data == weights.output.data) {
+    AllocateBuffer(d_two_stage_, detail::QwenTwoStageHead::DraftBytes(head));
+    two_stage_ = target.MadeTwoStageHead();
+    scratch_bytes_ += detail::QwenTwoStageHead::DraftBytes(head);
+  }
 }
 
 std::unique_ptr<QwenMtpGpuExecutor> QwenMtpGpuExecutor::Create(
@@ -334,9 +354,6 @@ void QwenMtpGpuExecutor::Allocate() {
   AllocateBuffer(d_split_k_scratch_, split_k_elements);
   AllocateBuffer(d_out_token_, 1);
   AllocateBuffer(d_out_probability_, 1);
-  // The draft-owned MoE scratch below is per-step scratch too,
-  // so it is counted in scratch_bytes_ at the end of this function.
-  std::size_t moe_scratch_bytes = 0;
   if (model_->GetWeights().layer.is_moe) {
     // KAT-MTP: one-token MoE scratch. The dense SwiGLU buffers stay allocated
     // from intermediate_size; this block is what the FFN actually runs.
@@ -351,16 +368,10 @@ void QwenMtpGpuExecutor::Allocate() {
     AllocateBuffer(d_moe_ids_, n_used);
     AllocateBuffer(d_moe_w_, n_used);
     AllocateBuffer(d_moe_sig_, 1);
-    AllocateBuffer(d_moe_gate_, ff);
-    AllocateBuffer(d_moe_up_, ff);
-    AllocateBuffer(d_moe_act_, ff);
-    AllocateBuffer(d_moe_h_, hidden);
-    // d_moe_logits_ float[n_expert], d_moe_ids_ int[n_used], d_moe_w_
-    // float[n_used], d_moe_sig_ float[1], d_moe_{gate,up,act}_ float[ff],
-    // d_moe_h_ float[hidden].
-    moe_scratch_bytes =
-        (n_expert + n_used + 1 + 3 * ff + hidden) * sizeof(float) +
-        n_used * sizeof(int);
+    AllocateBuffer(d_moe_gate_, n_used * ff);
+    AllocateBuffer(d_moe_up_, n_used * ff);
+    AllocateBuffer(d_moe_act_, n_used * ff);
+    AllocateBuffer(d_moe_h_, n_used * hidden);
   }
 
   // The KV-only prime's scratch. The full-block prime's buffers and the
@@ -384,14 +395,45 @@ void QwenMtpGpuExecutor::Allocate() {
   // reports: the context-scaling KV copy (or copies) is retained state,
   // everything else is per-step scratch that is reused on every drafted token.
   // A single F16 plane holds half the state.
-  state_bytes_ = KvSinglePlane()
-                     ? 2 * total_kv * sizeof(std::uint16_t)
-                     : 2 * total_kv * (sizeof(float) + sizeof(std::uint16_t));
-  scratch_bytes_ =
-      (5 * hidden + 2 * hidden + 2 * attention + 3 * attention + 2 * kv +
-       2 * hidden + intermediate + config.vocab_size + 1) *
-          sizeof(float) +
-      split_k_elements * sizeof(float) + moe_scratch_bytes;
+  const auto usage = EstimateMemoryUsage(*model_, max_context_);
+  state_bytes_ = usage.request_state_bytes;
+  scratch_bytes_ = usage.temporary_scratch_bytes;
+}
+
+QwenGpuMemoryUsage QwenMtpGpuExecutor::EstimateMemoryUsage(
+    const QwenMtpGpuModel& model, std::uint32_t max_context) {
+  const auto& config = model.GetConfig();
+  const std::size_t hidden = config.hidden_size;
+  const std::size_t intermediate = config.intermediate_size;
+  const std::size_t attention = config.AttentionSize();
+  const std::size_t kv =
+      static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
+  const std::size_t total_kv = kv * max_context;
+  std::size_t floats = 7 * hidden + 5 * attention + 2 * kv + 2 * hidden +
+                       intermediate + config.vocab_size + 1 +
+                       detail::DecodeAttentionScratchElements(
+                           config.num_attention_heads, config.head_dim);
+  std::size_t integers = 0;
+  if (model.GetWeights().layer.is_moe) {
+    const std::size_t used = config.ExpertsInFile();
+    const std::size_t ff = std::max(config.expert_feed_forward_length,
+                                    config.expert_shared_feed_forward_length);
+    floats += config.expert_count + used + 1 + used * (3 * ff + hidden);
+    integers += used;
+  }
+  // The prompt's scratch: tokens, four hidden rows, the double-width fusion
+  // row, keys and values, and one BF16 row of the widest projection.
+  const std::size_t rows = kPrimeScratchRows;
+  floats += rows * (6 * hidden + 2 * kv);
+  integers += rows;
+  const std::size_t widest = std::max({2 * hidden, intermediate, attention});
+  return {.request_state_bytes =
+              2 * total_kv *
+              (KvSinglePlane() ? sizeof(std::uint16_t)
+                               : sizeof(float) + sizeof(std::uint16_t)),
+          .temporary_scratch_bytes = floats * sizeof(float) +
+                                     integers * sizeof(std::uint32_t) +
+                                     rows * widest * sizeof(std::uint16_t)};
 }
 
 void QwenMtpGpuExecutor::EnsureFullPrimeScratch() {
@@ -421,6 +463,8 @@ void QwenMtpGpuExecutor::Free() noexcept {
       pointer = nullptr;
     }
   };
+  two_stage_ = nullptr;
+  free_buffer(d_two_stage_);
   free_buffer(d_target_hidden_);
   free_buffer(d_embedding_);
   free_buffer(d_fusion_);
@@ -512,9 +556,8 @@ void QwenMtpGpuExecutor::Sync() {
   }
 }
 
-tokenization::TokenId QwenMtpGpuExecutor::ForwardTargetHidden(
-    tokenization::TokenId input_token, std::span<const float> target_hidden,
-    std::uint32_t position, bool compute_logits) {
+const float* QwenMtpGpuExecutor::StageTargetHidden(
+    std::span<const float> target_hidden) {
   if (target_hidden.size() != model_->GetConfig().hidden_size) {
     throw std::invalid_argument("MTP target hidden width is invalid");
   }
@@ -525,7 +568,14 @@ tokenization::TokenId QwenMtpGpuExecutor::ForwardTargetHidden(
     throw std::runtime_error(std::string("MTP hidden copy failed: ") +
                              hipGetErrorString(copy_error));
   }
-  return Run(input_token, d_target_hidden_, position, compute_logits);
+  return d_target_hidden_;
+}
+
+tokenization::TokenId QwenMtpGpuExecutor::ForwardTargetHidden(
+    tokenization::TokenId input_token, std::span<const float> target_hidden,
+    std::uint32_t position, bool compute_logits) {
+  return Run(input_token, StageTargetHidden(target_hidden), position,
+             compute_logits);
 }
 
 tokenization::TokenId QwenMtpGpuExecutor::ForwardFeedback(
@@ -534,10 +584,22 @@ tokenization::TokenId QwenMtpGpuExecutor::ForwardFeedback(
   return Run(input_token, d_feedback_hidden_, position, compute_logits);
 }
 
-tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
+void QwenMtpGpuExecutor::LaunchBlock(tokenization::TokenId input_token,
+                                     const float* hidden_input,
+                                     std::uint32_t position, bool kv_only) {
+  LaunchBlockAttention(input_token, hidden_input, position, kv_only);
+  if (kv_only) {
+    ++next_position_;
+    return;
+  }
+  LaunchBlockFfn();
+  LaunchBlockOutput(d_ffn_out_, stream_);
+}
+
+void QwenMtpGpuExecutor::LaunchBlockAttention(tokenization::TokenId input_token,
                                               const float* hidden_input,
                                               std::uint32_t position,
-                                              bool compute_logits) {
+                                              bool kv_only) {
   if (position != next_position_ || position >= max_context_) {
     throw std::out_of_range("MTP GPU position is not sequential");
   }
@@ -551,7 +613,7 @@ tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
   const std::size_t total_kv =
       static_cast<std::size_t>(config.num_key_value_heads) * max_context_ *
       config.head_dim;
-  static DraftStepProf prof;
+  const DraftStepProf& prof = StepProf();
   prof.Mark(0, stream_);
 
   LaunchEmbeddingLookup(weights.token_embedding.data,
@@ -610,6 +672,9 @@ tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
                         static_cast<std::uint16_t*>(d_kv_cache_f16_) + total_kv,
                         position, 1, max_context_, config.num_key_value_heads,
                         config.head_dim, stream_);
+    if (kv_only) {
+      return;
+    }
     LaunchAttention(
         d_q_, nullptr, nullptr, d_gate_, nullptr, nullptr, d_kv_cache_f16_,
         static_cast<std::uint16_t*>(d_kv_cache_f16_) + total_kv, d_context_, 0,
@@ -625,6 +690,12 @@ tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
 
   LaunchRMSNorm(d_hidden_, static_cast<const float*>(layer.ffn_norm.data),
                 d_normed_, hidden, 1.0e-6F, stream_);
+}
+
+void QwenMtpGpuExecutor::LaunchBlockFfn() {
+  const auto& config = model_->GetWeights().config;
+  const auto& layer = model_->GetWeights().layer;
+  const std::size_t hidden = config.hidden_size;
   if (layer.is_moe) {
     // KAT-MTP: routed experts + sigmoid-gated shared expert. The dense
     // SwiGLU weights are empty on this block.
@@ -647,13 +718,35 @@ tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
                hidden, config.intermediate_size, stream_,
                models::qwen::QwenGemmMode::kHipMtp);
   }
-  LaunchResidualAdd(d_hidden_, d_ffn_out_, d_hidden_, hidden, stream_);
-  prof.Mark(3, stream_);
+}
+
+void QwenMtpGpuExecutor::LaunchBlockOutput(const float* ffn_out,
+                                           hipStream_t stream) {
+  const auto& weights = model_->GetWeights();
+  const std::size_t hidden = weights.config.hidden_size;
+  const DraftStepProf& prof = StepProf();
+  LaunchResidualAdd(d_hidden_, ffn_out, d_hidden_, hidden, stream);
+  prof.Mark(3, stream);
   LaunchRMSNorm(d_hidden_,
                 static_cast<const float*>(weights.shared_head_norm.data),
-                d_feedback_hidden_, hidden, 1.0e-6F, stream_);
-  prof.Mark(4, stream_);
+                d_feedback_hidden_, hidden, 1.0e-6F, stream);
+  prof.Mark(4, stream);
   ++next_position_;
+}
+
+tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
+                                              const float* hidden_input,
+                                              std::uint32_t position,
+                                              bool compute_logits) {
+  LaunchBlock(input_token, hidden_input, position, !compute_logits);
+  const auto& weights = model_->GetWeights();
+  const auto& config = weights.config;
+  const auto& layer = weights.layer;
+  const std::size_t hidden = config.hidden_size;
+  const std::size_t attention = config.AttentionSize();
+  const std::size_t kv =
+      static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
+  const DraftStepProf& prof = StepProf();
 
   // The drafter stream is aliased to its session's FP4
   // slot set, so no entry may return with work still queued: drain here too,
@@ -671,9 +764,16 @@ tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
                d_logits_, config.vocab_size, hidden, stream_,
                models::qwen::QwenGemmMode::kHipMtp);
   } else {
-    LaunchGEMV(weights.output.data, weights.output.type, d_feedback_hidden_,
-               d_logits_, draft_head_rows_, hidden, stream_,
-               models::qwen::QwenGemmMode::kHipMtp);
+    if (two_stage_ != nullptr) {
+      if (!two_stage_->Draft(d_feedback_hidden_, draft_head_rows_, kDraftSlack,
+                             d_two_stage_, d_logits_, stream_)) {
+        throw std::runtime_error("MTP two-stage head launch failed");
+      }
+    } else {
+      LaunchGEMV(weights.output.data, weights.output.type, d_feedback_hidden_,
+                 d_logits_, draft_head_rows_, hidden, stream_,
+                 models::qwen::QwenGemmMode::kHipMtp);
+    }
     if (draft_tail_start_ < config.vocab_size) {
       LaunchGEMV(
           static_cast<const std::uint8_t*>(weights.output.data) +
@@ -707,10 +807,7 @@ tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
     throw std::runtime_error("MTP GPU result synchronization failed");
   }
   last_top1_probability_ = probability;
-  if (draft_rows_ != 0 && result >= draft_head_rows_) {
-    result = static_cast<tokenization::TokenId>(draft_tail_start_ +
-                                                (result - draft_head_rows_));
-  }
+  result = DraftRowToken(result);
   if (prof.on) {
     const float eh = prof.Span(0);
     const float attn = prof.Span(1);

@@ -6,14 +6,12 @@
 #include <cstring>
 
 #include "src/core/quant/ggml_gemm.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 #include "src/models/qwen/forward.hpp"
 #include "src/models/qwen/oracles.hpp"
 
 namespace superroc::models {
 namespace {
-
-constexpr std::int8_t kFp4Code[16] = {0, 1,  2,  3,  4,  6,  8,  10,
-                                      0, -1, -2, -3, -4, -6, -8, -10};
 
 float Ue4m3Half(std::uint8_t e) noexcept {
   if (e > 0x7e) {
@@ -22,10 +20,12 @@ float Ue4m3Half(std::uint8_t e) noexcept {
   const int exp = (e >> 3) & 0xF;
   const int man = e & 0x7;
   if (exp == 0) {
-    return static_cast<float>(man) * (1.0F / 1024.0F);
+    return static_cast<float>(man) * core::HostFp4Steps().low;
   }
-  const std::uint32_t bits = (static_cast<std::uint32_t>(exp) + 119U) << 23 |
-                             (static_cast<std::uint32_t>(man) << 20);
+  const std::uint32_t bits =
+      (static_cast<std::uint32_t>(exp) + core::HostFp4Steps().float_exponent)
+          << 23 |
+      (static_cast<std::uint32_t>(man) << 20);
   float out = 0.0F;
   std::memcpy(&out, &bits, sizeof(out));
   return out;
@@ -161,7 +161,7 @@ float GlimmerQ8Dot(core::GgmlType type, const void* row,
       } else if (qs < -127) {
         qs = -127;
       }
-      const int prod = static_cast<int>(kFp4Code[nib]) * qs;
+      const int prod = core::Fp4StepOf(core::HostFp4Steps(), nib) * qs;
       if (j < 16) {
         acc_lo += prod;
       } else {

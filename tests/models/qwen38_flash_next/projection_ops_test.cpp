@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/hc48.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/hc55.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/hc56.hpp"
@@ -23,6 +24,10 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/q4mix62.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/q4mix62_api.hpp"
+#include "tests/testing/or_inf.hpp"
+#include "tests/testing/step_set.hpp"
+
+using superroc::test::OrInf;
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
@@ -85,12 +90,16 @@ Q8Weights MakeWeights(std::size_t m, std::size_t k, std::uint32_t seed,
 }
 
 // Reuse the wide projection fixture to check the fused convolution through
-// its actual consumer, including the state carried into the next chunk.
-void CheckSsmProjection(const void* w, const __half* x, float* projected,
+// its actual consumer, including the state carried into the next chunk. `vh`
+// value heads of 128 stand beside 16 key heads (48 at 2560 wide, 32 at 2048).
+void CheckSsmProjection(std::uint32_t k, std::uint32_t vh, const void* w,
+                        const __half* x, float* projected,
                         const std::vector<float>& reference,
                         std::uint32_t batch) {
-  constexpr std::uint32_t m = 16384, k = 2560, channels = 10240;
-  constexpr std::uint32_t kh = 16, vh = 48, d = 128, value_dim = vh * d;
+  constexpr std::uint32_t kh = 16, d = 128;
+  const std::uint32_t value_dim = vh * d;
+  const std::uint32_t channels = 2 * kh * d + value_dim;
+  const std::uint32_t m = channels + value_dim;
   const std::size_t conv_count = std::size_t(batch) * channels;
   const std::size_t state_count = std::size_t(vh) * d * d;
   const std::size_t out_count = std::size_t(batch) * value_dim;
@@ -215,9 +224,13 @@ void CheckSsmProjection(const void* w, const __half* x, float* projected,
 }
 
 void CheckAttentionProjection(const void* weights, const __half* input,
-                              const float* projected, std::uint32_t batch) {
+                              const float* projected, std::uint32_t batch,
+                              std::uint32_t heads) {
+  // [query | gate] per head, then two key and two value heads, 256 wide.
+  const std::uint32_t rows = (heads * 2 + 4) * 256;
+  const std::uint32_t cols = heads == 24 ? 2560 : 2048;
   constexpr std::uint32_t start = 131069;
-  const std::size_t query_bytes = (std::size_t(batch) * 6144 + 16) * 4;
+  const std::size_t query_bytes = (std::size_t(batch) * heads * 256 + 16) * 4;
   const std::size_t cache_bytes =
       (std::size_t(start + batch) * 512 + 16) * sizeof(__half);
   struct Buffers {
@@ -252,12 +265,12 @@ void CheckAttentionProjection(const void* weights, const __half* input,
   CheckHip(hipMemcpy(device_gamma, gamma.data(), gamma.size() * 4,
                      hipMemcpyHostToDevice),
            "attention norm weights");
-  if (!q::PrepareAttention(projected, 13312, device_gamma, device_gamma + 256,
+  if (!q::PrepareAttention(projected, rows, device_gamma, device_gamma + 256,
                            static_cast<float*>(expected[0]) + 8,
                            static_cast<float*>(expected[1]) + 8,
                            static_cast<__half*>(expected[2]) + 8,
-                           static_cast<__half*>(expected[3]) + 8, batch, 24, 2,
-                           256, 64, position, 1e7F, 1e-6F, nullptr))
+                           static_cast<__half*>(expected[3]) + 8, batch, heads,
+                           2, 256, 64, position, 1e7F, 1e-6F, nullptr))
     throw std::runtime_error("attention preparation rejected the model shape");
   hipStream_t stream = nullptr;
   hipGraph_t graph = nullptr;
@@ -270,7 +283,7 @@ void CheckAttentionProjection(const void* weights, const __half* input,
                            static_cast<float*>(actual[1]) + 8,
                            static_cast<__half*>(actual[2]) + 8,
                            static_cast<__half*>(actual[3]) + 8, batch, position,
-                           1e7F, 1e-6F, stream))
+                           1e7F, 1e-6F, stream, nullptr, rows, cols))
     throw std::runtime_error("attention fusion rejected the model shape");
   CheckHip(hipStreamEndCapture(stream, &graph), "attention capture end");
   CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
@@ -299,8 +312,37 @@ void CheckAttentionProjection(const void* weights, const __half* input,
                           static_cast<float*>(actual[1]) + 8,
                           static_cast<__half*>(actual[2]) + 8,
                           static_cast<__half*>(actual[3]) + 8, 127, position,
-                          1e7F, 1e-6F, nullptr))
+                          1e7F, 1e-6F, nullptr, nullptr, rows, cols))
     throw std::runtime_error("attention fusion accepted a short batch");
+  // Padded input rows change no bits.
+  constexpr std::size_t kPad = 64;
+  auto* const padded = static_cast<__half*>(
+      buffers.Make(std::size_t(batch) * (cols + kPad) * sizeof(__half)));
+  CheckHip(hipMemcpy2D(padded, (cols + kPad) * sizeof(__half), input,
+                       cols * sizeof(__half), cols * sizeof(__half), batch,
+                       hipMemcpyDeviceToDevice),
+           "attention padded rows");
+  CheckHip(hipMemset(actual[0], 0xA5, query_bytes), "attention pad guards");
+  if (!q::AttentionF16Gemm(weights, padded, device_gamma, device_gamma + 256,
+                           static_cast<float*>(actual[0]) + 8,
+                           static_cast<float*>(actual[1]) + 8,
+                           static_cast<__half*>(actual[2]) + 8,
+                           static_cast<__half*>(actual[3]) + 8, batch, position,
+                           1e7F, 1e-6F, nullptr, nullptr, rows, cols,
+                           cols + kPad))
+    throw std::runtime_error("attention fusion rejected padded rows");
+  {
+    std::vector<std::byte> a(query_bytes), b(query_bytes);
+    CheckHip(
+        hipMemcpy(a.data(), expected[0], query_bytes, hipMemcpyDeviceToHost),
+        "attention reference download");
+    CheckHip(hipMemcpy(b.data(), actual[0], query_bytes, hipMemcpyDeviceToHost),
+             "attention padded download");
+    if (a != b)
+      throw std::runtime_error("attention fusion changed with padded rows");
+  }
+  std::cout << "fused attention projection " << rows << " x " << cols << ", "
+            << batch << " tokens: bit-identical\n";
   CheckHip(hipGraphExecDestroy(replay), "attention graph free");
   CheckHip(hipGraphDestroy(graph), "attention graph definition free");
   CheckHip(hipStreamDestroy(stream), "attention stream free");
@@ -655,10 +697,11 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
     if (!std::isfinite(w8[i]) || !std::isfinite(f16[i])) {
       throw std::runtime_error("projection output is not finite");
     }
-    worst_vs_mmq =
-        std::max(worst_vs_mmq, std::abs(static_cast<double>(mmq[i] - w8[i])));
-    worst_f16_vs_mmq = std::max(worst_f16_vs_mmq,
-                                std::abs(static_cast<double>(mmq[i] - f16[i])));
+    worst_vs_mmq = std::max(
+        worst_vs_mmq, OrInf(std::abs(static_cast<double>(mmq[i] - w8[i]))));
+    worst_f16_vs_mmq =
+        std::max(worst_f16_vs_mmq,
+                 OrInf(std::abs(static_cast<double>(mmq[i] - f16[i]))));
   }
   if (!q::W8A8Gemm(d_w, d_tiled, d_w8, batch, m, k, nullptr)) {
     throw std::runtime_error("W8A8 replay rejected the shape");
@@ -715,8 +758,8 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
         ref += static_cast<double>(w.values[r * k + i]) * x[t * k + i];
       }
       const std::size_t idx = t * m + r;
-      worst_vs_ref = std::max(worst_vs_ref, std::abs(ref - w8[idx]));
-      worst_f16 = std::max(worst_f16, std::abs(ref - f16[idx]));
+      worst_vs_ref = std::max(worst_vs_ref, OrInf(std::abs(ref - w8[idx])));
+      worst_f16 = std::max(worst_f16, OrInf(std::abs(ref - f16[idx])));
       ref_scale = std::max(ref_scale, std::abs(ref));
     }
   }
@@ -725,18 +768,20 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
             << worst_f16_vs_mmq << ", worst |W8A8 - F64| " << worst_vs_ref
             << ", worst |F16 - F64| " << worst_f16 << " (reference scale "
             << ref_scale << ")\n";
-  if (m == 16384 && k == 2560 && batch >= 128) {
-    CheckSsmProjection(d_w, d_x_half, d_f16, f16,
-                       static_cast<std::uint32_t>(batch));
+  if (((m == 16384 && k == 2560) || (m == 12288 && k == 2048)) &&
+      batch >= 128) {
+    CheckSsmProjection(static_cast<std::uint32_t>(k), k == 2560 ? 48 : 32, d_w,
+                       d_x_half, d_f16, f16, static_cast<std::uint32_t>(batch));
   }
   if (((m == 320 && k == 10240) || (m == 256 && k == 8192)) && batch >= 96) {
     CheckHcDownProjection(d_w, d_tiled, d_w8, static_cast<std::uint32_t>(batch),
                           static_cast<std::uint32_t>(m),
                           static_cast<std::uint32_t>(k));
   }
-  if (m == 13312 && k == 2560 && batch >= 128) {
+  if (((m == 13312 && k == 2560) || (m == 9216 && k == 2048)) && batch >= 128) {
     CheckAttentionProjection(d_w, d_x_half, d_f16,
-                             static_cast<std::uint32_t>(batch));
+                             static_cast<std::uint32_t>(batch),
+                             k == 2560 ? 24 : 16);
   }
   (void)hipFree(d_w);
   (void)hipFree(d_x);
@@ -842,8 +887,10 @@ void CheckSmallProjection(q::WeightType type, unsigned rows, unsigned cols) {
 
 // Compare every router logit and post-SwiGLU activation, including router
 // row 512 (shared-expert weighting) and the unpaired rows 513 through 639.
+template<bool Wide = true>
 void CheckRouterShared31() {
-  constexpr int k = 2560, r = 513, u = 640, maxn = 8;
+  constexpr int k = Wide ? 2560 : 2048, r = Wide ? 513 : 257,
+                u = Wide ? 640 : 512, maxn = 8;
   constexpr int stride = (r + u) * maxn + 8;
   const auto upload = [](int rows, std::uint32_t seed) {
     const auto w = MakeWeights(rows, k, seed, false);
@@ -891,8 +938,8 @@ void CheckRouterShared31() {
                                           nullptr) ||
               qfn_mmq_q8_0_dense_vec_preq(up, gate, q8, out, u, n, k, nullptr))
             throw std::runtime_error("shared31 reference failed");
-        } else if (qfn_mmq_router_shared31(router, up, gate, q8, dy, out, n,
-                                           nullptr)) {
+        } else if ((Wide ? qfn_mmq_router_shared31 : qfn_mmq_router_shared20)(
+                       router, up, gate, q8, dy, out, n, nullptr)) {
           throw std::runtime_error("shared31 launch failed");
         }
         auto& bits = mode ? got : ref;
@@ -928,7 +975,8 @@ void CheckRouterShared31() {
     CheckHip(hipFree(ptr), "shared31 free");
   if (mismatches)
     throw std::runtime_error("shared31 mismatched trials");
-  std::puts("PASS shared31 Q8 router and gated outputs + guards 24/24");
+  std::printf("PASS shared%d Q8 router and gated outputs + guards 24/24\n",
+              Wide ? 31 : 20);
 }
 
 void CheckKv32() {
@@ -1278,33 +1326,35 @@ void CheckMtpOutputHead(float input_scale) {
     CheckHip(hipFree(p), "MTP free");
 }
 
+template<bool Wide = true>
 void CheckPack33() {
+  constexpr int E = Wide ? 512 : 256, W = Wide ? 640 : 512;
   std::uint32_t seed = 4103;
-  for (const int used : {6, 7, 10})
+  for (const int used : {6, 7, Wide ? 10 : 8})
     for (int m = 1; m <= 8; ++m)
       for (int p = 0; p < 6; ++p) {
-        std::vector<float> logits(513 * m), values(640 * m);
+        std::vector<float> logits((E + 1) * m), values(W * m);
         for (auto& v : logits)
           v = p == 0   ? 0.f
               : p == 1 ? Uniform(&seed, 5.f)
                        : float(NextRandom(&seed) % 4);
         if (p >= 3) {
           for (int t = 0; t < m; ++t) {
-            auto* row = logits.data() + t * 513;
-            for (int e = 0; e < 512; ++e) {
+            auto* row = logits.data() + t * (E + 1);
+            for (int e = 0; e < E; ++e) {
               if (p == 3)
-                row[e] = (e >= 496 ? 7.f : -7.f);
+                row[e] = (e >= E - 16 ? 7.f : -7.f);
               if (p == 4)
                 row[e] = (e + 1) % 16 <= 1 ? 1.f : -2.f;
               if (p == 5)
-                row[e] = e == 511 ? 100.f : -100.f;
+                row[e] = e == E - 1 ? 100.f : -100.f;
             }
-            row[512] = 500.f;  // shared gate is never a routed expert
+            row[E] = 500.f;  // shared gate is never a routed expert
           }
         }
         for (auto& v : values)
           v = p ? Uniform(&seed, 2.f) : 0.f;
-        const auto n = qfn_mmq_q8_1_bytes(m, 640);
+        const auto n = qfn_mmq_q8_1_bytes(m, W);
         float *x, *l;
         CheckHip(hipMalloc(&x, 4 * values.size()), "alloc x");
         CheckHip(hipMalloc(&l, 4 * logits.size()), "alloc l");
@@ -1315,37 +1365,91 @@ void CheckPack33() {
                            hipMemcpyHostToDevice),
                  "logits");
         const auto stride = used * m * 4 + 64;
-        std::vector<unsigned char> result[2];
-        for (int mode = 0; mode <= 1; ++mode) {
-          auto& host = result[mode];
-          host.resize(n + 64 + 2 * stride);
-          unsigned char* y;
-          CheckHip(hipMalloc(&y, host.size()), "alloc results");
-          CheckHip(hipMemset(y, 0xa5, host.size()), "guards");
-          auto* ids = reinterpret_cast<std::int32_t*>(y + n + 64);
-          auto* w = reinterpret_cast<float*>(y + n + 64 + stride);
-          int k = p == 1 ? 7 : (p == 3 ? 32 : 10);
-          if (k < used)
-            k = used;  // the selection depth is never below the routed count
-          if (!mode) {
-            q::RouterTopK(l, 513, ids, w, m, 512, used, k, nullptr);
-            if (qfn_mmq_quantize_q8_1(x, y, m, 640, nullptr))
-              throw std::runtime_error("PACK33 reference");
-          } else {
-            q::RouterPack33(l, ids, w, m, used, k, x, y, n / m / 36 * 32,
-                            nullptr);
+        std::vector<unsigned char> result[2], every;
+        // With a floor the lighter experts lose their weight and their number;
+        // the first one stays whatever it weighs.
+        // `keep` does the same to every slot behind the heaviest ones.
+        struct Cut {
+          float floor;
+          std::uint32_t keep;
+          float tail;
+        };
+        const auto last = static_cast<std::uint32_t>(used);
+        for (const auto [floor, keep, tail] :
+             {Cut{0.0F, 32, 0.0F}, Cut{0.12F, 32, 0.0F}, Cut{0.9F, 32, 0.0F},
+              Cut{0.0F, last - 2, 0.0F}, Cut{0.12F, last - 1, 0.0F},
+              Cut{0.0F, 1, 0.0F}, Cut{0.0F, 32, 0.05F}, Cut{0.0F, 32, 0.25F},
+              Cut{0.12F, last - 1, 0.25F}}) {
+          for (int mode = 0; mode <= 1; ++mode) {
+            auto& host = result[mode];
+            host.resize(n + 64 + 2 * stride);
+            unsigned char* y;
+            CheckHip(hipMalloc(&y, host.size()), "alloc results");
+            CheckHip(hipMemset(y, 0xa5, host.size()), "guards");
+            auto* ids = reinterpret_cast<std::int32_t*>(y + n + 64);
+            auto* w = reinterpret_cast<float*>(y + n + 64 + stride);
+            int k = p == 1 ? 7 : (p == 3 ? 32 : 10);
+            if (k < used)
+              k = used;  // the selection depth is never below the routed count
+            if (!mode) {
+              q::RouterTopK(l, E + 1, ids, w, m, E, used, k, nullptr, floor,
+                            true, keep, tail);
+              if (qfn_mmq_quantize_q8_1(x, y, m, W, nullptr))
+                throw std::runtime_error("PACK33 reference");
+            } else {
+              (Wide ? q::RouterPack33 : q::RouterPack20)(
+                  l, ids, w, m, used, k, x, y, n / m / 36 * 32, nullptr, floor,
+                  true, keep, tail);
+            }
+            CheckHip(hipGetLastError(), "PACK33 launch");
+            CheckHip(
+                hipMemcpy(host.data(), y, host.size(), hipMemcpyDeviceToHost),
+                "download");
+            CheckHip(hipFree(y), "free results");
           }
-          CheckHip(hipGetLastError(), "PACK33 launch");
-          CheckHip(
-              hipMemcpy(host.data(), y, host.size(), hipMemcpyDeviceToHost),
-              "download");
-          CheckHip(hipFree(y), "free results");
+          if (result[0] != result[1])
+            throw std::runtime_error("PACK33 mismatch");
+          if (floor == 0.0F && keep == 32 && tail == 0.0F)
+            every = result[0];
+          for (int i = 0; i < used * m; ++i) {
+            std::int32_t id[2];
+            float share[2];
+            for (int j = 0; j < 2; ++j) {
+              const auto& from = j ? every : result[0];
+              std::memcpy(&id[j], from.data() + n + 64 + 4 * i, 4);
+              std::memcpy(&share[j], from.data() + n + 64 + stride + 4 * i, 4);
+            }
+            const int t = i / used;
+            const int slot = i % used;
+            std::uint32_t stay = static_cast<std::uint32_t>(used);
+            float rest = 0.0F;
+            if (tail > 0.0F) {
+              while (stay > 1) {
+                float w = 0.0F;
+                std::memcpy(&w,
+                            every.data() + n + 64 + stride +
+                                4 * (t * used + (stay - 1)),
+                            4);
+                if (!(rest + w <= tail))
+                  break;
+                rest += w;
+                --stay;
+              }
+            }
+            const bool kept =
+                slot == 0 ||
+                (share[1] >= floor && static_cast<std::uint32_t>(slot) < keep &&
+                 static_cast<std::uint32_t>(slot) < stay);
+            if (kept ? id[0] != id[1] || share[0] != share[1]
+                     : id[0] != SUPERROC_FP4_NO_EXPERT || share[0] != 0.0F)
+              throw std::runtime_error(
+                  "the floor kept or dropped the wrong one");
+          }
         }
-        if (result[0] != result[1])
-          throw std::runtime_error("PACK33 mismatch");
         CheckHip(hipFree(x), "free x");
         CheckHip(hipFree(l), "free l");
-        std::printf("PACK33 exact used=%d m=%d pattern=%d\n", used, m, p);
+        std::printf("PACK%d exact used=%d m=%d pattern=%d\n", Wide ? 33 : 20,
+                    used, m, p);
       }
 }
 
@@ -2052,6 +2156,10 @@ static void CheckQ4Dense69() {
             SUPERROC_FP4_ERR_ARG)
       throw std::runtime_error("DENSE69 invalid width accepted");
   }
+  // The packed walk loads the input 16 bytes at a time.
+  if (superroc_fp4_q4_dense69(dp[0], dq + 8, dd, dy, dy + a, dh, dx, dy + a + b,
+                              1, st) != SUPERROC_FP4_ERR_ARG)
+    throw std::runtime_error("DENSE69 input off its 16 byte grid accepted");
   for (int m = 1; m <= 8; ++m) {
     const int z = 2 * guard + a * m, h = z + guard + b * m;
     for (int output = 0; output < 2; ++output) {
@@ -2552,8 +2660,8 @@ static void CheckCompactHead(int r) {
     // Compact scores agree with the plain GEMV on the compact copy.
     double worst = 0;
     for (int i = 0; i < rows; ++i)
-      worst = std::max(worst, std::abs(double(score[i]) - ref[i]) /
-                                  (1e-3 + std::abs(double(ref[i]))));
+      worst = std::max(worst, OrInf(std::abs(double(score[i]) - ref[i]) /
+                                    (1e-3 + std::abs(double(ref[i])))));
     if (worst > 1e-4)
       throw std::runtime_error("COMPACT score mismatch");
     // The list holds the count largest scores (and possibly a few more).
@@ -2600,6 +2708,12 @@ static void CheckCompactHead(int r) {
 }
 
 int main() {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
+  // The fused projections are checked against the separate ones through the
+  // recurrence, so both must take its exact row-split form.
+  (void)setenv("SUPERROC_FN_GDN_WMMA", "0", 1);
   try {
     if (std::getenv("SUPERROC_TEST_DECODE88")) {
       if (qfn_mmq_init(0))
@@ -2607,8 +2721,16 @@ int main() {
       CheckDecode88();
       return 0;
     }
+    if (std::getenv("SUPERROC_TEST_SHARED20")) {
+      if (qfn_mmq_init(0))
+        throw std::runtime_error("prepare shared20");
+      CheckRouterShared31<false>();
+      CheckPack33<false>();
+      return 0;
+    }
     if (std::getenv("SUPERROC_TEST_PACK33")) {
       CheckPack33();
+      CheckPack33<false>();
       return 0;
     }
     if (std::getenv("SUPERROC_TEST_Q4MIX62")) {
@@ -2679,6 +2801,8 @@ int main() {
       CheckRouterShared31();
       return 0;
     }
+    CheckRouterShared31<false>();
+    CheckPack33<false>();
     CheckRoutedQ8Placement();
     CheckSmallProjection(q::WeightType::kF32, 513, 2560);
     CheckSmallProjection(q::WeightType::kF32, 96, 2560);
@@ -2719,6 +2843,8 @@ int main() {
     ok = Run(2049, 2560, 6144, 0x25606144U, 2) < 1e-2 && ok;
     // Wide SSM projection: two K blocks per stage, with a partial token tile.
     ok = Run(2049, 16384, 2560, 0x16384256U, 2) < 1e-2 && ok;
+    ok = Run(2049, 12288, 2048, 0x12288204U, 2) < 1e-2 && ok;
+    ok = Run(2049, 9216, 2048, 0x9216204U, 2) < 1e-2 && ok;
     ok = Run(2049, 13312, 2560, 0x13312256U, 2) < 1e-2 && ok;
     // HC up: the grouped grid, including the last partial token tile.
     ok = Run(2049, 10240, 320, 0x8A8A320U, 2) < 1e-2 && ok;
@@ -2739,7 +2865,9 @@ int main() {
       const auto seed = 0x128AU + static_cast<std::uint32_t>(rows);
       ok = Run(rows, 2560, 6144, seed, 2) < 1e-2 && ok;
       ok = Run(rows, 16384, 2560, seed + 1U, 2) < 1e-2 && ok;
+      ok = Run(rows, 12288, 2048, seed + 2U, 2) < 1e-2 && ok;
       ok = Run(rows, 13312, 2560, seed + 2U, 2) < 1e-2 && ok;
+      ok = Run(rows, 9216, 2048, seed + 2U, 2) < 1e-2 && ok;
       ok = Run(rows, 10240, 320, seed + 3U, 2) < 1e-2 && ok;
     }
     return ok ? 0 : 1;

@@ -13,7 +13,11 @@
 #include <cstring>
 #include <vector>
 
+#include "src/models/nemochonk/kernels/rocm/glue.hpp"
 #include "src/models/nemochonk/kernels/rocm/hc.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace nc = superroc::models::nemochonk::rocm;
 namespace {
@@ -88,7 +92,7 @@ double MaxRelativeError(const std::vector<float>& got,
   for (std::size_t i = 0; i < ref.size(); ++i) {
     const double error =
         std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-    worst = std::max(worst, error / scale);
+    worst = std::max(worst, OrInf(error / scale));
   }
   return worst;
 }
@@ -411,7 +415,317 @@ bool RunResidualCase(std::uint32_t hidden, std::uint32_t seed,
       "hc residual hidden=%u: read rel %.3e read2 rel %.3e write rel %.3e\n",
       hidden, MaxRelativeError(gpu0, cpu0), MaxRelativeError(gpu1, cpu1),
       MaxRelativeError(gpu_x, cpu_x));
+
+  // The first read row as halves: the floats above and a cast after them.
+  // Only the model width can; the others refuse and launch nothing.
+  HipBuffer<__half> dcast(hidden);
+  HipBuffer<__half> dhalf(2 * hidden);
+  HipBuffer<__half> dcast1(hidden);
+  HipBuffer<__half> dhalf1(hidden);
+  if (hidden % 8 == 0 &&
+      (!nc::CastToFp16Vec8(dout0.get(), dcast.get(), hidden, nullptr) ||
+       !nc::CastToFp16Vec8(dout1.get(), dcast1.get(), hidden, nullptr)))
+    return false;
+  for (const bool pair : {false, true}) {
+    CheckHip(hipMemcpy(dx.get(), x.data(), dx.bytes(), hipMemcpyHostToDevice),
+             "restore x");
+    CheckHip(hipMemset(dhalf.get(), 0x7F, dhalf.bytes()), "clear halves");
+    CheckHip(hipMemset(dout1.get(), 0, dout1.bytes()), "clear out1");
+    auto* out = reinterpret_cast<float*>(dhalf.get());
+    const bool ran =
+        pair ? nc::HcWriteRead2(dx.get(), dmix.get(), dinject.get(), du.get(),
+                                drw0.get(), drg0.get(), out, drw1.get(),
+                                drg1.get(), dout1.get(), 1, hidden, kEps,
+                                nullptr, dres.get(), true, dhalf1.get())
+             : nc::HcWriteRead(dx.get(), dmix.get(), dinject.get(), du.get(),
+                               drw0.get(), drg0.get(), out, 1, hidden, kEps,
+                               nullptr, dres.get(), true);
+    if (ran != (hidden == nc::kHcHidden))
+      return false;
+    if (!ran)
+      continue;
+    std::vector<std::uint16_t> want(hidden);
+    std::vector<std::uint16_t> got(2 * hidden);
+    std::vector<float> second(hidden);
+    CheckHip(hipMemcpy(want.data(), dcast.get(), dcast.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read cast");
+    CheckHip(hipMemcpy(got.data(), dhalf.get(), dhalf.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read halves");
+    CheckHip(hipMemcpy(second.data(), dout1.get(), dout1.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read out1");
+    CheckHip(
+        hipMemcpy(gpu_xs.data(), dx.get(), dx.bytes(), hipMemcpyDeviceToHost),
+        "read halves x");
+    std::vector<std::uint16_t> want1(hidden);
+    std::vector<std::uint16_t> got1(hidden);
+    CheckHip(hipMemcpy(want1.data(), dcast1.get(), dcast1.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read second cast");
+    CheckHip(hipMemcpy(got1.data(), dhalf1.get(), dhalf1.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read second halves");
+    if (std::memcmp(want.data(), got.data(), hidden * 2) != 0 ||
+        std::count(got.begin() + hidden, got.end(), 0x7F7F) !=
+            static_cast<std::ptrdiff_t>(hidden) ||
+        gpu_xs != gpu_x || (pair && (second != gpu1 || got1 != want1))) {
+      std::printf("hc halves (%s): FAILED\n", pair ? "pair" : "single");
+      return false;
+    }
+    std::printf("hc halves (%s): same as floats and a cast\n",
+                pair ? "pair" : "single");
+  }
   return ok1 && ok2;
+}
+
+/// Many rows at once: rounding a product straight to a half, instead of to a
+/// float and then to a half, moves about one value in 16,000 by its last bit.
+/// One row of the cases above rarely holds such a value.
+bool RunHalfRows(std::uint32_t tokens, std::uint32_t seed) {
+  constexpr std::uint32_t hidden = nc::kHcHidden;
+  const std::size_t cells = static_cast<std::size_t>(tokens) * hidden;
+  const std::vector<float> x = MakeValues(3 * cells, seed, 1.0f);
+  const auto fill = [&](HipBuffer<float>& to, std::uint32_t at, float scale) {
+    const std::vector<float> host =
+        MakeValues(to.bytes() / sizeof(float), seed + at, scale);
+    CheckHip(
+        hipMemcpy(to.get(), host.data(), to.bytes(), hipMemcpyHostToDevice),
+        "upload");
+  };
+  HipBuffer<float> dx(3 * cells);
+  HipBuffer<float> mix(9);
+  fill(mix, 1, 0.6f);
+  HipBuffer<float> inject(3);
+  fill(inject, 2, 1.0f);
+  HipBuffer<float> u(cells);
+  fill(u, 3, 1.0f);
+  HipBuffer<float> rw0(3);
+  fill(rw0, 4, 1.0f);
+  HipBuffer<float> rg0(hidden);
+  fill(rg0, 5, 1.0f);
+  HipBuffer<float> rw1(3);
+  fill(rw1, 6, 1.0f);
+  HipBuffer<float> rg1(hidden);
+  fill(rg1, 7, 1.0f);
+  HipBuffer<float> out0(cells);
+  HipBuffer<float> out1(cells);
+  HipBuffer<__half> want0(cells);
+  HipBuffer<__half> want1(cells);
+  HipBuffer<__half> got1(cells);
+  const auto restore = [&] {
+    CheckHip(hipMemcpy(dx.get(), x.data(), dx.bytes(), hipMemcpyHostToDevice),
+             "restore x");
+  };
+  const auto moved = [&](const __half* got, HipBuffer<__half>& want) {
+    std::vector<std::uint16_t> a(cells);
+    std::vector<std::uint16_t> b(cells);
+    CheckHip(hipMemcpy(a.data(), got, 2 * cells, hipMemcpyDeviceToHost),
+             "read halves");
+    CheckHip(hipMemcpy(b.data(), want.get(), 2 * cells, hipMemcpyDeviceToHost),
+             "read casts");
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < cells; ++i)
+      count += a[i] != b[i];
+    return count;
+  };
+  restore();
+  if (!nc::HcWriteRead2(dx.get(), mix.get(), inject.get(), u.get(), rw0.get(),
+                        rg0.get(), out0.get(), rw1.get(), rg1.get(), out1.get(),
+                        tokens, hidden, kEps, nullptr) ||
+      !nc::CastToFp16Vec8(out0.get(), want0.get(), cells, nullptr) ||
+      !nc::CastToFp16Vec8(out1.get(), want1.get(), cells, nullptr))
+    return false;
+  bool ok = true;
+  for (const bool pair : {false, true}) {
+    restore();
+    const bool ran =
+        pair ? nc::HcWriteRead2(dx.get(), mix.get(), inject.get(), u.get(),
+                                rw0.get(), rg0.get(), out0.get(), rw1.get(),
+                                rg1.get(), out1.get(), tokens, hidden, kEps,
+                                nullptr, nullptr, true, got1.get())
+             : nc::HcWriteRead(dx.get(), mix.get(), inject.get(), u.get(),
+                               rw0.get(), rg0.get(), out0.get(), tokens, hidden,
+                               kEps, nullptr, nullptr, true);
+    if (!ran)
+      return false;
+    const std::size_t first =
+        moved(reinterpret_cast<const __half*>(out0.get()), want0);
+    const std::size_t second = pair ? moved(got1.get(), want1) : 0;
+    std::printf("hc half rows (%s), %u rows: %zu and %zu of %zu values moved\n",
+                pair ? "pair" : "single", tokens, first, second, cells);
+    ok = ok && first == 0 && second == 0;
+  }
+  return ok;
+}
+
+/// Host bfloat16 rounding, round to nearest even: the same bits the device
+/// helper writes.
+std::uint16_t HostToBf16(float v) {
+  std::uint32_t bits;
+  std::memcpy(&bits, &v, sizeof bits);
+  if ((bits & 0x7fffffffU) > 0x7f800000U) {
+    return 0x7fc0;
+  }
+  bits += 0x7fffU + ((bits >> 16) & 1U);
+  return static_cast<std::uint16_t>(bits >> 16);
+}
+
+float HostFromBf16(std::uint16_t bits) {
+  const std::uint32_t wide = static_cast<std::uint32_t>(bits) << 16;
+  float v;
+  std::memcpy(&v, &wide, sizeof v);
+  return v;
+}
+
+/// Bfloat16 streams against the F32 route fed streams already rounded to
+/// bfloat16: read outputs agree to a few roundings, written streams match the
+/// F32 writes rounded to bfloat16.
+bool RunBf16Case(std::uint32_t tokens, std::uint32_t seed) {
+  constexpr std::uint32_t hidden = nc::kHcHidden;
+  const std::size_t n = static_cast<std::size_t>(tokens) * 3 * hidden;
+  const std::size_t row = static_cast<std::size_t>(tokens) * hidden;
+  std::vector<float> x = MakeValues(n, seed, 1.0f);
+  std::vector<std::uint16_t> xb(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    xb[i] = HostToBf16(x[i]);
+    x[i] = HostFromBf16(xb[i]);
+  }
+  const std::vector<float> rw0 = MakeValues(3, seed + 1, 1.0f);
+  const std::vector<float> rw1 = MakeValues(3, seed + 2, 1.0f);
+  const std::vector<float> inject = MakeValues(3, seed + 3, 1.0f);
+  const std::vector<float> rg0 = MakeValues(hidden, seed + 4, 1.0f);
+  const std::vector<float> rg1 = MakeValues(hidden, seed + 5, 1.0f);
+  const std::vector<float> u = MakeValues(row, seed + 6, 1.0f);
+  const std::vector<float> mix = MakeValues(9, seed + 7, 0.6f);
+
+  HipBuffer<float> dx32(n);
+  HipBuffer<std::uint16_t> dx16(n);
+  HipBuffer<float> drw0(3);
+  HipBuffer<float> drw1(3);
+  HipBuffer<float> dinject(3);
+  HipBuffer<float> drg0(hidden);
+  HipBuffer<float> drg1(hidden);
+  HipBuffer<float> du(row);
+  HipBuffer<float> dmix(9);
+  HipBuffer<float> dout0_32(row);
+  HipBuffer<float> dout1_32(row);
+  HipBuffer<float> dout0_16(row);
+  HipBuffer<float> dout1_16(row);
+  const auto upload = [&](HipBuffer<float>& to, const std::vector<float>& v) {
+    CheckHip(hipMemcpy(to.get(), v.data(), to.bytes(), hipMemcpyHostToDevice),
+             "copy");
+  };
+  upload(dx32, x);
+  upload(drw0, rw0);
+  upload(drw1, rw1);
+  upload(dinject, inject);
+  upload(drg0, rg0);
+  upload(drg1, rg1);
+  upload(du, u);
+  upload(dmix, mix);
+  CheckHip(
+      hipMemcpy(dx16.get(), xb.data(), dx16.bytes(), hipMemcpyHostToDevice),
+      "copy bf16 x");
+  auto* x16_as_f32 = reinterpret_cast<float*>(dx16.get());
+
+  bool ok = true;
+  const auto same_floats = [&](const char* what, HipBuffer<float>& a,
+                               HipBuffer<float>& b) {
+    std::vector<float> va(row);
+    std::vector<float> vb(row);
+    CheckHip(hipMemcpy(va.data(), a.get(), a.bytes(), hipMemcpyDeviceToHost),
+             "read out");
+    CheckHip(hipMemcpy(vb.data(), b.get(), b.bytes(), hipMemcpyDeviceToHost),
+             "read out");
+    // The two routes are two kernels: the compiler may fuse another product of
+    // the three-term sum, so the rows agree to a few roundings, not to the bit.
+    std::size_t off = 0;
+    float largest = 0.0f;
+    for (std::size_t i = 0; i < row; ++i) {
+      const float difference = std::fabs(va[i] - vb[i]);
+      off += !(difference <= 4e-6f);
+      largest = std::fmax(largest, difference);
+    }
+    std::printf("hc bf16 %s tokens=%u: %zu off, largest %g: %s\n", what, tokens,
+                off, static_cast<double>(largest), off == 0 ? "ok" : "FAIL");
+    return off == 0;
+  };
+  const auto same_streams = [&](const char* what) {
+    std::vector<float> vf(n);
+    std::vector<std::uint16_t> vb(n);
+    CheckHip(
+        hipMemcpy(vf.data(), dx32.get(), dx32.bytes(), hipMemcpyDeviceToHost),
+        "read f32 streams");
+    CheckHip(
+        hipMemcpy(vb.data(), dx16.get(), dx16.bytes(), hipMemcpyDeviceToHost),
+        "read bf16 streams");
+    std::size_t diffs = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      diffs += HostToBf16(vf[i]) != vb[i];
+    }
+    std::printf("hc bf16 %s tokens=%u: %zu diffs\n", what, tokens, diffs);
+    return diffs == 0;
+  };
+
+  // Pack: float streams packed in place give the uploaded bfloat16 bytes.
+  {
+    HipBuffer<float> dpack(n);
+    upload(dpack, x);
+    const bool packed =
+        nc::HcStreamsPackBf16(dpack.get(), tokens, hidden, nullptr);
+    CheckHip(hipDeviceSynchronize(), "sync pack");
+    std::vector<std::uint16_t> got(n);
+    CheckHip(hipMemcpy(got.data(), dpack.get(), got.size() * sizeof(got[0]),
+                       hipMemcpyDeviceToHost),
+             "read packed");
+    const bool same = packed && got == xb;
+    std::printf("hc bf16 pack tokens=%u: %s\n", tokens,
+                same ? "byte-equal" : "FAIL");
+    ok = same && ok;
+  }
+
+  // Reads, then fused write+read, then the standalone write.
+  const bool ran_read =
+      nc::HcRead2(dx32.get(), drw0.get(), drg0.get(), dout0_32.get(),
+                  drw1.get(), drg1.get(), dout1_32.get(), tokens, hidden, kEps,
+                  nullptr) &&
+      nc::HcRead2(x16_as_f32, drw0.get(), drg0.get(), dout0_16.get(),
+                  drw1.get(), drg1.get(), dout1_16.get(), tokens, hidden, kEps,
+                  nullptr, true);
+  CheckHip(hipDeviceSynchronize(), "sync reads");
+  ok = ran_read && ok;
+  ok = same_floats("read0", dout0_32, dout0_16) && ok;
+  ok = same_floats("read1", dout1_32, dout1_16) && ok;
+
+  const bool ran_fused =
+      nc::HcWriteRead2(dx32.get(), dmix.get(), dinject.get(), du.get(),
+                       drw0.get(), drg0.get(), dout0_32.get(), drw1.get(),
+                       drg1.get(), dout1_32.get(), tokens, hidden, kEps,
+                       nullptr) &&
+      nc::HcWriteRead2(x16_as_f32, dmix.get(), dinject.get(), du.get(),
+                       drw0.get(), drg0.get(), dout0_16.get(), drw1.get(),
+                       drg1.get(), dout1_16.get(), tokens, hidden, kEps,
+                       nullptr, nullptr, false, nullptr, true);
+  CheckHip(hipDeviceSynchronize(), "sync fused");
+  ok = ran_fused && ok;
+  ok = same_floats("write-read0", dout0_32, dout0_16) && ok;
+  ok = same_floats("write-read1", dout1_32, dout1_16) && ok;
+  ok = same_streams("write-read streams") && ok;
+
+  upload(dx32, x);
+  CheckHip(
+      hipMemcpy(dx16.get(), xb.data(), dx16.bytes(), hipMemcpyHostToDevice),
+      "restore bf16 x");
+  const bool ran_write = nc::HcWrite(dx32.get(), dmix.get(), dinject.get(),
+                                     du.get(), tokens, hidden, nullptr) &&
+                         nc::HcWrite(x16_as_f32, dmix.get(), dinject.get(),
+                                     du.get(), tokens, hidden, nullptr, true);
+  CheckHip(hipDeviceSynchronize(), "sync write");
+  ok = ran_write && ok;
+  ok = same_streams("write streams") && ok;
+  return ok;
 }
 
 }  // namespace
@@ -427,6 +741,9 @@ int main() {
   ok = RunResidualCase(nc::kHcHidden, 0x31415926u, 1e-3) && ok;
   ok = RunResidualCase(100, 0x27182818u, 1e-3) && ok;
   ok = RunResidualCase(101, 0x16180339u, 1e-3) && ok;
+  ok = RunHalfRows(128, 0x0badf00du) && ok;
+  ok = RunBf16Case(9, 0x1bf16u) && ok;
+  ok = RunBf16Case(100, 0x2bf16u) && ok;
   // Unusable arguments launch nothing.
   ok = !nc::HcRead(nullptr, nullptr, nullptr, nullptr, 1, nc::kHcHidden, kEps,
                    nullptr) &&

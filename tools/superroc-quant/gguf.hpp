@@ -8,6 +8,9 @@
 #ifndef SUPERROC_QUANT_GGUF_HPP_
 #define SUPERROC_QUANT_GGUF_HPP_
 
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -60,6 +63,7 @@ struct GgufFile {
   std::vector<std::string> shard_paths;
   std::vector<std::uint64_t> shard_databases;
   bool is_split{false};
+  int open_fd{-1};  // when set, tensors are read here and not by path
 };
 
 inline std::vector<std::uint8_t> ReadFileBytes(const std::string& path) {
@@ -89,6 +93,10 @@ inline std::uint64_t BlockBytes(Type t) {
     case (Type)14: return 210;// Q6_K
     case (Type)100: return 18;// Q4_0_ROCMFP4
     case (Type)101: return 17;// Q4_0_ROCMFP4_FAST
+    case (Type)130: return 18;// Q4_0_ROCMFP4_STEPS2
+    case (Type)131: return 17;// Q4_0_ROCMFP4_FAST_STEPS2
+    case (Type)132: return 18;// Q4_0_ROCMFP4_STEPS3
+    case (Type)133: return 17;// Q4_0_ROCMFP4_FAST_STEPS3
     case (Type)120: return 18;// G4_Q4 (split scale plane; same bytes as 100)
     case (Type)121: return 17;// G4_Q4_FAST (split scale plane; same bytes as 101)
     default: throw std::runtime_error("BlockBytes: unsupported type " + std::to_string(t));
@@ -97,7 +105,8 @@ inline std::uint64_t BlockBytes(Type t) {
 inline std::uint64_t BlockElems(Type t) {
   switch (t) {
     case (Type)2: case (Type)7: case (Type)8:
-    case (Type)100: case (Type)101: case (Type)120: case (Type)121: return 32;
+    case (Type)100: case (Type)101: case (Type)120: case (Type)121:
+    case (Type)130: case (Type)131: case (Type)132: case (Type)133: return 32;
     case (Type)11: case (Type)12:
     case (Type)13: case (Type)14: return 256;
     default: return 1;
@@ -119,6 +128,10 @@ inline std::string TypeName(Type t) {
     case (Type)14: return "Q6_K";
     case (Type)100: return "Q4_0_ROCMFP4";
     case (Type)101: return "Q4_0_ROCMFP4_FAST";
+    case (Type)130: return "Q4_0_ROCMFP4_STEPS2";
+    case (Type)131: return "Q4_0_ROCMFP4_FAST_STEPS2";
+    case (Type)132: return "Q4_0_ROCMFP4_STEPS3";
+    case (Type)133: return "Q4_0_ROCMFP4_FAST_STEPS3";
     case (Type)120: return "G4_Q4";
     case (Type)121: return "G4_Q4_FAST";
   }
@@ -249,7 +262,7 @@ struct HeaderResult {
 // load_sizes=false leaves size_bytes at 0 for every tensor (mirrors
 // LoadGgufHeaderOnly's flag above): the census reads arbitrary files with
 // types TensorNBytes cannot size, so it must parse first and size later.
-inline HeaderResult LoadHeaderStream(std::ifstream& fs, bool load_sizes = true) {
+inline HeaderResult LoadHeaderStream(std::istream& fs, bool load_sizes = true) {
   auto rd = [&](void* dst, std::size_t n) { fs.read((char*)dst, n); if (!fs) throw std::runtime_error("gguf short read"); };
   char mag[4]; rd(mag, 4);
   if (std::memcmp(mag, "GGUF", 4) != 0) throw std::runtime_error("not a GGUF");
@@ -357,10 +370,20 @@ inline void FetchTensorData(GgufFile& f, size_t i) {
   if (t.raw_loaded) return;
   if (t.shard < 0 || t.shard >= (int)f.shard_paths.size())
     throw std::runtime_error("bad shard index for " + t.name);
-  std::ifstream fs(f.shard_paths[t.shard], std::ios::binary);
-  if (!fs) throw std::runtime_error("cannot open " + f.shard_paths[t.shard]);
   std::uint64_t pos = f.shard_databases[t.shard] + t.offset;
   t.raw.resize(t.size_bytes);
+  if (f.open_fd >= 0) {  // a file that is renamed while it is read
+    for (std::uint64_t got = 0; got < t.size_bytes;) {
+      const ssize_t n = ::pread(f.open_fd, t.raw.data() + got, t.size_bytes - got, (off_t)(pos + got));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) throw std::runtime_error("gguf short tensor read " + t.name);
+      got += (std::uint64_t)n;
+    }
+    t.raw_loaded = true;
+    return;
+  }
+  std::ifstream fs(f.shard_paths[t.shard], std::ios::binary);
+  if (!fs) throw std::runtime_error("cannot open " + f.shard_paths[t.shard]);
   fs.seekg((std::streamoff)pos, std::ios::beg);
   if (!fs) throw std::runtime_error("gguf seek fail " + t.name);
   fs.read((char*)t.raw.data(), (std::streamsize)t.size_bytes);

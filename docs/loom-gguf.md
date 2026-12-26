@@ -14,7 +14,7 @@ superroc serve llm -m 'loom-gguf:/models/my-package#chat'
 
 Replace `chat` with a key in the card's `presets` object. The preset identifies a service and variant, and only the target weight selection is imported. Omit the suffix when all text bindings declare the same ordered target list. Specify a preset to disambiguate multiple lists. The first `#` separates the preset, so package directory names containing that character are unsupported.
 
-Use `recipe` to inspect the target before serving. This checks the reader path and architecture. The model-specific executor still checks tensor types, shapes and required metadata. An ordinary GGUF path continues through the existing loader. To use a separate compatible drafter or projector with Super Roc, give its actual GGUF path to the corresponding native option. No companion file is activated automatically by this importer.
+Use `recipe` to inspect the target before serving. This checks the reader path and architecture. The model-specific executor still checks tensor types, shapes and required metadata. An ordinary GGUF path continues through the existing loader. `serve llm` also loads the package's draft and vision companions when they are compatible, unless `--companions off` is given. A flag on the command line (`--speculative`, `--mtp-model`, `--dflash-model`, `--dspark-model`, `--draft-tokens` or `--mmproj`) wins over the bundle entry it replaces.
 
 ## Supported format
 
@@ -25,7 +25,7 @@ Use `recipe` to inspect the target before serving. This checks the reader path a
 
 Use a trusted, stable package directory. Verify the publisher's file digests before loading. This importer does not authenticate origins or verify a fetch lock. It rejects absolute or parent-traversing parameter names, resolved paths outside the package, duplicate files, non-text bindings, partitioned variants, file transforms, missing weights and unsupported layouts. A card containing only programs or Safetensors cannot be imported by this route.
 
-The importer does not apply Loom sampling, context, chat template, tokenizer, service, hardware, vision, draft or other program configuration. For Loom program behavior use a dedicated Loom runtime. The `loom-gguf:` prefix is deliberately separate.
+The importer itself applies no Loom sampling, context, chat template, tokenizer, service, hardware or other program configuration. The `serve llm` bundle adds the package's draft and tower files. For Loom program behavior use a dedicated Loom runtime. The `loom-gguf:` prefix is deliberately separate.
 
 ## Test
 

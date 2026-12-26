@@ -28,6 +28,10 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "tests/testing/arguments.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -68,8 +72,8 @@ double MaxAbsDiff(std::span<const float> a, std::span<const float> b) {
   double worst = 0.0;
   for (std::size_t i = 0; i < a.size(); ++i) {
     const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-    if (d > worst) {
-      worst = d;
+    if (OrInf(d) > worst) {
+      worst = OrInf(d);
     }
   }
   return worst;
@@ -77,7 +81,9 @@ double MaxAbsDiff(std::span<const float> a, std::span<const float> b) {
 
 }  // namespace
 
-int main(int argc, const char* const* argv) {
+int main(int argc, char** argv) {
+  if (!superroc::test::ExpandArguments(argc, argv))
+    return kSkipped;
   if (argc < 3) {
     std::cerr << "usage: inkling2_verify_rounds_partial_test <gguf> <ppl-text> "
                  "[mask] [rows]\n";
@@ -182,8 +188,8 @@ int main(int argc, const char* const* argv) {
         const int cmp = std::memcmp(
             vrow.data(), ref, static_cast<std::size_t>(vocab) * sizeof(float));
         const double w = MaxAbsDiff(vrow, {ref, vocab});
-        if (w > worst) {
-          worst = w;
+        if (OrInf(w) > worst) {
+          worst = OrInf(w);
         }
         if (cmp != 0 && bad_row < 0) {
           bad_row = i;

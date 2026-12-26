@@ -172,6 +172,11 @@ std::optional<std::string> NorthRender(
           AppendContent(out, content_spans, message.thought);
           out.append("<|END_THINKING|>");
         }
+        // The template leaves out text beside a call. The model wrote it and
+        // the client sent it back, so it stays.
+        if (!message.content.empty()) {
+          AppendTextBlock(out, content_spans, message, false);
+        }
         out.append("<|START_ACTION|>[");
         for (std::size_t i = 0; i < message.tool_calls.size(); ++i) {
           const ChatMessage::ToolCall& call = message.tool_calls[i];

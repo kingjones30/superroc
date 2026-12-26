@@ -28,6 +28,9 @@
 #include <vector>
 
 #include "src/models/glimmer/vision/encoder.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -172,7 +175,8 @@ Metric Compare(const std::vector<float>& got, const NpyArray& reference) {
       row_dot += a * b;
       row_got += a * a;
       row_ref += b * b;
-      metric.max_abs_diff = std::max(metric.max_abs_diff, std::fabs(a - b));
+      metric.max_abs_diff =
+          std::max(metric.max_abs_diff, OrInf(std::fabs(a - b)));
     }
     const double cosine =
         row_dot / (std::sqrt(row_got) * std::sqrt(row_ref) + 1e-30);

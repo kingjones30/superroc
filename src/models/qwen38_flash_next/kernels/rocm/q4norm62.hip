@@ -146,7 +146,108 @@ __global__ void Norm62Kernel(float* res, const float* block, const float* inject
     QuantizeQ8_1Lane(v, q8, i);
   }
 }
+/// MoeEpilogueKernel's eight-slot result for one element, in that
+/// kernel's expression and Materialize points.
+__device__ __forceinline__ float MoeFusedBlockValue8(const float* down,
+                                                     const float* weights,
+                                                     float shared, float sg,
+                                                     unsigned t, unsigned i) {
+  constexpr unsigned D = 2048;
+  float w[8];
+  float v[8];
+#pragma unroll
+  for (unsigned s = 0; s < 8; ++s) {
+    w[s] = weights[t * 8 + s];
+    v[s] = down[(static_cast<std::size_t>(t) * 8 + s) * D + i];
+  }
+  float acc = Materialize(0.0f);
+#pragma unroll
+  for (unsigned s = 0; s < 8; ++s) acc = Materialize(acc + w[s] * v[s]);
+  return acc + sg * shared;
+}
+
+// Norm62Kernel with the eight-slot epilogue formed per element.
+__global__ void Norm62Moe8Kernel(float* res, const float* down,
+                                 const float* weights, const float* inject,
+                                 const float* gamma, float* xn, void* q8,
+                                 float eps, const float* shared_out,
+                                 const float* gate,
+                                 std::uint32_t gate_stride) {
+  constexpr unsigned Groups = 2;
+  constexpr unsigned D = 2048;
+  constexpr unsigned prefix = 4;
+  constexpr unsigned tail = 4;
+  const unsigned group = threadIdx.x >> 8, lane = threadIdx.x & 255;
+  const unsigned first = group ? prefix + (group - 1) * tail : 0;
+  const unsigned count = group ? tail : prefix;
+  const unsigned t = blockIdx.x, s = blockIdx.y;
+  const unsigned row = t * 4 + s;
+  const float* parts = inject + row * 8;
+  float r[prefix], g[prefix], z[prefix];
+  const float sg = SigmoidF(gate[t * gate_stride]);
+  const InjectParts logit(parts, 8);
+#pragma unroll
+  for (unsigned j = 0; j < prefix; ++j) {
+    if (j >= count) continue;
+    const unsigned i = lane + (first + j) * 256;
+    r[j] = res[row * D + i];
+    g[j] = gamma[s * D + i];
+    z[j] = shared_out[t * D + i];
+  }
+  const float w = 2.0f * SigmoidF(logit.Sum() / 4.f);
+  __shared__ float suffix[8 - prefix][256];
+  __shared__ float partial[8];
+  float ss = 0.f;
+#pragma unroll
+  for (unsigned j = 0; j < prefix; ++j) {
+    if (j >= count) continue;
+    const unsigned i = lane + (first + j) * 256;
+    const float b = MoeFusedBlockValue8(down, weights, z[j], sg, t, i);
+    r[j] = r[j] + b * w;
+    res[row * D + i] = r[j];
+    if (group) suffix[first + j - prefix][lane] = r[j];
+    else ss = Materialize(ss + r[j] * r[j]);
+  }
+  NormBarrier();
+  if (!group) {
+#pragma unroll
+    for (unsigned j = 0; j < 8 - prefix; ++j) {
+      const float next = suffix[j][lane];
+      ss = Materialize(ss + next * next);
+    }
+    ss = WaveSum(ss);
+    if (!(lane & 31)) partial[lane / 32] = ss;
+  }
+  NormBarrier();
+  float total = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) total += partial[j];
+  const float scale = rsqrtf(total / static_cast<float>(D) + eps);
+#pragma unroll
+  for (unsigned j = 0; j < prefix; ++j) {
+    if (j >= count) continue;
+    const unsigned i = row * D + lane + (first + j) * 256;
+    const float v = r[j] * scale * g[j];
+    xn[i] = v;
+    QuantizeQ8_1Lane(v, q8, i);
+  }
+}
 }  // namespace
+
+bool Q4Norm62Moe8(float* res, const float* down, const float* weights,
+                  const float* inject, const float* gamma, float* xn,
+                  void* q8, float eps, const float* shared_out,
+                  const float* gate, std::uint32_t gate_stride, unsigned n,
+                  hipStream_t stream) {
+  if (n < 1 || n > 8 || !res || !down || !weights || !inject || !gamma ||
+      !xn || !q8 || !shared_out || !gate)
+    return false;
+  LfnNoteLaunch();
+  Norm62Moe8Kernel<<<dim3(n, 4), 512, 0, stream>>>(
+      res, down, weights, inject, gamma, xn, q8, eps, shared_out, gate,
+      gate_stride);
+  return hipGetLastError() == hipSuccess;
+}
 
 bool Q4Norm62(float* res, const float* block, const float* inject,
                const float* gamma, float* xn, void* q8, float eps,

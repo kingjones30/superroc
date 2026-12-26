@@ -1,14 +1,17 @@
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "src/core/env.hpp"
 #include <cmath>
 
 #include "src/core/rocm_fp4/superroc_fp4_gemm.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_moe_group.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_moe_prefill_situ.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_wmma.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"  // MOEX:
@@ -138,6 +141,11 @@ bool KatMoeDrain() {
 struct KatSyncProf {
   int chunk = 0;
   long drain = 0, order = 0, ensure = 0, other = 0;
+  // The F16 experts: calls, the layers' passes that ran again at shift 4, 6 and
+  // 8, those with a token that overflowed there too, and the number of those
+  // tokens out of all.
+  long f16_calls = 0, f16_again[3] = {}, f16_beyond = 0;
+  long long f16_tokens = 0, f16_beyond_tokens = 0;
 };
 
 KatSyncProf& KatSync() {
@@ -150,6 +158,11 @@ void KatSyncProfDump() {
   std::printf(
       "KAT_SYNC_PROF chunk=%d drain=%ld order=%ld ensure=%ld other=%ld\n",
       c.chunk, c.drain, c.order, c.ensure, c.other);
+  std::printf(
+      "KAT_SYNC_PROF f16_calls=%ld again_at_4=%ld again_at_6=%ld "
+      "again_at_8=%ld past_8=%ld tokens=%lld tokens_past_8=%lld\n",
+      c.f16_calls, c.f16_again[0], c.f16_again[1], c.f16_again[2], c.f16_beyond,
+      c.f16_tokens, c.f16_beyond_tokens);
   std::fflush(stdout);
 }
 
@@ -225,37 +238,51 @@ struct KatScratch {
   // Sized for one routed sub-batch (SUPERROC_KAT_SUB_TOKENS tokens, default
   // 1024) and for a dense shared expert over the whole chunk
   // (n_tokens <= 4096). Each buffer tracks its own size.
-  int Ensure(int n_tokens, int n_used, int n_expert, int hidden, int n_ff) {
+  using Sizes = std::array<std::size_t, 16>;  // the order of Buffers()
+  static Sizes SizesFor(int n_tokens, int n_used, int n_expert, int hidden,
+                        int n_ff) {
     const int sub = std::min(n_tokens, KatSubTokens());
     const int slots = sub * n_used;
     const int groups = n_expert + slots / kGroupCap + 2;
-    const int gate_n = std::max(slots * n_ff, n_tokens * n_ff);
-    const int down_n = slots * hidden;
+    const auto gate =
+        static_cast<std::size_t>(std::max(slots, n_tokens)) * n_ff;
     const int tiles =
         std::max(GroupQ8Tiles(slots, n_expert), DenseQ8Tiles(n_tokens));
-    int rc = OrderEvent();
-    if (rc != SUPERROC_FP4_OK)
-      return rc;
-    const auto need = [&](KatBuf& b, std::size_t n) {
-      return rc == SUPERROC_FP4_OK ? (rc = b.Need(n)) : rc;
+    const auto ints = [](int n) {
+      return static_cast<std::size_t>(n) * sizeof(int);
     };
-    need(slot_tok, static_cast<std::size_t>(slots) * sizeof(int));
-    need(slot_w, static_cast<std::size_t>(slots) * sizeof(float));
-    need(token_slots, static_cast<std::size_t>(slots) * sizeof(int));
-    need(slot_dest, static_cast<std::size_t>(slots) * sizeof(int));
-    need(grp_e, static_cast<std::size_t>(groups) * sizeof(int));
-    need(grp_off, static_cast<std::size_t>(groups) * sizeof(int));
-    need(grp_cnt, static_cast<std::size_t>(groups) * sizeof(int));
-    need(grp_zp, static_cast<std::size_t>(groups + 1) * sizeof(int));
-    need(grp_zb, static_cast<std::size_t>(groups + 1) * sizeof(int));
-    need(hdr,
-         static_cast<std::size_t>(SUPERROC_FP4_LS1_HDR_WORDS) * sizeof(int));
-    need(gate_e, static_cast<std::size_t>(gate_n) * sizeof(float));
-    need(up_e, static_cast<std::size_t>(gate_n) * sizeof(float));
-    need(hs, static_cast<std::size_t>(gate_n) * sizeof(float));
-    need(down_e, static_cast<std::size_t>(down_n) * sizeof(float));
-    need(q8_e, Q8Bytes(tiles, hidden));
-    need(q8_h, Q8Bytes(tiles, n_ff));
+    static_assert(sizeof(int) == sizeof(float));
+    return {ints(slots),
+            ints(slots),
+            ints(slots),
+            ints(slots),
+            ints(groups),
+            ints(groups),
+            ints(groups),
+            ints(groups + 1),
+            ints(groups + 1),
+            ints(SUPERROC_FP4_LS1_HDR_WORDS),
+            gate * sizeof(float),
+            gate * sizeof(float),
+            gate * sizeof(float),
+            static_cast<std::size_t>(slots) * hidden * sizeof(float),
+            Q8Bytes(tiles, hidden),
+            Q8Bytes(tiles, n_ff)};
+  }
+
+  std::array<KatBuf*, 16> Buffers() {
+    return {&slot_tok, &slot_w, &token_slots, &slot_dest, &grp_e,  &grp_off,
+            &grp_cnt,  &grp_zp, &grp_zb,      &hdr,       &gate_e, &up_e,
+            &hs,       &down_e, &q8_e,        &q8_h};
+  }
+
+  int Ensure(int n_tokens, int n_used, int n_expert, int hidden, int n_ff) {
+    int rc = OrderEvent();
+    const auto sizes = SizesFor(n_tokens, n_used, n_expert, hidden, n_ff);
+    const auto buffers = Buffers();
+    for (std::size_t i = 0; rc == SUPERROC_FP4_OK && i < buffers.size(); ++i) {
+      rc = buffers[i]->Need(sizes[i]);
+    }
     return rc;
   }
 };
@@ -301,16 +328,24 @@ namespace fn_rocm = superroc::models::qwen38_flash_next::rocm;
 // With `nonfinite` set, a non-finite sum also stores 1 there: an F16 store
 // that overflowed (to infinity) upstream reaches every sum it feeds, so one
 // flag covers the gate/up and the down stores. y itself is unchanged.
+// `token_flags` then marks the tokens it happened to. With `only` set the sum
+// is written for the tokens marked there and every other token keeps its
+// bytes: a second pass at a larger shift touches the overflowed tokens alone.
 __global__ void MoeF16CombineKernel(const __half* __restrict__ down_half,
                                     const float* __restrict__ weights,
                                     float* __restrict__ y, int n_tokens,
                                     int n_used, int hidden, float down_scale,
-                                    int* __restrict__ nonfinite) {
+                                    int* __restrict__ nonfinite,
+                                    int* __restrict__ token_flags,
+                                    const int* __restrict__ only) {
   const long long i =
       static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   const long long n = static_cast<long long>(n_tokens) * hidden;
   if (i < n) {
     const int t = static_cast<int>(i / hidden);
+    if (only != nullptr && only[t] == 0) {
+      return;
+    }
     const int col = static_cast<int>(i - static_cast<long long>(t) * hidden);
     const float* w = weights + static_cast<std::size_t>(t) * n_used;
     const __half* rows = down_half +
@@ -323,6 +358,112 @@ __global__ void MoeF16CombineKernel(const __half* __restrict__ down_half,
     y[i] = acc;
     if (nonfinite != nullptr && !isfinite(acc)) {
       *nonfinite = 1;
+      token_flags[t] = 1;
+    }
+  }
+}
+
+// The F32 value is rounded before it is narrowed: without the fence the
+// compiler folds both into one instruction that rounds once.
+__device__ __forceinline__ __half NarrowRounded(float value) {
+  asm volatile("" : "+v"(value));
+  return __float2half_rn(value);
+}
+
+constexpr int kTailThreads = 256;
+constexpr int kTailDim = 2048;
+
+// QwenMoeRowTail: one token's row per block. The routed sum is formed as in
+// MoeF16CombineKernel, or read from `y`. The square sums are added in the order
+// of BatchedRMSNormKernel: over the thread's columns, then halving the 256
+// threads, here after one barrier (every wave repeats the last steps for
+// itself). A row with a sum that is not finite is not written, only marked.
+template<bool FromY>
+__global__ void MoeRowTailKernel(
+    const __half* __restrict__ down_half, const float* __restrict__ weights,
+    const float* __restrict__ y, const float* __restrict__ shared,
+    float* __restrict__ hidden, const float* __restrict__ next_norm,
+    __half* __restrict__ next_half, int n_used, float down_scale, float eps,
+    int* __restrict__ nonfinite, int* __restrict__ token_flags,
+    const int* __restrict__ only) {
+  constexpr int kItems = kTailDim / kTailThreads;
+  const std::size_t t = blockIdx.x;
+  if (only != nullptr && only[t] == 0) {
+    return;
+  }
+  const int tid = threadIdx.x;
+  const std::size_t base = t * kTailDim;
+  const float* w = weights + t * n_used;
+  const __half* rows = down_half + base * n_used;
+  float value[kItems];
+  float sum_sq = 0.0F;
+  bool bad = false;
+#pragma unroll
+  for (int j = 0; j < kItems; ++j) {
+    const int col = tid + j * kTailThreads;
+    float acc = 0.0F;
+    if constexpr (FromY) {
+      acc = y[base + col];
+    } else {
+      for (int s = 0; s < n_used; ++s) {
+        acc = __fmaf_rn(
+            w[s], __half2float(rows[s * kTailDim + col]) * down_scale, acc);
+      }
+      bad = bad || !isfinite(acc);
+    }
+    if (shared != nullptr) {
+      acc = __fadd_rn(acc, shared[base + col]);
+    }
+    const float v = __fadd_rn(hidden[base + col], acc);
+    value[j] = v;
+    sum_sq = __fmaf_rn(v, v, sum_sq);
+  }
+  __shared__ float sums[kTailThreads];
+  __shared__ unsigned marks[kTailThreads / 32];
+  sums[tid] = sum_sq;
+  const int lane = tid & 31;
+  if constexpr (!FromY) {
+    const unsigned mask = __ballot(bad);
+    if (lane == 0) {
+      marks[tid / 32] = mask;
+    }
+  }
+  __syncthreads();
+  if constexpr (!FromY) {
+    if (nonfinite != nullptr) {
+      unsigned any = 0;
+#pragma unroll
+      for (int i = 0; i < kTailThreads / 32; ++i) {
+        any |= marks[i];
+      }
+      if (any != 0) {
+        if (tid == 0) {
+          *nonfinite = 1;
+          token_flags[t] = 1;
+        }
+        return;
+      }
+    }
+  }
+  float inv_rms = 0.0F;
+  if (next_norm != nullptr) {
+    const float* p = sums + lane;
+    float total = ((p[0] + p[128]) + (p[64] + p[192])) +
+                  ((p[32] + p[160]) + (p[96] + p[224]));
+#pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2) {
+      total += __shfl_down(total, offset);
+    }
+    total = __shfl(total, 0);
+    inv_rms = rsqrtf((total / static_cast<float>(kTailDim)) + eps);
+  }
+#pragma unroll
+  for (int j = 0; j < kItems; ++j) {
+    const int col = tid + j * kTailThreads;
+    hidden[base + col] = value[j];
+    if (next_norm != nullptr) {
+      next_half[base + col] =
+          NarrowRounded(__fmul_rn(value[j] * inv_rms, next_norm[col]));
     }
   }
 }
@@ -378,59 +519,65 @@ struct F16MoeScratch {
   KatBuf nonfinite;
   F16HostBuf nonfinite_host;
   bool nonfinite_zeroed = false;
+  // One int per token: `flags` marks the tokens whose sum was not finite and
+  // stays zero between calls, `retry` those the next pass writes.
+  KatBuf flags, retry;
+  std::size_t flags_zeroed = 0;  // bytes of `flags` cleared so far
+
+  using Sizes = std::array<std::size_t, 12>;  // the order of Buffers()
+  static Sizes SizesFor(int n_tokens, int n_used, int n_expert, int hidden,
+                        int n_ff) {
+    const std::size_t slots = static_cast<std::size_t>(n_tokens) * n_used;
+    const std::size_t experts = static_cast<std::size_t>(n_expert);
+    const std::size_t rows =
+        fn_rocm::RoutedCompactRows(slots, experts) * sizeof(std::int32_t);
+    // Same upper bound the Flash-Next block map is sized with
+    // (32 * ((slots + experts * 15) / 16 + experts + 1) entries).
+    const std::size_t cap = 32 * ((slots + experts * 15) / 16 + experts + 1);
+    return {experts * sizeof(std::uint32_t),
+            (experts + 1) * sizeof(std::int32_t),
+            experts * sizeof(std::int32_t),
+            rows,
+            rows,
+            cap * sizeof(std::int32_t),
+            static_cast<std::size_t>(n_tokens) * hidden * sizeof(__half),
+            slots * static_cast<std::size_t>(n_ff) * sizeof(__half),
+            slots * static_cast<std::size_t>(hidden) * sizeof(__half),
+            sizeof(int),
+            static_cast<std::size_t>(n_tokens) * sizeof(int),
+            static_cast<std::size_t>(n_tokens) * sizeof(int)};
+  }
+
+  std::array<KatBuf*, 12> Buffers() {
+    return {&counts, &bounds,  &cursors,   &rows_token, &rows_slot, &blocks,
+            &x_half, &up_half, &down_half, &nonfinite,  &flags,     &retry};
+  }
 
   int Ensure(int n_tokens, int n_used, int n_expert, int hidden, int n_ff,
              hipStream_t stream) {
-    const std::size_t slots = static_cast<std::size_t>(n_tokens) * n_used;
-    const std::size_t experts = static_cast<std::size_t>(n_expert);
-    const std::size_t compact = fn_rocm::RoutedCompactRows(slots, experts);
-    // Same upper bound the Flash-Next block map is sized with
-    // (32 * ((slots + experts * 15) / 16 + experts + 1) entries).
-    const std::size_t cap =
-        32 * ((slots + experts * 15) / 16 + experts + 1);
+    const Sizes sizes = SizesFor(n_tokens, n_used, n_expert, hidden, n_ff);
+    const auto buffers = Buffers();
+    const std::size_t need_counts = sizes[0];
+    const std::size_t need_blocks = sizes[5];
     // Drain the previous call's queued kernels/uploads before any
     // free+reallocate below. Steady state (no growth) skips the sync.
-    const std::size_t need_counts = experts * sizeof(std::uint32_t);
-    const std::size_t need_bounds = (experts + 1) * sizeof(std::int32_t);
-    const std::size_t need_cursors = experts * sizeof(std::int32_t);
-    const std::size_t need_rows = compact * sizeof(std::int32_t);
-    const std::size_t need_blocks = cap * sizeof(std::int32_t);
-    const std::size_t need_x =
-        static_cast<std::size_t>(n_tokens) * hidden * sizeof(__half);
-    const std::size_t need_up =
-        slots * static_cast<std::size_t>(n_ff) * sizeof(__half);
-    const std::size_t need_down =
-        slots * static_cast<std::size_t>(hidden) * sizeof(__half);
-    if (counts.WouldGrow(need_counts) || bounds.WouldGrow(need_bounds) ||
-        cursors.WouldGrow(need_cursors) || rows_token.WouldGrow(need_rows) ||
-        rows_slot.WouldGrow(need_rows) || blocks.WouldGrow(need_blocks) ||
-        x_half.WouldGrow(need_x) || up_half.WouldGrow(need_up) ||
-        down_half.WouldGrow(need_down) ||
-        counts_host.WouldGrow(need_counts) ||
-        blocks_host.WouldGrow(need_blocks)) {
-      if (hipStreamSynchronize(stream) != hipSuccess) {
-        return SUPERROC_FP4_ERR_HIP;
-      }
+    bool grows = counts_host.WouldGrow(need_counts) ||
+                 blocks_host.WouldGrow(need_blocks);
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+      grows = grows || buffers[i]->WouldGrow(sizes[i]);
+    }
+    if (grows && hipStreamSynchronize(stream) != hipSuccess) {
+      return SUPERROC_FP4_ERR_HIP;
     }
     int rc = SUPERROC_FP4_OK;
-    const auto need = [&](KatBuf& b, std::size_t n) {
-      return rc == SUPERROC_FP4_OK ? (rc = b.Need(n)) : rc;
-    };
+    for (std::size_t i = 0; rc == SUPERROC_FP4_OK && i < buffers.size(); ++i) {
+      rc = buffers[i]->Need(sizes[i]);
+    }
     const auto need_host = [&](F16HostBuf& b, std::size_t n) {
       return rc == SUPERROC_FP4_OK ? (rc = b.Need(n)) : rc;
     };
-    need(counts, need_counts);
-    need(bounds, need_bounds);
-    need(cursors, need_cursors);
-    need(rows_token, need_rows);
-    need(rows_slot, need_rows);
-    need(blocks, need_blocks);
-    need(x_half, need_x);
-    need(up_half, need_up);
-    need(down_half, need_down);
     need_host(counts_host, need_counts);
     need_host(blocks_host, need_blocks);
-    need(nonfinite, sizeof(int));
     need_host(nonfinite_host, sizeof(int));
     return rc;
   }
@@ -699,6 +846,67 @@ int RoutedSub(int qtype, const void* gate, const void* up, const void* down,
 
 }  // namespace
 
+std::size_t KatMoeGroupedScratchBytes(int n_tokens, int n_used, int n_expert,
+                                      int hidden, int n_ff, int shared_ff) {
+  // The shared expert takes the same buffers for the whole pass.
+  const auto routed =
+      KatScratch::SizesFor(n_tokens, n_used, n_expert, hidden, n_ff);
+  const auto shared = KatScratch::SizesFor(n_tokens, 1, 1, hidden, shared_ff);
+  std::size_t bytes = 0;
+  for (std::size_t i = 0; i < routed.size(); ++i) {
+    bytes += std::max(routed[i], shared[i]);
+  }
+  return bytes;
+}
+
+std::size_t KatMoeGroupedScratchHeldBytes() {
+  std::size_t bytes = 0;
+  for (const KatBuf* buffer : Scratch().Buffers()) {
+    bytes += buffer->bytes;
+  }
+  return bytes;
+}
+
+std::size_t QwenMoeRoutedF16ScratchBytes(int n_tokens, int n_used, int n_expert,
+                                         int hidden, int n_ff) {
+  std::size_t bytes = 0;
+  for (const std::size_t size :
+       F16MoeScratch::SizesFor(n_tokens, n_used, n_expert, hidden, n_ff)) {
+    bytes += size;
+  }
+  return bytes;
+}
+
+std::size_t QwenMoeRoutedF16ScratchHeldBytes() {
+  std::size_t bytes = 0;
+  for (const KatBuf* buffer : F16Scratch().Buffers()) {
+    bytes += buffer->bytes;
+  }
+  return bytes;
+}
+
+bool ReserveQwenMoeRoutedF16Scratch(int n_tokens, int n_used, int n_expert,
+                                    int hidden, int n_ff) {
+  F16MoeScratch& s = F16Scratch();
+  const std::size_t held = QwenMoeRoutedF16ScratchHeldBytes();
+  if (s.Ensure(n_tokens, n_used, n_expert, hidden, n_ff, nullptr) ==
+      SUPERROC_FP4_OK) {
+    return true;
+  }
+  // The refusal is this function's answer, not an error of the next launch.
+  (void)hipGetLastError();
+  // Buffers another engine of this process still uses are not ours to free.
+  if (held == 0) {
+    for (KatBuf* buffer : s.Buffers()) {
+      if (buffer->p != nullptr) {
+        (void)hipFree(buffer->p);
+        *buffer = {};
+      }
+    }
+  }
+  return false;
+}
+
 int LaunchKatMoeRoutedGrouped(int qtype, const void* gate, const void* up,
                               const void* down, const float* x, const int* ids,
                               const float* weights, int n_tokens, int n_used,
@@ -842,6 +1050,15 @@ bool MoeF16ExpertsOn() {
   return on;
 }
 
+int MoeF16MinRows() {
+  static const int rows = [] {
+    const char* e = std::getenv("SUPERROC_MOE_F16_ROWS");
+    const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 2;
+    return v >= 2 && v <= 128 ? static_cast<int>(v) : 2;
+  }();
+  return rows;
+}
+
 // Power-of-two shift on the F16 intermediates (opt-in
 // SUPERROC_MOE_F16_SHIFT; read once, default 0; 0/4/6/8 allowed, else 0).
 int MoeF16Shift() {
@@ -945,21 +1162,115 @@ bool F16CheckOne(const void* p, bool half, long long n, hipStream_t stream,
   return true;
 }
 
-int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
-                           const void* down, const float* x, const int* ids,
-                           const float* weights, int n_tokens, int n_used,
-                           int n_expert, int hidden, int n_ff, float* y,
-                           hipStream_t stream) {
+namespace {
+
+// Tokens whose products fit F16 at no shift take the grouped experts, a few at
+// a time and apart from the rest of their pass. That route computes each row by
+// itself. So neither what such a token gets nor the route of the others depends
+// on where the prompt was cut. `marks` holds one int per token. The F16
+// products are done here, and their buffers take the gathered rows.
+int GroupedForMarkedTokens(F16MoeScratch& s, const int* marks, int qtype,
+                           const void* gate, const void* up, const void* down,
+                           const float* x, const int* ids, const float* weights,
+                           int n_tokens, int n_used, int n_expert, int hidden,
+                           int n_ff, float* y, hipStream_t stream,
+                           bool gelu) {
+  constexpr std::size_t kAtOnce = 64;
+  const std::size_t row = static_cast<std::size_t>(hidden);
+  const std::size_t used = static_cast<std::size_t>(n_used);
+  const std::size_t few = std::min<std::size_t>(
+      {kAtOnce, s.down_half.bytes / (row * sizeof(float)),
+       s.x_half.bytes / (row * sizeof(float)),
+       s.up_half.bytes / (used * (sizeof(int) + sizeof(float)))});
+  if (few == 0) return SUPERROC_FP4_ERR_ARG;
+  float* few_x = s.down_half.As<float>();
+  float* few_y = s.x_half.As<float>();
+  int* few_ids = s.up_half.As<int>();
+  float* few_weights = s.up_half.As<float>() + few * used;
+
+  std::vector<int> marked(static_cast<std::size_t>(n_tokens));
+  if (hipStreamSynchronize(stream) != hipSuccess ||
+      hipMemcpy(marked.data(), marks, marked.size() * sizeof(int),
+                hipMemcpyDeviceToHost) != hipSuccess) {
+    return SUPERROC_FP4_ERR_HIP;
+  }
+  std::vector<std::size_t> tokens;
+  for (std::size_t t = 0; t < marked.size(); ++t) {
+    if (marked[t] != 0) tokens.push_back(t);
+  }
+  if (KatSyncProfOn()) {
+    ++KatSync().f16_beyond;
+    KatSync().f16_beyond_tokens += static_cast<long long>(tokens.size());
+  }
+  const auto copy = [&](void* to, const void* from, std::size_t bytes) {
+    return hipMemcpyAsync(to, from, bytes, hipMemcpyDeviceToDevice, stream) ==
+           hipSuccess;
+  };
+  for (std::size_t at = 0; at < tokens.size(); at += few) {
+    const std::size_t m = std::min(few, tokens.size() - at);
+    bool ok = true;
+    for (std::size_t i = 0; i < m && ok; ++i) {
+      const std::size_t t = tokens[at + i];
+      ok = copy(few_x + i * row, x + t * row, row * sizeof(float)) &&
+           copy(few_ids + i * used, ids + t * used, used * sizeof(int)) &&
+           copy(few_weights + i * used, weights + t * used,
+                used * sizeof(float));
+    }
+    if (!ok || hipStreamSynchronize(stream) != hipSuccess) {
+      return SUPERROC_FP4_ERR_HIP;
+    }
+    const int rows = static_cast<int>(m);
+    const int rc =
+        gelu
+            ? superroc_fp4_moe_prefill_gelu(qtype, gate, down, few_x, few_ids,
+                                            few_weights, rows, n_used, n_expert,
+                                            hidden, n_ff, few_y, stream)
+            : LaunchKatMoeRoutedGrouped(qtype, gate, up, down, few_x, few_ids,
+                                        few_weights, rows, n_used, n_expert,
+                                        hidden, n_ff, few_y, stream);
+    if (rc != SUPERROC_FP4_OK) return rc;
+    // That route also launches on the default stream.
+    if (hipStreamSynchronize(nullptr) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+      return SUPERROC_FP4_ERR_HIP;
+    }
+    for (std::size_t i = 0; i < m && ok; ++i) {
+      ok = copy(y + tokens[at + i] * row, few_y + i * row, row * sizeof(float));
+    }
+    if (!ok || hipStreamSynchronize(stream) != hipSuccess) {
+      return SUPERROC_FP4_ERR_HIP;
+    }
+  }
+  return SUPERROC_FP4_OK;
+}
+
+// `gelu`: the experts of LaunchGeluMoeRoutedF16, `up` points at the up rows of
+// expert 0 inside the tensor `gate`. They take every row count, so that a row
+// has the same bits in a pass of any length.
+int RoutedF16(int qtype, const void* gate, const void* up, const void* down,
+              const float* x, const int* ids, const float* weights,
+              int n_tokens, int n_used, int n_expert, int hidden, int n_ff,
+              float* y, hipStream_t stream, bool gelu, QwenMoeRowTail* tail) {
+  if (tail != nullptr) {
+    tail->partial = false;
+    if (!QwenMoeRowTailFits(static_cast<std::size_t>(hidden)) ||
+        tail->shared == nullptr || tail->hidden == nullptr ||
+        (tail->next_norm != nullptr && tail->next_half == nullptr)) {
+      return SUPERROC_FP4_ERR_ARG;
+    }
+  }
+  const bool ready_half = tail != nullptr && tail->x_half != nullptr;
   // Not taken: the caller keeps today's grouped path.
   if ((qtype != SUPERROC_FP4_Q4_0_ROCMFP4 &&
        qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) ||
-      n_tokens < 128 ||
-      (hidden % 64) != 0 || (n_ff % 64) != 0 || n_expert > 1024 ||
-      n_used < 1 || n_used > 8) {
+      (n_tokens < MoeF16MinRows() && !gelu) ||
+      (hidden % (gelu ? 256 : 64)) != 0 || (n_ff % 64) != 0 ||
+      n_expert > 1024 || n_used < 1 || n_used > 8) {
     return 1;
   }
   if (n_expert <= 0 || gate == nullptr || up == nullptr || down == nullptr ||
-      x == nullptr || ids == nullptr || weights == nullptr || y == nullptr) {
+      (x == nullptr && !ready_half) || ids == nullptr || weights == nullptr ||
+      (y == nullptr && tail == nullptr)) {
     return SUPERROC_FP4_ERR_ARG;
   }
   const long long slots_ll = static_cast<long long>(n_tokens) * n_used;
@@ -976,7 +1287,8 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
   std::int32_t* rows_token = s.rows_token.As<std::int32_t>();
   std::int32_t* rows_slot = s.rows_slot.As<std::int32_t>();
   std::int32_t* blocks = s.blocks.As<std::int32_t>();
-  __half* x_half = s.x_half.As<__half>();
+  const __half* x_half = ready_half ? static_cast<const __half*>(tail->x_half)
+                                    : s.x_half.As<__half>();
   __half* up_half = s.up_half.As<__half>();
   __half* down_half = s.down_half.As<__half>();
 
@@ -1037,7 +1349,7 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
   }
 
   // Per-call counter for the check line below.
-  const bool check = MoeF16CheckOn();
+  const bool check = tail == nullptr && MoeF16CheckOn();
   static int f16check_call = 0;
   const int my_call = check ? ++f16check_call : 0;
 
@@ -1047,9 +1359,11 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
                          static_cast<std::uint32_t>(n_tokens),
                          static_cast<std::uint32_t>(n_used),
                          static_cast<std::uint32_t>(n_expert), stream);
-  fn_rocm::NarrowActivations(x, x_half, false,
-                             static_cast<std::size_t>(n_tokens) * hidden,
-                             stream);
+  if (!ready_half) {
+    fn_rocm::NarrowActivations(x, s.x_half.As<__half>(), false,
+                               static_cast<std::size_t>(n_tokens) * hidden,
+                               stream);
+  }
   float x_max = -1.0F;
   long long x_nf = -1;
   float xh_max = -1.0F;
@@ -1083,6 +1397,20 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
     }
     s.nonfinite_zeroed = true;
   }
+  int* flags = guard ? s.flags.As<int>() : nullptr;
+  int* retry = s.retry.As<int>();
+  // Clean after every call; only a buffer that grew holds anything else.
+  if (guard && s.flags_zeroed != s.flags.bytes) {
+    if (hipMemsetAsync(flags, 0, s.flags.bytes, stream) != hipSuccess) {
+      return SUPERROC_FP4_ERR_HIP;
+    }
+    s.flags_zeroed = s.flags.bytes;
+  }
+  if (KatSyncProfOn()) {
+    ++KatSync().f16_calls;
+    KatSync().f16_tokens += n_tokens;
+  }
+  const int* only = nullptr;
   const long long n = static_cast<long long>(n_tokens) * hidden;
   const int grid = static_cast<int>((n + kThreads - 1) / kThreads);
   for (int pair_shift = MoeF16Shift();;) {
@@ -1092,7 +1420,10 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
             gate, up, wt, x_half,
             blocks + pair_offset, pair_blocks, bounds, rows_token, rows_slot,
             up_half, static_cast<std::size_t>(n_ff),
-            static_cast<std::size_t>(hidden), stream, 1, pair_shift)) {
+            static_cast<std::size_t>(hidden), stream, 1, pair_shift, 128,
+            gelu ? fn_rocm::RoutedF16Epilogue::Gelu
+                 : fn_rocm::RoutedF16Epilogue::SwiGLU,
+            gelu ? static_cast<std::size_t>(n_ff) * 2 : 0)) {
       return SUPERROC_FP4_ERR_ARG;
     }
     float up_max = -1.0F;
@@ -1123,9 +1454,18 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
       }
     }
 
-    MoeF16CombineKernel<<<static_cast<unsigned>(grid), kThreads, 0, stream>>>(
-        down_half, weights, y, n_tokens, n_used, hidden, down_scale,
-        nonfinite);
+    if (tail != nullptr) {
+      MoeRowTailKernel<false><<<static_cast<unsigned>(n_tokens), kTailThreads,
+                                0, stream>>>(
+          down_half, weights, nullptr, tail->shared, tail->hidden,
+          tail->next_norm, static_cast<__half*>(tail->next_half), n_used,
+          down_scale, tail->eps, nonfinite, flags, only);
+    } else {
+      MoeF16CombineKernel<<<static_cast<unsigned>(grid), kThreads, 0,
+                            stream>>>(down_half, weights, y, n_tokens, n_used,
+                                      hidden, down_scale, nonfinite, flags,
+                                      only);
+    }
     if (hipGetLastError() != hipSuccess) return SUPERROC_FP4_ERR_HIP;
     float y_max = -1.0F;
     long long y_nf = -1;
@@ -1148,24 +1488,85 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
       return SUPERROC_FP4_ERR_HIP;
     }
     if (*nonfinite_host == 0) break;
-    // Overflowed: clear the flag (ordered before the next combine), then run
-    // the call again one shift up, or hand it to the grouped path.
-    if (hipMemsetAsync(nonfinite, 0, sizeof(int), stream) != hipSuccess) {
+    // Overflowed: note the tokens and clear the flags (ordered before the
+    // next combine), then run the products again one shift up and write those
+    // tokens alone. What fits at no shift goes to the grouped path, again those
+    // tokens alone. The other tokens do not depend on who shares their pass.
+    const std::size_t token_bytes =
+        static_cast<std::size_t>(n_tokens) * sizeof(int);
+    if (hipMemcpyAsync(retry, flags, token_bytes, hipMemcpyDeviceToDevice,
+                       stream) != hipSuccess ||
+        hipMemsetAsync(flags, 0, token_bytes, stream) != hipSuccess ||
+        hipMemsetAsync(nonfinite, 0, sizeof(int), stream) != hipSuccess) {
       return SUPERROC_FP4_ERR_HIP;
     }
+    only = retry;
     const int next = MoeF16NextShift(pair_shift);
     static bool told = false;
     if (!told) {
       told = true;
       std::fprintf(stderr,
                    "[moe-f16] routed experts overflowed F16 at shift %d; "
-                   "such calls run again at a larger shift%s\n",
+                   "such tokens run again at a larger shift%s\n",
                    pair_shift,
-                   next < 0 ? " (past shift 8: the grouped path)" : "");
+                   next < 0 ? " (past shift 8: on the grouped path)" : "");
       std::fflush(stderr);
     }
-    if (next < 0) return 1;
+    if (next < 0) {
+      if (tail != nullptr) {
+        tail->partial = true;
+        return 1;
+      }
+      return GroupedForMarkedTokens(s, retry, qtype, gate, up, down, x, ids,
+                                    weights, n_tokens, n_used, n_expert, hidden,
+                                    n_ff, y, stream, gelu);
+    }
     pair_shift = next;
+    if (KatSyncProfOn()) ++KatSync().f16_again[(next - 4) / 2];
   }
   return SUPERROC_FP4_OK;
+}
+
+}  // namespace
+
+int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
+                           const void* down, const float* x, const int* ids,
+                           const float* weights, int n_tokens, int n_used,
+                           int n_expert, int hidden, int n_ff, float* y,
+                           hipStream_t stream, QwenMoeRowTail* tail) {
+  return RoutedF16(qtype, gate, up, down, x, ids, weights, n_tokens, n_used,
+                   n_expert, hidden, n_ff, y, stream, /*gelu=*/false, tail);
+}
+
+int LaunchGeluMoeRoutedF16(int qtype, const void* gate_up, const void* down,
+                           const float* x, const int* ids, const float* weights,
+                           int n_tokens, int n_used, int n_expert, int hidden,
+                           int n_ff, float* y, hipStream_t stream) {
+  if (gate_up == nullptr || hidden <= 0 || n_ff <= 0) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  const auto* up =
+      static_cast<const std::uint8_t*>(gate_up) +
+      static_cast<std::size_t>(n_ff) * superroc_fp4_row_bytes(qtype, hidden);
+  return RoutedF16(qtype, gate_up, up, down, x, ids, weights, n_tokens, n_used,
+                   n_expert, hidden, n_ff, y, stream, /*gelu=*/true, nullptr);
+}
+
+bool QwenMoeRowTailFits(std::size_t hidden) { return hidden == kTailDim; }
+
+int LaunchQwenMoeRowTail(const float* y, const QwenMoeRowTail& tail,
+                         int n_tokens, int hidden, hipStream_t stream) {
+  if (!QwenMoeRowTailFits(static_cast<std::size_t>(hidden)) || n_tokens < 1 ||
+      y == nullptr || tail.hidden == nullptr ||
+      (tail.next_norm != nullptr && tail.next_half == nullptr)) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  const int* only = tail.partial ? F16Scratch().retry.As<int>() : nullptr;
+  MoeRowTailKernel<true><<<static_cast<unsigned>(n_tokens), kTailThreads, 0,
+                           stream>>>(
+      nullptr, nullptr, y, tail.shared, tail.hidden, tail.next_norm,
+      static_cast<__half*>(tail.next_half), 0, 1.0F, tail.eps, nullptr,
+      nullptr, only);
+  return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK
+                                         : SUPERROC_FP4_ERR_HIP;
 }

@@ -120,6 +120,27 @@ int main() {
             std::string(QwenKvCacheStorageName(QwenKvCacheStorage::kInt8)) ==
                 "int8",
         "KV storage names");
+  const auto rows = [](void (*set)(superroc::core::ModelConfig&)) {
+    superroc::core::ModelConfig config;
+    set(config);
+    return VerificationRows(config);
+  };
+  const auto plain = [](superroc::core::ModelConfig&) {};
+  const auto moe = [](superroc::core::ModelConfig& c) { c.expert_count = 64; };
+  const auto glimmer = [](superroc::core::ModelConfig& c) {
+    c.attention_only = true;
+  };
+  const auto inkling = [](superroc::core::ModelConfig& c) {
+    c.inkling2 = true;
+  };
+  const auto flint_cfg = [](superroc::core::ModelConfig& c) { c.flint = true; };
+  const auto llama = [](superroc::core::ModelConfig& c) { c.llama = true; };
+  check(rows(plain) == 48, "dense Qwen checks 48 rows");
+  check(rows(moe) == 16, "a mixture checks 16 rows");
+  check(rows(glimmer) == 48, "Muse Glimmer checks 48 rows");
+  check(rows(inkling) == 48, "Inkling 2 checks 48 rows");
+  check(rows(flint_cfg) == 48, "Flint checks 48 rows");
+  check(rows(llama) == 8, "Llama checks 8 rows");
   if (failures != 0) {
     return 1;
   }

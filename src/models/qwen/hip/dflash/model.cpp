@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -223,6 +224,43 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
   };
 }
 
+/// SUPERROC_DFLASH_BLOCK4=1 (read once): also build 4-bit copies of
+/// the block's feed-forward weights at load.
+[[nodiscard]] bool Block4Enabled() {
+  static const bool enabled = [] {
+    const char* value = core::GetEnv("SUPERROC_DFLASH_BLOCK4");
+    return value != nullptr && value[0] != '\0' &&
+           !(value[0] == '0' && value[1] == '\0');
+  }();
+  return enabled;
+}
+
+/// Builds the draft-only Q4_0_ROCMFP4_FAST copy of one packed Q8_0
+/// block matrix on the device. Returns an empty ref when the source is
+/// not Q8_0 or its rows are not whole 32-value blocks; the executor
+/// then keeps the Q8_0 projection.
+[[nodiscard]] models::QwenTensorRef BuildBlock4Copy(
+    const models::QwenTensorRef& source, std::size_t rows, std::size_t columns,
+    std::vector<void*>& allocations, std::size_t& packed_bytes) {
+  if (source.empty() || source.type != core::GgmlType::kQ8_0 || rows == 0 ||
+      columns == 0 || columns % 32U != 0 ||
+      source.num_elements != rows * columns) {
+    return {};
+  }
+  const std::size_t total_bytes = rows * (columns / 32U) * 17U;
+  void* device = detail::AllocateDevice(total_bytes);
+  allocations.push_back(device);
+  kernels::LaunchDFlashQuantizeQ8_0ToRocmFp4Fast(source.data, device,
+                                                 rows * columns, nullptr);
+  HIP_CHECK(hipDeviceSynchronize());
+  packed_bytes += total_bytes;
+  return {
+      .data = device,
+      .type = core::GgmlType::kQ4_0_ROCMFP4_FAST,
+      .num_elements = rows * columns,
+  };
+}
+
 /// SUPERROC_DFLASH_SHORTLIST builds the draft-only low-precision head
 /// copy the shortlist selector ranks with (read once per model load):
 /// 1 (or any other enabled value) is the Q4_K copy, 2 is the
@@ -365,6 +403,16 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
                                          hidden, allocations, packed_bytes);
     transformer.ffn_down = PackBlockMatrix(
         transformer.ffn_down, hidden, intermediate, allocations, packed_bytes);
+    if (Block4Enabled()) {
+      layer.ffn_gate_block4 =
+          BuildBlock4Copy(transformer.ffn_gate, intermediate, hidden,
+                          allocations, packed_bytes);
+      layer.ffn_up_block4 = BuildBlock4Copy(transformer.ffn_up, intermediate,
+                                            hidden, allocations, packed_bytes);
+      layer.ffn_down_block4 =
+          BuildBlock4Copy(transformer.ffn_down, hidden, intermediate,
+                          allocations, packed_bytes);
+    }
 
     if (df_cfg.has_dynamic_conv) {
       const std::size_t dynamic_size = df_cfg.DynamicCoefficientCount(hidden);
@@ -467,6 +515,29 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
     // weights
     weights.token_embedding = target_model->GetWeights().token_embd;
     weights.output = target_model->GetWeights().output;
+    if (target_config.inkling2) {
+      const char* rows = "normalized with the drafter file's own copy";
+      if (weights.embedding_norm_from_target) {
+        const auto& norm = target_model->GetWeights().token_embd_norm;
+        if (norm.empty() || norm.type != core::GgmlType::kF32 ||
+            norm.num_elements != weights.config.hidden_size) {
+          throw std::runtime_error(
+              "the DFlash-2 drafter's rows need the target's "
+              "token_embd_norm.weight and the target has none that fits");
+        }
+        weights.embedding_norm = norm;
+        rows = "normalized with the target's norm (the drafter carries none)";
+      } else if (weights.embedding_norm.empty()) {
+        rows = "raw (the drafter was trained on the raw token table)";
+      }
+      if (weights.token_rows_by_switch) {
+        rows = weights.embedding_norm_from_target
+                   ? "normalized with the target's norm "
+                     "(SUPERROC_DFLASH_TOKEN_ROWS=target)"
+                   : "raw (SUPERROC_DFLASH_TOKEN_ROWS=raw)";
+      }
+      std::fprintf(stderr, "dflash loader token rows: %s\n", rows);
+    }
     if (weights.output.type == core::GgmlType::kBF16 &&
         weights.output.num_elements %
                 quant::QuantizedBlockElements(core::GgmlType::kQ8_0) ==

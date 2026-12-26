@@ -19,6 +19,9 @@
 #include "src/models/lfm2/hip/lfm2_attention.hpp"
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -124,8 +127,8 @@ double MaxRatio(const float* out, const float* ref, std::size_t n) {
   for (std::size_t i = 0; i < n; ++i) {
     const double diff =
         std::fabs(static_cast<double>(out[i]) - static_cast<double>(ref[i]));
-    worst =
-        std::max(worst, diff / (1.0 + std::fabs(static_cast<double>(ref[i]))));
+    worst = std::max(
+        worst, OrInf(diff / (1.0 + std::fabs(static_cast<double>(ref[i])))));
   }
   return worst;
 }

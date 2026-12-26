@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <type_traits>
 
+#include "src/core/amd/wmma.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
@@ -125,11 +126,9 @@ template<int WaveSize>
 __device__ __forceinline__ WmmaQuantAccumulator<WaveSize> WmmaQuant(
     int32x4_t a, int32x4_t b, WmmaQuantAccumulator<WaveSize> c) {
   if constexpr (WaveSize == 64) {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64(true, a, true, b, c,
-                                                      true);
+    return SR_WMMA_I8_64(true, a, true, b, c, true);
   } else {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
-                                                      true);
+    return SR_WMMA_I8(true, a, true, b, c, true);
   }
 }
 // Both wave sizes preserve every K32 accumulator update, including the affine

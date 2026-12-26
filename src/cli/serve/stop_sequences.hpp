@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/reply_spans.hpp"
 #include "src/core/json.hpp"
 
 namespace superroc::server {
@@ -74,32 +75,20 @@ inline std::optional<std::string> ParseStopSequences(
 /// The first completed match wins; ties at the same end prefer the longer
 /// sequence. This is independent of how token pieces are split into chunks.
 ///
-/// With `reasoning_ends`, the output starts inside a reasoning span that ends
-/// at the first of those markers. A stop sequence is then matched in the text
-/// after the marker only: the client wrote it for the answer it reads, and a
-/// match inside the reasoning would end the reply before any answer exists.
-/// A sequence that contains a marker names the boundary itself and is matched
-/// everywhere.
+/// With `spans`, the reply can hold a thought or message framing. A stop
+/// sequence is then matched in the answer only: the client wrote it for the
+/// text it reads, and a match inside a thought would end the reply before any
+/// answer exists. A sequence that contains one of the tags names the boundary
+/// itself and is matched everywhere.
 class StopSequenceFilter {
 public:
   explicit StopSequenceFilter(std::vector<std::string> sequences = {},
-                              std::vector<std::string> reasoning_ends = {})
-      : sequences_(std::move(sequences)),
-        reasoning_ends_(std::move(reasoning_ends)) {
+                              ReplySpans spans = {})
+      : sequences_(std::move(sequences)), reader_(std::move(spans)) {
     ValidateStopSequences(sequences_);
-    std::erase_if(reasoning_ends_,
-                  [](const std::string& marker) { return marker.empty(); });
-    if (sequences_.empty())
-      reasoning_ends_.clear();
     everywhere_.reserve(sequences_.size());
-    for (const auto& sequence : sequences_) {
-      everywhere_.push_back(
-          std::ranges::any_of(reasoning_ends_, [&](const std::string& marker) {
-            return sequence.find(marker) != std::string::npos;
-          }));
-    }
-    if (!reasoning_ends_.empty())
-      answer_begin_ = std::string::npos;
+    for (const auto& sequence : sequences_)
+      everywhere_.push_back(reader_.spans().HasTag(sequence));
   }
 
   [[nodiscard]] bool enabled() const noexcept { return !sequences_.empty(); }
@@ -112,31 +101,30 @@ public:
     if (stopped())
       return {};
     pending_.append(piece);
-    if (answer_begin_ == std::string::npos) {
-      // The reasoning ends at the marker that starts first.
-      std::size_t first = std::string::npos;
-      for (const auto& marker : reasoning_ends_) {
-        const auto position = pending_.find(marker);
-        if (position < first) {
-          first = position;
-          answer_begin_ = position + marker.size();
-        }
-      }
-    }
+    if (!enabled())
+      return std::exchange(pending_, {});
+    Read();
     std::size_t end = std::string::npos;
     std::size_t start = std::string::npos;
-    for (std::size_t i = 0; i < sequences_.size(); ++i) {
-      const std::size_t from = everywhere_[i] ? 0 : answer_begin_;
-      if (from == std::string::npos)
-        continue;
-      const auto position = pending_.find(sequences_[i], from);
-      if (position == std::string::npos)
-        continue;
-      const auto candidate_end = position + sequences_[i].size();
+    const auto match = [&](std::size_t sequence, std::size_t from,
+                           std::size_t to) {
+      const auto position = std::string_view(pending_).substr(0, to).find(
+          sequences_[sequence], from);
+      if (position == std::string_view::npos)
+        return;
+      const auto candidate_end = position + sequences_[sequence].size();
       if (candidate_end < end || (candidate_end == end && position < start)) {
         end = candidate_end;
         start = position;
-        match_ = i;
+        match_ = sequence;
+      }
+    };
+    for (std::size_t i = 0; i < sequences_.size(); ++i) {
+      if (everywhere_[i]) {
+        match(i, 0, read_);
+      } else {
+        for (const auto& [from, to] : answers_)
+          match(i, from, to);
       }
     }
     if (stopped()) {
@@ -144,10 +132,9 @@ public:
       pending_.clear();
       return safe;
     }
-    // Hold back the longest tail that may still grow into a match: a prefix
-    // of a sequence (within the text it is matched in) or, during reasoning,
-    // of an end marker.
-    std::size_t keep = 0;
+    // Hold back the longest tail that may still grow into a match: a prefix of
+    // a sequence within the text it is matched in, or of a tag.
+    std::size_t keep = pending_.size() - read_;
     const auto hold = [&](std::string_view pattern, std::size_t reach) {
       for (auto length = std::min(reach, pattern.size() - 1); length > keep;
            --length) {
@@ -157,35 +144,59 @@ public:
         }
       }
     };
+    const bool in_answer = !answers_.empty() && answers_.back().second == read_;
     for (std::size_t i = 0; i < sequences_.size(); ++i) {
-      if (everywhere_[i]) {
+      if (everywhere_[i])
         hold(sequences_[i], pending_.size());
-      } else if (answer_begin_ != std::string::npos) {
-        hold(sequences_[i], pending_.size() - answer_begin_);
-      }
-    }
-    if (answer_begin_ == std::string::npos) {
-      for (const auto& marker : reasoning_ends_)
-        hold(marker, pending_.size());
+      else if (in_answer)
+        hold(sequences_[i], pending_.size() - answers_.back().first);
     }
     auto safe = pending_.substr(0, pending_.size() - keep);
-    pending_.erase(0, safe.size());
-    if (answer_begin_ != std::string::npos)
-      answer_begin_ -= std::min(answer_begin_, safe.size());
+    Drop(safe.size());
     return safe;
   }
 
   std::string Finish() { return std::exchange(pending_, {}); }
 
 private:
+  // Reads the new text and notes where the answer is.
+  void Read() {
+    while (true) {
+      const auto step =
+          reader_.Next(std::string_view(pending_).substr(read_), false);
+      if (step.size > 0 && step.part == ReplySpanReader::Part::kAnswer) {
+        if (!answers_.empty() && answers_.back().second == read_)
+          answers_.back().second += step.size;
+        else
+          answers_.emplace_back(read_, read_ + step.size);
+      }
+      read_ += step.size;
+      if (step.done)
+        return;
+    }
+  }
+
+  void Drop(std::size_t size) {
+    pending_.erase(0, size);
+    read_ -= size;
+    std::erase_if(answers_, [&](const auto& answer) {
+      return answer.second <= size && answer.second != read_ + size;
+    });
+    for (auto& [from, to] : answers_) {
+      from -= std::min(from, size);
+      to -= size;
+    }
+  }
+
   std::vector<std::string> sequences_;
-  std::vector<std::string> reasoning_ends_;
-  // Per sequence: matched in the reasoning as well.
+  ReplySpanReader reader_;
+  // Per sequence: matched outside the answer as well.
   std::vector<bool> everywhere_;
   std::string pending_;
-  // Offset in pending_ where the answer starts; npos while the reasoning has
-  // not ended.
-  std::size_t answer_begin_{0};
+  // How much of pending_ the reader has read; the rest may be part of a tag.
+  std::size_t read_{0};
+  // The parts of pending_ that are answer, as [from, to).
+  std::vector<std::pair<std::size_t, std::size_t>> answers_;
   std::optional<std::size_t> match_;
 };
 

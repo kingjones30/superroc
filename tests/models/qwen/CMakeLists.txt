@@ -13,6 +13,12 @@ add_qwen_cpu_test(qwen_vision_cache_test
 add_qwen_cpu_test(qwen_tokenizer_test
   tests/models/qwen/tokenization/tokenizer_test.cpp
   "cpu;tokenization;qwen")
+add_qwen_cpu_test(qwen_token_memo_test
+  tests/models/qwen/tokenization/token_memo_test.cpp
+  "cpu;tokenization;qwen")
+add_qwen_cpu_test(qwen_tokenizer_specials_test
+  tests/models/qwen/tokenization/tokenizer_specials_test.cpp
+  "cpu;tokenization;qwen")
 add_qwen_cpu_test(qwen4_tokenize
   tests/models/qwen/tokenization/qwen4_tokenize.cpp
   "cpu;tokenization;qwen;qwen4")
@@ -76,6 +82,17 @@ add_qwen_cpu_test(qwen_mtp_snapshot_guard_test
 add_qwen_cpu_test(qwen_dflash_draft_vocab_fallback_test
   tests/models/qwen/hip/dflash/draft_vocab_fallback_test.cpp
   "cpu;models;qwen;hip;dflash;draft_vocab")
+if (ENGINE_ENABLE_HIP)
+  add_executable(qwen_dflash_selector_split_test
+    ${PROJECT_SOURCE_DIR}/tests/models/qwen/hip/dflash/selector_split_test.cpp)
+  target_link_libraries(qwen_dflash_selector_split_test PRIVATE
+    superroc_core hip::host roc::hipblas roc::rocblas)
+  add_test(NAME qwen_dflash_selector_split_test
+    COMMAND qwen_dflash_selector_split_test)
+  set_tests_properties(qwen_dflash_selector_split_test PROPERTIES
+    LABELS "gpu;models;qwen;hip;dflash;selector"
+    SKIP_RETURN_CODE 77)
+endif()
 
 # LFM2: lfm2moe tokenizer + chat render (both SKIP when LFM2_GGUF is unset).
 add_qwen_cpu_test(lfm2_tokenizer_test
@@ -139,11 +156,10 @@ target_link_libraries(glimmer_thinking_test PRIVATE
 add_test(NAME glimmer_thinking_test COMMAND glimmer_thinking_test)
 set_tests_properties(glimmer_thinking_test PROPERTIES
   LABELS "cpu;models;glimmer;server")
-# G6: the current recipient allow mask vs the real 1.5 tool names' own
-# tokenizations (SKIP when GLIMMER15_GGUF is unset).
-add_qwen_cpu_test(glimmer_g6_test
-  tests/models/glimmer/glimmer_g6_test.cpp
-  "cpu;models;glimmer")
+# Where the snapshot of a Glimmer prompt sits; needs no file.
+add_qwen_cpu_test(glimmer_prompt_test
+  tests/models/glimmer/glimmer_prompt_test.cpp
+  "cpu;models;glimmer;server")
 # Glimmer family profile: defaults for the family, each env var still
 # overriding, non-Glimmer unaffected.
 add_qwen_cpu_test(glimmer_profile_test
@@ -156,7 +172,6 @@ add_qwen_cpu_test(glimmer_kv_ring_test
   "cpu;models;glimmer")
 set_tests_properties(glimmer_chat_spans_test kat_expert_types_test
   glimmer_tool_render_test glimmer15_render_test glimmer_thinking_test
-  glimmer_g6_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
 if (ENGINE_ENABLE_HIP)
@@ -170,12 +185,24 @@ if (ENGINE_ENABLE_HIP)
       SKIP_RETURN_CODE 77)
   endfunction()
 
+  # Check passes of 9 to 16 rows against passes of at most eight (SKIP when
+  # SUPERROC_GLIMMER_TARGET is unset or missing).
+  add_qwen_hip_test(glimmer_verify_rows_test
+    tests/models/glimmer/hip/glimmer_verify_rows_test.cpp
+    "hip;gpu;kernels;glimmer;speculative;external-model")
+
   add_qwen_hip_test(qwen_int4_prefill_test
     tests/models/qwen/hip/int4_prefill_test.cpp
     "hip;gpu;kernels;qwen;prefill")
+  add_qwen_hip_test(step_fuse_test
+    tests/models/qwen/hip/step_fuse_test.cpp
+    "hip;gpu;kernels;qwen;glimmer;gemma4")
   add_qwen_hip_test(glimmer_s1_test
     tests/models/glimmer/hip/glimmer_s1_test.cpp
     "hip;gpu;kernels;glimmer;s1")  # GLIMMER
+  add_qwen_hip_test(glimmer_qk_norm_rope_test
+    tests/models/glimmer/hip/glimmer_qk_norm_rope_test.cpp
+    "hip;gpu;kernels;glimmer;prefill")
   # Muse-Glimmer vision tower vs a plain-f32 numpy oracle of the same weights
   # (SKIP when SUPERROC_GLIMMER_VISION_MMPROJ/REF are unset or missing).
   add_qwen_hip_test(glimmer_vision_encoder_test
@@ -199,6 +226,12 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(lfm2_kv_f16_test  # LFM2
     tests/models/lfm2/hip/lfm2_kv_f16_test.cpp  # LFM2
     "hip;gpu;kernels;lfm2")  # LFM2
+  add_qwen_hip_test(lfm2_prompt_attention_test
+    tests/models/lfm2/hip/lfm2_prompt_attention_test.cpp
+    "hip;gpu;kernels;lfm2")
+  add_qwen_hip_test(lfm2_half_rows_test
+    tests/models/lfm2/hip/lfm2_half_rows_test.cpp
+    "hip;gpu;kernels;lfm2")
   add_qwen_hip_test(lfm2_wide_split_test
     tests/models/lfm2/hip/lfm2_wide_split_test.cpp
     "hip;gpu;kernels;lfm2")
@@ -214,6 +247,9 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(glimmer_s4_probe
     tests/models/glimmer/hip/glimmer_s4_probe.cpp
     "hip;gpu;kernels;glimmer;s4;probe;external-model")
+  add_qwen_hip_test(glimmer_cancelled_check_test
+    tests/models/glimmer/hip/glimmer_cancelled_check_test.cpp
+    "hip;gpu;glimmer;speculative;external-model")
 
   add_qwen_hip_test(qwen_hip_device_gate_test
     tests/models/qwen/hip/device_gate_test.cpp
@@ -235,6 +271,9 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_attention_kv_storage_ops_test
     tests/models/qwen/hip/attention/kv_storage_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;decode;long-context;snapshot;opt-c0133-fp16-kv")
+  add_qwen_hip_test(matrix_rows_attention_test
+    tests/models/qwen/hip/attention/matrix_rows_attention_test.cpp
+    "hip;gpu;kernels;qwen;attention;decode")
   add_qwen_hip_test(qwen_moe_routed_f16_repeat_test
     tests/models/qwen/hip/moe_routed_f16_repeat_test.cpp
     "hip;gpu;qwen;moe;kernels;determinism")
@@ -269,6 +308,9 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_attention_glimmer_wmma_prefill_ops_test
     tests/models/glimmer/hip/attention/glimmer_wmma_prefill_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;prefill;glimmer;opt-lga-wmma")
+  add_qwen_hip_test(qwen_attention_prompt_rows_test
+    tests/models/qwen/hip/attention/prompt_rows_test.cpp
+    "hip;gpu;kernels;qwen;qwen-kernel-oracle;attention;prefill")
   add_qwen_hip_test(qwen_attention_projection_ops_test
     tests/models/qwen/hip/attention/projection_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;ssm;projection")
@@ -290,6 +332,22 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_graph_ops_test
     tests/models/qwen/hip/graph_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;graph")
+  add_qwen_hip_test(qwen_row_norm_test
+    tests/models/qwen/hip/row_norm_test.cpp
+    "hip;gpu;kernels;qwen;qwen-kernel-oracle")
+  add_qwen_hip_test(qwen_recurrent_rows_test
+    tests/models/qwen/hip/recurrent_rows_test.cpp
+    "hip;gpu;kernels;qwen;qwen-kernel-oracle;ssm")
+  # Again on one work-group processor, where the groups of a launch run one
+  # after another: heads that share a key read what another group writes.
+  add_test(NAME qwen_recurrent_rows_test_narrow
+    COMMAND qwen_recurrent_rows_test)
+  set_tests_properties(qwen_recurrent_rows_test_narrow PROPERTIES
+    LABELS "hip;gpu;kernels;qwen;qwen-kernel-oracle;ssm"
+    ENVIRONMENT "HSA_CU_MASK=0:0-1")
+  add_qwen_hip_test(qwen_next_rows_test
+    tests/models/qwen/hip/next_rows_test.cpp
+    "hip;gpu;kernels;qwen;qwen-kernel-oracle")
   add_qwen_hip_test(qwen_quant_gemv_ops_test
     tests/models/qwen/hip/quant/q8_gemv_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;quant;gemv;q8;opt-c162-q8k-model;opt-c206-q8-small-batch")
@@ -298,7 +356,7 @@ if (ENGINE_ENABLE_HIP)
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;quant;gemm;prefill;q8;opt-c163-blocked-w8a8;opt-c192-swiglu-epilogue")
   add_qwen_hip_test(llama_prefill_gemm_bench
     tests/models/llama/hip/llama_prefill_gemm_bench.cpp
-    "hip;gpu;kernels;llama;quant;gemm;prefill;bench;nbfast-t2")
+    "kernels;llama;quant;gemm;prefill;bench;nbfast-t2")
   add_qwen_hip_test(qwen_q4kxl_quant_ops_test
     tests/models/qwen/hip/quant/q4kxl_quant_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;quant;gemv;gemm;k-quant;iquant;opt-q4kxl")
@@ -323,5 +381,15 @@ if (ENGINE_ENABLE_HIP)
   set_source_files_properties(
     tests/models/qwen/hip/qwen_kat_dispatch_test.hip
     TARGET_DIRECTORY qwen_kat_dispatch_test
+    PROPERTIES LANGUAGE HIP)
+
+  # Q8_0 lane-kernel bit-identity (lane vs staged kernels, memcmp;
+  # "time" argument prints median microseconds of both).
+  add_qwen_hip_test(qwen_q8_lane_gemm_test
+    tests/models/qwen/hip/q8_lane_gemm_test.hip
+    "gpu;models;qwen;q8")
+  set_source_files_properties(
+    tests/models/qwen/hip/q8_lane_gemm_test.hip
+    TARGET_DIRECTORY qwen_q8_lane_gemm_test
     PROPERTIES LANGUAGE HIP)
 endif()

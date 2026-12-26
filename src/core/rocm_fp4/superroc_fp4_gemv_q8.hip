@@ -11,7 +11,7 @@
 //
 // Numerics: the activation is quantised to int8 with ggml's quantize_row_q8_1
 // recipe (max|x| over each 32, scale = max/127, round(x/scale)), and the FP4 code
-// table is exactly superroc_fp4_rocmfp4_code (0,1,2,3,4,6,8,10 / -...), unscaled. This is
+// table is exactly superroc_fp4_rocmfp4_code (the steps in use), unscaled. This is
 // the fork's / ggml's computation, not superroc's float one.
 //
 // There is deliberately NO cache of "which vector is currently quantised". A
@@ -25,6 +25,7 @@
 #include "superroc_fp4_quant.hpp"
 #include "superroc_fp4_gemv_q8.hpp"
 #include "superroc_fp4_q8_row.hpp"
+#include "src/core/amd/wmma.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -42,6 +43,8 @@
 #include <set>
 #include <vector>
 #include "src/core/env.hpp"
+#include "src/core/hip/rows_epilogue.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 namespace superroc_fp4_ks {
 
 static int ls1_chk(const char * what) {
@@ -86,8 +89,7 @@ static bool ls1_qfold_moe_check() {
 // (rocmfp4_get_int_from_codebook_16, its GGML_USE_HIP branch). Four nibbles go
 // in; int2 of eight int8 comes out: .x is the LOW nibbles of bytes 0..3, which
 // are elements 0..3 of the block, .y is the HIGH nibbles, elements 16..19. The
-// table [0,1,2,3],[4,6,8,10],[0,-1,-2,-3],[-4,-6,-8,-10] is exactly
-// superroc_fp4_rocmfp4_code(nib), and tools/superroc_fp4_gemv_q8_test.cpp checks all 65536
+// table (fp4_steps.hpp) is exactly superroc_fp4_rocmfp4_code(nib), and tools/superroc_fp4_gemv_q8_test.cpp checks all 65536
 // four-nibble words against that predicate on the device.
 //
 // Two things about the expression that look wrong and are not, both confirmed on
@@ -102,10 +104,10 @@ static bool ls1_qfold_moe_check() {
 //     line-for-line comparable.
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ int2 ls1_fp4_codebook16(int q4) {
-    constexpr uint32_t values0 = 0x03020100u;
-    constexpr uint32_t values1 = 0x0a080604u;
-    constexpr uint32_t values2 = 0xfdfeff00u;
-    constexpr uint32_t values3 = 0xf6f8fafcu;
+    const uint32_t values0 = SUPERROC_FP4_STEPS.code[0];
+    const uint32_t values1 = SUPERROC_FP4_STEPS.code[1];
+    const uint32_t values2 = SUPERROC_FP4_STEPS.code[2];
+    const uint32_t values3 = SUPERROC_FP4_STEPS.code[3];
 
     const uint32_t q_even = (uint32_t) q4;
     const uint32_t q_odd  = (uint32_t) q4 >> 4;
@@ -308,6 +310,7 @@ struct SuperROCFp4SlotSet {
     int qv_cap = 0;
     // Super Roc QVO: the input the qv/dv pair holds, as quantised by the last
     // superroc_fp4_gemv_verify_m in this set (cleared when the pair is replaced).
+    bool vq_matrix = false;  // in the order of fp4_check_matrix.inc
     const float * vq_x = nullptr;
     int vq_m = 0;
     int vq_k = 0;
@@ -1413,10 +1416,26 @@ __global__ void superroc_fp4_k_gemv_wide_q8_gs(int qtype, const uint8_t * W, siz
     }
 }
 
-// Below this many output rows a CTA per row still beats a grid-strided loop;
-// above it there is already plenty of parallelism. Same cut as superroc_fp4_gemv.
+// Groups of a launch. A group that comes back for another row starts 2,048 (one column) or 8,192
+// (several) rows further on, in other memory pages, and its last rows run with few groups left:
+// 19,968 x 6,656 took 345 us that way, 205 GB/s, where matrices with one row to a group read at
+// 224 to 235 GB/s. SUPERROC_FP4_TALL: 1 = one group to a row for any height in single-column
+// launches, 2 = the same for the row pairs of a check pass, 3 = both, 0 = neither.
 #define SUPERROC_FP4_LS1_GEMV_WIDE_MAX 8192
 #define SUPERROC_FP4_LS1_GEMV_GS_BLOCKS 2048
+static int ls1_tall() {
+    static const int v = [] {
+        const char * e = ::superroc::core::GetEnv("SUPERROC_FP4_TALL");
+        return e != nullptr && e[0] >= '0' && e[0] <= '3' && e[1] == '\0' ? e[0] - '0' : 3;
+    }();
+    return v;
+}
+static int ls1_row_groups(int n) {
+    return n <= SUPERROC_FP4_LS1_GEMV_WIDE_MAX || (ls1_tall() & 1) ? n : SUPERROC_FP4_LS1_GEMV_GS_BLOCKS;
+}
+static int ls1_pair_groups(int npair) {
+    return npair <= SUPERROC_FP4_LS1_GEMV_WIDE_MAX || (ls1_tall() & 2) ? npair : SUPERROC_FP4_LS1_GEMV_WIDE_MAX;
+}
 
 // Matvec against an activation the caller already quantised into `slot`.
 // ---------------------------------------------------------------------------
@@ -1610,10 +1629,7 @@ extern "C" int superroc_fp4_gemv_fp4_q8_list(int count, const struct superroc_fp
         if (superroc_fp4_slots_get_q8(set, it.slot, k, &qs, &ds) != SUPERROC_FP4_OK) {
             return SUPERROC_FP4_ERR_ARG;
         }
-        int blocks = it.n;
-        if (it.n > SUPERROC_FP4_LS1_GEMV_WIDE_MAX) {
-            blocks = it.n < SUPERROC_FP4_LS1_GEMV_GS_BLOCKS ? it.n : SUPERROC_FP4_LS1_GEMV_GS_BLOCKS;
-        }
+        const int blocks = ls1_row_groups(it.n);
         if (grid > INT_MAX - blocks) return SUPERROC_FP4_ERR_ARG;
         dev[i].W = (const uint8_t *) it.w;
         dev[i].y = it.y;
@@ -2173,6 +2189,160 @@ __global__ void superroc_fp4_k_moe_down_weighted_rows_batch(int qtype, const uin
     }
 }
 
+// superroc_fp4_k_moe_gate_up_swiglu_batch with the Q8_1 copy of its output folded in as in
+// superroc_fp4_k_moe_gate_up_swiglu_fold: the CTA that completes a 32-value group quantises it. Same values,
+// codes and scales as the batch launch and the quant launch behind it.
+__global__ void superroc_fp4_k_moe_gate_up_swiglu_batch_fold(int qtype, const uint8_t * gate, const uint8_t * up,
+                                     size_t rb_k, const int * ids,
+                                     const int8_t * xq, const float * xd,
+                                     float * hs, float limit,
+                                     int n_ff, int n_used, int n_expert, int k, int * rc,
+                                     int8_t * hq, float * hd) {
+    const int per_row = n_used * n_ff;
+    const int b = (int) blockIdx.x;
+    const int t = b / per_row;                      // which row
+    const int r = b - t * per_row;
+    const int s = r / n_ff;                         // which selected expert
+    const int j = r - s * n_ff;                     // output row inside that expert
+    __shared__ float red[32];
+    const int id = ids[t * n_used + s];
+    const bool ok = (id >= 0 && id < n_expert);
+    if (!ok && threadIdx.x == 0) {
+        *rc = SUPERROC_FP4_ERR_ARG;
+    }
+    const size_t base = ok ? (((size_t) id * (size_t) n_ff + (size_t) j) * rb_k) : 0;
+    const int8_t * xq_t = xq + (size_t) t * (size_t) k;
+    const float * xd_t = xd + (size_t) t * (size_t) (k / 32);
+    const float g = ls1_block_sum(ls1_dot_row_q8(qtype, gate + base, xq_t, xd_t, k), red);
+    const float u = ls1_block_sum(ls1_dot_row_q8(qtype, up + base, xq_t, xd_t, k), red);
+    if (threadIdx.x != 0) {
+        return;
+    }
+    hs[b] = superroc_fp4_swiglu_elem(g, u, limit);
+    __threadfence();
+    const int grp = b >> 5;
+    const unsigned int old = atomicAdd(&ls1_swiglu_fold_count[grp], 1U);
+    if (old != 31U) {
+        return;
+    }
+    ls1_swiglu_fold_count[grp] = 0U;
+    __threadfence();
+    float v[32];
+    for (int i = 0; i < 32; ++i) {
+        v[i] = __hip_atomic_load(hs + (size_t) grp * 32 + i, __ATOMIC_RELAXED,
+                                 __HIP_MEMORY_SCOPE_AGENT);
+    }
+    superroc_fp4_q8_1_quant_block(v, hq + (size_t) grp * 32, hd + grp, 0);
+}
+
+// The end of a mixture layer in one launch, for kRows rows of a reply step: the weighted down projection of
+// every row's experts, the shared expert's Q8_0 down projection, hidden += routed + shared and the RMSNorm that the
+// next layer reads. Blocks [0, kRows * down_blocks) run the body of fp4_k_moe_down_weighted_pairs16 on row
+// blockIdx.x / down_blocks; the rest run its side matvec, each weight row read once for all rows. The block that
+// finishes last adds and norms with the arithmetic of the one-row kernels, so every output is bit-identical to the
+// separate launches. Launches of it must not overlap: they share one counter.
+__device__ unsigned int ls1_down_rows_norm_count = 0U;
+
+template <int kRows>
+__global__ void superroc_fp4_k_moe_down_rows_side_norm(
+        int qtype, const uint8_t * down, size_t rb_ff, const int * ids,
+        const float * weights, const int8_t * hq, const float * hd, float * y,
+        int n_used, int n_expert, int k, int n_ff, int * rc, int down_blocks,
+        const void * __restrict__ side_a, const float * __restrict__ side_x,
+        float * __restrict__ side_y, int side_k,
+        superroc::hip::rows_epilogue::AddNorm norm) {
+    const int lane = threadIdx.x & 31;
+    const int sub = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) blockDim.x >> 5;
+    if ((int) blockIdx.x < kRows * down_blocks) {
+        const int t = (int) blockIdx.x / down_blocks;
+        const int pair = ((int) blockIdx.x - t * down_blocks) * nwarps + sub;
+        const int nb = 16;  // n_ff / 32 == 16, guaranteed by the launcher
+        const int qb = lane & 15;
+        const int j = pair * 2 + (lane >> 4);
+        const int tsz = superroc_fp4_type_size(qtype);
+        if (pair * 2 < k) {
+            float acc = 0.f;
+            for (int s = 0; s < n_used; ++s) {
+                const int slot = t * n_used + s;
+                const int id = ids[slot];
+                const bool ok = (id >= 0 && id < n_expert);
+                if (!ok && lane == 0) {
+                    *rc = SUPERROC_FP4_ERR_ARG;
+                }
+                const size_t base =
+                    ok ? (((size_t) id * (size_t) k + (size_t) j) * rb_ff) : 0;
+                const uint8_t * drow = down + base;
+                float part = ls1_dot_fp4_blk32_q8(
+                    qtype, drow + (size_t) qb * (size_t) tsz,
+                    hq + (size_t) slot * (size_t) n_ff + (size_t) qb * 32,
+                    hd[(size_t) slot * (size_t) nb + (size_t) qb]);
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    part += __shfl_down(part, off);
+                }
+                if (qb == 0) {
+                    acc += weights[slot] * part;
+                }
+            }
+            if (qb == 0) {
+                y[(size_t) t * (size_t) k + (size_t) j] = acc;
+            }
+        }
+    } else {
+        const int pair = ((int) blockIdx.x - kRows * down_blocks) * nwarps + sub;
+        const int m0 = pair * 2;
+        if (m0 < k) {
+            const int num_blocks = side_k / 32;
+            const auto * row0 = static_cast<const ls1_q8_0_blk *>(side_a) +
+                                (size_t) m0 * (size_t) num_blocks;
+            const auto * row1 = row0 + num_blocks;
+            float sum0[kRows] = {};
+            float sum1[kRows] = {};
+            for (int b = lane; b < num_blocks; b += 32) {
+                const ls1_q8_0_blk w0 = row0[b];
+                const ls1_q8_0_blk w1 = row1[b];
+                const float d0 = __half2float(w0.d);
+                const float d1 = __half2float(w1.d);
+#pragma unroll
+                for (int t = 0; t < kRows; ++t) {
+                    const float * xb = side_x + (size_t) t * (size_t) side_k + (size_t) b * 32;
+                    float dot0 = 0.0F;
+                    float dot1 = 0.0F;
+#pragma unroll
+                    for (int i = 0; i < 32; ++i) {
+                        dot0 += static_cast<float>(w0.qs[i]) * xb[i];
+                        dot1 += static_cast<float>(w1.qs[i]) * xb[i];
+                    }
+                    sum0[t] += d0 * dot0;
+                    sum1[t] += d1 * dot1;
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+                for (int t = 0; t < kRows; ++t) {
+                    sum0[t] += __shfl_xor(sum0[t], off);
+                    sum1[t] += __shfl_xor(sum1[t], off);
+                }
+            }
+            if (lane == 0) {
+#pragma unroll
+                for (int t = 0; t < kRows; ++t) {
+                    float * const o = side_y + (size_t) t * (size_t) k + (size_t) m0;
+                    o[0] = sum0[t];
+                    o[1] = sum1[t];
+                }
+            }
+        }
+    }
+    __threadfence();
+    if (!superroc::hip::rows_epilogue::FinishedLast(&ls1_down_rows_norm_count, gridDim.x)) {
+        return;
+    }
+    superroc::hip::rows_epilogue::RunAddNorm<kRows, 256>(norm, y, side_y);
+}
+
 // one record per distinct routed expert of a verify round, first-seen order:
 // id | cnt << 16 | f0 << 24 | f1 << 32 | f2 << 40 | f3 << 48, with f = row * n_used + slot. rec[0] holds the record count.
 __global__ void superroc_fp4_k_moe_group_small(const int * ids, int n_slots, int n_expert,
@@ -2312,7 +2482,9 @@ __global__ void superroc_fp4_k_moe_gate_up_all(int qtype, const uint8_t * gate, 
 }
 
 // down for every routed slot and the shared expert, the weighted sum in slot order and the combine, one warp per output row of all verify rows. Each weight row
-// is read once. out[t * k + j] is bit-identical to moe_y + shexp_y of the per-row path.
+// is read once. out[t * k + j] is bit-identical to moe_y + shexp_y of the per-row path. MaxRows 32 serves
+// several requests' rows in one launch: the same arithmetic, its partials packed for the 8 warps of a block.
+template <int MaxRows>
 __global__ void superroc_fp4_k_moe_down_all(int qtype, const uint8_t * down, size_t rb_ff,
                                         const unsigned long long * recs, const float * weights,
                                         const uint8_t * down_s, size_t rb_ff_s, const float * sig,
@@ -2325,7 +2497,8 @@ __global__ void superroc_fp4_k_moe_down_all(int qtype, const uint8_t * down, siz
     if (j >= k) {
         return;
     }
-    __shared__ float s_parts[64 * 32];
+    constexpr int kWarpStride = MaxRows <= 8 ? 32 : 8;
+    __shared__ float s_parts[MaxRows * 8 * kWarpStride];
     const int tsz = superroc_fp4_type_size(qtype);
     const int nb = n_ff / 32;
     const int nb_s = n_ff_s / 32;
@@ -2352,7 +2525,7 @@ __global__ void superroc_fp4_k_moe_down_all(int qtype, const uint8_t * down, siz
             if (m < cnt) {
                 const float w = ls1_warp_sum(p[m]);
                 if (lane == 0) {
-                    s_parts[((int) ((rec >> (24 + 8 * m)) & 0xffULL)) * 32 + sub] = w;
+                    s_parts[((int) ((rec >> (24 + 8 * m)) & 0xffULL)) * kWarpStride + sub] = w;
                 }
             }
         }
@@ -2360,14 +2533,14 @@ __global__ void superroc_fp4_k_moe_down_all(int qtype, const uint8_t * down, siz
     const size_t nr = (size_t) n_slots * (size_t) n_ff;
     const size_t nbr = (size_t) n_slots * (size_t) nb;
     const uint8_t * srow = down_s + (size_t) j * rb_ff_s;
-    // the shared accumulator is one array of two 4-row parts (rows <= 8): a part loop that
+    // the shared accumulator is one array over all rows: a part loop that
     // folded each part into out fused the re-add into an fma and rounded differently, so the
     // combine below stays the per-row one, verbatim.
-    float ps[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float ps[MaxRows] = {};
     for (int qb = lane; qb < nb_s; qb += 32) {
         const ls1_blk32 c = ls1_load_blk32(qtype, srow + (size_t) qb * (size_t) tsz);
 #pragma unroll
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < MaxRows; ++t) {
             if (t < rows) {
                 ps[t] += ls1_dot_blk32(c, hq + nr + (size_t) t * (size_t) n_ff_s + (size_t) qb * 32,
                                        hd[nbr + (size_t) t * (size_t) nb_s + (size_t) qb]);
@@ -2375,7 +2548,7 @@ __global__ void superroc_fp4_k_moe_down_all(int qtype, const uint8_t * down, siz
         }
     }
 #pragma unroll
-    for (int t = 0; t < 8; ++t) {
+    for (int t = 0; t < MaxRows; ++t) {
         if (t < rows) {
             ps[t] = ls1_warp_sum(ps[t]);
         }
@@ -2385,7 +2558,7 @@ __global__ void superroc_fp4_k_moe_down_all(int qtype, const uint8_t * down, siz
             float acc = 0.f;
             for (int s = 0; s < n_used; ++s) {
                 const int f = t * n_used + s;
-                acc += weights[f] * s_parts[f * 32 + sub];
+                acc += weights[f] * s_parts[f * kWarpStride + sub];
             }
             float acc_s = 0.f;
             acc_s += sig[t] * ps[t];
@@ -2559,6 +2732,13 @@ static int ls1_launch_situ_gate(int qtype, const uint8_t * gate_up, size_t rb_k,
                                 int n_ff, int expert_rows, int n_used, int n_expert, int k, int * rc,
                                 int8_t * fold_qs, float * fold_ds, int * folded, hipStream_t stream);
 
+// The down launch that ends a mixture layer (defined below its kernel).
+static bool ls1_layer_end_ok(int qtype, int rows, int k, int n_ff, const superroc_fp4_layer_end * end);
+static int ls1_launch_down_rows_side_norm(
+        int qtype, const void * down, size_t rb_ff, const int * ids_d, const float * weights_d,
+        const int8_t * hq, const float * hd, float * y, int rows, int n_used, int n_expert,
+        int k, int n_ff, int * rc, const superroc_fp4_layer_end & end, hipStream_t stream);
+
 // Debug check (defined below the wave kernel it compares against).
 static void ls1_qfold_moe_verify(int qtype, const uint8_t * gate_up, size_t rb_k,
                                  const int * ids, const int8_t * xq, const float * xd,
@@ -2707,6 +2887,16 @@ static int expert_ffn_dev_impl2(
     if (ls1_variant_down()) {
         const int nwarps = 8;
         if (n_ff == 512 && (k % 2) == 0 && ls1_down_pairs16()) {
+            if (side != nullptr && side_done != nullptr && side->hidden != nullptr && side->m == k) {
+                const superroc_fp4_layer_end end{side->a, side->x, side->y, side->k,
+                                                 side->hidden, side->norm_weight, side->normed, side->eps};
+                if (ls1_layer_end_ok(qtype, 1, k, n_ff, &end)) {
+                    rc = ls1_launch_down_rows_side_norm(qtype, down, rb_ff, ids_d, weights_d, hq, hd, y, 1,
+                                                        n_used, n_expert, k, n_ff, moe_rc, end, stream);
+                    if (rc == SUPERROC_FP4_OK) *side_done = 2;
+                    return rc;
+                }
+            }
             if (side != nullptr && side_done != nullptr) {
                 // The side matvec takes the blocks after the down grid.
                 const int down_blocks = ls1_gemv_blocks(k / 2, nwarps);
@@ -2894,6 +3084,8 @@ struct MoeBatchBuffers {
     int8_t * hq = nullptr; float * hd = nullptr; int h_cap = 0;
     float * hs = nullptr; size_t hs_cap = 0;
     unsigned long long * rec = nullptr;
+    unsigned long long * rec_wide = nullptr;  // 257 records, then 32 floats the plan kernel fills
+    float * part = nullptr; size_t part_cap = 0;  // the ordered down's one value per slot and output row
     int * uplan = nullptr; size_t uplan_cap = 0;
     float * upart = nullptr; size_t upart_cap = 0;
 };
@@ -3026,6 +3218,93 @@ static int expert_ffn_dev_batch_impl2(
         qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d,
         hq, hd, y, rows, n_used, n_expert, k, n_ff, moe_rc);
     return ls1_chk("moe down rows batch");
+}
+
+static int ls1_launch_down_rows_side_norm(
+        int qtype, const void * down, size_t rb_ff, const int * ids_d, const float * weights_d,
+        const int8_t * hq, const float * hd, float * y, int rows, int n_used, int n_expert,
+        int k, int n_ff, int * rc, const superroc_fp4_layer_end & end, hipStream_t stream) {
+    const int nwarps = 8;
+    const int down_blocks = ls1_gemv_blocks(k / 2, nwarps);
+    const superroc::hip::rows_epilogue::AddNorm norm{end.hidden, end.norm_weight, end.normed,
+                                                     (uint32_t) k, end.eps};
+    const auto launch = [&]<int kRows>() {
+        superroc_fp4_k_moe_down_rows_side_norm<kRows>
+            <<<(unsigned) ((kRows + 1) * down_blocks), nwarps * 32, 0, stream>>>(
+                qtype, (const uint8_t *) down, rb_ff, ids_d, weights_d, hq, hd, y, n_used, n_expert,
+                k, n_ff, rc, down_blocks, end.shared_down, end.shared_x, end.shared_y, end.shared_k,
+                norm);
+    };
+    switch (rows) {
+        case 1: launch.template operator()<1>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        default: launch.template operator()<4>(); break;
+    }
+    return ls1_chk("moe down rows side norm");
+}
+
+static bool ls1_layer_end_ok(int qtype, int rows, int k, int n_ff, const superroc_fp4_layer_end * end) {
+    return end != nullptr && (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 || qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST) &&
+           rows >= 1 && rows <= 4 && n_ff == 512 && k > 0 && (k % 32) == 0 && end->shared_k > 0 &&
+           (end->shared_k % 32) == 0 && end->shared_down && end->shared_x && end->shared_y &&
+           end->hidden && end->normed && ls1_variant_down() && ls1_down_pairs16();
+}
+
+extern "C" int superroc_fp4_rows_x_map(int rows, int k, int8_t ** qs, float ** ds, hipStream_t stream) {
+    if (rows <= 0 || k <= 0 || (k % 32) != 0 || qs == nullptr || ds == nullptr) return SUPERROC_FP4_ERR_ARG;
+    const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
+    if (set < 0) return set;
+    std::lock_guard<std::mutex> lk(g_moe_batch_mu);
+    MoeBatchBuffers & B = g_moe_batch[set];
+    const int rc = moe_batch_grow_q8(&B.xq, &B.xd, &B.x_cap, rows * k, stream);
+    if (rc != SUPERROC_FP4_OK) return rc;
+    *qs = B.xq; *ds = B.xd;
+    return SUPERROC_FP4_OK;
+}
+
+extern "C" int superroc_fp4_expert_ffn_rows_end(
+        int qtype, const void * gate, const void * up, const void * down,
+        const int * ids_d, const float * weights_d, int rows, int n_used, int n_expert, int k,
+        int n_ff, float limit, float * y, const superroc_fp4_layer_end * end, hipStream_t stream) {
+    if (!gate || !up || !down || !ids_d || !weights_d || !y || rows < 2 || n_used <= 0 || n_expert <= 0 ||
+        !ls1_layer_end_ok(qtype, rows, k, n_ff, end)) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    const size_t nn = (size_t) rows * (size_t) n_used * (size_t) n_ff;
+    if (nn / 32 > (size_t) kLs1FoldGroups) return SUPERROC_FP4_ERR_ARG;
+    const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
+    if (set < 0) return set;
+    int * moe_rc = nullptr;
+    {
+        SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
+        std::lock_guard<std::mutex> lk(mgr.mu);
+        moe_rc = mgr.sets[(size_t) set].moe_rc;
+    }
+    if (moe_rc == nullptr) return SUPERROC_FP4_ERR_ARG;
+    int8_t * xq = nullptr; float * xd = nullptr; int8_t * hq = nullptr; float * hd = nullptr; float * hs = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_moe_batch_mu);
+        MoeBatchBuffers & B = g_moe_batch[set];
+        if (B.xq == nullptr || B.x_cap < rows * k) return SUPERROC_FP4_ERR_ARG;
+        const int rc = moe_batch_grow_q8(&B.hq, &B.hd, &B.h_cap, (int) nn, stream);
+        if (rc != SUPERROC_FP4_OK) return rc;
+        if (nn > B.hs_cap || B.hs == nullptr) {
+            if (hipStreamSynchronize(stream) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+            if (B.hs != nullptr && hipFree(B.hs) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+            B.hs = nullptr; B.hs_cap = 0;
+            if (hipMalloc((void **) &B.hs, nn * sizeof(float)) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+            B.hs_cap = nn;
+        }
+        xq = B.xq; xd = B.xd; hq = B.hq; hd = B.hd; hs = B.hs;
+    }
+    superroc_fp4_k_moe_gate_up_swiglu_batch_fold<<<(unsigned) nn, 64, 0, stream>>>(
+        qtype, (const uint8_t *) gate, (const uint8_t *) up, superroc_fp4_row_bytes(qtype, k),
+        ids_d, xq, xd, hs, limit, n_ff, n_used, n_expert, k, moe_rc, hq, hd);
+    const int rc = ls1_chk("moe gate/up rows fold");
+    if (rc != SUPERROC_FP4_OK) return rc;
+    return ls1_launch_down_rows_side_norm(qtype, down, superroc_fp4_row_bytes(qtype, n_ff), ids_d, weights_d,
+                                          hq, hd, y, rows, n_used, n_expert, k, n_ff, moe_rc, *end, stream);
 }
 
 // expert_ffn_dev_impl called once per row: same dots, same 64-thread reduction, same slot
@@ -3609,23 +3888,43 @@ extern "C" int superroc_fp4_moe_union_combine_only(
     return ls1_chk("moe union combine (combine_only)");
 }
 
+// Records of a wider round (defined with the wide verify kernels below): the same record format as
+// superroc_fp4_k_moe_group_small for up to 32 * Planes slots, in no particular order. gate_up_all and down_all
+// write by slot, so the order does not reach a value.
+template <bool SplitFans, unsigned Planes>
+__global__ void q4_batch_plan128(const int * ids, int slots, unsigned long long * rec, float * ones, int * rc);
+
+// Records of a round of up to 64 slots and 256 experts, the same bytes as superroc_fp4_k_moe_group_small, without
+// one thread that walks the list while the others wait.
+static void launch_plan65(const int * ids, int slots, int experts, unsigned long long * rec, int * rc, hipStream_t stream);
+
 // the routed experts and the shared expert of a verify round in one launch per stage, and the
 // shared combine folded into the down launch. Refused with SUPERROC_FP4_ERR_ARG (the caller falls back to
 // its per-row loop) unless the geometry is one this covers and the set has a moe_rc to report a bad id
 // into. Bit-identical to superroc_fp4_expert_ffn_dev + superroc_fp4_expert_ffn_dev_xq + the combine.
+static void moe_ordered_gate_up(bool fast, const void * gate, const void * up, const void * gate_s, const void * up_s,
+                                const unsigned long long * recs, const int8_t * xq, const float * xd, float * hs, float limit,
+                                int rows, int n_used, hipStream_t stream);
+static void moe_ordered_down(bool fast, const void * down, const void * down_s, const unsigned long long * recs,
+                             const int8_t * hq, const float * hd, const float * weights, const float * sig, float * part,
+                             float * out, int rows, int n_used, hipStream_t stream);
 extern "C" int superroc_fp4_expert_ffn_dev_batch_all(
         int qtype, const void * gate, const void * up, const void * down,
         const void * gate_s, const void * up_s, const void * down_s,
         const float * x, const int * ids_d, const float * weights_d, const float * sig_d,
         int rows, int n_used, int n_expert, int k, int n_ff, int n_ff_s, float limit, float * out,
-        hipStream_t stream) {
+        hipStream_t stream, superroc_fp4_moe_round * round) {
+    if (round) round->parts = nullptr;
     const size_t rb_k = superroc_fp4_row_bytes(qtype, k);
     const size_t rb_ff = superroc_fp4_row_bytes(qtype, n_ff);
     const size_t rb_ff_s = superroc_fp4_row_bytes(qtype, n_ff_s);
     if (!gate || !up || !down || !gate_s || !up_s || !down_s || !x || !ids_d || !weights_d || !sig_d || !out) return SUPERROC_FP4_ERR_ARG;
     if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) return SUPERROC_FP4_ERR_ARG;
-    if (rb_k == 0 || rb_ff == 0 || rb_ff_s == 0 || rows < 2 || rows > 8 || n_used <= 0 || n_used > 8 || n_expert <= 0 || k <= 0 || n_ff <= 0 || n_ff_s <= 0) return SUPERROC_FP4_ERR_ARG;
+    if (rb_k == 0 || rb_ff == 0 || rb_ff_s == 0 || rows < 2 || rows > 32 || n_used <= 0 || n_used > 8 || n_expert <= 0 || k <= 0 || n_ff <= 0 || n_ff_s <= 0) return SUPERROC_FP4_ERR_ARG;
     if ((k % 32) != 0 || (n_ff % 64) != 0 || (n_ff_s % 64) != 0 || !ls1_variant_down()) return SUPERROC_FP4_ERR_ARG;
+    // More than 8 rows come from several requests; their plan covers ids below 256.
+    const bool wide = rows > 8;
+    if (wide && n_expert > 256) return SUPERROC_FP4_ERR_ARG;
     const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
     if (set < 0) return set;
     int * moe_rc = nullptr;
@@ -3639,6 +3938,9 @@ extern "C" int superroc_fp4_expert_ffn_dev_batch_all(
     const size_t nr = (size_t) n_slots * (size_t) n_ff;
     const size_t nn = nr + (size_t) rows * (size_t) n_ff_s;
     const int total_k = rows * k;
+    // The ordered kernels cover the 2048-wide family's shape, the general ones every other.
+    const bool ordered = k == 2048 && n_ff == 512 && n_ff_s == 512;
+    float * part = nullptr;
     int8_t * xq = nullptr; float * xd = nullptr; int8_t * hq = nullptr; float * hd = nullptr; float * hs = nullptr; unsigned long long * rec = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_moe_batch_mu);
@@ -3655,20 +3957,60 @@ extern "C" int superroc_fp4_expert_ffn_dev_batch_all(
             B.hs_cap = nn;
         }
         if (B.rec == nullptr && hipMalloc((void **) &B.rec, 129 * sizeof(unsigned long long)) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
-        xq = B.xq; xd = B.xd; hq = B.hq; hd = B.hd; hs = B.hs; rec = B.rec;
+        if (wide && B.rec_wide == nullptr &&
+            hipMalloc((void **) &B.rec_wide, 257 * sizeof(unsigned long long) + 32 * sizeof(float)) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+        if (ordered) {
+            const size_t want = (size_t) (n_slots + rows) * 2048;
+            if (want > B.part_cap || B.part == nullptr) {
+                if (hipStreamSynchronize(stream) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+                if (B.part != nullptr && hipFree(B.part) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+                B.part = nullptr; B.part_cap = 0;
+                if (hipMalloc((void **) &B.part, want * sizeof(float)) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
+                B.part_cap = want;
+            }
+            part = B.part;
+        }
+        xq = B.xq; xd = B.xd; hq = B.hq; hd = B.hd; hs = B.hs; rec = wide ? B.rec_wide : B.rec;
     }
     const int threads = 256;
     const int nbx = total_k / 32;
-    superroc_fp4_k_q8_1_quant<<<(nbx + threads - 1) / threads, threads, 0, stream>>>(x, xq, xd, nbx);
-    int rc = ls1_chk("moe all quant x");
-    if (rc != SUPERROC_FP4_OK) return rc;
-    superroc_fp4_k_moe_group_small<<<1, 128, 0, stream>>>(ids_d, n_slots, n_expert, rec, moe_rc);
+    const bool given = round != nullptr && round->xq != nullptr && round->xd != nullptr;
+    const int8_t * rows_q = given ? round->xq : xq;
+    const float * rows_d = given ? round->xd : xd;
+    int rc = SUPERROC_FP4_OK;
+    if (!given) {
+        superroc_fp4_k_q8_1_quant<<<(nbx + threads - 1) / threads, threads, 0, stream>>>(x, xq, xd, nbx);
+        rc = ls1_chk("moe all quant x");
+        if (rc != SUPERROC_FP4_OK) return rc;
+    }
+    if (!wide && n_expert <= 256) {
+        launch_plan65(ids_d, n_slots, n_expert, rec, moe_rc, stream);
+    } else if (!wide) {
+        superroc_fp4_k_moe_group_small<<<1, 128, 0, stream>>>(ids_d, n_slots, n_expert, rec, moe_rc);
+    } else if (n_slots <= 128) {
+        q4_batch_plan128<false, 4><<<1, 128, 0, stream>>>(ids_d, n_slots, rec, reinterpret_cast<float *>(rec + 257), moe_rc);
+    } else {
+        q4_batch_plan128<false, 8><<<1, 256, 0, stream>>>(ids_d, n_slots, rec, reinterpret_cast<float *>(rec + 257), moe_rc);
+    }
     rc = ls1_chk("moe all group");
     if (rc != SUPERROC_FP4_OK) return rc;
+    if (ordered) {
+        const bool fast = qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+        moe_ordered_gate_up(fast, gate, up, gate_s, up_s, rec, rows_q, rows_d, hs, limit, rows, n_used, stream);
+        rc = ls1_chk("moe ordered gate/up");
+        if (rc != SUPERROC_FP4_OK) return rc;
+        const int nb = (int) (nn / 32);
+        superroc_fp4_k_q8_1_quant<<<(nb + threads - 1) / threads, threads, 0, stream>>>(hs, hq, hd, nb);
+        const bool keep = round != nullptr && round->keep_parts;
+        moe_ordered_down(fast, down, down_s, rec, hq, hd, weights_d, sig_d, part, keep ? nullptr : out, rows, n_used, stream);
+        rc = ls1_chk("moe ordered down");
+        if (keep && rc == SUPERROC_FP4_OK) round->parts = part;
+        return rc;
+    }
     const int shared_parts = (rows + 3) / 4;
     superroc_fp4_k_moe_gate_up_all<<<(unsigned) (nr + (size_t) n_ff_s * (size_t) shared_parts), 64, 0, stream>>>(
         qtype, (const uint8_t *) gate, (const uint8_t *) up, rb_k, rec,
-        (const uint8_t *) gate_s, (const uint8_t *) up_s, xq, xd, hs, limit,
+        (const uint8_t *) gate_s, (const uint8_t *) up_s, rows_q, rows_d, hs, limit,
         rows, n_used, n_ff, n_ff_s, k);
     rc = ls1_chk("moe all gate/up");
     if (rc != SUPERROC_FP4_OK) return rc;
@@ -3677,9 +4019,15 @@ extern "C" int superroc_fp4_expert_ffn_dev_batch_all(
     rc = ls1_chk("moe all quant h");
     if (rc != SUPERROC_FP4_OK) return rc;
     const int nwarps = 8;
-    superroc_fp4_k_moe_down_all<<<ls1_gemv_blocks(k, nwarps), nwarps * 32, 0, stream>>>(
-        qtype, (const uint8_t *) down, rb_ff, rec, weights_d,
-        (const uint8_t *) down_s, rb_ff_s, sig_d, hq, hd, out, rows, n_used, k, n_ff, n_ff_s);
+    if (!wide) {
+        superroc_fp4_k_moe_down_all<8><<<ls1_gemv_blocks(k, nwarps), nwarps * 32, 0, stream>>>(
+            qtype, (const uint8_t *) down, rb_ff, rec, weights_d,
+            (const uint8_t *) down_s, rb_ff_s, sig_d, hq, hd, out, rows, n_used, k, n_ff, n_ff_s);
+    } else {
+        superroc_fp4_k_moe_down_all<32><<<ls1_gemv_blocks(k, nwarps), nwarps * 32, 0, stream>>>(
+            qtype, (const uint8_t *) down, rb_ff, rec, weights_d,
+            (const uint8_t *) down_s, rb_ff_s, sig_d, hq, hd, out, rows, n_used, k, n_ff, n_ff_s);
+    }
     return ls1_chk("moe all down");
 }
 
@@ -3773,11 +4121,15 @@ extern "C" int superroc_fp4_moe_hs_peek(float * out, int n) {
 // Same arithmetic as ls1_dot_fp4_blk32_q8 per (row, column): same decode,
 // same sudot4 order, same float combine. has1=false skips the second row
 // (the odd-n tail pair); the guard is CTA-uniform at every call site.
+// early_sums finishes every sum before the next block is loaded. Left alone the
+// compiler loads all blocks first. That is faster as long as they fit in
+// registers, so only kernels that would use scratch memory without it set it.
 template <int M>
 __device__ __forceinline__ void ls1_verify_dot2(int qtype, const uint8_t * w0, const uint8_t * w1,
                                                 bool has1, const int8_t * xq, const float * xd,
                                                 int k, int nblk, int tsz, int qb,
-                                                float * s0, float * s1) {
+                                                float * s0, float * s1,
+                                                bool early_sums = false) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -3788,6 +4140,7 @@ __device__ __forceinline__ void ls1_verify_dot2(int qtype, const uint8_t * w0, c
         for (int t = 0; t < M; ++t) {
             s0[t] += ls1_dot_blk32(c, xq + (size_t) t * (size_t) k + xo,
                                    xd[(size_t) t * (size_t) nblk + (size_t) qb]);
+            if (early_sums) asm volatile("" : "+v"(s0[t]));
         }
     }
     if (has1) {
@@ -3797,6 +4150,7 @@ __device__ __forceinline__ void ls1_verify_dot2(int qtype, const uint8_t * w0, c
         for (int t = 0; t < M; ++t) {
             s1[t] += ls1_dot_blk32(c, xq + (size_t) t * (size_t) k + xo,
                                    xd[(size_t) t * (size_t) nblk + (size_t) qb]);
+            if (early_sums) asm volatile("" : "+v"(s1[t]));
         }
     }
 }
@@ -3808,24 +4162,25 @@ template <int M>
 __device__ __forceinline__ void ls1_wave_walk2(int qtype, const uint8_t * w0, const uint8_t * w1,
                                                bool has1, const int8_t * xq, const float * xd,
                                                int k, int nblk, int tsz, int lane, float * even0,
-                                               float * even1, float * odd0, float * odd1) {
+                                               float * even1, float * odd0, float * odd1,
+                                               bool early_sums = false) {
     const int nsteps = nblk >> 5;
     const int tail = nblk & 31;
     int c = 0;
     for (; c + 1 < nsteps; c += 2) {
-        ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + (c << 5), even0, even1);
-        ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + ((c + 1) << 5), odd0, odd1);
+        ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + (c << 5), even0, even1, early_sums);
+        ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + ((c + 1) << 5), odd0, odd1, early_sums);
     }
     if (c < nsteps) {
-        ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + (c << 5), even0, even1);
+        ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + (c << 5), even0, even1, early_sums);
         ++c;
     }
     // The blocks left over are the first ones of a step; c is uniform, tail too.
     if (tail != 0 && lane < tail) {
         if ((c & 1) == 0) {
-            ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + (c << 5), even0, even1);
+            ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + (c << 5), even0, even1, early_sums);
         } else {
-            ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + (c << 5), odd0, odd1);
+            ls1_verify_dot2<M>(qtype, w0, w1, has1, xq, xd, k, nblk, tsz, lane + (c << 5), odd0, odd1, early_sums);
         }
     }
 }
@@ -3868,7 +4223,7 @@ __global__ void superroc_fp4_k_moe_gate_up_situ_wave(int qtype, const uint8_t * 
     float og[1] = {0.f};
     float ou[1] = {0.f};
     ls1_wave_walk2<1>(qtype, gate_up + gbase, gate_up + ubase, true, xq, xd, k, nblk, tsz, lane,
-                      eg, eu, og, ou);
+                      eg, eu, og, ou, true);
     const float g = ls1_row_sum(eg[0], og[0], nblk);
     const float u = ls1_row_sum(eu[0], ou[0], nblk);
     if (lane == 0) {
@@ -3917,7 +4272,7 @@ __global__ void superroc_fp4_k_moe_gate_up_situ_wave_fold(int qtype, const uint8
         float og[1] = {0.f};
         float ou[1] = {0.f};
         ls1_wave_walk2<1>(qtype, gate_up + gbase, gate_up + ubase, true, xq, xd, k, nblk, tsz, lane,
-                          eg, eu, og, ou);
+                          eg, eu, og, ou, true);
         const float g = ls1_row_sum(eg[0], og[0], nblk);
         const float u = ls1_row_sum(eu[0], ou[0], nblk);
         if (lane == 0) {
@@ -4001,7 +4356,7 @@ __global__ void superroc_fp4_k_moe_gate_up_situ_batch_fold(int qtype, const uint
         float og[1] = {0.f};
         float ou[1] = {0.f};
         ls1_wave_walk2<1>(qtype, gate_up + gbase, gate_up + ubase, true, xq_t, xd_t, k, nblk, tsz, lane,
-                          eg, eu, og, ou);
+                          eg, eu, og, ou, true);
         const float g = ls1_row_sum(eg[0], og[0], nblk);
         const float u = ls1_row_sum(eu[0], ou[0], nblk);
         if (lane == 0) {
@@ -4082,7 +4437,7 @@ __global__ void superroc_fp4_k_moe_gate_up_situ_union_fold(int qtype, const uint
         float og[1] = {0.f};
         float ou[1] = {0.f};
         ls1_wave_walk2<1>(qtype, gate_up + gbase, gate_up + ubase, true, xq_t, xd_t, k, nblk, tsz, lane,
-                          eg, eu, og, ou);
+                          eg, eu, og, ou, true);
         const float g = ls1_row_sum(eg[0], og[0], nblk);
         const float u = ls1_row_sum(eu[0], ou[0], nblk);
         if (lane == 0) {
@@ -4178,19 +4533,19 @@ __global__ void superroc_fp4_k_moe_gate_up_situ_wave_r(int qtype, const uint8_t 
 #pragma unroll
             for (int t = 0; t < R; ++t) {
                 ls1_verify_dot2<1>(qtype, gate_up + gbase[t], gate_up + ubase[t], true, xq, xd, k,
-                                   nblk, tsz, lane + (c << 5), &eg[t], &eu[t]);
+                                   nblk, tsz, lane + (c << 5), &eg[t], &eu[t], true);
             }
 #pragma unroll
             for (int t = 0; t < R; ++t) {
                 ls1_verify_dot2<1>(qtype, gate_up + gbase[t], gate_up + ubase[t], true, xq, xd, k,
-                                   nblk, tsz, lane + ((c + 1) << 5), &og[t], &ou[t]);
+                                   nblk, tsz, lane + ((c + 1) << 5), &og[t], &ou[t], true);
             }
         }
         if (c < nsteps) {
 #pragma unroll
             for (int t = 0; t < R; ++t) {
                 ls1_verify_dot2<1>(qtype, gate_up + gbase[t], gate_up + ubase[t], true, xq, xd, k,
-                                   nblk, tsz, lane + (c << 5), &eg[t], &eu[t]);
+                                   nblk, tsz, lane + (c << 5), &eg[t], &eu[t], true);
             }
             ++c;
         }
@@ -4199,13 +4554,13 @@ __global__ void superroc_fp4_k_moe_gate_up_situ_wave_r(int qtype, const uint8_t 
 #pragma unroll
                 for (int t = 0; t < R; ++t) {
                     ls1_verify_dot2<1>(qtype, gate_up + gbase[t], gate_up + ubase[t], true, xq, xd, k,
-                                       nblk, tsz, lane + (c << 5), &eg[t], &eu[t]);
+                                       nblk, tsz, lane + (c << 5), &eg[t], &eu[t], true);
                 }
             } else {
 #pragma unroll
                 for (int t = 0; t < R; ++t) {
                     ls1_verify_dot2<1>(qtype, gate_up + gbase[t], gate_up + ubase[t], true, xq, xd, k,
-                                       nblk, tsz, lane + (c << 5), &og[t], &ou[t]);
+                                       nblk, tsz, lane + (c << 5), &og[t], &ou[t], true);
                 }
             }
         }
@@ -4543,6 +4898,8 @@ extern "C" void superroc_fp4_expert_split_flush(void) {
 // Both grouped kernels take the per-pair expert id from DEVICE memory and never sync, like
 // their m = 1 counterparts. Nothing here is wired into Step; the multi-row verify calls it.
 enum { SUPERROC_FP4_LS1_MAX_M = 8 };
+// One wave per eight rows and at most eight waves in a group.
+enum { SUPERROC_FP4_TILES_MAX_M = 64 };
 
 // gate + up + SwiGLU for every (token, slot) pair. ids_d and weights_d are indexed by the
 // flat slot s = token * n_used + slot, and are DEVICE pointers.
@@ -4558,6 +4915,7 @@ __global__ void superroc_fp4_k_moe_gu_m(int qtype, const uint8_t * gate, const u
     __shared__ float red[32];
 
     const int id = ids_d[s];
+    if (id == SUPERROC_FP4_NO_EXPERT) return;
     const bool ok = (id >= 0 && id < n_expert);
     if (!ok && threadIdx.x == 0) {
         *rc = SUPERROC_FP4_ERR_ARG;
@@ -4600,6 +4958,7 @@ __global__ void superroc_fp4_k_moe_down_m(int qtype, const uint8_t * down, size_
             float a1 = 0.f;
             for (int slot = 0; slot < n_used; ++slot, ++s) {
                 const int id = ids_d[s];
+                if (id == SUPERROC_FP4_NO_EXPERT) continue;
                 const bool ok = (id >= 0 && id < n_expert);
                 if (!ok && lane == 0) {
                     *rc = SUPERROC_FP4_ERR_ARG;
@@ -4612,7 +4971,7 @@ __global__ void superroc_fp4_k_moe_down_m(int qtype, const uint8_t * down, size_
                 float o1[1] = {0.f};
                 ls1_wave_walk2<1>(qtype, down + base0, down + base1, has1,
                                   hq + (size_t) s * (size_t) n_ff, hd + (size_t) s * (size_t) nb,
-                                  n_ff, nb, tsz * group, lane, e0, e1, o0, o1);
+                                  n_ff, nb, tsz * group, lane, e0, e1, o0, o1, true);
                 const float p0 = ls1_row_sum(e0[0], o0[0], nb);
                 const float p1 = has1 ? ls1_row_sum(e1[0], o1[0], nb) : 0.f;
                 if (lane == 0) {
@@ -4803,6 +5162,7 @@ __global__ void superroc_fp4_k_moe_group_once(const int * ids, int n_slots, int 
         int n = 0;
         for (int f = 0; f < n_slots; ++f) {
             int id = s_ids[f];
+            if (id == SUPERROC_FP4_NO_EXPERT) continue;
             if (id < 0 || id >= n_expert) {
                 *rc = SUPERROC_FP4_ERR_ARG;
                 id = 0;
@@ -4829,7 +5189,7 @@ __global__ void superroc_fp4_k_moe_group_once(const int * ids, int n_slots, int 
     }
 }
 
-// Flash Next, 4..8 tokens with seven expert slots each. Each wave
+// Flash Next, 4..8 tokens with up to 64 expert slots in all. Each wave
 // constructs bit planes for its 32 IDs. A second wave exchanges planes
 // so matches crossing slot 31/32 stay in the same group. A leader every
 // four occurrences reproduces the serial cap, including invalid IDs
@@ -4838,15 +5198,19 @@ template<int Waves>
 __global__ void __launch_bounds__(32 * Waves)
 fn_plan33(const int* ids, int slots, int experts, unsigned long long* rec, int* rc) {
     static_assert(Waves == 1 || Waves == 2);
-    __shared__ unsigned planes[2][10];
+    __shared__ unsigned planes[2][11];
     __shared__ unsigned errors[2], starts[2];
     const unsigned tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
-    const bool live = tid < static_cast<unsigned>(slots);
-    const int raw = live ? ids[tid] : 0;
-    const bool bad = raw < 0 || raw >= experts;
-    const unsigned id = bad ? 0u : static_cast<unsigned>(raw);
+    // A slot without an expert joins no group. The others compare their ids
+    // among themselves only.
+    const bool mine_in = tid < static_cast<unsigned>(slots);
+    const int raw = mine_in ? ids[tid] : 0;
+    const bool live = mine_in && raw != SUPERROC_FP4_NO_EXPERT;
+    const bool bad = live && (raw < 0 || raw >= experts);
+    const unsigned id = !live || bad ? 0u : static_cast<unsigned>(raw);
     unsigned invalid = static_cast<unsigned>(__ballot(bad));
-    unsigned local = ~0u;
+    const unsigned lives = static_cast<unsigned>(__ballot(live));
+    unsigned local = lives;
     unsigned mine = 0;
 #pragma unroll
     for (unsigned b = 0; b < 10; ++b) {
@@ -4858,10 +5222,11 @@ fn_plan33(const int* ids, int slots, int experts, unsigned long long* rec, int* 
     using Mask = unsigned long long;
     Mask same = local;
     if constexpr (Waves == 2) {
-        if (lane < 10) planes[wave][lane] = mine;
+        if (lane == 10) mine = lives;
+        if (lane <= 10) planes[wave][lane] = mine;
         if (lane == 0) errors[wave] = invalid;
         __syncthreads();
-        unsigned peer = ~0u;
+        unsigned peer = planes[wave ^ 1u][10];
 #pragma unroll
         for (unsigned b = 0; b < 10; ++b) {
             const unsigned ones = planes[wave ^ 1u][b];
@@ -4870,7 +5235,7 @@ fn_plan33(const int* ids, int slots, int experts, unsigned long long* rec, int* 
         same = wave ? (Mask(local) << 32) | peer : (Mask(peer) << 32) | local;
         invalid |= errors[wave ^ 1u];
     }
-    same &= (1ull << slots) - 1ull;
+    same &= ~0ull >> (64 - slots);  // 64 slots fill the mask
     const Mask lower = (1ull << tid) - 1ull;
     const bool owner = live && ((__builtin_popcountll(same & lower) & 3) == 0);
     const unsigned leaders = static_cast<unsigned>(__ballot(owner));
@@ -5168,6 +5533,196 @@ __device__ __forceinline__ float fn_gu_sum16_38(float s) {
     return a.f;
 }
 
+// The expert stage of superroc_fp4_expert_ffn_dev_batch_all for the 2048-wide family (512-wide
+// experts, 256 of them): every launch walks an expert's rows in file order, so the weights stream.
+// A record names one expert and up to four slots that use it. Slot n_slots + t is row t's shared
+// expert; its records come after the routed ones, four rows each. Every sum keeps the order of
+// superroc_fp4_k_moe_gate_up_all and superroc_fp4_k_moe_down_all, so the output is bit-identical.
+__device__ __forceinline__ int moe_ordered_record(const unsigned long long * recs, int y, int n_slots, int rows, int n_used,
+                                                  int * id, int * slot, int * token) {
+    if (y < n_slots) {
+        unsigned lo, hi;
+        ls1_once_rec(recs, lo, hi);
+        if (y >= (int) lo) {
+            return 0;
+        }
+        ls1_once_rec(recs + 1 + y, lo, hi);
+        ls1_once_fans(lo, hi, slot);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            token[m] = slot[m] / n_used;
+        }
+        *id = (int) (lo & 0xffffu);
+        return (int) ((lo >> 16) & 0xffu);
+    }
+    const int first = (y - n_slots) * 4;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        token[m] = first + m;
+        slot[m] = n_slots + first + m;
+    }
+    *id = 0;
+    return min(rows - first, 4);
+}
+
+// One gate/up row against F activation rows, on one wave.
+template <bool Fast, int F>
+__device__ __forceinline__ void moe_ordered_gate_up_row(const uint8_t * gate, const uint8_t * up, const int8_t * xq,
+                                                        const float * xd, const int * token, const int * slot, int j,
+                                                        int lane, float * hs, float limit) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    constexpr int kType = Fast ? SUPERROC_FP4_Q4_0_ROCMFP4_FAST : SUPERROC_FP4_Q4_0_ROCMFP4;
+    constexpr int kBlock = Fast ? 17 : 18;
+    float g[F]{};
+#pragma unroll 1
+    for (int proj = 0; proj < 2; ++proj) {
+        const uint8_t * w = proj != 0 ? up : gate;
+        float half[2][F]{};
+#pragma unroll
+        for (int step = 0; step < 2; ++step) {
+            const int qb = lane + step * 32;
+            const ls1_blk32 c = ls1_load_blk32(kType, w + qb * kBlock);
+#pragma unroll
+            for (int m = 0; m < F; ++m) {
+                const int b = token[m] * 64 + qb;
+                float & sum = half[step][m];
+                sum += ls1_once_dot<false>(c, reinterpret_cast<const int *>(xq + b * 32), xd[b]);
+                // Finish each sum here: left alone the compiler loads every block
+                // first and runs out of registers.
+                asm volatile("" : "+v"(sum));
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < F; ++m) {
+            const float v = (0.f + ls1_lane0_sum(half[0][m])) + ls1_lane0_sum(half[1][m]);
+            if (proj == 0) {
+                g[m] = v;
+            } else if (lane == 0) {
+                hs[slot[m] * 512 + j] = superroc_fp4_swiglu_elem(g[m], v, limit);
+            }
+        }
+    }
+}
+
+template <bool Fast>
+__global__ void superroc_fp4_k_moe_ordered_gate_up(const uint8_t * gate, const uint8_t * up, const uint8_t * gate_s,
+                                                   const uint8_t * up_s, const unsigned long long * recs, const int8_t * xq,
+                                                   const float * xd, float * hs, float limit, int rows, int n_used) {
+    constexpr size_t kRow = 64 * (Fast ? 17 : 18);
+    const int y = (int) blockIdx.y;
+    const int n_slots = rows * n_used;
+    int id, slot[4], token[4];
+    const int cnt = moe_ordered_record(recs, y, n_slots, rows, n_used, &id, slot, token);
+    if (cnt <= 0) {
+        return;
+    }
+    const int lane = (int) threadIdx.x & 31;
+    const int j = (int) blockIdx.x * ((int) blockDim.x >> 5) + ((int) threadIdx.x >> 5);
+    const size_t off = ((size_t) id * 512 + (size_t) j) * kRow;
+    const uint8_t * g = (y < n_slots ? gate : gate_s) + off;
+    const uint8_t * u = (y < n_slots ? up : up_s) + off;
+    if (cnt == 1) {
+        moe_ordered_gate_up_row<Fast, 1>(g, u, xq, xd, token, slot, j, lane, hs, limit);
+    } else if (cnt == 2) {
+        moe_ordered_gate_up_row<Fast, 2>(g, u, xq, xd, token, slot, j, lane, hs, limit);
+    } else if (cnt == 3) {
+        moe_ordered_gate_up_row<Fast, 3>(g, u, xq, xd, token, slot, j, lane, hs, limit);
+    } else {
+        moe_ordered_gate_up_row<Fast, 4>(g, u, xq, xd, token, slot, j, lane, hs, limit);
+    }
+}
+
+template <int F>
+__device__ __forceinline__ void moe_ordered_down_row(const ls1_blk32 & c, const int8_t * hq, const float * hd, int qb,
+                                                     const int * slot, float * part, int j) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+#pragma unroll
+    for (int m = 0; m < F; ++m) {
+        const int b = slot[m] * 16 + qb;
+        const float d = ls1_once_dot<false>(c, reinterpret_cast<const int *>(hq + b * 32), hd[b]);
+        const float v = fn_gu_sum16_38((0.f + d) + 0.f);
+        if (qb == 0) {
+            part[slot[m] * 2048 + j] = v;
+        }
+    }
+}
+
+template <bool Fast>
+__global__ void superroc_fp4_k_moe_ordered_down(const uint8_t * down, const uint8_t * down_s, const unsigned long long * recs,
+                                                const int8_t * hq, const float * hd, float * part, int rows, int n_used) {
+    constexpr int kType = Fast ? SUPERROC_FP4_Q4_0_ROCMFP4_FAST : SUPERROC_FP4_Q4_0_ROCMFP4;
+    constexpr int kBlock = Fast ? 17 : 18;
+    const int y = (int) blockIdx.y;
+    const int n_slots = rows * n_used;
+    int id, slot[4], token[4];
+    const int cnt = moe_ordered_record(recs, y, n_slots, rows, n_used, &id, slot, token);
+    if (cnt <= 0) {
+        return;
+    }
+    const int qb = (int) threadIdx.x & 15;
+    const int j = (int) blockIdx.x * ((int) blockDim.x >> 4) + ((int) threadIdx.x >> 4);
+    const uint8_t * w = (y < n_slots ? down : down_s) + ((size_t) id * 2048 + (size_t) j) * (16 * kBlock);
+    const ls1_blk32 c = ls1_load_blk32(kType, w + qb * kBlock);
+    if (cnt == 1) {
+        moe_ordered_down_row<1>(c, hq, hd, qb, slot, part, j);
+    } else if (cnt == 2) {
+        moe_ordered_down_row<2>(c, hq, hd, qb, slot, part, j);
+    } else if (cnt == 3) {
+        moe_ordered_down_row<3>(c, hq, hd, qb, slot, part, j);
+    } else {
+        moe_ordered_down_row<4>(c, hq, hd, qb, slot, part, j);
+    }
+}
+
+// The weighted sum in slot order and the shared expert, as superroc_fp4_k_moe_down_all adds them.
+__global__ void superroc_fp4_k_moe_ordered_sum(const float * part, const float * weights, const float * sig, float * out,
+                                               int rows, int n_used) {
+    const int t = (int) blockIdx.y;
+    const int j = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    float acc = 0.f;
+    for (int s = 0; s < n_used; ++s) {
+        const int f = t * n_used + s;
+        acc += weights[f] * part[(size_t) f * 2048 + (size_t) j];
+    }
+    float acc_s = 0.f;
+    acc_s += sig[t] * part[(size_t) (rows * n_used + t) * 2048 + (size_t) j];
+    out[(size_t) t * 2048 + (size_t) j] = acc + acc_s;
+}
+
+static void moe_ordered_gate_up(bool fast, const void * gate, const void * up, const void * gate_s, const void * up_s,
+                                const unsigned long long * recs, const int8_t * xq, const float * xd, float * hs, float limit,
+                                int rows, int n_used, hipStream_t stream) {
+    const auto * g = (const uint8_t *) gate;
+    const auto * u = (const uint8_t *) up;
+    const auto * gs = (const uint8_t *) gate_s;
+    const auto * us = (const uint8_t *) up_s;
+    const dim3 grid(128, (unsigned) (rows * n_used + (rows + 3) / 4));
+    if (fast) {
+        superroc_fp4_k_moe_ordered_gate_up<true><<<grid, 128, 0, stream>>>(g, u, gs, us, recs, xq, xd, hs, limit, rows, n_used);
+    } else {
+        superroc_fp4_k_moe_ordered_gate_up<false><<<grid, 128, 0, stream>>>(g, u, gs, us, recs, xq, xd, hs, limit, rows, n_used);
+    }
+}
+
+// Without `out` the slots' outputs stay in `part` for the caller's own sum.
+static void moe_ordered_down(bool fast, const void * down, const void * down_s, const unsigned long long * recs,
+                             const int8_t * hq, const float * hd, const float * weights, const float * sig, float * part,
+                             float * out, int rows, int n_used, hipStream_t stream) {
+    const dim3 grid(256, (unsigned) (rows * n_used + (rows + 3) / 4));
+    if (fast) {
+        superroc_fp4_k_moe_ordered_down<true><<<grid, 128, 0, stream>>>((const uint8_t *) down, (const uint8_t *) down_s, recs, hq, hd, part, rows, n_used);
+    } else {
+        superroc_fp4_k_moe_ordered_down<false><<<grid, 128, 0, stream>>>((const uint8_t *) down, (const uint8_t *) down_s, recs, hq, hd, part, rows, n_used);
+    }
+    if (out != nullptr) {
+        superroc_fp4_k_moe_ordered_sum<<<dim3(16, (unsigned) rows), 128, 0, stream>>>(part, weights, sig, out, rows, n_used);
+    }
+}
+
 template<int F, bool AddUpper = false>
 __device__ __forceinline__ void fn_gu_step38(
         const uint8_t* w, const int8_t* xq, const float* xd, int qb,
@@ -5183,6 +5738,9 @@ __device__ __forceinline__ void fn_gu_step38(
         const float d = ls1_once_dot<false>(c, q, xd[b]);
         // The upper 16 lanes of each original wave had their own zero seed.
         acc[m] += AddUpper ? (0.f + d) : d;
+        // With more than two inputs the registers can run out when every
+        // block is loaded first, see early_sums of ls1_verify_dot2.
+        if constexpr (F > 2) asm volatile("" : "+v"(acc[m]));
     }
 }
 
@@ -5194,7 +5752,7 @@ __device__ __forceinline__ void fn_gu_body38(
 #pragma clang fp contract(off)
 #endif
     static_assert(F >= 1 && F <= 4);
-    static_assert(Used == 6 || Used == 7 || Used == 10, "slots per token");
+    static_assert(Used == 6 || Used == 7 || Used == 8 || Used == 10, "slots per token");
     int token[F];
 #pragma unroll
     for (int m = 0; m < F; ++m) token[m] = (f[m] * ((65536 + Used - 1) / Used)) >> 16;
@@ -5414,6 +5972,7 @@ __global__ void superroc_fp4_k_moe_down_once(int qtype, const uint8_t * down, si
                 float a1 = 0.f;
                 for (int slot = 0; slot < n_used; ++slot, ++s) {
                     const float wv = weights_d[s];
+                    if (wv == 0.f) continue;   // an empty slot has no part
                     a0 += wv * parts[s];
                     a1 += wv * parts[SUPERROC_FP4_ONCE_MAX_SLOTS + s];
                 }
@@ -5428,7 +5987,7 @@ __global__ void superroc_fp4_k_moe_down_once(int qtype, const uint8_t * down, si
     }
 }
 
-// DOWN27 specialized to 640 FAST weights per row, seven or ten slots per token
+// DOWN27 specialized to 640 FAST weights per row, six to ten slots per token
 // and two interleaved rows. A CTA owns one output pair. The PLAN33 or
 // serial records partition the slots, so the waves can fill parts in any
 // order. Only the final accumulation must run in the original slot order.
@@ -5436,7 +5995,7 @@ template<bool Int35, int Used = 7>
 __global__ void fn_wide34_down(const uint8_t* down, const unsigned long long* recs,
                                const float* weights_d, const int8_t* hq,
                                const float* hd, float* y, int m) {
-    static_assert(Used == 6 || Used == 7 || Used == 10, "slots per token");
+    static_assert(Used == 6 || Used == 7 || Used == 8 || Used == 10, "slots per token");
     constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
     constexpr int k = 2560, ff = 640, nb = 20, tsz = 17, group = 2;
     constexpr int stride = tsz * group, rb = tsz * nb;
@@ -5476,8 +6035,10 @@ __global__ void fn_wide34_down(const uint8_t* down, const unsigned long long* re
 #pragma unroll
         for (int slot = 0; slot < Used; ++slot, ++s) {
             const float wv = weights_d[s];
-            a0 += wv * parts[s];
-            a1 += wv * parts[SUPERROC_FP4_ONCE_MAX_SLOTS + s];
+            // A slot without an expert left its parts unwritten.
+            const bool in = wv != 0.f;
+            a0 += wv * (in ? parts[s] : 0.f);
+            a1 += wv * (in ? parts[SUPERROC_FP4_ONCE_MAX_SLOTS + s] : 0.f);
         }
         y[(size_t)t * k + j0] = a0;
         y[(size_t)t * k + j0 + 1] = a1;
@@ -5487,19 +6048,26 @@ __global__ void fn_wide34_down(const uint8_t* down, const unsigned long long* re
 // Qwen4 grouped FAST. Two 32-lane waves cover at most 64 slots.
 // Eight ballot planes identify all 256 experts. A leader every fourth
 // occurrence reproduces the serial record split and insertion order.
-template<int Waves>
+// Union writes the layout of superroc_fp4_k_moe_union_plan instead: experts
+// in first-seen order, each with all of its slots in ascending order.
+template<int Waves, bool Union>
 __global__ void __launch_bounds__(32 * Waves)
-q4_plan65(const int* ids, int slots, int experts, unsigned long long* rec, int* rc) {
+q4_plan65(const int* ids, int slots, int experts,
+          std::conditional_t<Union, int, unsigned long long>* rec, int* rc) {
     static_assert(Waves == 1 || Waves == 2);
-    __shared__ unsigned planes[2][8];
+    __shared__ unsigned planes[2][9];
     __shared__ unsigned errors[2], starts[2];
     const unsigned tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
-    const bool live = tid < static_cast<unsigned>(slots);
-    const int raw = live ? ids[tid] : 0;
-    const bool bad = raw < 0 || raw >= experts;
-    const unsigned id = bad ? 0u : static_cast<unsigned>(raw);
+    // A slot without an expert joins no group. The others compare their ids
+    // among themselves only.
+    const bool mine_in = tid < static_cast<unsigned>(slots);
+    const int raw = mine_in ? ids[tid] : 0;
+    const bool live = mine_in && raw != SUPERROC_FP4_NO_EXPERT;
+    const bool bad = live && (raw < 0 || raw >= experts);
+    const unsigned id = !live || bad ? 0u : static_cast<unsigned>(raw);
     unsigned invalid = static_cast<unsigned>(__ballot(bad));
-    unsigned local = ~0u;
+    const unsigned lives = static_cast<unsigned>(__ballot(live));
+    unsigned local = lives;
     unsigned mine = 0;
 #pragma unroll
     for (unsigned b = 0; b < 8; ++b) {
@@ -5511,10 +6079,11 @@ q4_plan65(const int* ids, int slots, int experts, unsigned long long* rec, int* 
     using Mask = unsigned long long;
     Mask same = local;
     if constexpr (Waves == 2) {
-        if (lane < 8) planes[wave][lane] = mine;
+        if (lane == 8) mine = lives;
+        if (lane <= 8) planes[wave][lane] = mine;
         if (lane == 0) errors[wave] = invalid;
         __syncthreads();
-        unsigned peer = ~0u;
+        unsigned peer = planes[wave ^ 1u][8];
 #pragma unroll
         for (unsigned b = 0; b < 8; ++b) {
             const unsigned ones = planes[wave ^ 1u][b];
@@ -5525,6 +6094,29 @@ q4_plan65(const int* ids, int slots, int experts, unsigned long long* rec, int* 
     }
     if (slots < 64) same &= (1ull << slots) - 1ull;
     const Mask lower = (1ull << tid) - 1ull;
+    if constexpr (Union) {
+        const unsigned heads = static_cast<unsigned>(__ballot(live && (same & lower) == 0));
+        Mask firsts = heads;
+        if constexpr (Waves == 2) {
+            if (lane == 0) starts[wave] = heads;
+            __syncthreads();
+            firsts = (Mask(starts[1]) << 32) | starts[0];
+        }
+        if (tid == 0) {
+            rec[0] = __builtin_popcountll(firsts);
+            if (invalid) *rc = SUPERROC_FP4_ERR_ARG;
+        }
+        if (!live) return;
+        const int head = __builtin_ctzll(same);
+        const int d = __builtin_popcountll(firsts & ((1ull << head) - 1ull));
+        const int nth = __builtin_popcountll(same & lower);
+        rec[kUnionPlanHead + d * kUnionPlanStride + nth] = static_cast<int>(tid);
+        if (nth == 0) {
+            rec[1 + d] = static_cast<int>(id);
+            rec[65 + d] = __builtin_popcountll(same);
+        }
+        return;
+    }
     const bool owner = live && ((__builtin_popcountll(same & lower) & 3) == 0);
     const unsigned leaders = static_cast<unsigned>(__ballot(owner));
     unsigned index = __builtin_popcount(leaders & ((1u << lane) - 1u));
@@ -5557,18 +6149,43 @@ q4_plan65(const int* ids, int slots, int experts, unsigned long long* rec, int* 
 static void launch_plan65(const int* ids, int slots, int experts,
                           unsigned long long* rec, int* rc, hipStream_t stream) {
     if (slots <= 32)
-        q4_plan65<1><<<1, 32, 0, stream>>>(ids, slots, experts, rec, rc);
+        q4_plan65<1, false><<<1, 32, 0, stream>>>(ids, slots, experts, rec, rc);
     else
-        q4_plan65<2><<<1, 64, 0, stream>>>(ids, slots, experts, rec, rc);
+        q4_plan65<2, false><<<1, 64, 0, stream>>>(ids, slots, experts, rec, rc);
+}
+
+// superroc_fp4_moe_union_plan_only for up to 256 experts: the same plan, every slot placed by its own thread.
+extern "C" int superroc_fp4_moe_union_plan_planes(const int* ids_d, int rows, int n_used, int n_expert,
+                                                  int* plan_d, int* rc_d, hipStream_t stream) {
+    if (n_expert > 256) {
+        return superroc_fp4_moe_union_plan_only(ids_d, rows, n_used, n_expert, plan_d, rc_d, stream);
+    }
+    if (ids_d == nullptr || plan_d == nullptr || rc_d == nullptr || rows < 1 || rows > 8 || n_used <= 0 ||
+        n_used > 8 || n_expert <= 0) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    const int slots = rows * n_used;
+    if (slots <= 32) {
+        q4_plan65<1, true><<<1, 32, 0, stream>>>(ids_d, slots, n_expert, plan_d, rc_d);
+    } else {
+        q4_plan65<2, true><<<1, 64, 0, stream>>>(ids_d, slots, n_expert, plan_d, rc_d);
+    }
+    return ls1_chk("moe union plan (planes)");
 }
 
 // Test entry point. Both planners consume the same device ID buffer.
 // Only the count and occupied records belong to the output contract.
-extern "C" int superroc_fp4_plan65_compare(const int* ids, int slots, int experts,
+// Test entry: the records of a serial planner and of the parallel one. small
+// takes the serial planner of passes of 2 to 8 rows, else that of wider ones.
+extern "C" int superroc_fp4_plan65_compare(const int* ids, int slots, int experts, int small,
         unsigned long long* serial, unsigned long long* parallel, int* errors, hipStream_t stream) {
-    if (!ids || !serial || !parallel || !errors || slots < 32 || slots > 64 ||
-        slots % 8 || experts != 256) return SUPERROC_FP4_ERR_ARG;
-    superroc_fp4_k_moe_group_once<<<1, 128, 0, stream>>>(ids, slots, experts, serial, errors);
+    if (!ids || !serial || !parallel || !errors || slots < 1 || slots > 64 ||
+        experts < 1 || experts > 256) return SUPERROC_FP4_ERR_ARG;
+    if (small) {
+        superroc_fp4_k_moe_group_small<<<1, 128, 0, stream>>>(ids, slots, experts, serial, errors);
+    } else {
+        superroc_fp4_k_moe_group_once<<<1, 128, 0, stream>>>(ids, slots, experts, serial, errors);
+    }
     launch_plan65(ids, slots, experts, parallel, errors + 1, stream);
     return ls1_chk("plan65 record check");
 }
@@ -5633,6 +6250,9 @@ __device__ __forceinline__ void q4_gu_step65(
         const float d = ls1_once_dot<false>(c, q, xd[b]);
         // The upper 16 lanes of each original wave had their own zero seed.
         acc[m] += AddUpper ? (0.f + d) : d;
+        // With more than two inputs the registers can run out when every
+        // block is loaded first, see early_sums of ls1_verify_dot2.
+        if constexpr (F > 2) asm volatile("" : "+v"(acc[m]));
     }
 }
 
@@ -5773,8 +6393,10 @@ __global__ void q4_wide65_down(const uint8_t* down, const unsigned long long* re
 #pragma unroll
         for (int slot = 0; slot < 8; ++slot, ++s) {
             const float wv = weights_d[s];
-            a0 += wv * parts[s];
-            a1 += wv * parts[SUPERROC_FP4_ONCE_MAX_SLOTS + s];
+            // A slot without an expert left its parts unwritten.
+            const bool in = wv != 0.f;
+            a0 += wv * (in ? parts[s] : 0.f);
+            a1 += wv * (in ? parts[SUPERROC_FP4_ONCE_MAX_SLOTS + s] : 0.f);
         }
         y[(size_t)t * k + j0] = a0;
         y[(size_t)t * k + j0 + 1] = a1;
@@ -5829,17 +6451,19 @@ __global__ void q4_sum83(const float* partial, const float* weights, float* y) {
 #pragma unroll
     for (int slot = 0; slot < 8; ++slot) {
         const int s = t * 8 + slot;
-        a += weights[s] * partial[s * 2048 + j];
+        const float w = weights[s];
+        // A slot without an expert left its row unwritten.
+        a += w * (w != 0.f ? partial[s * 2048 + j] : 0.f);
     }
     y[t * 2048 + j] = a;
 }
 
 
-// One CTA groups up to 192 slots across the old eight-row boundary.
+// One CTA groups up to 256 slots across the old eight-row boundary.
 // Each owner handles up to four occurrences, in original slot order.
 // The worklist order is immaterial: both kernels scatter by original
 // slot and q4_sum83 still reduces each row's eight slots in order.
-template<bool SplitFans, unsigned Planes = 4>
+template<bool SplitFans, unsigned Planes>
 __global__ void q4_batch_plan128(const int* ids, int slots,
                                  unsigned long long* rec, float* ones, int* rc) {
     __shared__ unsigned masks[Planes][256];
@@ -5849,7 +6473,7 @@ __global__ void q4_batch_plan128(const int* ids, int slots,
     const unsigned plane = t >> 5;
     for (unsigned i = 0; i < Planes; ++i) {
         masks[i][t] = 0u;
-        if (t < 256 - 32 * Planes) masks[i][t + 32 * Planes] = 0u;
+        if (t + 32 * Planes < 256) masks[i][t + 32 * Planes] = 0u;
     }
     if (!t) {
         count = 0;
@@ -5908,7 +6532,7 @@ static int q4_batch_expert_impl129(
     const int* ids, const float* weights, int rows, float* hidden,
     float* scratch, float* partial, hipStream_t stream) {
     if (!gate || !up || !down || !x || !ids || !weights || !hidden ||
-        !scratch || !partial || rows < 12 || rows > (Panel ? 16 : 24) ||
+        !scratch || !partial || rows < 9 || rows > (Panel ? 16 : 32) ||
         (Panel && ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up) |
                     reinterpret_cast<uintptr_t>(down)) & 15u)) ||
         (reinterpret_cast<uintptr_t>(scratch) & 7u) ||
@@ -5921,7 +6545,7 @@ static int q4_batch_expert_impl129(
     const int status = superroc_fp4_slots_grow_hsm(
         set, 64u * (512u + 2048u), stream, &unused, &rc);
     if (status != SUPERROC_FP4_OK) return status;
-    // up_e has >=12*8*512 floats. Use [0,16) for ones,
+    // up_e has >=9*8*512 floats. Use [0,16) for ones,
     // [16,274) for the joint plan, [512,16896) for Q8 and
     // [16896,18944) for scales. Split mode needs 129+129+43 records
     // (at most floor(128/3) large records) in [18944,19546).
@@ -5933,29 +6557,35 @@ static int q4_batch_expert_impl129(
     // Up to 24 rows use [0,24) for ones and [32,418) for records.
     // The 192 hidden rows need 98304 Q8 bytes and 3072 float scales.
     // End at 28160 floats, below 17*4096. Keep split plans at <=16.
+    // Up to 32 rows need 257 records, [32,546), so the Q8 input moves to
+    // [1024,33792) and its scales to [33792,37888), below 25*4096.
     const bool deep = rows > 16;
+    const bool full = rows > 24;
     auto* rec = reinterpret_cast<unsigned long long*>(scratch + (deep ? 32 : fan129 == 2 ? 18944 : 16));
-    auto* q = reinterpret_cast<int8_t*>(scratch + 512);
-    float* d = scratch + (deep ? 25088 : 16896);
+    auto* q = reinterpret_cast<int8_t*>(scratch + (full ? 1024 : 512));
+    float* d = scratch + (full ? 33792 : deep ? 25088 : 16896);
     const unsigned slots = 8u * rows;
     const unsigned nb = rows * 64u;
     superroc_fp4_k_q8_1_quant<<<(nb + 255) / 256, 256, 0, stream>>>(x, q, d, nb);
     const auto* g = static_cast<const uint8_t*>(gate);
     const auto* u = static_cast<const uint8_t*>(up);
     if (deep) {
-        q4_batch_plan128<false, 6><<<1, 192, 0, stream>>>(ids, slots, rec, scratch, rc);
+        if (full)
+            q4_batch_plan128<false, 8><<<1, 256, 0, stream>>>(ids, slots, rec, scratch, rc);
+        else
+            q4_batch_plan128<false, 6><<<1, 192, 0, stream>>>(ids, slots, rec, scratch, rc);
         q4_once_gu65<2, false, Panel><<<dim3(64, slots), 128, 0, stream>>>(
             g, u, rec, q, d, hidden, 0.0f);
         static const int once = fprintf(stderr, "SUPERROC_Q4_PLAN192 rows=%d\n", rows);
         (void)once;
     } else if (fan129 == 2) {
-        q4_batch_plan128<true><<<1, 128, 0, stream>>>(ids, slots, rec, scratch, rc);
+        q4_batch_plan128<true, 4><<<1, 128, 0, stream>>>(ids, slots, rec, scratch, rc);
         q4_once_gu65<2, false, Panel><<<dim3(64, slots), 128, 0, stream>>>(
             g, u, rec + 129, q, d, hidden, 0.0f);
         q4_once_gu65<4, false, Panel><<<dim3(64, slots / 3), 128, 0, stream>>>(
             g, u, rec + 258, q, d, hidden, 0.0f);
     } else {
-        q4_batch_plan128<false><<<1, 128, 0, stream>>>(ids, slots, rec, scratch, rc);
+        q4_batch_plan128<false, 4><<<1, 128, 0, stream>>>(ids, slots, rec, scratch, rc);
         if (fan129 == 1)
             q4_once_gu65<4, false, Panel><<<dim3(64, slots), 128, 0, stream>>>(
                 g, u, rec, q, d, hidden, 0.0f);
@@ -6022,6 +6652,21 @@ extern "C" int superroc_fp4_quant_to(const float * x, int n_tokens, int k, int8_
     const int nb = n_tokens * k / 32;
     superroc_fp4_k_q8_1_quant<<<(nb + 255) / 256, 256, 0, stream>>>(x, xq, xd, nb);
     return ls1_chk("q8 quant to");
+}
+
+extern "C" int superroc_fp4_quant_tiles(const float * x, int m, int k, void * scratch,
+                                        hipStream_t stream, const int8_t ** xq, const float ** xd) {
+    if (!x || !scratch || !xq || !xd || m <= SUPERROC_FP4_LS1_MAX_M || m > SUPERROC_FP4_TILES_MAX_M ||
+        k <= 0 || (k % 32) != 0 || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    auto * q = static_cast<int8_t *>(scratch);
+    auto * d = reinterpret_cast<float *>(q + (size_t) m * (size_t) k);
+    const int nb = m * (k / 32);
+    superroc_fp4_k_q8_1_quant<<<(nb + 255) / 256, 256, 0, stream>>>(x, q, d, nb);
+    *xq = q;
+    *xd = d;
+    return ls1_chk("q8 quant tiles");
 }
 
 static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
@@ -6110,7 +6755,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
         } else if (wide2560) {
             launch_plan33(ids_d, n_slots, n_expert, rec, moe_rc_m, stream);
         } else if (enable_plan33 && qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
-            k == 2560 && n_ff == 640 && (n_used == 6 || n_used == 7 || (n_used == 10 && n_slots <= 64)) && group == 2 &&
+            k == 2560 && n_ff == 640 && (n_used == 6 || n_used == 7 || (n_used == 8 && n_slots <= 64) || (n_used == 10 && n_slots <= 64)) && group == 2 &&
             n_expert > 0 && n_expert <= 1024 && n_tokens >= 4 && n_tokens <= 8) {
             launch_plan33(ids_d, n_slots, n_expert, rec, moe_rc_m, stream);
             static thread_local unsigned logged33 = 0;
@@ -6136,7 +6781,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
             return value && strcmp(value, "1") == 0;
         }();
         const bool eligible_gu = enable_fn_gu && k == 2560 && n_ff == 640 && rb_k == 1360 &&
-            (n_used == 6 || n_used == 7 || n_used == 10) && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
+            (n_used == 6 || n_used == 7 || n_used == 8 || n_used == 10) && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
             qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
         static const int gu35 = [] {
             const char* v = ::superroc::core::GetEnv("SUPERROC_FN_GU35");
@@ -6217,12 +6862,16 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
                 const auto* u = static_cast<const uint8_t*>(up);
                 if (wide38 == 1 && n_used == 10) {
                     fn_once_gu38<4, 10><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
+                } else if (wide38 == 1 && n_used == 8) {
+                    fn_once_gu38<4, 8><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 } else if (wide38 == 1 && n_used == 6) {
                     fn_once_gu38<4, 6><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 } else if (wide38 == 1) {
                     fn_once_gu38<4><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 } else if (n_used == 10) {
                     fn_once_gu38<2, 10><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
+                } else if (n_used == 8) {
+                    fn_once_gu38<2, 8><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 } else if (n_used == 6) {
                     fn_once_gu38<2, 6><<<grid, 128, 0, stream>>>(g, u, rec, qs, ds, moe_hs_m, limit);
                 } else {
@@ -6319,7 +6968,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
             return value && strcmp(value, "1") == 0;
         }();
         const bool fn_lanes = enable_fn_lanes && k == 2560 && n_ff == 640 &&
-            (n_used == 6 || n_used == 7 || n_used == 10) && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
+            (n_used == 6 || n_used == 7 || n_used == 8 || n_used == 10) && group == 2 && n_tokens >= 4 && n_tokens <= 8 &&
             qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
         static const int waves34 = [] {
             const char* v = ::superroc::core::GetEnv("SUPERROC_FN_WIDE34");
@@ -6337,6 +6986,9 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
               if (n_used == 10) {
                 fn_wide34_down<true, 10><<<1280, 32 * waves34, 0, stream>>>(
                     static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+              } else if (n_used == 8) {
+                fn_wide34_down<true, 8><<<1280, 32 * waves34, 0, stream>>>(
+                    static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
               } else if (n_used == 6) {
                 fn_wide34_down<true, 6><<<1280, 32 * waves34, 0, stream>>>(
                     static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
@@ -6347,6 +6999,9 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
             } else {
               if (n_used == 10) {
                 fn_wide34_down<false, 10><<<1280, 32 * waves34, 0, stream>>>(
+                    static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+              } else if (n_used == 8) {
+                fn_wide34_down<false, 8><<<1280, 32 * waves34, 0, stream>>>(
                     static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
               } else if (n_used == 6) {
                 fn_wide34_down<false, 6><<<1280, 32 * waves34, 0, stream>>>(
@@ -6684,7 +7339,7 @@ extern "C" int superroc_fp4_moe_hs_m_peek(float * out, int n) {
     return superroc_fp4_moe_hs_m_peek_set(0, out, n);
 }
 
-// Small-m verify GEMV. m = 2..16 columns, one load of each weight
+// Small-m verify GEMV. m = 2..32 columns, one load of each weight
 // block, then the m=1 dot (ls1_dot_fp4_blk32_q8) and the same 64-thread
 // ls1_block_sum. Launch geometry matches superroc_fp4_gemv_fp4_q8: one CTA per row
 // at n <= 8192, otherwise the 2048-wide grid stride. Does not allocate.
@@ -6898,6 +7553,68 @@ __global__ void superroc_fp4_k_gemv_verify_mt_strided(
   }
 }
 
+// Columns first..first+M-1 of every pair of weight rows this block owns, on one wave. No LDS and no
+// barrier, so each column keeps the one-row arithmetic.
+template <int M>
+__device__ __forceinline__ void ls1_verify_columns(int qtype, const uint8_t * W, size_t row_bytes, const int8_t * xq,
+                                                   const float * xd, float * y, int k, int n, int first) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int lane = (int) threadIdx.x & 31;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+    const int npair = (n + 1) >> 1;
+    const int8_t * wxq = xq + (size_t) first * (size_t) k;
+    const float * wxd = xd + (size_t) first * (size_t) nblk;
+    float * wy = y + (size_t) first * (size_t) n;
+    float even0[M];
+    float even1[M];
+    float odd0[M];
+    float odd1[M];
+    for (int pair = (int) blockIdx.x; pair < npair; pair += (int) gridDim.x) {
+        const int row0 = pair << 1;
+        const int row1 = row0 + 1;
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            even0[t] = 0.f;
+            even1[t] = 0.f;
+            odd0[t] = 0.f;
+            odd1[t] = 0.f;
+        }
+        const uint8_t * w0 = W + (size_t) row0 * row_bytes;
+        const bool has1 = row1 < n;
+        ls1_wave_walk2<M>(qtype, w0, has1 ? w0 + row_bytes : w0, has1, wxq, wxd, k, nblk, tsz, lane, even0, even1, odd0,
+                          odd1, true);
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            const float r0 = (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
+            if (lane == 0) {
+                wy[(size_t) t * (size_t) n + (size_t) row0] = r0;
+            }
+            if (has1) {
+                const float r1 = (0.f + ls1_lane0_sum(even1[t])) + ls1_lane0_sum(odd1[t]);
+                if (lane == 0) {
+                    wy[(size_t) t * (size_t) n + (size_t) row1] = r1;
+                }
+            }
+        }
+    }
+}
+
+// Columns 17..32, the rows of several requests: Full waves of eight columns and one of MB. The waves of
+// a block walk the same pairs side by side, so the weights come from memory once.
+template <int Full, int MB>
+__global__ void superroc_fp4_ls1_k_gemv_verify_waves(int qtype, const uint8_t * W, size_t row_bytes, const int8_t * xq,
+                                                    const float * xd, float * y, int k, int n) {
+    const int wave = (int) threadIdx.x >> 5;
+    if (wave < Full) {
+        ls1_verify_columns<8>(qtype, W, row_bytes, xq, xd, y, k, n, wave * 8);
+    } else {
+        ls1_verify_columns<MB>(qtype, W, row_bytes, xq, xd, y, k, n, Full * 8);
+    }
+}
+
 // Columns 0..7 in the first wave, columns 8..8+MB-1 in the second. Both waves walk the same pair
 // of weight rows with the pair loop above; neither uses LDS or a barrier, so each column keeps
 // the one-row arithmetic and the weights are fetched from memory once for up to 16 columns.
@@ -6934,7 +7651,7 @@ __global__ void superroc_fp4_ls1_k_gemv_verify_two_waves(int qtype, const uint8_
             const uint8_t * w0 = W + (size_t) row0 * row_bytes;
             const bool has1 = row1 < n;
             ls1_wave_walk2<8>(qtype, w0, has1 ? w0 + row_bytes : w0, has1, wxq, wxd, k, nblk, tsz, lane, even0, even1,
-                              odd0, odd1);
+                              odd0, odd1, true);
 #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 const float r0 = (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
@@ -6968,11 +7685,11 @@ __global__ void superroc_fp4_ls1_k_gemv_verify_two_waves(int qtype, const uint8_
             const uint8_t * w0 = W + (size_t) row0 * row_bytes;
             if constexpr (MB <= 6) {
                 ls1_wave_walk2<MB>(qtype, w0, w0 + row_bytes, true, wxq, wxd, k, nblk, tsz, lane, even0, even1, odd0,
-                                   odd1);
+                                   odd1, true);
             } else {
                 const bool has1 = row1 < n;
                 ls1_wave_walk2<MB>(qtype, w0, has1 ? w0 + row_bytes : w0, has1, wxq, wxd, k, nblk, tsz, lane, even0,
-                                   even1, odd0, odd1);
+                                   even1, odd0, odd1, true);
             }
 #pragma unroll
             for (int t = 0; t < MB; ++t) {
@@ -7000,7 +7717,7 @@ __global__ void superroc_fp4_ls1_k_gemv_verify_two_waves(int qtype, const uint8_
                 }
                 const int row0 = last << 1;
                 const uint8_t * w0 = W + (size_t) row0 * row_bytes;
-                ls1_wave_walk2<MB>(qtype, w0, w0, false, wxq, wxd, k, nblk, tsz, lane, even0, even1, odd0, odd1);
+                ls1_wave_walk2<MB>(qtype, w0, w0, false, wxq, wxd, k, nblk, tsz, lane, even0, even1, odd0, odd1, true);
 #pragma unroll
                 for (int t = 0; t < MB; ++t) {
                     const float r0 = (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
@@ -7011,6 +7728,65 @@ __global__ void superroc_fp4_ls1_k_gemv_verify_two_waves(int qtype, const uint8_
             }
         }
     }
+}
+
+// Nine to 64 columns with one read of every weight row. A group holds one wave per eight columns
+// and all of them walk the same pair of weight rows with the pair loop above. The last wave takes
+// the last eight columns and stores only those no earlier wave owns, so no column is padded. No
+// LDS and no barrier: each column keeps the one-row arithmetic.
+__global__ void __launch_bounds__(256, 1)
+superroc_fp4_ls1_k_gemv_tiles(int qtype, const uint8_t * W, size_t row_bytes,
+                              const int8_t * xq, const float * xd,
+                              float * y, int k, int n, int m) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    constexpr int M = 8;
+    const int lane = (int) threadIdx.x & 31;
+    const int tile = ((int) threadIdx.x >> 5) * M;
+    const int base = tile < m - M ? tile : m - M;
+    const int skip = tile - base;
+    const int tsz = superroc_fp4_type_size(qtype);
+    const int nblk = k >> 5;
+    xq += (size_t) base * (size_t) k;
+    xd += (size_t) base * (size_t) nblk;
+    y += (size_t) base * (size_t) n;
+    const int npair = (n + 1) >> 1;
+    for (int pair = (int) blockIdx.x; pair < npair; pair += (int) gridDim.x) {
+        const int row0 = pair << 1;
+        const int row1 = row0 + 1;
+        const bool has1 = row1 < n;
+        float even0[M]{}, even1[M]{}, odd0[M]{}, odd1[M]{};
+        const uint8_t * w0 = W + (size_t) row0 * row_bytes;
+        ls1_wave_walk2<M>(qtype, w0, has1 ? w0 + row_bytes : w0, has1, xq, xd, k, nblk, tsz, lane,
+                          even0, even1, odd0, odd1);
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            const float r0 = (0.f + ls1_lane0_sum(even0[t])) + ls1_lane0_sum(odd0[t]);
+            const float r1 = (0.f + ls1_lane0_sum(even1[t])) + ls1_lane0_sum(odd1[t]);
+            if (lane == 0 && t >= skip) {
+                y[(size_t) t * (size_t) n + (size_t) row0] = r0;
+                if (has1) y[(size_t) t * (size_t) n + (size_t) row1] = r1;
+            }
+        }
+    }
+}
+
+extern "C" int superroc_fp4_gemv_q8_tiles(int qtype, const void * W, const int8_t * xq,
+                                          const float * xd, float * y, int k, int n, int m,
+                                          hipStream_t stream) {
+    const size_t rb = superroc_fp4_row_bytes(qtype, k);
+    if (!W || !xq || !xd || !y || rb == 0 || n <= 0 || (k % 32) != 0 ||
+        m <= SUPERROC_FP4_LS1_MAX_M || m > SUPERROC_FP4_TILES_MAX_M ||
+        (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST)) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    const int waves = (m + SUPERROC_FP4_LS1_MAX_M - 1) / SUPERROC_FP4_LS1_MAX_M;
+    const int npair = (n + 1) >> 1;
+    const int grid = ls1_pair_groups(npair);
+    superroc_fp4_ls1_k_gemv_tiles<<<(unsigned) grid, (unsigned) (32 * waves), 0, stream>>>(
+        qtype, static_cast<const uint8_t *>(W), rb, xq, xd, y, k, n, m);
+    return ls1_chk("gemv q8 tiles");
 }
 
 // Narrow verification for the FAST 2560-wide projection. Independent
@@ -7146,7 +7922,8 @@ __device__ __forceinline__ void fn_alpha32_row(
 // One wave per pair at every width, including M=1. The first group of
 // 32 lanes folds blocks 64..79 onto 0..15, followed by the 32..63 group.
 // This preserves the original two-warp sum, including the initial +0.
-template<int M, int Blocks = 80>
+// EarlySums: see early_sums of ls1_verify_dot2.
+template<int M, int Blocks = 80, bool EarlySums = false>
 __device__ __forceinline__ void fn_dense47_step(
         const int4* codes, const uint8_t* scales, const int8_t* xq,
         const float* xd, int base, int qb, float* a, float* b) {
@@ -7169,7 +7946,9 @@ __device__ __forceinline__ void fn_dense47_step(
 #pragma unroll
         for (int t = 0; t < M; ++t) {
             const int k = t * Blocks + qb;
-            (r ? b : a)[t] += ls1_dot_blk32(c, xq + 32 * k, xd[k]);
+            float& sum = (r ? b : a)[t];
+            sum += ls1_dot_blk32(c, xq + 32 * k, xd[k]);
+            if constexpr (EarlySums) asm volatile("" : "+v"(sum));
         }
     }
 }
@@ -7216,18 +7995,20 @@ __global__ void fn_attn48_kernel(const int4* codes, const int8_t* xq,
 #pragma clang fp contract(off)
 #endif
     static_assert(Blocks == 80 || Blocks == 192);
+    // The widths that run out of registers with every block loaded first.
+    constexpr bool kEarly = Blocks == 192 ? M >= 2 : M == 8;
     const int row = int(blockIdx.x) * 2, lane = threadIdx.x;
     const int base = row * Blocks;
     const auto* scales = reinterpret_cast<const uint8_t*>(codes + Rows * Blocks);
     float e0[M]{}, e1[M]{}, o0[M]{}, o1[M]{};
 #pragma unroll
     for (int j = 0; j < Blocks / 64; ++j) {
-        fn_dense47_step<M, Blocks>(codes, scales, xq, xd, base, lane + j * 64, e0, e1);
-        fn_dense47_step<M, Blocks>(codes, scales, xq, xd, base, lane + j * 64 + 32, o0, o1);
+        fn_dense47_step<M, Blocks, kEarly>(codes, scales, xq, xd, base, lane + j * 64, e0, e1);
+        fn_dense47_step<M, Blocks, kEarly>(codes, scales, xq, xd, base, lane + j * 64 + 32, o0, o1);
     }
     if constexpr (Blocks == 80) {
         if (lane < 16)
-            fn_dense47_step<M, Blocks>(codes, scales, xq, xd, base, lane + 64, e0, e1);
+            fn_dense47_step<M, Blocks, kEarly>(codes, scales, xq, xd, base, lane + 64, e0, e1);
     }
 #pragma unroll
     for (int t = 0; t < M; ++t) {
@@ -7339,7 +8120,80 @@ __device__ __forceinline__ void q4_step69(
     }
 }
 
-template<int M, bool Pair = false>
+// One to four input rows in the order the memory likes best: every weight block
+// of the lane first, then all inputs, each sum finished before the next. Left to
+// itself the compiler puts the unpacking between the loads. The additions keep
+// their order. With more rows the plain walk is faster.
+template<int M>
+__device__ __forceinline__ void q4_rows69(
+        const int4* codes, const uint16_t* scales, const int8_t* xq,
+        const float* xd, int base, int lane, float (&sums)[2][2][M]) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    static_assert(M <= 4);
+    int4 raw[2][2];
+    unsigned both[2][2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int index = base + 64 * r + 32 * h + lane;
+            raw[h][r] = codes[index];
+            both[h][r] = scales[index];
+        }
+    // Keep the loads here: the compiler would move each one to its first use.
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+            asm volatile("" : "+v"(raw[h][r].x), "+v"(raw[h][r].y),
+                         "+v"(raw[h][r].z), "+v"(raw[h][r].w), "+v"(both[h][r]));
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int qb = lane + 32 * h;
+        int in[M][8];
+        float scale[M];
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            const int k = t * 64 + qb;
+            const int4* q = reinterpret_cast<const int4*>(xq + 32 * k);
+            const int4 lo = q[0], hi = q[1];
+            in[t][0] = lo.x;
+            in[t][1] = lo.y;
+            in[t][2] = lo.z;
+            in[t][3] = lo.w;
+            in[t][4] = hi.x;
+            in[t][5] = hi.y;
+            in[t][6] = hi.z;
+            in[t][7] = hi.w;
+            scale[t] = xd[k];
+        }
+#pragma unroll
+        for (int t = 0; t < M; ++t)
+            asm volatile("" : "+v"(in[t][0]), "+v"(in[t][4]), "+v"(scale[t]));
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int words[] = {raw[h][r].x, raw[h][r].y, raw[h][r].z, raw[h][r].w};
+            ls1_blk32 c;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int2 v = ls1_fp4_codebook16(words[i]);
+                c.vx[i] = v.x;
+                c.vy[i] = v.y;
+            }
+            c.slo = superroc_fp4_ue4m3_half(both[h][r] & 255u);
+            c.shi = superroc_fp4_ue4m3_half(both[h][r] >> 8);
+#pragma unroll
+            for (int t = 0; t < M; ++t) {
+                sums[h][r][t] += ls1_dot_blk32(c, reinterpret_cast<const int8_t*>(in[t]), scale[t]);
+                asm volatile("" : "+v"(sums[h][r][t]));
+            }
+        }
+    }
+}
+
+template<int M, bool Tiled = false, bool LoadsFirst = false>
 __global__ void q4_dense69_kernel(
         const int4* codes, const int8_t* xq, const float* xd, float* yqkv,
         float* yz, const ushort4* ab, const float4* x, float* alpha_beta,
@@ -7347,36 +8201,44 @@ __global__ void q4_dense69_kernel(
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-    // Adjacent CTAs use the same weights. For a short tail, let the
-    // second CTA read the last eight legal rows and suppress overlapping
-    // stores. All input, reduction and output strides are unchanged.
+    // Adjacent CTAs use the same weights, one CTA per eight rows. For a
+    // short tail, let the last CTA read the last eight legal rows and
+    // suppress overlapping stores. All input, reduction and output strides
+    // are unchanged.
     int tile = int(blockIdx.x);
     int skip = 0;
-    if constexpr (Pair) {
+    if constexpr (Tiled) {
         static_assert(M == 8);
-        if (tile & 1) {
-            const int start = rows - M;
-            skip = M - start;
-            xq += start * 2048;
-            xd += start * 64;
-            x += start * 512;
-            alpha_beta += start * 64;
-            yqkv += start * 8192;
-            yz += start * 4096;
-        }
-        tile >>= 1;
+        const int first = tile * M;
+        const int start = first < rows - M ? first : rows - M;
+        skip = first - start;
+        xq += start * 2048;
+        xd += start * 64;
+        x += start * 512;
+        alpha_beta += start * 64;
+        yqkv += start * 8192;
+        yz += start * 4096;
+        tile = int(blockIdx.y);
     }
     if (tile < 64) {
-        __shared__ float part[4 * M];
+        // Shared memory also limits how many groups run at once. 12800 bytes
+        // let five share a compute unit, ten waves per SIMD: the fastest number
+        // for the loads-first walk.
+        __shared__ float part[LoadsFirst ? 3200 : 4 * M];
         q4_ab69<M>(ab, x, alpha_beta, part, tile, skip);
         return;
     }
     const int row = ((tile - 64) * 4 + (int(threadIdx.x) >> 5)) * 2;
     const int lane = int(threadIdx.x) & 31;
     const auto* scales = reinterpret_cast<const uint16_t*>(codes + 12288 * 64);
-    float e0[M]{}, e1[M]{}, o0[M]{}, o1[M]{};
-    q4_step69<M>(codes, scales, xq, xd, row * 64, lane, e0, e1);
-    q4_step69<M>(codes, scales, xq, xd, row * 64, lane + 32, o0, o1);
+    float sums[2][2][M]{};
+    auto &e0 = sums[0][0], &e1 = sums[0][1], &o0 = sums[1][0], &o1 = sums[1][1];
+    if constexpr (LoadsFirst) {
+        q4_rows69<M>(codes, scales, xq, xd, row * 64, lane, sums);
+    } else {
+        q4_step69<M>(codes, scales, xq, xd, row * 64, lane, e0, e1);
+        q4_step69<M>(codes, scales, xq, xd, row * 64, lane + 32, o0, o1);
+    }
     float* out = row < 8192 ? yqkv + row : yz + (row - 8192);
     const int stride = row < 8192 ? 8192 : 4096;
 #pragma unroll
@@ -7397,13 +8259,15 @@ __global__ void q4_out69_kernel(const int4* codes, const int8_t* xq,
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    // The widths that run out of registers with every block loaded first.
+    constexpr bool kEarly = M >= 4;
     const int row = int(blockIdx.x) * 2, lane = threadIdx.x;
     const auto* scales = reinterpret_cast<const uint8_t*>(codes + 2048 * 128);
     float e0[M]{}, e1[M]{}, o0[M]{}, o1[M]{};
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
-        fn_dense47_step<M, 128>(codes, scales, xq, xd, row*128, lane+j*64, e0, e1);
-        fn_dense47_step<M, 128>(codes, scales, xq, xd, row*128, lane+j*64+32, o0, o1);
+        fn_dense47_step<M, 128, kEarly>(codes, scales, xq, xd, row*128, lane+j*64, e0, e1);
+        fn_dense47_step<M, 128, kEarly>(codes, scales, xq, xd, row*128, lane+j*64+32, o0, o1);
     }
 #pragma unroll
     for (int t = 0; t < M; ++t) {
@@ -7416,11 +8280,28 @@ __global__ void q4_out69_kernel(const int4* codes, const int8_t* xq,
     }
 }
 
+// One to four rows load every weight block first. SUPERROC_Q4_DENSE_ROWS4=0
+// keeps the plain walk.
+static bool q4_dense_rows4() {
+    static const bool on = [] {
+        const char* v = ::superroc::core::GetEnv("SUPERROC_Q4_DENSE_ROWS4");
+        return !v || v[0] != '0' || v[1];
+    }();
+    return on;
+}
+
 template<int M = 1>
 static void q4_launch69(const int4* packed, const int8_t* xq, const float* xd,
                         float* y, float* yz, const ushort4* ab, const float4* x,
                         float* alpha_beta, int m, hipStream_t stream) {
     if (m == M) {
+        if constexpr (M <= 4) {
+            if (yz && q4_dense_rows4()) {
+                q4_dense69_kernel<M, false, true><<<1600, 128, 0, stream>>>(
+                    packed, xq, xd, y, yz, ab, x, alpha_beta, M);
+                return;
+            }
+        }
         if (yz)
             q4_dense69_kernel<M><<<1600, 128, 0, stream>>>(
                 packed, xq, xd, y, yz, ab, x, alpha_beta, M);
@@ -7436,7 +8317,8 @@ extern "C" int superroc_fp4_q4_dense69(const void* packed, const int8_t* xq,
         float* alpha_beta, int m, hipStream_t stream) {
     if (!packed || !xq || !xd || !yqkv || !yz || !ab || !x || !alpha_beta ||
         m < 1 || m > 8 || (reinterpret_cast<uintptr_t>(packed) |
-        reinterpret_cast<uintptr_t>(ab) | reinterpret_cast<uintptr_t>(x)) % 16)
+        reinterpret_cast<uintptr_t>(xq) | reinterpret_cast<uintptr_t>(ab) |
+        reinterpret_cast<uintptr_t>(x)) % 16)
         return SUPERROC_FP4_ERR_ARG;
     q4_launch69(static_cast<const int4*>(packed), xq, xd, yqkv, yz,
                 static_cast<const ushort4*>(ab), reinterpret_cast<const float4*>(x),
@@ -7475,7 +8357,7 @@ extern "C" int superroc_fp4_q4_dense129(const void* packed, const float* x, floa
         float* yqkv, float* yz, const void* ab, float* alpha_beta, int rows,
         hipStream_t stream) {
     if (!packed || !x || !scratch || !yqkv || !yz || !ab || !alpha_beta ||
-        rows < 9 || rows > 16 || (reinterpret_cast<uintptr_t>(packed) |
+        rows < 9 || rows > SUPERROC_FP4_TILES_MAX_M || (reinterpret_cast<uintptr_t>(packed) |
         reinterpret_cast<uintptr_t>(ab) | reinterpret_cast<uintptr_t>(x) |
         reinterpret_cast<uintptr_t>(scratch)) % 16)
         return SUPERROC_FP4_ERR_ARG;
@@ -7483,7 +8365,7 @@ extern "C" int superroc_fp4_q4_dense129(const void* packed, const float* x, floa
     float* d = scratch + rows * 512;
     const unsigned blocks = rows * 64;
     superroc_fp4_k_q8_1_quant<<<(blocks + 255) / 256, 256, 0, stream>>>(x, q, d, blocks);
-    q4_dense69_kernel<8, true><<<3200, 128, 0, stream>>>(
+    q4_dense69_kernel<8, true><<<dim3((rows + 7) / 8, 1600), 128, 0, stream>>>(
         static_cast<const int4*>(packed), q, d, yqkv, yz,
         static_cast<const ushort4*>(ab), reinterpret_cast<const float4*>(x),
         alpha_beta, rows);
@@ -7600,6 +8482,8 @@ extern "C" int superroc_fp4_alpha32(const void* qkv, const void* gate, const int
     return ls1_chk("Flash Next QKV, gate and alpha/beta");
 }
 
+#include "src/core/rocm_fp4/fp4_check_matrix.inc"
+
 // Launch n rows against m columns in Q8_1. Two rows per group, each pair past the grid wraps to
 // another group, so a tall tensor launches at most SUPERROC_FP4_LS1_GEMV_WIDE_MAX waves.
 static int ls1_launch_rows_q8(int qtype, const uint8_t * W, size_t rb, const int8_t * xq,
@@ -7607,16 +8491,37 @@ static int ls1_launch_rows_q8(int qtype, const uint8_t * W, size_t rb, const int
                               hipStream_t stream) {
     // One row has no read to overlap with: the 64-thread kernels stay 2 % faster over a whole pass.
     if (m == 1) {
-        if (n <= SUPERROC_FP4_LS1_GEMV_WIDE_MAX) {
+        const int blocks = ls1_row_groups(n);
+        if (blocks == n) {
             superroc_fp4_k_gemv_wide_q8_cta64<<<n, 64, 0, stream>>>(qtype, W, rb, xq, xd, y, k, n);
         } else {
-            const int blocks = n < SUPERROC_FP4_LS1_GEMV_GS_BLOCKS ? n : SUPERROC_FP4_LS1_GEMV_GS_BLOCKS;
             superroc_fp4_k_gemv_wide_q8_gs<<<blocks, 64, 0, stream>>>(qtype, W, rb, xq, xd, y, k, n);
         }
         return SUPERROC_FP4_OK;
     }
     using row_kn = void (*)(int, const uint8_t *, size_t, const int8_t *, const float *, float *,
                             int, int);
+    if (check_matrix_takes(qtype, k, m)) {
+        check_matrix_launch<false>(qtype, W, rb, xq, xd, y, k, n, m, stream);
+        return SUPERROC_FP4_OK;
+    }
+    // Nine columns and more: one wave per eight columns, and every wave loads the activations of a
+    // block of steps before it multiplies them. The two forms below finish each column's sum before
+    // the next load, so a wave waits at every column, and the read of the weights and the arithmetic
+    // add up instead of overlapping: 16 columns took 2.3 times as long as 8 on 19,968 x 6,656, and
+    // take 1.5 times as long this way. Same arithmetic per column. SUPERROC_FP4_CHECK_TILES=0 brings
+    // the old forms back.
+    static const bool check_tiles = [] {
+        const char * e = ::superroc::core::GetEnv("SUPERROC_FP4_CHECK_TILES");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    if (check_tiles && m >= 9 && m <= 32) {
+        const int npair = (n + 1) >> 1;
+        const int grid = ls1_pair_groups(npair);
+        superroc_fp4_ls1_k_gemv_tiles<<<(unsigned) grid, (unsigned) (32 * ((m + 7) >> 3)), 0, stream>>>(
+            qtype, W, rb, xq, xd, y, k, n, m);
+        return SUPERROC_FP4_OK;
+    }
     // Columns 9..16: the first 8 columns on wave 0, the rest on wave 1, one
     // read of each weight block for the whole block of rows.
     if (m >= 9 && m <= 16) {
@@ -7635,8 +8540,30 @@ static int ls1_launch_rows_q8(int qtype, const uint8_t * W, size_t rb, const int
             default: return SUPERROC_FP4_ERR_ARG;
         }
         const int npair = (n + 1) >> 1;
-        const int grid = npair < SUPERROC_FP4_LS1_GEMV_WIDE_MAX ? npair : SUPERROC_FP4_LS1_GEMV_WIDE_MAX;
+        const int grid = ls1_pair_groups(npair);
         wkn<<<(unsigned) grid, 64, 0, stream>>>(qtype, W, rb, xq, xd, y, k, n);
+        return SUPERROC_FP4_OK;
+    }
+    if (m > 16 && m <= 32) {
+        const int npair = (n + 1) >> 1;
+        const auto grid = (unsigned) ls1_pair_groups(npair);
+        const auto launch = [&]<int MB>() {
+            if (m <= 24) {
+                superroc_fp4_ls1_k_gemv_verify_waves<2, MB><<<grid, 96, 0, stream>>>(qtype, W, rb, xq, xd, y, k, n);
+            } else {
+                superroc_fp4_ls1_k_gemv_verify_waves<3, MB><<<grid, 128, 0, stream>>>(qtype, W, rb, xq, xd, y, k, n);
+            }
+        };
+        switch (m - (m <= 24 ? 16 : 24)) {
+            case 1: launch.template operator()<1>(); break;
+            case 2: launch.template operator()<2>(); break;
+            case 3: launch.template operator()<3>(); break;
+            case 4: launch.template operator()<4>(); break;
+            case 5: launch.template operator()<5>(); break;
+            case 6: launch.template operator()<6>(); break;
+            case 7: launch.template operator()<7>(); break;
+            default: launch.template operator()<8>(); break;
+        }
         return SUPERROC_FP4_OK;
     }
     static const bool fn80 = [] {
@@ -7668,7 +8595,7 @@ static int ls1_launch_rows_q8(int qtype, const uint8_t * W, size_t rb, const int
         default: return SUPERROC_FP4_ERR_ARG;
     }
     const int npair = (n + 1) >> 1;
-    const int grid = npair < SUPERROC_FP4_LS1_GEMV_WIDE_MAX ? npair : SUPERROC_FP4_LS1_GEMV_WIDE_MAX;
+    const int grid = ls1_pair_groups(npair);
     kn<<<(unsigned) grid, 32, 0, stream>>>(qtype, W, rb, xq, xd, y, k, n);
     return SUPERROC_FP4_OK;
 }
@@ -7686,7 +8613,7 @@ static int gemv_verify_m_impl(int qtype, const void * W, const float * x, float 
     }();
     if (force_refuse) return SUPERROC_FP4_ERR_ARG;
     if (W == nullptr || x == nullptr || y == nullptr || n <= 0 || k <= 0 || (k % 32) != 0 ||
-        m < 2 || m > 16) {
+        m < 2 || m > 32) {
         return SUPERROC_FP4_ERR_ARG;
     }
     if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) return SUPERROC_FP4_ERR_ARG;
@@ -7694,6 +8621,7 @@ static int gemv_verify_m_impl(int qtype, const void * W, const float * x, float 
     if (set < 0) return set;  // Refused: the caller declines, never waits.
     int8_t * qv = nullptr;
     float * dv = nullptr;
+    bool matrix = false;
     {
         SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
         std::lock_guard<std::mutex> lk(mgr.mu);
@@ -7712,22 +8640,36 @@ static int gemv_verify_m_impl(int qtype, const void * W, const float * x, float 
         }
         qv = S.qv;
         dv = S.dv;
+        // Two bundles of 16 rows at most; the last may be part empty.
+        matrix = quantize_x ? check_matrix_takes(qtype, k, m) &&
+                                  (long long) ((m + 15) / 16 * 16) * k <= S.qv_cap
+                            : S.vq_matrix;
     }
     const size_t rb = superroc_fp4_row_bytes(qtype, k);
     if (rb == 0) return SUPERROC_FP4_ERR_ARG;
     if (quantize_x) {
         const int nb = (m * k) / 32;
         const int threads = 256;
-        superroc_fp4_k_q8_1_quant<<<(nb + threads - 1) / threads, threads, 0, stream>>>(
-            x, qv, dv, nb);
+        if (matrix) {
+            superroc_fp4_k_check_quant<<<dim3((k / 32 + 15) / 16, (m + 15) / 16), threads, 0, stream>>>(
+                x, qv, dv, k, m);
+        } else {
+            superroc_fp4_k_q8_1_quant<<<(nb + threads - 1) / threads, threads, 0, stream>>>(
+                x, qv, dv, nb);
+        }
         const int qrc = ls1_chk("verify quant");
         SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
         std::lock_guard<std::mutex> lk(mgr.mu);
         SuperROCFp4SlotSet & S = mgr.sets[(size_t) set];
         S.vq_x = qrc == SUPERROC_FP4_OK ? x : nullptr;
+        S.vq_matrix = matrix;
         S.vq_m = m;
         S.vq_k = k;
         if (qrc != SUPERROC_FP4_OK) return SUPERROC_FP4_ERR_HIP;
+    }
+    if (matrix) {
+        check_matrix_launch<true>(qtype, (const uint8_t *) W, rb, qv, dv, y, k, n, m, stream);
+        return ls1_chk("verify gemv");
     }
     const int launched = ls1_launch_rows_q8(qtype, (const uint8_t *) W, rb, qv, dv, y, k, n, m, stream);
     if (launched != SUPERROC_FP4_OK) return launched;
@@ -7742,6 +8684,29 @@ extern "C" int superroc_fp4_gemv_verify_m(int qtype, const void * W, const float
 extern "C" int superroc_fp4_gemv_verify_m_xq(int qtype, const void * W, const float * x, float * y,
                                          int k, int n, int m, hipStream_t stream) {
     return gemv_verify_m_impl(qtype, W, x, y, k, n, m, stream, false);
+}
+
+// The set's Q8 rows for a launch that writes the Q8_1 copy of x itself.
+extern "C" int superroc_fp4_verify_xq_map(const float * x, int k, int m, int8_t ** xq, float ** xd,
+                                          hipStream_t stream) {
+    if (x == nullptr || xq == nullptr || xd == nullptr || k <= 0 || (k % 32) != 0 || m < 2 || m > 8) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long) k, false);
+    if (set < 0) return set;
+    SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
+    std::lock_guard<std::mutex> lk(mgr.mu);
+    SuperROCFp4SlotSet & S = mgr.sets[(size_t) set];
+    if ((long long) m * (long long) k > S.qv_cap || S.qv == nullptr || S.dv == nullptr) {
+        return SUPERROC_FP4_ERR_ARG;
+    }
+    S.vq_x = x;
+    S.vq_matrix = false;
+    S.vq_m = m;
+    S.vq_k = k;
+    *xq = S.qv;
+    *xd = S.dv;
+    return SUPERROC_FP4_OK;
 }
 
 // Strided-input/output verify GEMV. x holds m
@@ -7791,8 +8756,7 @@ static int gemv_verify_m_strided_impl(int qtype, const void* W,
   if (qrc != SUPERROC_FP4_OK) return SUPERROC_FP4_ERR_HIP;
   // Strided-y GEMV for m = 2..8.
   const int npair = (n + 1) >> 1;
-  const int grid =
-      npair < SUPERROC_FP4_LS1_GEMV_WIDE_MAX ? npair : SUPERROC_FP4_LS1_GEMV_WIDE_MAX;
+  const int grid = ls1_pair_groups(npair);
   switch (m) {
     case 2:
       superroc_fp4_k_gemv_verify_mt_strided<2>
@@ -7863,8 +8827,7 @@ extern "C" int superroc_fp4_gemv_verify_m_q_strided(
   const size_t rb = superroc_fp4_row_bytes(qtype, k);
   if (rb == 0) return SUPERROC_FP4_ERR_ARG;
   const int npair = (n + 1) >> 1;
-  const int grid =
-      npair < SUPERROC_FP4_LS1_GEMV_WIDE_MAX ? npair : SUPERROC_FP4_LS1_GEMV_WIDE_MAX;
+  const int grid = ls1_pair_groups(npair);
   switch (m) {
     case 2:
       superroc_fp4_k_gemv_verify_mt_strided<2>
@@ -8265,12 +9228,12 @@ extern "C" int superroc_fp4_slot_debug_alias_size(void) {
 // quant kernel warmup always launched. Runs at load, outside any capture.
 extern "C" int superroc_fp4_slots_warm_q8(int k, hipStream_t stream) {
     if (k <= 0 || (k % 32) != 0) return SUPERROC_FP4_ERR_ARG;
-    // The verify GEMV quantises m<=16 rows into a buffer grown here,
+    // The verify GEMV quantises m<=32 rows into a buffer grown here,
     // at load, so a captured step never hipMallocs. A reserve failure is
     // ignored exactly as before: the verify call falls back per call with
     // VERIFY_M_SHORT, while the warmed slots still serve.
-    if (k <= INT_MAX / 16) {
-        (void) superroc_fp4_verify_m_reserve(k * 16);
+    if (k <= INT_MAX / 32) {
+        (void) superroc_fp4_verify_m_reserve(k * 32);
     }
     float * zeros = nullptr;
     if (hipMalloc(&zeros, (size_t) k * sizeof(float)) != hipSuccess) {
@@ -8509,9 +9472,14 @@ extern "C" int superroc_fp4_compact_logits(int qtype, const void * head, const v
         count > rows)
         return SUPERROC_FP4_ERR_ARG;
     const size_t rb = superroc_fp4_row_bytes(qtype, k);
-    const size_t crb = superroc_fp4_row_bytes(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, r);
+    // In-place coarse draft view reads the leading r coordinates of each
+    // full row. Reuse the exact Q8 blocks for the listed-row second pass.
+    const bool view = head == compact && x == z && xq == zq && xd == zd;
+    if (view && (qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST || r > k))
+        return SUPERROC_FP4_ERR_ARG;
+    const size_t crb = view ? rb : superroc_fp4_row_bytes(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, r);
     const int nblk = r / 32;
-    int rc = superroc_fp4_quant_to(z, 1, r, zq, zd, stream);
+    int rc = superroc_fp4_quant_to(z, 1, view ? k : r, zq, zd, stream);
     if (rc != SUPERROC_FP4_OK) return rc;
     const auto * cw = (const uint8_t *) compact;
     auto * sel = reinterpret_cast<unsigned *>(ids);
@@ -8533,7 +9501,7 @@ extern "C" int superroc_fp4_compact_logits(int qtype, const void * head, const v
     superroc_fp4_k_compact_hist<<<grid, 256, 0, stream>>>(scores, rows, sel, 1);
     superroc_fp4_k_compact_cut<<<1, 1024, 0, stream>>>(sel, count, 1);
     superroc_fp4_k_compact_collect<<<grid, 256, 0, stream>>>(scores, rows, sel, cap, list);
-    rc = superroc_fp4_quant_to(x, 1, k, xq, xd, stream);
+    if (!view) rc = superroc_fp4_quant_to(x, 1, k, xq, xd, stream);
     if (rc != SUPERROC_FP4_OK) return rc;
     superroc_fp4_k_gemv_q8_listed<<<cap, 64, 0, stream>>>(qtype, (const uint8_t *) head, rb, xq,
                                                           xd, list, logits, k, sel + 4099);

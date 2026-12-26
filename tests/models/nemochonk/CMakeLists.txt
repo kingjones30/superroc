@@ -10,6 +10,49 @@ target_link_libraries(nemochonk_mxfp4_dequant_test PRIVATE superroc_core)
 add_test(NAME nemochonk_mxfp4_dequant_test COMMAND nemochonk_mxfp4_dequant_test)
 set_tests_properties(nemochonk_mxfp4_dequant_test PROPERTIES LABELS "cpu")
 
+# CPU bind of a tiny synthetic file with the stock type mix (MXFP4 experts,
+# Q8_0 dense, F32 norms) and no nextn key: parses with zero prediction
+# blocks and binds every tensor once.
+add_executable(nemochonk_stock_bind_test stock_bind_test.cpp)
+target_link_libraries(nemochonk_stock_bind_test PRIVATE superroc_nemochonk)
+add_test(NAME nemochonk_stock_bind_test COMMAND nemochonk_stock_bind_test)
+set_tests_properties(nemochonk_stock_bind_test PROPERTIES LABELS "nemochonk;cpu")
+
+# How many tokens to draft in a round, 0 included.
+add_executable(nemochonk_draft_depth_test draft_depth_test.cpp)
+target_link_libraries(nemochonk_draft_depth_test PRIVATE superroc_core)
+add_test(NAME nemochonk_draft_depth_test COMMAND nemochonk_draft_depth_test)
+set_tests_properties(nemochonk_draft_depth_test PROPERTIES
+  LABELS "nemochonk;cpu")
+
+# The names a reply may write where it opens a tool call.
+add_executable(nemochonk_call_names_test call_names_test.cpp)
+target_link_libraries(nemochonk_call_names_test PRIVATE superroc_core)
+add_test(NAME nemochonk_call_names_test COMMAND nemochonk_call_names_test)
+set_tests_properties(nemochonk_call_names_test PROPERTIES
+  LABELS "nemochonk;cpu")
+
+# Which replies a row of the shortlist head serves.
+add_executable(nemochonk_shortlist_test shortlist_test.cpp)
+target_link_libraries(nemochonk_shortlist_test PRIVATE superroc_core)
+add_test(NAME nemochonk_shortlist_test COMMAND nemochonk_shortlist_test)
+set_tests_properties(nemochonk_shortlist_test PROPERTIES
+  LABELS "nemochonk;cpu")
+
+# Picture sizes, colours, resize, prompt layout and cache identity.
+add_executable(nemochonk_vision_prompt_test vision_prompt_test.cpp)
+target_link_libraries(nemochonk_vision_prompt_test PRIVATE superroc_nemochonk)
+add_test(NAME nemochonk_vision_prompt_test COMMAND nemochonk_vision_prompt_test)
+set_tests_properties(nemochonk_vision_prompt_test PROPERTIES
+  LABELS "nemochonk;cpu;vision")
+
+# Bytes of a saved conversation against sizes a server logged.
+add_executable(nemochonk_snapshot_size_test snapshot_size_test.cpp)
+target_link_libraries(nemochonk_snapshot_size_test PRIVATE superroc_nemochonk)
+add_test(NAME nemochonk_snapshot_size_test COMMAND nemochonk_snapshot_size_test)
+set_tests_properties(nemochonk_snapshot_size_test PROPERTIES
+  LABELS "nemochonk;cpu;cache")
+
 # The model-file tests register only where the model file exists.
 if (EXISTS "${SUPERROC_NEMOCHONK_MODEL}")
   add_executable(nemochonk_tokenizer_test tokenizer_test.cpp)
@@ -47,6 +90,11 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(nemochonk.engine_scratch PROPERTIES
     LABELS "nemochonk;cpu")
 
+  # Check passes of two to four rows against plain steps, bit for bit.
+  add_executable(nemochonk_verify_exact_test verify_exact_test.cpp)
+  target_link_libraries(nemochonk_verify_exact_test
+    PRIVATE superroc_nemochonk_kernels hip::host)
+
   # The session image round trip needs the model file and the device.
   if (EXISTS "${SUPERROC_NEMOCHONK_MODEL}")
     add_executable(nemochonk_session_roundtrip_test session_roundtrip_test.cpp)
@@ -56,7 +104,39 @@ if (ENGINE_ENABLE_HIP)
       COMMAND nemochonk_session_roundtrip_test "${SUPERROC_NEMOCHONK_MODEL}")
     set_tests_properties(nemochonk.session_roundtrip PROPERTIES
       LABELS "nemochonk;gpu;hip;gfx1151" TIMEOUT 1200 SKIP_RETURN_CODE 77)
+
+    add_test(NAME nemochonk.verify_exact
+      COMMAND nemochonk_verify_exact_test "${SUPERROC_NEMOCHONK_MODEL}")
+    set_tests_properties(nemochonk.verify_exact PROPERTIES
+      LABELS "nemochonk;gpu;hip;gfx1151" TIMEOUT 1200 SKIP_RETURN_CODE 77)
   endif()
+
+  # The image tower against 32-bit rows computed from its definition.
+  set(SUPERROC_NEMOCHONK_PROJECTOR
+    "$ENV{HOME}/models/nemochonk-95b-8b1fcd46/gguf/mmproj-NemoChonk-Nano-95B-A7B-F16.gguf"
+    CACHE FILEPATH "The nemochonk projector GGUF the image tests read")
+  set(SUPERROC_NEMOCHONK_VISION_REFERENCE
+    "$ENV{HOME}/models/nemochonk-95b-8b1fcd46/vision-reference"
+    CACHE PATH "Pictures with reference pixels and rows (vision_rows_test.cpp)")
+  add_executable(nemochonk_vision_rows_test vision_rows_test.cpp)
+  target_link_libraries(nemochonk_vision_rows_test
+    PRIVATE superroc_nemochonk_vision hip::host)
+  add_test(NAME nemochonk.vision_rows
+    COMMAND nemochonk_vision_rows_test "${SUPERROC_NEMOCHONK_PROJECTOR}"
+            "${SUPERROC_NEMOCHONK_VISION_REFERENCE}")
+  set_tests_properties(nemochonk.vision_rows PROPERTIES
+    LABELS "nemochonk;gpu;hip;gfx1151;vision;external-model"
+    TIMEOUT 600 SKIP_RETURN_CODE 77)
+
+  # The tower in slices: several prompts at once, a picture that fails.
+  add_executable(nemochonk_vision_input_test vision_input_test.cpp)
+  target_link_libraries(nemochonk_vision_input_test
+    PRIVATE superroc_nemochonk_vision hip::host)
+  add_test(NAME nemochonk.vision_input
+    COMMAND nemochonk_vision_input_test "${SUPERROC_NEMOCHONK_PROJECTOR}")
+  set_tests_properties(nemochonk.vision_input PROPERTIES
+    LABELS "nemochonk;gpu;hip;gfx1151;vision;external-model"
+    TIMEOUT 300 SKIP_RETURN_CODE 77)
 
   foreach(name IN ITEMS gdp decode hc dsa moe moe_prefill dsa_prefill gemv)
     add_executable(nemochonk_${name}_kernels_test ${name}_kernels_test.cpp)
@@ -71,6 +151,14 @@ if (ENGINE_ENABLE_HIP)
     target_link_libraries(nemochonk_${name}_bench
       PRIVATE superroc_nemochonk_kernels hip::host)
   endforeach()
+  # The unpacked dense panels at row counts that are no multiple of a tile.
+  add_executable(nemochonk_dense_panel_kernels_test dense_panel_kernels_test.cpp)
+  target_link_libraries(nemochonk_dense_panel_kernels_test
+    PRIVATE superroc_nemochonk_kernels hip::host)
+  add_test(NAME nemochonk.dense_panel_kernels
+    COMMAND nemochonk_dense_panel_kernels_test)
+  set_tests_properties(nemochonk.dense_panel_kernels PROPERTIES
+    LABELS "nemochonk;gpu;hip;gfx1151" TIMEOUT 300 SKIP_RETURN_CODE 77)
   # The moe_prefill kernels test and the real-routing bench build reference
   # kernels of their own (moe_prefill_decode_ref.hpp), so they compile as
   # HIP sources.
@@ -78,6 +166,19 @@ if (ENGINE_ENABLE_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/moe_prefill_kernels_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe_prefill_real_bench.cpp
     PROPERTIES LANGUAGE HIP)
+  # Stock helper: random MXFP4/NVFP4/Q5_K/Q8_0 weights over rows
+  # 1/5/64/700 against the host decoders. GPU label; compiled but not run
+  # here.
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/stock_experts_gpu_test.hip
+    PROPERTIES LANGUAGE HIP)
+  add_executable(nemochonk_stock_experts_test stock_experts_gpu_test.hip)
+  target_link_libraries(nemochonk_stock_experts_test
+    PRIVATE superroc_core hip::host)
+  add_test(NAME nemochonk.stock_experts
+    COMMAND nemochonk_stock_experts_test)
+  set_tests_properties(nemochonk.stock_experts PROPERTIES
+    LABELS "nemochonk;gpu;hip;gfx1151")
   add_executable(nemochonk_moe_prefill_stage_bench moe_prefill_stage_bench.cpp)
   target_link_libraries(nemochonk_moe_prefill_stage_bench
     PRIVATE superroc_nemochonk_kernels hip::host)

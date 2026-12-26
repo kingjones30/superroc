@@ -14,6 +14,9 @@
 #include <vector>
 
 #include "src/models/nemochonk/kernels/rocm/moe.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace nc = superroc::models::nemochonk::rocm;
 namespace {
@@ -109,7 +112,7 @@ double MaxRelativeError(const std::vector<float>& got,
   for (std::size_t i = 0; i < ref.size(); ++i) {
     const double error =
         std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-    worst = std::max(worst, error / scale);
+    worst = std::max(worst, OrInf(error / scale));
   }
   return worst;
 }
@@ -524,6 +527,337 @@ bool RunRouted(std::uint32_t tokens, std::uint32_t seed) {
          routed_error <= kTolerance && exact_ok;
 }
 
+bool SameBytes(const std::vector<float>& a, const std::vector<float>& b) {
+  return a.size() == b.size() &&
+         std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+/// Router with floor 0 matches the call without the new parameters byte for
+/// byte; with floor 0.05 slots below the share read weight 0 (and id -2 with
+/// leave_out, the real id without), every other slot byte-equal.
+bool TestRouterFloor() {
+  Stage("floor: router");
+  const std::uint32_t tokens = 2;
+  const std::size_t slots = static_cast<std::size_t>(tokens) * nc::kMoeTopK;
+  // One stream row of ones; expert 0 sees +3.072, the rest -3.072. Expert 0
+  // takes about 0.71 of the weight, each of the next nine about 0.03: below
+  // 0.05 with room for float rounding on both sides.
+  std::vector<float> sc(slots / nc::kMoeTopK * nc::kMoeRouterIn, 1.0f);
+  std::vector<float> gate(
+      static_cast<std::size_t>(nc::kMoeExperts) * nc::kMoeRouterIn, -0.001f);
+  for (std::uint32_t d = 0; d < nc::kMoeRouterIn; ++d) {
+    gate[d] = 0.001f;
+  }
+  std::vector<float> bias(nc::kMoeExperts, 0.0f);
+  HipBuffer<float> dsc(sc.size());
+  HipBuffer<float> dgate(gate.size());
+  HipBuffer<float> dbias(bias.size());
+  HipBuffer<std::int32_t> dids(slots);
+  HipBuffer<float> dweights(slots);
+  CheckHip(hipMemcpy(dsc.get(), sc.data(), dsc.bytes(), hipMemcpyHostToDevice),
+           "copy sc");
+  CheckHip(
+      hipMemcpy(dgate.get(), gate.data(), dgate.bytes(), hipMemcpyHostToDevice),
+      "copy gate");
+  CheckHip(
+      hipMemcpy(dbias.get(), bias.data(), dbias.bytes(), hipMemcpyHostToDevice),
+      "copy bias");
+  std::vector<std::int32_t> ids0(slots), ids1(slots), ids2(slots);
+  std::vector<float> w0(slots), w1(slots), w2(slots);
+  const auto readback = [&] {
+    CheckHip(
+        hipMemcpy(ids1.data(), dids.get(), dids.bytes(), hipMemcpyDeviceToHost),
+        "read ids");
+    CheckHip(hipMemcpy(w1.data(), dweights.get(), dweights.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read weights");
+  };
+  if (!nc::MoeRouter(dsc.get(), dgate.get(), dbias.get(), dids.get(),
+                     dweights.get(), tokens, nullptr)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync router");
+  CheckHip(
+      hipMemcpy(ids0.data(), dids.get(), dids.bytes(), hipMemcpyDeviceToHost),
+      "read ids");
+  CheckHip(hipMemcpy(w0.data(), dweights.get(), dweights.bytes(),
+                     hipMemcpyDeviceToHost),
+           "read weights");
+  if (!nc::MoeRouter(dsc.get(), dgate.get(), dbias.get(), dids.get(),
+                     dweights.get(), tokens, nullptr, 0.0f, false)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync router");
+  readback();
+  if (ids1 != ids0 || !SameBytes(w1, w0)) {
+    std::printf("floor 0 differs from the call without floor\n");
+    return false;
+  }
+  if (!nc::MoeRouter(dsc.get(), dgate.get(), dbias.get(), dids.get(),
+                     dweights.get(), tokens, nullptr, 0.05f, true)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync router");
+  readback();
+  if (!nc::MoeRouter(dsc.get(), dgate.get(), dbias.get(), dids.get(),
+                     dweights.get(), tokens, nullptr, 0.05f, false)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync router");
+  CheckHip(
+      hipMemcpy(ids2.data(), dids.get(), dids.bytes(), hipMemcpyDeviceToHost),
+      "read ids");
+  CheckHip(hipMemcpy(w2.data(), dweights.get(), dweights.bytes(),
+                     hipMemcpyDeviceToHost),
+           "read weights");
+  for (std::uint32_t t = 0; t < tokens; ++t) {
+    const std::size_t base = static_cast<std::size_t>(t) * nc::kMoeTopK;
+    if (ids1[base] != ids0[base] || w1[base] != w0[base] || w1[base] == 0.0f ||
+        w0[base + 1] == 0.0f) {
+      std::printf("floor 0.05: slot 0 not kept or nothing to leave out\n");
+      return false;
+    }
+    for (std::uint32_t k = 1; k < nc::kMoeTopK; ++k) {
+      if (ids1[base + k] != -2 || w1[base + k] != 0.0f ||
+          ids2[base + k] != ids0[base + k] || w2[base + k] != 0.0f) {
+        std::printf("floor 0.05: slot %u not left out\n", k);
+        return false;
+      }
+    }
+    if (ids2[base] != ids0[base] || w2[base] != w0[base]) {
+      std::printf("floor 0.05 without leave_out changed slot 0\n");
+      return false;
+    }
+  }
+  std::printf("floor router crafted: ok\n");
+  // Random rows: a zeroed slot holds less than the 0.05 share (within float
+  // rounding), any other slot is byte-equal to the run without the floor.
+  for (std::uint32_t seed : {11u, 12u}) {
+    sc = MakeValues(static_cast<std::size_t>(tokens) * nc::kMoeRouterIn,
+                    seed + 1, 1.0f);
+    gate =
+        MakeValues(static_cast<std::size_t>(nc::kMoeExperts) * nc::kMoeRouterIn,
+                   seed + 2, 0.05f);
+    bias = MakeValues(nc::kMoeExperts, seed + 3, 0.5f);
+    CheckHip(
+        hipMemcpy(dsc.get(), sc.data(), dsc.bytes(), hipMemcpyHostToDevice),
+        "copy sc");
+    CheckHip(hipMemcpy(dgate.get(), gate.data(), dgate.bytes(),
+                       hipMemcpyHostToDevice),
+             "copy gate");
+    CheckHip(hipMemcpy(dbias.get(), bias.data(), dbias.bytes(),
+                       hipMemcpyHostToDevice),
+             "copy bias");
+    if (!nc::MoeRouter(dsc.get(), dgate.get(), dbias.get(), dids.get(),
+                       dweights.get(), tokens, nullptr)) {
+      return false;
+    }
+    CheckHip(hipDeviceSynchronize(), "sync router");
+    CheckHip(
+        hipMemcpy(ids0.data(), dids.get(), dids.bytes(), hipMemcpyDeviceToHost),
+        "read ids");
+    CheckHip(hipMemcpy(w0.data(), dweights.get(), dweights.bytes(),
+                       hipMemcpyDeviceToHost),
+             "read weights");
+    if (!nc::MoeRouter(dsc.get(), dgate.get(), dbias.get(), dids.get(),
+                       dweights.get(), tokens, nullptr, 0.05f, true)) {
+      return false;
+    }
+    CheckHip(hipDeviceSynchronize(), "sync router");
+    readback();
+    // Picks are ordered by biased score, so the largest probability need not
+    // sit in slot 0: the slot that always stays is the heaviest weight.
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+      const std::size_t base = static_cast<std::size_t>(t) * nc::kMoeTopK;
+      std::size_t top = base;
+      for (std::uint32_t k = 1; k < nc::kMoeTopK; ++k) {
+        if (w0[base + k] > w0[top]) {
+          top = base + k;
+        }
+      }
+      for (std::uint32_t k = 0; k < nc::kMoeTopK; ++k) {
+        const std::size_t i = base + k;
+        if (i == top) {
+          if (ids1[i] != ids0[i] || w1[i] != w0[i]) {
+            std::printf("floor 0.05: heaviest slot changed\n");
+            return false;
+          }
+          continue;
+        }
+        if (w1[i] == 0.0f) {
+          if (ids1[i] != -2 ||
+              !(w0[i] <= 0.05f * nc::kMoeWeightsScale + 1e-6f)) {
+            std::printf("floor 0.05: zeroed slot above the share\n");
+            return false;
+          }
+        } else {
+          if (ids1[i] != ids0[i] || w1[i] != w0[i] ||
+              !(w0[i] >= 0.05f * nc::kMoeWeightsScale - 1e-6f)) {
+            std::printf("floor 0.05: kept slot changed or below the share\n");
+            return false;
+          }
+        }
+      }
+    }
+  }
+  std::printf("floor router random: ok\n");
+  return true;
+}
+
+/// Routed passes with left-out slots: id -2 and weight 0 reads no expert and
+/// writes nothing the combine uses, so the output is byte-equal to the run
+/// where those slots keep their id with weight 0, to a rerun after NaN
+/// inputs poisoned the slot scratch, and across dedup on and off.
+bool TestRoutedLeftOut(std::uint32_t tokens) {
+  Stage("left-out: routed");
+  const std::size_t slots = static_cast<std::size_t>(tokens) * nc::kMoeTopK;
+  const std::size_t up_bytes = nc::kMoeExperts * nc::kMoeUpExpertBytes;
+  const std::size_t down_bytes = nc::kMoeExperts * nc::kMoeDownExpertBytes;
+  std::vector<std::uint32_t> up_words;
+  std::vector<std::uint32_t> down_words;
+  FillMxfp4(&up_words, tokens + 1, up_bytes);
+  FillMxfp4(&down_words, tokens + 2, down_bytes);
+  const auto* up = reinterpret_cast<const std::uint8_t*>(up_words.data());
+  const auto* down = reinterpret_cast<const std::uint8_t*>(down_words.data());
+  const std::vector<float> sc = MakeValues(
+      static_cast<std::size_t>(tokens) * nc::kMoeRouterIn, tokens + 3, 1.0f);
+  const std::vector<float> gate =
+      MakeValues(nc::kMoeExperts * nc::kMoeRouterIn, tokens + 4, 0.05f);
+  const std::vector<float> bias = MakeValues(nc::kMoeExperts, tokens + 5, 0.5f);
+  std::vector<float> z = MakeValues(
+      static_cast<std::size_t>(tokens) * nc::kMoeLatent, tokens + 6, 0.5f);
+  const std::vector<float> norm = MakeValues(nc::kMoeLatent, tokens + 7, 1.0f);
+  HipBuffer<float> dsc(sc.size());
+  HipBuffer<float> dgate(gate.size());
+  HipBuffer<float> dbias(bias.size());
+  HipBuffer<std::int32_t> dids(slots);
+  HipBuffer<float> dweights(slots);
+  HipBuffer<float> dz(z.size());
+  HipBuffer<float> dnorm(norm.size());
+  HipBuffer<float> dout(static_cast<std::size_t>(tokens) * nc::kMoeLatent);
+  HipBuffer<std::uint8_t> dup(up_bytes);
+  HipBuffer<std::uint8_t> ddown(down_bytes);
+  CheckHip(hipMemcpy(dsc.get(), sc.data(), dsc.bytes(), hipMemcpyHostToDevice),
+           "copy sc");
+  CheckHip(
+      hipMemcpy(dgate.get(), gate.data(), dgate.bytes(), hipMemcpyHostToDevice),
+      "copy gate");
+  CheckHip(
+      hipMemcpy(dbias.get(), bias.data(), dbias.bytes(), hipMemcpyHostToDevice),
+      "copy bias");
+  CheckHip(
+      hipMemcpy(dnorm.get(), norm.data(), dnorm.bytes(), hipMemcpyHostToDevice),
+      "copy norm");
+  CheckHip(hipMemcpy(dup.get(), up, up_bytes, hipMemcpyHostToDevice),
+           "copy up experts");
+  CheckHip(hipMemcpy(ddown.get(), down, down_bytes, hipMemcpyHostToDevice),
+           "copy down experts");
+  if (!nc::MoeRouter(dsc.get(), dgate.get(), dbias.get(), dids.get(),
+                     dweights.get(), tokens, nullptr)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync router");
+  std::vector<std::int32_t> ids(slots);
+  std::vector<float> weights(slots);
+  CheckHip(
+      hipMemcpy(ids.data(), dids.get(), dids.bytes(), hipMemcpyDeviceToHost),
+      "read ids");
+  CheckHip(hipMemcpy(weights.data(), dweights.get(), dweights.bytes(),
+                     hipMemcpyDeviceToHost),
+           "read weights");
+  const auto run = [&](const std::vector<std::int32_t>& in_ids,
+                       const std::vector<float>& in_weights, bool dedup,
+                       std::vector<float>* out) {
+    CheckHip(hipMemcpy(dids.get(), in_ids.data(), dids.bytes(),
+                       hipMemcpyHostToDevice),
+             "copy ids");
+    CheckHip(hipMemcpy(dweights.get(), in_weights.data(), dweights.bytes(),
+                       hipMemcpyHostToDevice),
+             "copy weights");
+    if (!nc::MoeRouted(dz.get(), dids.get(), dweights.get(), dup.get(),
+                       ddown.get(), dnorm.get(), dout.get(), tokens, kRmsEps,
+                       nullptr, dedup)) {
+      return false;
+    }
+    CheckHip(hipDeviceSynchronize(), "sync routed");
+    CheckHip(
+        hipMemcpy(out->data(), dout.get(), dout.bytes(), hipMemcpyDeviceToHost),
+        "read routed");
+    return true;
+  };
+  CheckHip(hipMemcpy(dz.get(), z.data(), dz.bytes(), hipMemcpyHostToDevice),
+           "copy z");
+  // Some slots left out, and all but slot 0 left out.
+  std::vector<std::int32_t> ids_some = ids, ids_all = ids;
+  std::vector<float> w_some = weights, w_all = weights;
+  std::vector<std::int32_t> ref_some = ids, ref_all = ids;
+  std::vector<float> refw_some = weights, refw_all = weights;
+  for (std::uint32_t t = 0; t < tokens; ++t) {
+    const std::size_t base = static_cast<std::size_t>(t) * nc::kMoeTopK;
+    for (std::uint32_t k = 0; k < nc::kMoeTopK; ++k) {
+      const bool some = k >= nc::kMoeTopK - 2;
+      const bool all = k >= 1;
+      if (some) {
+        ids_some[base + k] = -2;
+        w_some[base + k] = 0.0f;
+        refw_some[base + k] = 0.0f;
+      }
+      if (all) {
+        ids_all[base + k] = -2;
+        w_all[base + k] = 0.0f;
+        refw_all[base + k] = 0.0f;
+      }
+    }
+  }
+  std::vector<float> plain_some(slots / nc::kMoeTopK * nc::kMoeLatent);
+  std::vector<float> plain_all(plain_some.size());
+  std::vector<float> ref_out(plain_some.size());
+  std::vector<float> rerun(plain_some.size());
+  if (!run(ids_some, w_some, false, &plain_some) ||
+      !run(ids_some, w_some, true, &rerun) || rerun != plain_some) {
+    std::printf("left-out tokens=%u: dedup changed the output\n", tokens);
+    return false;
+  }
+  if (!run(ref_some, refw_some, false, &ref_out) || ref_out != plain_some) {
+    std::printf("left-out tokens=%u: zero weight with id differs\n", tokens);
+    return false;
+  }
+  if (!run(ref_some, refw_some, true, &ref_out) || ref_out != plain_some) {
+    std::printf("left-out tokens=%u: zero weight with id differs (dedup)\n",
+                tokens);
+    return false;
+  }
+  // Poison the slot scratch with NaN inputs, then rerun over it.
+  std::vector<float> nan_z(z.size(), NAN);
+  CheckHip(hipMemcpy(dz.get(), nan_z.data(), dz.bytes(), hipMemcpyHostToDevice),
+           "copy nan z");
+  if (!nc::MoeRouted(dz.get(), dids.get(), dweights.get(), dup.get(),
+                     ddown.get(), dnorm.get(), dout.get(), tokens, kRmsEps,
+                     nullptr, false)) {
+    return false;
+  }
+  CheckHip(hipDeviceSynchronize(), "sync poisoned routed");
+  CheckHip(hipMemcpy(dz.get(), z.data(), dz.bytes(), hipMemcpyHostToDevice),
+           "restore z");
+  if (!run(ids_some, w_some, false, &rerun) || rerun != plain_some) {
+    std::printf("left-out tokens=%u: NaN scratch leaked\n", tokens);
+    return false;
+  }
+  if (!run(ids_all, w_all, false, &plain_all) ||
+      !run(ids_all, w_all, true, &rerun) || rerun != plain_all) {
+    std::printf("left-out tokens=%u: all-but-one dedup changed output\n",
+                tokens);
+    return false;
+  }
+  if (!run(ref_all, refw_all, false, &ref_out) || ref_out != plain_all) {
+    std::printf("left-out tokens=%u: all-but-one zero weight differs\n",
+                tokens);
+    return false;
+  }
+  std::printf("left-out tokens=%u: ok\n", tokens);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -533,6 +867,11 @@ int main() {
   ok = RunRouted(3, 0x7f4a7c18u) && ok;
   ok = RunRouted(4, 0x7f4a7c17u) && ok;
   ok = RunRouted(9, 0x7f4a7c16u) && ok;  // one-block-per-token path
+  ok = TestRouterFloor() && ok;
+  ok = TestRoutedLeftOut(1) && ok;
+  ok = TestRoutedLeftOut(2) && ok;
+  ok = TestRoutedLeftOut(4) && ok;
+  ok = TestRoutedLeftOut(8) && ok;
   ok =
       !nc::MoeRouter(nullptr, nullptr, nullptr, nullptr, nullptr, 1, nullptr) &&
       ok;

@@ -34,6 +34,10 @@
 #include <vector>
 
 #include "src/models/nemochonk/kernels/rocm/gdp.hpp"
+#include "src/models/nemochonk/kernels/rocm/glue.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace rocm = superroc::models::nemochonk::rocm;
 
@@ -465,7 +469,7 @@ double MaxRelativeError(const std::vector<float>& got,
   double worst = 0.0;
   for (std::size_t i = 0; i < got.size(); ++i) {
     const double error = std::abs(static_cast<double>(got[i]) - want[i]);
-    worst = std::max(worst, error / std::max(1e-3, std::abs(want[i])));
+    worst = std::max(worst, OrInf(error / std::max(1e-3, std::abs(want[i]))));
   }
   return worst;
 }
@@ -495,12 +499,12 @@ NormWorst NormRow(const std::vector<float>& got,
       const double d = g - c;
       diff2 += d * d;
       ref2 += c * c;
-      worst.elem =
-          std::max(worst.elem, std::abs(d) / std::max(1e-3, std::abs(c)));
+      worst.elem = std::max(worst.elem,
+                            OrInf(std::abs(d) / std::max(1e-3, std::abs(c))));
     }
     const double norm = std::sqrt(diff2) / std::max(std::sqrt(ref2), 1e-6);
-    if (norm > worst.norm) {
-      worst.norm = norm;
+    if (OrInf(norm) > worst.norm) {
+      worst.norm = OrInf(norm);
       worst.row = base / static_cast<std::size_t>(row_values);
     }
   }
@@ -521,8 +525,8 @@ Worst WorstRelative(const std::vector<float>& got,
   for (std::size_t i = 0; i < got.size(); ++i) {
     const double error = std::abs(static_cast<double>(got[i]) - want[i]);
     const double ratio = error / std::max(1e-3, std::abs(want[i]));
-    if (ratio > worst.error) {
-      worst.error = ratio;
+    if (OrInf(ratio) > worst.error) {
+      worst.error = OrInf(ratio);
       worst.index = i;
       worst.got = got[i];
       worst.want = want[i];
@@ -718,6 +722,93 @@ bool CheckSmallFrontBitwise(int tokens, std::uint32_t seed) {
   ok = SameBits("o", d_o_new.Download(), d_o_old.Download()) && ok;
   ok = SameBits("state", d_delta_new.Download(), d_delta_old.Download()) && ok;
   ok = SameBits("epilogue", d_epi_new.Download(), d_epi_old.Download()) && ok;
+  // The prompt pass takes the epilogue as halves: the same as floats and a
+  // cast after them. Two halves travel as one float here.
+  const std::size_t halves = static_cast<std::size_t>(tokens) * 1536;
+  HipBuffer<float> d_cast(halves / 2);
+  HipBuffer<float> d_half(halves / 2);
+  if (!rocm::CastToFp16Vec8(d_epi_new.get(),
+                            reinterpret_cast<__half*>(d_cast.get()), halves,
+                            nullptr)) {
+    std::fprintf(stderr, "epilogue cast refused\n");
+    return false;
+  }
+  rocm::GdpEpilogueLauncher(d_o_new.get(), d_gate.get(), d_norm_w.get(),
+                            d_half.get(), tokens, nullptr, true);
+  CheckHip(hipDeviceSynchronize(), "hipDeviceSynchronize");
+  ok = SameBits("epilogue halves", d_half.Download(), d_cast.Download()) && ok;
+  return ok;
+}
+
+// The plane front end over half planes must give the same bytes as over
+// float planes holding the same values rounded to half first: the load
+// converts to float and every later step is unchanged.
+bool CheckPlanePrepHalfBitwise(int tokens, std::uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> uniform(-8.0f, 8.0f);
+  const std::size_t count = static_cast<std::size_t>(tokens) * kChannels;
+  std::vector<float> planar(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    planar[i] = (i % 23 == 0) ? 0.0f : uniform(rng);
+  }
+  // The float route sees the half-rounded values, so both routes load the
+  // same floats.
+  std::vector<float> planar_f32(count);
+  std::vector<__half> planar_f16(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    planar_f16[i] = __float2half_rn(planar[i]);
+    planar_f32[i] = __half2float(planar_f16[i]);
+  }
+  const Inputs in = MakeInputs(tokens, seed ^ 0x5eedU);
+  HipBuffer<float> d_x32(count);
+  HipBuffer<__half> d_x16(count);
+  HipBuffer<float> d_weight(in.weight.size());
+  HipBuffer<float> d_conv32(in.conv_state.size());
+  HipBuffer<float> d_conv16(in.conv_state.size());
+  HipBuffer<float> d_beta_in(in.beta_in.size());
+  HipBuffer<float> d_alpha_in(in.alpha_in.size());
+  HipBuffer<float> d_dt_b(in.dt_b.size());
+  HipBuffer<float> d_a(in.ssm_a.size());
+  HipBuffer<char> d_packed32(rocm::GdpPackedBytes(tokens));
+  HipBuffer<char> d_packed16(rocm::GdpPackedBytes(tokens));
+  const std::size_t rows = static_cast<std::size_t>(tokens);
+  HipBuffer<float> d_beta32(rows * kBetaWidth);
+  HipBuffer<float> d_beta16(rows * kBetaWidth);
+  HipBuffer<float> d_g32(rows * kHeads);
+  HipBuffer<float> d_g16(rows * kHeads);
+  d_x32.Upload(planar_f32);
+  d_x16.Upload(planar_f16);
+  d_weight.Upload(in.weight);
+  d_conv32.Upload(in.conv_state);
+  d_conv16.Upload(in.conv_state);
+  d_beta_in.Upload(in.beta_in);
+  d_alpha_in.Upload(in.alpha_in);
+  d_dt_b.Upload(in.dt_b);
+  d_a.Upload(in.ssm_a);
+  auto* packed32 = reinterpret_cast<__half*>(d_packed32.get());
+  auto* packed16 = reinterpret_cast<__half*>(d_packed16.get());
+  rocm::GdpPlanePrepLauncher(d_x32.get(), d_weight.get(), d_conv32.get(),
+                             d_beta_in.get(), d_alpha_in.get(), d_dt_b.get(),
+                             d_a.get(), packed32, d_conv32.get(),
+                             d_beta32.get(), d_g32.get(), tokens, nullptr);
+  rocm::GdpPlanePrepLauncher(reinterpret_cast<const float*>(d_x16.get()),
+                             d_weight.get(), d_conv16.get(), d_beta_in.get(),
+                             d_alpha_in.get(), d_dt_b.get(), d_a.get(),
+                             packed16, d_conv16.get(), d_beta16.get(),
+                             d_g16.get(), tokens, nullptr, true);
+  CheckHip(hipDeviceSynchronize(), "hipDeviceSynchronize");
+  bool ok = true;
+  const std::vector<char> bytes32 = d_packed32.Download();
+  const std::vector<char> bytes16 = d_packed16.Download();
+  const bool packed_same =
+      bytes32.size() == bytes16.size() &&
+      std::memcmp(bytes32.data(), bytes16.data(), bytes32.size()) == 0;
+  std::printf("  bitwise %-12s %s (T=%d)\n", "packed",
+              packed_same ? "PASS" : "FAIL", tokens);
+  ok = packed_same && ok;
+  ok = SameBits("conv_state", d_conv32.Download(), d_conv16.Download()) && ok;
+  ok = SameBits("beta", d_beta32.Download(), d_beta16.Download()) && ok;
+  ok = SameBits("g", d_g32.Download(), d_g16.Download()) && ok;
   return ok;
 }
 
@@ -851,6 +942,11 @@ int main() {
     // Small verify front end vs the two-step chain, bit for bit.
     for (int tokens : {2, 7}) {
       pass = CheckSmallFrontBitwise(tokens, 0x51ED270Bu + tokens) && pass;
+    }
+    // Half planes vs half-rounded float planes, bit for bit.
+    for (int tokens : {1, 9, 100, 512, 2048}) {
+      std::printf("plane prep half T=%d\n", tokens);
+      pass = CheckPlanePrepHalfBitwise(tokens, 0x51ED270Bu + tokens) && pass;
     }
     pass = CheckSnapshotRoundTrip() && pass;
     std::printf("%s\n", pass ? "PASS gdp kernels" : "FAIL gdp kernels");

@@ -53,11 +53,12 @@ struct Message {
   std::vector<ToolCall> tool_calls;
 };
 
+/// What the template does when no `enable_thinking` is given.
+inline constexpr bool kThinksByDefault = true;
+
 /// Renders `messages` into the prompt string the model expects.
 ///
-/// `enable_thinking` defaults to true, matching the template's own default
-/// (`thinking_option = 'on'`). `add_generation_prompt` appends the assistant
-/// opening turn.
+/// `add_generation_prompt` appends the assistant opening turn.
 ///
 /// Returns nullopt and fills `error` for a role this template does not define,
 /// or for a tool call with no name.
@@ -67,7 +68,7 @@ struct Message {
 /// caller can keep that text from being read as control tokens.
 [[nodiscard]] std::optional<std::string> RenderChat(
     const std::vector<Message>& messages, const std::vector<Tool>& tools = {},
-    bool enable_thinking = true, bool add_generation_prompt = true,
+    bool enable_thinking = kThinksByDefault, bool add_generation_prompt = true,
     std::string* error = nullptr,
     std::vector<core::TextSpan>* content_spans = nullptr);
 

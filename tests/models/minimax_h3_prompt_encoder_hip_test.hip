@@ -14,11 +14,14 @@
 #include <string>
 #include <vector>
 
+#include "src/core/env.hpp"
 #include "src/models/minimax_h3/prompt_encoder.hpp"
 #include "src/models/minimax_h3/prompt_encoder_ops.hip.hpp"
 #include "src/models/minimax_h3/sha256.hpp"
 #include "src/models/minimax_h3/tokenizer.hpp"
-#include "src/core/env.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -359,11 +362,11 @@ int CheckReal() {
   Tokenizer tokenizer;
   CHECK(Tokenizer::Load(root / "FL2VA/tokenizer/tokenizer.json", &tokenizer,
                         &error));
-  const char* prompt_value = ::superroc::core::GetEnv("SUPERROC_H3_PROMPT_TEXT");
-  const std::string prompt =
-      prompt_value != nullptr && *prompt_value != '\0'
-          ? prompt_value
-          : "A red fox walking through snow";
+  const char* prompt_value =
+      ::superroc::core::GetEnv("SUPERROC_H3_PROMPT_TEXT");
+  const std::string prompt = prompt_value != nullptr && *prompt_value != '\0'
+                                 ? prompt_value
+                                 : "A red fox walking through snow";
   std::vector<std::uint32_t> ids;
   CHECK(tokenizer.EncodePrompt(prompt, &ids, &error));
   if (prompt_value == nullptr || *prompt_value == '\0') {
@@ -380,14 +383,17 @@ int CheckReal() {
   CHECK(error.find("text-only") != std::string::npos);
 
   PromptEncoderOptions options;
-  if (const char* layers = ::superroc::core::GetEnv("SUPERROC_H3_PROMPT_LAYERS");
+  if (const char* layers =
+          ::superroc::core::GetEnv("SUPERROC_H3_PROMPT_LAYERS");
       layers != nullptr && *layers != '\0') {
     options.layer_count =
         static_cast<std::size_t>(std::strtoull(layers, nullptr, 10));
   }
-  const char* golden_path = ::superroc::core::GetEnv("SUPERROC_H3_PROMPT_GOLDEN");
+  const char* golden_path =
+      ::superroc::core::GetEnv("SUPERROC_H3_PROMPT_GOLDEN");
   if (golden_path != nullptr && *golden_path != '\0') {
-    const char* golden_layers = ::superroc::core::GetEnv("SUPERROC_H3_PROMPT_GOLDEN_LAYERS");
+    const char* golden_layers =
+        ::superroc::core::GetEnv("SUPERROC_H3_PROMPT_GOLDEN_LAYERS");
     options.layer_count = golden_layers != nullptr && *golden_layers != '\0'
                               ? static_cast<std::size_t>(
                                     std::strtoull(golden_layers, nullptr, 10))
@@ -431,18 +437,17 @@ int CheckReal() {
             << static_cast<double>(telemetry.peak_device_bytes) /
                    (1024.0 * 1024.0 * 1024.0)
             << " dispatches=" << telemetry.total_dispatches
-            << " tokens=" << output.tokens
-            << " layer_load_ms=" << layer_load_ms
+            << " tokens=" << output.tokens << " layer_load_ms=" << layer_load_ms
             << " layer_gpu_ms=" << layer_gpu_ms
             << " prefetch_wait_ms=" << layer_prefetch_wait_ms << '\n';
 
-  if (const char* output_path = ::superroc::core::GetEnv("SUPERROC_H3_PROMPT_OUTPUT");
+  if (const char* output_path =
+          ::superroc::core::GetEnv("SUPERROC_H3_PROMPT_OUTPUT");
       output_path != nullptr && *output_path != '\0') {
     std::ofstream native_output(output_path, std::ios::binary);
-    native_output.write(
-        reinterpret_cast<const char*>(output.values.data()),
-        static_cast<std::streamsize>(output.values.size() *
-                                     sizeof(std::uint16_t)));
+    native_output.write(reinterpret_cast<const char*>(output.values.data()),
+                        static_cast<std::streamsize>(output.values.size() *
+                                                     sizeof(std::uint16_t)));
     CHECK(native_output.good());
   }
 
@@ -470,7 +475,7 @@ int CheckReal() {
       const double delta = got - want;
       squared_error += delta * delta;
       squared_expected += want * want;
-      maximum_error = std::max(maximum_error, std::abs(delta));
+      maximum_error = std::max(maximum_error, OrInf(std::abs(delta)));
       maximum_expected = std::max(maximum_expected, std::abs(want));
     }
     const double relative_l2 =

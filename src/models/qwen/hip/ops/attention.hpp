@@ -25,7 +25,8 @@ void LaunchFusedQKVProjections(const void* q_w, core::GgmlType q_type,
                                const float* x, float* q_out, float* k_out,
                                float* v_out, std::size_t q_dim,
                                std::size_t kv_dim, std::size_t hidden_size,
-                               hipStream_t stream = nullptr);
+                               hipStream_t stream = nullptr,
+                               bool prepared = false);
 
 /// Computes Grouped-Query Softmax Attention with KV-cache and optional gating
 /// on GPU. Production supplies canonical FP16 K/V; the independent validation
@@ -202,13 +203,14 @@ inline void ThrowIfKv8PathUnsupported(QwenKvCacheStorage storage,
     bool single_sweep = false, std::uint32_t packed_capacity = 0,
     std::uint32_t* packed_through = nullptr);
 
-/// SUPERROC_ATTN_FOLDED=1 (read once).
+/// On unless SUPERROC_ATTN_FOLDED=0 (read once).
 [[nodiscard]] bool FoldedDecodeAttentionOn();
 
 /// Decode or verification attention for rows at start_pos.. on the matrix unit
-/// (27B 24/4, KAT 16/2 and 9B 16/4, FP16 KV, head dim 256): one block per KV
-/// head and fixed key chunk folds the group's query heads into rows; the split
-/// merge applies the gate. The cache already holds the rows' keys and values.
+/// (heads 24/4, 16/2, 16/4 and 32/2 at head dim 256, FP16 KV, from 1024 keys
+/// on): the blocks of a KV head take the key tiles in turn and fold the group's
+/// query heads into rows; the split merge applies the gate. The cache already
+/// holds the rows' keys and values.
 /// When the int8 planes are given, K/V dequantize from Q8_0 on load (27B 24/4
 /// shape only; other shapes fail closed by returning false). Returns false when
 /// the shape or scratch does not fit.

@@ -37,6 +37,7 @@
 #include "src/core/loom_gguf.hpp"
 #include "src/core/model_family.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 namespace superroc::core {
 
@@ -210,12 +211,62 @@ std::unique_ptr<GgufReader> GgufReader::OpenFile(
     return first;
   }
   if (role == FileRole::kSidecar) {
-    return RepackRocmFpx(std::move(first), error_msg);
+    return RepackRocmFpx(ResolveFp4Steps(std::move(first), error_msg),
+                         error_msg);
   }
-  return RepackRocmFpx(
-      RepackQwenMoeExperts(ApplyTensorOverlay(std::move(first), error_msg),
-                           error_msg),
-      error_msg);
+  auto model = ResolveFp4Steps(ApplyTensorOverlay(std::move(first), error_msg),
+                               error_msg);
+  if (role == FileRole::kModelStored) {
+    return model;
+  }
+  return RepackRocmFpx(RepackQwenMoeExperts(std::move(model), error_msg),
+                       error_msg);
+}
+
+std::unique_ptr<GgufReader> GgufReader::ResolveFp4Steps(
+    std::unique_ptr<GgufReader> base, std::string* error_msg) {
+  if (base == nullptr) {
+    return nullptr;
+  }
+  int set = 0;
+  for (auto& tensor : base->tensors_) {
+    int own = 1;
+    switch (tensor.type) {
+      case GgmlType::kQ4_0_ROCMFP4:
+      case GgmlType::kQ4_0_ROCMFP4_FAST:
+        break;
+      case GgmlType::kQ4_0_ROCMFP4_STEPS2:
+        tensor.type = GgmlType::kQ4_0_ROCMFP4;
+        own = 2;
+        break;
+      case GgmlType::kQ4_0_ROCMFP4_FAST_STEPS2:
+        tensor.type = GgmlType::kQ4_0_ROCMFP4_FAST;
+        own = 2;
+        break;
+      case GgmlType::kQ4_0_ROCMFP4_STEPS3:
+        tensor.type = GgmlType::kQ4_0_ROCMFP4;
+        own = 3;
+        break;
+      case GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3:
+        tensor.type = GgmlType::kQ4_0_ROCMFP4_FAST;
+        own = 3;
+        break;
+      default:
+        continue;
+    }
+    if (set != 0 && set != own) {
+      if (error_msg != nullptr) {
+        *error_msg = "The file mixes two sets of 4-bit steps: " +
+                     std::string(tensor.name);
+      }
+      return nullptr;
+    }
+    set = own;
+  }
+  if (set != 0 && !ClaimFp4Steps(set, error_msg)) {
+    return nullptr;
+  }
+  return base;
 }
 
 std::unique_ptr<GgufReader> GgufReader::RepackRocmFpx(
@@ -806,51 +857,78 @@ std::unique_ptr<GgufReader> GgufReader::RepackQwenMoeExperts(
 
 std::unique_ptr<GgufReader> GgufReader::ApplyTensorOverlay(
     std::unique_ptr<GgufReader> base, std::string* error_msg) {
-  const char* const overlay_path =
+  const char* const overlay_paths =
       ::superroc::core::GetEnv("SUPERROC_TENSOR_OVERLAY");
-  if (overlay_path == nullptr || overlay_path[0] == '\0') {
+  if (overlay_paths == nullptr || overlay_paths[0] == '\0') {
     return base;
   }
-  auto overlay = OpenSingleFile(overlay_path, error_msg);
-  if (!overlay) {
-    return nullptr;
-  }
-  std::vector<std::pair<std::size_t, const GgufTensorInfo*>> swaps;
-  for (const auto& tensor : overlay->tensors_) {
-    const auto found = base->tensor_index_.find(tensor.name);
-    if (found == base->tensor_index_.end()) {
-      continue;
-    }
-    if (base->tensors_[found->second].dimensions != tensor.dimensions) {
-      if (error_msg != nullptr) {
-        *error_msg =
-            "Overlay tensor has other dimensions: " + std::string(tensor.name);
+  // Several files separated by ';'; an empty piece adds nothing. Every file
+  // replaces tensors of the model file, and where two files hold the same
+  // tensor the later one wins.
+  std::vector<std::string> pieces;
+  for (const char* begin = overlay_paths;;) {
+    const char* const end = std::strchr(begin, ';');
+    if (end == nullptr) {
+      if (*begin != '\0') {
+        pieces.emplace_back(begin);
       }
+      break;
+    }
+    if (end != begin) {
+      pieces.emplace_back(begin, end);
+    }
+    begin = end + 1;
+  }
+  if (pieces.empty()) {
+    return base;
+  }
+  auto current = std::move(base);
+  for (const std::string& piece : pieces) {
+    auto overlay = OpenSingleFile(piece, error_msg);
+    if (!overlay) {
       return nullptr;
     }
-    swaps.emplace_back(found->second, &tensor);
+    std::vector<std::pair<std::size_t, const GgufTensorInfo*>> swaps;
+    for (const auto& tensor : overlay->tensors_) {
+      const auto found = current->tensor_index_.find(tensor.name);
+      if (found == current->tensor_index_.end()) {
+        continue;
+      }
+      if (current->tensors_[found->second].dimensions != tensor.dimensions) {
+        if (error_msg != nullptr) {
+          *error_msg = "Overlay tensor has other dimensions: " +
+                       std::string(tensor.name);
+        }
+        return nullptr;
+      }
+      swaps.emplace_back(found->second, &tensor);
+    }
+    if (swaps.empty()) {
+      std::fprintf(stderr,
+                   "tensor overlay: no fitting tensors in %s, dropped\n",
+                   piece.c_str());
+      continue;
+    }
+    auto combined = std::unique_ptr<GgufReader>(new GgufReader());
+    combined->version_ = current->version_;
+    combined->alignment_ = current->alignment_;
+    combined->metadata_ = current->metadata_;
+    combined->tensors_ = current->tensors_;
+    combined->tensor_index_ = current->tensor_index_;
+    combined->size_ = current->size_ + overlay->size_;
+    combined->mapped_regions_ = current->mapped_regions_;
+    combined->mapped_regions_.push_back(
+        {overlay->data_, overlay->size_, overlay->fd_});
+    for (const auto& [index, tensor] : swaps) {
+      combined->tensors_[index] = *tensor;
+    }
+    std::fprintf(stderr, "tensor overlay: %zu tensors from %s\n", swaps.size(),
+                 piece.c_str());
+    combined->shards_.push_back(std::move(current));
+    combined->shards_.push_back(std::move(overlay));
+    current = std::move(combined);
   }
-  if (swaps.empty()) {
-    return base;
-  }
-  auto combined = std::unique_ptr<GgufReader>(new GgufReader());
-  combined->version_ = base->version_;
-  combined->alignment_ = base->alignment_;
-  combined->metadata_ = base->metadata_;
-  combined->tensors_ = base->tensors_;
-  combined->tensor_index_ = base->tensor_index_;
-  combined->size_ = base->size_ + overlay->size_;
-  combined->mapped_regions_ = base->mapped_regions_;
-  combined->mapped_regions_.push_back(
-      {overlay->data_, overlay->size_, overlay->fd_});
-  for (const auto& [index, tensor] : swaps) {
-    combined->tensors_[index] = *tensor;
-  }
-  std::fprintf(stderr, "tensor overlay: %zu tensors from %s\n", swaps.size(),
-               overlay_path);
-  combined->shards_.push_back(std::move(base));
-  combined->shards_.push_back(std::move(overlay));
-  return combined;
+  return current;
 }
 
 std::unique_ptr<GgufReader> GgufReader::OpenSingleFile(

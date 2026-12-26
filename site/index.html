@@ -232,8 +232,9 @@ cmake --build --preset release --parallel 4
 export ANTHROPIC_AUTH_TOKEN=none
 export ANTHROPIC_MODEL=kat-coder
 export ANTHROPIC_SMALL_FAST_MODEL=kat-coder
+export CLAUDE_CODE_ATTRIBUTION_HEADER=0
 claude</code></pre></div>
-<p><code>ANTHROPIC_MODEL</code> is the name the server was started with (<code>--served-model-name</code>).</p>
+<p><code>ANTHROPIC_MODEL</code> is the name the server was started with (<code>--served-model-name</code>). <code>CLAUDE_CODE_ATTRIBUTION_HEADER=0</code> leaves out a line with a prompt fingerprint at the start of the system prompt. That line can differ between conversations (before version 2.1.181 between requests), and the server can only reuse a cached prompt up to the first difference.</p>
 <p>For Open WebUI, VS Code, the OpenAI SDK and Responses-API clients, set the API base URL to <code>http://localhost:8080/v1</code>. Anthropic SDK clients and Claude Code use <code>http://localhost:8080</code> as the base URL. Chat Completions and Responses support text, images, function tools, structured output and streaming. The server uses the model's native context by default; <code>--context N</code> sets the context per session and <code>--max-tokens N</code> a default response limit that clients can override (reasoning tokens count toward it). The full API contract is in <a href="https://github.com/kingjones30/superroc/blob/main/docs/SERVER.md" target="_blank" rel="noopener">docs/SERVER.md</a> and the command line in <a href="https://github.com/kingjones30/superroc/blob/main/docs/CLI.md" target="_blank" rel="noopener">docs/CLI.md</a>.</p>
 <h3 id="lemonade">Lemonade</h3>
 <p>Super Roc runs inside a stock <a href="https://github.com/lemonade-sdk/lemonade" target="_blank" rel="noopener">Lemonade</a> install today: point Lemonade's llama.cpp ROCm slot at the Super Roc launcher and add the Super Roc model list.</p>

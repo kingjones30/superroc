@@ -10,6 +10,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
@@ -121,11 +125,11 @@ void TestBatchedAttentionEquivalence() {
   float max_gemm_diff = 0.0F;
   for (std::size_t i = 0; i < res_seq.size(); ++i) {
     const float d = std::abs(res_seq[i] - res_batch[i]);
-    if (d > max_diff)
-      max_diff = d;
+    if (OrInf(d) > max_diff)
+      max_diff = OrInf(d);
     const float gemm_diff = std::abs(res_seq[i] - res_gemm[i]);
-    if (gemm_diff > max_gemm_diff)
-      max_gemm_diff = gemm_diff;
+    if (OrInf(gemm_diff) > max_gemm_diff)
+      max_gemm_diff = OrInf(gemm_diff);
   }
   std::cout << "Attention Seq vs Batch max diff: " << max_diff << "\n";
   std::cout << "Attention Seq vs GEMM max diff: " << max_gemm_diff << "\n";
@@ -263,19 +267,20 @@ void TestAttentionBackendEquivalence() {
   float max_tile_diff = 0.0F;
   float max_wmma_diff = 0.0F;
   for (std::size_t index = 0; index < q_size; ++index) {
-    max_tile_diff =
-        std::max(max_tile_diff, std::abs(sequential[index] - tiled[index]));
-    max_wmma_diff =
-        std::max(max_wmma_diff, std::abs(sequential[index] - wmma[index]));
+    max_tile_diff = std::max(max_tile_diff,
+                             OrInf(std::abs(sequential[index] - tiled[index])));
+    max_wmma_diff = std::max(max_wmma_diff,
+                             OrInf(std::abs(sequential[index] - wmma[index])));
   }
   float max_tile_cache_diff = 0.0F;
   float max_cache_diff = 0.0F;
   for (std::size_t index = 0; index < sequential_cache.size(); ++index) {
     max_tile_cache_diff =
         std::max(max_tile_cache_diff,
-                 std::abs(sequential_cache[index] - tile_cache[index]));
-    max_cache_diff = std::max(
-        max_cache_diff, std::abs(sequential_cache[index] - ck_cache[index]));
+                 OrInf(std::abs(sequential_cache[index] - tile_cache[index])));
+    max_cache_diff =
+        std::max(max_cache_diff,
+                 OrInf(std::abs(sequential_cache[index] - ck_cache[index])));
   }
   std::cout << "Attention Seq vs tile max diff: " << max_tile_diff << "\n";
   std::cout << "Attention Seq vs tile cache max diff: " << max_tile_cache_diff
@@ -324,13 +329,13 @@ void TestAttentionBackendEquivalence() {
   float max_chunked_diff = 0.0F;
   float max_chunked_cache_diff = 0.0F;
   for (std::size_t index = 0; index < q_size; ++index) {
-    max_chunked_diff =
-        std::max(max_chunked_diff, std::abs(sequential[index] - tiled[index]));
+    max_chunked_diff = std::max(
+        max_chunked_diff, OrInf(std::abs(sequential[index] - tiled[index])));
   }
   for (std::size_t index = 0; index < sequential_cache.size(); ++index) {
     max_chunked_cache_diff =
         std::max(max_chunked_cache_diff,
-                 std::abs(sequential_cache[index] - tile_cache[index]));
+                 OrInf(std::abs(sequential_cache[index] - tile_cache[index])));
   }
   std::cout << "Attention Seq vs chunked tile max diff: " << max_chunked_diff
             << "\n";

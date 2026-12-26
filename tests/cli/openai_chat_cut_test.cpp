@@ -188,16 +188,30 @@ Reply Buffered(const superroc::server::HttpResponse& response) {
     reply.error_text = response.body;
     return reply;
   }
-  const auto output = superroc::json::parse(response.body);
-  const auto& choice = output.find("choices")->items()[0];
-  reply.finish = choice.member_str("finish_reason");
-  const auto& message = *choice.find("message");
-  reply.content = message.member_str("content");
-  reply.reasoning = message.member_str("reasoning_content");
-  if (const auto* found = message.find("tool_calls"))
-    for (const auto& call : found->items())
-      reply.calls.push_back({call.find("function")->member_str("name"),
-                             call.find("function")->member_str("arguments")});
+  superroc::json::Value output;
+  try {
+    output = superroc::json::parse(response.body);
+  } catch (const std::exception&) {
+  }
+  const auto* choices = output.find("choices");
+  const auto* choice =
+      choices && !choices->empty() ? &choices->items()[0] : nullptr;
+  const auto* message = choice ? choice->find("message") : nullptr;
+  if (!message) {
+    reply.error = true;
+    reply.error_text = "no message: " + response.body;
+    return reply;
+  }
+  reply.finish = choice->member_str("finish_reason");
+  reply.content = message->member_str("content");
+  reply.reasoning = message->member_str("reasoning_content");
+  if (const auto* found = message->find("tool_calls"))
+    for (const auto& call : found->items()) {
+      const auto* function = call.find("function");
+      reply.calls.push_back(function ? Call{function->member_str("name"),
+                                            function->member_str("arguments")}
+                                     : Call{});
+    }
   return reply;
 }
 
@@ -344,6 +358,13 @@ void CheckReply(const Family& family, const Reply& whole, const Reply& reply,
                 reply.error_text);
     return;
   }
+  const std::string_view finish = cut < family.raw.size() ? "length"
+                                  : whole.calls.empty()   ? "stop"
+                                                          : "tool_calls";
+  if (reply.finish != finish)
+    report.Fail(family, std::string(side) + " finish_reason is wrong", cut,
+                split,
+                "finish=" + reply.finish + " want=" + std::string(finish));
   if (!IsPrefix(reply.content, whole.content))
     report.Fail(family,
                 std::string(side) +
@@ -395,7 +416,7 @@ void CheckAgreement(const Family& family, const Reply& buffered,
     report.Fail(family, "stream and buffered content differ", cut, split,
                 "buffered=[" + buffered.content + "] stream=[" +
                     streamed.content + "]");
-  if (Trim(buffered.reasoning) != Trim(streamed.reasoning))
+  if (buffered.reasoning != streamed.reasoning)
     report.Fail(family, "stream and buffered reasoning differ", cut, split,
                 "buffered=[" + buffered.reasoning + "] stream=[" +
                     streamed.reasoning + "]");
@@ -525,6 +546,11 @@ std::vector<Family> Families() {
       "<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n"
       "</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"
       "</tool_call>";
+  const std::string atem_call =
+      "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+      "<atem:parameter name=\"city\">Rome</atem:parameter>\n"
+      "<atem:parameter name=\"days\">3</atem:parameter>\n"
+      "</atem:invoke>\n</atem:function_calls>";
   return {
       // Qwen-family native calls behind the grammar, reasoning opened by the
       // prompt.
@@ -596,12 +622,28 @@ std::vector<Family> Families() {
        false, true,
        "On it.<|tool_call_start|>[get_weather(city=\"Rome\", days=3)]"
        "<|tool_call_end|>"},
-      // Channel stream. Without tools only: with tools offered the buffered
-      // reply goes through the grammar path, which knows no channels.
+      // Channel stream.
       {"channels, no tools", State::kReasoning, std::nullopt, true, false,
        false, false, false,
        "<|start|>assistant to=self<|message|>Two plus two.<|eom|>"
        "<|start|>assistant to=user<|message|>The answer is 4.<|eot|>"},
+      {"channels, calls", State::kReasoning, std::nullopt, true, false, false,
+       true, true,
+       " to=self<|message|>I look both up.<|eom|><|start|>assistant "
+       "to=commentary<|message|>One moment.<|eom|><|start|>assistant "
+       "to=get_weather<|message|>" +
+           atem_call +
+           "<|eom|><|start|>assistant to=search_web<|message|>"
+           "<atem:function_calls>\n<atem:invoke name=\"search_web\">\n"
+           "<atem:parameter name=\"query\">fjords</atem:parameter>\n"
+           "</atem:invoke>\n</atem:function_calls><|eot|>"},
+      {"channels, thinking off", State::kContent, std::nullopt, true, false,
+       false, false, false,
+       "The answer is 4.<|eom|><|start|>assistant to=self<|message|>Was that "
+       "right?<|eom|><|start|>assistant to=user<|message|> It is.<|eot|>"},
+      {"channels, thinking off, call", State::kContent, std::nullopt, true,
+       false, false, true, true,
+       "<|start|>assistant to=get_weather<|message|>" + atem_call + "<|eot|>"},
   };
 }
 

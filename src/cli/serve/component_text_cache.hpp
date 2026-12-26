@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 
 #include "src/cache/checkpoint.hpp"
 #include "src/cache/streaming.hpp"
@@ -17,6 +18,13 @@ class TextRunnerState;
 class TextRunnerSnapshot;
 struct TextRunnerDiskCacheOptions;
 struct TextPromptContext;
+
+// Only a provider that has not committed any backing may signal this.
+// Session state still requires its ledger and an admitted metadata budget.
+struct ComponentBackingTooSmall final : std::invalid_argument {
+  ComponentBackingTooSmall()
+      : std::invalid_argument("insufficient component backing budget") {}
+};
 
 // Model-independent serving orchestration; the model supplies physical storage
 // and binds its ordinary execution facade to adapter-owned slots.
@@ -42,6 +50,9 @@ struct ComponentCacheResources {
   // Optional capacity bound before assigning a complete capture. False takes
   // the ordinary reclamation path; true still requires every allocation.
   std::function<bool(std::span<const cache::PayloadRequest>)> can_capture;
+  // Optional: all payload bytes the backing can ever hold. A capture that
+  // could not fit even with every reclaimable prompt gone then evicts none.
+  std::function<std::size_t()> payload_capacity;
   // Optional initialization step after slots allocate. The provider leaves
   // payload backing uncommitted until serving selects the post-slot budget.
   std::function<void(std::size_t)> commit_backing;

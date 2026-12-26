@@ -20,6 +20,9 @@
 #include "src/models/deepseek_v4_flash/kernels/rocm/detail/ds4_rocm_moe.hip.hpp"
 #include "src/models/deepseek_v4_flash/kernels/rocm/detail/ds4_rocm_norm.hip.hpp"
 #include "src/models/deepseek_v4_flash/kernels/rocm/detail/ds4_rocm_q8_decode.hip.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 void test_q2_down();
 
@@ -620,7 +623,7 @@ void hc_complete_formula(unsigned tokens, float epsilon, std::mt19937& random) {
                    stage, observed, expected);
       std::exit(5);
     }
-    maximum_error[stage] = std::max(maximum_error[stage], error);
+    maximum_error[stage] = std::max(maximum_error[stage], OrInf(error));
   };
   for (unsigned token = 0; token < tokens; ++token) {
     const float* row = input.data() + token * width;

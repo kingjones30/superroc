@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
+#include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
@@ -37,6 +39,51 @@ auto Allocate(std::size_t count) {
   T* pointer = nullptr;
   CheckHip(hipMalloc(&pointer, count * sizeof(T)), "allocate");
   return std::unique_ptr<T, DeviceDelete>(pointer);
+}
+
+void CheckDraftRank() {
+  constexpr int k = 2560, n = 4096;
+  constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+  constexpr int stride = k / 32 * 17;
+  auto w = Allocate<unsigned char>(n * stride);
+  auto input = Allocate<float>(k);
+  auto a = Allocate<float>(n);
+  auto b = Allocate<float>(n);
+  std::vector<float> x(k), ref(n), got(n);
+  for (int i = 0; i < k; ++i)
+    x[i] = float(i % 31 - 15) * 0.0625F;
+  CheckHip(hipMemcpy(input.get(), x.data(), sizeof(float) * k,
+                     hipMemcpyHostToDevice),
+           "draft input");
+  CheckHip(hipMemset(w.get(), 0x34, n * stride), "draft prefix");
+  hipStream_t stream = nullptr;
+  CheckHip(hipStreamCreate(&stream), "draft stream");
+  if (superroc_fp4_gemv_m(type, w.get(), input.get(), a.get(), k, n, 1,
+                          stream) != SUPERROC_FP4_OK)
+    throw std::runtime_error("draft head dispatch");
+  CheckHip(hipStreamSynchronize(stream), "draft sync");
+  CheckHip(
+      hipMemcpy(ref.data(), a.get(), n * sizeof(float), hipMemcpyDeviceToHost),
+      "reference logits");
+  auto codes = Allocate<int8_t>(k);
+  auto scales = Allocate<float>(k / 32);
+  auto scores = Allocate<float>(n);
+  auto ids = Allocate<int>(SUPERROC_FP4_COMPACT_IDS_WORDS(n, n));
+  for (int r : {256, 512, 768}) {
+    if (superroc_fp4_compact_logits(type, w.get(), w.get(), input.get(),
+                                    input.get(), k, r, n, n, codes.get(),
+                                    scales.get(), codes.get(), scales.get(),
+                                    scores.get(), ids.get(), b.get(), stream))
+      throw std::runtime_error("coarse draft dispatch");
+    CheckHip(hipStreamSynchronize(stream), "coarse sync");
+    CheckHip(hipMemcpy(got.data(), b.get(), n * sizeof(float),
+                       hipMemcpyDeviceToHost),
+             "coarse logits");
+    if (std::memcmp(got.data(), ref.data(), n * sizeof(float)))
+      throw std::runtime_error("coarse exact rescore differs");
+  }
+  CheckHip(hipStreamDestroy(stream), "draft stream destroy");
+  std::cout << "exact draft rank logits 4096\n";
 }
 
 void CheckPenaltyArgmax(std::uint32_t vocab) {
@@ -382,6 +429,7 @@ void CheckCandidates(std::uint32_t vocab, bool gate_only = false) {
 
 int main() {
   try {
+    CheckDraftRank();
     CheckPenaltyArgmax(257);
     CheckPenaltyArgmax(248320);
     CheckArgmax(1);

@@ -292,7 +292,8 @@ void RunAll(std::uint32_t rows, bool bench) {
          {SsmShape{"Fp4SsmF16Gemm 2560 q100", 10240, 6144, 2560, 10240, 0},
           SsmShape{"Fp4SsmF16Gemm 2560 q101", 10240, 6144, 2560, 10240, 1},
           SsmShape{"Fp4SsmF16Gemm 2048", 8192, 4096, 2048, 8192, 2},
-          SsmShape{"DenseF16SsmGemm 2560 Q8_0", 10240, 6144, 2560, 10240, 3}}) {
+          SsmShape{"DenseF16SsmGemm 2560 Q8_0", 10240, 6144, 2560, 10240, 3},
+          SsmShape{"DenseF16SsmGemm 2048 Q8_0", 8192, 4096, 2048, 8192, 3}}) {
       auto b = std::make_shared<SsmBufs>();
       const std::uint32_t m = sh.qkv + sh.gate;
       if (sh.kind == 3) {

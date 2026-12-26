@@ -60,11 +60,11 @@ print(urllib.request.urlopen(request).read().decode())
 Start that server with `--served-model-name vision-test`. Ordered text/image
 parts, multiple images and later turns work with AR/DFlash2 and caches.
 PNG/JPEG data URLs and public HTTPS are supported (`detail: auto`); requests
-share a 20 MiB encoded-byte, 16-image and 15-second download budget. Each image
-is capped at 32 megapixels; private/loopback/link-local destinations are rejected.
+share a 20 MiB encoded-byte and 15-second download budget. Each image
+is capped at 67 megapixels; private/loopback/link-local destinations are rejected.
 Official dynamic resizing allows 64–16384 merged image tokens.
 
-Image numbering is off by default; `--add-vision-id` or
-`chat_template_kwargs: {"add_vision_id": true}` adds `Picture N:` prefixes.
+Image numbering is off by default; `chat_template_kwargs: {"add_vision_id":
+true}` in a request adds `Picture N:` prefixes.
 Cache identity includes processed pixels, placement, preprocessing version and
 projector contents.

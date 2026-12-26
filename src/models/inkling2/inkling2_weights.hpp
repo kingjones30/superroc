@@ -56,6 +56,10 @@ struct Inkling2LayerWeights {
   QwenTensorRef exp_probs_b;
   QwenTensorRef ffn_gate_up_exps;
   QwenTensorRef ffn_down_exps;
+  /// Optional per-expert output scales of a stock file (F32 [experts]);
+  /// empty when the file carries none.
+  QwenTensorRef ffn_gate_up_exps_scale;
+  QwenTensorRef ffn_down_exps_scale;
 };
 
 /// The cross-pass control weights of one physical layer of the re-entered

@@ -42,6 +42,15 @@ struct SpecStepCost {
   double book_ms = 0.0;
   double ar_ms = 0.0;
   double prime_ms = 0.0;
+  // Steps that served several requests at once.
+  std::uint64_t batch_cycles = 0;
+  std::uint64_t batch_sessions = 0;
+  std::uint64_t batch_passes = 0;
+  std::uint64_t batch_rows = 0;
+  std::uint64_t batch_emitted = 0;
+  double batch_draft_ms = 0.0;
+  double batch_verify_ms = 0.0;
+  double batch_ms = 0.0;
 };
 SpecStepCost g_cost{.on = ::superroc::core::GetEnv("SUPERROC_SPEC_STEP_COST") !=
                           nullptr};
@@ -118,6 +127,24 @@ void CostRow(std::string_view backend) {
                static_cast<unsigned long long>(g_cost.prime_tokens));
 }
 
+// One row every 8 steps that served several requests: the running sums of
+// requests, target passes, target rows, tokens kept and the milliseconds in the
+// drafts, the target passes and the whole step.
+void BatchCostRow() {
+  if (!g_cost.on || g_cost.batch_cycles % 8 != 0) {
+    return;
+  }
+  std::fprintf(stderr,
+               "[SpecBatch] cycles=%llu sessions=%llu passes=%llu rows=%llu "
+               "emitted=%llu draft_ms=%.1f verify_ms=%.1f total_ms=%.1f\n",
+               static_cast<unsigned long long>(g_cost.batch_cycles),
+               static_cast<unsigned long long>(g_cost.batch_sessions),
+               static_cast<unsigned long long>(g_cost.batch_passes),
+               static_cast<unsigned long long>(g_cost.batch_rows),
+               static_cast<unsigned long long>(g_cost.batch_emitted),
+               g_cost.batch_draft_ms, g_cost.batch_verify_ms, g_cost.batch_ms);
+}
+
 constexpr std::array<std::uint8_t, 8> kVerifierPersistentMagic = {
     'G', 'S', 'P', 'V', 'E', 'R', '0', '1'};
 constexpr std::uint32_t kVerifierPersistentVersion = 2;
@@ -165,6 +192,27 @@ template<typename T>
     throw std::overflow_error("speculative verifier persistent size overflows");
   }
   return static_cast<std::size_t>(value);
+}
+
+/// A row to keep past the next pass: the logits, or what its head read.
+struct KeptRow {
+  std::vector<float> logits;
+  std::vector<float> head_input;
+};
+
+[[nodiscard]] KeptRow KeepLastRow(ISpeculativeTargetExecutor& target) {
+  if (const auto input = target.LastHeadInput(); !input.empty())
+    return {.logits = {}, .head_input = {input.begin(), input.end()}};
+  const auto logits = target.CopyLastLogits();
+  return {.logits = {logits.begin(), logits.end()}, .head_input = {}};
+}
+
+[[nodiscard]] KeptRow KeepVerificationRow(ISpeculativeTargetExecutor& target,
+                                          std::size_t row) {
+  if (const auto input = target.VerificationHeadInput(row); !input.empty())
+    return {.logits = {}, .head_input = {input.begin(), input.end()}};
+  const auto logits = target.CopyVerificationLogits(row);
+  return {.logits = {logits.begin(), logits.end()}, .head_input = {}};
 }
 
 class QwenGpuSpeculativeTarget final : public ISpeculativeTargetExecutor {
@@ -218,6 +266,14 @@ public:
     return executor_.CopyVerificationLogits(row);
   }
 
+  std::span<const float> LastHeadInput() const override {
+    return executor_.LastHeadInput();
+  }
+
+  std::span<const float> VerificationHeadInput(std::size_t row) const override {
+    return executor_.VerificationHeadInput(row);
+  }
+
   bool SupportsDeviceResidentSampling() const noexcept override { return true; }
 
   bool PrefersWholeBlockVerification() const noexcept override {
@@ -257,6 +313,9 @@ public:
 
   std::uint32_t MaxVerificationRows() const noexcept override {
     return executor_.MaxVerificationRows();
+  }
+  WideCheck WideCheckCost() const noexcept override {
+    return executor_.WideCheckCost();
   }
 
   TargetVerificationBatch ForwardVerificationBatch(
@@ -451,6 +510,29 @@ void SpeculativeVerifier::Reset() noexcept {
   }
 }
 
+namespace {
+
+// Random draws, penalties and grammars keep a request on the sampler for its
+// whole life: a drafter without lossless sampled proposals is never used and
+// need not follow it. A reasoning budget or a fired loop guard only does so
+// for a while. The drafter has to see those tokens too, or it stands before a
+// gap when the request goes back to plain greedy decoding.
+bool SampledThroughout(const sampling::SamplingConfig& config) noexcept {
+  return config.uses_random_sampling() || config.penalties_enabled() ||
+         config.constraint != nullptr;
+}
+
+// A greedy step takes the target's argmaxes as they are. A reasoning budget, a
+// loop guard and a word ban only replace single tokens of it, which a copy of
+// the sampler points out. A step that starts with a forced token goes through
+// the sampler from the first row on.
+bool IsGreedyStep(const sampling::SamplerState& sampler) {
+  return !SampledThroughout(sampler.config()) &&
+         !sampler.ForcedToken().has_value();
+}
+
+}  // namespace
+
 void SpeculativeVerifier::BeginRequest() noexcept {
   stats_ = {};
   ResetAdaptiveDraftLength();
@@ -460,12 +542,9 @@ void SpeculativeVerifier::BeginRequest() noexcept {
 
 void SpeculativeVerifier::SetRequestSampling(
     const sampling::SamplingConfig& sampling) noexcept {
-  // The same predicate PrepareStep uses to refuse drafts: sampled draws,
-  // penalties, a grammar or a reasoning budget need lossless sampled
-  // proposals, and a greedy-only drafter (DSpark) supplies none.
-  const bool otherwise_sampled =
-      sampling.uses_random_sampling() || sampling.penalties_enabled() ||
-      sampling.constraint != nullptr || sampling.reasoning_budget != nullptr;
+  // Requests that never decode greedily need lossless sampled proposals, and
+  // a greedy-only drafter (DSpark) supplies none.
+  const bool otherwise_sampled = SampledThroughout(sampling);
   prefill_draft_upkeep_allowed_ =
       options_.strict_greedy_lookup
           ? StrictLookupCanPropose(sampling, false)
@@ -481,8 +560,10 @@ void SpeculativeVerifier::SetRequestSampling(
 
 void SpeculativeVerifier::ConfigureAdaptiveDraftPolicy() {
   ValidateStrictLookup(options_, draft_backend_.get());
-  if (draft_backend_ != nullptr)
+  if (draft_backend_ != nullptr) {
     draft_backend_->SetTargetRowLimit(target_executor_->MaxVerificationRows());
+    draft_backend_->SetWideCheck(target_executor_->WideCheckCost());
+  }
   options_.max_draft_tokens = std::max(options_.max_draft_tokens, 1U);
   options_.min_draft_tokens =
       std::clamp(options_.min_draft_tokens, 1U, options_.max_draft_tokens);
@@ -520,6 +601,28 @@ void SpeculativeVerifier::UpdateAdaptiveDraftLength(std::size_t accepted,
              current_draft_length_ > options_.min_draft_tokens) {
     --current_draft_length_;
   }
+}
+
+SpeculativeVerifier::StepResult SpeculativeVerifier::AcceptInklingRow(
+    tokenization::TokenId token, tokenization::TokenId next, std::uint32_t pos,
+    std::span<const float> hidden, std::span<const float> logits,
+    std::size_t width) {
+  if (!draft_backend_ || hidden.empty() ||
+      !draft_backend_->AppendTargetContext(
+          {.prompt_tokens = std::span(&token, 1),
+           .prompt_hidden_states = hidden,
+           .hidden_size = hidden.size(),
+           .first_token = next},
+          pos))
+    throw std::runtime_error("Inkling row missing draft context");
+  ++stats_.total_verification_steps;
+  ++stats_.total_emitted_tokens;
+  StepResult result;
+  result.emitted_tokens.push_back(next);
+  result.next_token = next;
+  result.next_token_logits.assign(logits.begin(), logits.end());
+  result.physical_width = width;
+  return result;
 }
 
 tokenization::TokenId SpeculativeVerifier::AdvanceCommittedToken(
@@ -585,15 +688,27 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
 
 struct SpeculativeVerifier::PreparedStep {
   DraftProposal proposal;
+  /// Tokens the draft backend proposed; what follows them came from the
+  /// request's grammar. The backend only hears about its own.
+  std::size_t backend_tokens{0};
+  /// The same before the grammar cut them.
+  std::size_t backend_proposed{0};
   std::vector<tokenization::TokenId> inputs;
   std::vector<double> token_probabilities;
   std::optional<sampling::SamplerState> working_sampler;
+  /// A greedy step's own copy of the reasoning state, when it has one. The
+  /// caller accepts the step's tokens afterwards, so the state advances here
+  /// and never on the caller's sampler, across all chunks of the step. Greedy
+  /// sampling draws no random numbers, so the copy keeps the caller's RNG.
+  std::optional<sampling::SamplerState> greedy_sampler;
   std::optional<StepResult> immediate;
   std::uint32_t position{0};
   tokenization::TokenId eos_id{0};
   bool logprobs{false};
   std::uint32_t logprobs_top_n{0};
   bool sampled{false};
+  /// The drafter cannot propose now or later: it need not see this step.
+  bool skip_draft_upkeep{false};
   bool random_sampling{false};
   bool capture_hidden{false};
   bool capture_logits{false};
@@ -618,8 +733,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
       (options_.strict_greedy_lookup
            ? StrictLookupCanPropose(sampler.config(),
                                     sampler.ForcedToken().has_value())
-           : (sampler.config().can_use_unmodified_argmax() &&
-              !sampler.ForcedToken().has_value()))) {
+           : IsGreedyStep(sampler))) {
     return VerifySequentialStep(
         current_sequence, cur_pos, current_token, eos_id, max_emitted_tokens,
         sampler, sampler.logprobs_top_n(), sampler.logprobs_enabled());
@@ -662,19 +776,14 @@ SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
   prepared.logprobs = request.logprobs;
   prepared.logprobs_top_n = request.logprobs_top_n;
   prepared.random_sampling = request.sampler.config().uses_random_sampling();
-  // A reasoning budget can force a token the target never predicts, so its
-  // greedy rows go through the sampler like penalties and constraints. A
-  // fired loop guard forces the same way, but only from the step it fires on:
-  // until then the request keeps the raw-argmax path.
-  const bool loop_guard_forced = request.sampler.ForcedToken().has_value();
-  const bool otherwise_sampled =
-      prepared.random_sampling ||
-      request.sampler.config().penalties_enabled() ||
-      request.sampler.config().constraint != nullptr ||
-      request.sampler.config().reasoning_budget != nullptr;
-  prepared.sampled = otherwise_sampled || loop_guard_forced;
+  prepared.sampled = !IsGreedyStep(request.sampler);
+  prepared.skip_draft_upkeep = SampledThroughout(request.sampler.config()) &&
+                               !(draft_backend_ != nullptr &&
+                                 draft_backend_->SupportsSampledProposals());
   if (prepared.sampled)
     prepared.working_sampler.emplace(request.sampler);
+  else if (request.sampler.FollowsReasoning())
+    prepared.greedy_sampler.emplace(request.sampler);
   if (options_.strict_greedy_lookup) {
     // Only VerifySequentialStep may propose in this mode. Even a batched
     // caller must run the ordinary target forward and sampler immediately.
@@ -699,8 +808,10 @@ SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
       request.position >= options_.draft_max_context) {
     prepared.max_draft_tokens = 0;
   }
-  if (draft_backend_ != nullptr)
+  if (draft_backend_ != nullptr) {
     draft_backend_->SetAdaptiveDraftLimit(current_draft_length_);
+    draft_backend_->SetAloneInPass(!defer_target_only && !defer_proposal);
+  }
   if (UpkeepTraceEnabled() && prepared.sampled) {
     static std::atomic<bool> reported{false};
     if (!reported.exchange(true)) {
@@ -716,10 +827,8 @@ SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
   // drafting is greedy-only, and SUPERROC_MTP_PMIN is never consulted on those
   // requests. Say so once instead of silently losing the speedup; /health
   // carries the same fact for a running server.
-  if (otherwise_sampled && prepared.max_draft_tokens == 0 &&
-      draft_backend_ != nullptr &&
-      !draft_backend_->SupportsSampledProposals() &&
-      request.max_emitted_tokens > 1) {
+  if (prepared.skip_draft_upkeep && prepared.max_draft_tokens == 0 &&
+      draft_backend_ != nullptr && request.max_emitted_tokens > 1) {
     static std::atomic<bool> reported{false};
     if (!reported.exchange(true)) {
       const std::string_view draft_name = draft_backend_->Name();
@@ -732,7 +841,11 @@ SpeculativeVerifier::PreparedStep SpeculativeVerifier::PrepareStep(
     }
   }
   if (prepared.max_draft_tokens == 0) {
-    PrepareTargetOnlyStep(prepared, request, defer_target_only);
+    prepared.proposal.start_pos = request.position;
+    if (AppendGrammar(prepared, request))
+      PrepareVerificationRows(prepared, request);
+    else
+      PrepareTargetOnlyStep(prepared, request, defer_target_only);
     return prepared;
   }
   if (defer_proposal)
@@ -766,11 +879,9 @@ void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
   // (pinned by TestConcurrentTargetOnlySteps). The drafter state for the next
   // greedy request is rebuilt the way a new request already rebuilds it
   // (Prime Reset + PrimeTargetContext, or a cold AppendTargetContext re-prime).
-  const bool supports_sampled =
-      draft_backend_ != nullptr && draft_backend_->SupportsSampledProposals();
   const bool skip_draft_upkeep =
       options_.strict_greedy_lookup ||
-      (prepared.sampled && prepared.max_draft_tokens == 0 && !supports_sampled);
+      (prepared.skip_draft_upkeep && prepared.max_draft_tokens == 0);
   if (UpkeepTraceEnabled() && skip_draft_upkeep) {
     std::fprintf(stderr,
                  "speculative upkeep skip prepare sampled=1 max_draft=0\n");
@@ -803,18 +914,17 @@ void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
   if (g_cost.on) {
     ++g_cost.ar_steps;
   }
-  std::vector<float> logits;
-  if (options_.retain_frontier_logits) {
-    const auto row = target_executor_->CopyLastLogits();
-    logits.assign(row.begin(), row.end());
-  }
+  KeptRow kept;
+  if (options_.retain_frontier_logits)
+    kept = KeepLastRow(*target_executor_);
   request.sampler.SetRngState(working_sampler.rng_state());
   ++stats_.total_verification_steps;
   ++stats_.total_emitted_tokens;
   prepared.immediate = StepResult{
       .emitted_tokens = {next},
       .next_token = next,
-      .next_token_logits = std::move(logits),
+      .next_token_logits = std::move(kept.logits),
+      .next_token_head_input = std::move(kept.head_input),
       .hit_eos = IsStopToken(next, request.eos_id),
   };
   if (prepared.logprobs) {
@@ -832,6 +942,36 @@ void SpeculativeVerifier::PrepareTargetOnlyStep(PreparedStep& prepared,
   }
 }
 
+bool SpeculativeVerifier::AppendGrammar(PreparedStep& prepared,
+                                        const StepRequest& request) const {
+  auto& tokens = prepared.proposal.tokens;
+  const std::size_t rows = target_executor_->MaxVerificationRows();
+  if (!request.sampler.config().constraint || !use_batched_verification_ ||
+      request.max_emitted_tokens < 2 || rows < 2)
+    return !tokens.empty();
+  const std::size_t room =
+      std::min<std::size_t>(rows, request.max_emitted_tokens) - 1;
+  const auto expected = request.sampler.GrammarDraft(
+      tokens, room > tokens.size() ? room - tokens.size() : 0);
+  if (expected.legal < tokens.size()) {
+    if (prepared.random_sampling) {
+      // Certain to be rejected, and only this rejection gives the residual
+      // draw its distribution. Nothing after it can be accepted.
+      tokens.resize(expected.legal + 1);
+      prepared.backend_tokens = tokens.size();
+      return true;
+    }
+    tokens.resize(expected.legal);
+    prepared.backend_tokens = tokens.size();
+  }
+  for (const auto token : expected.tokens) {
+    if (tokens.size() >= room)
+      break;
+    tokens.push_back(token);
+  }
+  return !tokens.empty();
+}
+
 void SpeculativeVerifier::PrepareProposalVerification(
     PreparedStep& prepared, const StepRequest& request,
     bool defer_target_only) {
@@ -839,7 +979,11 @@ void SpeculativeVerifier::PrepareProposalVerification(
       draft_backend_ != nullptr ? draft_backend_->LastProposerChild() : 0U;
   const auto& proposal = prepared.proposal;
   if (proposal.tokens.empty()) {
-    PrepareTargetOnlyStep(prepared, request, defer_target_only);
+    prepared.proposal.start_pos = request.position;
+    if (AppendGrammar(prepared, request))
+      PrepareVerificationRows(prepared, request);
+    else
+      PrepareTargetOnlyStep(prepared, request, defer_target_only);
     return;
   }
   const std::size_t num_draft = proposal.tokens.size();
@@ -904,12 +1048,23 @@ void SpeculativeVerifier::PrepareProposalVerification(
     for (std::size_t row = 0; row < num_draft; ++row)
       token_probabilities[row] = draft_token_probability(row);
   }
+  prepared.backend_proposed = prepared.backend_tokens = num_draft;
+  (void)AppendGrammar(prepared, request);
+  PrepareVerificationRows(prepared, request);
+}
 
-  prepared.inputs.reserve(num_draft + 1);
+void SpeculativeVerifier::PrepareVerificationRows(PreparedStep& prepared,
+                                                  const StepRequest& request) {
+  const auto& proposal = prepared.proposal;
+  prepared.inputs.reserve(proposal.tokens.size() + 1);
   prepared.inputs.push_back(request.current_token);
   prepared.inputs.insert(prepared.inputs.end(), proposal.tokens.begin(),
                          proposal.tokens.end());
-  prepared.capture_hidden = draft_backend_->RequiresTargetHiddenStates();
+  // A drafter that will never propose for this request does not follow it.
+  prepared.capture_hidden =
+      draft_backend_ != nullptr &&
+      draft_backend_->RequiresTargetHiddenStates() &&
+      !(prepared.skip_draft_upkeep && prepared.max_draft_tokens == 0);
   // An armed request needs every examined target row on the host for its
   // logprobs report; device-resident rows arrive through
   // CopyVerificationLogits instead (see the row helper below).
@@ -937,17 +1092,12 @@ SpeculativeVerifier::ProcessVerificationChunk(
   const std::size_t chunk_end = chunk_begin + chunk_rows;
   auto& working_sampler =
       prepared.sampled ? *prepared.working_sampler : sampler;
-  // A greedy word ban is stateful: an accepted draft that ends reasoning must
-  // disarm the ban before the following rows are examined, exactly as
-  // undrafted decoding does when the runner accepts each published token. The
-  // caller accepts this step's emitted tokens afterwards, so the state
-  // advances on a private copy and never on the caller's sampler. Greedy
-  // sampling draws no random numbers, so the copy keeps the caller's RNG.
-  std::optional<sampling::SamplerState> greedy_ban_sampler;
-  if (!prepared.sampled && sampler.config().reasoning_word_ban != nullptr)
-    greedy_ban_sampler.emplace(sampler);
-  auto& row_sampler =
-      greedy_ban_sampler.has_value() ? *greedy_ban_sampler : working_sampler;
+  // The state a row's token is chosen with. An accepted draft can end the
+  // reasoning, spend its budget or complete a loop, exactly as in undrafted
+  // decoding, where the runner accepts each published token.
+  auto& row_sampler = prepared.greedy_sampler.has_value()
+                          ? *prepared.greedy_sampler
+                          : working_sampler;
   const bool armed = prepared.logprobs;
   // One examined target row, whatever the forward downloaded or the device
   // still stages. Consumed synchronously: the device span aliases executor
@@ -960,10 +1110,22 @@ SpeculativeVerifier::ProcessVerificationChunk(
           .subspan(local_row * verification.vocab_size,
                    verification.vocab_size);
     }
-    if (device_resident_sampling) {
-      return target_executor_->CopyVerificationLogits(local_row);
-    }
-    return std::span<const float>{};
+    return target_executor_->CopyVerificationLogits(local_row);
+  };
+  // The token of one row of a greedy step: the raw argmax, unless the
+  // reasoning state forces another or bans it. Downloads the row only for a
+  // banned one, to select the masked argmax.
+  const auto greedy_row = [&](std::size_t local_row) {
+    if (const auto forced = row_sampler.ForcedToken())
+      return *forced;
+    const auto prediction = verification.predictions[local_row];
+    if (!row_sampler.IsBanned(prediction))
+      return prediction;
+    const auto host_row = target_row_span(local_row);
+    if (host_row.empty())
+      throw std::runtime_error(
+          "target executor did not retain a banned verification row");
+    return row_sampler.Sample(host_row);
   };
   // Reports one emitted token from its target row, before the corresponding
   // Accept, so the report matches the distribution the decision drew from.
@@ -1047,10 +1209,9 @@ SpeculativeVerifier::ProcessVerificationChunk(
   if (prepared.target_only) {
     target_executor_->FinishVerification();
     const auto prediction = verification.predictions.front();
-    const bool supports_sampled =
-        draft_backend_ != nullptr && draft_backend_->SupportsSampledProposals();
-    if (UpkeepTraceEnabled() && prepared.sampled &&
-        prepared.max_draft_tokens == 0 && !supports_sampled) {
+    const bool skip_draft_upkeep =
+        prepared.skip_draft_upkeep && prepared.max_draft_tokens == 0;
+    if (UpkeepTraceEnabled() && skip_draft_upkeep) {
       std::fprintf(stderr,
                    "speculative upkeep skip process sampled=1 max_draft=0\n");
     }
@@ -1065,9 +1226,7 @@ SpeculativeVerifier::ProcessVerificationChunk(
         use_device_hidden && target_rows == verification_inputs.size();
     const std::span<const tokenization::TokenId> verification_input_span(
         verification_inputs.data(), verification_inputs.size());
-    if (capture_target_hidden &&
-        !(prepared.sampled && prepared.max_draft_tokens == 0 &&
-          !supports_sampled) &&
+    if (capture_target_hidden && !skip_draft_upkeep &&
         !draft_backend_->AppendTargetContext(
             {.prompt_tokens =
                  use_device_append
@@ -1092,23 +1251,28 @@ SpeculativeVerifier::ProcessVerificationChunk(
     // applies to its raw argmax.
     if (prepared.sampled || working_sampler.IsBanned(prediction))
       next = select_row(0);
-    std::vector<float> logits;
+    KeptRow kept;
     if (options_.retain_frontier_logits) {
-      const auto row = prepared.capture_logits
-                           ? std::span<const float>(verification.logits)
-                                 .first(verification.vocab_size)
-                           : target_executor_->CopyVerificationLogits(0);
-      logits.assign(row.begin(), row.end());
+      if (prepared.capture_logits) {
+        kept.logits.assign(
+            verification.logits.begin(),
+            verification.logits.begin() +
+                static_cast<std::ptrdiff_t>(verification.vocab_size));
+      } else {
+        kept = KeepVerificationRow(*target_executor_, 0);
+      }
     }
     if (armed)
       capture_emitted(0, next);
     sampler.SetRngState(working_sampler.rng_state());
     ++stats_.total_verification_steps;
     ++stats_.total_emitted_tokens;
-    auto target_only_result = StepResult{.emitted_tokens = {next},
-                                         .next_token = next,
-                                         .next_token_logits = std::move(logits),
-                                         .hit_eos = IsStopToken(next, eos_id)};
+    auto target_only_result =
+        StepResult{.emitted_tokens = {next},
+                   .next_token = next,
+                   .next_token_logits = std::move(kept.logits),
+                   .next_token_head_input = std::move(kept.head_input),
+                   .hit_eos = IsStopToken(next, eos_id)};
     if (armed) {
       target_only_result.emitted_target_logprobs =
           std::move(prepared.row_logprobs);
@@ -1123,34 +1287,23 @@ SpeculativeVerifier::ProcessVerificationChunk(
   for (; accepted_count < std::min(num_draft, chunk_end); ++accepted_count) {
     const auto local_row = accepted_count - chunk_begin;
     if (!prepared.sampled) {
-      correction_token = verification.predictions[local_row];
-      // A drafted token equal to a banned target argmax is rejected: the
-      // correction is the masked argmax of this row. Downloads one row, and
-      // only for a banned step.
-      if (row_sampler.IsBanned(correction_token)) {
-        const auto host_row =
-            target_executor_->CopyVerificationLogits(local_row);
-        if (host_row.empty())
-          throw std::runtime_error(
-              "target executor did not retain a banned verification row");
-        correction_token = row_sampler.Sample(host_row);
-      }
+      correction_token = greedy_row(local_row);
       if (correction_token != proposal.tokens[accepted_count] ||
           IsStopToken(correction_token, eos_id)) {
         break;
       }
       if (armed)
         capture_emitted(local_row, proposal.tokens[accepted_count]);
-      // Only the private copy advances: without a word ban the caller's
-      // sampler stays untouched, exactly as before.
-      if (greedy_ban_sampler.has_value())
-        greedy_ban_sampler->Accept(proposal.tokens[accepted_count]);
+      if (prepared.greedy_sampler.has_value())
+        prepared.greedy_sampler->Accept(proposal.tokens[accepted_count]);
       continue;
     }
-    if (!random_sampling) {
+    if (!random_sampling || accepted_count >= prepared.backend_tokens) {
       // Penalties change the target argmax after each committed token. Draft
       // proposals remain useful: verify against that same evolving AR history,
       // without drawing random numbers or constructing a proposal distribution.
+      // A token the grammar proposed is no draw at all: the request draws from
+      // this row as it would without a draft and keeps the token if both agree.
       const auto target_token = select_row(local_row);
       if (target_token != proposal.tokens[accepted_count] ||
           IsStopToken(target_token, eos_id)) {
@@ -1222,10 +1375,16 @@ SpeculativeVerifier::ProcessVerificationChunk(
   const bool complete = accepted_count < chunk_end;
   const std::size_t committed_input_count =
       complete ? accepted_count + 1 : chunk_end;
+  // Rows of tokens the drafter did not propose reach it afterwards, as
+  // committed context (below).
+  const std::size_t feedback_rows =
+      prepared.backend_proposed == 0
+          ? 0
+          : std::min(committed_input_count, prepared.backend_tokens + 1);
   if (capture_target_hidden) {
     // Only committed input rows reach the draft, in their original order.
     // Pending features remain private until this proposal receives feedback.
-    for (std::size_t row = chunk_begin; row < committed_input_count; ++row) {
+    for (std::size_t row = chunk_begin; row < feedback_rows; ++row) {
       if (use_device_hidden) {
         draft_backend_->UpdateTargetHiddenDevice(
             verification.hidden_device +
@@ -1246,32 +1405,23 @@ SpeculativeVerifier::ProcessVerificationChunk(
   const auto correction_row_index = accepted_count - chunk_begin;
   if (accepted_count == num_draft) {
     if (!prepared.sampled) {
-      correction_token = verification.predictions[correction_row_index];
-      // The bonus row keeps the draft rows' rule above and the sequential
-      // path's: a banned raw argmax is never emitted; the masked selection
-      // of this one row replaces it. The stateful greedy ban above has
-      // already advanced across the accepted drafts.
-      if (row_sampler.IsBanned(correction_token)) {
-        const auto host_row = target_row_span(correction_row_index);
-        if (host_row.empty())
-          throw std::runtime_error(
-              "target executor did not retain a banned verification row");
-        correction_token = row_sampler.Sample(host_row);
-      }
+      correction_token = greedy_row(correction_row_index);
     } else {
       correction_token = select_row(correction_row_index);
     }
   }
 
-  std::vector<float> frontier;
+  KeptRow frontier;
   if (options_.retain_frontier_logits) {
-    const auto row =
-        prepared.capture_logits
-            ? std::span<const float>(verification.logits)
-                  .subspan(correction_row_index * verification.vocab_size,
-                           verification.vocab_size)
-            : target_executor_->CopyVerificationLogits(correction_row_index);
-    frontier.assign(row.begin(), row.end());
+    if (prepared.capture_logits) {
+      const auto row =
+          std::span<const float>(verification.logits)
+              .subspan(correction_row_index * verification.vocab_size,
+                       verification.vocab_size);
+      frontier.logits.assign(row.begin(), row.end());
+    } else {
+      frontier = KeepVerificationRow(*target_executor_, correction_row_index);
+    }
   }
   if (chunk_end > committed_input_count) {
     CostTimer cost_book(g_cost.book_ms);
@@ -1282,9 +1432,14 @@ SpeculativeVerifier::ProcessVerificationChunk(
         cur_pos);
   }
 
+  const auto backend_accepted =
+      std::min(accepted_count, prepared.backend_tokens);
   StepResult result;
   result.draft_count = num_draft;
   result.accepted_count = accepted_count;
+  result.copied = prepared.proposer_child == kLookupProposer;
+  result.grammar_count = num_draft - prepared.backend_tokens;
+  result.grammar_accepted_count = accepted_count - backend_accepted;
   result.emitted_tokens.insert(
       result.emitted_tokens.end(), proposal.tokens.begin(),
       proposal.tokens.begin() + static_cast<std::ptrdiff_t>(accepted_count));
@@ -1298,7 +1453,8 @@ SpeculativeVerifier::ProcessVerificationChunk(
     result.emitted_target_logprobs = std::move(prepared.row_logprobs);
   }
   result.next_token = correction_token;
-  result.next_token_logits = std::move(frontier);
+  result.next_token_logits = std::move(frontier.logits);
+  result.next_token_head_input = std::move(frontier.head_input);
   result.hit_eos = std::any_of(
       result.emitted_tokens.begin(), result.emitted_tokens.end(),
       [&](tokenization::TokenId token) { return IsStopToken(token, eos_id); });
@@ -1307,15 +1463,42 @@ SpeculativeVerifier::ProcessVerificationChunk(
   stats_.total_accepted_tokens += accepted_count;
   ++stats_.total_verification_steps;
   stats_.total_emitted_tokens += result.emitted_tokens.size();
-  if (!draft_backend_->ProposalBypassesAdaptiveLength())
-    UpdateAdaptiveDraftLength(accepted_count, num_draft);
+  if (prepared.backend_proposed != 0 &&
+      !draft_backend_->ProposalBypassesAdaptiveLength())
+    UpdateAdaptiveDraftLength(backend_accepted, prepared.backend_proposed);
   if (prepared.sampled)
     sampler.SetRngState(working_sampler.rng_state());
   {
     CostTimer cost_book(g_cost.book_ms);
-    draft_backend_->AcceptFeedback(std::span<const tokenization::TokenId>(
-                                       proposal.tokens.data(), accepted_count),
-                                   correction_token);
+    if (prepared.backend_proposed != 0)
+      draft_backend_->AcceptFeedback(
+          std::span<const tokenization::TokenId>(proposal.tokens)
+              .first(backend_accepted),
+          accepted_count > backend_accepted ? proposal.tokens[backend_accepted]
+                                            : correction_token);
+    if (capture_target_hidden && committed_input_count > feedback_rows) {
+      const auto rows = committed_input_count - feedback_rows;
+      const auto width = verification.hidden_width;
+      if (!draft_backend_->AppendTargetContext(
+              {.prompt_tokens =
+                   std::span<const tokenization::TokenId>(verification_inputs)
+                       .subspan(feedback_rows, rows),
+               .prompt_hidden_states =
+                   use_device_hidden
+                       ? std::span<const float>{}
+                       : std::span<const float>(verification.hidden_states)
+                             .subspan(feedback_rows * width, rows * width),
+               .hidden_size = width,
+               .first_token = correction_token,
+               .hidden_device = use_device_hidden ? verification.hidden_device +
+                                                        (feedback_rows * width)
+                                                  : nullptr,
+               .verified_rows = true,
+               .same_pass = feedback_rows != 0},
+              cur_pos + static_cast<std::uint32_t>(feedback_rows)))
+        throw std::runtime_error(
+            "draft failed to append the tokens a grammar fixed");
+    }
   }
   if (g_cost.on) {
     ++g_cost.spec_steps;
@@ -1342,6 +1525,7 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
         request.sequence, request.position, request.current_token,
         request.eos_id, request.max_emitted_tokens, request.sampler)};
   }
+  std::optional<CostTimer> cost_step(std::in_place, g_cost.batch_ms);
   std::vector<StepResult> result(requests.size());
   for (std::size_t index = 0; index < requests.size(); ++index) {
     requests[index].sampler.config().Validate();
@@ -1371,9 +1555,7 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
           request.eos_id, request.max_emitted_tokens, request.sampler);
       continue;
     }
-    if (!verifier.use_batched_verification_ &&
-        request.sampler.config().can_use_unmodified_argmax() &&
-        !request.sampler.ForcedToken().has_value()) {
+    if (!verifier.use_batched_verification_ && IsGreedyStep(request.sampler)) {
       request.sampler.config().Validate();
       result[index] = verifier.VerifySequentialStep(
           request.sequence, request.position, request.current_token,
@@ -1395,8 +1577,10 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
     }
   }
   if (!draft_requests.empty()) {
-    auto proposals =
-        draft_requests.front().backend->ProposeBatch(draft_requests);
+    auto proposals = [&draft_requests] {
+      CostTimer cost_draft(g_cost.batch_draft_ms);
+      return draft_requests.front().backend->ProposeBatch(draft_requests);
+    }();
     if (proposals.size() != draft_requests.size())
       throw std::runtime_error("draft returned an incomplete proposal batch");
     for (std::size_t index = 0; index < proposals.size(); ++index) {
@@ -1404,6 +1588,8 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
       auto& step = prepared[prepared_index];
       const auto& request = requests[prepared_indices[prepared_index]];
       step.proposal = std::move(proposals[index]);
+      if (g_cost.on)
+        g_cost.proposed += step.proposal.tokens.size();
       request.verifier.PrepareProposalVerification(step, request, true);
     }
   }
@@ -1417,7 +1603,9 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
     }
     indices.push_back(prepared_index);
     const auto& stats = requests[index].verifier.stats_;
+    // The rows after a drafter's own have to arrive in one piece.
     if (stats.total_draft_tokens > 0 && stats.AcceptanceRate() < 0.5F &&
+        step.proposal.tokens.size() == step.backend_tokens &&
         !requests[index]
              .verifier.target_executor_->PrefersWholeBlockVerification())
       step.chunk_limit = 2;
@@ -1442,7 +1630,15 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
            step.position + static_cast<std::uint32_t>(step.verified_rows),
            step.capture_hidden, step.capture_logits});
     }
-    auto verification = items.front().executor->ForwardVerificationBatch(items);
+    auto verification = [&items] {
+      CostTimer cost_verify(g_cost.batch_verify_ms);
+      return items.front().executor->ForwardVerificationBatch(items);
+    }();
+    if (g_cost.on) {
+      ++g_cost.batch_passes;
+      for (const auto& item : items)
+        g_cost.batch_rows += item.tokens.size();
+    }
     if (verification.chunks.size() != items.size())
       throw std::runtime_error(
           "target returned an incomplete verification batch");
@@ -1463,6 +1659,14 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
       }
     }
     indices.resize(remaining);
+  }
+  cost_step.reset();
+  if (g_cost.on) {
+    ++g_cost.batch_cycles;
+    g_cost.batch_sessions += requests.size();
+    for (const auto& step : result)
+      g_cost.batch_emitted += step.emitted_tokens.size();
+    BatchCostRow();
   }
   return result;
 }
@@ -1527,11 +1731,9 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
     if (g_cost.on) {
       ++g_cost.ar_steps;
     }
-    std::vector<float> next_logits;
-    if (options_.retain_frontier_logits) {
-      const auto logits = target_executor_->CopyLastLogits();
-      next_logits.assign(logits.begin(), logits.end());
-    }
+    KeptRow kept;
+    if (options_.retain_frontier_logits)
+      kept = KeepLastRow(*target_executor_);
     ++stats_.total_verification_steps;
     ++stats_.total_emitted_tokens;
     const bool hit_eos = IsStopToken(next, eos_id);
@@ -1540,7 +1742,8 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
                    .accepted_count = 0,
                    .draft_count = 0,
                    .next_token = next,
-                   .next_token_logits = std::move(next_logits),
+                   .next_token_logits = std::move(kept.logits),
+                   .next_token_head_input = std::move(kept.head_input),
                    .hit_eos = hit_eos};
     if (armed) {
       capture_row(next);
@@ -1573,11 +1776,9 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
         return target_executor_->SampleLastLogits(sampler);
       return token;
     }();
-    std::vector<float> next_logits;
-    if (options_.retain_frontier_logits) {
-      const auto logits = target_executor_->CopyLastLogits();
-      next_logits.assign(logits.begin(), logits.end());
-    }
+    KeptRow kept;
+    if (options_.retain_frontier_logits)
+      kept = KeepLastRow(*target_executor_);
     ++stats_.total_verification_steps;
     ++stats_.total_emitted_tokens;
     const bool hit_eos = IsStopToken(next, eos_id);
@@ -1586,7 +1787,8 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
                    .accepted_count = 0,
                    .draft_count = 0,
                    .next_token = next,
-                   .next_token_logits = std::move(next_logits),
+                   .next_token_logits = std::move(kept.logits),
+                   .next_token_head_input = std::move(kept.head_input),
                    .hit_eos = hit_eos};
     if (armed) {
       capture_row(next);
@@ -1601,7 +1803,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
       draft_backend_->RequiresTargetHiddenStates();
   std::size_t accepted_count = 0;
   tokenization::TokenId correction_token = 0;
-  std::vector<float> correction_logits;
+  KeptRow correction_row;
 
   // Reference route: sequential transactional verification.
   std::vector<float> tentative_target_hidden;
@@ -1632,9 +1834,15 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
   std::vector<tokenization::TokenId> target_predictions;
   target_predictions.reserve(num_draft);
 
-  // A banned prediction stops the forward loop like a mismatch: it is never
-  // pushed or reported, and the correction below reports this row instead.
-  bool banned_break = false;
+  // The state a row's token is chosen with, as in ProcessVerificationChunk.
+  std::optional<sampling::SamplerState> greedy_sampler;
+  if (sampler.FollowsReasoning())
+    greedy_sampler.emplace(sampler);
+  auto& row_sampler = greedy_sampler.has_value() ? *greedy_sampler : sampler;
+  // A forced token or a banned prediction stops the forward loop like a
+  // mismatch: the prediction is never pushed or reported, and the correction
+  // below reports this row instead.
+  bool diverted = false;
   tokenization::TokenId input_token = current_token;
   std::uint32_t eval_pos = cur_pos;
   {
@@ -1643,8 +1851,9 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
       const auto target_prediction =
           target_executor_->ForwardToken(input_token, eval_pos);
       append_target_hidden(tentative_target_hidden);
-      if (sampler.IsBanned(target_prediction)) {
-        banned_break = true;
+      if (row_sampler.ForcedToken().has_value() ||
+          row_sampler.IsBanned(target_prediction)) {
+        diverted = true;
         break;
       }
       // The row just produced this prediction; capture before the next
@@ -1656,6 +1865,8 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
           IsStopToken(target_prediction, eos_id)) {
         break;
       }
+      if (greedy_sampler.has_value())
+        greedy_sampler->Accept(proposal.tokens[index]);
       input_token = proposal.tokens[index];
       ++eval_pos;
     }
@@ -1664,21 +1875,22 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
   while (accepted_count < target_predictions.size() &&
          !IsStopToken(proposal.tokens[accepted_count], eos_id) &&
          target_predictions[accepted_count] ==
-             proposal.tokens[accepted_count] &&
-         !sampler.IsBanned(target_predictions[accepted_count])) {
+             proposal.tokens[accepted_count]) {
     ++accepted_count;
   }
 
   // A banned device argmax is corrected with the masked argmax of its row.
   // Only a banned step downloads the row; every other step keeps the device
   // token. The row is still staged by the forward that produced it.
-  const auto unbanned_correction = [&](tokenization::TokenId correction_token) {
-    if (sampler.IsBanned(correction_token)) {
+  const auto greedy_correction = [&](tokenization::TokenId correction_token) {
+    if (const auto forced = row_sampler.ForcedToken())
+      return *forced;
+    if (row_sampler.IsBanned(correction_token)) {
       const auto host_row = target_executor_->CopyLastLogits();
       if (host_row.empty())
         throw std::runtime_error(
             "target executor did not retain a banned correction row");
-      return sampler.Sample(host_row);
+      return row_sampler.Sample(host_row);
     }
     return correction_token;
   };
@@ -1686,11 +1898,9 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
   if (accepted_count == num_draft) {
     CostTimer cost_verify_tail(g_cost.verify_ms);
     correction_token = target_executor_->ForwardToken(input_token, eval_pos);
-    correction_token = unbanned_correction(correction_token);
-    if (options_.retain_frontier_logits) {
-      const auto logits = target_executor_->CopyLastLogits();
-      correction_logits.assign(logits.begin(), logits.end());
-    }
+    correction_token = greedy_correction(correction_token);
+    if (options_.retain_frontier_logits)
+      correction_row = KeepLastRow(*target_executor_);
     if (armed)
       capture_row(correction_token);
     append_target_hidden(tentative_target_hidden);
@@ -1708,16 +1918,14 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
     }
     correction_token =
         target_executor_->ForwardToken(replay_input, replay_pos, true);
-    correction_token = unbanned_correction(correction_token);
-    if (options_.retain_frontier_logits) {
-      const auto logits = target_executor_->CopyLastLogits();
-      correction_logits.assign(logits.begin(), logits.end());
-    }
+    correction_token = greedy_correction(correction_token);
+    if (options_.retain_frontier_logits)
+      correction_row = KeepLastRow(*target_executor_);
     // No capture here: the breaking loop iteration already reported this
     // row's prediction, and the deterministic replay reproduces it exactly.
-    // Only the all-accepted tail above advances to a new row. A banned break
-    // reported nothing, so the masked correction reports this row instead.
-    if (armed && banned_break)
+    // Only the all-accepted tail above advances to a new row. A diverted row
+    // reported nothing, so its correction reports it instead.
+    if (armed && diverted)
       capture_row(correction_token);
     append_target_hidden(committed_target_hidden);
   }
@@ -1738,6 +1946,7 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
   StepResult result;
   result.draft_count = num_draft;
   result.accepted_count = accepted_count;
+  result.copied = proposer_child == kLookupProposer;
 
   // Build emitted tokens: accepted draft tokens + correction token
   for (std::size_t i = 0; i < accepted_count; ++i) {
@@ -1751,7 +1960,8 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifySequentialStep(
     result.emitted_target_logprobs = std::move(row_logprobs);
   }
   result.next_token = correction_token;
-  result.next_token_logits = std::move(correction_logits);
+  result.next_token_logits = std::move(correction_row.logits);
+  result.next_token_head_input = std::move(correction_row.head_input);
 
   // Check EOS in emitted tokens
   for (const auto tok : result.emitted_tokens) {
@@ -2158,9 +2368,17 @@ std::optional<std::size_t> SpeculativeVerifier::SnapshotPayloadBytesAt(
   if (draft_backend_ == nullptr) {
     return std::nullopt;
   }
-  const auto draft = draft_backend_->SnapshotPayloadBytesAt(boundary);
+  auto draft = draft_backend_->SnapshotPayloadBytesAt(boundary);
   if (!draft.has_value()) {
     return std::nullopt;
+  }
+  if (!prefill_draft_upkeep_allowed_) {
+    // The drafter gets no rows of this prompt. A state saved with it is of use
+    // only when it can take the next prompt up in the middle.
+    if (draft_backend_->RequiresTargetHiddenStates() &&
+        !draft_backend_->CanStartInsidePrompt())
+      return std::nullopt;
+    draft = draft_backend_->SnapshotPayloadBytes();
   }
   return *draft +
          (fresh_prompt ? 0U : rolling_acceptance_.size()) * sizeof(float) +
@@ -2214,45 +2432,124 @@ tokenization::TokenId SpeculativeVerifier::PromptThrough(
     target_logits_hook_(next);
   }
   const tokenization::TokenId boundary_frontier = save_target();
-  std::span<const float> hidden;
-  std::size_t width = 0;
-  if (chunk_capture) {
-    hidden = target_executor_->GetPromptHiddenStates();
-    if (hidden.empty() || hidden.size() % tokens.size() != 0) {
-      throw std::runtime_error(
-          "target executor did not capture complete prompt hidden states");
-    }
-    width = hidden.size() / tokens.size();
-  }
-  const auto feed = [&](std::span<const tokenization::TokenId> part,
-                        std::uint32_t at, std::uint32_t skip,
-                        tokenization::TokenId first) {
-    const bool skipped = skip == part.size();
-    const DraftTargetContext context{
-        .prompt_tokens = part,
-        .prompt_hidden_states =
-            skipped
-                ? std::span<const float>{}
-                : hidden.subspan((at - position) * width, part.size() * width),
-        .hidden_size = skipped ? 0 : width,
-        .first_token = first,
-        .skip_tokens = skip,
-    };
-    const bool fed = at == 0 ? draft_backend_->PrimeTargetContext(context)
-                             : draft_backend_->AppendTargetContext(context, at);
-    if (!fed) {
-      throw std::runtime_error("draft failed to take target prompt features");
-    }
-  };
+  const PromptFeatures features =
+      chunk_capture ? CapturedPromptFeatures(tokens.size()) : PromptFeatures{};
   if (capture) {
-    feed(head, position, head_skip, boundary_frontier);
+    FeedPromptPart(features, position, head, position, head_skip,
+                   boundary_frontier);
   }
-  if (snapshot != nullptr)
-    *snapshot = Snapshot();
+  if (snapshot != nullptr) {
+    // The first token is out, and the reply does not need the copy: without
+    // memory for it the pass goes on.
+    try {
+      *snapshot = Snapshot();
+    } catch (const std::exception&) {
+      snapshot->reset();
+    }
+  }
   if (capture) {
-    feed(tail, boundary, tail_skip, next);
+    FeedPromptPart(features, position, tail, boundary, tail_skip, next);
   }
   return next;
+}
+
+tokenization::TokenId SpeculativeVerifier::PromptStandingAt(
+    std::span<const tokenization::TokenId> tokens, std::uint32_t position,
+    bool compute_logits, std::uint32_t total_prompt_tokens,
+    std::span<const std::uint32_t> rows,
+    const std::function<tokenization::TokenId(std::uint32_t)>& frontier,
+    const std::function<void(std::uint32_t)>& stand) {
+  std::uint32_t last = position;
+  for (const std::uint32_t row : rows) {
+    if (row <= last || row - position >= tokens.size())
+      throw std::invalid_argument("prompt row is outside the pass");
+    last = row;
+  }
+  if (position == 0) {
+    Reset();
+    target_executor_->Reset();
+  }
+  const bool capture = prefill_draft_upkeep_allowed_ &&
+                       draft_backend_ != nullptr &&
+                       draft_backend_->RequiresTargetHiddenStates();
+  const auto target_layer_ids = capture ? draft_backend_->TargetHiddenLayerIds()
+                                        : std::span<const std::uint32_t>{};
+  // The parts of the pass between the rows, each with the rows the drafter
+  // needs of it. A part that ends at a saved row is read as the end of a
+  // prompt: whoever starts from that row finds the drafter's whole window.
+  struct Part {
+    std::uint32_t begin{0}, rows{0}, skip{0};
+  };
+  std::vector<Part> parts;
+  const auto end = position + static_cast<std::uint32_t>(tokens.size());
+  std::uint32_t begin = position;
+  std::uint32_t first_row = end;
+  for (std::size_t i = 0; i <= rows.size(); ++i) {
+    const std::uint32_t stop = i < rows.size() ? rows[i] : end;
+    Part part{.begin = begin, .rows = stop - begin};
+    if (capture) {
+      part.skip =
+          PromptSkipTokens(*draft_backend_, begin, part.rows,
+                           i < rows.size() ? stop : total_prompt_tokens);
+      if (part.skip < part.rows)
+        first_row = std::min(first_row, begin + part.skip);
+    }
+    parts.push_back(part);
+    begin = stop;
+  }
+  const bool chunk_capture = capture && first_row < end;
+  target_executor_->SetPromptHiddenCapture(
+      chunk_capture, target_layer_ids, chunk_capture ? first_row : position);
+  const tokenization::TokenId next =
+      target_executor_->ForwardPromptSuffix(tokens, position, compute_logits);
+  if (compute_logits && target_logits_hook_)
+    target_logits_hook_(next);
+  const PromptFeatures features =
+      chunk_capture ? CapturedPromptFeatures(tokens.size()) : PromptFeatures{};
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    const bool stands = i < rows.size();
+    const tokenization::TokenId first = stands ? frontier(rows[i]) : next;
+    if (capture)
+      FeedPromptPart(features, position,
+                     tokens.subspan(parts[i].begin - position, parts[i].rows),
+                     parts[i].begin, parts[i].skip, first);
+    if (stands)
+      stand(rows[i]);
+  }
+  return next;
+}
+
+SpeculativeVerifier::PromptFeatures SpeculativeVerifier::CapturedPromptFeatures(
+    std::size_t rows) {
+  const std::span<const float> hidden =
+      target_executor_->GetPromptHiddenStates();
+  if (hidden.empty() || hidden.size() % rows != 0) {
+    throw std::runtime_error(
+        "target executor did not capture complete prompt hidden states");
+  }
+  return {.hidden = hidden, .width = hidden.size() / rows};
+}
+
+void SpeculativeVerifier::FeedPromptPart(
+    const PromptFeatures& features, std::uint32_t position,
+    std::span<const tokenization::TokenId> part, std::uint32_t at,
+    std::uint32_t skip, tokenization::TokenId first) {
+  const bool skipped = skip == part.size();
+  const DraftTargetContext context{
+      .prompt_tokens = part,
+      .prompt_hidden_states =
+          skipped ? std::span<const float>{}
+                  : features.hidden.subspan((at - position) * features.width,
+                                            part.size() * features.width),
+      .hidden_size = skipped ? 0 : features.width,
+      .first_token = first,
+      .skip_tokens = skip,
+  };
+  const bool fed = at == 0 ? draft_backend_->PrimeTargetContext(context)
+                           : draft_backend_->AppendTargetContext(context, at);
+  if (!fed) {
+    throw std::runtime_error("draft failed to take target prompt features");
+  }
 }
 
 tokenization::TokenId SpeculativeVerifier::Prime(

@@ -15,6 +15,7 @@
 // LING3_TAIL_PAD (the activation-buffer tail contract) for the wo
 // Q8_1 pair this module owns.
 #include "ling3_quant.hpp"
+#include "ling3_rope_axis.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -139,10 +140,10 @@ void mla_fusion_stats_reset() { g_mla_pre_fused_launches = 0; g_mla_wo_q8_epilog
 //   (x[2i], x[2i+1]) rotated by pos*theta^(-2i/rot) -- NORM pairs consecutive
 //   elements; (x[i], x[i+half]) would be NEOX.
 // ---------------------------------------------------------------------------
-// M-RoPE sections [8, 12, 12, 0] over the 32 NORM pairs. A null table
-// returns the original (float) pos[t] * freq expression, so a text token is
-// unchanged. Channel 0 is temporal, 1 is height, 2 is width. The pointer is a
-// kernel argument so a text launch passes null and never reads the table.
+// Three positions per token (time, height, width) over the 32 NORM pairs;
+// RopePairAxis says which one turns a pair. A null table returns the original
+// (float) pos[t] * freq expression, so a text token is unchanged. The pointer
+// is a kernel argument so a text launch passes null and never reads the table.
 static const int * h_lvv_mrope = nullptr;
 
 __device__ __forceinline__ float lvv_rope_angle(const int * pos, int t, int pair,
@@ -150,10 +151,7 @@ __device__ __forceinline__ float lvv_rope_angle(const int * pos, int t, int pair
     if (mrope == nullptr) {
         return (float) pos[t] * freq;
     }
-    int axis = 0;
-    if (pair >= 8 && pair < 20) axis = 1;
-    else if (pair >= 20) axis = 2;
-    const int p = mrope[(long long) pos[t] * 3 + axis];
+    const int p = mrope[(long long) pos[t] * 3 + RopePairAxis(pair)];
     return (float) p * freq;
 }
 
@@ -1043,6 +1041,48 @@ static __global__ __launch_bounds__(256) void attn_sk_prep_kernel(
         }
     }
     q_abs_out[(size_t) h * kv + r] = a;
+}
+
+// attn_sk_prep_kernel for M rows in one launch (SUPERROC_LING3_VERIFY_MT): each
+// thread reads its wk_b column once and runs every row's dot with it, row t's
+// q at q + t * q_tok and its q_abs at q_abs_out + t * n_head * kv. Per row the
+// statement, the order of i and the values are attn_sk_prep_kernel's.
+template <int M>
+static __global__ __launch_bounds__(256) void attn_sk_prep_m_kernel(
+        const float * __restrict__ q, int64_t q_tok,
+        const float * __restrict__ wk_b,
+        const float * __restrict__ wk_bT,
+        float * __restrict__ q_abs_out,
+        int head_k, int nope, int kv, int n_head) {
+    const int h = blockIdx.y;
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= kv) return;
+    float a[M];
+#pragma unroll
+    for (int t = 0; t < M; ++t) a[t] = 0.0f;
+    if (wk_bT != nullptr) {
+        const float * wcol = wk_bT + (int64_t) h * nope * kv + r;
+        for (int i = 0; i < nope; ++i) {
+            const float wv = wcol[i * kv];
+#pragma unroll
+            for (int t = 0; t < M; ++t) {
+                a[t] += wv * q[(int64_t) t * q_tok + (int64_t) h * head_k + i];
+            }
+        }
+    } else {
+        const float * wrow = wk_b + ((int64_t) h * kv + r) * nope;
+        for (int i = 0; i < nope; ++i) {
+            const float wv = wrow[i];
+#pragma unroll
+            for (int t = 0; t < M; ++t) {
+                a[t] += wv * q[(int64_t) t * q_tok + (int64_t) h * head_k + i];
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        q_abs_out[(size_t) t * n_head * kv + (size_t) h * kv + r] = a[t];
+    }
 }
 
 static __global__ __launch_bounds__(256) void attn_sk_partial_kernel(
@@ -2049,7 +2089,27 @@ void mla_attn_splitk_m(const MlaShape & sh, const MlaScalars & sc, const MlaWeig
     // q_abs for every row: the prep kernel handles one row today, so run it
     // per row with the q view offset (same absorption loop, identical values).
     // A caller-supplied q_abs_pre already holds all m rows.
-    if (q_abs_pre == nullptr) {
+    static const bool prep_m = [] {
+        const char * e = getenv("SUPERROC_LING3_VERIFY_MT");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (q_abs_pre == nullptr && prep_m && m >= 2 && m <= 4) {
+        const dim3 gp((unsigned) ((sh.kv + 255) / 256), (unsigned) sh.n_head);
+        if (m == 2) {
+            hipLaunchKernelGGL((attn_sk_prep_m_kernel<2>), gp, 256, 0, stream, in.q.p,
+                               (int64_t) in.q.s_tok, w.wk_b, w.wk_bT, q_abs, sh.head_k,
+                               sh.nope, sh.kv, sh.n_head);
+        } else if (m == 3) {
+            hipLaunchKernelGGL((attn_sk_prep_m_kernel<3>), gp, 256, 0, stream, in.q.p,
+                               (int64_t) in.q.s_tok, w.wk_b, w.wk_bT, q_abs, sh.head_k,
+                               sh.nope, sh.kv, sh.n_head);
+        } else {
+            hipLaunchKernelGGL((attn_sk_prep_m_kernel<4>), gp, 256, 0, stream, in.q.p,
+                               (int64_t) in.q.s_tok, w.wk_b, w.wk_bT, q_abs, sh.head_k,
+                               sh.nope, sh.kv, sh.n_head);
+        }
+        LING3_HIP_CHECK(hipGetLastError());
+    } else if (q_abs_pre == nullptr) {
         for (int r = 0; r < m; ++r) {
             MlaInputs rin = in;
             rin.q = ViewC{in.q.p + (int64_t) r * in.q.s_tok, in.q.s_tok, in.q.s_seq};

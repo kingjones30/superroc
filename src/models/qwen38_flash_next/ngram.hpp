@@ -74,9 +74,6 @@ struct NgramGatherOwner {
 /// Reads n-gram embedding rows from the GGUF shard with direct I/O and a
 /// bounded cache of compressed rows. The table stays out of the page cache.
 /// Rows are dequantized to F32 and laid out [token][head][ple_head_dim].
-/// MemAvailable from /proc/meminfo in bytes (0 when unknown).
-std::uint64_t NgramMemAvailableBytes();
-
 class NgramTable {
 public:
   ~NgramTable();
@@ -114,7 +111,8 @@ public:
   [[nodiscard]] bool Resident() const noexcept { return resident_ != nullptr; }
   /// Reads the whole table into host memory with large direct reads (no
   /// page cache). Only valid while no gather is outstanding.
-  [[nodiscard]] bool MakeResident(std::string* error_msg);
+  [[nodiscard]] bool MakeResident(std::string* error_msg,
+                                  bool keep_file_cached = false);
   [[nodiscard]] std::uint64_t TableBytes() const noexcept {
     return rows_ * row_bytes_;
   }
@@ -135,7 +133,7 @@ private:
   // occurrence in the current input, so no row-cache state is retained here.
   std::vector<std::size_t> first_rows_;
   void DecodeRow(const std::uint8_t* src, float* dst) const;
-  bool LoadResident(std::string* error_msg);
+  bool LoadResident(std::string* error_msg, bool keep_file_cached);
   bool ReadCached(std::uint32_t row, float* dst);
   bool ReadOne(std::uint32_t row, float* dst, std::vector<std::uint8_t>& buf,
                NgramCounters* owner);

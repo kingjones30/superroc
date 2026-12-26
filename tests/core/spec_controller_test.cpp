@@ -70,6 +70,7 @@ using superroc::speculative::kSpecBinCenters;
 using superroc::speculative::kSpecBins;
 using superroc::speculative::kSpecDFlash2Prior;
 using superroc::speculative::kSpecMtpPrior;
+using superroc::speculative::RoundCost;
 using superroc::speculative::SeqDraftNext;
 using superroc::speculative::SpecAcceptance;
 using superroc::speculative::SpecAcceptPrior;
@@ -296,23 +297,23 @@ void CheckCost() {
     model.ObserveVerify(2, 1000, 25.f);
     model.ObserveVerify(4, 1000, 35.f);
   }
-  double ratio_sum = 0.0;
-  int ratio_n = 0;
-  for (std::size_t r : {2u, 3u, 4u}) {
-    ratio_sum +=
-        static_cast<double>(model.Verify(r, 1000)) / model.PriorVerify(r);
-    ++ratio_n;
-  }
-  const double scale = std::clamp(ratio_sum / ratio_n, 0.5, 2.0);
-  const double expected6 = scale * model.PriorVerify(6);
+  // A width without a price of its own takes the ratio of the nearest one.
+  const double expected6 = static_cast<double>(model.Verify(4, 1000)) /
+                           model.PriorVerify(4) * model.PriorVerify(6);
   const float got6 = model.Verify(6, 1000);
   if (ok && !(std::fabs(static_cast<double>(got6) - expected6) < 1e-3)) {
     ok = false;
     detail = "width6 got " + std::to_string(got6) + " expected " +
              std::to_string(expected6);
   }
+  // Another depth starts from what this one learned.
+  double ratio_sum = 0.0;
+  for (std::size_t r : {2u, 3u, 4u}) {
+    ratio_sum +=
+        static_cast<double>(model.Verify(r, 1000)) / model.PriorVerify(r);
+  }
   const float other = model.Verify(6, 20000);
-  const double other_expect = model.PriorVerify(6);
+  const double other_expect = ratio_sum / 3.0 * model.PriorVerify(6);
   if (ok && !(std::fabs(static_cast<double>(other) - other_expect) < 1e-3)) {
     ok = false;
     detail = "other ctx got " + std::to_string(other) + " expected " +
@@ -328,6 +329,214 @@ void CheckCost() {
              std::to_string(cold_expect);
   }
   Report(ok, "cost", detail);
+}
+
+// A fixed stream of rounds on a machine whose check pass of `rows` takes
+// cost(rows, round). Returns the controller after `rounds` rounds and counts
+// how often each width ran in the last quarter.
+struct Stall {
+  std::size_t rows = 0;  ///< the width whose nth round stalls; 0 = none
+  int nth = 0;
+  double factor = 1.0;
+};
+
+template<typename Cost>
+SpecController RunRounds(int rounds, const Stall& stall, Cost cost,
+                         std::array<int, 9>* late = nullptr,
+                         double* late_pace = nullptr) {
+  SpecController controller(
+      SpecConfig{7, SpecCostPrior{18.4f, 2.15f, 1.6f, 1.33f, 0.f}, 0.08, false,
+                 kSpecMtpPrior});
+  Rng rng;
+  int seen = 0;
+  double late_tokens = 0.0;
+  double late_ms = 0.0;
+  for (int round = 0; round < rounds; ++round) {
+    controller.BeginRound();
+    std::array<float, 7> p{};
+    std::size_t kept = 7;
+    for (std::size_t i = 0; i < 7; ++i) {
+      const double u = rng.Next();
+      p[i] = static_cast<float>(u < 0.55 ? 0.999 : u < 0.8 ? 0.93 : 0.45);
+      if (kept == 7 && rng.Next() > (u < 0.55 ? 0.99 : u < 0.8 ? 0.75 : 0.33))
+        kept = i;
+    }
+    double survival = 1.0;
+    std::size_t verified = 0;
+    std::size_t drafted = 0;
+    for (std::size_t link = 0; link < 7; ++link) {
+      ++drafted;
+      if (!controller.VerifyDraft(link, survival, p[link], 1000u))
+        break;
+      survival *= controller.RateFor(link, p[link]);
+      ++verified;
+      if (!controller.DraftNext(link, survival, p[link], 1000u))
+        break;
+    }
+    const std::size_t rows = verified + 1;
+    double ms = cost(rows, round);
+    if (rows == stall.rows && ++seen == stall.nth)
+      ms *= stall.factor;
+    const std::size_t accepted = std::min(verified, kept);
+    controller.ObserveRound(
+        std::span<const float>(p.data(), verified), accepted, accepted + 1,
+        rows, drafted, 0.1 + 1.45 * static_cast<double>(drafted), ms, 1000u);
+    controller.ObserveChain(std::span<const float>(p.data(), drafted));
+    if (round >= rounds - rounds / 4) {
+      if (late != nullptr)
+        ++(*late)[rows];
+      late_tokens += static_cast<double>(accepted + 1);
+      late_ms += ms + 0.1 + 1.45 * static_cast<double>(drafted);
+    }
+  }
+  if (late_pace != nullptr)
+    *late_pace = 1000.0 * late_tokens / late_ms;
+  return controller;
+}
+
+double RealCost(std::size_t rows, int /*round*/) {
+  constexpr double kMs[] = {0.0,  14.6, 16.8, 18.6, 22.0,
+                            24.1, 26.3, 28.9, 31.6};
+  return kMs[rows];
+}
+
+double MeanRows(const std::array<int, 9>& used) {
+  double rows = 0.0;
+  double rounds = 0.0;
+  for (std::size_t r = 1; r < used.size(); ++r) {
+    rows += static_cast<double>(r) * used[r];
+    rounds += used[r];
+  }
+  return rows / rounds;
+}
+
+// The prices of the widths that `calm` still uses, and the mean width at the
+// end, must be those of the run without the slow rounds.
+std::string Differs(const SpecController& calm,
+                    const std::array<int, 9>& calm_late,
+                    const SpecController& other,
+                    const std::array<int, 9>& late) {
+  for (std::size_t r = 1; r <= 8; ++r) {
+    const double want = calm.Cost().Verify(r, 1000u);
+    const double got = other.Cost().Verify(r, 1000u);
+    if (calm_late[r] >= 6 && std::fabs(want - got) > 0.05 * want) {
+      return "price of " + std::to_string(r) + " rows " + std::to_string(got) +
+             " expected " + std::to_string(want);
+    }
+  }
+  const double want = MeanRows(calm_late);
+  const double got = MeanRows(late);
+  if (std::fabs(want - got) > 0.08 * want) {
+    return "mean rows " + std::to_string(got) + " expected " +
+           std::to_string(want);
+  }
+  return {};
+}
+
+// One slow round, wherever it comes, changes nothing for good.
+void CheckStall() {
+  std::string detail;
+  std::array<int, 9> calm_late{};
+  const SpecController calm = RunRounds(960, {}, RealCost, &calm_late);
+  for (std::size_t rows = 2; rows <= 8 && detail.empty(); ++rows) {
+    for (int nth : {1, 3, 100}) {
+      for (double factor : {1.6, 1.9, 30.0}) {
+        std::array<int, 9> late{};
+        const SpecController stalled =
+            RunRounds(960, {rows, nth, factor}, RealCost, &late);
+        const std::string what = Differs(calm, calm_late, stalled, late);
+        if (!what.empty()) {
+          detail = "round " + std::to_string(nth) + " of " +
+                   std::to_string(rows) + " rows x" + std::to_string(factor) +
+                   ": " + what;
+        }
+      }
+    }
+  }
+  Report(detail.empty(), "stall", detail);
+}
+
+// Widths that measured only slow rounds at first, and are then too dear to be
+// chosen, are tried again and get their real price back within one reply.
+void CheckHeals() {
+  std::string detail;
+  std::array<int, 9> calm_late{};
+  const SpecController calm = RunRounds(400, {}, RealCost, &calm_late);
+  for (std::size_t bad = 2; bad <= 8 && detail.empty(); ++bad) {
+    const auto cost = [bad](std::size_t rows, int round) {
+      return RealCost(rows, round) * (round < 60 && rows == bad ? 1.9 : 1.0);
+    };
+    std::array<int, 9> late{};
+    const SpecController healed = RunRounds(400, {}, cost, &late);
+    const std::string what = Differs(calm, calm_late, healed, late);
+    if (!what.empty())
+      detail = std::to_string(bad) + " rows slow at first: " + what;
+  }
+  Report(detail.empty(), "heals", detail);
+}
+
+// Every width slow for a minute (another program on the machine), then fine:
+// the old prices of the widths that were given up must not outlive that by
+// more than the wait for a new try. Checked 200 to 300 rounds after it.
+void CheckSlowPhase() {
+  std::string detail;
+  for (int until : {60, 100, 150}) {
+    const int rounds = 4 * (until + 200) / 3;
+    double calm = 0.0;
+    RunRounds(rounds, {}, RealCost, nullptr, &calm);
+    for (double factor : {1.5, 1.9, 3.0, 6.0}) {
+      const auto cost = [until, factor](std::size_t rows, int round) {
+        return RealCost(rows, round) * (round < until ? factor : 1.0);
+      };
+      double after = 0.0;
+      RunRounds(rounds, {}, cost, nullptr, &after);
+      if (after < 0.97 * calm) {
+        detail = "x" + std::to_string(factor) + " for " +
+                 std::to_string(until) + " rounds: " + std::to_string(after) +
+                 " tok/s afterwards, " + std::to_string(calm) + " without";
+      }
+    }
+  }
+  Report(detail.empty(), "slowphase", detail);
+}
+
+// Costs that change for good (a longer context) are followed, also far beyond
+// the prior.
+void CheckFollows() {
+  bool ok = true;
+  std::string detail;
+  for (double factor : {0.7, 1.5, 4.0}) {
+    const auto cost = [factor](std::size_t rows, int round) {
+      return RealCost(rows, round) * (round >= 240 ? factor : 1.0);
+    };
+    std::array<int, 9> late{};
+    const SpecController moved = RunRounds(480, {}, cost, &late);
+    for (std::size_t rows = 1; rows <= 8; ++rows) {
+      if (late[rows] < 6)
+        continue;
+      const double got = moved.Cost().Verify(rows, 1000u);
+      const double want = factor * RealCost(rows, 0);
+      if (std::fabs(got - want) > 0.02 * want) {
+        ok = false;
+        detail = "x" + std::to_string(factor) + " width " +
+                 std::to_string(rows) + " got " + std::to_string(got) +
+                 " expected " + std::to_string(want);
+      }
+    }
+  }
+  Report(ok, "follows", detail);
+}
+
+// The mean for rounds that differ by nature: a stall counts twice at most.
+void CheckMean() {
+  RoundCost cost;
+  for (int i = 0; i < 9; ++i)
+    cost.Add(i == 1 ? 900.0 : i % 3 == 0 ? 34.0 : 28.0, i);
+  // Three rounds of 34, five of 28 and the stall as 2 x 28.
+  const double want = (3 * 34.0 + 5 * 28.0 + 56.0) / 9.0;
+  const bool ok = std::fabs(cost.Mean() - want) < 1e-4 && cost.Price() == 28.0;
+  Report(ok, "mean",
+         std::to_string(cost.Mean()) + " expected " + std::to_string(want));
 }
 
 void CheckFrozen() {
@@ -487,6 +696,11 @@ int main() {
   CheckSeqDraft(rng);
   CheckCensoring();
   CheckCost();
+  CheckStall();
+  CheckHeals();
+  CheckSlowPhase();
+  CheckFollows();
+  CheckMean();
   CheckFrozen();
   CheckRate();
   CheckSkip();

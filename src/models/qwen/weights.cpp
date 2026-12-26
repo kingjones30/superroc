@@ -59,6 +59,64 @@ enum class TensorRole : std::uint8_t {
   return "unknown";
 }
 
+[[nodiscard]] constexpr bool IsRocmFp4ExpertType(core::GgmlType type) noexcept {
+  return type == core::GgmlType::kQ4_0_ROCMFP4 ||
+         type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+}
+
+[[nodiscard]] constexpr bool IsStockMoeExpertType(
+    core::GgmlType type) noexcept {
+  return IsRocmFp4ExpertType(type) || type == core::GgmlType::kQ4_K ||
+         type == core::GgmlType::kQ5_K || type == core::GgmlType::kQ6_K ||
+         type == core::GgmlType::kQ8_0;
+}
+
+inline bool RequireStockExpertType(const QwenTensorRef& ref,
+                                   const std::string& name,
+                                   std::string* error_msg) {
+  if (!ref.empty() && !IsStockMoeExpertType(ref.type)) {
+    if (error_msg != nullptr) {
+      *error_msg = "unsupported expert tensor " + name + " type " +
+                   std::string(core::ToString(ref.type)) +
+                   ": accepted Q4_0_ROCMFP4, Q4_0_ROCMFP4_FAST, Q4_K, Q5_K, "
+                   "Q6_K, Q8_0";
+    }
+    return false;
+  }
+  return true;
+}
+
+/// The gate and up projections of a layer run in one launch, so they share a
+/// format. The readers take one ROCmFP4 block layout, so all three experts
+/// share one type too. A layer's experts are either all ROCmFP4 or all stock
+/// formats.
+inline bool RequireOneExpertRoute(const QwenLayerWeights& layer,
+                                  const std::string& prefix,
+                                  std::string* error_msg) {
+  const core::GgmlType gate = layer.ffn_gate_exps.type;
+  const core::GgmlType up = layer.ffn_up_exps.type;
+  const core::GgmlType down = layer.ffn_down_exps.type;
+  const bool all_fp4 = IsRocmFp4ExpertType(gate) && IsRocmFp4ExpertType(up) &&
+                       IsRocmFp4ExpertType(down);
+  const bool all_stock = !IsRocmFp4ExpertType(gate) &&
+                         !IsRocmFp4ExpertType(up) && !IsRocmFp4ExpertType(down);
+  const bool one_fp4_type = all_fp4 && gate == up && up == down;
+  if (one_fp4_type || (all_stock && gate == up)) {
+    return true;
+  }
+  if (error_msg != nullptr) {
+    *error_msg = prefix + "ffn_gate_exps.weight is " +
+                 std::string(core::ToString(gate)) +
+                 ", ffn_up_exps.weight is " + std::string(core::ToString(up)) +
+                 " and ffn_down_exps.weight is " +
+                 std::string(core::ToString(down)) +
+                 ": gate and up must share one format, ROCmFP4 experts must "
+                 "share one type, and ROCmFP4 experts do not mix with other "
+                 "formats in a layer";
+  }
+  return false;
+}
+
 [[nodiscard]] constexpr bool SupportsTensorType(core::GgmlType type,
                                                 TensorRole role) noexcept {
   switch (role) {
@@ -308,20 +366,6 @@ std::optional<QwenModelWeights> BindLfm2Weights(const core::GgufReader& reader,
     }
     return true;
   };
-  auto require_fp4 = [&](const QwenTensorRef& ref,
-                         const std::string& name) -> bool {
-    if (!ref.empty() && ref.type != core::GgmlType::kQ4_0_ROCMFP4 &&
-        ref.type != core::GgmlType::kQ4_0_ROCMFP4_FAST) {
-      if (error_msg != nullptr) {
-        *error_msg = "lfm2moe experts must be ROCmFP4 (Q4_0_ROCMFP4/_FAST); " +
-                     name + " is " + std::string(core::ToString(ref.type)) +
-                     ": build the file with superroc-quant LEAN";
-      }
-      return false;
-    }
-    return true;
-  };
-
   QwenModelWeights weights;
   weights.config = config;
   const std::size_t hidden = config.hidden_size;
@@ -512,11 +556,18 @@ std::optional<QwenModelWeights> BindLfm2Weights(const core::GgufReader& reader,
           !expect_dims(prefix + "ffn_down_exps.weight", down_dims, 3)) {
         return std::nullopt;
       }
-      if (!require_fp4(layer.ffn_gate_exps, prefix + "ffn_gate_exps.weight") ||
-          !require_fp4(layer.ffn_up_exps, prefix + "ffn_up_exps.weight") ||
-          !require_fp4(layer.ffn_down_exps, prefix + "ffn_down_exps.weight")) {
+      if (!RequireStockExpertType(layer.ffn_gate_exps,
+                                  prefix + "ffn_gate_exps.weight", error_msg) ||
+          !RequireStockExpertType(layer.ffn_up_exps,
+                                  prefix + "ffn_up_exps.weight", error_msg) ||
+          !RequireStockExpertType(layer.ffn_down_exps,
+                                  prefix + "ffn_down_exps.weight", error_msg)) {
         return std::nullopt;
       }
+      if (!RequireOneExpertRoute(layer, prefix, error_msg)) {
+        return std::nullopt;
+      }
+      layer.moe_kquant = !IsRocmFp4ExpertType(layer.ffn_gate_exps.type);
       const std::string shexp = prefix + "ffn_gate_shexp.weight";
       if (reader.FindTensor(shexp) != nullptr) {
         return fail("lfm2moe has no shared expert; " + shexp + " found");
@@ -616,20 +667,6 @@ std::optional<QwenModelWeights> BindFlintWeights(
     }
     return true;
   };
-  auto require_fp4 = [&](const QwenTensorRef& ref,
-                         const std::string& name) -> bool {
-    if (!ref.empty() && ref.type != core::GgmlType::kQ4_0_ROCMFP4 &&
-        ref.type != core::GgmlType::kQ4_0_ROCMFP4_FAST) {
-      if (error_msg != nullptr) {
-        *error_msg = "flint experts must be ROCmFP4 (Q4_0_ROCMFP4/_FAST); " +
-                     name + " is " + std::string(core::ToString(ref.type)) +
-                     ": build the file with superroc-quant LEAN";
-      }
-      return false;
-    }
-    return true;
-  };
-
   QwenModelWeights weights;
   weights.config = config;
   const std::size_t hidden = config.hidden_size;
@@ -722,7 +759,11 @@ std::optional<QwenModelWeights> BindFlintWeights(
           ExtractTensorRef(reader, prefix + "attn_q_norm.weight");
       layer.attn_k_norm =
           ExtractTensorRef(reader, prefix + "attn_k_norm.weight");
-      layer.attn_sinks = ExtractTensorRef(reader, prefix + "attn_sinks");
+      // Both spellings of the sink vector are in circulation.
+      layer.attn_sinks = ExtractTensorRef(
+          reader, prefix + (reader.FindTensor(prefix + "attn_sinks") != nullptr
+                                ? "attn_sinks"
+                                : "attn_sinks.weight"));
     }
     const auto attn_hidden = mul(attn, hidden);
     const auto kv_hidden = mul(kv, hidden);
@@ -895,12 +936,25 @@ std::optional<QwenModelWeights> BindFlintWeights(
         }
         continue;
       }
+      // A stock flint file may omit the router bias; the empty ref binds and
+      // routing runs unbiased (the router kernels read a null bias as zero).
+      // A present bias keeps the exact file-backed path: shape and type are
+      // still validated, and minicpm5 still requires it.
+      const bool bias_required = config.minicpm5;
+      if (layer.exp_probs_b.empty() && bias_required) {
+        if (error_msg != nullptr) {
+          *error_msg =
+              "Missing required Qwen tensor: " + prefix + "exp_probs_b.bias";
+        }
+        return std::nullopt;
+      }
       if (!ValidateTensor(layer.ffn_gate_inp, *router_elems,
                           TensorRole::kSsmParameter,
                           prefix + "ffn_gate_inp.weight", error_msg) ||
-          !ValidateTensor(layer.exp_probs_b, n_expert,
-                          TensorRole::kSsmParameter,
-                          prefix + "exp_probs_b.bias", error_msg) ||
+          (!layer.exp_probs_b.empty() &&
+           !ValidateTensor(layer.exp_probs_b, n_expert,
+                           TensorRole::kSsmParameter,
+                           prefix + "exp_probs_b.bias", error_msg)) ||
           !ValidateTensor(layer.ffn_gate_exps, *exp_gate,
                           TensorRole::kProjection,
                           prefix + "ffn_gate_exps.weight", error_msg, hidden) ||
@@ -939,11 +993,18 @@ std::optional<QwenModelWeights> BindFlintWeights(
           !expect_dims(prefix + "ffn_down_shexp.weight", shexp_down_dims, 2)) {
         return std::nullopt;
       }
-      if (!require_fp4(layer.ffn_gate_exps, prefix + "ffn_gate_exps.weight") ||
-          !require_fp4(layer.ffn_up_exps, prefix + "ffn_up_exps.weight") ||
-          !require_fp4(layer.ffn_down_exps, prefix + "ffn_down_exps.weight")) {
+      if (!RequireStockExpertType(layer.ffn_gate_exps,
+                                  prefix + "ffn_gate_exps.weight", error_msg) ||
+          !RequireStockExpertType(layer.ffn_up_exps,
+                                  prefix + "ffn_up_exps.weight", error_msg) ||
+          !RequireStockExpertType(layer.ffn_down_exps,
+                                  prefix + "ffn_down_exps.weight", error_msg)) {
         return std::nullopt;
       }
+      if (!RequireOneExpertRoute(layer, prefix, error_msg)) {
+        return std::nullopt;
+      }
+      layer.moe_kquant = !IsRocmFp4ExpertType(layer.ffn_gate_exps.type);
       if (reader.FindTensor(prefix + "ffn_gate_inp_shexp.weight") != nullptr) {
         return fail("flint's shared expert is ungated");
       }
@@ -976,7 +1037,10 @@ std::optional<QwenModelWeights> BindFlintWeights(
     track(layer.attn_output, prefix + "attn_output.weight");
     track(layer.attn_q_norm, prefix + "attn_q_norm.weight");
     track(layer.attn_k_norm, prefix + "attn_k_norm.weight");
-    track(layer.attn_sinks, prefix + "attn_sinks");
+    track(layer.attn_sinks,
+          prefix + (reader.FindTensor(prefix + "attn_sinks") != nullptr
+                        ? "attn_sinks"
+                        : "attn_sinks.weight"));
     track(layer.ffn_gate, prefix + "ffn_gate.weight");
     track(layer.ffn_up, prefix + "ffn_up.weight");
     track(layer.ffn_down, prefix + "ffn_down.weight");
@@ -1119,8 +1183,10 @@ bool BindKatMoe(const core::GgufReader& reader, QwenLayerWeights& layer,
       return true;
     };
     if (is_fp4(layer.ffn_gate_exps.type) && is_fp4(layer.ffn_up_exps.type) &&
-        is_fp4(layer.ffn_down_exps.type)) {
-      // Exactly today's FP4 rule (shexp FP4 too).
+        is_fp4(layer.ffn_down_exps.type) &&
+        layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
+        layer.ffn_up_exps.type == layer.ffn_down_exps.type) {
+      // FP4 trunks share one expert type (shexp FP4 too, of one type).
       if (!require_fp4_type(layer.ffn_gate_exps,
                             prefix + "ffn_gate_exps.weight") ||
           !require_fp4_type(layer.ffn_up_exps, prefix + "ffn_up_exps.weight") ||
@@ -1134,7 +1200,10 @@ bool BindKatMoe(const core::GgufReader& reader, QwenLayerWeights& layer,
                             prefix + "ffn_down_shexp.weight")) {
         return false;
       }
-      return true;
+      if (layer.ffn_gate_shexp.type == layer.ffn_up_shexp.type &&
+          layer.ffn_up_shexp.type == layer.ffn_down_shexp.type) {
+        return true;
+      }
     }
     // K-quant path: routed gate/up/down in {Q4_K,Q5_K,Q6_K,Q8_0}
     // with gate.type == up.type; shexp gate/up/down Q8_0 (the intersection
@@ -1238,6 +1307,8 @@ std::optional<QwenModelWeights> BindInkling2Weights(
     layer.exp_probs_b = src.exp_probs_b;
     layer.ffn_down_exps = src.ffn_down_exps;
     layer.ffn_gate_up_exps = src.ffn_gate_up_exps;
+    layer.ffn_gate_up_exps_scale = src.ffn_gate_up_exps_scale;
+    layer.ffn_down_exps_scale = src.ffn_down_exps_scale;
     layer.attn_rel = src.attn_rel;
     layer.attn_rel_bias = src.attn_rel_bias;
     layer.attn_rel_clip = src.attn_rel_clip;

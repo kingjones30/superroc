@@ -152,13 +152,19 @@ struct PersistenceQueueStats {
 // their newest descendant. Under pressure, recent jobs
 // may replace the oldest pending non-learned job; active writes are untouched.
 // Completion reports false for superseded work, outside the queue lock.
+// Reclaim runs when the disk budget or the ledger refuses a write, with the
+// metadata bytes that the write needs at once: true means that it freed
+// something and the write is tried again. Other failures, among them ordinary
+// bad_alloc and a transfer pool without a free stream, never evict.
 class PersistenceQueue {
 public:
+  using Reclaim =
+      std::function<bool(const DiskManifest&, std::size_t metadata_bytes)>;
   PersistenceQueue(
       ResourceLedger&, StreamedStore&, std::size_t max_depth,
       std::size_t max_pinned_bytes, std::function<bool()> model_idle,
       std::function<void(CheckpointId, bool)> completed = {},
-      std::function<bool(const DiskManifest&)> reclaim = {},
+      Reclaim reclaim = {},
       std::chrono::milliseconds yield_limit = kPersistenceYieldLimit);
   ~PersistenceQueue();
   PersistenceQueue(const PersistenceQueue&) = delete;

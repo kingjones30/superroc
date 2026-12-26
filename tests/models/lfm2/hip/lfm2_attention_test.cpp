@@ -16,6 +16,9 @@
 
 #include "src/models/glimmer/hip/glimmer_decode.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -104,8 +107,8 @@ double MaxRatio(const float* out, const float* ref, std::size_t n) {
     const double diff =
         std::fabs(static_cast<double>(out[i]) - static_cast<double>(ref[i]));
     const double r = diff / (1.0 + std::fabs(static_cast<double>(ref[i])));
-    if (r > worst) {
-      worst = r;
+    if (OrInf(r) > worst) {
+      worst = OrInf(r);
     }
   }
   return worst;

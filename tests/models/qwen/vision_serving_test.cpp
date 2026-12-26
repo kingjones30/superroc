@@ -14,6 +14,10 @@
 #include "src/core/image.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
+#include "tests/testing/arguments.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 using namespace superroc;
@@ -113,7 +117,8 @@ void CheckFlashIncrementalOracle(
               "nonfinite Flash image logits");
       left_sum += std::exp(static_cast<double>(left[j] - left_max));
       right_sum += std::exp(static_cast<double>(right[j] - right_max));
-      max_logit_error = std::max(max_logit_error, std::abs(left[j] - right[j]));
+      max_logit_error =
+          std::max(max_logit_error, OrInf(std::abs(left[j] - right[j])));
     }
     double kl = 0;
     for (std::size_t j = 0; j < left.size(); ++j) {
@@ -121,7 +126,7 @@ void CheckFlashIncrementalOracle(
       const double log_q = right[j] - right_max - std::log(right_sum);
       kl += std::exp(log_p) * (log_p - log_q);
     }
-    max_kl = std::max(max_kl, kl);
+    max_kl = std::max(max_kl, OrInf(kl));
     const auto token = static_cast<std::int32_t>(
         std::max_element(left.begin(), left.end()) - left.begin());
     if (model->IsStopToken(token))
@@ -216,7 +221,7 @@ void CheckAppendSnapshotOracle(
     for (std::size_t i = 0; i < a.size(); ++i) {
       Require(std::isfinite(a[i]) && std::isfinite(b[i]),
               "nonfinite append logits");
-      maximum = std::max(maximum, std::abs(a[i] - b[i]));
+      maximum = std::max(maximum, OrInf(std::abs(a[i] - b[i])));
     }
     std::cout << " append_max_logit_error=" << maximum << '\n';
     Require(maximum == 0, "attaching a future image changed computed state");
@@ -335,7 +340,7 @@ void CheckAppendSnapshotOracle(
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc == 1)
+  if (argc == 1 || !superroc::test::ExpandArguments(argc, argv))
     return 77;
   try {
     const bool disk_only =
@@ -367,7 +372,11 @@ int main(int argc, char** argv) {
       qfn = models::qwen38_flash_next::Model::Load(
           model_path, {.max_context = context, .mtp_model_path = draft},
           &error);
-      Require(qfn != nullptr && qfn->VisionEncoder() != nullptr, error);
+      Require(qfn != nullptr, error);
+      if (qfn->VisionEncoder() == nullptr) {
+        std::cout << "skipped: no picture file beside " << model_path << '\n';
+        return 77;
+      }
     } else {
       auto encoder = models::qwen::vision::Encoder::Open(model_path, {}, 5120);
       Require(encoder != nullptr, "missing vision sidecar");

@@ -10,6 +10,10 @@
 #include <utility>
 #include <vector>
 
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
@@ -169,8 +173,8 @@ void TestLongContextDecodeAttention(bool fp16) {
     float max_reference_diff = 0.0F;
     for (std::size_t index = 0; index < output.size(); ++index) {
       const float value = output[index];
-      max_reference_diff =
-          std::max(max_reference_diff, std::abs(value - reference[index]));
+      max_reference_diff = std::max(max_reference_diff,
+                                    OrInf(std::abs(value - reference[index])));
       if (!std::isfinite(value)) {
         std::cerr
             << "Long-context decode attention produced non-finite output\n";
@@ -325,7 +329,7 @@ void TestBaselineToTiledKvCacheTransition() {
 done_diff:
   float max_diff = 0.0F;
   for (std::size_t i = 0; i < q_size; ++i) {
-    max_diff = std::max(max_diff, std::abs(golden[i] - transition[i]));
+    max_diff = std::max(max_diff, OrInf(std::abs(golden[i] - transition[i])));
   }
   std::cout << "Baseline-to-Tiled transition max diff: " << max_diff << "\n";
   superroc::test::Expect(max_diff < 5e-3F,

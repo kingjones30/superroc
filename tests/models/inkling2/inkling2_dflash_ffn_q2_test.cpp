@@ -16,6 +16,9 @@
 #include <vector>
 
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -315,7 +318,7 @@ int main() {
   float const_err = 0.0F;
   for (std::uint32_t j = 0; j < kRed; ++j) {
     zero_max = std::max(zero_max, std::fabs(zero_row[j]));
-    const_err = std::max(const_err, std::fabs(const_row[j] - 0.5F));
+    const_err = std::max(const_err, OrInf(std::fabs(const_row[j] - 0.5F)));
   }
   std::snprintf(nums, sizeof(nums),
                 "rel_l2=%.4f (limit 0.35) zero_row_max=%.6f "
@@ -366,7 +369,8 @@ int main() {
       HostLogitsWmma(w_q2, x_rows, kRows, kOut, kRed);
   float worst_diff = 0.0F;
   for (std::size_t i = 0; i < y_gemv.size(); ++i) {
-    worst_diff = std::max(worst_diff, std::fabs(y_gemv[i] - y_oracle[i]));
+    worst_diff =
+        std::max(worst_diff, OrInf(std::fabs(y_gemv[i] - y_oracle[i])));
   }
   std::snprintf(nums, sizeof(nums), "max_abs_diff=%.6f (limit 0.01)",
                 worst_diff);

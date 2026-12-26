@@ -16,12 +16,15 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/env.hpp"
 #include "src/models/minimax_h3/audio_vae.hpp"
 #include "src/models/minimax_h3/audio_vae_ops.hip.hpp"
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
 #include "src/models/minimax_h3/sha256.hpp"
-#include "src/core/env.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #ifndef SUPERROC_H3_SOURCE_MANIFEST
 #define SUPERROC_H3_SOURCE_MANIFEST ""
@@ -398,7 +401,7 @@ void CheckSpectrogram(std::span<const float> waveform,
         const double delta = got - want;
         error_square += delta * delta;
         value_square += want * want;
-        maximum_error = std::max(maximum_error, std::abs(delta));
+        maximum_error = std::max(maximum_error, OrInf(std::abs(delta)));
         maximum_value = std::max(maximum_value, std::abs(want));
       }
     }
@@ -415,7 +418,8 @@ void CheckSpectrogram(std::span<const float> waveform,
 
 int RealTest() {
   const char* model_root = ::superroc::core::GetEnv("SUPERROC_H3_MODEL_ROOT");
-  const char* golden_value = ::superroc::core::GetEnv("SUPERROC_H3_AUDIO_VAE_GOLDEN");
+  const char* golden_value =
+      ::superroc::core::GetEnv("SUPERROC_H3_AUDIO_VAE_GOLDEN");
   const std::filesystem::path fixture = SUPERROC_H3_AUDIO_VAE_FIXTURE;
   if (model_root == nullptr || *model_root == '\0' || golden_value == nullptr ||
       *golden_value == '\0') {
@@ -558,12 +562,11 @@ int RealTest() {
          ", swap_bytes=" + std::to_string(telemetry.swap_bytes) +
          ", dispatches=" + std::to_string(telemetry.dispatches) +
          ", scratch_address=" +
-         std::to_string(static_cast<std::uint64_t>(
-             telemetry.scratch_address)));
+         std::to_string(static_cast<std::uint64_t>(telemetry.scratch_address)));
   }
   std::cout << "AudioVAE waveform: max abs " << maximum << ", relative L2 "
-            << relative_l2 << ", "
-            << first_telemetry.decode_ms / 1000.0 << " s, "
+            << relative_l2 << ", " << first_telemetry.decode_ms / 1000.0
+            << " s, "
             << static_cast<double>(first_telemetry.peak_live_bytes) /
                    (1024.0 * 1024.0 * 1024.0)
             << " GiB peak, cold major faults "

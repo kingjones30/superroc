@@ -1,6 +1,6 @@
 #include "src/models/ling3/vision_prompt.hpp"
 
-#include <algorithm>
+#include <iterator>
 #include <string>
 #include <utility>
 
@@ -26,7 +26,8 @@ bool LookupOne(const LingTokenizer& tokenizer, std::string_view text,
 }
 
 // One contiguous pad run per image, in order. Text tokens take one logical
-// position; an image of nx by ny advances the logical counter by max(nx, ny).
+// position, and so does a whole image: its rows and columns spread around that
+// position (see PreparedPrompt).
 bool AssignRopes(const std::vector<std::int32_t>& tokens, std::int32_t pad,
                  const std::vector<std::pair<int, int>>& grids,
                  PreparedPrompt* out, std::string* error) {
@@ -83,11 +84,11 @@ bool AssignRopes(const std::vector<std::int32_t>& tokens, std::int32_t pad,
         const int col = k % run.nx;
         const std::size_t base = static_cast<std::size_t>(i + k) * 3;
         out->rope[base] = pos0;
-        out->rope[base + 1] = pos0 + row;
-        out->rope[base + 2] = pos0 + col;
+        out->rope[base + 1] = pos0 + row - (run.ny - 1) / 2;
+        out->rope[base + 2] = pos0 + col - (run.nx - 1) / 2;
         out->image_phys.push_back(i + k);
       }
-      logical += std::max(run.nx, run.ny);
+      ++logical;
       i += run.len;
       ++run_i;
     } else {
@@ -123,19 +124,19 @@ bool FillImageRope(const std::vector<std::int32_t>& tokens, std::int32_t pad,
 }
 
 bool RopeSelfCheck(std::string* error) {
-  // 2 text tokens, a 2x2 image, one trailing text token. Pad id is 7.
-  const std::vector<std::int32_t> tokens = {1, 2, 7, 7, 7, 7, 3};
+  // 2 text tokens, an image of 3 columns and 2 rows, one text token. Pad id 7.
+  const std::vector<std::int32_t> tokens = {1, 2, 7, 7, 7, 7, 7, 7, 3};
   PreparedPrompt got;
-  if (!AssignRope(tokens, 7, 2, 2, true, &got, error))
+  if (!AssignRope(tokens, 7, 3, 2, true, &got, error))
     return false;
   const int expect[] = {
-      0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 2, 3, 2, 2, 3, 3, 4, 4, 4,
+      0, 0, 0, 1, 1, 1, 2, 2, 1, 2, 2, 2, 2, 2,
+      3, 2, 3, 1, 2, 3, 2, 2, 3, 3, 3, 3, 3,
   };
-  // Two text positions, the image advances by max(nx, ny)=2, then the
-  // trailing text token takes the next logical slot. next_logical is the
-  // position after that token.
-  if (got.rope.size() != 21 || got.next_logical != 5 ||
-      got.image_phys.size() != 4) {
+  // Two text positions, one for the whole image, one for the trailing text
+  // token. next_logical is the position after that token.
+  if (got.rope.size() != std::size(expect) || got.next_logical != 4 ||
+      got.image_phys.size() != 6) {
     if (error) {
       *error = "rope self-check shape rope=" + std::to_string(got.rope.size()) +
                " next=" + std::to_string(got.next_logical) +
@@ -143,8 +144,8 @@ bool RopeSelfCheck(std::string* error) {
     }
     return false;
   }
-  for (int i = 0; i < 21; ++i) {
-    if (got.rope[static_cast<std::size_t>(i)] != expect[i]) {
+  for (std::size_t i = 0; i < std::size(expect); ++i) {
+    if (got.rope[i] != expect[i]) {
       if (error)
         *error = "rope self-check value at " + std::to_string(i);
       return false;

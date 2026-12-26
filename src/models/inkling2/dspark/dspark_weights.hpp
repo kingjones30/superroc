@@ -106,6 +106,10 @@ struct InkDsparkTargetHead {
   QwenTensorRef token_embd;       // Q8_0 [hidden, vocab_padded]
   QwenTensorRef token_embd_norm;  // F32 [hidden]
   QwenTensorRef output;           // Q8_0 [hidden, vocab_padded]
+  // The same two matrices where the target already keeps them for the GPU.
+  // Null: the drafter uploads its own.
+  const void* gpu_token_embd = nullptr;
+  const void* gpu_output = nullptr;
   float rms_eps = 0;
 
   [[nodiscard]] static std::optional<InkDsparkTargetHead> Bind(

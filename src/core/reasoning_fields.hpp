@@ -1,0 +1,126 @@
+#ifndef SUPERROC_CORE_REASONING_FIELDS_HPP_
+#define SUPERROC_CORE_REASONING_FIELDS_HPP_
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "src/core/json.hpp"
+#include "src/core/reasoning.hpp"
+
+/// The one place that reads how a client or an operator asks for thinking.
+///
+/// Clients spell the same wish in many ways. Every endpoint, `n` above one,
+/// the task endpoints and the server's own flags read them here, so a
+/// spelling works everywhere or nowhere, and a server default yields to a
+/// request in one way for every model.
+namespace superroc {
+
+[[nodiscard]] std::optional<ReasoningEffort> ReasoningEffortFromName(
+    std::string_view name);
+[[nodiscard]] std::string_view ReasoningEffortName(ReasoningEffort effort);
+
+/// The request format of a body. The spellings below are read in all of them;
+/// a format adds its own rules for its own fields, and those come first where
+/// two fields name different levels or limits.
+enum class ReasoningFormat : std::uint8_t {
+  /// Chat Completions.
+  kChat,
+  /// Messages: `thinking` with a type and a positive budget, and
+  /// `output_config.effort`, which names a level and switches nothing.
+  kMessages,
+  /// Responses: a member of `reasoning` that is not known is an error.
+  kResponses,
+  /// The `/api` routes, whose own field is `think`.
+  kLocal,
+};
+
+/// Reads the thinking settings of a request body into `wish`, which must be
+/// empty. A field that is absent or null leaves its part unset.
+///
+/// On or off: `thinking` (an object with a type; a boolean on Chat and
+/// Responses), `enable_thinking`, `think`, `reasoning.enabled`, and in
+/// `chat_template_kwargs`: `enable_thinking`, `thinking`, `thinking_mode`,
+/// `thinking_option`.
+///
+/// Level: `reasoning_effort`, `reasoning.effort`, `think`,
+/// `output_config.effort`, `chat_template_kwargs.reasoning_effort` and
+/// `chat_template_kwargs.reasoning_strength`. A level also turns thinking on,
+/// and none or off turns it off.
+///
+/// Token limit: `reasoning_budget_tokens`,
+/// `thinking_budget_tokens`, `thinking.budget_tokens`,
+/// `reasoning.max_tokens`, `thinking_budget`, `thinking_token_budget`,
+/// `chat_template_kwargs.thinking_budget`. Zero ends a thought at once and -1
+/// leaves the server's limit.
+///
+/// Words in front of a forced end: `reasoning_budget_message`; empty for none.
+///
+/// Fields that contradict each other are no error, because gateways send
+/// several spellings at once. Off wins over everything; else the first field in
+/// the order above counts. Thinking that is off carries no level and no limit.
+///
+/// Returns false with a message that names the field on a wrong value in a
+/// field that was always checked. A wrong value in a spelling that was ignored
+/// before stays ignored. `notes` receives one line for each contradiction and
+/// each ignored value; the lines hold field names only.
+[[nodiscard]] bool ReadReasoningFields(const json::Value& body,
+                                       ReasoningFormat format,
+                                       ReasoningOptions* wish,
+                                       std::vector<std::string>* notes,
+                                       std::string* error);
+
+/// The names of `ReadReasoningFields` that are members of the body itself.
+[[nodiscard]] const std::vector<std::string_view>& ReasoningFieldNames();
+
+/// Names in `body` that look like a thinking setting (they hold "think" or
+/// "reason") and that no reader knows, so the server can say that it did not
+/// read them. Usually empty.
+[[nodiscard]] std::vector<std::string> UnreadReasoningFields(
+    const json::Value& body);
+
+/// Fills what the request left open from the server's defaults. A request
+/// that names a level keeps the server's reasoning_strength out, and thinking
+/// that is off carries no strength.
+void ApplyReasoningDefaults(const ReasoningOptions& defaults,
+                            ReasoningOptions* request);
+
+/// Sets the thinking settings of a chat body to what `request` asks for, with
+/// `task` winning where both speak, and keeps every other template argument of
+/// either. One wish goes into one spelling, so a request and a task that use
+/// different names for it cannot contradict each other in `chat`. False with a
+/// message when one of the two is wrong in itself. `format` is the one of
+/// `request`; tasks and `chat` are Chat bodies.
+[[nodiscard]] bool WriteMergedReasoningFields(
+    const json::Value& request, const json::Value& task, json::Value* chat,
+    std::vector<std::string>* notes, std::string* error,
+    ReasoningFormat format = ReasoningFormat::kChat);
+
+/// The server's thinking flags as they were typed.
+struct ReasoningFlags {
+  std::string_view think{"auto"};
+  std::string_view effort{"auto"};
+  std::string_view preserve{"auto"};
+  /// --reasoning-budget; -1 sets none.
+  std::int64_t budget{-1};
+  /// --reasoning-close-message or its variable; an empty one writes nothing.
+  std::optional<std::string_view> close_message;
+  /// --reasoning-open-message or its variable; an empty one writes nothing.
+  std::optional<std::string_view> open_message;
+  /// The JSON object of --chat-template-kwargs, or empty.
+  std::string_view template_kwargs;
+};
+
+/// The defaults that the server's flags ask for, or nullopt with a message
+/// that names the flag. The template arguments yield to a flag of their own
+/// name, and a wrong value in them is ignored. `notes` receives one line for
+/// each part that has no effect as typed.
+[[nodiscard]] std::optional<ReasoningOptions> ResolveReasoningFlags(
+    const ReasoningFlags& flags, std::vector<std::string>* notes,
+    std::string* error);
+
+}  // namespace superroc
+
+#endif  // SUPERROC_CORE_REASONING_FIELDS_HPP_

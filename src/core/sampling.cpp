@@ -10,6 +10,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "src/core/env.hpp"
+
 namespace superroc::sampling {
 namespace {
 
@@ -248,9 +250,15 @@ void SamplingConfig::Validate() const {
     // a zero period can never match. Reject all four up front.
     if (guard.forced.empty())
       throw std::invalid_argument("reasoning loop guard has no forced end");
-    if (guard.min_period < 1 || guard.min_period > guard.max_period ||
-        guard.repeats < 2 ||
-        static_cast<std::size_t>(guard.max_period) * guard.repeats > 65536)
+    const bool answers = guard.answer.times != 0;
+    if (answers && (guard.answer.times < 2 || !guard.texts))
+      throw std::invalid_argument("reasoning answer watch is incomplete");
+    const bool periods =
+        guard.min_period != 0 || guard.max_period != 0 || guard.repeats != 0;
+    if ((periods || !answers) &&
+        (guard.min_period < 1 || guard.min_period > guard.max_period ||
+         guard.repeats < 2 ||
+         static_cast<std::size_t>(guard.max_period) * guard.repeats > 65536))
       throw std::invalid_argument("reasoning loop guard periods are invalid");
   }
   if (!std::isfinite(temperature) || temperature < 0.0F) {
@@ -295,10 +303,47 @@ bool SamplingConfig::can_use_unmodified_argmax() const noexcept {
          !penalties_enabled();
 }
 
+bool SamplerState::CanUseUnmodifiedArgmax() const noexcept {
+  return !ReasoningBudgetActive() && !config_.constraint &&
+         config_.temperature == 0.0F && !config_.penalties_enabled();
+}
+
+// How much of the header is written after `token`, `matched` bytes before it.
+static std::size_t HeaderEnd(const ReasoningOpening::Header& header,
+                             std::size_t matched, TokenId token) noexcept {
+  const auto piece = header.pieces.find(token);
+  if (piece == header.pieces.end())
+    return 0;
+  const std::string_view text = header.text;
+  if (text.substr(matched).starts_with(piece->second))
+    return matched + piece->second.size();
+  return text.starts_with(piece->second) ? piece->second.size() : 0;
+}
+
 bool SamplerState::IsBanned(TokenId token) const noexcept {
-  return ban_armed_ && token < config_.reasoning_word_ban->banned.size() &&
+  if (banned_opener_ == token || banned_end_ == token)
+    return true;
+  // A header of a further thought: its words are ordinary, only this one makes
+  // it a thought.
+  if (const auto [header, matched] = RefusedHeader();
+      header != nullptr && HeaderEnd(*header, matched, token) >= header->named)
+    return true;
+  return ban_armed_ && !ban_waiting_ &&
+         token < config_.reasoning_word_ban->banned.size() &&
          config_.reasoning_word_ban->banned[token];
 }
+
+namespace {
+/// SUPERROC_JSON_ARGMAX=0: greedy replies under a response schema build the
+/// full token mask for every token, as sampled ones do.
+bool LegalArgmaxDecides() {
+  static const bool on = [] {
+    const char* env = core::GetEnv("SUPERROC_JSON_ARGMAX");
+    return env == nullptr || env[0] != '0';
+  }();
+  return on;
+}
+}  // namespace
 
 bool SamplerState::CanSelectArgmax(TokenId token,
                                    bool penalties_applied) const {
@@ -319,9 +364,10 @@ bool SamplerState::CanSelectArgmax(TokenId token,
   // of failing the request.
   if (token >= config_.constraint->vocabulary->size())
     return false;
-  // Keep full masks for closed JSON outputs: subsequent sampled requests
-  // reuse them. Tool/prose grammars can reuse an already legal target argmax.
-  return !config_.constraint->grammar->stop_only_when_complete_ &&
+  // The largest logit is also the largest one the grammar admits as soon as
+  // the grammar admits it, and then no mask and no row download are needed.
+  return (LegalArgmaxDecides() ||
+          !config_.constraint->grammar->ClosedOutput(constraint_state_)) &&
          config_.constraint->vocabulary->Allows(*config_.constraint->grammar,
                                                 constraint_state_, token);
 }
@@ -405,6 +451,10 @@ TokenId SamplingDistribution::Sample(std::uint64_t* rng_state) const {
     }
   }
   return entries_.back().token;
+}
+
+void SamplingDistribution::OrderByToken() {
+  std::ranges::sort(entries_, {}, &Probability::token);
 }
 
 TokenId SamplingDistribution::SampleResidual(
@@ -541,6 +591,7 @@ SamplerState::SamplerState(SamplingConfig config,
 SamplerState::SamplerState(const SamplerState& other)
     : config_(other.config_),
       constraint_state_(other.constraint_state_),
+      constraint_layout_(other.constraint_layout_),
       constraint_mask_(other.constraint_mask_),
       constraint_restricts_(other.constraint_restricts_),
       history_(other.history_),
@@ -550,8 +601,14 @@ SamplerState::SamplerState(const SamplerState& other)
       reasoning_phase_(other.reasoning_phase_),
       reasoning_remaining_(other.reasoning_remaining_),
       reasoning_forced_(other.reasoning_forced_),
+      reasoning_opener_(other.reasoning_opener_),
+      cut_spaced_(other.cut_spaced_),
+      banned_opener_(other.banned_opener_),
+      banned_end_(other.banned_end_),
       loop_guard_window_(other.loop_guard_window_),
       loop_guard_armed_(other.loop_guard_armed_),
+      loop_guard_waiting_(other.loop_guard_waiting_),
+      loop_guard_opener_(other.loop_guard_opener_),
       loop_guard_pending_(other.loop_guard_pending_),
       loop_guard_forcing_(other.loop_guard_forcing_),
       loop_guard_forced_(other.loop_guard_forced_),
@@ -560,7 +617,12 @@ SamplerState::SamplerState(const SamplerState& other)
       loop_guard_period_(other.loop_guard_period_),
       loop_guard_repeats_(other.loop_guard_repeats_),
       loop_guard_reasoning_tokens_(other.loop_guard_reasoning_tokens_),
-      ban_armed_(other.ban_armed_) {}
+      answer_scanner_(other.answer_scanner_),
+      answer_met_(other.answer_met_),
+      budget_fired_(other.budget_fired_),
+      ban_armed_(other.ban_armed_),
+      ban_waiting_(other.ban_waiting_),
+      ban_opener_(other.ban_opener_) {}
 
 SamplerState& SamplerState::operator=(const SamplerState& other) {
   if (this == &other) {
@@ -568,18 +630,24 @@ SamplerState& SamplerState::operator=(const SamplerState& other) {
   }
   config_ = other.config_;
   constraint_state_ = other.constraint_state_;
+  constraint_layout_ = other.constraint_layout_;
   constraint_mask_ = other.constraint_mask_;
   constraint_restricts_ = other.constraint_restricts_;
   history_ = other.history_;
   penalty_counts_ = other.penalty_counts_;
-  candidate_scratch_.clear();
   rng_state_ = other.rng_state_;
   pending_sample_ = other.pending_sample_;
   reasoning_phase_ = other.reasoning_phase_;
   reasoning_remaining_ = other.reasoning_remaining_;
   reasoning_forced_ = other.reasoning_forced_;
+  reasoning_opener_ = other.reasoning_opener_;
+  cut_spaced_ = other.cut_spaced_;
+  banned_opener_ = other.banned_opener_;
+  banned_end_ = other.banned_end_;
   loop_guard_window_ = other.loop_guard_window_;
   loop_guard_armed_ = other.loop_guard_armed_;
+  loop_guard_waiting_ = other.loop_guard_waiting_;
+  loop_guard_opener_ = other.loop_guard_opener_;
   loop_guard_pending_ = other.loop_guard_pending_;
   loop_guard_forcing_ = other.loop_guard_forcing_;
   loop_guard_forced_ = other.loop_guard_forced_;
@@ -588,7 +656,12 @@ SamplerState& SamplerState::operator=(const SamplerState& other) {
   loop_guard_period_ = other.loop_guard_period_;
   loop_guard_repeats_ = other.loop_guard_repeats_;
   loop_guard_reasoning_tokens_ = other.loop_guard_reasoning_tokens_;
+  answer_scanner_ = other.answer_scanner_;
+  answer_met_ = other.answer_met_;
+  budget_fired_ = other.budget_fired_;
   ban_armed_ = other.ban_armed_;
+  ban_waiting_ = other.ban_waiting_;
+  ban_opener_ = other.ban_opener_;
   return *this;
 }
 
@@ -608,6 +681,9 @@ bool SamplerState::NeedsConstraintMask() const {
   if (!config_.constraint)
     return false;
   if (!constraint_mask_) {
+    if (config_.constraint->vocabulary->RefusesStop(
+            *config_.constraint->grammar, constraint_state_))
+      return true;
     constraint_mask_ = config_.constraint->Allowed(constraint_state_);
     constraint_restricts_ = std::ranges::any_of(
         *constraint_mask_, [](auto value) { return value == 0; });
@@ -664,6 +740,7 @@ void SamplerState::CopyDrawStateFrom(const SamplerState& other) noexcept {
 void SamplerState::ResetHistory(std::span<const TokenId> tokens) {
   if (config_.constraint)
     constraint_state_ = config_.constraint->grammar->Start();
+  constraint_layout_ = {};
   constraint_mask_.reset();
   pending_sample_.reset();
   StartReasoning();
@@ -679,21 +756,33 @@ void SamplerState::Accept(TokenId token) {
 
 std::optional<TokenId> SamplerState::ForcedToken() const noexcept {
   if (reasoning_phase_ == ReasoningPhase::kForcing)
-    return config_.reasoning_budget->forced[reasoning_forced_];
+    return ForcedEnd(*config_.reasoning_budget)[reasoning_forced_];
   if (loop_guard_forcing_)
-    return config_.reasoning_loop_guard->forced[loop_guard_forced_];
+    return ForcedEnd(*config_.reasoning_loop_guard)[loop_guard_forced_];
   return std::nullopt;
 }
 
 void SamplerState::StartReasoning() {
   reasoning_phase_ = ReasoningPhase::kOff;
+  reasoning_opener_ = 0;
+  cut_spaced_ = false;
+  banned_opener_.reset();
+  banned_end_.reset();
   // An empty match set arms nothing, so ban-only requests without a single
   // banned token keep today's path instruction for instruction.
   ban_armed_ = config_.reasoning_word_ban != nullptr &&
                std::ranges::any_of(config_.reasoning_word_ban->banned,
                                    [](bool banned) { return banned; });
+  ban_waiting_ = ban_armed_ && config_.reasoning_word_ban->opening.waits();
+  const auto first = [](const auto& control) {
+    return control && control->opening.in_message ? kInMessage : 0;
+  };
+  ban_opener_ = first(config_.reasoning_word_ban);
   loop_guard_window_.clear();
   loop_guard_armed_ = config_.reasoning_loop_guard != nullptr;
+  loop_guard_waiting_ =
+      loop_guard_armed_ && config_.reasoning_loop_guard->opening.waits();
+  loop_guard_opener_ = first(config_.reasoning_loop_guard);
   loop_guard_pending_ = false;
   loop_guard_forcing_ = false;
   loop_guard_forced_ = 0;
@@ -702,6 +791,9 @@ void SamplerState::StartReasoning() {
   loop_guard_period_ = 0;
   loop_guard_repeats_ = 0;
   loop_guard_reasoning_tokens_ = 0;
+  answer_scanner_ = AnswerScanner();
+  answer_met_ = false;
+  budget_fired_ = false;
   if (loop_guard_armed_) {
     // One reservation for the whole request: the window never grows past
     // max_period * repeats, so detection allocates nothing per token after
@@ -709,12 +801,18 @@ void SamplerState::StartReasoning() {
     const auto& guard = *config_.reasoning_loop_guard;
     loop_guard_window_.reserve(static_cast<std::size_t>(guard.max_period) *
                                guard.repeats);
+    answer_scanner_ = AnswerScanner(guard.answer);
   }
   const auto& budget = config_.reasoning_budget;
   if (!budget)
     return;
   reasoning_remaining_ = budget->tokens;
   reasoning_forced_ = 0;
+  if (budget->opening.waits()) {
+    reasoning_phase_ = ReasoningPhase::kWaitingOpen;
+    reasoning_opener_ = first(budget);
+    return;
+  }
   reasoning_phase_ = budget->tokens == 0 ? ReasoningPhase::kForcing
                                          : ReasoningPhase::kCounting;
   for (const auto token : budget->prompt)
@@ -724,7 +822,108 @@ void SamplerState::StartReasoning() {
 // Mirrors llama.cpp common_reasoning_budget_accept: the forcing phase advances
 // one forced token per accepted token, and a spent budget waits for a token
 // that completes its UTF-8 character.
-void SamplerState::AdvanceReasoning(TokenId token) {
+namespace {
+
+// One accepted token of a forced sequence; true when nothing is left to force.
+// A step that commits several tokens can hand over some behind the one that
+// started the forcing. They were not forced and must not use up the sequence,
+// but an end of the reasoning among them settles the matter.
+bool AdvanceForcedSequence(TokenId token, std::span<const TokenId> forced,
+                           std::span<const TokenId> ends, std::size_t& next) {
+  if (token == forced[next])
+    return ++next >= forced.size();
+  const auto is_end = [&](TokenId id) {
+    return std::ranges::find(ends, id) != ends.end();
+  };
+  if (is_end(token) || std::ranges::any_of(forced.first(next), is_end))
+    return true;
+  next = token == forced.front() ? 1 : 0;
+  return false;
+}
+
+}  // namespace
+
+SamplerState::Opening SamplerState::AdvanceOpening(
+    const ReasoningOpening& opening, TokenId token,
+    std::size_t* matched) noexcept {
+  const auto blank = [&](TokenId id) {
+    return opening.blank && id < opening.blank->size() && (*opening.blank)[id];
+  };
+  const bool inside = *matched != 0;
+  std::size_t size = opening.tokens.size();
+  if (const auto* header = opening.header.get()) {
+    if (*matched == kInMessage) {
+      if (token == header->text_end)
+        *matched = 0;
+      return Opening::kWaiting;
+    }
+    if (inside && blank(token))
+      return Opening::kWaiting;
+    *matched = HeaderEnd(*header, *matched, token);
+    size = header->text.size();
+    if (*matched != size && token == header->text_start) {
+      *matched = kInMessage;
+      return Opening::kWaiting;
+    }
+  } else {
+    // A line end that closes the opener may come joined with more white space.
+    const bool ends = inside && *matched + 1 == size &&
+                      blank(opening.tokens.back()) && blank(token);
+    *matched = token == opening.tokens[*matched] || ends ? *matched + 1
+               : token == opening.tokens.front()         ? 1
+                                                         : 0;
+  }
+  if (*matched == size) {
+    *matched = 0;
+    return Opening::kOpened;
+  }
+  return opening.leading_only && *matched == 0 && (inside || !blank(token))
+             ? Opening::kNever
+             : Opening::kWaiting;
+}
+
+void SamplerState::BanTags(const ReasoningOpening& opening,
+                           std::span<const TokenId> ends) {
+  if (opening.tokens.empty() || opening.header)
+    return;
+  banned_opener_ = opening.tokens.front();
+  // A model that wanted to think may do so in its answer and close it there.
+  if (opening.leading_only && !ends.empty())
+    banned_end_ = ends.front();
+}
+
+void SamplerState::CloseThoughts(const ReasoningOpening& opening,
+                                 std::span<const TokenId> forced,
+                                 std::span<const TokenId> ends) {
+  BanTags(opening, ends);
+  // No single token starts a header: the reply is watched for a further one.
+  const bool watch = config_.reasoning_budget && opening.header;
+  reasoning_phase_ =
+      watch ? ReasoningPhase::kWaitingOpen : ReasoningPhase::kOff;
+  reasoning_remaining_ = 0;
+  reasoning_opener_ = 0;
+  if (watch)
+    for (const auto token : forced)
+      (void)AdvanceOpening(opening, token, &reasoning_opener_);
+}
+
+static bool EndsBlank(const std::shared_ptr<const std::vector<bool>>& table,
+                      TokenId token) {
+  return table && token < table->size() && (*table)[token];
+}
+
+// Whether the thought that was running ended with this token. `ends` starts
+// with the thought's own end; the calls behind it are the grammar's to judge
+// where it follows the thought.
+static bool ThoughtEnded(TokenId token, std::span<const TokenId> ends,
+                         JsonConstraint::Thought place) {
+  if (place == JsonConstraint::Thought::kUnknown)
+    return std::ranges::find(ends, token) != ends.end();
+  return place == JsonConstraint::Thought::kOutside ||
+         (!ends.empty() && token == ends.front());
+}
+
+void SamplerState::AdvanceReasoning(TokenId token, Thought place) {
   // The loop guard won the race and its forced end is emitting: the budget
   // stands down, so exactly one forcing runs at a time. When the end
   // completes, the guard closes reasoning, as the budget's own forcing does.
@@ -734,16 +933,41 @@ void SamplerState::AdvanceReasoning(TokenId token) {
   switch (reasoning_phase_) {
     case ReasoningPhase::kOff:
       return;
+    case ReasoningPhase::kWaitingOpen:
+      switch (AdvanceOpening(budget.opening, token, &reasoning_opener_)) {
+        case Opening::kWaiting:
+          return;
+        case Opening::kOpened:
+          if (place == Thought::kOutside)
+            return;  // a tag in the client's data
+          reasoning_forced_ = 0;
+          cut_spaced_ = EndsBlank(budget.ends_blank, token);
+          reasoning_phase_ = reasoning_remaining_ == 0
+                                 ? ReasoningPhase::kForcing
+                                 : ReasoningPhase::kCounting;
+          return;
+        case Opening::kNever:
+          reasoning_phase_ = ReasoningPhase::kOff;
+          BanTags(budget.opening, budget.ends);
+          return;
+      }
+      return;
     case ReasoningPhase::kForcing:
-      if (++reasoning_forced_ >= budget.forced.size())
-        reasoning_phase_ = ReasoningPhase::kOff;
+      if (AdvanceForcedSequence(token, ForcedEnd(budget), budget.ends,
+                                reasoning_forced_))
+        CloseThoughts(budget.opening, ForcedEnd(budget), budget.ends);
       return;
     case ReasoningPhase::kCounting:
     case ReasoningPhase::kWaitingUtf8:
       break;
   }
-  if (std::ranges::find(budget.ends, token) != budget.ends.end()) {
-    reasoning_phase_ = ReasoningPhase::kOff;
+  if (ThoughtEnded(token, budget.ends, place)) {
+    if (budget.opening.leading_only)
+      BanTags(budget.opening, budget.ends);
+    reasoning_phase_ =
+        budget.opening.tokens.empty() || budget.opening.leading_only
+            ? ReasoningPhase::kOff
+            : ReasoningPhase::kWaitingOpen;
     return;
   }
   const bool complete = !budget.partial_utf8 ||
@@ -752,9 +976,12 @@ void SamplerState::AdvanceReasoning(TokenId token) {
   if (reasoning_phase_ == ReasoningPhase::kCounting &&
       --reasoning_remaining_ != 0)
     return;
-  if (complete) {
+  // Nothing is forced into a character, nor into a call that is being opened.
+  if (complete && place != Thought::kBoundary) {
     reasoning_phase_ = ReasoningPhase::kForcing;
     reasoning_forced_ = 0;
+    budget_fired_ = true;
+    cut_spaced_ = EndsBlank(budget.ends_blank, token);
   } else {
     reasoning_phase_ = ReasoningPhase::kWaitingUtf8;
   }
@@ -765,13 +992,25 @@ bool SamplerState::LoopGuardCharComplete(TokenId token) const noexcept {
   return !partial || token >= partial->size() || !(*partial)[token];
 }
 
+void SamplerState::FireLoopGuard(TokenId token, Thought place) noexcept {
+  loop_guard_armed_ = false;
+  loop_guard_pending_ =
+      !LoopGuardCharComplete(token) || place == Thought::kBoundary;
+  if (loop_guard_pending_)
+    return;
+  loop_guard_forcing_ = true;
+  loop_guard_forced_ = 0;
+  cut_spaced_ = EndsBlank(config_.reasoning_loop_guard->ends_blank, token);
+  loop_guard_fired_ = true;
+}
+
 // After every accepted generated token while the request is still reasoning.
-// The guard fires when, for some period P in [min_period, max_period], the
-// last P*repeats reasoning tokens are `repeats` identical copies of one
-// P-token block. Periods scan smallest-first from the most recent tokens, so
-// a genuine loop is found after a few compares; a per-token compare budget
-// of max_period * repeats bounds adversarial inputs.
-void SamplerState::AdvanceLoopGuard(TokenId token) {
+// The guard fires when the watched answers met their rule, or when, for some
+// period P in [min_period, max_period], the last P*repeats reasoning tokens are
+// `repeats` identical copies of one P-token block. Periods scan smallest-first
+// from the most recent tokens, so a genuine loop is found after a few compares;
+// a per-token compare budget of max_period * repeats bounds adversarial inputs.
+void SamplerState::AdvanceLoopGuard(TokenId token, Thought place) {
   const auto& guard = *config_.reasoning_loop_guard;
   // The token budget won the race: reasoning already forced its end or closed.
   // A closed budget with no natural end token cannot happen (only an end
@@ -784,20 +1023,45 @@ void SamplerState::AdvanceLoopGuard(TokenId token) {
     return;
   }
   if (loop_guard_forcing_) {
-    if (++loop_guard_forced_ >= guard.forced.size()) {
+    if (AdvanceForcedSequence(token, ForcedEnd(guard), guard.ends,
+                              loop_guard_forced_)) {
       loop_guard_forcing_ = false;
-      loop_guard_armed_ = false;
       loop_guard_pending_ = false;
+      loop_guard_window_.clear();
       // The forced end closed reasoning, as the budget's own forcing does:
       // answer tokens are never scanned and a lingering budget can no longer
       // spend mid-answer.
-      reasoning_phase_ = ReasoningPhase::kOff;
+      CloseThoughts(guard.opening, ForcedEnd(guard), guard.ends);
+      // Without a budget the guard itself looks out for the header of a
+      // further thought.
+      loop_guard_waiting_ = config_.reasoning_budget == nullptr &&
+                            guard.opening.header != nullptr;
+      loop_guard_armed_ = loop_guard_waiting_;
+      loop_guard_opener_ = 0;
+      if (loop_guard_waiting_)
+        for (const auto forced : ForcedEnd(guard))
+          (void)AdvanceOpening(guard.opening, forced, &loop_guard_opener_);
     }
     return;
   }
-  if (std::ranges::find(guard.ends, token) != guard.ends.end()) {
-    loop_guard_armed_ = false;
+  if (loop_guard_waiting_) {
+    const auto opening =
+        AdvanceOpening(guard.opening, token, &loop_guard_opener_);
+    loop_guard_waiting_ =
+        opening == Opening::kWaiting ||
+        (opening == Opening::kOpened && place == Thought::kOutside);
+    loop_guard_armed_ = opening != Opening::kNever;
+    return;
+  }
+  if (ThoughtEnded(token, guard.ends, place)) {
     loop_guard_pending_ = false;
+    loop_guard_waiting_ =
+        !guard.opening.tokens.empty() && !guard.opening.leading_only;
+    loop_guard_armed_ = loop_guard_waiting_;
+    loop_guard_window_.clear();
+    answer_scanner_ = AnswerScanner(guard.answer);
+    if (!loop_guard_fired_)
+      answer_met_ = false;
     return;
   }
   if (!loop_guard_armed_ && !loop_guard_pending_)
@@ -805,20 +1069,25 @@ void SamplerState::AdvanceLoopGuard(TokenId token) {
   ++loop_guard_seen_;
   const std::size_t cap =
       static_cast<std::size_t>(guard.max_period) * guard.repeats;
-  loop_guard_window_.push_back(token);
-  if (loop_guard_window_.size() > cap)
-    loop_guard_window_.erase(loop_guard_window_.begin());
+  if (cap != 0) {
+    loop_guard_window_.push_back(token);
+    if (loop_guard_window_.size() > cap)
+      loop_guard_window_.erase(loop_guard_window_.begin());
+  }
   if (loop_guard_pending_) {
-    // The loop was already found; only a token completing its UTF-8
+    // The reason was already found; only a token completing its UTF-8
     // character starts the forced end, exactly as the budget does.
-    if (LoopGuardCharComplete(token)) {
-      loop_guard_pending_ = false;
-      loop_guard_forcing_ = true;
-      loop_guard_forced_ = 0;
-      loop_guard_fired_ = true;
-    }
+    FireLoopGuard(token, place);
     return;
   }
+  if (guard.answer.times != 0 && answer_scanner_.Read((*guard.texts)[token])) {
+    answer_met_ = true;
+    loop_guard_reasoning_tokens_ = loop_guard_seen_;
+    FireLoopGuard(token, place);
+    return;
+  }
+  if (cap == 0)
+    return;
   const std::size_t n = loop_guard_window_.size();
   // Every period in [min, max] is checked on every token. A period whose last
   // token differs from the token one period back is rejected with one compare,
@@ -846,14 +1115,7 @@ void SamplerState::AdvanceLoopGuard(TokenId token) {
       loop_guard_period_ = period;
       loop_guard_repeats_ = guard.repeats;
       loop_guard_reasoning_tokens_ = loop_guard_seen_;
-      loop_guard_armed_ = false;
-      if (LoopGuardCharComplete(token)) {
-        loop_guard_forcing_ = true;
-        loop_guard_forced_ = 0;
-        loop_guard_fired_ = true;
-      } else {
-        loop_guard_pending_ = true;
-      }
+      FireLoopGuard(token, place);
       return;
     }
   }
@@ -864,10 +1126,18 @@ void SamplerState::AdvanceLoopGuard(TokenId token) {
 // completed forcing), or a fired guard whose forcing completed. Answer tokens
 // are never banned, and the forced message/end sequence itself bypasses the
 // ban through `ForcedToken()`.
-void SamplerState::AdvanceBan(TokenId token) {
+void SamplerState::AdvanceBan(TokenId token, Thought place) {
   const auto& ban = *config_.reasoning_word_ban;
-  if (std::ranges::find(ban.ends, token) != ban.ends.end()) {
-    ban_armed_ = false;
+  if (ban_waiting_) {
+    const auto opening = AdvanceOpening(ban.opening, token, &ban_opener_);
+    ban_waiting_ = opening == Opening::kWaiting ||
+                   (opening == Opening::kOpened && place == Thought::kOutside);
+    ban_armed_ = opening != Opening::kNever;
+    return;
+  }
+  if (ThoughtEnded(token, ban.ends, place)) {
+    ban_waiting_ = !ban.opening.tokens.empty() && !ban.opening.leading_only;
+    ban_armed_ = ban_waiting_;
     return;
   }
   if (config_.reasoning_budget != nullptr &&
@@ -882,25 +1152,31 @@ void SamplerState::AdvanceBan(TokenId token) {
 }
 
 void SamplerState::Accept(std::span<const TokenId> tokens) {
-  if (reasoning_phase_ != ReasoningPhase::kOff)
-    for (const auto token : tokens)
-      AdvanceReasoning(token);
-  if (config_.reasoning_loop_guard != nullptr &&
-      (loop_guard_armed_ || loop_guard_pending_ || loop_guard_forcing_))
-    for (const auto token : tokens)
-      AdvanceLoopGuard(token);
-  if (ban_armed_)
-    for (const auto token : tokens)
-      AdvanceBan(token);
-  if (config_.constraint) {
-    auto next = constraint_state_;
-    for (const auto token : tokens)
-      next = config_.constraint->vocabulary->Accept(
-          *config_.constraint->grammar, next, token);
-    if (next != constraint_state_) {
-      constraint_state_ = std::move(next);
-      constraint_mask_.reset();
-    }
+  const auto* grammar =
+      config_.constraint ? config_.constraint->grammar.get() : nullptr;
+  auto next = constraint_state_;
+  auto* const layout =
+      grammar && GrammarDraftEnabled() ? &constraint_layout_ : nullptr;
+  for (const auto token : tokens) {
+    if (grammar)
+      next =
+          config_.constraint->vocabulary->Accept(*grammar, next, token, layout);
+    const bool guards =
+        config_.reasoning_loop_guard != nullptr &&
+        (loop_guard_armed_ || loop_guard_pending_ || loop_guard_forcing_);
+    if (reasoning_phase_ == ReasoningPhase::kOff && !guards && !ban_armed_)
+      continue;
+    const auto place = grammar ? grammar->ThoughtAt(next) : Thought::kUnknown;
+    if (reasoning_phase_ != ReasoningPhase::kOff)
+      AdvanceReasoning(token, place);
+    if (guards)
+      AdvanceLoopGuard(token, place);
+    if (ban_armed_)
+      AdvanceBan(token, place);
+  }
+  if (grammar && next != constraint_state_) {
+    constraint_state_ = std::move(next);
+    constraint_mask_.reset();
   }
   if (config_.frequency_penalty != 0 || config_.presence_penalty != 0) {
     for (const auto token : tokens) {
@@ -917,7 +1193,19 @@ void SamplerState::Accept(std::span<const TokenId> tokens) {
     history_.insert(history_.end(), tokens.begin(), tokens.end());
     TrimHistory();
   }
-  RebuildPenaltyCounts();
+  // Accept already maintains generated counts in sorted order. Only a
+  // repetition window needs to re-mark or retire earlier entries.
+  if (config_.repeat_penalty != 1.0F)
+    RebuildPenaltyCounts();
+}
+
+GrammarProposal SamplerState::GrammarDraft(std::span<const TokenId> drafted,
+                                           std::size_t max_tokens) const {
+  // A forced reasoning end comes before anything the grammar expects.
+  if (!config_.constraint || !GrammarDraftEnabled() || ForcedToken())
+    return {.legal = drafted.size(), .tokens = {}};
+  return ProposeFromGrammar(*config_.constraint, constraint_state_,
+                            constraint_layout_, drafted, max_tokens);
 }
 
 SamplingDistribution SamplerState::Distribution(
@@ -926,6 +1214,10 @@ SamplingDistribution SamplerState::Distribution(
     if (*forced >= logits.size())
       throw std::invalid_argument("forced token exceeds vocabulary");
     return SamplingDistribution({{*forced, 1.0}}, 1.0);
+  }
+  if (const auto best = LegalArgmax(logits)) {
+    config_.Validate();
+    return SamplingDistribution({{*best, 1.0}}, 1.0);
   }
   if (NeedsConstraintMask()) {
     if (config_.temperature == 0) {
@@ -944,9 +1236,7 @@ SamplingDistribution SamplerState::Distribution(
   const bool needs_floor = config_.min_p > 0 && config_.min_keep > 1;
   if (config_.top_k == 0 && config_.top_p == 1 && !needs_floor)
     return LinearDistribution(logits);
-  auto working = *this;
-  working.PrepareSelected(logits);
-  auto& candidates = working.candidate_scratch_;
+  auto candidates = PrepareSelected(logits);
   const double maximum = candidates.front().value;
   double total = 0;
   for (auto& candidate : candidates) {
@@ -983,7 +1273,7 @@ SamplingDistribution SamplerState::Distribution(
   // end above still resolves; an all-banned shortlist fails closed below.
   std::vector<float> masked_logits;
   std::span<const float> selected = logits;
-  if (ban_armed_) {
+  if (ReasoningBanActive()) {
     for (std::size_t i = 0; i < token_ids.size(); ++i) {
       if (IsBanned(token_ids[i])) {
         masked_logits.assign(logits.begin(), logits.end());
@@ -1071,6 +1361,236 @@ void SamplerState::DeferSample(TokenId token, CapturedTokenLogprobs logprobs) {
       PendingSample{.token = token, .logprobs = std::move(logprobs)};
 }
 
+std::optional<TokenId> SamplerState::PresetToken(std::size_t vocab) {
+  if (const auto forced = ForcedToken()) {
+    if (*forced >= vocab)
+      throw std::invalid_argument("forced token exceeds vocabulary");
+    pending_sample_.reset();
+    return *forced;
+  }
+  if (pending_sample_) {
+    if (pending_sample_->token >= vocab) {
+      throw std::invalid_argument("pending sample exceeds vocabulary");
+    }
+    const auto token = pending_sample_->token;
+    // A padded vocabulary can defer a token the constraint vocabulary has no
+    // entry for; it can never be legal output, so it violates the grammar
+    // exactly like a refused token.
+    if (config_.constraint && !ConstraintAdmits(token))
+      throw std::runtime_error("pending sample violates JSON constraint");
+    pending_sample_.reset();
+    return token;
+  }
+  return std::nullopt;
+}
+
+bool SamplerState::GrammarLeavesMostTokens() const {
+  // A greedy step asks the grammar about its best token alone, and that one is
+  // nearly always allowed. A draw needs the best allowed tokens. In the text of
+  // an argument the grammar refuses few, and the top of the row holds them; at
+  // a name or a tag it refuses nearly all, and they may lie anywhere.
+  if (config_.temperature == 0.0F || !NeedsConstraintMask())
+    return true;
+  const auto mask = config_.constraint->Allowed(constraint_state_);
+  const auto allowed = static_cast<std::size_t>(
+      std::ranges::count_if(*mask, [](auto value) { return value != 0; }));
+  return allowed >= mask->size() / 2;
+}
+
+std::optional<float> SamplerState::PartialLogitSlack() const {
+  if (config_.logprobs || config_.repeat_penalty != 1.0F ||
+      config_.frequency_penalty != 0.0F || !PenaltiesOnlyLower() ||
+      ForcedToken() || !GrammarLeavesMostTokens())
+    return std::nullopt;
+  double slack = config_.presence_penalty;
+  if (config_.temperature > 0.0F) {
+    if (config_.top_k > 0 && config_.top_p < 1.0F) {
+      // A token that ends the nucleus of k candidates holds at least
+      // (1 - top_p) / k of the mass; the last factor leaves the k candidates
+      // below the floor two percent of the remainder.
+      const double k = std::max<double>(config_.top_k,
+                                        static_cast<double>(config_.min_keep));
+      slack += static_cast<double>(config_.temperature) *
+               std::log(k / (1.0 - static_cast<double>(config_.top_p)) / 0.02);
+    } else if (config_.min_p > 0.0F && config_.top_p >= 1.0F &&
+               config_.min_keep <= 1) {
+      slack -= static_cast<double>(config_.temperature) *
+                   std::log(static_cast<double>(config_.min_p)) -
+               1e-3;
+    } else if (config_.top_k != 1 || config_.min_keep > 1) {
+      return std::nullopt;
+    }
+  }
+  // Further down lies a large part of the vocabulary: reading the whole row
+  // is then the cheaper way. The ceiling serves temperature 1 with top-k 20,
+  // top-p 0.95 and the largest presence penalty (11.9), not temperature 1.5.
+  constexpr double kMaxSlack = 12.0;
+  if (!(slack <= kMaxSlack))
+    return std::nullopt;
+  return static_cast<float>(slack);
+}
+
+std::optional<SamplingDistribution> SamplerState::Distribution(
+    const PartialLogits& row) const {
+  if (row.ids.size() != row.logits.size())
+    throw std::invalid_argument("partial logits and token IDs differ in size");
+  if (const auto forced = ForcedToken()) {
+    if (*forced >= row.vocab)
+      throw std::invalid_argument("forced token exceeds vocabulary");
+    return SamplingDistribution({{*forced, 1.0}}, 1.0);
+  }
+  config_.Validate();
+  if (!PenaltiesOnlyLower() || !std::isfinite(row.floor))
+    return std::nullopt;
+  // What the grammar refuses leaves the row, as in ConstrainedLogits. A greedy
+  // step asks about its best token only, below.
+  const auto mask = config_.temperature != 0 && NeedsConstraintMask()
+                        ? config_.constraint->Allowed(constraint_state_)
+                        : nullptr;
+  // The known tokens at or above the floor after penalties. Penalties only
+  // lower a logit, so every other token stays below it.
+  const double floor = row.floor;
+  std::vector<Probability> known;
+  known.reserve(row.ids.size());
+  auto penalty = penalty_counts_.begin();
+  for (std::size_t i = 0; i < row.ids.size(); ++i) {
+    const TokenId token = row.ids[i];
+    if (token >= row.vocab || (i > 0 && token <= row.ids[i - 1]))
+      throw std::invalid_argument("partial logit token IDs must ascend");
+    if (!std::isfinite(row.logits[i]))
+      return std::nullopt;
+    if (IsBanned(token) || (mask && (token >= mask->size() || !(*mask)[token])))
+      continue;
+    penalty = std::lower_bound(
+        penalty, penalty_counts_.end(), token,
+        [](const TokenPenalty& p, TokenId id) { return p.token < id; });
+    const double value =
+        penalty != penalty_counts_.end() && penalty->token == token
+            ? Penalize(row.logits[i], config_, *penalty)
+            : static_cast<double>(row.logits[i]);
+    if (!std::isfinite(value))
+      throw std::runtime_error(
+          "sampling penalties produced a non-finite logit");
+    if (value >= floor)
+      known.push_back({token, value});
+  }
+  if (known.empty())
+    return std::nullopt;
+  if (config_.temperature == 0) {
+    // Ascending tokens: the first of equal values wins, as in SampleGreedy.
+    const auto best = std::ranges::max_element(known, {}, &Probability::value);
+    if (config_.constraint && !ConstraintAdmits(best->token))
+      return std::nullopt;
+    return SamplingDistribution({{best->token, 1.0}}, 1.0);
+  }
+  const double temperature = config_.temperature;
+  const double min_p_drop =
+      config_.min_p > 0
+          ? temperature * std::log(static_cast<double>(config_.min_p))
+          : -std::numeric_limits<double>::infinity();
+  if (config_.top_k == 0) {
+    // LinearDistribution: the min-p filter alone, in token order.
+    if (config_.top_p != 1.0F || config_.min_p <= 0 || config_.min_keep > 1)
+      return std::nullopt;
+    const double maximum =
+        std::ranges::max_element(known, {}, &Probability::value)->value;
+    const double threshold = maximum + min_p_drop;
+    if (floor > threshold)
+      return std::nullopt;
+    double total = 0;
+    for (auto& candidate : known) {
+      candidate.value =
+          candidate.value >= threshold
+              ? std::exp((candidate.value - maximum) / temperature)
+              : 0;
+      total += candidate.value;
+    }
+    return SamplingDistribution(std::move(known), total);
+  }
+  // PrepareSelected: the top-k list, sorted, then top-p, then min-p. The
+  // first known.size() entries of the complete list are `known`; `hidden`
+  // further ones lie below the floor.
+  const std::size_t limit = std::min(
+      row.vocab, std::max<std::size_t>({static_cast<std::size_t>(config_.top_k),
+                                        config_.min_keep, std::size_t{1}}));
+  if (known.size() > limit) {
+    std::ranges::partial_sort(
+        known, known.begin() + static_cast<std::ptrdiff_t>(limit),
+        IsBetterProbability);
+    known.resize(limit);
+  } else {
+    std::ranges::sort(known, IsBetterProbability);
+  }
+  const std::size_t hidden = limit - known.size();
+  const std::size_t minimum = MinimumKept(config_, limit);
+  if (minimum > known.size())
+    return std::nullopt;
+  const double maximum = known.front().value;
+  const auto weight = [&](double value) {
+    return std::exp((value - maximum) / temperature);
+  };
+  // How many entries stay; `limit` while no filter has cut the list.
+  std::size_t keep = limit;
+  if (config_.top_p < 1.0F && limit > 1) {
+    double sum = 0.0;
+    for (const auto& candidate : known)
+      sum += weight(candidate.value);
+    const double top_p = config_.top_p;
+    // With hidden entries the complete sum lies in [low, high]. The guard is
+    // far above the rounding of a sum of `limit` weights.
+    constexpr double kGuard = 1e-9;
+    const double low = hidden == 0 ? top_p * sum : top_p * sum * (1 - kGuard);
+    const double high =
+        hidden == 0
+            ? low
+            : top_p * (sum + static_cast<double>(hidden) * weight(floor)) *
+                  (1 + kGuard);
+    double cumulative = 0.0;
+    for (std::size_t kept = 1; kept <= known.size(); ++kept) {
+      cumulative += weight(known[kept - 1].value);
+      if (kept < minimum)
+        continue;
+      if (cumulative >= high) {
+        keep = kept;
+        break;
+      }
+      if (cumulative >= low)
+        return std::nullopt;
+    }
+  }
+  if (config_.min_p > 0 && keep > 1) {
+    const double threshold = maximum + min_p_drop;
+    std::size_t kept = 0;
+    while (kept < std::min(keep, known.size()) &&
+           known[kept].value >= threshold)
+      ++kept;
+    // Hidden entries are below the floor: a lower threshold may keep some.
+    if (kept == known.size() && kept < keep && threshold < floor)
+      return std::nullopt;
+    keep = std::min(keep, std::max(kept, minimum));
+  }
+  if (keep > known.size())
+    return std::nullopt;
+  known.resize(keep);
+  double total = 0;
+  for (auto& candidate : known) {
+    candidate.value = weight(candidate.value);
+    total += candidate.value;
+  }
+  return SamplingDistribution(std::move(known), total);
+}
+
+std::optional<TokenId> SamplerState::Sample(const PartialLogits& row) {
+  config_.Validate();
+  if (const auto token = PresetToken(row.vocab))
+    return token;
+  const auto distribution = Distribution(row);
+  if (!distribution)
+    return std::nullopt;
+  return config_.temperature == 0 ? distribution->best_token()
+                                  : distribution->Sample(&rng_state_);
+}
+
 TokenId SamplerState::Sample(std::span<const float> logits) {
   config_.Validate();
   if (logits.empty()) {
@@ -1080,28 +1600,8 @@ TokenId SamplerState::Sample(std::span<const float> logits) {
       static_cast<std::size_t>(std::numeric_limits<TokenId>::max())) {
     throw std::invalid_argument("logit distribution exceeds token ID range");
   }
-  if (const auto forced = ForcedToken()) {
-    if (*forced >= logits.size())
-      throw std::invalid_argument("forced token exceeds vocabulary");
-    pending_sample_.reset();
-    return *forced;
-  }
-  if (pending_sample_) {
-    if (pending_sample_->token >= logits.size()) {
-      throw std::invalid_argument("pending sample exceeds vocabulary");
-    }
-    const auto token = pending_sample_->token;
-    if (config_.constraint) {
-      const auto mask = config_.constraint->Allowed(constraint_state_);
-      // A padded vocabulary can defer a token the constraint vocabulary has
-      // no entry for; it can never be legal output, so it violates the
-      // grammar exactly like a mask-rejected token.
-      if (token >= mask->size() || !(*mask)[token])
-        throw std::runtime_error("pending sample violates JSON constraint");
-    }
-    pending_sample_.reset();
-    return token;
-  }
+  if (const auto token = PresetToken(logits.size()))
+    return *token;
   if (config_.constraint) {
     const auto distribution = Distribution(logits);
     return config_.temperature == 0 ? distribution.best_token()
@@ -1214,6 +1714,25 @@ TokenId SamplerState::SampleGreedy(std::span<const float> logits) const {
   return best_token;
 }
 
+bool SamplerState::ConstraintAdmits(TokenId token) const {
+  const auto& constraint = *config_.constraint;
+  return token < constraint.vocabulary->size() &&
+         constraint.vocabulary->Allows(*constraint.grammar, constraint_state_,
+                                       token);
+}
+
+std::optional<TokenId> SamplerState::LegalArgmax(
+    std::span<const float> logits) const {
+  // Most replies follow the grammar on their own: the best token of the whole
+  // row, once the grammar admits it, is also the best one of the masked row.
+  if (!config_.constraint || config_.temperature != 0 ||
+      !LegalArgmaxDecides() ||
+      logits.size() < config_.constraint->vocabulary->size())
+    return std::nullopt;
+  const auto best = SampleGreedy(logits);
+  return ConstraintAdmits(best) ? std::optional(best) : std::nullopt;
+}
+
 TokenId SamplerState::SampleConstrainedGreedy(
     std::span<const float> logits) const {
   const auto mask = config_.constraint->Allowed(constraint_state_);
@@ -1254,13 +1773,24 @@ SamplingDistribution SamplerState::LinearDistribution(
   std::vector<Probability> candidates;
   // For large unmodified rows the min-p filter usually keeps very few
   // candidates. Preserve token order and double-precision normalization,
-  // but avoid writing and compacting a full vocabulary of zero weights.
-  if (config_.min_p > 0 && logits.size() >= 32768 && penalty_counts_.empty() &&
-      !ban_armed_) {
+  // but avoid writing and compacting a full vocabulary of zero weights. A
+  // banned token is seldom among them; only then the whole row is walked.
+  if (config_.min_p > 0 && logits.size() >= 32768 && penalty_counts_.empty()) {
     float peak = -std::numeric_limits<float>::infinity();
-    for (const float v : logits) {
-      if (std::isfinite(v))
-        peak = std::max(peak, v);
+    for (std::size_t begin = 0; begin < logits.size(); begin += kSkipBlock) {
+      const auto block =
+          logits.subspan(begin, std::min(kSkipBlock, logits.size() - begin));
+      const float maximum = BlockMaximum(block);
+      if (maximum == std::numeric_limits<float>::infinity()) {
+        // An infinite logit is masked. Recover the best finite value in
+        // this block, which can still contain the winning token.
+        for (const float v : block) {
+          if (std::isfinite(v))
+            peak = std::max(peak, v);
+        }
+      } else {
+        peak = std::max(peak, maximum);
+      }
     }
     if (!std::isfinite(peak))
       throw std::runtime_error("logit distribution contains no finite values");
@@ -1269,25 +1799,33 @@ SamplingDistribution SamplerState::LinearDistribution(
                                  std::log(static_cast<double>(config_.min_p));
     candidates.reserve(64);
     double total = 0;
-    for (std::size_t i = 0; i < logits.size(); ++i) {
+    bool banned = false;
+    for (std::size_t i = 0; i < logits.size() && !banned; ++i) {
       const double v = logits[i];
       if (v >= threshold && std::isfinite(v)) {
+        banned = IsBanned(static_cast<TokenId>(i));
         const double weight = std::exp((v - peak) / config_.temperature);
         candidates.push_back({static_cast<TokenId>(i), weight});
         total += weight;
       }
     }
-    return SamplingDistribution(std::move(candidates), total);
+    if (!banned)
+      return SamplingDistribution(std::move(candidates), total);
+    candidates.clear();
   }
   candidates.reserve(logits.size());
   double maximum = -std::numeric_limits<double>::infinity();
+  // Penalties are sorted by token. Walk the sparse list once, including
+  // entries skipped because their logits were masked or non-finite.
+  auto penalty = penalty_counts_.begin();
   for (std::size_t i = 0; i < logits.size(); ++i) {
     if (!std::isfinite(logits[i]) || IsBanned(static_cast<TokenId>(i)))
       continue;
-    const double value =
-        penalty_counts_.empty()
-            ? static_cast<double>(logits[i])
-            : AdjustedLogit(static_cast<TokenId>(i), logits[i]);
+    while (penalty != penalty_counts_.end() && penalty->token < i)
+      ++penalty;
+    const double value = penalty != penalty_counts_.end() && penalty->token == i
+                             ? Penalize(logits[i], config_, *penalty)
+                             : static_cast<double>(logits[i]);
     if (!std::isfinite(value))
       throw std::runtime_error(
           "sampling penalties produced a non-finite logit");
@@ -1312,8 +1850,9 @@ SamplingDistribution SamplerState::LinearDistribution(
   return SamplingDistribution(std::move(candidates), total);
 }
 
-void SamplerState::PrepareSelected(std::span<const float> logits) {
-  candidate_scratch_.clear();
+std::vector<Probability> SamplerState::PrepareSelected(
+    std::span<const float> logits) const {
+  std::vector<Probability> candidates;
   // Vocabulary IDs and sparse penalties are both sorted. Walk them together
   // instead of searching the penalties for every vocabulary entry.
   const auto adjusted_at = [&](std::size_t index, auto& penalty) {
@@ -1338,8 +1877,8 @@ void SamplerState::PrepareSelected(std::span<const float> logits) {
     }
   };
   const auto select_best = [&](std::size_t limit) {
-    candidate_scratch_.clear();
-    candidate_scratch_.reserve(limit);
+    candidates.clear();
+    candidates.reserve(limit);
     auto penalty = penalty_counts_.begin();
     const auto offer = [&](std::size_t index) {
       if (!std::isfinite(logits[index]) ||
@@ -1350,15 +1889,15 @@ void SamplerState::PrepareSelected(std::span<const float> logits) {
           .token = static_cast<TokenId>(index),
           .value = adjusted_at(index, penalty),
       };
-      if (candidate_scratch_.size() < limit) {
-        candidate_scratch_.push_back(candidate);
-        std::push_heap(candidate_scratch_.begin(), candidate_scratch_.end(),
+      if (candidates.size() < limit) {
+        candidates.push_back(candidate);
+        std::push_heap(candidates.begin(), candidates.end(),
                        IsBetterProbability);
-      } else if (IsBetterProbability(candidate, candidate_scratch_.front())) {
-        std::pop_heap(candidate_scratch_.begin(), candidate_scratch_.end(),
+      } else if (IsBetterProbability(candidate, candidates.front())) {
+        std::pop_heap(candidates.begin(), candidates.end(),
                       IsBetterProbability);
-        candidate_scratch_.back() = candidate;
-        std::push_heap(candidate_scratch_.begin(), candidate_scratch_.end(),
+        candidates.back() = candidate;
+        std::push_heap(candidates.begin(), candidates.end(),
                        IsBetterProbability);
       }
     };
@@ -1370,31 +1909,31 @@ void SamplerState::PrepareSelected(std::span<const float> logits) {
       // cannot beat the weakest kept entry. Every kept entry has a lower token
       // ID, so an equal later value loses the tie as well. NaN never raises the
       // block maximum and +inf keeps the block for the exact per-token path.
-      if (candidate_scratch_.size() == limit &&
+      if (candidates.size() == limit &&
           (penalty == penalty_counts_.end() || penalty->token >= end)) {
         const float maximum = BlockMaximum(logits.subspan(begin, end - begin));
-        if (static_cast<double>(maximum) <= candidate_scratch_.front().value)
+        if (static_cast<double>(maximum) <= candidates.front().value)
           continue;
       }
       for (std::size_t index = begin; index < end; ++index)
         offer(index);
     }
-    std::ranges::sort(candidate_scratch_, IsBetterProbability);
+    std::ranges::sort(candidates, IsBetterProbability);
   };
-  const auto select_all = [&]() {
-    candidate_scratch_.clear();
-    candidate_scratch_.reserve(logits.size());
+  const auto collect_all = [&]() {
+    candidates.clear();
+    candidates.reserve(logits.size());
     for_each_adjusted([&](std::size_t index, double adjusted) {
-      candidate_scratch_.push_back({
+      candidates.push_back({
           .token = static_cast<TokenId>(index),
           .value = adjusted,
       });
     });
-    std::ranges::sort(candidate_scratch_, IsBetterProbability);
   };
 
   double full_softmax_sum = 0.0;
   bool has_full_softmax_sum = false;
+  bool partition_top_p = false;
   if (config_.top_k > 0) {
     const std::size_t keep = std::min(
         logits.size(),
@@ -1426,28 +1965,45 @@ void SamplerState::PrepareSelected(std::span<const float> logits) {
     select_best(initial_keep);
 
     double selected_mass = 0.0;
-    for (const auto& candidate : candidate_scratch_) {
+    for (const auto& candidate : candidates) {
       selected_mass +=
           std::exp((candidate.value - maximum) / config_.temperature);
     }
     if (selected_mass < static_cast<double>(config_.top_p) * full_softmax_sum) {
-      select_all();
+      collect_all();
+      partition_top_p = true;
     }
   } else {
-    select_all();
+    collect_all();
+    std::ranges::sort(candidates, IsBetterProbability);
   }
-  if (candidate_scratch_.empty()) {
+  if (candidates.empty()) {
     throw std::runtime_error("logit distribution contains no finite values");
   }
 
-  std::size_t keep = candidate_scratch_.size();
-  const std::size_t minimum = MinimumKept(config_, candidate_scratch_.size());
+  std::size_t keep = candidates.size();
+  const std::size_t minimum = MinimumKept(config_, candidates.size());
   if (config_.top_p < 1.0F && keep > 1) {
-    const double maximum = candidate_scratch_.front().value;
+    // When 256 candidates cannot cover the target, sort only the bands
+    // needed to reach it. The total order includes the token id, so even
+    // ties are accumulated in exactly the order of a full sort.
+    std::size_t sorted = partition_top_p ? 0 : keep;
+    const auto extend = [&]() {
+      const auto end = std::min(keep, std::max<std::size_t>(4096, sorted * 4));
+      auto rest = std::span(candidates).subspan(sorted);
+      if (end < keep)
+        std::ranges::nth_element(rest, rest.begin() + (end - sorted),
+                                 IsBetterProbability);
+      std::ranges::sort(rest.first(end - sorted), IsBetterProbability);
+      sorted = end;
+    };
+    if (sorted == 0)
+      extend();
+    const double maximum = candidates.front().value;
     double sum = full_softmax_sum;
     if (!has_full_softmax_sum) {
       sum = 0.0;
-      for (const auto& candidate : candidate_scratch_) {
+      for (const auto& candidate : candidates) {
         sum += std::exp((candidate.value - maximum) / config_.temperature);
       }
     }
@@ -1455,7 +2011,9 @@ void SamplerState::PrepareSelected(std::span<const float> logits) {
     double cumulative = 0.0;
     std::size_t top_p_keep = 0;
     while (top_p_keep < keep) {
-      cumulative += std::exp((candidate_scratch_[top_p_keep].value - maximum) /
+      if (top_p_keep == sorted)
+        extend();
+      cumulative += std::exp((candidates[top_p_keep].value - maximum) /
                              config_.temperature);
       ++top_p_keep;
       if (top_p_keep >= minimum && cumulative >= target) {
@@ -1465,17 +2023,17 @@ void SamplerState::PrepareSelected(std::span<const float> logits) {
     keep = top_p_keep;
   }
   if (config_.min_p > 0.0F && keep > 1) {
-    const double threshold = candidate_scratch_.front().value +
+    const double threshold = candidates.front().value +
                              static_cast<double>(config_.temperature) *
                                  std::log(static_cast<double>(config_.min_p));
     std::size_t min_p_keep = 0;
-    while (min_p_keep < keep &&
-           candidate_scratch_[min_p_keep].value >= threshold) {
+    while (min_p_keep < keep && candidates[min_p_keep].value >= threshold) {
       ++min_p_keep;
     }
     keep = std::min(keep, std::max(min_p_keep, minimum));
   }
-  candidate_scratch_.resize(keep);
+  candidates.resize(keep);
+  return candidates;
 }
 
 std::uint64_t NextRandom(std::uint64_t* state) {

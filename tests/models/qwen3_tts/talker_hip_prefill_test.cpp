@@ -20,6 +20,9 @@
 #include "src/models/qwen3_tts/hip/talker_ops.hpp"
 #include "src/models/qwen3_tts/hip/talker_runtime.hpp"
 #include "src/models/qwen3_tts/tokenizer.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 namespace {
 
@@ -368,7 +371,7 @@ Comparison Compare(std::span<const float> actual,
     expected_norm += static_cast<double>(expected[index]) * expected[index];
     const float error = std::abs(actual[index] - expected[index]);
     absolute_error += error;
-    maximum_error = std::max(maximum_error, error);
+    maximum_error = std::max(maximum_error, OrInf(error));
   }
   return {
       .cosine = dot / std::sqrt(actual_norm * expected_norm),

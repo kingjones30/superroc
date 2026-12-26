@@ -12,22 +12,24 @@
 
 namespace superroc::hip {
 
+/// Buffers of one forward. `slots` is the number of routed experts, `ff` the
+/// larger of the routed and the shared expert's width.
 struct KatMtpMoeScratch {
-  float* logits{nullptr};
-  int* ids{nullptr};
-  float* weights{nullptr};
-  float* sig{nullptr};
-  float* gate{nullptr};
-  float* up{nullptr};
-  float* act{nullptr};
-  float* hidden{nullptr};
+  float* logits{nullptr};   // [experts]
+  int* ids{nullptr};        // [slots]
+  float* weights{nullptr};  // [slots]
+  float* sig{nullptr};      // [1]
+  float* gate{nullptr};     // [slots * ff]
+  float* up{nullptr};       // [slots * ff]
+  float* act{nullptr};      // [slots * ff]
+  float* hidden{nullptr};   // [slots * hidden]
 };
 
 // KAT-MTP: one-token MoE FFN for the embedded nextn block. Same math as the
 // trunk's MoE (the top-k router and the sigmoid-gated shared expert) but a
-// different kernel: a per-expert Q8 GEMM driven from a host loop, with one
-// D2H readback and stream sync per draft token, so ulp differences vs the
-// trunk are expected. Writes `out` (it does not add into a residual).
+// different kernel: FP32 dots over the Q8 experts, all routed experts in one
+// launch per stage, so ulp differences vs the trunk are expected. Writes `out`
+// (it does not add into a residual).
 void LaunchKatMtpMoeFfn(const models::QwenLayerWeights& layer,
                         const core::ModelConfig& config, const float* normed,
                         float* out, const KatMtpMoeScratch& scratch,

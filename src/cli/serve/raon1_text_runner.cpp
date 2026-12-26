@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/native_messages.hpp"
 #include "src/core/gguf_identity.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/tokenizer.hpp"
@@ -82,21 +83,6 @@ struct Raon1RunnerSnapshot final : public TextRunnerSnapshot {
   std::uint32_t position{0};
 };
 
-std::string ToRaonRoleName(tokenization::ChatRole role) {
-  switch (role) {
-    case tokenization::ChatRole::kSystem:
-    case tokenization::ChatRole::kDeveloper:
-      return "system";
-    case tokenization::ChatRole::kUser:
-      return "user";
-    case tokenization::ChatRole::kAssistant:
-      return "assistant";
-    case tokenization::ChatRole::kTool:
-      return "tool";
-  }
-  return "user";
-}
-
 }  // namespace
 
 TextRunnerMeasuredResources Raon1RunnerState::MeasuredResources()
@@ -149,6 +135,8 @@ TextRunnerDescriptor Raon1TextRunner::Descriptor() const {
   // request restores it and prefills only the new tokens.
   d.capabilities.snapshot = true;
   d.capabilities.fork = true;
+  // Every copy is a host buffer of its own: dropping one frees its memory.
+  d.capabilities.snapshot_device_copies = true;
   // A finished turn keeps its live session (RDA state + MLA latent rows) and
   // the next turn prefills only the tokens past the shared prefix.
   d.capabilities.prefix_reuse = true;
@@ -177,10 +165,9 @@ TextRunnerResourceClaim Raon1TextRunner::ResourceClaim() const {
   c.state_capacity_bytes = std::nullopt;
   c.per_request_state_bytes = std::nullopt;
   c.temporary_scratch_bytes = std::nullopt;
-  // Eight snapshots at a 2,600-token prompt (the seat follow-up probe): each
-  // is the RDA state plus the MLA rows, tokens and logits the engine reports.
-  c.retained_snapshot_capacity_bytes =
-      8 * model_->SnapshotBytesAt(/*position=*/2600);
+  // The copies are host buffers of their own, so free memory limits them. With
+  // little of it, eight conversations of 2,600 tokens stay.
+  ClaimHostSnapshots(c, 8 * model_->SnapshotBytesAt(2600));
   c.requires_device_runtime_lock =
       model_->backend() == models::raon1::BackendKind::kRocm;
   return c;
@@ -210,6 +197,11 @@ std::vector<TextRunnerToken> Raon1TextRunner::Tokenize(
   return tokenizer_->Encode(text);
 }
 
+std::vector<TextRunnerToken> Raon1TextRunner::TokenizeText(
+    std::string_view text) const {
+  return tokenizer_->Encode(text, {.parse_special_tokens = false});
+}
+
 std::optional<TextRunnerToken> Raon1TextRunner::RawPromptBos() const {
   return tokenizer_->RawPromptBos();
 }
@@ -223,23 +215,8 @@ std::optional<std::vector<TextRunnerToken>> Raon1TextRunner::RenderAndTokenize(
   // sampling; a request without tools renders exactly as before.
   std::vector<rchat::Message> messages;
   messages.reserve(request.messages.size());
-  for (const auto& m : request.messages) {
-    rchat::Message out;
-    out.role = ToRaonRoleName(m.role);
-    out.content = m.content;
-    out.reasoning = m.thought;
-    out.tool_calls.reserve(m.tool_calls.size());
-    for (const auto& c : m.tool_calls) {
-      rchat::ToolCall call;
-      call.name = c.name;
-      call.arguments.reserve(c.arguments.size());
-      for (const auto& a : c.arguments) {
-        call.arguments.push_back({a.name, a.value});
-      }
-      out.tool_calls.push_back(std::move(call));
-    }
-    messages.push_back(std::move(out));
-  }
+  for (const auto& m : request.messages)
+    messages.push_back(NativeMessage<rchat::Message>(m));
 
   std::vector<rchat::Tool> tools;
   tools.reserve(request.tools.size());
@@ -341,7 +318,13 @@ TextPrefillStep Raon1TextRunner::Prefill(
         "raon1: prefill offset does not match the session position");
   }
 
-  const std::size_t end = std::min(prompt.size(), offset + max_input_tokens);
+  // One engine chunk per step: the passes are the ones a longer step would
+  // run, and a request that arrives waits for one of them instead of the
+  // whole prompt.
+  const std::size_t end = std::min(
+      prompt.size(),
+      offset + std::min<std::size_t>(max_input_tokens,
+                                     models::raon1::PrefillChunkTokens()));
   if (end > offset) {
     // Session::EvaluateBatch runs the batched prompt pass in chunks, or the
     // token-by-token decode step with SUPERROC_RAON_BATCHED_PREFILL=0, so both
@@ -412,6 +395,11 @@ std::size_t Raon1TextRunner::CheckpointPosition(
 std::size_t Raon1TextRunner::SnapshotPayloadBytes(
     const TextRunnerState& state) const {
   return RequireRaon1State(state).session().SnapshotBytes();
+}
+
+std::optional<std::size_t> Raon1TextRunner::SavedConversationBytes(
+    std::size_t tokens, const TextRunnerState*) const {
+  return model_->SnapshotBytesAt(static_cast<std::uint32_t>(tokens));
 }
 
 std::unique_ptr<TextRunnerSnapshot> Raon1TextRunner::Snapshot(

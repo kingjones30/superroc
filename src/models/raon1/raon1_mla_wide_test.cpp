@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "src/models/ling3/kernels/ling3_mla.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace {
 
@@ -112,7 +113,8 @@ float RelMax(const std::vector<float>& a, const std::vector<float>& b) {
   float diff = 0.0f;
   for (std::size_t i = 0; i < a.size(); ++i) {
     scale = std::max(scale, std::max(std::fabs(a[i]), std::fabs(b[i])));
-    diff = std::max(diff, std::fabs(a[i] - b[i]));
+    // A NaN difference must fail the gate, not read as zero.
+    diff = std::max(diff, superroc::test::OrInf(std::fabs(a[i] - b[i])));
   }
   return diff / std::max(scale, 1e-30f);
 }

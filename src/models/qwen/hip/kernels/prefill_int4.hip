@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/core/amd/wmma.hpp"
 #include "src/models/qwen/hip/ops/prefill_int4.hpp"
 
 #include <hip/hip_fp16.h>
@@ -10,6 +11,7 @@
 
 #include "src/core/hip_launch_check.hpp"
 #include "src/models/qwen/hip/detail/int4_route_file.hpp"
+#include "src/core/rocm_fp4/fp4_steps.hpp"
 
 // Waves exchange data through LDS only, so a barrier needs no global cache invalidate.
 __device__ __forceinline__ __attribute__((convergent)) void Int4LdsBarrier() {
@@ -29,19 +31,17 @@ __device__ __forceinline__ float Int4Ue4m3(std::uint32_t e) {
     return 0.F;
   const std::uint32_t exp = (e >> 3U) & 15U, man = e & 7U;
   if (exp == 0U)
-    return static_cast<float>(man) * (1.F / 1024.F);
+    return static_cast<float>(man) * SUPERROC_FP4_STEPS.low;
   union {
     std::uint32_t u;
     float f;
   } cast;
-  cast.u = ((exp + 119U) << 23U) | (man << 20U);
+  cast.u = ((exp + SUPERROC_FP4_STEPS.float_exponent) << 23U) | (man << 20U);
   return cast.f;
 }
-// FP4 code: 0..7 map to 0,1,2,3,4,6,8,10 and bit 3 is the sign.
+// FP4 code: the step of the set in use (fp4_steps.hpp).
 __device__ __forceinline__ float Int4Code(std::uint32_t nibble) {
-  const std::uint32_t m = nibble & 7U;
-  const float v = m <= 4U ? static_cast<float>(m) : static_cast<float>((m - 2U) * 2U);
-  return (nibble & 8U) != 0U ? -v : v;
+  return static_cast<float>(::superroc::core::Fp4StepOf(SUPERROC_FP4_STEPS, nibble));
 }
 __device__ __forceinline__ std::uint64_t Int4Nibble(float v, float step) {
   const float q = fminf(fmaxf(floorf(v / step + 0.5F), -7.F), 7.F);
@@ -487,7 +487,7 @@ __launch_bounds__(WM* WN * 32) __global__ void Int4GemmKernel(
         const Int4V2 b = *reinterpret_cast<const Int4V2*>(&s_b[ks][wt * WTS + j][sl]);
 #pragma unroll
         for (int i = 0; i < WRS; ++i)
-          acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, b, true, a[i], acc[i][j], false);
+          acc[i][j] = SR_WMMA_I4(true, b, true, a[i], acc[i][j], false);
         __builtin_amdgcn_sched_barrier(0);
       }
     }
@@ -652,7 +652,7 @@ __launch_bounds__(WM* WN * 32) __global__ void Int4GemmKernel(
         const Int4V2 b = *reinterpret_cast<const Int4V2*>(&s_b[stage][ks][wt * WTS + j][sl]);
 #pragma unroll
         for (int i = 0; i < WRS; ++i)
-          acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, b, true, a[i], acc[i][j], false);
+          acc[i][j] = SR_WMMA_I4(true, b, true, a[i], acc[i][j], false);
         __builtin_amdgcn_sched_barrier(0);
       }
     }

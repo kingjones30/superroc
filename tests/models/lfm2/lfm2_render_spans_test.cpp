@@ -3,6 +3,7 @@
 // the real turn and tool-call markers stay framing. CPU only, no model file.
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/models/lfm2/lfm2_chat.hpp"
@@ -116,6 +117,47 @@ int main() {
                 v1_out->compare(v1_out->size() - 22, 22,
                                 "<|im_start|>assistant\n") == 0,
             "v1 generation prompt is plain assistant");
+    }
+  }
+  // Thinking off closes a think block only for a model that thinks. The two
+  // 1.2B models share a template, so the name decides; one published Instruct
+  // file is named by a hash.
+  {
+    using superroc::tokenization::Lfm2TemplateVariantFor;
+    constexpr std::string_view k12 =
+        "ba551d58630afa3190b1be3602e28301f3d2e9bbac978dfc49d6d825171648b6";
+    struct Case {
+      std::string_view sha, name, variant, off;
+    };
+    // Where the model opens its thought itself, the closed one says something.
+    const std::string closed =
+        "<think>" + std::string(superroc::tokenization::kClosedThought) +
+        "</think>";
+    for (const Case& c : {
+             Case{k12, "LFM2.5 1.2B Instruct Instruct", "lfm2.5-1.2b-instruct",
+                  ""},
+             Case{k12, "4cd563d5a96af9e7c738b76cd89a0a200db7608f",
+                  "lfm2.5-1.2b-instruct", ""},
+             Case{k12, "LFM2.5-1.2B-Thinking", "lfm2.5-1.2b-thinking", closed},
+             Case{l24->sha256, "LFM2-24B-A2B", "lfm2-24b-a2b", ""},
+             Case{superroc::tokenization::kLfm2ChatTemplateSha256,
+                  "LFM2.5 2.6B", "lfm2.5-24b-a2b", "<think></think>"},
+             Case{"unknown", "My LFM2.5-8B-A1B tune", "lfm2.5-8b-a1b", closed},
+             Case{"unknown", "my lfm2.5 1.2b tune", "lfm2.5-1.2b-instruct", ""},
+             Case{"unknown", "LFM2.5-1.2B-thinking tune",
+                  "lfm2.5-1.2b-thinking", closed},
+         }) {
+      const auto& variant = Lfm2TemplateVariantFor(c.sha, c.name);
+      Check(variant.name == c.variant,
+            std::string(c.name) + " renders as " + std::string(variant.name));
+      superroc::tokenization::ChatTemplateOptions off;
+      off.enable_thinking = false;
+      const auto out = superroc::tokenization::Lfm2Render(
+          messages, tools, off, &error, nullptr, variant);
+      Check(out.has_value() &&
+                out->ends_with("<|im_start|>assistant\n" + std::string(c.off)),
+            std::string(c.name) + " with thinking off ends in '" +
+                std::string(c.off) + "'");
     }
   }
   std::cout << (failures == 0 ? "lfm2_render_spans_test: passed\n"

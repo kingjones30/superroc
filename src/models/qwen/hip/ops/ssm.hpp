@@ -13,7 +13,9 @@
 
 namespace superroc::hip {
 
-inline constexpr std::size_t kSsmReplayCapacity = 16;
+inline constexpr std::size_t kSsmReplayCapacity = 64;
+static_assert((kSsmReplayCapacity & (kSsmReplayCapacity - 1)) == 0,
+              "the replay log wraps with a mask");
 
 struct SsmReplayCapture {
   float* qkv{nullptr};
@@ -25,8 +27,7 @@ struct SsmReplayCapture {
 
 /// Where one pass leaves its recurrent state at an inner row, for a prompt
 /// checkpoint inside the pass. `rows` counts the pass's rows before the
-/// checkpoint; zero means none. Both buffers hold every SSM layer, as the live
-/// state buffers do.
+/// checkpoint. Both buffers hold every SSM layer, as the live state buffers do.
 struct SsmPassCheckpoint {
   std::uint32_t rows{0};
   float* conv{nullptr};
@@ -81,7 +82,18 @@ void LaunchFusedSSMInputProjections(
     const void* beta_w, core::GgmlType beta_type, const float* x,
     float* qkv_out, float* gate_out, float* alpha_out, float* beta_out,
     std::size_t hidden_size, std::size_t qkv_size, std::size_t inner_size,
-    std::size_t time_step_rank, hipStream_t stream = nullptr);
+    std::size_t time_step_rank, hipStream_t stream = nullptr,
+    bool prepared = false);
+
+/// The F32 alpha and beta products of `rows` rows in one launch. They add
+/// in the order of LaunchFusedSSMInputProjections, so a row gets the bits it
+/// gets when it is decoded alone; the general F32 product adds in another order
+/// and differs in the last bit.
+void LaunchSsmControlRows(const void* alpha_w, const void* beta_w,
+                          const float* x, float* alpha_out, float* beta_out,
+                          std::size_t rows, std::size_t hidden_size,
+                          std::size_t time_step_rank,
+                          hipStream_t stream = nullptr);
 
 /// Runs `rows` consecutive verification rows through the conv and DeltaNet
 /// recurrence in a single pair of launches. Each row's arithmetic and its order
@@ -159,6 +171,8 @@ void LaunchBatchedSSMConvRecurrence(
 /// writes the tiled Q8_1 activation there instead of the FP32 row, which is
 /// valid only when nothing else reads the FP32 form. Alternatively, `fp16_out`
 /// receives the gated row as FP16. Only one activation destination may be set.
+/// `checkpoints`, ascending and inside the pass, change nothing in it while the
+/// state is stored as FP32.
 void LaunchBatchedSSMConvRecurrenceRowSplit(
     const float* qkv_in, const float* conv_weights, QwenRecurrentStateIo state,
     float* conv_out, const float* alpha_buf, const float* beta_buf,
@@ -168,7 +182,8 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
     std::size_t qkv_size, std::uint32_t num_key_heads, std::uint32_t num_heads,
     std::uint32_t key_dim, std::uint32_t val_dim, hipStream_t stream = nullptr,
     QwenRecurrentStateStorage state_storage = QwenRecurrentStateStorage::kFp32,
-    void* fp16_out = nullptr, SsmPassCheckpoint checkpoint = {});
+    void* fp16_out = nullptr,
+    std::span<const SsmPassCheckpoint> checkpoints = {});
 
 }  // namespace superroc::hip
 

@@ -46,6 +46,7 @@ public:
     Check(hipMemcpyAsync(destination, source, bytes, kind, stream_));
   }
   void Finish() { Check(hipStreamSynchronize(stream_)); }
+  [[nodiscard]] hipStream_t stream() const { return stream_; }
 
   void Copy2D(void* destination, std::size_t destination_pitch,
               const void* source, std::size_t source_pitch, std::size_t width,

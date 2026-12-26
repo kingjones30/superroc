@@ -198,20 +198,12 @@ bool ReferenceModel::Ple(const LayerWeights& l, std::int32_t token,
   const std::uint32_t hist = c_.PleConvHistory();
   const std::uint32_t kern = c_.ple_conv_kernel;
   const std::uint32_t dil = c_.ple_ngram_size;
-  // FLASHNEXT: the ROC artifact stores ple_conv1d as F16; decode it into a
-  // scratch copy so the tap loop keeps reading floats.
-  std::vector<float> conv_w_f16;
-  const float* conv_w = nullptr;
-  if (l.ple_conv1d.type == core::GgmlType::kF16) {
-    const std::size_t taps = static_cast<std::size_t>(hc_dim) * kern;
-    conv_w_f16.resize(taps);
-    const auto* bits = static_cast<const std::uint16_t*>(l.ple_conv1d.data);
-    for (std::size_t i = 0; i < taps; ++i) {
-      conv_w_f16[i] = superroc::quant::Fp16ToFloat(bits[i]);
-    }
-    conv_w = conv_w_f16.data();
-  } else {
-    conv_w = static_cast<const float*>(l.ple_conv1d.data);
+  // The file may hold this tensor as F32, F16 or BF16; one row is the taps of
+  // one channel.
+  std::vector<float> conv_w(static_cast<std::size_t>(hc_dim) * kern);
+  for (std::uint32_t ch = 0; ch < hc_dim; ++ch) {
+    cpu::DequantizeRow(l.ple_conv1d, 0, ch,
+                       conv_w.data() + static_cast<std::size_t>(ch) * kern);
   }
   std::vector<float> conv_out(hc_dim, 0.0F);
   for (std::uint32_t k = 0; k < kern; ++k) {

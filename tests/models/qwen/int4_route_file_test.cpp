@@ -19,7 +19,9 @@
 
 namespace {
 
+using superroc::hip::detail::Int4RouteLine;
 using superroc::hip::detail::Int4RouteTables;
+using superroc::hip::detail::Int4RouteUse;
 using superroc::hip::detail::Int4SigmaFitsModel;
 using superroc::hip::detail::Int4SigmaScales;
 using superroc::hip::detail::Int4TensorExtent;
@@ -462,6 +464,43 @@ void TestParseFine() {
   }
 }
 
+// The engine says "on" only when a product of a prompt pass takes the route. A
+// file that opens for a model whose weights it cannot use is not "on". The
+// words up to the count are the older line's, which other tools look for.
+void TestRouteLine() {
+  const auto says = [](const Int4RouteUse& use, std::string_view text) {
+    return Int4RouteLine(use).find(text) != std::string::npos;
+  };
+  Int4RouteUse use;
+  use.layers = 64;
+  use.columns = 5120;
+  use.fine_columns = 64;
+  use.weights_file = true;
+  use.products = 240;
+  Check(Int4RouteLine(use) ==
+            "prefill int4: on, 64 layers, 5120 columns, 64 fine, 240 products "
+            "of every long prompt pass",
+        "the line counts the routed products");
+  use.weights_file = false;
+  Check(says(use, "64 fine, scale file, 240 products"),
+        "a scale file is named beside the count");
+  use.products = 0;
+  use.refused_type = "Q5_K";
+  Check(says(use, "prefill int4: off") && says(use, "Q5_K") &&
+            says(use, "SUPERROC_INT4_SIGMA"),
+        "a scale file beside weights it cannot round is off, with their type");
+  use.refused_type.clear();
+  Check(says(use, "prefill int4: off") && says(use, "SUPERROC_INT4_SIGMA"),
+        "a scale file for another model is off");
+  use.weights_file = true;
+  Check(says(use, "prefill int4: off") && says(use, "SUPERROC_INT4_WEIGHTS"),
+        "a route file without a tensor of the model is off");
+  use.products = 240;
+  use.half_precision_pass = false;
+  Check(says(use, "prefill int4: off"),
+        "without a half-precision prompt pass the route is off");
+}
+
 }  // namespace
 
 int main() {
@@ -483,6 +522,7 @@ int main() {
   TestParseFine();
   TestParseForm();
   TestParsePackLds();
+  TestRouteLine();
   std::filesystem::remove_all(temp_dir);
   if (failures != 0) {
     std::cout << failures << " check(s) failed\n";

@@ -44,6 +44,13 @@ struct CapturePlanRequest {
   // point stays past the reused frontier.
   Rows canonical_min_pass{0};
 };
+// The late point of CapturePlanRequest::tail: `tail` rows before the prompt
+// end, rounded down to 64, at least 512 rows past the reused frontier. With the
+// stable boundary less than 64 rows behind it the two copies do not fit into
+// one pass and the last 64 to 70 rows would run as a pass of their own, so the
+// point then moves back by 64 rows where the rules still hold.
+[[nodiscard]] std::optional<Rows> LatePoint(Rows prompt, Rows tail, Rows reused,
+                                            Rows stable);
 // One optional grid point per twelve private states the RAM budget holds,
 // up to four. Speculative edit boundaries then cannot crowd out the
 // conversations a small budget is meant to keep.

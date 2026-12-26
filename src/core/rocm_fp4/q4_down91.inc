@@ -171,12 +171,12 @@ __launch_bounds__(256) __global__ void Q4Down91Kernel(
           }
         }
       }
-#if __clang_major__ >= 23
-      // LLVM 23 hoists the next K block's operands above this one's WMMAs,
-      // which spills registers on gfx1151. ROCm 7.2.3 (LLVM 22) does not, and
-      // the fence costs it about 3%.
-      __builtin_amdgcn_sched_barrier(0);
-#endif
+      // Left alone the compiler hoists the next K block's operands above this
+      // one's WMMAs, which spills registers on gfx1151: LLVM 23 in every form,
+      // LLVM 22 only in the unsplit 128-token form. The fence costs the forms
+      // that do not need it about 3%.
+      if constexpr (__clang_major__ >= 23 || (!kHcDown && !Split))
+        __builtin_amdgcn_sched_barrier(0);
     }
     __syncthreads();
   }

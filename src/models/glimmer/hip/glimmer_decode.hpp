@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
+#include "src/core/hip/split_head.hpp"
 #include "src/models/glimmer/glimmer_profile.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -61,6 +63,15 @@ struct GlimmerLaunchStatus {
     float* heads, std::uint32_t count, std::uint32_t head_dim,
     std::uint32_t rotary_dim, std::uint32_t start_pos, std::uint32_t batch,
     float theta, hipStream_t stream);
+
+/// GLIMMER: per-head RMS norm (warp form) + NORM RoPE in one pass for a
+/// prefill chunk, head_dim 128 only. Same arithmetic order as the warp
+/// norm followed by LaunchGlimmerBatchedNormRope. A null weight keeps
+/// the norm's unit scale. Refuses before launch on any other shape.
+[[nodiscard]] GlimmerLaunchStatus LaunchGlimmerBatchedQkNormRope(
+    const float* x, const float* weight, float* out, std::uint32_t count,
+    std::uint32_t head_dim, std::uint32_t rotary_dim, std::uint32_t start_pos,
+    std::uint32_t batch, float theta, float eps, hipStream_t stream);
 
 /// GLIMMER: fp32 KV write for a prefill chunk. Row b lands at start_pos+b.
 [[nodiscard]] GlimmerLaunchStatus LaunchGlimmerBatchedWriteKv(
@@ -152,6 +163,10 @@ inline bool GlimmerKv16Enabled() {
   return enabled;
 }
 
+/// Whether the F16 cache plane must hold every row: the prompt attention reads
+/// old rows from it, so each writer of an fp32 row writes the F16 row too.
+[[nodiscard]] bool GlimmerKeepsHalfPlane(const QwenGpuArena& arena);
+
 /// true when this layer's decode/verify attention reads the fp16 mirror:
 /// the switch is on, the layer is not on the int8 shadow, split-K is in
 /// use, the shared prefill path keeps the mirror current and the arena
@@ -170,15 +185,24 @@ inline bool GlimmerKv16Enabled() {
 
 /// Batched twin: out/gate hold `rows` consecutive rows of
 /// num_heads * head_dim. One launch over rows * num_heads * head_dim
-/// elements; each element runs the same op as its per-row launch.
+/// elements; each element runs the same op as its per-row launch. With `codes`
+/// and `scales` the launch also writes the 8-bit copy of the result.
 [[nodiscard]] GlimmerLaunchStatus LaunchGlimmerBatchedApplyAttnGate(
     float* out, const float* gate, std::uint32_t rows, std::uint32_t num_heads,
-    std::uint32_t head_dim, hipStream_t stream);
+    std::uint32_t head_dim, hipStream_t stream, std::int8_t* codes = nullptr,
+    float* scales = nullptr);
 
 /// true when this config can decode through the flint split-K
 /// kernel (fixed head_dim 128, group width 16). Anything else keeps the old
 /// one-block-per-head kernel.
 [[nodiscard]] bool GlimmerUseSplitK(const models::QwenModelWeights& weights);
+
+/// The rows of this family's output head, its scale and cap included, for the
+/// two-stage head (src/core/hip/split_head.hpp). Null for a head without row
+/// code.
+[[nodiscard]] std::unique_ptr<split_head::Rows> GlimmerSplitHeadRows(
+    const void* weights, core::GgmlType type, std::size_t rows,
+    std::size_t width, float scale, float cap);
 
 /// GLIMMER: one decode step. Throws before any kernel if an index is illegal.
 /// Does not enter HIP graph capture.

@@ -4,8 +4,13 @@
 // template like the reference test does), fed token by token through
 // Model::Step. Then:
 //   * a per-op comparison at the prompt's last position: the GPU trace against
-//     ReferenceModel's trace, op by op, each with cos and rel_max (cos >=
-//     0.9999 is the gate; the MoE top-k is compared as a set);
+//     ReferenceModel's trace, op by op, each with cos and rel_max. The exit
+//     code rests on the state after each block and the logits (cos >= 0.995)
+//     and on the same next token. The table's verdict at 0.9999 is a bring-up
+//     aid that a healthy engine misses on many lines: the reference computes
+//     in F32, and ffn_moe_gate / up / down show the expert of the last slot,
+//     which is another one where two experts are almost tied. The MoE top-k is
+//     compared as a set;
 //   * greedy decode of --tokens ids (default 64) against llama.cpp's
 //     return_tokens (--gen FILE, its /completion JSON), first difference
 //     reported;
@@ -41,6 +46,7 @@
 #include "src/models/raon1/engine.hpp"
 #include "src/models/raon1/reference.hpp"
 #include "src/models/raon1/weights.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace raon1 = superroc::models::raon1;
 namespace chat = superroc::models::raon1::chat;
@@ -221,7 +227,8 @@ Metrics Compare(const float* ours, std::size_t no, const float* ref,
     dot += a * b;
     nn_a += a * a;
     nn_b += b * b;
-    max_diff = std::max(max_diff, std::fabs(a - b));
+    // A NaN difference must fail the gate, not read as zero.
+    max_diff = std::max(max_diff, superroc::test::OrInf(std::fabs(a - b)));
     max_ref = std::max(max_ref, std::fabs(b));
   }
   m.cos = (nn_a > 0.0 && nn_b > 0.0) ? dot / (std::sqrt(nn_a) * std::sqrt(nn_b))
@@ -470,7 +477,9 @@ int main(int argc, char** argv) {
   std::string mla_v_note;
   std::size_t regressions = 0;
   std::string first_regression;
-  emit("# op table: GPU vs CPU reference, last prompt position\n");
+  emit(
+      "# op table: GPU vs CPU reference, last prompt position. Its verdict "
+      "(cos >= 0.9999) does NOT decide the result, REGRESSION_CHECK does.\n");
   emit("#block\tname\tn\tcos\trel_max\tverdict\n");
   for (const auto& [key, ce] : cpu_ops.map()) {
     const std::int32_t block = key.first;

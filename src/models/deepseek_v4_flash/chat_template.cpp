@@ -298,6 +298,10 @@ std::string_view DeepSeekReasoningEffortName(ReasoningEffort effort) noexcept {
   return "low";
 }
 
+std::vector<std::string> ReasoningEffortLevels() {
+  return {"low", "high", "max"};
+}
+
 std::string RenderChat(std::span<const ChatMessage> messages,
                        const ChatTemplateOptions& options) {
   return RenderChat(messages, {}, options);

@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 
+#include "src/core/speculative/round_cost.hpp"
 #include "src/models/qwen38_flash_next/mtp_costs.hpp"
 
 namespace superroc::models::qwen38_flash_next {
@@ -267,18 +268,31 @@ public:
     const bool stable = last_concurrency_ == rows.size() &&
                         last_context_bin_ == ContextBin(context) &&
                         stable_cycles_ >= 2;
-    if (stable && (cell.samples[0] == 0 || cell.cycles % 32 < 2))
+    if (stable && (cell.cost[0].Rounds() == 0 || cell.cycles % 32 < 2))
       return 0;
     // Copies may leave all neural costs unmeasured. Qualify the cheapest
     // width before widening: transitions include the previous catch-up,
     // and the first usable sample can still contain lazy allocation work.
-    if (stable && cell.samples[0] != 0 && cell.samples[1] < 2)
+    if (stable && cell.cost[0].Rounds() != 0 && cell.cost[1].Rounds() < 2)
       return 1;
     auto costs = MtpCycleCosts(context, rows.size());
-    const float scale = cell.samples[0] ? cell.ms[0] / costs[0] : 1.0F;
-    for (unsigned width = 0; width <= cap; ++width)
-      costs[width] =
-          cell.samples[width] >= 2 ? cell.ms[width] : costs[width] * scale;
+    const float scale =
+        cell.cost[0].Rounds() != 0
+            ? static_cast<float>(cell.cost[0].Price()) / costs[0]
+            : 1.0F;
+    for (unsigned width = 0; width <= cap; ++width) {
+      const auto& own = cell.cost[width];
+      const float expected = costs[width] * scale;
+      if (own.Rounds() < 2) {
+        costs[width] = expected;
+        continue;
+      }
+      // A width that did not run for a while costs at most what the plain
+      // step says, so a price that was wrong is measured again.
+      costs[width] = static_cast<float>(own.Price());
+      if (own.Age(cell.cycles) > speculative::RoundCost::kFresh)
+        costs[width] = std::min(costs[width], expected);
+    }
     float best_score = rows.size() / costs[0];
     unsigned best = 0;
     for (unsigned width = 1; width <= cap; ++width) {
@@ -299,7 +313,7 @@ public:
     // for two usable samples so its measured cost can inform the next choice.
     const auto probe_phase = cell.cycles % 16;
     if (stable && (probe_phase == 3 || probe_phase == 4) &&
-        cell.last_drafts != 0 && cell.samples[cell.last_drafts] < 2)
+        cell.last_drafts != 0 && cell.cost[cell.last_drafts].Rounds() < 2)
       return std::min(cap, cell.last_drafts);
     return best;
   }
@@ -332,21 +346,15 @@ public:
       return;
     }
     cell.last_drafts = drafts;
-    auto& count = cell.samples[drafts];
-    auto& estimate = cell.ms[drafts];
-    // Drop first-use graph/allocation cost once a warmed sample arrives.
-    if (count < 2)
-      estimate = ms;
-    else
-      estimate += 0.25F * (ms - estimate);
-    count = std::min(count + 1, 1000000U);
     ++cell.cycles;
+    // The middle of the last cycles, the lower one of two: first-use work or
+    // a pause of the machine in one of them does not set the price.
+    cell.cost[drafts].Add(ms, cell.cycles);
   }
 
 private:
   struct Cell {
-    std::array<float, 8> ms{};
-    std::array<unsigned, 8> samples{};
+    std::array<speculative::RoundCost, 8> cost{};
     std::uint64_t cycles{0};
     std::uint32_t last_drafts{0};
   };

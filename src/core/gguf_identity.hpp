@@ -18,6 +18,10 @@ inline constexpr std::string_view kGgufIdentityScheme = "gguf-sha256-v1";
 /// Throws if the mapped artifact changes while its identity is computed.
 [[nodiscard]] std::string GgufIdentityHex(const GgufReader& reader);
 
+/// Whether a private folder for the digests can be opened: without one every
+/// launch reads the full artifact again.
+[[nodiscard]] bool GgufIdentityIsKept();
+
 }  // namespace superroc::core
 
 #endif  // SUPERROC_CORE_GGUF_IDENTITY_HPP_

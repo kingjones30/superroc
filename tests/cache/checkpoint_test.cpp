@@ -147,6 +147,48 @@ void SharingAndTeardown() {
   }
   assert(f.ledger.Snapshot().total_bytes == 0);
 }
+void RestoredRowsKeepTheirStoredNames() {
+  Fixture f;
+  {
+    // As after a restore from disk: the slot holds five rows, the store has a
+    // copy of the first complete chunk, and no chunk is resident.
+    f.Append(5);
+    auto history = ExecutionHistory::RestoredDurable(
+        f.ledger, f.adapter.Components(), f.adapter.CompatibilityIdentity(),
+        LineageId{77});
+    const StoredChunkName name{1, 2, 3};
+    std::size_t asked = 0;
+    const auto capture = [&] {
+      return history.Capture(
+          {f.tokens, InputIdentity(f.tokens.size()),
+           f.adapter.Positions(*f.slot), CheckpointPurpose::kPrompt, 1,
+           [&](ComponentId id, std::size_t chunk) {
+             ++asked;
+             return id == kTarget && !chunk ? std::optional(name)
+                                            : std::nullopt;
+           }},
+          [&](const PayloadRequest& request) { return f.Save(request); });
+    };
+    f.Append(4);
+    const auto first = capture();
+    assert(first->Lineage() == LineageId{77} && asked == 4);
+    const auto& target = first->Components()[0].chunks;
+    const auto& draft = first->Components()[1].chunks;
+    assert(target.size() == 2 && draft.size() == 2);
+    assert(target[0].StoredName() == name && !target[1].StoredName());
+    assert(!draft[0].StoredName() && !draft[1].StoredName());
+    // A later capture shares those chunks and asks for its new ones only.
+    f.Append(4);
+    const auto second = capture();
+    assert(asked == 6);
+    assert(second->Components()[0].chunks[0].SameChunk(target[0]));
+    assert(second->Components()[0].chunks[0].StoredName() == name);
+    // So does the execution that continues from the resident checkpoint.
+    auto restored = ExecutionHistory::Restored(f.ledger, *second);
+    assert(restored.Lineage() == LineageId{77});
+  }
+  assert(f.ledger.Snapshot().total_bytes == 0);
+}
 void CopiedOwnersOutliveCheckpointAndHistory() {
   Fixture f;
   {
@@ -778,6 +820,7 @@ int main() {
   EmptyAndShortCheckpoints();
   PrivateOnlyCheckpoints();
   SharingAndTeardown();
+  RestoredRowsKeepTheirStoredNames();
   CopiedOwnersOutliveCheckpointAndHistory();
   UnorderedDescriptorsShareAcrossRestoreAndPrune();
   SparseHistoryChunks();

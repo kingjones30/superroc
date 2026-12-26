@@ -27,6 +27,7 @@
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #ifdef SUPERROC_FP4_SLOT_OWNER
 #include "src/models/qwen/hip/fp4_launch.hpp"
+#include "tests/testing/step_set.hpp"
 #endif
 
 namespace {
@@ -1619,6 +1620,9 @@ int RunStaleMStatus() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (!superroc::test::StepSetFromEnvironment()) {
+    return 99;
+  }
   const bool only_production =
       argc > 1 && std::strcmp(argv[1], "production") == 0;
   const bool skip_production = argc > 1 && std::strcmp(argv[1], "suite") == 0;

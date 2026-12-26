@@ -371,29 +371,5 @@ void LaunchDSparkMarkovSelect(
   SUPERROC_CHECK_LAUNCH("dspark_markov_finalize_kernel");
 }
 
-__device__ __forceinline__ void DsparkGridBarrier(int* barrier,
-                                                  int n_blocks) {
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    const int sense = atomicAdd(barrier + 1, 0);
-    __threadfence();
-    const int arrived = atomicAdd(barrier, 1);
-    if (arrived == n_blocks - 1) {
-      atomicExch(barrier, 0);
-      __threadfence();
-      atomicExch(barrier + 1, 1 - sense);
-    } else {
-      while (atomicAdd(barrier + 1, 0) == sense) {
-      }
-    }
-    // The release above only orders the arriving block's own writes; a
-    // __syncthreads() orders within one block and drops no other block's
-    // cache lines. Fence after the release so the reads that follow the
-    // barrier see every block's writes device-wide.
-    __threadfence();
-  }
-  __syncthreads();
-}
-
 }  // namespace superroc::hip::kernels
 #endif  // defined(ENGINE_ENABLE_HIP)

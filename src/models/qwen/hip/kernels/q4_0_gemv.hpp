@@ -37,6 +37,20 @@ void LaunchQ4_0Swiglu(const void* gate, const void* up, const float* x,
                       float* out, std::size_t rows, std::size_t cols,
                       hipStream_t stream);
 
+/// LaunchQ4_0Gemv / LaunchQ4_0Swiglu for the input rows of 2..8 tokens
+/// (x[tokens][cols], out[tokens][rows]): the weights are read once, and every
+/// token gets the values of its own launch. False, and nothing launched, for
+/// any other token count.
+[[nodiscard]] bool TryLaunchQ4_0RowsGemv(const void* weights, const float* x,
+                                         float* y, std::size_t tokens,
+                                         std::size_t rows, std::size_t cols,
+                                         hipStream_t stream);
+[[nodiscard]] bool TryLaunchQ4_0RowsSwiglu(const void* gate, const void* up,
+                                           const float* x, float* out,
+                                           std::size_t tokens, std::size_t rows,
+                                           std::size_t cols,
+                                           hipStream_t stream);
+
 void LaunchDequantQ4_0ToBf16(const void* src, void* dst, std::size_t elements,
                              hipStream_t stream);
 

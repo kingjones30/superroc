@@ -20,6 +20,9 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/pack63.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/q4mix62.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/q4mix62_api.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
 
@@ -190,6 +193,39 @@ void CheckFusedProjection(std::uint32_t tokens, std::size_t hidden,
     throw std::runtime_error("HC F16-only projection rejected");
   exact(d_ref_half, d_out_half, "F16-only mixed row");
   exact(d_ref_inject, d_out_inject, "F16-only inject partials");
+  if (hidden == 2560) {
+    // Norm rows with NaN between them: the same rows, the same output.
+    const std::size_t pitch = kDim + 128;
+    std::vector<std::uint16_t> spaced(tokens * pitch, 0x7E00);
+    for (std::size_t t = 0; t < tokens; ++t)
+      std::memcpy(&spaced[t * pitch], &norm_half[t * kDim], kDim * 2);
+    HipBuffer<std::uint16_t> d_spaced(spaced.size());
+    CheckHip(hipMemcpy(d_spaced.get(), spaced.data(), d_spaced.bytes(),
+                       hipMemcpyHostToDevice),
+             "spaced norm rows");
+    const auto* xn = reinterpret_cast<const __half*>(d_spaced.get());
+    for (const bool fused : {true, false}) {
+      for (void* p : {static_cast<void*>(d_out.get()),
+                      static_cast<void*>(d_out_half.get())})
+        CheckHip(hipMemset(p, 0, mixed_count * 2), "clear spaced output");
+      if (!fused) {
+        q::HcMixEpilogueVec4F16(
+            xn, d_gate.get(), d_inject_w.get(), d_out.get(), d_out_half.get(),
+            d_out_q8.get(), d_out_inject.get(), tokens, hidden, nullptr, pitch);
+      } else if (!q::HcMixF16Gemm(d_up.get(), d_low.get(), xn, d_inject_w.get(),
+                                  d_out.get(), d_out_half.get(), d_out_q8.get(),
+                                  d_out_inject.get(), tokens, hidden, rank,
+                                  nullptr, q::kTokGroupDefault, nullptr,
+                                  nullptr, nullptr, nullptr, nullptr, 0,
+                                  nullptr, pitch)) {
+        throw std::runtime_error("HC projection of spaced rows rejected");
+      }
+      exact(d_ref, d_out, "F32 mixed row of spaced norms");
+      exact(d_ref_half, d_out_half, "F16 mixed row of spaced norms");
+      exact(d_ref_q8, d_out_q8, "Q8 mixed row of spaced norms");
+      exact(d_ref_inject, d_out_inject, "inject partials of spaced norms");
+    }
+  }
   if (std::getenv("SUPERROC_TEST_HC90") && tokens == 2048) {
     hipEvent_t start, stop;
     CheckHip(hipEventCreate(&start), "start");
@@ -923,6 +959,48 @@ void CheckPack63(unsigned n, bool moe, bool q8 = false, bool pf95 = false) {
             << " 6 buffers exact\n";
 }
 
+// The combine reads each row's injection sums in other work groups than it
+// writes xn in. With both in one memory the groups that start late read what
+// the first one wrote, which an idle GPU hides: such a call must not launch.
+void CheckOverlapIsRefused() {
+  constexpr std::uint32_t kRowCount = 8, kWide = 2048, kLanes = 4;
+  const std::uint32_t parts = q::HcInjectParts(kWide);
+  constexpr std::size_t kState = std::size_t{kRowCount} * kLanes * kWide;
+  HipBuffer<float> res(kState), xn(kState + kWide), gate(kState), gamma(kWide);
+  HipBuffer<float> block(std::size_t{kRowCount} * kWide), mixed(kState);
+  HipBuffer<float> weight(std::size_t{kWide} * kLanes * kLanes);
+  const auto refused = [](auto&& call) {
+    try {
+      call();
+    } catch (const std::logic_error&) {
+      return true;
+    }
+    return false;
+  };
+  const auto combine = [&](const float* inject, const float* block_out) {
+    return refused([&] {
+      q::HcCombine(res.get(), block_out, inject, parts, gamma.get(), xn.get(),
+                   kRowCount, kWide, kLanes, 1e-6F, nullptr, true);
+    });
+  };
+  const auto epilogue = [&](float* out, float* inject) {
+    return refused([&] {
+      q::HcMixEpilogue(xn.get(), gate.get(), weight.get(), out, inject,
+                       kRowCount, kWide, kLanes, nullptr);
+    });
+  };
+  float* const last = xn.get() + kState - 1;
+  float* const behind = xn.get() + kState;  // room for the sums of 8 rows
+  static_assert(kRowCount * kLanes * 8 <= kWide);
+  if (!combine(xn.get(), block.get()) || !combine(last, block.get()) ||
+      !combine(res.get(), block.get()) || !combine(behind, xn.get()) ||
+      !epilogue(mixed.get(), xn.get()) || !epilogue(last, behind))
+    throw std::runtime_error("an overlapping launch was not refused");
+  if (combine(behind, block.get()) || epilogue(mixed.get(), behind))
+    throw std::runtime_error("neighbouring buffers were refused");
+  CheckHip(hipDeviceSynchronize(), "overlap check");
+}
+
 int main() {
   try {
     if (const auto* arm = std::getenv("SUPERROC_TEST_PF96")) {
@@ -963,6 +1041,7 @@ int main() {
       CheckNorm34(std::getenv("SUPERROC_TEST_FUSED34") != nullptr);
       return 0;
     }
+    CheckOverlapIsRefused();
     CheckFp4LaneQuantExhaustive();
     // Qwen4 (2048 wide, a three-row verify) and the 2560-wide profile.
     CheckMixFp4Rows(3, 2048, 0x11U);
@@ -1014,7 +1093,7 @@ int main() {
     for (std::size_t i = 0; i < kMixed; ++i) {
       worst_mixed = std::max(
           worst_mixed,
-          std::abs(static_cast<double>(mixed_scalar[i] - mixed_vec[i])));
+          OrInf(std::abs(static_cast<double>(mixed_scalar[i] - mixed_vec[i]))));
     }
     double worst_inject = 0.0;
     for (std::uint32_t t = 0; t < kTokens; ++t) {
@@ -1032,8 +1111,8 @@ int main() {
           vectorized += inject_vec[vec_base + p];
         }
         const double scale = std::max(1.0, std::abs(scalar));
-        worst_inject =
-            std::max(worst_inject, std::abs(scalar - vectorized) / scale);
+        worst_inject = std::max(worst_inject,
+                                OrInf(std::abs(scalar - vectorized) / scale));
       }
     }
     std::cerr << "HC mix vec4 worst mixed absolute error " << worst_mixed
@@ -1104,12 +1183,12 @@ int main() {
           }
           const double scale = 1.0 / std::sqrt(ss / kHidden + kEps);
           for (std::uint32_t i = 0; i < kHidden; ++i) {
-            worst_cpu_res =
-                std::max(worst_cpu_res, std::abs(v[i] - res_ref[base + i]));
+            worst_cpu_res = std::max(worst_cpu_res,
+                                     OrInf(std::abs(v[i] - res_ref[base + i])));
             const double n = v[i] * scale * gamma[s * kHidden + i];
             worst_cpu_xn =
-                std::max(worst_cpu_xn, std::abs(n - xn_ref[base + i]) /
-                                           std::max(1e-2, std::abs(n)));
+                std::max(worst_cpu_xn, OrInf(std::abs(n - xn_ref[base + i]) /
+                                             std::max(1e-2, std::abs(n))));
           }
         }
       }
@@ -1131,21 +1210,22 @@ int main() {
     double worst_xn = 0.0;
     for (std::size_t i = 0; i < kRows; ++i) {
       worst_res = std::max(
-          worst_res, std::abs(static_cast<double>(res_ref[i] - res_f16[i])));
+          worst_res,
+          OrInf(std::abs(static_cast<double>(res_ref[i] - res_f16[i]))));
       const double scale =
           std::max(1e-2, std::abs(static_cast<double>(xn_ref[i])));
-      worst_xn = std::max(
-          worst_xn,
-          std::abs(static_cast<double>(xn_ref[i] - __half2float(xn_f16[i]))) /
-              scale);
+      worst_xn =
+          std::max(worst_xn, OrInf(std::abs(static_cast<double>(
+                                       xn_ref[i] - __half2float(xn_f16[i]))) /
+                                   scale));
     }
     // The mix sums four streams of either sign, so it is scored absolutely
     // on values of order one.
     double worst_mixed_f16 = 0.0;
     for (std::size_t i = 0; i < kMixed; ++i) {
-      worst_mixed_f16 =
-          std::max(worst_mixed_f16,
-                   std::abs(static_cast<double>(mixed_ref[i] - mixed_f16[i])));
+      worst_mixed_f16 = std::max(
+          worst_mixed_f16,
+          OrInf(std::abs(static_cast<double>(mixed_ref[i] - mixed_f16[i]))));
     }
     double worst_inject_f16 = 0.0;
     for (std::uint32_t t = 0; t < kTokens; ++t) {
@@ -1159,8 +1239,8 @@ int main() {
           candidate += inject_f16[base + p];
         }
         const double scale = std::max(1.0, std::abs(reference));
-        worst_inject_f16 =
-            std::max(worst_inject_f16, std::abs(reference - candidate) / scale);
+        worst_inject_f16 = std::max(
+            worst_inject_f16, OrInf(std::abs(reference - candidate) / scale));
       }
     }
     // The fused tiled-Q8 norm: dequantize each 32-block back and compare
@@ -1184,7 +1264,8 @@ int main() {
           const double err = std::abs(ref - d * static_cast<double>(code));
           // One rounding step of the block's absmax / 127 grid.
           worst_q8 = std::max(
-              worst_q8, err / std::max(1e-3, static_cast<double>(std::abs(d))));
+              worst_q8,
+              OrInf(err / std::max(1e-3, static_cast<double>(std::abs(d)))));
         }
       }
     }

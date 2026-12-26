@@ -1,0 +1,191 @@
+{
+  "schema": "superroc-family/1",
+  "name": "deepseek-v4.1-flash-1214-uncensored",
+  "arch": "deepseek41",
+  "match": {
+    "arch": "deepseek41",
+    "hparams": {
+      "block_count": 40,
+      "embedding_length": 5120,
+      "expert_count": 312,
+      "expert_used_count": 6,
+      "head_count": 64
+    },
+    "config": {
+      "model_type": "deepseek_v41",
+      "sig": "56a21732c4ba3a06",
+      "keys": {
+        "quantization_config.weight_block_size": [
+          32,
+          32
+        ],
+        "text_config.vocab_size": 129280,
+        "text_config.hidden_size": 5120,
+        "text_config.moe_intermediate_size": 2304,
+        "text_config.num_hidden_layers": 40,
+        "text_config.num_attention_heads": 64,
+        "text_config.num_key_value_heads": 1,
+        "text_config.head_dim": 512,
+        "text_config.qk_rope_head_dim": 64,
+        "text_config.q_lora_rank": 1280,
+        "text_config.o_lora_rank": 1024,
+        "text_config.o_groups": 8,
+        "text_config.max_position_embeddings": 1048576,
+        "text_config.rope_theta": 10000,
+        "text_config.rope_scaling.factor": 16,
+        "text_config.rope_scaling.beta_fast": 32,
+        "text_config.rope_scaling.beta_slow": 1,
+        "text_config.rope_scaling.original_max_position_embeddings": 65536,
+        "text_config.n_routed_experts": 384,
+        "text_config.n_shared_experts": 1,
+        "text_config.num_experts_per_tok": 6,
+        "text_config.sliding_window": 128,
+        "text_config.compress_ratios": [
+          0,
+          0,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          0,
+          0,
+          0
+        ],
+        "text_config.compress_rope_theta": 160000,
+        "text_config.kv_source_layer_ids": [
+          2,
+          8,
+          14,
+          20
+        ],
+        "text_config.index_source_layer_ids": [
+          2,
+          8,
+          14,
+          20,
+          24,
+          28,
+          32,
+          36
+        ],
+        "text_config.index_n_heads": 32,
+        "text_config.index_head_dim": 128,
+        "text_config.index_topk": 512,
+        "text_config.candidate_source_layer_id": 20,
+        "text_config.candidate_topk_blocks": 2048,
+        "text_config.candidate_block_size": 8,
+        "text_config.hc_mult": 4,
+        "text_config.hc_sinkhorn_iters": 20,
+        "text_config.engram_layer_ids": [
+          1,
+          14
+        ],
+        "text_config.engram_num_embeddings": [
+          384006168,
+          384016682
+        ],
+        "text_config.engram_max_ngram_size": 4,
+        "text_config.engram_vocab_size": 16000000,
+        "text_config.engram_n_heads": 8,
+        "text_config.engram_head_dim": 256,
+        "text_config.engram_compressed_vocab_size": 99092,
+        "text_config.num_nextn_predict_layers": 3,
+        "text_config.dspark_block_size": 5,
+        "text_config.dspark_target_layer_ids": [
+          37,
+          38,
+          39
+        ],
+        "text_config.dspark_markov_rank": 256,
+        "text_config.dspark_n_routed_experts": 128,
+        "text_config.dspark_num_experts_per_tok": 3,
+        "vision_config.num_hidden_layers": 32,
+        "vision_config.hidden_size": 1024,
+        "vision_config.num_attention_heads": 16,
+        "vision_config.intermediate_size": 2816,
+        "vision_config.patch_size": 14,
+        "vision_config.rope_theta": 10000,
+        "vision_config.downsample_ratio": 3,
+        "vision_config.max_image_tokens": 1024,
+        "vision_config.min_pixels": 295936
+      }
+    }
+  },
+  "types": "deepseek-v4.1-flash-1214-uncensored.types.tsv",
+  "reference": {
+    "repo": "kingjones777/DeepSeek-V4.1-Flash-1214-Uncensored-Super-Roc-Strix-Halo-GGUF",
+    "rev": "6f9701fdcd05eb2f43bc07c1ae3101b94efe6203",
+    "file": "model/Super-Roc-DeepSeek-V4.1-Flash-1214-Uncensored-E312-P62-00001-of-00002.gguf",
+    "sha256": "7e04cbe2b828f4d5304be12cb473953cd67eadbaeec60b1aa81663d90803bd6f",
+    "tensors": 1162,
+    "size": 102134569280
+  },
+  "source": {
+    "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "file_type": "safetensors",
+    "file": null
+  },
+  "imatrix": {
+    "policy": "none",
+    "repo": null,
+    "rev": null,
+    "file": null,
+    "sha256": null
+  },
+  "mtp": {
+    "policy": "none"
+  },
+  "drafter": {
+    "repo": "kingjones777/DeepSeek-V4.1-Flash-1214-Uncensored-Super-Roc-Strix-Halo-GGUF",
+    "file": "draft/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "ship": true,
+    "rev": "6f9701fdcd05eb2f43bc07c1ae3101b94efe6203",
+    "sha256": "a8370f253b5ddf9fb5526df9c9901b7d676d200241899adb49d4759502b8ae70",
+    "size": 7906195136,
+    "kind": "dspark"
+  },
+  "mmproj": {
+    "ship": false
+  },
+  "file_pattern": "Super-Roc-{title}-Uncensored-E312-P62.gguf",
+  "serve": {
+    "recipe": "auto",
+    "context": null,
+    "effort": null
+  },
+  "notes": "skeleton from family-from"
+}

@@ -17,6 +17,9 @@
 #include <vector>
 
 #include "src/models/inkling2/hip/inkling2_prefill.hpp"
+#include "tests/testing/or_inf.hpp"
+
+using superroc::test::OrInf;
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -93,7 +96,7 @@ void CheckVec(const std::string& cas, const std::vector<float>& ref,
     const double rel =
         abs / std::max(1.0, std::fabs(static_cast<double>(ref[i])));
     max_abs = std::max(max_abs, abs);
-    max_rel = std::max(max_rel, rel);
+    max_rel = std::max(max_rel, OrInf(rel));
     if (abs > kTol * std::max(1.0, std::fabs(static_cast<double>(ref[i])))) {
       pass = false;
     }

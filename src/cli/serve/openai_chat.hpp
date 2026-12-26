@@ -3,6 +3,7 @@
 
 #include "src/cli/serve/http_server.hpp"
 #include "src/core/image.hpp"
+#include "src/core/reasoning_fields.hpp"
 
 namespace superroc::server {
 
@@ -13,11 +14,38 @@ namespace superroc::server {
 void SetAcceptAnyModelName(bool accept);
 [[nodiscard]] bool AcceptAnyModelName();
 
+/// Team mode (`MODEL:team`) needs the orchestrator limits. The HTTP server
+/// registers its live subagent options once at startup; a null or disabled
+/// value means `:team` models are unknown (404 model_not_found).
+void SetTeamSubagentOptions(const SubagentOptions* options);
+/// Forgets `options` when they are the registered ones (server shutdown).
+void ClearTeamSubagentOptions(const SubagentOptions* options);
+[[nodiscard]] bool TeamModelEnabled();
+
 /// Handles the supported OpenAI Chat Completions subset. Streaming responses
 /// consume scheduler-published token pieces from HttpResponse::streaming_body;
 /// socket writes never own or execute model state.
 HttpResponse HandleOpenAiChat(const HttpRequest& request,
                               TextGenerationBackend& backend);
+
+/// A piece of a reply as it is written: of the thought, or of the text.
+using TaskTextFn = std::function<void(std::string_view piece, bool reasoning)>;
+
+/// One task of a larger request: a Chat Completions body in, its
+/// `chat.completion` object or {"error": {message, type, code}} out. Never
+/// throws. With `on_text` the pieces are reported while they are written; the
+/// object is the same with and without it. The generation stops when
+/// `request.is_cancelled` says so, and the task then answers with the error
+/// code `cancelled`, whatever text came before.
+json::Value RunTaskChat(const HttpRequest& request,
+                        TextGenerationBackend& backend,
+                        const TaskTextFn& on_text);
+
+/// POST /apply-template: a Chat Completions body in, {"prompt"} out: the text
+/// the model's template renders for its messages and tools, exactly as a
+/// generation would prepare it. Nothing is generated.
+HttpResponse HandleApplyTemplate(const HttpRequest& request,
+                                 TextGenerationBackend& backend);
 
 /// Request fields the Chat Completions endpoint accepts, mirroring
 /// ParseRequest (plus the sampling fields ParseSamplingConfig reads). The
@@ -25,6 +53,7 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
 std::vector<std::string_view> ChatAcceptedFields();
 
 /// Responses nests output schema under text.format and effort under reasoning.
+/// `chat` arrives with the server's reasoning defaults.
 /// Shared controls stay validated as in Chat Completions, but the Responses
 /// adapter tolerates standard Responses fields with no native effect (hosted
 /// tool types, include, reasoning.summary, text.verbosity) rather than reject
@@ -35,8 +64,17 @@ bool ParseOpenAiResponseMessage(const json::Value& item,
                                 tokenization::ChatMessage* message,
                                 core::ImageReadBudget& budget,
                                 std::string* error);
-/// Shared effort names; each API applies its own thinking and alias rules.
-std::optional<ReasoningEffort> ParseReasoningEffortName(std::string_view value);
+/// Logs what ReadReasoningFields noted about a request, once for each line.
+void LogReasoningNotes(const std::vector<std::string>& notes);
+/// Says in the log which fields of `body` look like a thinking setting and are
+/// not read, once for each name.
+void WarnUnreadReasoningFields(const json::Value& body);
+/// Reads every thinking setting of `body`, and the other template arguments,
+/// into `chat` and completes them with the server's `defaults`. Chat,
+/// Messages and Responses all come through here.
+std::optional<HttpResponse> ParseReasoningControls(
+    const json::Value& body, ReasoningFormat format,
+    const ReasoningOptions& defaults, ChatRequest* chat);
 
 /// Messages tools and tool_choice, mapped onto the Chat tool declarations so
 /// framing, schema constraints and replayed tool turns match Chat.
@@ -70,6 +108,12 @@ HttpResponse CreateAnthropicMessage(const HttpRequest& request,
                                     std::size_t max_tokens,
                                     const sampling::SamplingConfig& sampling,
                                     bool stream);
+
+/// Turns `chat` into what the lead of a `MODEL:team` request reads first: a
+/// delegation of an earlier turn restored, the `delegate` tool added. An error
+/// response when team mode cannot run it.
+std::optional<HttpResponse> MakeTeamLead(const HttpRequest& request,
+                                         ChatRequest* chat);
 
 }  // namespace superroc::server
 

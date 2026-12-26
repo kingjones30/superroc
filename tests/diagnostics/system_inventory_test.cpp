@@ -187,12 +187,54 @@ void TestUndetectedFieldsAreUnknown() {
          "fingerprint reports an unknown GPU architecture");
 }
 
+// The power profile comes from the firmware interface below the given root. The
+// advice names the profile the file holds, also one this code has never seen;
+// a machine without the file gets neither a guess nor advice.
+void TestPowerProfileIsReadAndNamed() {
+  struct Case {
+    const char* file;  // nullptr: the machine has no such file
+    const char* profile;
+    const char* advice;
+  };
+  for (const Case& c : {
+           Case{nullptr, "unknown", ""},
+           Case{"\n", "unknown", ""},
+           Case{"performance\n", "performance", ""},
+           Case{"balanced\n", "balanced",
+                "Power profile is balanced. `powerprofilesctl set performance` "
+                "can make prompts faster."},
+           Case{"custom\n", "custom",
+                "Power profile is custom. `powerprofilesctl set performance` "
+                "can make prompts faster."},
+       }) {
+    FakeRoots roots;
+    if (c.file != nullptr) {
+      WriteFile(roots.sys / "firmware" / "acpi" / "platform_profile", c.file);
+    }
+    const auto inventory = superroc::diagnostics::CollectSystemInventory(
+        superroc::diagnostics::LinuxSysfs(roots.sys, roots.proc, roots.rocm),
+        /*probe_hip=*/false);
+    const std::string profile = c.profile;
+    Expect(inventory.power_profile == profile, "power profile: " + profile);
+    Expect(superroc::diagnostics::PowerProfileAdvice(profile) == c.advice,
+           "power profile advice: " + profile);
+    Expect(inventory.ToJson().find("\"powerProfile\": \"" + profile + "\"") !=
+               std::string::npos,
+           "JSON inventory names the power profile: " + profile);
+    Expect(inventory.ToHuman().find("Power Profile       : " + profile +
+                                    "\n") != std::string::npos,
+           "human inventory names the power profile: " + profile);
+  }
+}
+
 void TestComputeUnitsAreNotWorkgroupProcessors() {
   using superroc::diagnostics::ComputeUnitsFromMultiprocessorCount;
   Expect(ComputeUnitsFromMultiprocessorCount("gfx1151", 20) == 40,
          "gfx1151 reports 20 WGPs, which is 40 compute units");
   Expect(ComputeUnitsFromMultiprocessorCount("gfx1100", 48) == 96,
          "RDNA 3 multiprocessors are WGPs");
+  Expect(ComputeUnitsFromMultiprocessorCount("gfx1200", 16) == 32,
+         "gfx1200 reports workgroup processors");
   Expect(ComputeUnitsFromMultiprocessorCount("gfx1201", 32) == 64,
          "RDNA 4 multiprocessors are WGPs");
   Expect(ComputeUnitsFromMultiprocessorCount("gfx90a", 104) == 104,
@@ -218,6 +260,7 @@ int main() {
 
   TestDetectedInventoryReadsTheGivenRoots();
   TestUndetectedFieldsAreUnknown();
+  TestPowerProfileIsReadAndNamed();
   TestComputeUnitsAreNotWorkgroupProcessors();
   TestEngineRevisionIsTheBuildString();
 

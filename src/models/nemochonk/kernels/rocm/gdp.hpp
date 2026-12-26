@@ -75,12 +75,14 @@ void GdpConvPrepLauncher(const float* x, const float* weight,
                          hipStream_t stream);
 
 /// As above, with contiguous Q[T][3072], K[T][9216], V[T][4608] planes.
+/// With `x_half` the planes are halves at the same element offsets (half
+/// the bytes); the convolution state stays F32 either way.
 void GdpPlanePrepLauncher(const float* x, const float* weight,
                           const float* state_in, const float* beta_in,
                           const float* alpha_in, const float* dt_b,
                           const float* ssm_a, __half* packed, float* state_out,
                           float* beta_out, float* g_out, int tokens,
-                          hipStream_t stream);
+                          hipStream_t stream, bool x_half = false);
 
 /// The same front end in two steps over F32 mixed rows (the layout every
 /// channel of one token in one [16896] row: q at [h*128], k step s at
@@ -163,8 +165,11 @@ void GdpChunkPrefillLauncher(const float* mixed, const float* beta,
 ///   gate    [T][1536]        attn_gate x, head-major
 ///   norm_w  [1536]           ssm_norm
 ///   out     [T][1536]
+/// With `half`, `out` receives T * 1536 halves (rounded as CastToFp16Vec8
+/// does) for a projection that reads halves.
 void GdpEpilogueLauncher(const float* o, const float* gate, const float* norm_w,
-                         float* out, int tokens, hipStream_t stream);
+                         float* out, int tokens, hipStream_t stream,
+                         bool half = false);
 
 /// Verify rollback state snapshots across all gated-delta-product blocks.
 /// The pointer tables hold one entry per block in block order (pointers to
