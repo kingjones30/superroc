@@ -82,10 +82,13 @@ by a maintainer:
    `tools/ci/check-nan-blind.py`.
 2. Update `version.txt` and move the `[Unreleased]` section of `CHANGELOG.md`
    under the new version and date in the same commit.
-3. Tag that commit `vX.Y.Z`, push the tag and publish the GitHub Release with
+3. Build that commit for every other AMD chip, each with
+   `bash tools/amd/package.sh X.Y.Z ../out CHIP` (`--chips` lists them). A
+   release waits until all of them compile and pass the checks without a GPU.
+4. Tag that commit `vX.Y.Z`, push the tag and publish the GitHub Release with
    the changelog section as its notes
    (`gh release create vX.Y.Z --verify-tag --notes-file <notes>`).
-4. The `vX.Y.Z` tag starts `.github/workflows/binaries.yml`, which builds the
+5. The `vX.Y.Z` tag starts `.github/workflows/binaries.yml`, which builds the
    release binary from the tag with `tools/release/build-linux.sh`, packages it
    with `tools/release/package-linux.sh` and attaches
    `superroc-X.Y.Z-linux-x86_64-rocm7.2-gfx1151.tar.gz` and `SHA256SUMS` to the
@@ -96,12 +99,16 @@ by a maintainer:
    image can therefore never drift from the tarball of the same release.
    Download the archive on Strix Halo and check that it
    serves a model before announcing the release.
+   The same tag builds one archive per other AMD chip and publishes them as the
+   pre-release `amd-preview-X.Y.Z` with the text of `tools/amd/release-notes.md`.
+   Nobody has tested them on those chips; they never go into the release itself.
 
 ## Nightly builds
 
 The same workflow runs every night. When `main` has changed since the last
 nightly build, it builds `main`, moves the `nightly` tag to that commit and
-replaces the archive of the `nightly` pre-release. A nightly binary reports
+replaces the archives of the `nightly` pre-release, those of the other AMD
+chips included. A nightly binary reports
 `Super Roc development (<revision>)`. Nightly builds pass the hosted CPU
 checks; only tagged releases are tested on Strix Halo before they are
 published.

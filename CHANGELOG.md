@@ -6,6 +6,11 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Added
+
+- Every release and every nightly build now comes with a preview archive for each other AMD chip: gfx1100 to gfx1103,
+  gfx1150, gfx1152, gfx1200 and gfx1201 ([guide](docs/AMD-PREVIEW.md)). Only gfx1151 is tested on hardware.
+
 ## [0.27.0] - 2026-12-26
 
 ### Added

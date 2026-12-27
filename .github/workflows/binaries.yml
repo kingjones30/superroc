@@ -4,6 +4,11 @@ name: Binaries
 # release and publishes the container image built from that archive; the
 # nightly schedule publishes main as the `nightly` pre-release when main has
 # changed since the last nightly build.
+#
+# Every one of these builds also makes an archive for each other AMD chip of
+# cmake/AmdTarget.cmake (docs/AMD-PREVIEW.md). Nobody has tested those on the
+# chips here, so they never go into the release itself: a version tag puts them
+# into the pre-release `amd-preview-X.Y.Z`, a nightly build into `nightly`.
 on:
   push:
     tags: [ 'v*.*.*' ]
@@ -25,6 +30,12 @@ jobs:
     timeout-minutes: 340
     env:
       GH_TOKEN: ${{ github.token }}
+    outputs:
+      build: ${{ steps.select.outputs.build }}
+      kind: ${{ steps.select.outputs.kind }}
+      label: ${{ steps.select.outputs.label }}
+      sha: ${{ steps.select.outputs.sha }}
+      chips: ${{ steps.select.outputs.chips }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,6 +72,7 @@ jobs:
             fi
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "chips=$(bash tools/amd/package.sh --chips | jq -R -c 'split(" ")')" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space
         if: steps.select.outputs.build == 'yes'
@@ -154,6 +166,91 @@ jobs:
               --notes-file "$RUNNER_TEMP/notes.md"
           fi
           gh release upload nightly "$RUNNER_TEMP"/out/*.tar.gz "$RUNNER_TEMP"/out/SHA256SUMS --clobber
+
+  amd-preview:
+    name: AMD preview (${{ matrix.chip }})
+    needs: linux-x86_64
+    if: needs.linux-x86_64.outputs.build == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: ${{ fromJSON(needs.linux-x86_64.outputs.chips) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.linux-x86_64.outputs.sha }}
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell
+          df -h /
+
+      - name: Install build dependencies
+        run: sudo tools/release/install-build-deps-ubuntu.sh
+
+      - name: Build, check without a GPU and package
+        env:
+          JOBS: '4'
+          LABEL: ${{ needs.linux-x86_64.outputs.label }}
+          CHIP: ${{ matrix.chip }}
+        run: bash tools/amd/package.sh "$LABEL" "$RUNNER_TEMP/out" "$CHIP"
+
+      - name: Keep the archive with the run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: amd-preview-${{ matrix.chip }}
+          path: ${{ runner.temp }}/out/*
+          retention-days: 14
+
+  # Runs when a chip failed too: the others are still worth having, and the
+  # failed job is red in the same run.
+  amd-preview-publish:
+    name: AMD preview (publish)
+    needs: [linux-x86_64, amd-preview]
+    if: always() && needs.linux-x86_64.outputs.build == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      KIND: ${{ needs.linux-x86_64.outputs.kind }}
+      LABEL: ${{ needs.linux-x86_64.outputs.label }}
+      SHA: ${{ needs.linux-x86_64.outputs.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.linux-x86_64.outputs.sha }}
+          persist-credentials: false
+
+      - name: Publish the archives of all chips that were built
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/parts" "$RUNNER_TEMP/out"
+          gh run download "$GITHUB_RUN_ID" --pattern 'amd-preview-*' --dir "$RUNNER_TEMP/parts"
+          mv "$RUNNER_TEMP"/parts/*/*.tar.gz "$RUNNER_TEMP/out/"
+          (cd "$RUNNER_TEMP/out" && sha256sum *.tar.gz | tee SHA256SUMS-amd-preview)
+          if [ "$KIND" = release ]; then
+            tag=amd-preview-$LABEL
+            sed "s/@VERSION@/$LABEL/g" tools/amd/release-notes.md > "$RUNNER_TEMP/notes.md"
+            gh release view "$tag" > /dev/null 2>&1 ||
+              gh release create "$tag" --target "$SHA" --prerelease --latest=false \
+                --title "Super Roc $LABEL · preview for other AMD GPUs" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            tag=nightly
+          fi
+          gh release upload "$tag" "$RUNNER_TEMP"/out/* --clobber
 
   # The image is built from the archive that the job above just attached to the
   # release, so the image and the tarball can never drift apart. Version tags

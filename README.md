@@ -492,9 +492,11 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 
 Linux x86-64 on AMD Strix Halo (`gfx1151`) is the supported target.
 
-Other AMD GPUs (RDNA 3 `gfx1100`-`gfx1103`, RDNA 3.5 `gfx1150`/`gfx1152`, RDNA 4 `gfx1200`/`gfx1201`) can try the
-[AMD Preview 1](https://github.com/kingjones30/superroc/releases/tag/amd-preview-1) build. It is untested on those chips
-by us and has no published speeds; report results in [issue #4](https://github.com/kingjones30/superroc/issues/4).
+Other AMD GPUs (RDNA 3 `gfx1100`-`gfx1103`, RDNA 3.5 `gfx1150`/`gfx1152`, RDNA 4 `gfx1200`/`gfx1201`) get a preview of
+every release: take the archive for your chip from the
+[AMD previews](https://github.com/kingjones30/superroc/releases?q=amd-preview). They are untested on those chips
+by us and have no published speeds ([guide](docs/AMD-PREVIEW.md)); report results in
+[issue #4](https://github.com/kingjones30/superroc/issues/4).
 
 ### Prebuilt binaries
 

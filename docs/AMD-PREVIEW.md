@@ -2,6 +2,8 @@
 
 This is a Linux x86-64 text inference preview. Strix Halo (gfx1151) was tested on hardware. The other eight targets were cross-compiled and need device testing. Reuse a GGUF that the same Super Roc version already reads. Keep the original file, tokenizer and any compatible draft model. There is no conversion step. The bundle does not add model architectures or expose a server by default.
 
+Every release has a preview for these chips: one archive per chip in the pre-release `amd-preview-X.Y.Z` on the [releases page](https://github.com/kingjones30/superroc/releases?q=amd-preview), built from the same commit. The nightly pre-release carries them too.
+
 ## Run a local bundle
 
 Use a compatible ROCm runtime, kernel driver and device permissions. These binaries were built on Ubuntu 24.04 using ROCm 7.2.4. The archive includes ICU and image libraries. You still need compatible ROCm, glibc, libcurl and system dependencies. They dynamically link the ROCm libraries. Check locally with `ldd gfx1100/superroc` using your target directory. A compiler accepting a chip name does not establish that a given driver, OS or library supports the device.
