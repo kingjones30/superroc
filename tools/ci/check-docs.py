@@ -11,7 +11,6 @@ Validates:
 import argparse
 import json
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -239,8 +238,12 @@ def check_site(repo_root: Path) -> List[str]:
         return []
     with tempfile.TemporaryDirectory() as folder:
         copy = Path(folder)
-        shutil.copytree(site, copy / "site")
-        shutil.copy2(repo_root / "README.md", copy / "README.md")
+        # Contents only: a checkout can be read-only.
+        for source in [repo_root / "README.md", *site.rglob("*")]:
+            if source.is_file():
+                target = copy / source.relative_to(repo_root)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source.read_bytes())
         run = subprocess.run(
             [sys.executable, str(copy / "site/build.py")], cwd=copy,
             capture_output=True, text=True)

@@ -38,6 +38,14 @@ class CheckDocsTest(unittest.TestCase):
             self.assertEqual(DOCS.check_site(root), [])
             (root / "README.md").write_text("two")
             self.assertIn("out of date", DOCS.check_site(root)[0])
+            # A read-only checkout is checked the same way.
+            (root / "README.md").write_text("one")
+            for path in (root / "README.md", root / "site/index.html", root / "site/build.py", root / "site"):
+                path.chmod(0o555 if path.is_dir() else 0o444)
+            try:
+                self.assertEqual(DOCS.check_site(root), [])
+            finally:
+                (root / "site").chmod(0o755)
 
     def test_anchors_number_repeats_and_skip_code(self):
         anchors = DOCS.extract_anchors(
