@@ -24,6 +24,21 @@ class CheckDocsTest(unittest.TestCase):
             with self.subTest(title=title):
                 self.assertEqual(DOCS.slugify_heading(title), slug)
 
+    def test_project_page_follows_the_readme(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "site").mkdir()
+            (root / "README.md").write_text("one")
+            (root / "site/build.py").write_text(
+                "from pathlib import Path\n"
+                "root = Path(__file__).resolve().parent.parent\n"
+                "(root / 'site/index.html').write_text((root / 'README.md').read_text())\n")
+            self.assertEqual(DOCS.check_site(root), [])
+            (root / "site/index.html").write_text("one")
+            self.assertEqual(DOCS.check_site(root), [])
+            (root / "README.md").write_text("two")
+            self.assertIn("out of date", DOCS.check_site(root)[0])
+
     def test_anchors_number_repeats_and_skip_code(self):
         anchors = DOCS.extract_anchors(
             "# Dup\n## Dup\n```sh\n# Ghost heading\n```\n~~~\n# Tilde ghost\n~~~\n# After\n")

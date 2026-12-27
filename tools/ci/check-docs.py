@@ -11,7 +11,10 @@ Validates:
 import argparse
 import json
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
@@ -228,6 +231,26 @@ def check_links_and_anchors(repo_root: Path, md_files: List[Path]) -> Tuple[int,
     return total_links_checked, errors
 
 
+def check_site(repo_root: Path) -> List[str]:
+    """The project page is made from the README: a changed README needs a new page."""
+    site = repo_root / "site"
+    page = site / "index.html"
+    if not (site / "build.py").is_file() or not page.is_file():
+        return []
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Path(folder)
+        shutil.copytree(site, copy / "site")
+        shutil.copy2(repo_root / "README.md", copy / "README.md")
+        run = subprocess.run(
+            [sys.executable, str(copy / "site/build.py")], cwd=copy,
+            capture_output=True, text=True)
+        if run.returncode != 0:
+            return [f"site/build.py failed: {run.stderr.strip()[-300:]}"]
+        if (copy / "site/index.html").read_bytes() != page.read_bytes():
+            return ["site/index.html is out of date: run python3 site/build.py"]
+    return []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate documentation integrity, links, anchors, and syntax."
@@ -249,6 +272,9 @@ def main() -> int:
     md_files = find_markdown_files(repo_root)
     links_count, link_errors = check_links_and_anchors(repo_root, md_files)
     all_errors.extend(link_errors)
+
+    # 3. The project page
+    all_errors.extend(check_site(repo_root))
 
     if all_errors:
         print(f"\n[check-docs] FAILED: Found {len(all_errors)} documentation errors:")
