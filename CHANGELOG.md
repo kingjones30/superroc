@@ -6,8 +6,240 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-28
+
 ### Added
 
+- `SUPERROC_GRAMMAR_MASKS=128` (default 16): the server keeps more of what it works out about a tool call, so the next call
+  with the same tools starts faster ([guide](docs/SERVER.md)).
+- `SUPERROC_FN_SPLIT_HEAD_TOPK=1` (off by default): Qwen3.8 Flash-Next and Qwen4 read less of the output head for sampled
+  replies in places where many tokens are likely, with the same replies
+  ([how](docs/models/qwen3.8-flash-next/README.md#two-stage-output-head)).
+- Every answer says with which thinking it was made: `X-SuperRoc-Reasoning: applied=low; asked=off; source=request`, before
+  the first byte of a stream, on Chat Completions, Responses, Messages and `/api`. Responses also names the level in
+  `reasoning.effort`, and `/props` and `/api/show` list the levels, the default and whether thinking can be turned off
+  ([guide](docs/SERVER.md#reasoning-controls)).
+- `superroc logits` writes every logit row of every text, for a public score
+  that reads raw logits ([command line](docs/CLI.md#logits)).
+- Every release and every nightly build now comes with a preview archive for each other AMD chip: gfx1100 to gfx1103,
+  gfx1150, gfx1152, gfx1200 and gfx1201 ([guide](docs/AMD-PREVIEW.md)). Only gfx1151 is tested on hardware.
+- `SUPERROC_KVC_SHARED=1` (off by default): a growing chat with Gemma 4, Inkling 2, Qwen3.8 27B or a model of its family
+  writes the rows it saved before to the disk only once, instead of its whole copy every 2,048 tokens
+  ([how](docs/KV-CACHE.md#the-disk-tier)).
+- `superroc quality-capture` runs a Qwen4 file on given token IDs and writes the probabilities that a v2 quality score reads.
+- `superroc-quant --steps 4`: a fourth set of 4-bit step values (file types 134 and 135) for weights that their maker
+  trained in a 4-bit floating-point format.
+- Saved conversations no longer pile up on the disk: a server that starts removes those of other models and other route
+  names that nobody used for 30 days ([guide](docs/KV-CACHE.md#the-disk-tier)). `--cache-disk-expire-days N` sets another
+  number of days, 0 keeps everything. When the disk is too full for
+  the conversation cache, the warning now says how much is free, how much stays free and how much other models hold.
+- `SUPERROC_TEXT_CALLS=1` (off by default): when a client declares tools and its prompt also describes a text form of the
+  call, Gemma 4 with thinking on often writes that text. The server now sees it in the first words of the answer and lets
+  the model go on with a real tool call instead ([guide](docs/SERVER.md#calls-written-as-text)).
+- `/v1/responses` returns log probabilities: `top_logprobs` or `include: ["message.output_text.logprobs"]` fill the
+  `logprobs` of the answer, buffered and streamed. Before, the first was refused and the second had no effect.
+- `/v1/messages` holds its reply to a JSON schema: `output_config.format`, with the rules of `response_format` on Chat
+  Completions ([guide](docs/SERVER.md#structured-output)). Before, it was refused. The older name `output_format` now does
+  the same where the schema and the model allow it.
+- `continue_final_message: true` on `/v1/chat/completions`: the model goes on with the text of the last assistant message,
+  and the reply is the new part ([guide](docs/SERVER.md)). Gemma 4, LFM2, MiniCPM5, Nanbeige and Qwen models do it; the
+  others refuse. Before, the field was ignored and the model began a new reply.
+- `/v1/messages` reads `document` blocks with text, `search_result` blocks and histories with `redacted_thinking`
+  ([guide](docs/SERVER.md#responses-api-subset)). One such block made every later turn of the chat fail. PDF files stay
+  refused, with a message that says what to send instead.
+- Text files in a chat: `file` parts on Chat Completions and `input_file` on Responses with the bytes in `file_data` (text,
+  Markdown, CSV, JSON, source code, in UTF-8). The text goes into the prompt with the file's name. A PDF, a file ID and a file
+  URL are refused by name ([guide](docs/SERVER.md#text-files)).
+- `/v1/completions` answers what evaluation tools send: token ids as the prompt, a list of prompts, `n` up to 8, and `echo`
+  with `logprobs`, which gives the model's log probability for every token of a given text, also with `max_tokens: 0`
+  ([guide](docs/SERVER.md#prompts-lists-and-scoring-a-text)). A part that two texts share is read once.
+- `logit_bias` on every text endpoint: numbers from -100 to 100 for single token ids, added before sampling, at temperature
+  0 and with drafters too ([guide](docs/SERVER.md#prompt-progress)). Before, any value was refused.
+- `/api/chat` and `/api/generate` return log probabilities (`logprobs`, `top_logprobs`); before, both were ignored without
+  a word. `GET /`, `HEAD /`, `HEAD /api/tags` and `HEAD /api/version` answer 200, for clients that ask whether a server
+  is there ([guide](docs/SERVER.md#the-api-dialect)).
+- `reasoning_decider` on Chat Completions (off by default): `observe` reports in the log where a thought repeats itself or
+  has settled on a multiple-choice answer, `loops` ends a thought after four identical copies of a passage, `close` also
+  ends one that has settled ([guide](docs/SERVER.md#reasoning-decider)). `SUPERROC_REASONING_DECIDER=observe` watches every
+  request of a server.
+- `tool_repeat_guard: ["name"]` on Chat Completions (off by default): after three identical calls of a listed tool with
+  identical results, the model answers one turn without tools ([guide](docs/SERVER.md#reasoning-decider)).
+- `--npu auto|on` (off by default) reads the prompts of Qwen3.8 27B, Muse Glimmer 1.5 and NemoChonk with the NPU beside the GPU.
+  Experimental: one of our test machines logged a hardware error during such a run ([guide](docs/NPU.md)).
+
+### Changed
+
+- Muse Glimmer 1.5 writes code about 15 % faster: its drafter proposes up to 15 tokens at a time for one request, where
+  most of them are right, instead of at most 7. The drafter's blocks always had room for them. The model still checks every
+  token; a reply can differ where two tokens are almost equal. `--draft-tokens 7` brings the old limit back.
+- **Every model thinks the way its maker recommends, and a request can change it** ([table](docs/SERVER.md#reasoning-controls)).
+  Muse Glimmer 1.5 and 1.0 and Inkling 2 Mini start at `low`, below their maker's default: Inkling solved 31 of 32 coding
+  tasks at `low` and at `high`, in 12.6 and 35.7 seconds a task. For the others the maker's default counts when nobody
+  says anything (Agent Venus 35B now thinks at `xhigh`). A level that the model
+  knows reaches it as it is, for example `high` on Muse Glimmer 1.5. Any other level becomes the nearest one it knows.
+- Thinking off (`enable_thinking: false`, `reasoning_effort: "none"`, a budget of 0, `--think off`) no longer closes the
+  thought of a model whose maker has no off. Muse Glimmer, NemoChonk, Inkling 2, Flint and LFM2.5 always think: an
+  application that asks for off gets the model as its maker recommends it, and the answer's header says so. A lower level
+  still shortens the thought. `SUPERROC_FORCE_THINK_OFF=1` brings the closed thought back.
+- A required JSON format no longer skips the thought of Flint, Inkling 2 and the small LFM2.5 models, which always think.
+  Half of a reply with a `max_tokens` stays for the JSON.
+- Earlier turns are written as the model's own template writes them. With thinking off, which is its default, Gemma 4 reads
+  its last reply again at the next turn. `SUPERROC_KEEP_CLOSED_THOUGHT` is gone.
+- Qwen files whose own template has no levels no longer get a sentence about a reasoning effort in their prompt.
+- Qwen4 and Flash-Next read long prompts faster: their sparse attention sweeps the cache once for eight rows instead of four.
+  Qwen4's prompts gain 1 to 3 %, most at 32,000 tokens. The last bits of a result can differ from before.
+- Flash-Next reads prompts about 4.5 % faster, measured on a build of its file that is not public yet:
+  the four streams between its layers stay in 16 bits during a prompt, as
+  Qwen4's do already. On 127,000 scored tokens the loss is the same within the error. `SUPERROC_FN_PF_RES_BF16=0`
+  keeps 32 bits.
+- Gemma 4 reads long prompts faster: its attention handles 64 rows of a prompt at a time and waits less often. On one test
+  machine a prompt of 32,000 tokens of prose went from 2,274 to 2,674 tokens/s with the 26B and from 392 to 457 with the
+  31B, a prompt of 4,000 tokens gained 2 to 7 %. The last bits of a result can differ from before.
+- Gemma 4 26B keeps the rows between the kernels of a prompt block in 16 bits: another 13 % on the same machine, 2,941 to
+  3,320 tokens/s on average over four prompts of 3,761 to 45,983 tokens. The loss of the words behind a prompt stays the
+  same within its error. `SUPERROC_G4_HALF_ROWS=0` keeps 32 bits.
+- Inkling 2 replies about 5 % faster with its drafter: the layers that look back 1,024 tokens read each key once for all
+  rows of a draft check, on the matrix unit. The last bits of a result can differ from before.
+  `SUPERROC_INK_WINDOW_ONEPASS=0` brings the old kernels back.
+- The recipe of Qwen4 35B drafts with the MTP head alone, which is faster than with the DFlash2 drafter beside it (code +4 %,
+  prose +4 % over twelve texts), and its prompt pass runs without `SUPERROC_Q4_PACK63`. The former recipe stays in the model's
+  folder as `superroc-recipe-0.27.0.json`.
+- Flash-Next with `--recipe auto` or `tuned` fills a prompt pass up to whole blocks of 128 rows
+  (`SUPERROC_Q4_PAD128=1`), so that the faster aligned kernels take every row. The recipe of Qwen4 has done so since 0.26.9.
+- Flash-Next's first reply after a start no longer stops for 0.15 seconds in front of its first draft: the server reads a
+  prompt of 700 tokens while it starts. `SUPERROC_WARMUP=1024,4200` gives other lengths, for any model; `0` leaves it out.
+- Flash-Next, and Qwen4 with `SUPERROC_Q4_PACK63=0`, read prompts about 2 % faster: the results of the attention and
+  state layers go to the residual in 16 bits. The loss is the same within the error. `SUPERROC_FN_HALF_BLOCK=0` keeps
+  32 bits.
+- Flint 1.1 streams a long tool argument, such as the text of a file it writes, while the model writes it. Before, the whole call
+  arrived in one piece at its end.
+- `/api/chat` without messages and `/api/generate` without a prompt now only say that the model is loaded
+  (`done_reason: "load"`), as clients of these routes expect. Before, the first was refused and the second wrote text.
+- Qwen4 with two drafters: a sampled reply (temperature above 0) no longer keeps the block drafter in step, which never
+  proposes there. Replies are the same, about 1 % faster; copied prose more.
+- Flint 1.1 reads prompts faster: 3,361 -> 3,657 tokens per second over seven prompts (Radeon 8060S, ROCm 7.2.4). The
+  router's scores come from a kernel of the engine in half precision instead of a library call, so greedy words can
+  change; the perplexity over 65,000 tokens is the same (242.22 against 242.10 and 172.67 against 172.95).
+- Qwen3.8 27B reads prompts 4 to 5 % faster with the same words (Radeon 8060S, ROCm 7.2.4; two rounds): 720 -> 751 tokens per
+  second at 3,671 tokens and 711 -> 746 at 5,081 on a machine with an IOMMU, 674 -> 707 and 626 -> 654 on one without. The
+  4-bit kernel starts its groups in an order that keeps fewer pages of the weights open, and stores its results in one piece.
+  `SUPERROC_QWEN_FP4_LANE=0` brings the old kernel back.
+- Inkling 2 reads prompts about 2 % faster (Radeon 8060S, ROCm 7.2.4; four prompts of 3,687 to 43,359 tokens, two runs each: 2,298
+  -> 2,347 tokens per second on average): the expert router works in half precision with full-precision sums. The perplexity over
+  56,434 tokens stays the same within its error (4.0347 against 4.0335). `SUPERROC_INK_ROUTER_F16=0` brings the old router back.
+- Inkling 2 and Muse Glimmer tool calls are streamed while the model writes them, like those of the other families: the
+  name first, then the arguments piece by piece. Before, a client saw nothing until a call was complete.
+- Models with experts in our 4-bit types (Qwen3.5 / 3.6 35B, Agents-A1, Flint, LFM2 and others) take the working memory of their
+  experts for long prompts while they load, not with the first long prompt. The amount was already counted when the context
+  was chosen.
+- A request that was refused for lack of GPU memory could make the next one read freed memory, which reset the GPU: seen with
+  Inkling 2, in every release since 0.21.0. The same form is gone from the prompt passes of files with 8-bit activations, of
+  stock Qwen4 and Flash-Next files and of pictures, where it was found by reading.
+- A request that finds no memory ends in 503 with the code `out_of_memory` and says what to do; before it was a 500 "internal
+  server error". The server goes on ([codes](docs/SERVER.md#errors)).
+- The buffers that a longer prompt or the first draft needs are taken when the model loads, so a server whose GPU fills up
+  later still answers: the prompt rows and score rows of Qwen, Glimmer and Inkling 2 with a drafter, the dense part of
+  Gemma 4, the experts of Flint, what a check of drafts or of the fixed text of a JSON schema writes, and for Qwen4 and
+  Flash-Next the rows that drafts of the set length (`--draft-tokens`) can take back. The start counts them; what does not
+  fit is asked for later, as before. Longer copies from the prompt ask for more rows and stay shorter when there are none.
+- The conversation cache counts rows that several saved conversations share once, and drops first what frees memory.
+
+### Fixed
+
+- Muse Glimmer files that name their text splitter `inkling2` (the ones of its maker do) end a reply where it ends. The
+  model wrote on until the token limit.
+- Inkling 2 answers a request with too many pictures for its context, or with one that cannot be read, with 400 and the
+  reason instead of 500.
+- A short pattern in a tool or a JSON schema could keep one server thread busy for ten seconds, a list of them for minutes.
+  All patterns of a request together now get about one second; behind it a tool's pattern is dropped like an unsupported
+  one, and a strict schema is refused with HTTP 400 ([limits](docs/SERVER.md#structured-output)).
+- One request with an unusual JSON schema could make all other requests wait for a minute for each of its tokens. Such a
+  schema now ends its own request with HTTP 400 `schema_too_complex`
+  ([limits](docs/SERVER.md#structured-output)).
+- The first token at each new place of a structured reply or a tool call comes sooner: the tokens that fit a text are looked
+  up in half the time (150,000 tokens: 8.7 to 4.2 ms).
+- A server without requests wakes up once a second instead of ten times.
+- A request body with long lists of numbers takes half the memory while it is read (8 MiB of numbers: 192 instead of
+  384 MiB).
+- An agent with more than 16 tools waited on every turn for the grammars of its tools: they are now kept from one turn to
+  the next, and the first turn builds them about 200 times as fast (100 tools: 2.3 s on every turn before, 11 ms on the
+  first and under 1 ms on the next ones now).
+- A web page open in a browser can no longer use a server on the same machine that listens on localhost without a key: it
+  answers 403 to pages of other sites and to foreign host names. **Behind a reverse proxy** that passes its own name on,
+  start the server with `--allowed-hosts NAME`; the answer 403 names the value to add
+  ([guide](docs/SERVER.md#authentication-and-exposure)).
+- A few silent clients can no longer keep others from the server: one that announces a request and sends nothing is dropped
+  after 30 seconds instead of up to 158, without the API key it is turned away before its request is read, and clients that
+  come while all connections are in use no longer wait for each other ([guide](docs/SERVER.md#lifecycle-and-limits)).
+- The server goes on when the system gives it no further thread or file descriptor. Before, it ended without a thread, and
+  without a descriptor it kept a processor core busy.
+- With Muse Glimmer a small request with a few dozen crafted pictures could take all memory of the server. A picture kept up
+  to 1 GiB while its request ran, now 37 MiB at most, and the server adds up the sizes of all pictures before it reads the
+  first one: with Glimmer, Inkling 2 and Ling 3, pictures that do not fit the context are refused at once.
+- With NemoChonk a crafted chat could take all memory of the server. A tool result stood in the prompt once for each call
+  with its id, so several calls with one id multiplied the results; now each result stands there once.
+- A chat with thousands of tool calls in one turn could keep one server thread busy for minutes, with every model. Results
+  now find their calls through a sorted list: 60,000 calls take 0.1 s.
+- A crafted tool list of a few megabytes could keep one server thread busy for minutes, for the same reason as the crafted
+  JSON object below. The time now depends on the length of the list alone.
+- A crafted PNG picture of a few megabytes could take several gigabytes of memory, enough to end the server. Texts and
+  colour profiles in a PNG, which the server never used, are no longer unpacked. The same for pictures to edit with
+  Qwen-Image.
+- A crafted JPEG picture could keep one server thread busy for minutes. The work for a picture stored in several passes now
+  has a limit, ten times what an ordinary progressive picture of the largest size needs, and a damaged JPEG is refused at
+  the first damage instead of at its end ([guide](docs/SERVER.md#lifecycle-and-limits)).
+- A crafted request of one megabyte could keep one server thread busy for minutes: the server's check for repeated names in
+  a JSON object took far longer for some names than for others. Now its time depends on the size of the request alone, and
+  large objects are read a little faster.
+- `superroc bench` loads Gemma 4, NemoChonk, Raon-1 and Ling 3 files, with their drafters, and Inkling 2 with its DSpark
+  drafter. Before, their load ended with an error of another model family ([guide](docs/CLI.md#benchmarks-and-evaluations)).
+- `superroc bench --speculative dspark` with a Qwen, Flint, Glimmer or Inkling 2 file ran without a drafter and named the
+  row `-dspark`. Inkling 2 now uses the drafter, the others refuse.
+- NemoChonk reads its own earlier tool calls as it wrote them. The server sorted their fields and wrote quotes, `<`, `>`,
+  `&` and every letter outside ASCII as escapes, so a model that had written code read `if a \u003c b` at the next turn.
+  Tool declarations keep the order of their fields too.
+- Tool lists stand in the prompt as the makers' templates write them with Flint (no line break around each tool) and Muse
+  Glimmer 1.0 (spaces in the schema). A saved chat with tools of these models and NemoChonk is read once more in full.
+- A server with `--reasoning-budget` gives an answer also when the length of the reply, from the request or from
+  `--max-tokens`, lies below that limit. Before, the limit never acted and the thought could take the whole reply. Now the
+  thought ends early enough to leave a quarter of the reply for the answer, 256 to 2,048 tokens; a limit the request sets
+  itself stays as it is ([guide](docs/SERVER.md#reasoning-controls)).
+- Ctrl-C and `SIGTERM` end `superroc prompt`, `chat` and `bench` behind the running pass of the GPU, at most 5 seconds
+  later. Before, they ended in the middle of it. A second one ends them at once, and the exit status is the same.
+- `SIGINT` and `SIGTERM` during the warm-up of `superroc serve` no longer cut a running pass of the GPU: the server ends
+  behind it, with status 0. A second signal while the server writes conversations to the disk still ends it at once; the
+  log now says so before and after ([guide](docs/SERVER.md#hip-execution)).
+- `/v1/responses` with log probabilities and tools, not streamed: a reply that ended inside a tool call was answered with
+  status 500. It now is the same reply as without log probabilities.
+- Qwen4 and Flash-Next: a server that starts with the GPU memory almost full drafts fewer tokens per round instead of
+  failing the request.
+- A prompt continued from the cache could differ in the last digits from a cold one on mixtures of experts (Gemma 4 26B,
+  KAT-Coder, Agents-A1 and others, since 0.27.0): the router's sums started at columns that depended on where a pass
+  began. They now depend on the token's place in the text alone. Models with 256 experts still read prompt parts under
+  384 tokens with another kernel.
+- The same for Flash-Next files that keep their indexer projections in BF16; a prompt read from its start keeps its digits.
+  These projections now run on our own kernel with every version of the ROCm libraries: 0.40 instead of 1.74 ms for 3,671
+  tokens (512 x 2,560, Ryzen AI Max+ 395, ROCm 7.2.4). Of our published 4-bit files only the draft head has them.
+- A saved-conversation directory that is a link or belongs to another user (a server started once as root) no longer stops the
+  model from loading: the automatic conversation cache then stays in memory and the log says why (`reason=not_private`).
+- Gemma 4: a tool call that leaves out the colon in front of a quoted argument is read; it came back as plain text before.
+- `/v1/responses`, `/v1/completions` and `/v1/messages` accept `null` for every optional field, as clients send it that
+  write out the options they do not use. Fields such as `truncation`, `suffix` or `previous_response_id` were refused.
+- `/v1/responses` accepts the defaults of its own API: `store: true` (the reply still says `"store": false`, nothing is
+  kept), `truncation: "disabled"` and `stream_options.include_obfuscation: false`. A client that sent them got an error.
+- Muse Glimmer 1.0 with thinking off answers a question about pictures directly. With the picture in front of the text it
+  wrote its thoughts as the answer.
+- Muse Glimmer's and Qwen3.8 27B's saved prompt rows stay right when the NPU reads a prompt in two halves.
+- `superroc-quant` takes the lower-case names of all 4-bit types, as its guide says.
+- The previews for gfx1103, gfx1150 and gfx1152 set the GPU runtime's two switches for shared memory as the Strix Halo
+  build does (`HSA_USERPTR_FOR_PAGED_MEM=0`, `GPU_PINNED_MIN_XFER_SIZE=1048576`). With 0.27.0 and older, set them by hand.
+- Inkling 2 with a drafter: a sampled reply with a `seed` is the same whatever the server answered before. The accept rates
+  that the drafter had learned from other replies moved the number of checked drafts, and with it the random draws.
+- Gemma 4 with its small drafter: a sampled reply with a `seed` is the same whatever the server answered before. The words of
+  other conversations stayed on the drafter's short word list and changed what it proposed, and with it the random draws. The
+  same request asked twice gives the same words too when the second one finds its prompt in the conversation cache.
+- A stop text inside a tag that has only begun ends the reply; an assistant turn with `"tool_calls": null` is accepted;
+  every part of a split file is checked for its number of tensors.
 - Every release and every nightly build now comes with a preview archive for each other AMD chip: gfx1100 to gfx1103,
   gfx1150, gfx1152, gfx1200 and gfx1201 ([guide](docs/AMD-PREVIEW.md)). Only gfx1151 is tested on hardware.
 
@@ -207,6 +439,8 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 - Gemma 4 with its draft head has drafts from the first pass behind a prompt; it used to write the second token
   without. Sixteen short turns, Radeon 8060S, ROCm 7.2.4, greedy: the 26B 342 -> 330 ms a turn, the
   31B 1,301 -> 1,261. `SUPERROC_G4_DRAFT_FROM_PROMPT=0` goes back.
+- Conversations that share saved rows are counted by the memory they take: a piece that several saved states hold
+  counts once, so more long conversations stay in memory before the oldest one goes to the disk.
 - What a new turn needs before it reads its first token is made right after the reply before it, while the
   server is idle: the copy of the conversation's state it goes on from, and the memory for the copies it will
   make itself. In conversations of 20,000 to 24,000 tokens, Radeon 8060S, ROCm 7.2.4, the first word after 78 to

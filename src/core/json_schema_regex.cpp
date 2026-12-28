@@ -21,6 +21,9 @@ constexpr Id kInfinite = UINT32_MAX;
 constexpr std::size_t kMaxExpressions = 32768;
 constexpr std::size_t kMaxStates = 4096;
 constexpr std::size_t kMaxTransitions = 262144;
+// Parts of expressions that the patterns of one request may combine: about a
+// second. A date, an address or a file name takes 100 to 30,000 of them.
+constexpr std::size_t kMaxWork = 10000000;
 
 [[noreturn]] void Invalid(std::string_view reason) {
   throw std::invalid_argument("JSON Schema: " + std::string(reason));
@@ -57,6 +60,10 @@ struct Expression {
 
 // Regex derivatives preserve intersections and lookaheads, unlike testing
 // predicates separately against the already-generated prefix.
+// What is left of kMaxWork on this thread.
+thread_local std::size_t work_left = 0;
+thread_local bool work_is_shared = false;
+
 class Expressions {
 public:
   explicit Expressions(Id maximum) : maximum_(maximum) {
@@ -110,6 +117,7 @@ public:
         if (part == (kind == Kind::Or ? empty : all))
           continue;
       }
+      Spend(nodes_[part].kind == kind ? nodes_[part].children.size() : 1);
       if (nodes_[part].kind == kind)
         flat.insert(flat.end(), nodes_[part].children.begin(),
                     nodes_[part].children.end());
@@ -238,6 +246,11 @@ public:
   }
 
 private:
+  static void Spend(std::size_t parts) {
+    if (parts > work_left)
+      Invalid("the patterns take too much work to compile");
+    work_left -= parts;
+  }
   Id Add(Expression node) {
     if (const auto found = ids_.find(node); found != ids_.end())
       return found->second;
@@ -629,11 +642,24 @@ struct JsonSchemaRegex::Impl {
   Id maximum_suffix{0};
 };
 
+JsonSchemaRegex::SharedWork::SharedWork() : outermost_(!work_is_shared) {
+  if (outermost_) {
+    work_is_shared = true;
+    work_left = kMaxWork;
+  }
+}
+
+JsonSchemaRegex::SharedWork::~SharedWork() {
+  if (outermost_)
+    work_is_shared = false;
+}
+
 JsonSchemaRegex::JsonSchemaRegex(std::shared_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 
 std::shared_ptr<const JsonSchemaRegex> JsonSchemaRegex::Compile(
     std::span<const std::string> patterns, Id maximum) {
+  const SharedWork work;
   Expressions expressions(maximum);
   std::vector<Id> conditions;
   for (const auto& pattern : patterns)

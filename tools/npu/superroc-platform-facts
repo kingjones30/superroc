@@ -1,0 +1,62 @@
+#!/bin/sh
+# superroc-platform-facts: publish the NPU platform facts for unprivileged seats.
+#
+# The DMI table (/sys/firmware/dmi/tables/DMI) is mode 0400 root-only, so a
+# seat running as a normal user can never read the AGESA string from it and
+# the NPU platform gate would refuse overlap on every box forever. This
+# helper runs ONCE AS ROOT (systemd ExecStartPre=+...) and publishes the
+# facts to a world-readable tmpfs file the gate reads when the DMI yields
+# nothing. tmpfs regenerates every boot, so the file cannot go stale across
+# a BIOS update.
+#
+# Output (simple key=value lines): agesa=, bios_version=, bios_vendor=.
+# The agesa value is the matched "StrixHaloPI-FP11 <version>" snippet (or
+# empty); the gate parses and compares it, and an empty value fails closed.
+# The file is a SOURCE, never an override: when the DMI table is readable
+# and names an AGESA, the gate uses that and ignores this file entirely.
+#
+# Install (once per box, as root):
+#   install -m 0755 tools/npu/superroc-platform-facts \
+#       /usr/local/sbin/superroc-platform-facts
+# Seat unit fragment (the service itself stays unprivileged; the leading '+'
+# runs this one step as root):
+#   [Service]
+#   ExecStartPre=+/usr/local/sbin/superroc-platform-facts
+#
+# Usage: superroc-platform-facts [output-path]
+# Default output: /run/superroc/platform-facts (must match the gate default).
+set -eu
+
+OUT="${1:-/run/superroc/platform-facts}"
+DMI_TABLE=/sys/firmware/dmi/tables/DMI
+BIOS_VERSION=/sys/class/dmi/id/bios_version
+BIOS_VENDOR=/sys/class/dmi/id/bios_vendor
+
+# The AGESA OEM string lives in the binary DMI table; grep -a treats it as
+# text. The pattern mirrors the gate parser: the StrixHaloPI-FP11 marker,
+# whitespace, then the version token. Empty when unreadable or absent.
+agesa=""
+if [ -r "$DMI_TABLE" ]; then
+  agesa="$(grep -a -o -m1 -i 'strixhalopi-fp11[[:space:]]*[0-9][0-9a-zA-Z.]*' \
+      "$DMI_TABLE" 2>/dev/null || true)"
+fi
+
+bios_version=""
+if [ -r "$BIOS_VERSION" ]; then
+  bios_version="$(cat "$BIOS_VERSION" 2>/dev/null || true)"
+fi
+
+bios_vendor=""
+if [ -r "$BIOS_VENDOR" ]; then
+  bios_vendor="$(cat "$BIOS_VENDOR" 2>/dev/null || true)"
+fi
+
+mkdir -p "$(dirname "$OUT")"
+tmp="$OUT.tmp.$$"
+{
+  printf 'agesa=%s\n' "$agesa"
+  printf 'bios_version=%s\n' "$bios_version"
+  printf 'bios_vendor=%s\n' "$bios_vendor"
+} > "$tmp"
+chmod 0644 "$tmp"
+mv "$tmp" "$OUT"

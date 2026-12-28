@@ -97,6 +97,7 @@ public:
   /// grammar.
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
   BuildConstraintVocabulary() const override;
+  [[nodiscard]] MakerModel Maker() const override { return MakerModel::kLing3; }
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return NativeCallReasoningTags(models::ling3::chat::markers::kToolCallOpen);
   }
@@ -115,6 +116,9 @@ public:
   /// Thinking on renders a generation prompt that opens <think>, so the reply
   /// starts inside reasoning; off closes the block in the prompt and keeps the
   /// base runner's auto state.
+  [[nodiscard]] std::string_view ContinueRefusedOn() const override {
+    return "Ling 3 models";
+  }
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override;
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(

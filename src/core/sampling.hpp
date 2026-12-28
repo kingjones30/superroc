@@ -135,6 +135,17 @@ struct ReasoningLoopGuardPeriods {
   std::uint32_t repeats{0};
 };
 
+/// Only accepted reasoning tokens count. Zero means no signal. No text,
+/// candidate choice or token IDs leave the sampler.
+struct DeciderReport {
+  ReasoningDecider mode{ReasoningDecider::kOff};
+  std::size_t choice_at{0};
+  std::size_t repeated_at{0};
+  std::size_t stalled_at{0};
+  std::uint32_t period{0};
+  bool choice_closed{false};
+};
+
 /// Parses the variable's value. Throws `std::invalid_argument` on any
 /// malformed value. Callers treat unset or empty as off before calling.
 [[nodiscard]] ReasoningLoopGuardPeriods ParseReasoningLoopGuardPeriods(
@@ -155,9 +166,22 @@ struct ReasoningWordBan {
   ReasoningOpening opening;
 };
 
+/// What a request adds to the logits of single tokens before anything else
+/// reads them.
+struct LogitBias {
+  /// Ascending tokens without repeats, finite values, none of them 0.
+  std::vector<std::pair<TokenId, float>> entries;
+
+  /// 0 for a token without an entry.
+  [[nodiscard]] float Of(TokenId token) const noexcept;
+  /// The largest value of any token, those without an entry included.
+  [[nodiscard]] float Highest() const noexcept;
+};
+
 /// Model-independent controls for selecting a token from a logit row.
 ///
-/// Filters run in this order: penalties, temperature, top-k, top-p, min-p.
+/// Filters run in this order: logit bias, penalties, temperature, top-k,
+/// top-p, min-p.
 /// The defaults preserve SuperROC's existing greedy decoding behavior.
 struct SamplingConfig {
   float temperature{0.0F};
@@ -178,6 +202,8 @@ struct SamplingConfig {
   std::size_t repeat_last_n{64};
   float frequency_penalty{0.0F};
   float presence_penalty{0.0F};
+  /// Null without one. Never empty.
+  std::shared_ptr<const LogitBias> logit_bias;
   std::shared_ptr<const TokenConstraint> constraint;
   /// Set only for requests whose reply can hold a thought.
   std::shared_ptr<const ReasoningBudget> reasoning_budget;
@@ -193,9 +219,20 @@ struct SamplingConfig {
   /// ignores it, and only a step whose raw argmax is banned falls back to a
   /// masked host selection. Answer tokens are never banned.
   std::shared_ptr<const ReasoningWordBan> reasoning_word_ban;
+  /// A text to read: the reply repeats these tokens, whatever the model would
+  /// write, and only then goes on by itself. The log probabilities of the
+  /// repeated tokens are those the model gives them, before penalties,
+  /// temperature and every other setting. Never empty.
+  std::shared_ptr<const std::vector<TokenId>> given;
 
   void Validate() const;
 
+  /// A grammar, a logit bias or a text to read: only the host changes a row
+  /// that way. Device samplers and shared passes leave such a request alone, or
+  /// ask `SamplerState::CanSelectArgmax` about each of their tokens.
+  [[nodiscard]] bool shapes_rows() const noexcept {
+    return constraint != nullptr || logit_bias != nullptr || given != nullptr;
+  }
   [[nodiscard]] bool penalties_enabled() const noexcept;
   [[nodiscard]] bool uses_random_sampling() const noexcept;
   [[nodiscard]] bool can_use_unmodified_argmax() const noexcept;
@@ -338,7 +375,7 @@ public:
 
   [[nodiscard]] const SamplingConfig& config() const noexcept;
   /// Draft q may remain unconstrained; target p always uses this request's
-  /// grammar.
+  /// grammar and logit bias.
   [[nodiscard]] SamplerState WithoutConstraint() const;
   /// A finite argmax can bypass downloading logits if it satisfies the grammar.
   /// Set penalties_applied only for a winner computed with this state's exact
@@ -357,13 +394,27 @@ public:
   [[nodiscard]] bool ReasoningBudgetActive() const noexcept {
     return reasoning_phase_ != ReasoningPhase::kOff;
   }
+  /// True while the reply still repeats `SamplingConfig::given`.
+  [[nodiscard]] bool Reads() const noexcept {
+    return config_.given && given_next_ < config_.given->size();
+  }
+  /// Whether `GrammarDraft` can name tokens that come next.
+  [[nodiscard]] bool KnowsAhead() const noexcept {
+    return config_.constraint || Reads();
+  }
   /// True while the tokens accepted next can change what may follow them: a
   /// budget is running, a loop guard or a word ban is armed. A step that
   /// commits several tokens then has to advance a copy of this state token by
   /// token and ask it for `ForcedToken()` and `IsBanned()` before each one.
   [[nodiscard]] bool FollowsReasoning() const noexcept {
-    return ReasoningBudgetActive() || loop_guard_armed_ ||
+    return Reads() || ReasoningBudgetActive() || loop_guard_armed_ ||
            loop_guard_pending_ || loop_guard_forcing_ || ban_armed_;
+  }
+  /// A loop or answer guard can start a forced end inside a greedy block,
+  /// including just after a partial UTF-8 character. Observation never forces.
+  [[nodiscard]] bool LoopGuardCanForce() const noexcept {
+    return (loop_guard_armed_ && decider_.mode != ReasoningDecider::kObserve) ||
+           loop_guard_pending_ || loop_guard_forcing_;
   }
   /// `SamplingConfig::can_use_unmodified_argmax()` for the next token: a
   /// budget keeps a request off the raw path only while it is active.
@@ -378,14 +429,15 @@ public:
   }
   /// A lazy tool grammar can admit the entire vocabulary before a call.
   /// Retain ordinary CPU/GPU sampling while its mask makes no restriction.
-  /// Also true while ForcedToken() is set, so GPU samplers defer to the host.
+  /// Also true while ForcedToken() is set, and with a logit bias, so GPU
+  /// samplers defer to the host.
   [[nodiscard]] bool NeedsConstraintMask() const;
   /// Whether the upper part of a row is likely to hold what the grammar allows
   /// here. True without a grammar.
   [[nodiscard]] bool GrammarLeavesMostTokens() const;
   [[nodiscard]] std::span<const TokenId> history() const noexcept;
-  /// The token every sampling path returns next, if any: an exhausted
-  /// reasoning budget forces its end sequence.
+  /// The token every sampling path returns next, if any: the next one of a
+  /// given text, or an exhausted reasoning budget forces its end sequence.
   [[nodiscard]] std::optional<TokenId> ForcedToken() const noexcept;
   /// Latched when the loop guard started emitting its forced end sequence.
   /// Stays false when the variable is unset, when no loop is found, and when
@@ -396,8 +448,9 @@ public:
   /// The same for the guard's other reason: the thought stated one answer as
   /// often as `ReasoningLoopGuard::answer` asks for.
   [[nodiscard]] bool AnswerWatchFired() const noexcept {
-    return loop_guard_fired_ && answer_met_;
+    return loop_guard_fired_ && answer_met_ && !decider_.choice_closed;
   }
+  [[nodiscard]] DeciderReport decider() const noexcept { return decider_; }
   /// Latched when a spent token budget started emitting its forced end. Not
   /// set by a budget of nothing, which is thinking turned off.
   [[nodiscard]] bool ReasoningBudgetFired() const noexcept {
@@ -459,6 +512,12 @@ public:
   /// tokens here, a nucleus over the whole vocabulary, penalties that can raise
   /// a logit).
   [[nodiscard]] std::optional<float> PartialLogitSlack() const;
+  /// How many of the largest raw logits nearly always decide a draw by
+  /// themselves, so that the floor of a PartialLogits row may rise to the last
+  /// of them: top-k, and some more where a grammar or a ban takes tokens out
+  /// of the row. 0 without top-k, and under penalties, which can lower any
+  /// number of these. The overloads below stay exact with every floor.
+  [[nodiscard]] std::size_t PartialLogitTop() const;
   /// The distribution of the complete row, bit for bit, or nothing when a
   /// token below the floor could change it.
   [[nodiscard]] std::optional<SamplingDistribution> Distribution(
@@ -506,6 +565,12 @@ public:
 private:
   [[nodiscard]] std::vector<float> ConstrainedLogits(
       std::span<const float> logits, std::span<const TokenId> ids = {}) const;
+  /// The row with the request's logit bias added. `ids` names the tokens of
+  /// a compact row.
+  [[nodiscard]] std::vector<float> Biased(
+      std::span<const float> logits, std::span<const TokenId> ids = {}) const;
+  /// This state for a row that has its bias already.
+  [[nodiscard]] SamplerState WithoutBias() const;
   void TrimHistory();
   void RebuildPenaltyCounts();
   [[nodiscard]] std::optional<TokenId> PresetToken(std::size_t vocab);
@@ -600,6 +665,8 @@ private:
   ReasoningPhase reasoning_phase_{ReasoningPhase::kOff};
   std::size_t reasoning_remaining_{0};
   std::size_t reasoning_forced_{0};
+  /// How many tokens of `SamplingConfig::given` the reply holds.
+  std::size_t given_next_{0};
   std::size_t reasoning_opener_{0};
   /// The cut thought ends in white space: `forced_spaced` closes it.
   bool cut_spaced_{false};
@@ -611,9 +678,9 @@ private:
   /// Exact-repetition loop guard: while armed, every accepted reasoning token
   /// extends a bounded window of the most recent generated reasoning tokens.
   /// Detection scans periods smallest-first with early exit, capped at
-  /// `max_period * repeats` integer compares per token; the window keeps that
-  /// many tokens, reserved once when armed, so no allocation happens per
-  /// token after the first. A fired guard emits the same forced end sequence
+  /// `max_period * repeats` integer compares per token. The window reserves
+  /// that suffix plus up to 256 slots for amortized compaction.
+  /// A fired guard emits the same forced end sequence
   /// the token budget would, then disarms: answer tokens are never scanned.
   std::vector<TokenId> loop_guard_window_;
   bool loop_guard_armed_{false};
@@ -632,6 +699,7 @@ private:
   std::size_t loop_guard_reasoning_tokens_{0};
   /// The answers of the running thought, and whether they were the reason.
   AnswerScanner answer_scanner_;
+  DeciderReport decider_;
   bool answer_met_{false};
   bool budget_fired_{false};
   /// Reasoning word ban: armed at request start when the config carries a

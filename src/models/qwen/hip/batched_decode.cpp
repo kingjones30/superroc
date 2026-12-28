@@ -6,11 +6,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
 
 #include "src/core/env.hpp"
+#include "src/core/hip/direct_step.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"  // Flint
 #include "src/models/flint/hip/flint_decode.hpp"     // Flint rows pass
@@ -1019,6 +1021,9 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     capture_replay |= executor.arena_.IsSsmReplayCaptureActive();
     executor.arena_.MarkSsmReplayPosition(item.position);
     executor.last_hidden_offset_ = 0;
+    // A step is not a prompt pass: a row of the one before is gone.
+    executor.prompt_pass_rows_ = 0;
+    executor.prompt_pass_first_ = 0;
   }
 
   const std::size_t batch_size = items.size();
@@ -1492,6 +1497,9 @@ QwenGpuExecutor::ForwardVerificationBatch(
     throw std::length_error(
         "Qwen verification exceeds coordinator scratch capacity");
   }
+  std::optional<DirectStep> direct_step;
+  if (batch_size <= 16)
+    direct_step.emplace(arena_.stream);
   for (const auto& item : items) {
     auto& executor = *item.executor;
     if (&executor != &coordinator)
@@ -2755,6 +2763,9 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
   replaying_ssm_state_ = false;
   arena_.DisableSsmReplayCapture();
   EnsureVerificationLogits(rows);
+  std::optional<DirectStep> direct_step;
+  if (rows <= 16)
+    direct_step.emplace(arena_.stream);
 
   const std::size_t H = config.hidden_size;
   const std::size_t attn =

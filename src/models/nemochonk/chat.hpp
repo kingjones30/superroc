@@ -58,26 +58,12 @@ inline constexpr NemoChonkControlToken kNemoChonkControlTokens[] = {
 inline constexpr TokenId kNemoChonkThinkOpenId = 34;
 inline constexpr TokenId kNemoChonkThinkCloseId = 35;
 
-/// True when thinking must be off: the request or the server's default turned
-/// it off (reasoning_effort none, chat_template_kwargs.enable_thinking false,
-/// thinking.type disabled, --think off). The pinned template has no level for
-/// that. Its lowest effort is a level of thinking like the others, whoever
-/// asked for it.
-[[nodiscard]] bool NemoChonkThinkingDisabled(
-    const ReasoningOptions& reasoning) noexcept;
-
 /// The assistant tokens that stand for an empty thought block ([THINK] then
-/// [/THINK], both control ids). The template renders its smallest effort for a
-/// request that disables thinking, and a prompt that ends with these two
-/// tokens is one where the thought block is already closed, so the reply
-/// starts as the answer instead of opening a thought block of its own.
+/// [/THINK], both control ids). A prompt that ends with them is one where the
+/// thought is closed already, so the reply starts as the answer. The template
+/// has no way to turn thinking off; this is for SUPERROC_FORCE_THINK_OFF=1 and
+/// for a reply that a required format starts.
 [[nodiscard]] std::span<const TokenId> NemoChonkEmptyThinkPrefill() noexcept;
-
-/// The template's `reasoning_effort` value for an engine effort. The engine
-/// controls map off/none/minimal/low -> "low", default/medium/high -> "high",
-/// xhigh/max -> "max" (work/nc1/notes.md).
-[[nodiscard]] std::string_view NemoChonkReasoningEffort(
-    QwenReasoningEffort effort) noexcept;
 
 struct NemoChonkChatOptions {
   /// add_generation_prompt is carried for the engine's call shape, but the
@@ -89,26 +75,17 @@ struct NemoChonkChatOptions {
   /// template's `json_schema is not none` false branch.
   std::optional<std::string> json_schema;
   /// Write an empty thought block before an assistant turn that carries no
-  /// reasoning. The thinking-off shape sets this (its answer starts after
-  /// [THINK][/THINK]), and so does the answer-only scoring variant of the
-  /// in-turn perplexity run, the shape a turn takes when its answer needs no
-  /// thought.
+  /// reasoning. SUPERROC_FORCE_THINK_OFF=1 sets this for thinking off, whose
+  /// answers start after [THINK][/THINK], and so does the answer-only scoring
+  /// variant of the in-turn perplexity run.
   bool empty_thought_block{false};
 };
 
-/// The engine's thinking controls as this template's single effort value:
-/// disabled (off/none) and minimal/low -> "low", the default and
-/// medium/high -> "high", xhigh/max -> "max". The disabled shape also writes
-/// the empty thought block in history (see empty_thought_block), so a
-/// conversation answered with thinking off renders the same ids it was
-/// generated from. add_generation_prompt is the caller's (the template
-/// renders the same bytes either way).
+/// The options for the thinking settings, by the maker's table: a level of
+/// `chat.reasoning_strength`. add_generation_prompt is the caller's (the
+/// template renders the same bytes either way).
 [[nodiscard]] NemoChonkChatOptions ResolveNemoChonkChatOptions(
-    const ReasoningOptions& reasoning,
-    bool add_generation_prompt = true) noexcept;
-
-/// The reasoning_effort levels a request can choose between, weakest first.
-[[nodiscard]] std::vector<std::string> NemoChonkReasoningEffortLevels();
+    const ReasoningOptions& reasoning, bool add_generation_prompt = true);
 
 /// One assistant call read back from the response. `arguments_json` is the
 /// object behind [ARGS], or without a complete one the text up to the next

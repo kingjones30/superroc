@@ -270,6 +270,21 @@ QwenDFlashGpuDraftBackend::QwenDFlashGpuDraftBackend(
               core::GgmlType::kQ8_0,
           config.flat_verify) {}
 
+namespace {
+
+/// Whether the target checks more rows without reading more weights: its
+/// feed-forward layers are in our 4-bit format.
+bool ChecksRowsInOneRead(const QwenDFlashGpuModel& model) {
+  if (!model.HasTargetModel())
+    return false;
+  const auto& layers = model.GetTargetModel().GetWeights().layers;
+  return !layers.empty() &&
+         (layers.front().ffn_gate.type == core::GgmlType::kQ4_0_ROCMFP4 ||
+          layers.front().ffn_gate.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+}
+
+}  // namespace
+
 std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     std::shared_ptr<const QwenDFlashGpuModel> model,
     QwenDFlashGpuDraftConfig config, std::string* error_msg) {
@@ -280,9 +295,12 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     }
     return nullptr;
   }
+  config.flat_verify = config.flat_verify || ChecksRowsInOneRead(*model);
   config.max_draft_tokens = std::min(
       {config.max_draft_tokens, model->GetDFlashConfig().block_size - 1U,
-       speculative::DFlashLengthController::kMaxDraftTokens});
+       config.flat_verify
+           ? speculative::DFlashLengthController::kMaxDraftTokens
+           : speculative::DFlashLengthController::kMeasuredDraftTokens});
   auto executor = QwenDFlashGpuExecutor::Create(std::move(model),
                                                 config.max_context, error_msg);
   if (executor == nullptr) {
@@ -391,12 +409,6 @@ QwenDFlashGpuDraftBackend::CreateFromGguf(
     return nullptr;
   }
   std::shared_ptr<const core::GgufReader> reader(std::move(reader_owner));
-  const auto& target_layers = target_model->GetWeights().layers;
-  config.flat_verify =
-      !target_layers.empty() &&
-      (target_layers.front().ffn_gate.type == core::GgmlType::kQ4_0_ROCMFP4 ||
-       target_layers.front().ffn_gate.type ==
-           core::GgmlType::kQ4_0_ROCMFP4_FAST);
   auto model = QwenDFlashGpuModel::Create(std::move(reader),
                                           std::move(target_model), error_msg);
   if (model == nullptr) {
@@ -554,7 +566,12 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
             ? backend.config_.max_context - request.position - 1U
             : 0U;
     controllers[index] = &backend.controller_;
-    budgets[index] = std::min(request.max_tokens, budget);
+    // Several requests share one verification: the measured widths.
+    budgets[index] = std::min(
+        {request.max_tokens, budget,
+         requests.size() > 1
+             ? speculative::DFlashLengthController::kMeasuredDraftTokens
+             : speculative::DFlashLengthController::kMaxDraftTokens});
     positions[index] = request.position;
   }
   const auto shared_count =
@@ -980,8 +997,7 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
     cal_propose_ns_ = CalNowNs();
     cal_round_active_ = true;
   } else if (priced_width) {
-    DFlashPricedWidth& prices =
-        temperature > 0.0F ? priced_sampled_ : priced_table_;
+    DFlashPricedWidth& prices = prices_.For(temperature > 0.0F);
     const unsigned bucket = ValueBucketForDepth(current_pos);
     keep_slots(prices.Choose(confidences, kInklingCheckMs[bucket]));
     const std::size_t kept =
@@ -1062,7 +1078,7 @@ void QwenDFlashGpuDraftBackend::AcceptFeedback(
       const unsigned bucket = ValueBucketForDepth(priced_position_);
       const std::size_t rows =
           std::min<std::size_t>(proposed_tokens_.size() + 1U, 8U);
-      (priced_round_sampled_ ? priced_sampled_ : priced_table_)
+      prices_.For(priced_round_sampled_)
           .Observe(value_last_p_, accepted.size(),
                    kInklingCheckMs[bucket][rows] + kInklingDraftMs[bucket]);
       priced_round_ = false;
@@ -1280,6 +1296,7 @@ void QwenDFlashGpuDraftBackend::Reset() noexcept {
   draft_vocab_stale_ = true;
   draft_floor_ = 0;
   value_last_p_.clear();
+  prices_.StartReply();
   // A reset starts a new session: reseed the calibrated tables and gain,
   // keep the measured cost tables (they are hardware costs, not session).
   value_cal_table_ = DFlashCalibratedWidth(false);

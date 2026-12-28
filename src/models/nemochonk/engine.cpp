@@ -25,6 +25,7 @@
 #include <deque>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -37,6 +38,7 @@
 
 #include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/direct_step.hpp"
 #include "src/core/hip/local_vram.hpp"
 #include "src/core/host_memory.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
@@ -58,6 +60,8 @@
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/gate_npu.hpp"
+#include "src/npu/weight_rows.hpp"
 
 namespace superroc::models::nemochonk {
 namespace {
@@ -990,6 +994,17 @@ struct Session::Impl {
   std::vector<std::pair<const void*, const void*>> router_fp16;
   std::vector<std::pair<const void*, const void*>> expert_panels;
   std::vector<std::pair<const void*, const void*>> dense_panels;
+  /// The last columns of the delta-rule key product on the NPU while a prompt
+  /// is read; the GPU computes the first `npu_first` of them.
+  using NpuPart = superroc::models::qwen38_flash_next::rocm::GateNpu;
+  std::unique_ptr<NpuPart> gdp_npu;
+  std::uint32_t npu_first{0};
+  /// Both products of the shared expert on the NPU while the GPU computes the
+  /// routed ones: they read the row from before the mixer, so neither waits for
+  /// the other. The expert layers in order, by their up matrix.
+  std::unique_ptr<NpuPart> shared_up_npu;
+  std::unique_ptr<NpuPart> shared_down_npu;
+  std::vector<const void*> shared_layers;
   /// Stock expert scratch (the routed K-quant kernels) for expert types the
   /// packed MXFP4 kernels do not read; sized on first use.
   quant::StockExpertsHandle stock_experts;
@@ -1395,6 +1410,20 @@ struct Session::Impl {
   /// holds the row at `sc`.
   ///
   /// The unpacked form of a projection, or null when the load made none.
+  /// The NPU, when it was asked for and this file and machine allow it.
+  void StartNpu();
+  /// The place of an expert layer in `shared_layers`; -1: not on the NPU.
+  [[nodiscard]] int SharedLayer(const FfnWeights& m) const {
+    if (shared_down_npu == nullptr) {
+      return -1;
+    }
+    for (std::size_t i = 0; i < shared_layers.size(); ++i) {
+      if (shared_layers[i] == m.ffn_up_shexp.data) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
   [[nodiscard]] const void* PanelOf(const TensorRef& t) const {
     for (const auto& [key, value] : dense_panels)
       if (key == t.data)
@@ -1447,7 +1476,10 @@ bool Session::Impl::Project(const TensorRef& t, const float* x,
                             const __half* x_fp16, float* y,
                             std::uint32_t tokens, std::string* error_msg,
                             bool final_panel, bool half_output) {
-  if (t.empty() || x == nullptr || y == nullptr || tokens == 0) {
+  // The prompt pass's half routes need no floats.
+  const bool halves =
+      x_fp16 != nullptr && tokens >= 1024 && ReadsHalves(t.type);
+  if (t.empty() || (x == nullptr && !halves) || y == nullptr || tokens == 0) {
     return Fail(error_msg, "a projection has no tensor, activation or output");
   }
   // Half stores are only for the batched routes below; every other route
@@ -1652,6 +1684,89 @@ bool Session::Impl::CheckLaunch(const char* what, std::string* error_msg) {
   return Fail(error_msg, std::string(what) + ": " + hipGetErrorString(status));
 }
 
+void Session::Impl::StartNpu() {
+  using superroc::models::qwen38_flash_next::rocm::GateNpu;
+  // Six of the nine blocks of 1,024 columns: the GPU has the first three and
+  // the other five products of the same rows meanwhile. Seven make the GPU
+  // wait, five leave the NPU idle.
+  constexpr std::uint32_t kBlock = 1024;
+  std::uint32_t blocks = 6;
+  if (const char* v = core::GetEnv("SUPERROC_NPU_FFN_SLICES")) {
+    blocks = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
+  }
+  if (blocks == 0 || blocks * kBlock >= rocm::kGdpKWidth) {
+    return;
+  }
+  npu_first = rocm::kGdpKWidth - blocks * kBlock;
+  std::vector<GateNpu::Source> keys;
+  for (std::uint32_t b = 0; b < config->trunk_block_count; ++b) {
+    const LayerWeights& layer = weights->layers[b];
+    if (layer.mixer == NemoChonkMixerKind::kGdp) {
+      const TensorRef& t = layer.gdp.attn_k;
+      const bool fits = t.rows == rocm::kGdpKWidth &&
+                        t.cols == config->hidden_size && PanelOf(t) != nullptr;
+      const std::size_t row_bytes = superroc::npu::WeightRowBytes(
+          static_cast<int>(t.type), config->hidden_size);
+      keys.push_back({static_cast<int>(t.type),
+                      fits ? static_cast<const std::uint8_t*>(t.data) +
+                                 std::size_t{npu_first} * row_bytes
+                           : nullptr});
+    }
+  }
+  std::string why;
+  gdp_npu =
+      GateNpu::Create(keys, config->hidden_size, blocks * kBlock, nullptr, &why,
+                      "the keys", std::clamp(widest_pass, 4096U, 16384U));
+  if (gdp_npu == nullptr) {
+    if (why != "off") {
+      std::fprintf(stderr, "superroc: npu prefill off: %s\n", why.c_str());
+    }
+    return;
+  }
+  static const bool shared = [] {
+    const char* v = core::GetEnv("SUPERROC_NEMO_NPU_SHARED");
+    return v == nullptr || std::string_view(v) != "0";
+  }();
+  if (!shared) {
+    return;
+  }
+  std::vector<NpuPart::Source> ups;
+  std::vector<NpuPart::Source> downs;
+  const std::uint32_t hidden = config->hidden_size;
+  const std::uint32_t wide = widths.shared_ff;
+  for (std::uint32_t b = 0; b < config->trunk_block_count; ++b) {
+    const LayerWeights& layer = weights->layers[b];
+    if (layer.ffn != NemoChonkFfnKind::kMoe) {
+      continue;
+    }
+    const TensorRef& up = layer.mlp.ffn_up_shexp;
+    const TensorRef& down = layer.mlp.ffn_down_shexp;
+    if (up.rows != wide || up.cols != hidden || down.rows != hidden ||
+        down.cols != wide || PanelOf(up) == nullptr) {
+      return;
+    }
+    shared_layers.push_back(up.data);
+    ups.push_back({static_cast<int>(up.type), up.data});
+    downs.push_back({static_cast<int>(down.type), down.data});
+  }
+  const std::uint32_t rows = std::clamp(widest_pass, 4096U, 16384U);
+  shared_up_npu =
+      GateNpu::Create(ups, hidden, wide, nullptr, &why,
+                      "the shared experts' up", rows, gdp_npu.get());
+  if (shared_up_npu != nullptr) {
+    shared_down_npu =
+        GateNpu::Create(downs, wide, hidden, nullptr, &why,
+                        "the shared experts' down", rows, gdp_npu.get());
+  }
+  if (shared_down_npu == nullptr) {
+    shared_up_npu.reset();
+    std::fprintf(stderr,
+                 "superroc: npu prefill: the shared experts stay on the GPU: "
+                 "%s\n",
+                 why.c_str());
+  }
+}
+
 bool Session::Impl::RunGdp(const GdpWeights& g, RecurrentCache* state,
                            const float* x, float* y, std::uint32_t tokens,
                            std::uint32_t gdp_slot, bool capture,
@@ -1691,6 +1806,11 @@ bool Session::Impl::RunGdp(const GdpWeights& g, RecurrentCache* state,
   }
   // Decided once for all three tensors: halves only when every one of them
   // takes a qualifying batched route, else the F32 planes as today.
+  const void* key_panel = gdp_npu != nullptr && batch && !capture && !pad_rows
+                              ? PanelOf(g.attn_k)
+                              : nullptr;
+  const bool key_on_npu =
+      key_panel != nullptr && gdp_npu->Begin(gdp_slot, xf, hidden, tokens);
   const bool half_mixed = batch && !capture && GdpHalfOn() &&
                           HalfOutput(g.attn_q) && HalfOutput(g.attn_k) &&
                           HalfOutput(g.attn_v);
@@ -1702,14 +1822,20 @@ bool Session::Impl::RunGdp(const GdpWeights& g, RecurrentCache* state,
       auto* vh = kh + static_cast<std::size_t>(tokens) * rocm::kGdpKWidth;
       if (!Project(g.attn_q, x, xf, reinterpret_cast<float*>(qh), tokens,
                    error_msg, false, true) ||
-          !Project(g.attn_k, x, xf, reinterpret_cast<float*>(kh), tokens,
-                   error_msg, false, true) ||
+          !(key_on_npu ? superroc::hip::DensePanelGemmHalf(
+                             key_panel, xf, kh, tokens, rocm::kGdpKWidth,
+                             hidden, nullptr, true, npu_first)
+                       : Project(g.attn_k, x, xf, reinterpret_cast<float*>(kh),
+                                 tokens, error_msg, false, true)) ||
           !Project(g.attn_v, x, xf, reinterpret_cast<float*>(vh), tokens,
                    error_msg, false, true)) {
         return false;
       }
     } else if (!Project(g.attn_q, x, xf, q, tokens, error_msg) ||
-               !Project(g.attn_k, x, xf, k, tokens, error_msg) ||
+               !(key_on_npu ? superroc::hip::DensePanelGemm(
+                                  key_panel, xf, k, tokens, rocm::kGdpKWidth,
+                                  hidden, nullptr, true, 0.0F, npu_first)
+                            : Project(g.attn_k, x, xf, k, tokens, error_msg)) ||
                !Project(g.attn_v, x, xf, v, tokens, error_msg)) {
       return false;
     }
@@ -1813,6 +1939,17 @@ bool Session::Impl::RunGdp(const GdpWeights& g, RecurrentCache* state,
                   "the packed delta-rule rows exceed the convolution buffer");
     }
     auto* packed = reinterpret_cast<__half*>(scratch.conved);
+    // The key plane starts at the same element in halves as in floats.
+    if (key_on_npu &&
+        !(half_mixed
+              ? gdp_npu->FinishHalf(
+                    reinterpret_cast<__half*>(scratch.mixed) +
+                        static_cast<std::size_t>(tokens) * rocm::kGdpQWidth +
+                        npu_first,
+                    rocm::kGdpKWidth)
+              : gdp_npu->Finish(k + npu_first, rocm::kGdpKWidth))) {
+      return Fail(error_msg, "the NPU's part of a key product did not arrive");
+    }
     rocm::GdpPlanePrepLauncher(scratch.mixed, F32Of(g.ssm_conv1d), state->conv,
                                scratch.beta_in, scratch.alpha_in,
                                F32Of(g.ssm_dt), F32Of(g.ssm_a), packed,
@@ -2156,6 +2293,14 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
   // activation on as halves.
   const __half* shared_act = nullptr;
   bool scored = false;  // the work record holds the router's ranking
+  // The NPU starts on the shared expert as soon as its input row is there.
+  const int npu_layer =
+      prompt && !capture && own_kernels && x_half ? SharedLayer(m) : -1;
+  const bool shared_npu =
+      npu_layer >= 0 &&
+      shared_up_npu->Begin(static_cast<std::size_t>(npu_layer), x, hidden,
+                           tokens);
+  bool down_npu = false;
   if (batch) {
     bool launched = false;
     static const bool grouped = [] {
@@ -2195,12 +2340,14 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
       if (!x_half && !Cast(x, scratch.fp16x, tokens, hidden, error_msg)) {
         return false;
       }
-      shared_act =
-          ProjectUp(m.ffn_up_shexp, m.ffn_down_shexp, x,
-                    x_half ? reinterpret_cast<const __half*>(x) : scratch.fp16x,
-                    tokens, error_msg);
-      if (shared_act == nullptr)
-        return false;
+      if (!shared_npu) {
+        shared_act = ProjectUp(
+            m.ffn_up_shexp, m.ffn_down_shexp, x,
+            x_half ? reinterpret_cast<const __half*>(x) : scratch.fp16x, tokens,
+            error_msg);
+        if (shared_act == nullptr)
+          return false;
+      }
     } else if (!launched && !Project(m.ffn_up_shexp, x, nullptr, scratch.ffbuf,
                                      tokens, error_msg)) {
       return false;
@@ -2223,16 +2370,30 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
     }
   }
   StageEnter(Stage::kMoe);
-  if (shared_act == nullptr &&
+  if (shared_act == nullptr && !shared_npu &&
       !rocm::ClampedSquaredRelu(scratch.ffbuf,
                                 static_cast<std::uint64_t>(tokens) * shared_ff,
                                 kReluClamp, nullptr)) {
     return Fail(error_msg, "the shared-expert activation failed");
   }
   StageEnter(Stage::kProjections);
-  if (!Project(m.ffn_down_shexp, scratch.ffbuf, shared_act, scratch.shared,
-               tokens, error_msg)) {
+  if (!shared_npu && !Project(m.ffn_down_shexp, scratch.ffbuf, shared_act,
+                              scratch.shared, tokens, error_msg)) {
     return false;
+  }
+  // Between the routed experts' two products the up rows arrive, pass the
+  // activation and go back for the down product.
+  auto* const npu_act = reinterpret_cast<__half*>(scratch.ffbuf);
+  std::function<bool()> hand_over;
+  if (shared_npu) {
+    hand_over = [&] {
+      if (!shared_up_npu->FinishSquaredRelu(npu_act, shared_ff, kReluClamp)) {
+        return false;
+      }
+      down_npu = shared_down_npu->Begin(static_cast<std::size_t>(npu_layer),
+                                        npu_act, shared_ff, tokens);
+      return true;
+    };
   }
   StageEnter(Stage::kMoe);
   const bool stock_served =
@@ -2280,7 +2441,8 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
             select(m.ffn_up_exps.data), select(m.ffn_down_exps.data),
             F32Of(m.ffn_routed_norm), scratch.r, tokens, config->rms_eps,
             scratch.mixed, scratch.mixed_floats * sizeof(float), nullptr,
-            !expert_panels.empty(), scored, draft ? 0.0f : ExpertFloor())) {
+            !expert_panels.empty(), scored, draft ? 0.0f : ExpertFloor(),
+            hand_over)) {
       return Fail(error_msg, "the grouped-expert prefill failed");
     }
   } else if (!rocm::MoeRouted(scratch.z, scratch.ids, scratch.moew,
@@ -2298,6 +2460,13 @@ bool Session::Impl::RunMoe(const FfnWeights& m, const float* x, const float* sc,
                (batch && !capture) ? scratch.fp16x : nullptr, y, tokens,
                error_msg)) {
     return false;
+  }
+  if (shared_npu) {
+    if (down_npu ? !shared_down_npu->Finish(scratch.shared, hidden)
+                 : !Project(m.ffn_down_shexp, nullptr, npu_act, scratch.shared,
+                            tokens, error_msg)) {
+      return Fail(error_msg, "the shared expert did not arrive from the NPU");
+    }
   }
   StageEnter(Stage::kMoe);
   if (decode_fast) {
@@ -2419,6 +2588,9 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
     ids[t * 3 + 1] = tokens[t];
     ids[t * 3 + 2] = tokens[t];
   }
+  std::optional<superroc::hip::DirectStep> direct_step;
+  if (count <= 16)
+    direct_step.emplace(nullptr);
   if (hipMemcpy(s.ids3, ids.data(), ids.size() * sizeof(std::uint32_t),
                 hipMemcpyHostToDevice) != hipSuccess) {
     return Fail(error_msg, HipError("copying the token ids"));
@@ -2932,6 +3104,12 @@ bool Session::Impl::Forward(std::span<const std::uint32_t> tokens,
                 static_cast<std::size_t>(hidden) * sizeof(float),
                 hipMemcpyDeviceToHost) != hipSuccess) {
     return Fail(error_msg, HipError("copying the forward output"));
+  }
+  for (NpuPart* part :
+       {gdp_npu.get(), shared_up_npu.get(), shared_down_npu.get()}) {
+    if (std::string why; part != nullptr && !part->Settle(count, &why)) {
+      return Fail(error_msg, why);
+    }
   }
   if (keep_rows && !device_rows) {
     out->rows.resize(static_cast<std::size_t>(count) * hidden);
@@ -3602,6 +3780,7 @@ std::shared_ptr<Session> Model::CreateSession(std::uint32_t max_context,
   auto session = std::shared_ptr<Session>(new Session());
   session->max_context_ = limit;
   state->widest_pass = limit;
+  state->StartNpu();
   session->impl_ = std::move(state);
   return session;
 }
@@ -4613,6 +4792,32 @@ bool Session::HeadRow(std::span<const float> row, std::vector<float>* out,
   if (hipMemcpy(out->data(), s.logits, out->size() * sizeof(float),
                 hipMemcpyDeviceToHost) != hipSuccess)
     return Fail(error_msg, HipError("copying the head row's logits"));
+  return true;
+}
+
+bool Session::HeadRows(std::span<const float> rows, std::vector<float>* out,
+                       std::string* error_msg) const {
+  const std::size_t hidden = impl_ == nullptr ? 0 : impl_->widths.hidden;
+  if (hidden == 0 || impl_->model == nullptr || out == nullptr ||
+      impl_->verify_open || position_ == 0 || rows.empty() ||
+      rows.size() % hidden != 0 || rows.size() > kSmallVerifyRows * hidden) {
+    return Fail(error_msg, "no head rows to score");
+  }
+  const auto count = static_cast<std::uint32_t>(rows.size() / hidden);
+  const Scratch& s = impl_->scratch;
+  if (hipMemcpy(s.tmp1, rows.data(), rows.size_bytes(),
+                hipMemcpyHostToDevice) != hipSuccess) {
+    return Fail(error_msg, HipError("copying the head rows"));
+  }
+  if (!impl_->Project(impl_->weights->output, s.tmp1, nullptr, s.logits_rows,
+                      count, error_msg)) {
+    return false;
+  }
+  out->resize(static_cast<std::size_t>(count) * impl_->widths.vocab);
+  if (hipMemcpy(out->data(), s.logits_rows, out->size() * sizeof(float),
+                hipMemcpyDeviceToHost) != hipSuccess) {
+    return Fail(error_msg, HipError("copying the head rows' logits"));
+  }
   return true;
 }
 

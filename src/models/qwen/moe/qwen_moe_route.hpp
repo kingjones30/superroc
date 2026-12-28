@@ -33,10 +33,13 @@ int LaunchQwenMoeRoute(const float* x, const float* gate, int k, int n_expert,
 // one-wave head per token (8 tokens per block) as the single-token path. x is
 // [n_tokens, k] token-major, logits [n_tokens, n_expert], ids/weights
 // [n_tokens, n_used]. Same return contract; n_tokens must be in [1, 16384].
+// `position` is the first token's place in its text, which keeps a token's
+// logits the same bits in every long pass (see TryLaunchPromptRouter).
 int LaunchQwenMoeRouteBatch(const float* x, const float* gate, int k,
                             int n_expert, int n_tokens, int n_used,
                             float* logits, int* ids, float* weights,
-                            hipStream_t stream, int n_select = 0);
+                            hipStream_t stream, int n_select = 0,
+                            long long position = -1);
 
 // Super Roc QVB: LaunchQwenMoeRoute for n_rows (1..4) token rows x[r*k..],
 // logits [n_rows][n_expert], ids/weights [n_rows][n_used], with the router

@@ -401,9 +401,10 @@ bool EnsureDense(DenseScratch& d, std::uint32_t rows, std::uint32_t k,
 
 // h = gelu_tanh(gate) * up elementwise, the formula and order of the shared
 // kernels' GELU element.
+template<typename Out = float>
 __global__ void Gemma4GeluSplitKernel(const float* __restrict__ gate,
                                       const float* __restrict__ up,
-                                      float* __restrict__ h, std::size_t n) {
+                                      Out* __restrict__ h, std::size_t n) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -414,7 +415,7 @@ __global__ void Gemma4GeluSplitKernel(const float* __restrict__ gate,
     const float c = 0.79788456080286535587989211986876F;
     const float a = 0.044715F;
     const float t = tanhf(c * g * (1.0F + a * g * g));
-    h[i] = 0.5F * g * (1.0F + t) * up[i];
+    h[i] = static_cast<Out>(0.5F * g * (1.0F + t) * up[i]);
   }
 }
 
@@ -569,10 +570,11 @@ Gemma4Status Gemma4ExpertGeluPrefill(
     Gemma4WeightType type, const void* gate_up, const void* down,
     const float* x, const std::int32_t* ids, const float* weights,
     std::uint32_t n_rows, std::uint32_t n_used, std::uint32_t n_expert,
-    std::uint32_t k, std::uint32_t n_ff, float* y, hipStream_t stream,
-    bool f16) {
-  if (!TypeOk(type) || gate_up == nullptr || down == nullptr || x == nullptr ||
-      ids == nullptr || weights == nullptr || y == nullptr) {
+    std::uint32_t k, std::uint32_t n_ff, float* y, hipStream_t stream, bool f16,
+    const __half* x_half) {
+  if (!TypeOk(type) || gate_up == nullptr || down == nullptr ||
+      (x == nullptr && x_half == nullptr) || ids == nullptr ||
+      weights == nullptr || y == nullptr) {
     return Gemma4Status::kBadArgument;
   }
   if (n_rows == 0 || n_rows > kMaxPromptRows || n_used == 0 ||
@@ -587,10 +589,18 @@ Gemma4Status Gemma4ExpertGeluPrefill(
         static_cast<int>(type), gate_up, down, x, ids, weights,
         static_cast<int>(n_rows), static_cast<int>(n_used),
         static_cast<int>(n_expert), static_cast<int>(k), static_cast<int>(n_ff),
-        y, stream);
+        y, stream, x_half);
     if (rc != 1) {
       return FromFp4(rc);
     }
+    if (x_half != nullptr) {
+      return Gemma4Status::kBadArgument;
+    }
+  } else if (x_half != nullptr) {
+    return Gemma4Status::kBadArgument;
+  }
+  if (x == nullptr) {
+    return Gemma4Status::kBadArgument;
   }
   return FromFp4(superroc_fp4_moe_prefill_gelu(
       static_cast<int>(type), gate_up, down, x, ids, weights,
@@ -627,6 +637,20 @@ Gemma4Status Gemma4DenseGeluDecode(Gemma4WeightType type, const void* gate,
       static_cast<int>(k), static_cast<int>(n_ff), y, stream));
 }
 
+bool Gemma4ReserveDensePrefill(Gemma4WeightType type, std::uint32_t n_rows,
+                               std::uint32_t k, std::uint32_t n_ff) {
+  if (!TypeOk(type)) {
+    return true;
+  }
+  DenseScratch& d = Dense();
+  const std::lock_guard<std::mutex> lock(d.mu);
+  if (EnsureDense(d, n_rows, k, n_ff)) {
+    return true;
+  }
+  (void)hipGetLastError();  // answered here, not an error of a launch
+  return false;
+}
+
 Gemma4Status Gemma4DenseGeluPrefill(Gemma4WeightType type, const void* gate,
                                     const void* up, const void* down,
                                     const float* x, std::uint32_t n_rows,
@@ -646,7 +670,8 @@ Gemma4Status Gemma4DenseGeluPrefill(Gemma4WeightType type, const void* gate,
   DenseScratch& d = Dense();
   const std::lock_guard<std::mutex> lock(d.mu);
   if (!EnsureDense(d, n_rows, k, n_ff)) {
-    return Gemma4Status::kLaunchFailed;
+    (void)hipGetLastError();  // answered here, not an error of a launch
+    return Gemma4Status::kNoMemory;
   }
   // F16-activation route (SUPERROC_G4_F16_PROMPT=2): the input and the
   // GELU output are cast once each (both into f16, in stream order: the
@@ -754,6 +779,66 @@ Gemma4Status Gemma4DenseGeluPrefill(Gemma4WeightType type, const void* gate,
     return Gemma4Status::kLaunchFailed;
   }
   return FromFp4(rc);
+}
+
+bool Gemma4HalfGemm(const void* w, const __half* x, __half* y, float* wide,
+                    std::uint32_t n_rows, std::uint32_t m, std::uint32_t k,
+                    bool fast, hipStream_t stream) {
+  namespace qfn = ::superroc::models::qwen38_flash_next::rocm;
+  if (qfn::Fp4DenseHalfGemm(w, x, y, n_rows, m, k, fast, stream)) {
+    return true;
+  }
+  if (!qfn::Fp4DenseF16Gemm(w, x, wide, n_rows, m, k, fast, stream)) {
+    return false;
+  }
+  superroc::hip::LaunchFloatToFp16(wide, y,
+                                   static_cast<std::size_t>(n_rows) * m,
+                                   stream);
+  return true;
+}
+
+Gemma4Status Gemma4DenseGeluPrefillHalf(Gemma4WeightType type, const void* gate,
+                                        const void* up, const void* down,
+                                        const __half* x, std::uint32_t n_rows,
+                                        std::uint32_t k, std::uint32_t n_ff,
+                                        __half* h, __half* y, float* wide,
+                                        hipStream_t stream) {
+  if ((type != Gemma4WeightType::kQ4_0Rocmfp4 &&
+       type != Gemma4WeightType::kQ4_0Rocmfp4Fast) ||
+      gate == nullptr || up == nullptr || down == nullptr || x == nullptr ||
+      h == nullptr || y == nullptr || wide == nullptr) {
+    return Gemma4Status::kBadArgument;
+  }
+  if (n_rows == 0 || n_rows > kMaxPromptRows || k == 0 || k > 16384 ||
+      (k % 32) != 0 || n_ff == 0 || n_ff > kMaxDenseFf || (n_ff % 32) != 0) {
+    return Gemma4Status::kBadArgument;
+  }
+  DenseScratch& d = Dense();
+  const std::lock_guard<std::mutex> lock(d.mu);
+  if (!EnsureDense(d, n_rows, k, n_ff)) {
+    (void)hipGetLastError();
+    return Gemma4Status::kNoMemory;
+  }
+  namespace qfn = ::superroc::models::qwen38_flash_next::rocm;
+  const bool fast = type == Gemma4WeightType::kQ4_0Rocmfp4Fast;
+  bool ok = false;
+  try {
+    ok = qfn::Fp4DenseF16Gemm(gate, x, d.gate, n_rows, n_ff, k, fast, stream) &&
+         qfn::Fp4DenseF16Gemm(up, x, d.up, n_rows, n_ff, k, fast, stream);
+    if (ok) {
+      const std::size_t n = static_cast<std::size_t>(n_rows) * n_ff;
+      const std::size_t blocks = (n + kElemThreads - 1) / kElemThreads;
+      Gemma4GeluSplitKernel<<<static_cast<unsigned>(blocks), kElemThreads, 0,
+                              stream>>>(d.gate, d.up, h, n);
+      ok = hipGetLastError() == hipSuccess;
+      if (ok) {
+        ok = Gemma4HalfGemm(down, h, y, wide, n_rows, k, n_ff, fast, stream);
+      }
+    }
+  } catch (const std::exception&) {
+    ok = false;
+  }
+  return ok ? Gemma4Status::kOk : Gemma4Status::kLaunchFailed;
 }
 
 namespace {

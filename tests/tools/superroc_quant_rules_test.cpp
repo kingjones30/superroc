@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -70,6 +71,17 @@ void Part1() {
   // blk.N.attn_output.weight; `=output.weight` does not.
   gqt::Rule sub = R("output.weight");
   Expect(sub.kind == gqt::RuleKind::kSubstring, "P1: plain is substring");
+  // The guide says that both cases of a type name are accepted.
+  for (const auto& [name, type] : gqt::TypeNameTable()) {
+    std::string other = name;
+    for (char& c : other)
+      c = static_cast<char>(std::islower(static_cast<unsigned char>(c))
+                                ? std::toupper(static_cast<unsigned char>(c))
+                                : std::tolower(static_cast<unsigned char>(c)));
+    const auto it = gqt::TypeNameTable().find(other);
+    Expect(it != gqt::TypeNameTable().end() && it->second == type,
+           "P1: " + name + " has its other case");
+  }
   Expect(sub.Matches("output.weight"), "P1: substring hits output");
   Expect(sub.Matches("blk.0.attn_output.weight"),
          "P1: substring hits attn_output");

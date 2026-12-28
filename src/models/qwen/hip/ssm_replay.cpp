@@ -316,16 +316,25 @@ bool QwenGpuArena::AllocateSsmReplayLog() {
 
   const std::size_t layer_slots =
       static_cast<std::size_t>(config_.SsmLayerCount()) * kSsmReplayCapacity;
-  HIP_CHECK(hipMalloc(&d_ssm_replay_qkv_,
-                      layer_slots * config_.SsmQkvSize() * sizeof(float)));
-  HIP_CHECK(
-      hipMalloc(&d_ssm_replay_alpha_,
-                layer_slots * config_.ssm_time_step_rank * sizeof(float)));
-  HIP_CHECK(
-      hipMalloc(&d_ssm_replay_beta_,
-                layer_slots * config_.ssm_time_step_rank * sizeof(float)));
+  // The ones that an attempt without enough memory left behind are used.
+  if (d_ssm_replay_qkv_ == nullptr)
+    HIP_CHECK(hipMalloc(&d_ssm_replay_qkv_,
+                        layer_slots * config_.SsmQkvSize() * sizeof(float)));
+  if (d_ssm_replay_alpha_ == nullptr)
+    HIP_CHECK(
+        hipMalloc(&d_ssm_replay_alpha_,
+                  layer_slots * config_.ssm_time_step_rank * sizeof(float)));
+  if (d_ssm_replay_beta_ == nullptr)
+    HIP_CHECK(
+        hipMalloc(&d_ssm_replay_beta_,
+                  layer_slots * config_.ssm_time_step_rank * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_ssm_replay_enabled_, sizeof(std::uint32_t)));
   return true;
+}
+
+void QwenGpuArena::ReserveSsmReplayLog() {
+  if (AllocateSsmReplayLog())
+    DisableSsmReplayCapture();
 }
 
 bool QwenGpuArena::BeginSsmReplayCapture() {

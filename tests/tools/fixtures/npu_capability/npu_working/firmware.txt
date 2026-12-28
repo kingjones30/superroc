@@ -1,0 +1,6 @@
+# synthetic fixture: an NPU with the IOMMU enabled in passthrough mode.
+# format: find /lib/firmware/amdnpu -type f
+/lib/firmware/amdnpu/1502_00/npu.sbin.1.5.2.380.zst
+/lib/firmware/amdnpu/17f0_10/npu.sbin.1.0.0.63.zst
+/lib/firmware/amdnpu/17f0_11/npu.sbin.1.0.0.166.zst
+/lib/firmware/amdnpu/17f0_11/npu.sbin.1.1.2.65.zst

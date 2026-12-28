@@ -1,0 +1,9 @@
+# saved from amdaimax2 on 2026-10-27
+# format: journalctl -k | grep amdxdna
+Sep 27 19:48:06 amdaimax2 kernel: amdxdna 0000:c6:00.1: [drm] Load firmware amdnpu/17f0_11/npu_7.sbin
+Sep 27 19:48:06 amdaimax2 kernel: amdxdna 0000:c6:00.1: enabling device (0000 -> 0002)
+Sep 27 19:48:08 amdaimax2 kernel: [drm] Initialized amdxdna_accel_driver 0.7.0 for 0000:c6:00.1 on minor 0
+Sep 27 19:50:16 amdaimax2 kernel: amdxdna 0000:c6:00.1: [drm] *ERROR* amdxdna_drm_open: SVA bind device failed, ret -19
+Sep 27 19:50:52 amdaimax2 kernel: amdxdna 0000:c6:00.1: [drm] *ERROR* amdxdna_drm_open: SVA bind device failed, ret -19
+Sep 27 19:54:46 amdaimax2 kernel: amdxdna 0000:c6:00.1: [drm] *ERROR* amdxdna_drm_open: SVA bind device failed, ret -19
+amdxdna 0000:c6:00.1: [drm] *ERROR* amdxdna_drm_open: SVA bind device failed, ret -19

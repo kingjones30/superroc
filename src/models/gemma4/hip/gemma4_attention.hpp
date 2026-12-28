@@ -57,12 +57,13 @@ Gemma4Status Gemma4AttnSlidingDecode(const float* q, const Gemma4RingView& ring,
 /// n_rows query rows at positions pos0 .. (3.4). The chunk's K/V rows are
 /// already in the ring (written before the queries run). q, out
 /// [n][q_heads][256]. `lean`: queries, keys and weights are rounded to one half
-/// each instead of a pair, for about half the products.
+/// each instead of a pair, for half the products and a shorter softmax.
 Gemma4Status Gemma4AttnSlidingPrefill(const float* q,
                                       const Gemma4RingView& ring,
                                       std::uint32_t pos0, std::uint32_t n_rows,
                                       std::uint32_t q_heads, float* out,
-                                      hipStream_t stream, bool lean = false);
+                                      hipStream_t stream, bool lean = false,
+                                      bool half_out = false);
 
 /// One query row at position `pos` over plane rows 0 .. pos (3.5). For each
 /// key t: k = rope_t(f32(vhat_t) * k_norm) with `rope` (running-product
@@ -115,12 +116,15 @@ std::size_t Gemma4AttnFullPrefillScratchBytes(std::uint32_t n_keys,
 /// (both model sizes have 64), the pass forms the rotated part of K once into
 /// the scratch first and reads each cache row once per four prompt rows;
 /// otherwise it forms K where it reads it. The output has the same bits either
-/// way. `lean` as in Gemma4AttnSlidingPrefill.
+/// way. `lean` as in Gemma4AttnSlidingPrefill; it needs the pre-formed keys,
+/// and without them the pass stays exact. `half_out` writes tightly packed
+/// halves to `out`; only the lean kernel does that.
 Gemma4Status Gemma4AttnFullPrefill(
     const float* q, const Gemma4FullPlaneView& plane, const float* k_norm,
     const Gemma4RopeParams& rope, std::uint32_t pos0, std::uint32_t n_rows,
     std::uint32_t q_heads, float* out, void* scratch, std::size_t scratch_bytes,
-    std::uint32_t rot_pairs, hipStream_t stream, bool lean = false);
+    std::uint32_t rot_pairs, hipStream_t stream, bool lean = false,
+    bool half_out = false);
 
 /// Same pass without pre-formed K (forms K on read).
 Gemma4Status Gemma4AttnFullPrefill(

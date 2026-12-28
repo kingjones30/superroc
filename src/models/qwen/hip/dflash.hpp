@@ -664,8 +664,10 @@ public:
   void Reset() noexcept override;
   void BeginRequest() noexcept override {
     controller_.Reset();
-    priced_table_.StartReply();
-    priced_sampled_.StartReply();
+    prices_.StartReply();
+  }
+  void SetRepeatable(bool repeatable) noexcept override {
+    prices_.SetRepeatable(repeatable);
   }
   /// The most recent verification has not yet injected these target rows.
   /// Discard them when the target returns to its saved verification frontier.
@@ -726,9 +728,7 @@ private:
   bool priced_width_{false};
   // The next proposal is one of several in its pass.
   bool shared_pass_{false};
-  // Sampled requests keep their own rates.
-  DFlashPricedWidth priced_table_;
-  DFlashPricedWidth priced_sampled_;
+  DFlashReplyPrices prices_;
   bool priced_round_{false};
   bool priced_round_sampled_{false};
   std::uint32_t priced_position_{0};

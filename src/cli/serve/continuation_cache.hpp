@@ -62,6 +62,16 @@ public:
   ContinuationSnapshot& operator=(ContinuationSnapshot&&) = delete;
 
   [[nodiscard]] virtual std::size_t PayloadBytes() const noexcept = 0;
+
+  /// One part of PayloadBytes() another snapshot may hold as well.
+  struct SharedPiece {
+    const void* id{nullptr};
+    std::size_t bytes{0};
+  };
+  /// The parts of PayloadBytes() that other snapshots may hold as well, each
+  /// with the address that names it. The cache counts a piece once however
+  /// many of its snapshots hold it. The sum never exceeds PayloadBytes().
+  virtual void AppendSharedPieces(std::vector<SharedPiece>&) const {}
   /// Prefer an available state that still holds this snapshot's borrowed rows.
   /// This is an allocation hint; every state must remain able to restore it.
   [[nodiscard]] virtual bool PrefersState(

@@ -25,6 +25,7 @@ enum class Gemma4Status : int {
   kBadArgument = 1,
   kLaunchFailed = 2,
   kNotImplemented = 3,
+  kNoMemory = 4,
 };
 
 /// Storage type of a weight matrix as the kernels see it (the GgmlType

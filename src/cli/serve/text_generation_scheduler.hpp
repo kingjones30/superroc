@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "src/cli/serve/text_call_watch.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 
@@ -90,6 +91,9 @@ public:
     /// Ends the reply where the client wants it to end (see ChatRequest). Asked
     /// on the scheduler thread, so that the retained state ends there too.
     ChatRequest::ReplyEnd reply_end;
+    /// Turns a tool call that the model starts to write as text into a call of
+    /// its own form (see TextCallWatch). Empty for a reply that is left alone.
+    std::optional<TextCallWatch> text_calls;
     bool return_progress{false};
     /// A warm-up, not a client request: it is left out of the request metrics
     /// and its state is dropped when it finishes. Nothing would restore a

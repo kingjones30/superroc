@@ -25,7 +25,7 @@ void CheckDeepSeekCase(const json::Value& fixture, std::string_view case_name,
 }
 
 void CheckTokenGoldens(const ds4::Model& model) {
-  std::ifstream input(SUPERROC_CHAT_TEMPLATE_HF_GOLDENS, std::ios::binary);
+  std::ifstream input = superroc::testing::chat_goldens::OpenGoldens();
   Expect(input.good(), "Hugging Face golden fixture opens");
   const std::string text{std::istreambuf_iterator<char>(input), {}};
   const auto fixture = json::parse(text);

@@ -109,7 +109,9 @@ inline json::Value CompletionLogprobsJson(
       top[CompletionTokenText(candidate.text)] =
           LogprobValueJson(candidate.logprob);
     }
-    top_logprobs.push_back(std::move(top));
+    // The first token of a text has nothing in front that could give it one.
+    const bool unknown = entry.top.empty() && std::isnan(entry.logprob);
+    top_logprobs.push_back(unknown ? json::Value() : std::move(top));
     text_offset.push_back(static_cast<long long>(offset));
     offset += entry.text.size();
   }

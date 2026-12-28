@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -756,27 +757,42 @@ public:
       : string_(JsonSchemaLexeme::String(schema)), place_(place) {
     // One state per prefix of a delimiter: the longest one the text ends with.
     std::vector<std::string> prefixes{""};
-    for (const auto& delimiter : delimiters)
-      for (std::size_t size = 1; size <= delimiter.size(); ++size)
-        if (auto prefix = delimiter.substr(0, size);
-            std::ranges::find(prefixes, prefix) == prefixes.end())
-          prefixes.push_back(std::move(prefix));
+    std::vector<std::vector<std::size_t>> longer(1);  // by one byte
+    std::map<std::string, std::size_t> states{{"", 0}};
+    for (const auto& delimiter : delimiters) {
+      std::size_t before = 0;
+      for (std::size_t size = 1; size <= delimiter.size(); ++size) {
+        const auto [found, added] =
+            states.emplace(delimiter.substr(0, size), prefixes.size());
+        if (added) {
+          longer[before].push_back(prefixes.size());
+          longer.emplace_back();
+          prefixes.push_back(found->first);
+        }
+        before = found->second;
+      }
+    }
     if (prefixes.size() > 256)
       Invalid("raw text has too many delimiter bytes");
-    const auto state_of = [&](std::string_view text) {
-      while (true) {
-        const auto found = std::ranges::find(prefixes, text);
-        if (found != prefixes.end())
-          return static_cast<unsigned char>(found - prefixes.begin());
-        text.remove_prefix(1);
-      }
-    };
+    // Shorter prefixes first: where a delimiter does not go on, a state
+    // continues as the longest shorter prefix that it ends with.
     next_.resize(prefixes.size());
+    std::vector<std::size_t> shorter(prefixes.size());
+    std::vector<std::size_t> order{0};
+    for (std::size_t i = 0; i < order.size(); ++i) {
+      const std::size_t state = order[i];
+      auto& next = next_[state];
+      next = next_[shorter[state]];
+      for (const std::size_t after : longer[state]) {
+        auto& target = next[static_cast<unsigned char>(prefixes[after].back())];
+        shorter[after] = target;
+        target = static_cast<unsigned char>(after);
+        order.push_back(after);
+      }
+    }
     const std::string& close = delimiters.front();
     for (std::size_t state = 0; state < prefixes.size(); ++state) {
       const auto& prefix = prefixes[state];
-      for (unsigned byte = 0; byte < 256; ++byte)
-        next_[state][byte] = state_of(prefix + static_cast<char>(byte));
       ended_.push_back(std::ranges::any_of(
           delimiters, [&](const auto& end) { return prefix.ends_with(end); }));
       // The first delimiter must begin after the value, not inside a trailing
@@ -797,7 +813,7 @@ public:
                                               : end->substr(prefix.size()));
     }
     if (place == RawPlace::kOwnLines)
-      first_ = state_of("\n");
+      first_ = next_[0]['\n'];
   }
   bool CacheTransitions() const override { return true; }
   void CanonicalMaskState(std::string& state,

@@ -78,6 +78,15 @@ void CheckConcurrent(Backend& backend,
             << " physical_width=" << width << '\n';
 }
 
+// How far (mean KL over 16 steps, in nats) a prompt read in two passes may
+// come out from the same prompt read in one. A pass below 128 rows takes other
+// prompt kernels than a wider one and rounds otherwise. Measured with
+// qwen38_flash_next_picture_split_probe on Qwen4 35B: 0.28 at most with a
+// picture, 0.45 at most when words stand in the picture's place. The limit
+// finds only a gross break: positions counted wrongly on purpose reached 0.16,
+// no more than sound cuts. CheckFlashPictureCuts finds those, it compares bits.
+constexpr double kPassSizeMeanKl = 0.5;
+
 void CheckFlashIncrementalOracle(
     const std::shared_ptr<models::qwen38_flash_next::Model>& model,
     const server::ChatRequest& request, const Backend::Result& cached) {
@@ -104,7 +113,8 @@ void CheckFlashIncrementalOracle(
   Require(incremental->Sync(tokens, &error) && bulk->Sync(tokens, &error),
           error);
   std::vector<tokenization::TokenId> generated;
-  double max_kl = 0;
+  double max_kl = 0, mean_kl = 0;
+  unsigned steps = 0;
   float max_logit_error = 0;
   for (std::size_t i = 0; i < 16; ++i) {
     const auto left = incremental->Logits();
@@ -127,6 +137,8 @@ void CheckFlashIncrementalOracle(
       kl += std::exp(log_p) * (log_p - log_q);
     }
     max_kl = std::max(max_kl, OrInf(kl));
+    mean_kl += OrInf(kl);
+    ++steps;
     const auto token = static_cast<std::int32_t>(
         std::max_element(left.begin(), left.end()) - left.begin());
     if (model->IsStopToken(token))
@@ -136,14 +148,122 @@ void CheckFlashIncrementalOracle(
         incremental->Evaluate(token, &error) && bulk->Evaluate(token, &error),
         error);
   }
+  mean_kl /= steps;
   std::cout << "Flash fresh incremental oracle exact="
-            << (generated == cached.tokens)
+            << (generated == cached.tokens) << " prompt=" << tokens.size()
+            << " cut=" << cached.cached_prompt_tokens
+            << " picture_end=" << prompt->rope.PrefixLength()
             << " bulk_incremental_max_logit_error=" << max_logit_error
-            << " max_KL_temperature1=" << max_kl << '\n';
+            << " max_KL_temperature1=" << max_kl
+            << " mean_KL_temperature1=" << mean_kl << '\n';
   Require(generated == cached.tokens,
           "Flash snapshot changed incremental inference");
-  Require(max_logit_error == 0,
-          "Flash image continuation changed logits with prefill chunking");
+  Require(mean_kl <= kPassSizeMeanKl,
+          "Flash image continuation is further from one pass than the rounding "
+          "of other pass sizes");
+}
+
+/// A cut through a prompt with pictures must change no bit as long as both
+/// sides run the kernels of the uncut pass: positions on three axes, mask,
+/// recurrent state and the picture's own rows all cross it.
+void CheckFlashPictureCuts(
+    const std::shared_ptr<models::qwen38_flash_next::Model>& model,
+    const std::filesystem::path& images) {
+  std::string error;
+  auto session = model->CreateSession(core::SessionMode::kAutoregressive,
+                                      model->MaxContext(), &error);
+  Require(session != nullptr, error);
+  const auto prepare = [&](std::span<const char* const> names) {
+    server::ChatRequest request = ImageRequest(images / names.front());
+    for (const auto* name : names.subspan(1))
+      request.messages.back().images.push_back(
+          {0, std::make_shared<const std::vector<std::uint8_t>>(
+                  core::ReadImageFile(images / name))});
+    return std::make_shared<const models::qwen::vision::Prompt>(
+        models::qwen::vision::Prepare(
+            model->tokenizer(), request.messages, {},
+            tokenization::ResolveQwenChatOptions(request.reasoning),
+            model->VisionEncoder()->identity(), model->MaxContext()));
+  };
+  // The logits of the prompt and of three replies behind it, and the state.
+  struct Outcome {
+    std::vector<float> logits;
+    std::vector<std::uint8_t> state;
+  };
+  const auto read =
+      [&](const std::shared_ptr<const models::qwen::vision::Prompt>& prompt,
+          std::initializer_list<std::size_t> cuts) {
+        const std::vector<std::int32_t> tokens(prompt->tokens.begin(),
+                                               prompt->tokens.end());
+        session->Reset();
+        session->ConfigureVision(prompt);
+        for (const auto cut : cuts)
+          Require(session->Sync(std::span(tokens).first(cut), &error), error);
+        Require(session->Sync(tokens, &error), error);
+        Outcome outcome;
+        const auto snapshot = session->SaveSnapshot(&error);
+        Require(snapshot != nullptr, error);
+        outcome.state.resize(snapshot->SizeBytes());
+        Require(snapshot->CopyTo(outcome.state), "cannot copy the state");
+        for (int step = 0; step < 4; ++step) {
+          const auto logits = session->Logits();
+          outcome.logits.insert(outcome.logits.end(), logits.begin(),
+                                logits.end());
+          const auto token = static_cast<std::int32_t>(
+              std::max_element(logits.begin(), logits.end()) - logits.begin());
+          Require(session->Evaluate(token, &error), error);
+        }
+        return outcome;
+      };
+  const auto check = [&](const Outcome& expected, const Outcome& cut,
+                         const std::string& where) {
+    Require(std::ranges::equal(expected.logits, cut.logits),
+            "a cut in a prompt with pictures changed logits: " + where);
+    Require(expected.state == cut.state,
+            "a cut in a prompt with pictures changed the state: " + where);
+  };
+
+  // From 128 rows on, a pass takes the wide prompt kernels: a prompt cut
+  // anywhere between two such passes against the same prompt in one.
+  constexpr std::array long_names{"red.png", "blue-wide.png", "blue.png",
+                                  "blue-wide.png", "red.png"};
+  const auto many = prepare(long_names);
+  const auto size = many->tokens.size();
+  Require(size > 2 * 128 + 64, "the prompt with five pictures is too short");
+  std::vector<std::size_t> cuts;
+  for (std::size_t cut = 128; cut + 128 <= size; cut += 7)
+    cuts.push_back(cut);
+  for (const auto& image : many->images) {
+    const std::size_t begin = image.grid.offset;
+    const auto end = begin + std::size_t{image.grid.height} * image.grid.width;
+    for (const auto cut : {begin, begin + 1, end - 1, end, end + 1}) {
+      if (cut >= 128 && cut + 128 <= size)
+        cuts.push_back(cut);
+    }
+  }
+  const auto whole = read(many, {});
+  for (const auto cut : cuts)
+    check(whole, read(many, {cut}),
+          std::to_string(cut) + " of " + std::to_string(size));
+
+  // Passes of 32 to 95 rows share one route too, another than the wide one:
+  // every such cut through one picture leaves the same bits.
+  constexpr std::array short_names{"blue-wide.png"};
+  const auto one = prepare(short_names);
+  const auto length = one->tokens.size();
+  Require(length >= 95 + 32 && length <= 95 + 65,
+          "the prompt with one picture has another size than the check needs");
+  const auto& grid = one->images.front().grid;
+  std::size_t inside = 0;
+  const auto middle = read(one, {length / 2});
+  for (std::size_t cut = length - 95; cut <= 95; cut += 5) {
+    inside += cut > grid.offset && cut < grid.offset + grid.height * grid.width;
+    check(middle, read(one, {cut}),
+          std::to_string(cut) + " of " + std::to_string(length));
+  }
+  Require(inside >= 5, "the short cuts do not cross the picture");
+  std::cout << "cuts through pictures exact: " << cuts.size() << " of " << size
+            << " tokens, " << inside << " of " << length << " tokens\n";
 }
 
 void CheckQwenIncrementalOracle(
@@ -369,12 +489,19 @@ int main(int argc, char** argv) {
     std::shared_ptr<const hip::QwenGpuModel> qwen;
     std::shared_ptr<models::qwen38_flash_next::Model> qfn;
     if (flash) {
+      // Without a name the engine takes mmproj-BF16.gguf beside the model. The
+      // published picture files are called after their model.
+      const char* picture_file = std::getenv("SUPERROC_FN_MMPROJ");
       qfn = models::qwen38_flash_next::Model::Load(
-          model_path, {.max_context = context, .mtp_model_path = draft},
+          model_path,
+          {.max_context = context,
+           .mtp_model_path = draft,
+           .vision_model_path = picture_file == nullptr ? "" : picture_file},
           &error);
       Require(qfn != nullptr, error);
       if (qfn->VisionEncoder() == nullptr) {
-        std::cout << "skipped: no picture file beside " << model_path << '\n';
+        std::cout << "skipped: no mmproj-BF16.gguf beside " << model_path
+                  << " and SUPERROC_FN_MMPROJ is not set\n";
         return 77;
       }
     } else {
@@ -386,6 +513,8 @@ int main(int argc, char** argv) {
     }
     if (!disk_only)
       CheckAppendSnapshotOracle(qwen, qfn, images);
+    if (flash && !disk_only)
+      CheckFlashPictureCuts(qfn, images);
     if (append_only)
       return 0;
     const auto load = [&](bool use_spec,

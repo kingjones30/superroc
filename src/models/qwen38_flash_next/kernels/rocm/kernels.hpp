@@ -436,8 +436,9 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
                   std::uint32_t order = kTokGroupDefault,
                   __half* out_half = nullptr);
 /// BF16 weight rows [m][k] times BF16 activation rows [batch][k] with one
-/// F32 K16 chain per output. Token t's chain starts ((t / 32) % 4) * 128
-/// elements into K and wraps: hipBLASLt's MT32x32x64 order (BlasLt::Gemm).
+/// F32 K16 chain per output. The chain of the token at place t of its text
+/// starts ((t / 32) % 4) * 128 elements into K and wraps: hipBLASLt's
+/// MT32x32x64 order (BlasLt::Gemm). `position` is the place of the first token.
 /// out is [batch][m].
 /// With fixed_order every chain starts at K element 0 instead: the result
 /// of a token then does not depend on its place in the batch, and rows may
@@ -445,7 +446,7 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
 bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
                    std::size_t m, std::size_t k, hipStream_t stream,
                    bool fixed_order = false, std::size_t input_stride = 0,
-                   std::uint32_t weight_stride = 0);
+                   std::uint32_t weight_stride = 0, std::uint64_t position = 0);
 
 /// SSM Q8_0 projection fused with its four-tap convolution. Supports
 /// [m=16384,k=2560,channels=10240] and [m=12288,k=2048,channels=8192] from

@@ -1,6 +1,7 @@
 #ifndef SUPERROC_CORE_JSON_HPP_
 #define SUPERROC_CORE_JSON_HPP_
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -8,12 +9,12 @@
 #include <cstdio>
 #include <limits>
 #include <ostream>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -367,10 +368,30 @@ struct Parser {
       return parse_null();
     return parse_number();
   }
+  // Compares the keys and never hashes them: the time of an object follows its
+  // size, whatever a sender calls its members.
+  void refuse_duplicate_keys(const Value::Object& members) const {
+    constexpr std::size_t kCompareAll = 16;
+    if (members.size() <= kCompareAll) {
+      for (std::size_t later = 1; later < members.size(); ++later) {
+        for (std::size_t earlier = 0; earlier < later; ++earlier) {
+          if (members[earlier].first == members[later].first)
+            fail("duplicate object key");
+        }
+      }
+      return;
+    }
+    std::vector<std::string_view> keys;
+    keys.reserve(members.size());
+    for (const auto& [key, value] : members)
+      keys.emplace_back(key);
+    std::ranges::sort(keys);
+    if (std::ranges::adjacent_find(keys) != keys.end())
+      fail("duplicate object key");
+  }
   // NOLINTNEXTLINE(misc-no-recursion)
   Value parse_object(std::size_t depth) {
     Value v = Value::object();
-    std::unordered_set<std::string> keys;
     ++i;  // {
     skip_ws();
     if (i < s.size() && s[i] == '}') {
@@ -381,14 +402,12 @@ struct Parser {
       skip_ws();
       if (i >= s.size() || s[i] != '"')
         fail("expected object key string");
-      const std::string key = parse_string();
+      std::string key = parse_string();
       skip_ws();
       if (i >= s.size() || s[i] != ':')
         fail("expected ':' after key");
       ++i;
-      if (!keys.emplace(key).second)
-        fail("duplicate object key");
-      v.append_member(key, parse_value(depth));
+      v.append_member(std::move(key), parse_value(depth));
       skip_ws();
       if (i >= s.size())
         fail("unterminated object");
@@ -398,6 +417,7 @@ struct Parser {
       }
       if (s[i] == '}') {
         ++i;
+        refuse_duplicate_keys(v.members());
         return v;
       }
       fail("expected ',' or '}' in object");

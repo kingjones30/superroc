@@ -40,6 +40,13 @@
 //   gemma4_gpu_test FILE --prompt-vs-step IDS.bin --lens "64 1024 2049"
 //       per length, the last row's logits of the prompt pass against the
 //       same ids through decode steps (KL, relative error, top-1).
+//   gemma4_gpu_test FILE --score-paths IDS.bin [--every 28]
+//                   [--paths "1 8 48 8-5 p0 p64"] [--copy 84] [--no-bos]
+//                   [--out FILE]
+//       one text scored along every path a session can take: decode steps,
+//       check passes of several lengths (also with refused rows behind each),
+//       and prompt passes that end at every 28th place, whole and in chunks.
+//       Prints each path's loss and its largest distance from the steps.
 //   gemma4_gpu_test FILE --pass-ends IDS.bin [--lens "1 2 17 63 64 65"]
 //       the last row computed at the end of a pass of each length, behind a
 //       pass over the rows before: its logits and the whole state must be
@@ -119,6 +126,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -139,18 +147,26 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/models/gemma4/chat_template.hpp"
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
 #include "src/models/gemma4/hip/gemma4_head_rows.inc"
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
 #include "src/models/gemma4/hip/gemma4_mtp.hpp"
+#include "src/models/gemma4/hip/gemma4_npu.hpp"
 #include "src/models/gemma4/hip/gemma4_router.hpp"
 #include "src/models/gemma4/weights.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/mtp/kat_mtp_pmin.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "src/npu/level_blocks.hpp"
+#include "src/npu/level_stream.hpp"
+#include "src/npu/npu_gemm.hpp"
+#include "src/npu/npu_stage.hpp"
+#include "src/npu/weight_rows.hpp"
 #include "tests/testing/arguments.hpp"
 #include "tests/testing/kept_row.hpp"
 #include "tests/testing/or_inf.hpp"
@@ -2454,6 +2470,208 @@ int PromptVsStep(const std::string& model, const std::string& ids_path,
   return 0;
 }
 
+/// One text along every path a session can take (--score-paths). The steps are
+/// the reference; a path's row says how far its log probability of the text's
+/// next token is from theirs, on average and at the worst place.
+int ScorePaths(const std::string& model, const std::string& ids_path,
+               std::uint32_t every, std::uint32_t copy, bool bos,
+               const std::string& which, const std::string& out) {
+  std::vector<std::int32_t> ids = CheckIds(model, ids_path);
+  if (!bos && !ids.empty()) {
+    ids.erase(ids.begin());
+  }
+  if (ids.size() < 8 || every == 0) {
+    std::printf("RESULT score-paths: %zu ids\n", ids.size());
+    return 1;
+  }
+  std::string error;
+  g4::EngineOptions opt;
+  const std::uint32_t N = static_cast<std::uint32_t>(ids.size());
+  opt.max_context = std::max<std::uint32_t>(N + 64, 1024);
+  opt.inject = g_inject;
+  auto engine = g4::Engine::Load(model, opt, &error);
+  if (!engine) {
+    std::printf("RESULT score-paths: load: %s\n", error.c_str());
+    return 1;
+  }
+  const std::size_t V = engine->config().vocab_size;
+  struct Place {
+    double lp{0.0};
+    std::size_t best{0};
+    double best_lp{0.0};
+    bool set{false};
+  };
+  using Path = std::vector<Place>;  // [q] = what stands in front of token q
+  const auto read = [&](const float* row, std::uint32_t q, Path* path) {
+    const double lse = LogSumExp(row, V);
+    const std::size_t b = Argmax(row, V);
+    (*path)[q] = {static_cast<double>(row[ids[q]]) - lse, b,
+                  static_cast<double>(row[b]) - lse, true};
+  };
+  std::vector<float> logits(V), many(V * g4::Engine::kVerifyRows);
+  const auto fail = [&](const char* what) {
+    std::printf("RESULT score-paths: %s: %s\n", what, error.c_str());
+    return 1;
+  };
+  Path steps(N);
+  engine->Reset();
+  for (std::uint32_t r = 0; r + 1 < N; r += g4::Engine::kStepRows) {
+    // Check passes of up to kStepRows rows are steps bit for bit.
+    const std::uint32_t n = std::min(g4::Engine::kStepRows, N - 1 - r);
+    std::int32_t picks[g4::Engine::kStepRows];
+    if (!engine->Verify(ids.data() + r, n, picks, many.data(), &error)) {
+      return fail("step");
+    }
+    for (std::uint32_t i = 0; i < n; ++i) {
+      read(many.data() + i * V, r + i + 1, &steps);
+    }
+  }
+  const auto report = [&](const std::string& name, const Path& path) {
+    double sum = 0.0, base = 0.0, diff = 0.0, worst = 0.0;
+    std::size_t n = 0, other = 0;
+    std::uint32_t at = 0;
+    for (std::uint32_t q = 1; q < N; ++q) {
+      if (!path[q].set) {
+        continue;
+      }
+      const double d = path[q].lp - steps[q].lp;
+      sum += path[q].lp;
+      base += steps[q].lp;
+      diff += std::abs(d);
+      other += path[q].best != steps[q].best ? 1U : 0U;
+      if (!(std::abs(d) <= worst)) {
+        worst = std::abs(d);
+        at = q;
+      }
+      ++n;
+    }
+    std::printf(
+        "PATH %-14s places %4zu loss %.4f (steps there %.4f) | from the steps: "
+        "mean %.4f, worst %.3f at %u, other best word at %zu\n",
+        name.c_str(), n, -sum / static_cast<double>(n),
+        -base / static_cast<double>(n), diff / static_cast<double>(n), worst,
+        at, other);
+    std::fflush(stdout);
+  };
+  report("steps", steps);
+  if (copy > 0) {
+    std::printf("COPIES of %u tokens, sum of each:", copy);
+    for (std::uint32_t from = bos ? 1 : 0; from + copy <= N; from += copy) {
+      double sum = 0.0;
+      for (std::uint32_t q = from; q < from + copy; ++q) {
+        sum += steps[q].lp;
+      }
+      std::printf(" %.0f", sum);
+    }
+    std::printf("\nIDS");
+    for (std::uint32_t q = 0; q < std::min(copy + 1, N); ++q) {
+      std::printf(" %d", ids[q]);
+    }
+    std::printf("\n");
+  }
+  std::vector<std::pair<std::string, Path>> kept;
+  // A check pass of `rows`, `refused` of them wrong words behind the right
+  // ones, which are rolled back.
+  std::istringstream names(which);
+  std::vector<std::uint32_t> widths;
+  for (std::string word; names >> word;) {
+    if (word[0] == 'p') {
+      widths.push_back(static_cast<std::uint32_t>(std::stoul(word.substr(1))));
+      continue;
+    }
+    const auto dash = word.find('-');
+    const auto rows = static_cast<std::uint32_t>(std::stoul(word));
+    const auto refused =
+        dash == std::string::npos
+            ? 0U
+            : static_cast<std::uint32_t>(std::stoul(word.substr(dash + 1)));
+    if (rows == 0 || rows > g4::Engine::kVerifyRows || refused >= rows) {
+      std::printf("RESULT score-paths: no path %s\n", word.c_str());
+      return 1;
+    }
+    Path path(N);
+    engine->Reset();
+    if (!engine->DecodeStep(ids[0], logits.data(), &error)) {
+      return fail("first step");
+    }
+    std::vector<std::int32_t> in(rows), picks(rows);
+    for (std::uint32_t r = 1; r + 1 < N;) {
+      const std::uint32_t good = std::min(rows - refused, N - 1 - r);
+      const std::uint32_t n = std::min(good + refused, N + 63 - r);
+      for (std::uint32_t i = 0; i < n; ++i) {
+        in[i] = i < good ? ids[r + i] : ids[(r + i * 7) % N];
+      }
+      if (!engine->Verify(in.data(), n, picks.data(), many.data(), &error) ||
+          (n > good && !engine->Rollback(n - good))) {
+        return fail("check pass");
+      }
+      for (std::uint32_t i = 0; i < good; ++i) {
+        read(many.data() + i * V, r + i + 1, &path);
+      }
+      r += good;
+    }
+    const std::string name =
+        "check " + std::to_string(rows) +
+        (refused > 0 ? "-" + std::to_string(refused) : std::string());
+    report(name, path);
+    kept.emplace_back(name, std::move(path));
+  }
+  for (const std::uint32_t width : widths) {
+    Path path(N);
+    for (std::uint32_t q = every; q < N; q += every) {
+      engine->Reset();
+      for (std::uint32_t r = 0; r < q;) {
+        const std::uint32_t n = width == 0 ? q : std::min(width, q - r);
+        if (!engine->Prefill(ids.data() + r, n, logits.data(), &error)) {
+          return fail("prompt pass");
+        }
+        r += n;
+      }
+      read(logits.data(), q, &path);
+    }
+    const std::string name =
+        width == 0 ? "prompt whole" : "prompt by " + std::to_string(width);
+    report(name, path);
+    kept.emplace_back(name, std::move(path));
+  }
+  if (!out.empty()) {
+    // One line per token: its id, then every path's log probability of it.
+    File f = Open(out, "w");
+    if (!f) {
+      return fail("output file");
+    }
+    std::fprintf(f.get(), "id steps");
+    for (const auto& [name, path] : kept) {
+      std::string word = name;
+      std::replace(word.begin(), word.end(), ' ', '_');
+      std::fprintf(f.get(), " %s", word.c_str());
+    }
+    for (std::uint32_t q = 0; q < N; ++q) {
+      std::fprintf(f.get(), "\n%d %.5f", ids[q], steps[q].lp);
+      for (const auto& [name, path] : kept) {
+        std::fprintf(f.get(), path[q].set ? " %.5f" : " nan", path[q].lp);
+      }
+    }
+    std::fprintf(f.get(), "\n");
+  }
+  std::printf("PLACE    id |    steps (best)");
+  for (const auto& [name, path] : kept) {
+    std::printf(" | %s", name.c_str());
+  }
+  std::printf("\n");
+  for (std::uint32_t q = every; q < N; q += every) {
+    std::printf("%5u %6d | %7.3f (%zu %.2f)", q, ids[q], steps[q].lp,
+                steps[q].best, steps[q].best_lp);
+    for (const auto& [name, path] : kept) {
+      std::printf(" | %7.3f%s", path[q].lp,
+                  path[q].best == steps[q].best ? " " : "*");
+    }
+    std::printf("\n");
+  }
+  std::printf("RESULT score-paths: done\n");
+  return 0;
+}
+
 /// Session state (A6, CONTRACT section 3): for each start position P0,
 /// P0 decode steps, a snapshot, N more steps (reference logits); then a
 /// rollback of N/2 and the same tokens again, and a restore of the snapshot
@@ -4332,6 +4550,298 @@ int CheckRouter(hipStream_t stream) {
   return gemv_us >= 0.0 && gemm_us >= 0.0 ? 0 : 1;
 }
 
+// The NPU's gate/up split against the full GPU product, with the
+// stand-in library. Small shapes, same multiples as the real ones.
+// Block output rel error under 3 %, GPU rest columns bit-equal.
+int NpuGateUpCheck(hipStream_t stream) {
+  constexpr std::size_t kRows = 1024;
+  constexpr std::size_t kH = 512;
+  constexpr std::size_t kF = 2048;
+  constexpr std::size_t kUsed = 1024;
+  constexpr std::size_t kRest = kF - kUsed;
+  constexpr int kQtype = 101;
+  namespace fp4w = ::superroc::models::qwen38_flash_next::rocm;
+  namespace npu = ::superroc::npu;
+  std::vector<std::uint8_t> wg, wu, wd;
+  FillFp4(wg, kQtype, kF, kH, 91);
+  FillFp4(wu, kQtype, kF, kH, 92);
+  FillFp4(wd, kQtype, kH, kF, 93);
+  Rng64 rng{94};
+  std::vector<float> x(kRows * kH);
+  for (float& v : x) {
+    v = rng.Small();
+  }
+  DevMem dg(wg.size()), du(wu.size()), dd(wd.size());
+  DevMem dx(x.size() * sizeof(float));
+  DevMem dh(kRows * kH * sizeof(float));
+  if (dg.p == nullptr || du.p == nullptr || dd.p == nullptr ||
+      dx.p == nullptr || dh.p == nullptr || !Put(dg.p, wg.data(), wg.size()) ||
+      !Put(du.p, wu.data(), wu.size()) || !Put(dd.p, wd.data(), wd.size()) ||
+      !Put(dx.p, x.data(), x.size() * sizeof(float))) {
+    std::printf("NPU-SPLIT alloc failed\n");
+    return 1;
+  }
+  // F16 input once, reused by both paths.
+  DevMem dxh(kRows * kH * sizeof(__half));
+  if (dxh.p == nullptr) {
+    std::printf("NPU-SPLIT alloc failed\n");
+    return 1;
+  }
+  try {
+    superroc::hip::LaunchFloatToFp16(static_cast<float*>(dx.p), dxh.p,
+                                     kRows * kH, stream);
+  } catch (const std::exception&) {
+    std::printf("NPU-SPLIT cast failed\n");
+    return 1;
+  }
+  // Full gate/up on the GPU.
+  DevMem g0(kRows * kF * sizeof(float));
+  DevMem u0(kRows * kF * sizeof(float));
+  DevMem gr(kRows * kRest * sizeof(float));
+  DevMem ur(kRows * kRest * sizeof(float));
+  if (g0.p == nullptr || u0.p == nullptr || gr.p == nullptr ||
+      ur.p == nullptr) {
+    std::printf("NPU-SPLIT alloc failed\n");
+    return 1;
+  }
+  const auto* xh = static_cast<const __half*>(dxh.p);
+  if (!fp4w::Fp4DenseF16Gemm(dg.p, xh, static_cast<float*>(g0.p), kRows, kF, kH,
+                             true, stream) ||
+      !fp4w::Fp4DenseF16Gemm(du.p, xh, static_cast<float*>(u0.p), kRows, kF, kH,
+                             true, stream)) {
+    std::printf("NPU-SPLIT full GEMM failed\n");
+    return 1;
+  }
+  // GPU rest by pointer move, same kernel.
+  const std::size_t row_bytes = kH / 32 * 17;
+  const auto* gw = static_cast<const std::uint8_t*>(dg.p) + kUsed * row_bytes;
+  const auto* uw = static_cast<const std::uint8_t*>(du.p) + kUsed * row_bytes;
+  if (!fp4w::Fp4DenseF16Gemm(gw, xh, static_cast<float*>(gr.p), kRows, kRest,
+                             kH, true, stream) ||
+      !fp4w::Fp4DenseF16Gemm(uw, xh, static_cast<float*>(ur.p), kRows, kRest,
+                             kH, true, stream)) {
+    std::printf("NPU-SPLIT rest GEMM failed\n");
+    return 1;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    std::printf("NPU-SPLIT sync failed\n");
+    return 1;
+  }
+  // Rest columns bit-equal to the full product's.
+  std::vector<float> full(kRows * kF);
+  std::vector<float> part(kRows * kRest);
+  std::vector<float> full_u(kRows * kF);
+  std::vector<float> part_u(kRows * kRest);
+  if (!Get(full.data(), g0.p, full.size() * sizeof(float), stream) ||
+      !Get(part.data(), gr.p, part.size() * sizeof(float), stream) ||
+      !Get(full_u.data(), u0.p, full_u.size() * sizeof(float), stream) ||
+      !Get(part_u.data(), ur.p, part_u.size() * sizeof(float), stream)) {
+    std::printf("NPU-SPLIT copy failed\n");
+    return 1;
+  }
+  std::size_t wrong = 0;
+  for (std::size_t r = 0; r < kRows; ++r) {
+    for (std::size_t c = 0; c < kRest; ++c) {
+      std::uint32_t a = 0;
+      std::uint32_t b = 0;
+      const float fa = full[r * kF + kUsed + c];
+      const float fb = part[r * kRest + c];
+      const float ua = full_u[r * kF + kUsed + c];
+      const float ub = part_u[r * kRest + c];
+      std::memcpy(&a, &fa, 4);
+      std::memcpy(&b, &fb, 4);
+      wrong += (a != b);
+      std::memcpy(&a, &ua, 4);
+      std::memcpy(&b, &ub, 4);
+      wrong += (a != b);
+    }
+  }
+  std::printf("NPU-SPLIT gpu columns wrong %zu\n", wrong);
+  if (wrong != 0) {
+    return 1;
+  }
+  // NPU first channels via the stand-in; SKIP without it.
+  setenv("SUPERROC_NPU_MODEL_COMPUTE", "1", 1);
+  std::string error;
+  npu::NpuGemm::Config cfg;
+  cfg.xclbin = "/nowhere/levels.xclbin";
+  cfg.tokens = kRows;
+  auto gemm = npu::NpuGemm::Create(cfg, {}, &error);
+  if (gemm == nullptr) {
+    std::printf("NPU-SPLIT SKIP %s\n", error.c_str());
+    return 0;
+  }
+  npu::LevelRun gate_run;
+  gate_run.rows = kRows;
+  gate_run.columns = kH;
+  gate_run.weight_rows = kUsed;
+  gate_run.result_pitch = kF;
+  npu::LevelRun up_run = gate_run;
+  up_run.weight_offset = npu::LevelBlocksBytes(kUsed, kH);
+  const int gated = gemm->LevelProgram(gate_run, &error);
+  const int up_prog = gemm->LevelProgram(up_run, &error);
+  if (gated < 0 || up_prog < 0) {
+    std::printf("NPU-SPLIT SKIP %s\n", error.c_str());
+    return 0;
+  }
+  const int tiles = gemm->NewBuffer(kRows * kH / 8 * 9, &error);
+  const int res_g = gemm->NewBuffer(kRows * kF * 2, &error);
+  const int res_u = gemm->NewBuffer(kRows * kF * 2, &error);
+  const int packed =
+      gemm->NewBuffer(2 * npu::LevelBlocksBytes(kUsed, kH), &error);
+  if (tiles < 0 || res_g < 0 || res_u < 0 || packed < 0) {
+    std::printf("NPU-SPLIT SKIP %s\n", error.c_str());
+    return 0;
+  }
+  std::vector<std::uint8_t> hg(kUsed * row_bytes);
+  std::vector<std::uint8_t> hu(kUsed * row_bytes);
+  if (hipMemcpy(hg.data(), dg.p, hg.size(), hipMemcpyDeviceToHost) !=
+          hipSuccess ||
+      hipMemcpy(hu.data(), du.p, hu.size(), hipMemcpyDeviceToHost) !=
+          hipSuccess) {
+    std::printf("NPU-SPLIT readback failed\n");
+    return 1;
+  }
+  auto* out = static_cast<std::uint8_t*>(gemm->Host(packed));
+  const auto ftype = superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST;
+  if (!npu::PackLevelBlocks(ftype, hg.data(), row_bytes, kUsed, kH, out) ||
+      !npu::PackLevelBlocks(ftype, hu.data(), row_bytes, kUsed, kH,
+                            out + npu::LevelBlocksBytes(kUsed, kH)) ||
+      !gemm->FinalizeWeights(packed)) {
+    std::printf("NPU-SPLIT SKIP pack\n");
+    return 0;
+  }
+  if (!npu::LaunchNpuLevelInput(dxh.p,
+                                static_cast<std::uint8_t*>(gemm->Device(tiles)),
+                                kRows, kRows, kH, stream)) {
+    std::printf("NPU-SPLIT input failed\n");
+    return 1;
+  }
+  std::array<npu::NpuRun, 2> runs;
+  runs[0] = {tiles, packed, res_g, gated};
+  runs[1] = {tiles, packed, res_u, up_prog};
+  if (!gemm->Submit(stream, runs) || !gemm->Wait(stream, gemm->Ticket())) {
+    std::printf("NPU-SPLIT SKIP submit\n");
+    return 0;
+  }
+  // Merge NPU halves + GPU rest, GELU, down.
+  DevMem g1(kRows * kF * sizeof(float));
+  DevMem u1(kRows * kF * sizeof(float));
+  DevMem h0(kRows * kF * sizeof(float));
+  DevMem h1(kRows * kF * sizeof(float));
+  DevMem y0(kRows * kH * sizeof(float));
+  DevMem y1(kRows * kH * sizeof(float));
+  DevMem hh(kRows * kF * sizeof(__half));
+  if (g1.p == nullptr || u1.p == nullptr || h0.p == nullptr ||
+      h1.p == nullptr || y0.p == nullptr || y1.p == nullptr ||
+      hh.p == nullptr) {
+    std::printf("NPU-SPLIT alloc failed\n");
+    return 1;
+  }
+  const auto* ng = static_cast<const __half*>(gemm->Device(res_g));
+  const auto* nu = static_cast<const __half*>(gemm->Device(res_u));
+  // First channels from the NPU, rest from the GPU temps.
+  // Reuse the merge in the engine via per-row copies here.
+  std::vector<std::uint16_t> ng_h(kRows * kF);
+  std::vector<std::uint16_t> nu_h(kRows * kF);
+  if (hipMemcpy(ng_h.data(), ng, ng_h.size() * 2, hipMemcpyDeviceToHost) !=
+          hipSuccess ||
+      hipMemcpy(nu_h.data(), nu, nu_h.size() * 2, hipMemcpyDeviceToHost) !=
+          hipSuccess) {
+    std::printf("NPU-SPLIT result read failed\n");
+    return 1;
+  }
+  std::vector<float> g1h(kRows * kF);
+  std::vector<float> u1h(kRows * kF);
+  for (std::size_t r = 0; r < kRows; ++r) {
+    for (std::size_t c = 0; c < kF; ++c) {
+      const std::size_t i = r * kF + c;
+      if (c < kUsed) {
+        g1h[i] = npu::HalfBitsToFloat(ng_h[i]);
+        u1h[i] = npu::HalfBitsToFloat(nu_h[i]);
+      } else {
+        g1h[i] = part[r * kRest + (c - kUsed)];
+        u1h[i] = part_u[r * kRest + (c - kUsed)];
+      }
+    }
+  }
+  if (!Put(g1.p, g1h.data(), g1h.size() * sizeof(float)) ||
+      !Put(u1.p, u1h.data(), u1h.size() * sizeof(float))) {
+    std::printf("NPU-SPLIT copy failed\n");
+    return 1;
+  }
+  // Reference block: GELU over full GPU gate/up, then down.
+  // NPU block: GELU over merged rows, then the same down.
+  if (!g4::Gemma4NpuGelu(static_cast<float*>(g0.p), static_cast<float*>(u0.p),
+                         static_cast<float*>(h0.p), kRows * kF, stream) ||
+      !g4::Gemma4NpuGelu(static_cast<float*>(g1.p), static_cast<float*>(u1.p),
+                         static_cast<float*>(h1.p), kRows * kF, stream)) {
+    std::printf("NPU-SPLIT gelu failed\n");
+    return 1;
+  }
+  DevMem hh1(kRows * kF * sizeof(__half));
+  if (hh1.p == nullptr) {
+    std::printf("NPU-SPLIT alloc failed\n");
+    return 1;
+  }
+  try {
+    superroc::hip::LaunchFloatToFp16(static_cast<float*>(h0.p), hh.p,
+                                     kRows * kF, stream);
+  } catch (const std::exception&) {
+    std::printf("NPU-SPLIT cast failed\n");
+    return 1;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    std::printf("NPU-SPLIT sync failed\n");
+    return 1;
+  }
+  try {
+    superroc::hip::LaunchFloatToFp16(static_cast<float*>(h1.p), hh1.p,
+                                     kRows * kF, stream);
+  } catch (const std::exception&) {
+    std::printf("NPU-SPLIT cast failed\n");
+    return 1;
+  }
+  if (!fp4w::Fp4DenseF16Gemm(dd.p, static_cast<const __half*>(hh.p),
+                             static_cast<float*>(y0.p), kRows, kH, kF, true,
+                             stream) ||
+      !fp4w::Fp4DenseF16Gemm(dd.p, static_cast<const __half*>(hh1.p),
+                             static_cast<float*>(y1.p), kRows, kH, kF, true,
+                             stream)) {
+    std::printf("NPU-SPLIT down failed\n");
+    return 1;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    std::printf("NPU-SPLIT sync failed\n");
+    return 1;
+  }
+  std::vector<float> ref(kRows * kH);
+  std::vector<float> got(kRows * kH);
+  if (!Get(ref.data(), y0.p, ref.size() * sizeof(float), stream) ||
+      !Get(got.data(), y1.p, got.size() * sizeof(float), stream)) {
+    std::printf("NPU-SPLIT copy failed\n");
+    return 1;
+  }
+  double sum = 0;
+  double off = 0;
+  for (std::size_t i = 0; i < ref.size(); ++i) {
+    sum += double{ref[i]} * double{ref[i]};
+    const double d = double{got[i]} - double{ref[i]};
+    off += d * d;
+  }
+  const double part_err = sum > 0 ? std::sqrt(off / sum) : 0;
+  std::printf("NPU-SPLIT block rel err %.4f\n", part_err);
+  if (!(part_err < 0.03)) {
+    return 1;
+  }
+  if (!gemm->Healthy() || hipStreamSynchronize(stream) != hipSuccess) {
+    std::printf("NPU-SPLIT unhealthy\n");
+    return 1;
+  }
+  std::printf("NPU-SPLIT PASS\n");
+  return 0;
+}
+
 /// One user turn, greedy. stop_id is the stop token, or the invalid id
 /// when the reply hits the length cap before a stop token.
 int Chat(const std::string& model, const std::string& text,
@@ -4449,6 +4959,7 @@ int GemvCheck() {
   failed += CheckDense(stream, 100, 4);
   failed += CheckDense(stream, 101, 2);
   failed += CheckRouter(stream);
+  failed += NpuGateUpCheck(stream);
   (void)hipStreamDestroy(stream);
   std::printf("RESULT gemv-check: %s\n", failed == 0 ? "PASS" : "FAIL");
   return failed == 0 ? 0 : 1;
@@ -4475,6 +4986,11 @@ int main(int argc, char** argv) {
   const std::string model = argv[1];
   std::string gate, floor_path, ppl_ids;
   std::uint32_t ppl_ctx = 4096, ppl_chunks = 1;
+  std::string paths_ids;
+  std::uint32_t paths_every = 28, paths_copy = 0;
+  bool paths_bos = true;
+  std::string paths_out;
+  std::string paths_which = "1 2 4 8 16 17 48 8-5 48-40 p0 p16 p64 p128";
   std::string pvs_ids, state_ids, bench_ids, verify_ids, dump_ids, dump_out;
   std::string split_ids;
   std::vector<std::uint32_t> split_cuts;
@@ -4541,6 +5057,18 @@ int main(int argc, char** argv) {
       ppl_ids = argv[++i];
     } else if (a == "--prompt-vs-step" && has) {
       pvs_ids = argv[++i];
+    } else if (a == "--score-paths" && has) {
+      paths_ids = argv[++i];
+    } else if (a == "--copy" && has) {
+      paths_copy = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+    } else if (a == "--out" && has) {
+      paths_out = argv[++i];
+    } else if (a == "--paths" && has) {
+      paths_which = argv[++i];
+    } else if (a == "--no-bos") {
+      paths_bos = false;
+    } else if (a == "--every" && has) {
+      paths_every = static_cast<std::uint32_t>(std::stoul(argv[++i]));
     } else if (a == "--ring-poison") {
       g_ring_poison = true;
     } else if (a == "--split-check" && has) {
@@ -4743,6 +5271,10 @@ int main(int argc, char** argv) {
   }
   if (!split_ids.empty()) {
     return SplitCheck(model, split_ids, split_cuts, split_plant);
+  }
+  if (!paths_ids.empty()) {
+    return ScorePaths(model, paths_ids, paths_every, paths_copy, paths_bos,
+                      paths_which, paths_out);
   }
   if (!pvs_ids.empty()) {
     return PromptVsStep(model, pvs_ids, pvs_lens);

@@ -8,12 +8,12 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "tests/models/chat_template_golden_helpers.hpp"
-#include "tests/models/effort_levels_check.hpp"
 
 namespace {
 
@@ -173,26 +173,17 @@ void TestHistoricalThinkingPolicy() {
 }
 
 void TestEffortMappingAndToolResults() {
-  using superroc::models::deepseek_v4_flash::DeepSeekReasoningEffortName;
-  Expect(DeepSeekReasoningEffortName(ReasoningEffort::kMinimal) == "low",
-         "minimal maps to DeepSeek low");
-  Expect(DeepSeekReasoningEffortName(ReasoningEffort::kMedium) == "high",
-         "medium maps to DeepSeek high");
-  Expect(DeepSeekReasoningEffortName(ReasoningEffort::kXHigh) == "high",
-         "xhigh maps to DeepSeek high like the API");
-  Expect(DeepSeekReasoningEffortName(ReasoningEffort::kMax) == "max",
-         "max selects DeepSeek's highest effort");
-  const std::string wrong = superroc::testing::CheckEffortLevels(
-      superroc::models::deepseek_v4_flash::ReasoningEffortLevels(),
-      [](ReasoningEffort effort) -> std::optional<std::string> {
-        const std::vector<ChatMessage> hello = {
-            {.role = "user", .content = "Hello", .reasoning_content = {}}};
-        return superroc::models::deepseek_v4_flash::RenderChat(
-            hello,
-            superroc::models::deepseek_v4_flash::ResolveDeepSeekChatOptions(
-                {.effort = effort}));
-      });
-  Expect(wrong.empty(), "Listed effort levels: " + wrong);
+  using superroc::models::deepseek_v4_flash::ResolveDeepSeekChatOptions;
+  for (const auto& [asked, native] :
+       {std::pair{ReasoningEffort::kMinimal, ReasoningEffort::kLow},
+        std::pair{ReasoningEffort::kLow, ReasoningEffort::kLow},
+        std::pair{ReasoningEffort::kMedium, ReasoningEffort::kHigh},
+        std::pair{ReasoningEffort::kHigh, ReasoningEffort::kHigh},
+        std::pair{ReasoningEffort::kXHigh, ReasoningEffort::kHigh},
+        std::pair{ReasoningEffort::kMax, ReasoningEffort::kMax}})
+    Expect(ResolveDeepSeekChatOptions({.effort = asked}).reasoning_effort ==
+               native,
+           "an effort maps to a native one like the API maps it");
 
   const std::vector<ChatMessage> messages = {
       {.role = "tool", .content = "one", .reasoning_content = {}},
@@ -272,7 +263,7 @@ void TestParallelToolOrder() {
   };
   const auto reverse =
       superroc::models::deepseek_v4_flash::RenderChat(messages);
-  std::ifstream input(SUPERROC_CHAT_TEMPLATE_HF_GOLDENS);
+  std::ifstream input = superroc::testing::chat_goldens::OpenGoldens();
   Expect(input.good(), "Template fixture opens");
   const auto fixture = superroc::json::parse(std::string{
       std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()});

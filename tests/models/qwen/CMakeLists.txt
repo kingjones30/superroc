@@ -67,6 +67,9 @@ add_qwen_cpu_test(qwen_fusion_route_test
 add_qwen_cpu_test(qwen_attention_policy_test
   tests/models/qwen/hip/attention_policy_test.cpp
   "cpu;models;qwen;hip;attention;dispatch")
+add_qwen_cpu_test(qwen_prompt_pass_row_test
+  tests/models/qwen/hip/prompt_pass_row_test.cpp
+  "cpu;models;qwen;hip;prefill;pair")
 add_qwen_cpu_test(qwen_gemm_route_test
   tests/models/qwen/gemm_route_test.cpp
   "cpu;models;qwen;gemm;dispatch")
@@ -160,6 +163,11 @@ set_tests_properties(glimmer_thinking_test PROPERTIES
 add_qwen_cpu_test(glimmer_prompt_test
   tests/models/glimmer/glimmer_prompt_test.cpp
   "cpu;models;glimmer;server")
+# Glimmer prompt end with thinking on/off and with/without a picture; needs
+# no file.
+add_qwen_cpu_test(glimmer_image_prompt_test
+  tests/models/glimmer/glimmer_image_prompt_test.cpp
+  "cpu;models;glimmer;server")
 # Glimmer family profile: defaults for the family, each env var still
 # overriding, non-Glimmer unaffected.
 add_qwen_cpu_test(glimmer_profile_test
@@ -193,6 +201,9 @@ if (ENGINE_ENABLE_HIP)
 
   add_qwen_hip_test(qwen_int4_prefill_test
     tests/models/qwen/hip/int4_prefill_test.cpp
+    "hip;gpu;kernels;qwen;prefill")
+  add_qwen_hip_test(qwen_fp4_lane_test
+    tests/models/qwen/hip/qwen_fp4_lane_test.cpp
     "hip;gpu;kernels;qwen;prefill")
   add_qwen_hip_test(step_fuse_test
     tests/models/qwen/hip/step_fuse_test.cpp
@@ -241,6 +252,16 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(glimmer_s2_prefill
     tests/models/glimmer/hip/glimmer_s2_prefill.cpp
     "hip;gpu;kernels;glimmer;s2;prefill;external-model")  # GLIMMER
+  # The pair over 4,096 rows against two passes over its halves, byte for
+  # byte, on the stand-in NPU library (SKIP without a GGUF, the program
+  # files under SUPERROC_NPU_DIR, or a 4,096-row prompt batch).
+  add_qwen_hip_test(glimmer_pair_prefill
+    tests/models/glimmer/hip/glimmer_pair_prefill.cpp
+    "hip;gpu;kernels;glimmer;prefill;npu;external-model")
+  set_tests_properties(glimmer_pair_prefill PROPERTIES
+    ENVIRONMENT
+      "SUPERROC_NPU_PLUGIN=$<TARGET_FILE:superroc_npu_model>;SUPERROC_NPU=on;SUPERROC_NPU_MODEL_COMPUTE=1")
+  add_dependencies(glimmer_pair_prefill superroc_npu_model)
   add_qwen_hip_test(glimmer_s3_gemm
     tests/models/glimmer/hip/glimmer_s3_gemm.cpp
     "hip;gpu;kernels;glimmer;s3;gemm;external-model")

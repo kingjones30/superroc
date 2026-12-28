@@ -9,6 +9,8 @@
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+#include <string_view>
+#include <vector>
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/models/qwen_image_21/model.hpp"
@@ -73,6 +75,35 @@ std::vector<Filter> LanczosFilters(int input, int output) {
   return result;
 }
 
+// The PNG without its texts and suggested palettes, or nothing when it has
+// none. The reader below would unpack them all: megabytes from a few bytes.
+std::vector<std::uint8_t> WithoutTexts(std::span<const std::uint8_t> png) {
+  constexpr std::size_t kSignature = 8;
+  constexpr std::size_t kFrame = 12;  // Length, name and check sum.
+  std::vector<std::uint8_t> kept;
+  std::size_t begin = 0;  // Of the bytes that are not copied yet.
+  for (std::size_t at = kSignature; png.size() - at >= kFrame;) {
+    const std::size_t length =
+        kFrame + (std::size_t{png[at]} << 24 | std::size_t{png[at + 1]} << 16 |
+                  std::size_t{png[at + 2]} << 8 | png[at + 3]);
+    if (length > png.size() - at)
+      break;  // The reader refuses it.
+    const std::string_view name(
+        reinterpret_cast<const char*>(png.data() + at + 4), 4);
+    if (name == "tEXt" || name == "zTXt" || name == "iTXt" || name == "sPLT") {
+      const auto part = png.subspan(begin, at - begin);
+      kept.insert(kept.end(), part.begin(), part.end());
+      begin = at + length;
+    }
+    at += length;
+  }
+  if (begin != 0) {
+    const auto rest = png.subspan(begin);
+    kept.insert(kept.end(), rest.begin(), rest.end());
+  }
+  return kept;
+}
+
 }  // namespace
 
 std::uint64_t InitialNoiseSeed(std::uint64_t seed,
@@ -116,6 +147,9 @@ Image DecodeImage(std::span<const std::uint8_t> bytes) {
     }
     return image;
   }
+  const std::vector<std::uint8_t> kept = WithoutTexts(bytes);
+  if (!kept.empty())
+    bytes = kept;
   png_image png{};
   png.version = PNG_IMAGE_VERSION;
   if (!png_image_begin_read_from_memory(&png, bytes.data(), bytes.size()))

@@ -2,6 +2,7 @@
 // that skip rows the arena still holds (SetRestoreSkip) must reproduce what a
 // full snapshot reproduces, byte for byte: the restored attention rows and
 // recurrent state, and the compact disk payload.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -173,6 +175,30 @@ bool SameReadRows(const std::vector<std::uint8_t>& left,
   return true;
 }
 
+std::vector<std::pair<const void*, std::size_t>> Segments(
+    const QwenGpuSnapshot& snapshot) {
+  std::vector<std::pair<const void*, std::size_t>> segments;
+  snapshot.AppendKvSegments(segments);
+  return segments;
+}
+
+std::size_t SegmentBytes(const QwenGpuSnapshot& snapshot) {
+  std::size_t bytes = 0;
+  for (const auto& segment : Segments(snapshot))
+    bytes += segment.second;
+  return bytes;
+}
+
+/// Whether `later` names every segment of `earlier`, with the same bytes.
+bool Shares(const QwenGpuSnapshot& later, const QwenGpuSnapshot& earlier) {
+  const auto all = Segments(later);
+  for (const auto& segment : Segments(earlier)) {
+    if (std::find(all.begin(), all.end(), segment) == all.end())
+      return false;
+  }
+  return true;
+}
+
 std::vector<std::uint8_t> Serialize(const QwenGpuSnapshot& snapshot) {
   std::vector<std::uint8_t> payload(snapshot.CompactPayloadBytes(), 0xA5);
   Expect(snapshot.SerializeCompact(payload) == payload.size(),
@@ -306,6 +332,9 @@ void TestStorage(QwenKvCacheStorage storage) {
     const auto full = reference.SaveSnapshot(valid);
     Expect(snapshot.PayloadBytes() == full->PayloadBytes(),
            std::string(what) + ": payload bytes must be the full size");
+    const auto bytes = SegmentBytes(snapshot);
+    Expect(bytes == SegmentBytes(*full) && bytes <= snapshot.PayloadBytes(),
+           std::string(what) + ": the segments' bytes are not the rows'");
     Expect(Serialize(snapshot) == Serialize(*full),
            std::string(what) + ": compact payload differs from a full one");
     HostImage noise{std::vector<std::uint8_t>(planes.row_bytes, 0xEE),
@@ -335,6 +364,8 @@ void TestStorage(QwenKvCacheStorage storage) {
   const auto second = live.SaveSnapshot(20);
   Expect(first->KvSharedRows() == 0, "the first snapshot is full");
   Expect(second->KvSharedRows() == 8, "the increment copies rows 8..20");
+  Expect(Shares(*second, *first) && !Shares(*first, *second),
+         "the increment names the first snapshot's segment");
   check(*second, 20, 21.0F, "increment");
   stamp(20, 33, 70);
   Upload(image, planes);
@@ -480,6 +511,9 @@ void TestCompact() {
     const auto full = reference.SaveSnapshot(valid);
     Expect(snapshot.PayloadBytes() == full->PayloadBytes(),
            std::string(what) + ": payload bytes must be the full size");
+    const auto bytes = SegmentBytes(snapshot);
+    Expect(bytes == SegmentBytes(*full) && bytes <= snapshot.PayloadBytes(),
+           std::string(what) + ": the segments' bytes are not the rows'");
     HostImage noise{std::vector<std::uint8_t>(planes.row_bytes, 0xEE), {}};
     Upload(noise, PlanesOf(target, storage));
     Upload(noise, PlanesOf(expected, storage));

@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -45,6 +46,10 @@ struct FakeSnapshot final : superroc::server::ContinuationSnapshot {
   [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
     return payload_bytes;
   }
+  void AppendSharedPieces(std::vector<SharedPiece>& pieces) const override {
+    for (const auto& piece : shared)
+      pieces.push_back(piece);
+  }
   [[nodiscard]] bool PrefersState(const superroc::server::ContinuationState&
                                       state) const noexcept override {
     return owner == &state;
@@ -53,6 +58,7 @@ struct FakeSnapshot final : superroc::server::ContinuationSnapshot {
   std::size_t value;
   std::size_t payload_bytes;
   const superroc::server::ContinuationState* owner;
+  std::vector<SharedPiece> shared;
 };
 
 void TestBorrowedSnapshotPrefersAvailableOwner() {
@@ -646,6 +652,47 @@ void TestCopiesHeldByTheDiskWriterStayCharged() {
     Expect(second.TryReserveSnapshot(80, 3),
            "the memory is free once the writer is done");
     second.Invalidate();
+  }
+}
+
+void TestHostFloorChargesRemovedWriterCopies() {
+  using Tokens = std::vector<superroc::server::ContinuationToken>;
+  for (const bool charge : {false, true}) {
+    std::vector<std::size_t> invalidations(1);
+    std::optional<std::int64_t> room;
+    superroc::server::ContinuationCache cache(
+        1, [&] { return std::make_unique<FakeState>(0, &invalidations); },
+        {.restore = [](superroc::server::ContinuationState&,
+                       const superroc::server::ContinuationSnapshot&) {},
+         .capacity_bytes = [] { return 100; },
+         .on_event = {},
+         .room_bytes = [&](std::size_t) { return room; },
+         .charge_removed_copies = charge},
+        1);
+    std::shared_ptr<const superroc::server::ContinuationSnapshot> writer =
+        std::make_shared<FakeSnapshot>(1, 60);
+    {
+      auto first = cache.Acquire(Tokens{1});
+      Expect(first.TryReserveSnapshot(60, 1), "seed snapshot fits");
+      first.Commit({1}, writer);
+    }
+    Expect(writer.use_count() == 2, "only cache and disk writer own snapshot");
+    room = -60;
+    auto next = cache.Acquire(Tokens{2});
+    room.reset();
+    Expect(cache.retained_snapshot_bytes() == 0 && writer.use_count() == 1,
+           "host floor leaves only the disk writer owning the snapshot");
+    if (charge) {
+      Expect(!next.TryReserveSnapshot(60, 1),
+             "host floor eviction must not hide the writer's 60 bytes");
+      Expect(next.TryReserveSnapshot(40, 1), "remaining 40 bytes fit exactly");
+      next.Invalidate();
+      writer.reset();
+      auto retry = cache.Acquire(Tokens{2});
+      Expect(retry.TryReserveSnapshot(100, 1), "last owner releases all bytes");
+    } else {
+      Expect(next.TryReserveSnapshot(100, 1), "removed-copy charge disabled");
+    }
   }
 }
 
@@ -1932,6 +1979,451 @@ void TestAcquireShrinkProtectsBoundaryRestoreSource() {
   }
 }
 
+void TestSharedPiecesCountedOnce() {
+  using Tokens = std::vector<superroc::server::ContinuationToken>;
+  static int piece_storage;
+  const void* piece = &piece_storage;
+  std::vector<std::size_t> invalidations(1);
+  std::size_t next_id = 0;
+  superroc::server::ContinuationCache cache(
+      1, [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+      {.restore = [](superroc::server::ContinuationState&,
+                     const superroc::server::ContinuationSnapshot&) {},
+       .capacity_bytes = [] { return 300; },
+       .on_event = {}},
+      8);
+  const auto retain = [&](const Tokens& tokens) {
+    auto snapshot = std::make_shared<FakeSnapshot>(tokens.size(), 100);
+    snapshot->shared.push_back({piece, 80});
+    auto lease = cache.Acquire(tokens);
+    Expect(lease.TryReserveSnapshot(100, tokens.size()),
+           "a shared snapshot reserves its full size");
+    lease.Commit(tokens, std::move(snapshot));
+  };
+  retain({1});
+  retain({2});
+  retain({3});
+  Expect(cache.retained_snapshot_bytes() == 140,
+         "three 100-byte snapshots sharing one 80-byte piece retain 140");
+  {
+    auto lease = cache.Acquire(Tokens{9});
+    Expect(lease.TryReserveSnapshot(170, 1),
+           "pressure retires the oldest copy to make room");
+    Expect(cache.retained_snapshot_bytes() == 120,
+           "removing the first copy frees only its own 20 bytes");
+    lease.SkipSnapshot(superroc::server::SnapshotEventReason::kByteCapacity,
+                       170, 1);
+  }
+  {
+    auto lease = cache.Acquire(Tokens{8});
+    Expect(lease.TryReserveSnapshot(280, 1),
+           "pressure retires the remaining copies to make room");
+    Expect(cache.retained_snapshot_bytes() == 0,
+           "removing every copy frees the shared piece too");
+    lease.SkipSnapshot(superroc::server::SnapshotEventReason::kByteCapacity,
+                       280, 1);
+  }
+  Expect(cache.retained_snapshot_bytes() == 0, "nothing is retained");
+}
+
+void TestSharedFamilyOutlastsUnsharedUnderSameCapacity() {
+  using Tokens = std::vector<superroc::server::ContinuationToken>;
+  static int piece_storage;
+  const void* piece = &piece_storage;
+  const auto support = superroc::server::ContinuationCache::SnapshotSupport{
+      .restore = [](superroc::server::ContinuationState&,
+                    const superroc::server::ContinuationSnapshot&) {},
+      .capacity_bytes = [] { return 300; },
+      .on_event = {}};
+  {
+    std::vector<std::size_t> invalidations(1);
+    std::size_t next_id = 0;
+    superroc::server::ContinuationCache cache(
+        1,
+        [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+        support, 16);
+    for (std::size_t length = 1; length <= 10; ++length) {
+      Tokens tokens(length);
+      for (std::size_t i = 0; i < length; ++i)
+        tokens[i] = static_cast<superroc::server::ContinuationToken>(i + 1);
+      auto snapshot = std::make_shared<FakeSnapshot>(length, 40);
+      snapshot->shared.push_back({piece, 32});
+      auto lease = cache.Acquire(tokens);
+      Expect(lease.TryReserveSnapshot(40, tokens.size()),
+             "a shared family member reserves its full size");
+      lease.Commit(tokens, std::move(snapshot));
+    }
+    Tokens longest(10);
+    for (std::size_t i = 0; i < 10; ++i)
+      longest[i] = static_cast<superroc::server::ContinuationToken>(i + 1);
+    Expect(cache.retained_snapshot_bytes() == 112,
+           "ten 40-byte snapshots sharing one 32-byte piece retain 112");
+    Expect(cache.CachedPrefixTokens(longest) == 10,
+           "every member of the shared family is retained");
+  }
+  {
+    std::vector<std::size_t> invalidations(1);
+    std::size_t next_id = 0;
+    superroc::server::ContinuationCache cache(
+        1,
+        [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+        support, 16);
+    for (std::size_t length = 1; length <= 10; ++length) {
+      Tokens tokens(length);
+      for (std::size_t i = 0; i < length; ++i)
+        tokens[i] = static_cast<superroc::server::ContinuationToken>(i + 1);
+      auto lease = cache.Acquire(tokens);
+      Expect(lease.TryReserveSnapshot(40, tokens.size()),
+             "an unshared snapshot reserves its full size");
+      lease.Commit(tokens, std::make_shared<FakeSnapshot>(length, 40));
+    }
+    Expect(cache.CachedPrefixTokens(Tokens{1}) == 0,
+           "ten unshared snapshots do not all fit in 300 bytes");
+  }
+}
+
+void TestInvalidSharedPiecesChargedInFull() {
+  using Tokens = std::vector<superroc::server::ContinuationToken>;
+  static int piece_a_storage;
+  static int piece_b_storage;
+  const void* piece_a = &piece_a_storage;
+  const void* piece_b = &piece_b_storage;
+  const auto support = superroc::server::ContinuationCache::SnapshotSupport{
+      .restore = [](superroc::server::ContinuationState&,
+                    const superroc::server::ContinuationSnapshot&) {},
+      .capacity_bytes = [] { return 500; },
+      .on_event = {}};
+  const auto retain = [](auto& cache, const Tokens& tokens,
+                         std::shared_ptr<FakeSnapshot> snapshot) {
+    const std::size_t bytes = snapshot->PayloadBytes();
+    auto lease = cache.Acquire(tokens);
+    Expect(lease.TryReserveSnapshot(bytes, tokens.size()),
+           "an invalid snapshot still reserves its full size");
+    lease.Commit(tokens, std::move(snapshot));
+  };
+  {
+    // Pieces summing past the snapshot size: no sharing, full charge.
+    std::vector<std::size_t> invalidations(1);
+    std::size_t next_id = 0;
+    superroc::server::ContinuationCache cache(
+        1,
+        [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+        support, 8);
+    auto bad = std::make_shared<FakeSnapshot>(1, 100);
+    bad->shared.push_back({piece_a, 60});
+    bad->shared.push_back({piece_b, 60});
+    retain(cache, {1}, std::move(bad));
+    Expect(cache.retained_snapshot_bytes() == 100,
+           "pieces past the snapshot size are charged in full");
+    auto next = std::make_shared<FakeSnapshot>(2, 100);
+    next->shared.push_back({piece_a, 40});
+    retain(cache, {2}, std::move(next));
+    Expect(cache.retained_snapshot_bytes() == 200,
+           "a discarded piece is not shared with a later snapshot");
+  }
+  {
+    // One id named twice: no sharing, full charge.
+    std::vector<std::size_t> invalidations(1);
+    std::size_t next_id = 0;
+    superroc::server::ContinuationCache cache(
+        1,
+        [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+        support, 8);
+    auto bad = std::make_shared<FakeSnapshot>(1, 100);
+    bad->shared.push_back({piece_a, 40});
+    bad->shared.push_back({piece_a, 40});
+    retain(cache, {1}, std::move(bad));
+    Expect(cache.retained_snapshot_bytes() == 100,
+           "a repeated piece id is charged in full");
+    auto next = std::make_shared<FakeSnapshot>(2, 100);
+    next->shared.push_back({piece_a, 40});
+    retain(cache, {2}, std::move(next));
+    Expect(cache.retained_snapshot_bytes() == 200,
+           "a discarded piece is not shared with a later snapshot");
+  }
+}
+
+void TestExactReplacementKeepsSharedPiece() {
+  using Tokens = std::vector<superroc::server::ContinuationToken>;
+  using superroc::server::SnapshotPurpose;
+  static int piece_storage;
+  const void* piece = &piece_storage;
+  std::vector<std::size_t> invalidations(1);
+  std::size_t next_id = 0;
+  superroc::server::ContinuationCache cache(
+      1, [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+      {.restore = [](superroc::server::ContinuationState&,
+                     const superroc::server::ContinuationSnapshot&) {},
+       .capacity_bytes = [] { return 300; },
+       .on_event = {}},
+      8);
+  const Tokens tokens{1, 2, 3};
+  {
+    auto snapshot = std::make_shared<FakeSnapshot>(1, 100);
+    snapshot->shared.push_back({piece, 80});
+    auto lease = cache.Acquire(tokens);
+    Expect(lease.TryReserveSnapshot(100, tokens.size()),
+           "the first copy reserves its full size");
+    lease.Commit(tokens, std::move(snapshot));
+  }
+  Expect(cache.retained_snapshot_bytes() == 100, "the first copy is retained");
+  {
+    auto snapshot = std::make_shared<FakeSnapshot>(2, 100);
+    snapshot->shared.push_back({piece, 80});
+    auto lease = cache.Acquire(tokens);
+    Expect(lease.TryReserveSnapshot(100, tokens.size(), false,
+                                    SnapshotPurpose::kContinuation, tokens),
+           "the replacement reserves its full size");
+    lease.Commit(tokens, std::move(snapshot));
+  }
+  Expect(cache.retained_snapshot_bytes() == 100,
+         "replacing an exact prefix keeps the shared piece counted once");
+  {
+    const Tokens longer{1, 2, 3, 4};
+    auto snapshot = std::make_shared<FakeSnapshot>(3, 100);
+    snapshot->shared.push_back({piece, 80});
+    auto lease = cache.Acquire(longer);
+    Expect(lease.TryReserveSnapshot(100, longer.size()),
+           "an extension reserves its full size");
+    lease.Commit(longer, std::move(snapshot));
+  }
+  Expect(cache.retained_snapshot_bytes() == 120,
+         "the extension adds only its own 20 bytes");
+}
+
+void TestShrinkTakesTheCopyThatReallyFreesBytes() {
+  // Eight checkpoints of one family share a 90 MB piece and hold 1 MB of
+  // their own each; an unrelated checkpoint holds 50 MB. Reclaiming 40 MB
+  // takes the unrelated copy: a family member frees 1 MB, so the old
+  // oldest-first rule would have carried on until the piece came loose
+  // with the family's last member.
+  using superroc::server::SnapshotEventAction;
+  using superroc::server::SnapshotEventReason;
+  using Tokens = std::vector<superroc::server::ContinuationToken>;
+  const auto scenario = [](bool unrelated_first) {
+    using superroc::server::ContinuationToken;
+    constexpr std::size_t kMib = std::size_t{1} << 20;
+    constexpr std::size_t kPiece = 90 * kMib;
+    constexpr std::size_t kOwn = kMib;
+    constexpr std::size_t kUnrelated = 50 * kMib;
+    static int piece_storage;
+    const void* piece = &piece_storage;
+    std::vector<std::size_t> invalidations(1);
+    std::size_t next_id = 0;
+    std::int64_t room = (std::int64_t)4 << 40;
+    std::vector<superroc::server::SnapshotEvent> events;
+    superroc::server::ContinuationCache cache(
+        1,
+        [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+        {.restore = [](superroc::server::ContinuationState&,
+                       const superroc::server::ContinuationSnapshot&) {},
+         .capacity_bytes = [] { return std::size_t{32} << 30; },
+         .on_event =
+             [&](const superroc::server::SnapshotEvent& e) {
+               events.push_back(e);
+             },
+         .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+           return room;
+         }},
+        16);
+    const auto retain_unrelated = [&](const Tokens& tokens) {
+      auto lease = cache.Acquire(tokens);
+      Expect(lease.TryReserveSnapshot(kUnrelated, tokens.size()),
+             "the unrelated checkpoint fits while the box has room");
+      lease.Commit(tokens, std::make_shared<FakeSnapshot>(1, kUnrelated));
+    };
+    const auto retain_family = [&](const Tokens& tokens) {
+      auto snapshot = std::make_shared<FakeSnapshot>(2, kOwn + kPiece);
+      snapshot->shared.push_back({piece, kPiece});
+      auto lease = cache.Acquire(tokens);
+      Expect(lease.TryReserveSnapshot(kOwn + kPiece, tokens.size()),
+             "a family checkpoint fits while the box has room");
+      lease.Commit(tokens, std::move(snapshot));
+    };
+    const Tokens unrelated{300, 301};
+    const auto member_tokens = [](std::size_t member) {
+      const ContinuationToken head =
+          static_cast<ContinuationToken>(100 + member);
+      const ContinuationToken tail =
+          static_cast<ContinuationToken>(200 + member);
+      return Tokens{head, tail};
+    };
+    if (unrelated_first)
+      retain_unrelated(unrelated);
+    for (std::size_t member = 0; member < 8; ++member)
+      retain_family(member_tokens(member));
+    if (!unrelated_first)
+      retain_unrelated(unrelated);
+    Expect(cache.retained_snapshot_bytes() == kUnrelated + 8 * kOwn + kPiece,
+           "the family's shared piece is counted once");
+    room = -(std::int64_t)(40 * kMib);  // 40 MB short of the floor.
+    auto probe = cache.Acquire(Tokens{900, 901, 902});
+    Expect(events.size() == 1 &&
+               events.front().action == SnapshotEventAction::kRemoved &&
+               events.front().reason == SnapshotEventReason::kHostFloor &&
+               events.front().snapshot_bytes == kUnrelated,
+           "exactly the unrelated copy goes, and only that one");
+    Expect(cache.retained_snapshot_bytes() == 8 * kOwn + kPiece,
+           "the removal freed the deficit and the loop ended");
+    for (std::size_t member = 0; member < 8; ++member) {
+      const Tokens tokens = member_tokens(member);
+      Expect(cache.CachedPrefixTokens(tokens) == tokens.size(),
+             "a family member is still retained");
+    }
+    Expect(cache.CachedPrefixTokens(unrelated) == 0,
+           "the unrelated copy is gone");
+    probe.Invalidate();
+  };
+  scenario(true);   // The unrelated copy is the oldest: it goes either way.
+  scenario(false);  // The family is older: only the reclaimable rule keeps it.
+}
+
+void TestShrinkWithoutSharedPiecesKeepsOldestOrder() {
+  // Without shared pieces a copy's reclaimable bytes are its whole size.
+  // Equal-sized copies then cannot be reordered by the quarter rule: either
+  // every copy clears the bar or none does, and both leave the old rule,
+  // the oldest copy of the lowest class. The copy of that rule below
+  // predicts every removal of a seeded run of 200 commits.
+  using superroc::server::SnapshotEventAction;
+  using superroc::server::SnapshotEventReason;
+  using Tokens = std::vector<superroc::server::ContinuationToken>;
+  constexpr std::size_t kCommits = 200;
+  constexpr std::size_t kCopy = 200;
+  std::vector<std::size_t> invalidations(1);
+  std::size_t next_id = 0;
+  std::int64_t room = (std::int64_t)4 << 40;
+  std::vector<superroc::server::SnapshotEvent> events;
+  superroc::server::ContinuationCache cache(
+      1, [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+      {.restore = [](superroc::server::ContinuationState&,
+                     const superroc::server::ContinuationSnapshot&) {},
+       .capacity_bytes = [] { return std::size_t{32} << 30; },
+       .on_event =
+           [&](const superroc::server::SnapshotEvent& e) {
+             events.push_back(e);
+           },
+       .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+         return room;
+       }},
+      256);
+  std::mt19937 rng(20261226u);
+  // The seed: 200 unrelated checkpoints, one copy each, a distinct first
+  // token and a distinct length per checkpoint. No checkpoint ranks above
+  // another, and the length names every removal.
+  std::vector<std::size_t> oldest_first;  // Commit order is age order.
+  for (std::size_t i = 0; i < kCommits; ++i) {
+    Tokens tokens(i + 1);
+    for (std::size_t t = 0; t < tokens.size(); ++t)
+      tokens[t] = static_cast<superroc::server::ContinuationToken>(
+          t == 0 ? 1000 + i : 1 + rng() % 900);
+    auto lease = cache.Acquire(tokens);
+    Expect(lease.TryReserveSnapshot(kCopy, tokens.size()),
+           "seeded checkpoints fit while the box has room");
+    lease.Commit(tokens, std::make_shared<FakeSnapshot>(1, kCopy));
+    oldest_first.push_back(tokens.size());
+  }
+  Expect(cache.retained_snapshot_bytes() == kCommits * kCopy,
+         "the whole seed is retained");
+  // The old rule the cache used before: within the lowest class the oldest
+  // retained copy goes. Every checkpoint here is in one class.
+  const auto expect_old_rule = [&](std::size_t token_count) {
+    Expect(!oldest_first.empty(), "the old rule still has a copy to remove");
+    Expect(oldest_first.front() == token_count,
+           "the removal matches the old rule's oldest copy");
+    oldest_first.erase(oldest_first.begin());
+  };
+  const auto drain = [&] {
+    for (const auto& event : events) {
+      if (event.action == SnapshotEventAction::kRemoved)
+        expect_old_rule(event.token_count);
+    }
+    events.clear();
+  };
+  room = 400;  // The reserve path makes room out of the box's own room.
+  {
+    auto probe = cache.Acquire(Tokens{9000, 9001});
+    Expect(probe.TryReserveSnapshot(1000, 2),
+           "three copies make room for the reservation");
+    Expect(cache.retained_snapshot_bytes() == (kCommits - 3) * kCopy,
+           "the reserve removed three copies");
+    probe.SkipSnapshot(SnapshotEventReason::kByteCapacity, 1000, 2);
+  }
+  drain();
+  room = -1000;  // The Acquire path evicts the box's own deficit.
+  auto probe = cache.Acquire(Tokens{9000, 9001, 9002});
+  Expect(cache.retained_snapshot_bytes() == (kCommits - 8) * kCopy,
+         "the shrink removed five more copies");
+  drain();
+  probe.Invalidate();
+}
+
+void TestShrinkFreesTheSharedPieceItself() {
+  // Four checkpoints hold nothing of their own; all of them share one
+  // 90 MB piece. Reclaiming the piece itself takes every holder: the first
+  // three removals free nothing, the last one frees the piece and the loop
+  // ends at its target instead of stopping short of it.
+  using superroc::server::SnapshotEventAction;
+  using superroc::server::SnapshotEventReason;
+  using Tokens = std::vector<superroc::server::ContinuationToken>;
+  constexpr std::size_t kMib = std::size_t{1} << 20;
+  constexpr std::size_t kPiece = 90 * kMib;
+  static int piece_storage;
+  const void* piece = &piece_storage;
+  std::vector<std::size_t> invalidations(1);
+  std::size_t next_id = 0;
+  std::int64_t room = (std::int64_t)4 << 40;
+  std::vector<superroc::server::SnapshotEvent> events;
+  superroc::server::ContinuationCache cache(
+      1, [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+      {.restore = [](superroc::server::ContinuationState&,
+                     const superroc::server::ContinuationSnapshot&) {},
+       .capacity_bytes = [] { return std::size_t{32} << 30; },
+       .on_event =
+           [&](const superroc::server::SnapshotEvent& e) {
+             events.push_back(e);
+           },
+       .room_bytes = [&](std::size_t) -> std::optional<std::int64_t> {
+         return room;
+       }},
+      16);
+  const auto retain = [&](const Tokens& tokens) {
+    auto snapshot = std::make_shared<FakeSnapshot>(1, kPiece);
+    snapshot->shared.push_back({piece, kPiece});
+    auto lease = cache.Acquire(tokens);
+    Expect(lease.TryReserveSnapshot(kPiece, tokens.size()),
+           "a holder of the shared piece fits");
+    lease.Commit(tokens, std::move(snapshot));
+  };
+  retain({10});
+  retain({20, 21});
+  retain({30, 31, 32});
+  retain({40, 41, 42, 43});
+  Expect(cache.retained_snapshot_bytes() == kPiece,
+         "the shared piece is counted once");
+  room = 0;  // The reserve must find the piece's bytes in the box's room.
+  {
+    auto probe = cache.Acquire(Tokens{900, 901});
+    Expect(probe.TryReserveSnapshot(kPiece, 1),
+           "removing every holder frees the piece itself");
+    Tokens order;
+    for (const auto& event : events) {
+      if (event.action == SnapshotEventAction::kRemoved)
+        order.push_back(static_cast<superroc::server::ContinuationToken>(
+            event.token_count));
+    }
+    Expect(order == Tokens{1, 2, 3, 4},
+           "the holders go oldest first until the piece comes loose");
+    Expect(cache.retained_snapshot_bytes() == 0,
+           "the last holder freed the piece and the loop ended");
+    probe.SkipSnapshot(SnapshotEventReason::kByteCapacity, kPiece, 1);
+  }
+  Expect(cache.reserved_snapshot_bytes() == 0, "the reservation is released");
+  room = (std::int64_t)4 << 40;
+  retain({50, 51, 52, 53, 54});
+  Expect(cache.retained_snapshot_bytes() == kPiece,
+         "the freed piece is charged again to the next holder");
+}
+
 int main() {
   TestAppendedImagesReuseOnlyCompatiblePrefixes();
   TestImageIdentityIsolation();
@@ -1952,6 +2444,7 @@ int main() {
   TestRestoredSharedPrefixOutlivesFrozenFrontiers();
   TestByteCapacityEvictsBeforeSnapshotAllocation();
   TestCopiesHeldByTheDiskWriterStayCharged();
+  TestHostFloorChargesRemovedWriterCopies();
   TestConcurrentReservationsCannotOvercommitBudget();
   TestImpossibleReservationPreservesRetainedEntries();
   TestAbandonedReservationIsReleased();
@@ -1974,6 +2467,13 @@ int main() {
   TestFloorDeficitChargedOnce();
   TestAcquireShrinkKeepsRequestOwnCopy();
   TestAcquireShrinkProtectsBoundaryRestoreSource();
+  TestSharedPiecesCountedOnce();
+  TestSharedFamilyOutlastsUnsharedUnderSameCapacity();
+  TestInvalidSharedPiecesChargedInFull();
+  TestExactReplacementKeepsSharedPiece();
+  TestShrinkTakesTheCopyThatReallyFreesBytes();
+  TestShrinkWithoutSharedPiecesKeepsOldestOrder();
+  TestShrinkFreesTheSharedPieceItself();
   std::cout << "All continuation cache tests passed\n";
   return 0;
 }

@@ -97,6 +97,8 @@ inline std::uint64_t BlockBytes(Type t) {
     case (Type)131: return 17;// Q4_0_ROCMFP4_FAST_STEPS2
     case (Type)132: return 18;// Q4_0_ROCMFP4_STEPS3
     case (Type)133: return 17;// Q4_0_ROCMFP4_FAST_STEPS3
+    case (Type)134: return 18;// Q4_0_ROCMFP4_STEPS4
+    case (Type)135: return 17;// Q4_0_ROCMFP4_FAST_STEPS4
     case (Type)120: return 18;// G4_Q4 (split scale plane; same bytes as 100)
     case (Type)121: return 17;// G4_Q4_FAST (split scale plane; same bytes as 101)
     default: throw std::runtime_error("BlockBytes: unsupported type " + std::to_string(t));
@@ -106,7 +108,8 @@ inline std::uint64_t BlockElems(Type t) {
   switch (t) {
     case (Type)2: case (Type)7: case (Type)8:
     case (Type)100: case (Type)101: case (Type)120: case (Type)121:
-    case (Type)130: case (Type)131: case (Type)132: case (Type)133: return 32;
+    case (Type)130: case (Type)131: case (Type)132: case (Type)133:
+    case (Type)134: case (Type)135: return 32;
     case (Type)11: case (Type)12:
     case (Type)13: case (Type)14: return 256;
     default: return 1;
@@ -132,6 +135,8 @@ inline std::string TypeName(Type t) {
     case (Type)131: return "Q4_0_ROCMFP4_FAST_STEPS2";
     case (Type)132: return "Q4_0_ROCMFP4_STEPS3";
     case (Type)133: return "Q4_0_ROCMFP4_FAST_STEPS3";
+    case (Type)134: return "Q4_0_ROCMFP4_STEPS4";
+    case (Type)135: return "Q4_0_ROCMFP4_FAST_STEPS4";
     case (Type)120: return "G4_Q4";
     case (Type)121: return "G4_Q4_FAST";
   }

@@ -553,6 +553,10 @@ bool TryLaunchKQuantSmallBatchWave64(core::GgmlType type, const void* w,
   const bool down = m == 5120 && k == 17408;
   const bool medium_up = k == 5120 && (m == 6144 || m == 10240 || m == 12288);
   const bool medium_down = m == 5120 && k == 6144;
+  // The drafter of Muse Glimmer 1.5, whose blocks have 16 rows.
+  const bool drafter_6656 = type == core::GgmlType::kQ4_K && groups == 1 &&
+                            ((k == 6656 && (m == 19968 || m == 4096)) ||
+                             (m == 6656 && (k == 19968 || k == 4096)));
   if (batch > 8) {
     // Preserve scalar accumulation while reusing each weight row across more
     // verification tokens on the native 64-lane wave.
@@ -563,9 +567,11 @@ bool TryLaunchKQuantSmallBatchWave64(core::GgmlType type, const void* w,
         return false;
     } else if (batch != 12 && batch != 16) {
       if (!((m == 34816 && k == 5120) || down || individual_up14 ||
+            drafter_6656 ||
             (type == core::GgmlType::kQ5_K && batch == 14 && medium_down)))
         return false;
     } else if (!(up || down || medium_up ||
+                 drafter_6656 ||
                  (medium_down &&
                   (type != core::GgmlType::kQ5_K || batch == 16)))) {
       return false;

@@ -164,8 +164,9 @@ std::string IncAdmitOptionsSig(
     const tokenization::ChatTemplateOptions& options) {
   std::string sig;
   sig.push_back(options.add_generation_prompt ? '1' : '0');
+  sig.push_back(options.continue_final_message ? '1' : '0');
   sig.push_back(options.enable_thinking ? '1' : '0');
-  sig += std::to_string(static_cast<int>(options.reasoning_effort));
+  sig.push_back(options.names_level ? '1' : '0');
   sig.push_back('|');
   sig += options.reasoning_strength;
   sig.push_back('|');
@@ -278,10 +279,9 @@ void RopeLayout::Validate(std::uint32_t max_context) const {
   }
 }
 
-core::Image ResizeImage(const core::Image& image) {
+core::ImageSize ResizedImageSize(core::ImageSize image) {
   if (image.width == 0 || image.height == 0 ||
       std::uint64_t{image.width} * image.height > core::kMaxImagePixels ||
-      image.pixels.size() != std::size_t{image.width} * image.height * 3 ||
       static_cast<double>(std::max(image.width, image.height)) /
               std::min(image.width, image.height) >
           200) {
@@ -314,6 +314,13 @@ core::Image ResizeImage(const core::Image& image) {
                 std::ceil(image.width * beta / kResizeFactor)) *
             kResizeFactor;
   }
+  return {width, height};
+}
+
+core::Image ResizeImage(const core::Image& image) {
+  if (image.pixels.size() != std::size_t{image.width} * image.height * 3)
+    throw std::invalid_argument("invalid image dimensions or aspect ratio");
+  const auto [width, height] = ResizedImageSize({image.width, image.height});
   if (width == image.width && height == image.height)
     return image;
   const auto horizontal = Filters(image.width, width);

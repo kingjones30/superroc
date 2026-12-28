@@ -1,5 +1,6 @@
 #include "src/cli/serve/team.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include "src/cli/serve/openai_chat.hpp"
 #include "src/cli/serve/orchestration.hpp"
 #include "src/core/json.hpp"
+#include "src/core/maker_profile.hpp"
 #include "src/models/qwen/chat_template.hpp"
 
 namespace {
@@ -58,6 +60,12 @@ class FakeBackend final : public TextGenerationBackend {
 public:
   [[nodiscard]] std::string model_id() const override { return "test-model"; }
   [[nodiscard]] bool ready() const override { return true; }
+
+  superroc::ReasoningOptions reasoning_defaults() const override {
+    return defaults;
+  }
+
+  superroc::ReasoningOptions defaults;
 
   Result complete(std::string_view, std::size_t,
                   const superroc::sampling::SamplingConfig&,
@@ -520,6 +528,16 @@ void TestNoDelegationEqual() {
               request, team_backend, team_chat, 64, sampling, stream);
         }
       }
+      // Both say with which thinking they answer, before the first byte.
+      const auto thinking = [](const HttpResponse& response) {
+        for (const auto& [name, value] : response.headers)
+          if (name == superroc::server::kReasoningHeader)
+            return value;
+        return std::string();
+      };
+      Expect(thinking(plain_response) == "applied=on; asked=-; source=maker" &&
+                 thinking(team_response) == thinking(plain_response),
+             "plain and team replies name their thinking");
       Expect(plain_response.status == 200 && team_response.status == 200,
              "plain and team requests are accepted");
       if (!stream) {
@@ -547,6 +565,126 @@ void TestNoDelegationEqual() {
         }
       }
     }
+  }
+}
+
+void TestTeamAnswerRoom() {
+  ChatRequest step;
+  step.reasoning.budget_tokens = 8000;
+  step.reasoning.budget_from_server = true;
+  for (const auto& [length, expected] : {std::pair{6000, 4500},
+                                         {1024, 768},
+                                         {8000, 6000},
+                                         {512, 256},
+                                         {511, 8000},
+                                         {0, 8000}}) {
+    superroc::server::team::SetTurnBudget(&step, length);
+    Expect(step.reasoning.budget_tokens == expected,
+           "recompute from the original server limit for each reply length");
+  }
+  step.reasoning.enabled = false;
+  superroc::server::team::SetTurnBudget(&step, 1024);
+  Expect(step.reasoning.budget_tokens == 8000, "leave thinking off");
+
+  struct Case {
+    std::size_t server_limit;
+    bool explicit_limit;
+  };
+  for (const bool streaming : {false, true}) {
+    for (const auto& [server_limit, explicit_limit] :
+         {Case{8000, false}, Case{2000, false}, Case{8000, true}}) {
+      FakeBackend backend;
+      backend.defaults.budget_tokens = server_limit;
+      backend.script = [&](const ChatRequest& request) {
+        const bool worker = request.subagent;
+        const bool resumed =
+            !worker && request.messages.back().role ==
+                           superroc::tokenization::ChatRole::kTool;
+        const std::size_t length = worker ? 1024 : (resumed ? 5998 : 6000);
+        const std::size_t expected =
+            explicit_limit ? 8000 : std::min(server_limit, length - length / 4);
+        Expect(request.output_budget == length,
+               "each team step uses its own output length");
+        Expect(request.reasoning.budget_tokens == expected,
+               "only inherited budgets leave answer room on each team step");
+        Expect(expected == server_limit
+                   ? !request.reasoning.shortened_from
+                   : request.reasoning.shortened_from == server_limit,
+               "retain the original server limit across team turns");
+        if (worker || resumed)
+          return std::vector<std::string>{"done"};
+        return std::vector<std::string>{DelegateCallPieces(
+            R"([{"id":"w1","prompt":"one","max_tokens":1024},
+                {"id":"w2","prompt":"two","max_tokens":1024,"context":"none"}])")};
+      };
+      Value body = superroc::json::parse(
+          ChatBody("test-model:team", "answer reserve", streaming));
+      body["max_tokens"] = 6000;
+      if (explicit_limit)
+        body["reasoning_budget_tokens"] = 8000;
+      auto response = superroc::server::HandleOpenAiChat(
+          ChatHttp(body.dump(), "c-reserve"), backend);
+      if (streaming)
+        (void)CollectChunks(response);
+      else
+        (void)ParseBody(response);
+      Expect(backend.worker_calls == 2 && backend.lead_calls == 2,
+             "check both worker contexts and the resumed lead");
+    }
+  }
+
+  // A model that always thinks, a short reply, and the server budget.
+  const auto always_thinks = [](FakeBackend* backend) {
+    backend->defaults.budget_tokens = 8000;
+    backend->defaults.maker =
+        &superroc::MakerProfileOf(superroc::MakerModel::kInkling2);
+  };
+  const auto two_lead_turns = [](FakeBackend* backend,
+                                 std::size_t expected_budget,
+                                 std::string_view message) {
+    backend->script = [expected_budget, message](const ChatRequest& request) {
+      if (request.subagent)
+        return std::vector<std::string>{"done"};
+      Expect(request.reasoning.budget_tokens == expected_budget, message);
+      const bool resumed = request.messages.back().role ==
+                           superroc::tokenization::ChatRole::kTool;
+      if (resumed)
+        return std::vector<std::string>{"{}"};
+      return std::vector<std::string>{DelegateCallPieces(
+          R"([{"id":"w1","prompt":"one","max_tokens":1024}])")};
+    };
+  };
+
+  {
+    FakeBackend backend;
+    always_thinks(&backend);
+    two_lead_turns(&backend, 150,
+                   "lead keeps half the reply for a required JSON format");
+    Value body =
+        superroc::json::parse(ChatBody("test-model:team", "json half", false));
+    body["max_tokens"] = 300;
+    body["response_format"] =
+        superroc::json::parse(R"({"type":"json_object"})");
+    auto response = superroc::server::HandleOpenAiChat(
+        ChatHttp(body.dump(), "c-json-half"), backend);
+    (void)ParseBody(response);
+    Expect(backend.lead_calls == 2,
+           "JSON format request runs a first and a second lead turn");
+  }
+  {
+    FakeBackend backend;
+    always_thinks(&backend);
+    two_lead_turns(&backend, 8000,
+                   "without a JSON format the short reply keeps the server "
+                   "budget");
+    Value body =
+        superroc::json::parse(ChatBody("test-model:team", "plain half", false));
+    body["max_tokens"] = 300;
+    auto response = superroc::server::HandleOpenAiChat(
+        ChatHttp(body.dump(), "c-plain-half"), backend);
+    (void)ParseBody(response);
+    Expect(backend.lead_calls == 2,
+           "plain request runs a first and a second lead turn");
   }
 }
 
@@ -1076,6 +1214,7 @@ int RunTeamTests() {
   TestDelegateResult();
   TestWorkerPromptPrefix();
   TestNoDelegationEqual();
+  TestTeamAnswerRoom();
   TestOneDelegation();
   TestConversationKeepsItsBraces();
   TestStreamTextBeforeWorkers();

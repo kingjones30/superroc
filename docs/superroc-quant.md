@@ -69,7 +69,7 @@ is **no `--help`**: an unknown option prints `unknown option: …` and exits
 | `--prune-layers LIST` | drop `blk.N` tensors for every N in LIST (commas and/or spaces) | `:335-337`, `:451-527` |
 | `--post-pass` | enable the joint scale+code post-pass; **off by default** — on MiMo-9B it lowers the weighted block MSE by construction but raises held-out PPL (7.71 → 8.60), so the default is off | |
 | `--no-post-pass` | force the post-pass off (this is the default; the flag exists so a caller can be explicit) | |
-| `--steps 1\|2\|3` | use step set 2 or 3 for the 4-bit types (default 1): every 100 is written as 130 (set 3: 132) and every 101 as 131 (133); set 3 (0 1 2 3 4 5 6 8) is for weights that were trained as whole numbers from -8 to 7 times the scale of their block; also accepted as the recipe-file key `steps`; records `superroc.quant.fp4_steps`; the post-pass is skipped for sets 2 and 3; a file holding two sets exits 2 | |
+| `--steps 1\|2\|3\|4` | use step set 2, 3 or 4 for the 4-bit types (default 1): every 100 is written as 130 (set 3: 132, set 4: 134) and every 101 as 131 (133, 135); set 3 (0 1 2 3 4 5 6 8) is for weights that were trained as whole numbers from -8 to 7 times the scale of their block; set 4 (0 1 2 3 4 6 8 12) is for weights that were trained in the E2M1 4-bit float format with one scale for 16 weights; also accepted as the recipe-file key `steps`; records `superroc.quant.fp4_steps`; the post-pass is skipped for sets 2, 3 and 4; a file holding two sets exits 2 | |
 | `--input-sha256 FILE` | read `sha256  basename` lines (sha256sum format) and use them for the manifest (`"source": "given"`); listed shards are not hashed | |
 | `--rehash` | ignore `--input-sha256` and the hash cache; hash every shard | |
 | `--like REF` | take every tensor's type from REF (a `.gguf`, header only, or a `.tsv` as printed by `types`); a tensor missing in REF uses the nearest lower `blk.N` donor (printed), else exit 2; `--tensor-type` still wins; RECIPE may be omitted (file type comes from REF, `#file_type` in TSV) | |
@@ -83,7 +83,7 @@ Accepted `--tensor-type` / `--protect` / head-flag values (`TypeNameTable()`,
 `rules.hpp`): `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q5_1` (v0.8; the encoder
 and the recipe's Q5_K shape fallback already knew it, only the CLI table did
 not), `Q5_K`, `Q6_K`, `Q4_0_ROCMFP4` (100), `Q4_0_ROCMFP4_FAST` (101),
-`G4_Q4` (120), `G4_Q4_FAST` (121), `Q4_0_ROCMFP4_STEPS2` (130), `Q4_0_ROCMFP4_FAST_STEPS2` (131) — upper and lower case both accepted.
+`G4_Q4` (120), `G4_Q4_FAST` (121), `Q4_0_ROCMFP4_STEPS2` (130), `Q4_0_ROCMFP4_FAST_STEPS2` (131), `Q4_0_ROCMFP4_STEPS3` (132), `Q4_0_ROCMFP4_FAST_STEPS3` (133), `Q4_0_ROCMFP4_STEPS4` (134), `Q4_0_ROCMFP4_FAST_STEPS4` (135) — upper and lower case both accepted.
 
 Float-to-float destinations (v0.8): the only exact conversions are the two
 widenings `F16 -> F32` and `BF16 -> F32` (the row arrives dequantized to f32,

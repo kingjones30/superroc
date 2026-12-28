@@ -1,0 +1,4 @@
+# synthetic fixture: xrt-smi cannot find a usable device.
+# format: xrt-smi --version
+XRT build version: 2.21.75
+[xrt-smi] ERROR: No devices found

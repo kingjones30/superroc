@@ -34,6 +34,9 @@ Non-Nix builds must retain the notices of the versions they actually distribute.
 | Qwen chat templates | Reference Jinja and adapted renderer behavior | `Apache-2.0` | `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` (27B), `de4b8e4d43b917e7706784d8bb445c9af86a3540` (Flash-Next) | [Qwen](https://huggingface.co/Qwen/Qwen3.8-27B) |
 | DS4 | Adapted loader, tokenizer, sessions and HIP kernels | `MIT` | `84cc882352757baf628a1776badf7cc54d584e28` | [antirez/ds4](https://github.com/antirez/ds4) |
 | DS4 GB10/GX10 fork | Adapted paired MoE launch code, now HIP | `MIT` | `910501e` | [xangel82/DS4](https://github.com/xangel82/DS4-GB10-GX10-DSpark-CUDA) |
+| mlir-aie (AMD) | Adapted array design and core kernel of the NPU's matrix product, `tools/npu/array/` | `Apache-2.0 WITH LLVM-exception` | `4fda975b80a`, `programming_examples/ml/block_datatypes/gemm_asymmetric_tile_buffering/config3` | [Xilinx/mlir-aie](https://github.com/Xilinx/mlir-aie) |
+| FastFlowLM (AMD) | Adapted array design, core kernel and instruction-stream generator of the NPU's product with 4-bit weights ([license](licenses/fastflowlm.txt)): `tools/npu/array4/`, `src/npu/level_stream.cpp` | `MIT`; `lut_based_ops.h`: `Apache-2.0 WITH LLVM-exception` | 1.0.17, `4ea2b6c7`, `flm-dev-kit/FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024` and `host_common/npu_utils` | [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM) |
+| XRT (AMD) | Linked by the optional `libsuperroc_npu.so` only; the system's library, not shipped | `Apache-2.0` | 2.21 | [Xilinx/XRT](https://github.com/Xilinx/XRT) |
 | h3.c | Adapted H3 geometry, scheduling and sampler; implementation reference | `MIT` | `8974cc055ea9c02fcd14cc27dfda3e1027c05153` | [antirez/h3.c](https://github.com/antirez/h3.c) |
 | ccv TensorOps ancestry | Attribution retained through h3.c | `BSD-3-Clause` | h3.c pin above | [liuliu/ccv](https://github.com/liuliu/ccv) |
 

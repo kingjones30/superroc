@@ -1195,6 +1195,7 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_FUSE_SLOTCONV", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_ATTN_GATE_F16", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_FFN_NORM_F16", "1", kTuned}},
+    {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_ROUTER_F16", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_CONV_V3", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_CONV_V4", "1", kTuned}},
     {ModelFamilyId::kInkling2Loop, {"SUPERROC_INK_TOPK_V2", "1", kTuned}},
@@ -1292,6 +1293,11 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_ROUTER38", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_STATE33", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_SSM_REG", "1", kExact}},
+    // Exact only while the prompt stays one pass. A prompt that ends where its
+    // conversation is saved (raw completions) keeps the late point inside the
+    // pass only with 1024 or more new tokens and a point on a multiple of 128
+    // from the pass start. Any other is read in two passes, and the second, of
+    // 64 to 127 tokens, takes kernels that round differently.
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_TAIL_CAPTURE", "64", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_CACHE_INPASS_GRID", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"GPU_MAX_HW_QUEUES", "2", kExact}},
@@ -1334,6 +1340,9 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_Q4_CATCHUP_GRID", "1", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_GDN_WMMA", "1", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_Q4_F16OUT", "3", kTuned}},
+    // 0.27.1: a prompt pass is filled up to whole blocks of 128 rows, which the
+    // aligned prompt kernels take.
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_Q4_PAD128", "1", kTuned}},
     // Prompt pass on the 2048-wide profile (Qwen4): the linear-attention
     // projection fused with its convolution, and the attention query and
     // gate written by one split projection. Both reproduce the separate

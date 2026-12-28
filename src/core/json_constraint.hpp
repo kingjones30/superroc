@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,6 +19,17 @@
 namespace superroc::sampling {
 
 class JsonLayout;
+
+/// A grammar with more alternatives open at one place of a reply than one
+/// request may take the time or memory for. Never a wrong mask instead.
+class ConstraintLimitError : public std::invalid_argument {
+public:
+  ConstraintLimitError()
+      : std::invalid_argument(
+            "the JSON schema of the reply or of a tool leaves too many "
+            "alternatives open at one place; use fewer choices (anyOf) or "
+            "simpler patterns and lengths in them") {}
+};
 
 // Byte grammar: token boundaries may split UTF-8 characters and JSON escapes.
 // Programs and vocabulary tries are immutable and shared; stacks belong to a
@@ -185,7 +197,10 @@ private:
   // In a thought, with no part of its end read yet.
   [[nodiscard]] bool PlainThought(const State& state) const;
   State CanonicalMaskState(const State& state, std::size_t token_bytes) const;
-  State Expand(State state) const;
+  // `work` counts the stacks that were moved.
+  State Advance(const State& state, unsigned char byte,
+                std::size_t* work) const;
+  State Expand(State state, std::size_t* work = nullptr) const;
   std::vector<Rule> rules_;
   std::vector<std::bitset<256>> classes_;
   std::vector<std::shared_ptr<const JsonSchemaLexeme>> lexemes_;
@@ -269,6 +284,12 @@ struct TokenConstraint {
   std::function<std::vector<std::uint32_t>(std::string_view)> encode;
   [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> Allowed(
       const JsonConstraint::State& state) const;
+  /// The most masks kept, a byte per token each. The requests with one set of
+  /// tools share them, and one call passes some ten to twenty states, so with
+  /// 16 the end of a call pushes out what the next call starts with.
+  /// SUPERROC_GRAMMAR_MASKS, 16 to 512; 16 without it.
+  [[nodiscard]] static std::size_t MaskLimit();
+  std::size_t mask_limit{MaskLimit()};
   /// How many masks are kept: 0 as long as no reply needed one.
   [[nodiscard]] std::size_t kept_masks() const {
     const std::lock_guard lock(mutex_);

@@ -22,20 +22,6 @@
 namespace superroc::tokenization {
 namespace {
 
-// The official template's effort map and its own default ("high"), spelled
-// exactly as jinja writes the floats: 0.0 collapses to "0".
-constexpr std::string_view kDefaultEffort = "high";
-constexpr std::array<std::pair<std::string_view, std::string_view>, 7>
-    kEffortNames{{
-        {"none", "0"},
-        {"minimal", "0.1"},
-        {"low", "0.2"},
-        {"medium", "0.7"},
-        {"high", "0.9"},
-        {"xhigh", "0.99"},
-        {"max", "0.99"},
-    }};
-
 constexpr std::string_view kSystemToken = "<|message_system|>";
 constexpr std::string_view kUserToken = "<|message_user|>";
 constexpr std::string_view kModelToken = "<|message_model|>";
@@ -64,42 +50,26 @@ void AppendCompactJson(std::string& out, const json::Value& value) {
 // "Thinking effort level: N": a template name, else a number in [0.0, 0.99].
 std::optional<std::string> ResolveEffort(const ChatTemplateOptions& options,
                                          std::string* error_msg) {
-  const std::string& requested = options.reasoning_strength.empty()
-                                     ? std::string(kDefaultEffort)
-                                     : options.reasoning_strength;
-  for (const auto& [name, spelled] : kEffortNames) {
-    if (requested == name) {
-      return std::string(spelled);
-    }
-  }
-  const char* begin = requested.c_str();
-  char* end = nullptr;
-  const double number = std::strtod(begin, &end);
-  if (end != begin + requested.size() || !std::isfinite(number) ||
-      number < 0.0 || number > 0.99) {
+  // Forced off closes the thought behind the template's lowest level.
+  const std::string_view named =
+      options.enable_thinking ? std::string_view(options.reasoning_strength)
+                              : std::string_view("none");
+  if (named == "none")
+    return "0";
+  const MakerProfile& maker = MakerProfileOf(MakerModel::kInkling2);
+  if (named.empty() || maker.Level(named) != nullptr)
+    return std::string(maker.Written(named));
+  std::string number = TemplateNumber(named);
+  if (number.empty()) {
     if (error_msg != nullptr) {
       *error_msg =
           "inkling2 reasoning effort must be a template name or a number in "
           "[0.0, 0.99], got '" +
-          requested + "'";
+          std::string(named) + "'";
     }
     return std::nullopt;
   }
-  if (number == 0.0) {
-    return std::string("0");
-  }
-  // Jinja spells a float the way Python's str() does, which is the shortest
-  // round-trip form std::to_chars produces.
-  char buffer[32];
-  const auto [written, error] =
-      std::to_chars(buffer, buffer + sizeof(buffer), number);
-  if (error != std::errc{}) {
-    if (error_msg != nullptr) {
-      *error_msg = "inkling2 reasoning effort is not printable";
-    }
-    return std::nullopt;
-  }
-  return std::string(buffer, written);
+  return number;
 }
 
 void AppendEffort(std::string& out, const ChatTemplateOptions& options,
@@ -293,7 +263,6 @@ std::string IncAdmitOptionsSig(const ChatTemplateOptions& options) {
   std::string sig;
   sig.push_back(options.add_generation_prompt ? '1' : '0');
   sig.push_back(options.enable_thinking ? '1' : '0');
-  sig += std::to_string(static_cast<int>(options.reasoning_effort));
   sig.push_back('|');
   sig += options.reasoning_strength;
   sig.push_back('|');
@@ -371,55 +340,6 @@ json::Value Inkling2SortedKeys(const json::Value& value) {
   return value;
 }
 
-void Inkling2ApplyReasoning(const ReasoningOptions& reasoning,
-                            ChatTemplateOptions* options) {
-  if (options == nullptr) {
-    return;
-  }
-  // A budget of nothing is thinking off as well.
-  if ((reasoning.enabled.has_value() && !*reasoning.enabled) ||
-      reasoning.budget_tokens == std::size_t{0}) {
-    options->reasoning_strength = "none";
-    return;
-  }
-  if (reasoning.reasoning_strength.has_value()) {
-    return;
-  }
-  if (reasoning.effort.has_value()) {
-    switch (*reasoning.effort) {
-      case ReasoningEffort::kMinimal:
-        options->reasoning_strength = "minimal";
-        break;
-      case ReasoningEffort::kLow:
-        options->reasoning_strength = "low";
-        break;
-      case ReasoningEffort::kMedium:
-        options->reasoning_strength = "medium";
-        break;
-      case ReasoningEffort::kHigh:
-        options->reasoning_strength = "high";
-        break;
-      case ReasoningEffort::kXHigh:
-        options->reasoning_strength = "xhigh";
-        break;
-      case ReasoningEffort::kMax:
-        options->reasoning_strength = "max";
-        break;
-    }
-    return;
-  }
-  options->reasoning_strength.clear();
-}
-
-std::vector<std::string> Inkling2ReasoningEffortLevels() {
-  return {"minimal", "low", "medium", "high", "xhigh"};
-}
-
-bool Inkling2ThinkingOff(const ChatTemplateOptions& options) {
-  const auto effort = ResolveEffort(options, nullptr);
-  return effort.has_value() && *effort == "0";
-}
-
 std::optional<std::string> Inkling2Render(
     std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
     const ChatTemplateOptions& options, std::string* error_msg,
@@ -459,8 +379,7 @@ std::optional<std::string> Inkling2Render(
     // Without tools a reply in a required format began with its text.
     if (message.role == ChatRole::kAssistant && message.thought.empty() &&
         (!tools.empty() || options.json_schema_json.empty()) &&
-        Inkling2ThinkingOff(options) &&
-        superroc::models::KeepsClosedThought()) {
+        !options.enable_thinking && superroc::models::KeepsClosedThought()) {
       out.append(tools.empty() ? kInkling2EmptyThought
                                : kInkling2ClosedThought);
     }
@@ -523,7 +442,7 @@ std::optional<std::string> Inkling2Render(
       return std::nullopt;
     }
   }
-  if (!tools.empty() && Inkling2ThinkingOff(options)) {
+  if (!tools.empty() && !options.enable_thinking) {
     out.append(kInkling2ClosedThought);
   }
   return out;

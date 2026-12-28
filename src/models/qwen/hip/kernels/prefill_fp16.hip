@@ -1355,13 +1355,16 @@ __launch_bounds__(512) __global__
 template<bool HalfStore>
 bool DensePanelGemmImpl(const void* w, const void* input, float* out,
                         unsigned batch, unsigned rows, unsigned cols,
-                        void* padded, bool panel, float relu_limit) {
-  if (!w || !input || !out || !batch || rows % 256 || cols % 64)
+                        void* padded, bool panel, float relu_limit,
+                        unsigned first_rows = 0) {
+  if (!w || !input || !out || !batch || rows % 256 || cols % 64 ||
+      first_rows % 256 || first_rows > rows || (first_rows && padded))
     return false;
   if (!padded) {
     if (!panel)
       return false;
-    const dim3 tiles((batch + 127) / 128, rows / 256);
+    const dim3 tiles((batch + 127) / 128,
+                     (first_rows ? first_rows : rows) / 256);
     const auto* half = static_cast<const short*>(input);
     if (relu_limit > 0.0F)
       NcPanelTile<HalfEpilogue::kSquaredRelu>
@@ -1390,16 +1393,17 @@ bool DensePanelGemmImpl(const void* w, const void* input, float* out,
 
 bool DensePanelGemm(const void* w, const void* input, float* out,
                     unsigned batch, unsigned rows, unsigned cols, void* padded,
-                    bool panel, float relu_limit) {
+                    bool panel, float relu_limit, unsigned first_rows) {
   return DensePanelGemmImpl<false>(w, input, out, batch, rows, cols, padded,
-                                   panel, relu_limit);
+                                   panel, relu_limit, first_rows);
 }
 
 bool DensePanelGemmHalf(const void* w, const void* input, __half* out,
                         unsigned batch, unsigned rows, unsigned cols,
-                        void* padded, bool panel) {
+                        void* padded, bool panel, unsigned first_rows) {
   return DensePanelGemmImpl<true>(w, input, reinterpret_cast<float*>(out),
-                                  batch, rows, cols, padded, panel, 0.0F);
+                                  batch, rows, cols, padded, panel, 0.0F,
+                                  first_rows);
 }
 
 void LaunchBatchedRMSNormFp16(const float* x, const float* residual,
@@ -1457,6 +1461,34 @@ void DirectGemm(superroc::core::GgmlType type, const void* w, const void* x,
     if (TryQ8LaneGemmResidual(type, w, x, y, batch, m, k, stream)) return;
   }
   const auto launch = [&]<superroc::core::GgmlType Type>() {
+    // The lane tile for the 27B long prompts: same bits as the large
+    // tile below, after the short-rows route above.
+    if constexpr (Epilogue == HalfEpilogue::kStore ||
+                  Epilogue == HalfEpilogue::kResidual) {
+      if constexpr (Type == superroc::core::GgmlType::kQ4_0_ROCMFP4 ||
+                    Type ==
+                        superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST) {
+        namespace qlane = superroc::models::qwen38_flash_next::rocm;
+        const bool fast =
+            Type == superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST;
+        const auto* hx = static_cast<const __half*>(x);
+        bool took = false;
+        if constexpr (Epilogue == HalfEpilogue::kResidual) {
+          took = qlane::QwenFp4LaneResidualGemm(w, hx, y, batch, m, k,
+                                                fast, stream);
+        } else if constexpr (HalfStore) {
+          took = qlane::QwenFp4LaneHalfGemm(
+              w, hx, reinterpret_cast<__half*>(y), batch, m, k, fast,
+              stream);
+        } else {
+          took = qlane::QwenFp4LaneStoreGemm(w, hx, y, batch, m, k,
+                                             fast, stream);
+        }
+        if (took) {
+          return;
+        }
+      }
+    }
     if constexpr (Epilogue == HalfEpilogue::kStore) {
       // Flint attn k/v (Q8_0/Q5_K, m=512, k=2048=H): today's chain
       // picks the small tile (m<1024); the large tile is 34% faster at
@@ -1625,13 +1657,35 @@ bool TryLaunchShortRowsPair(core::GgmlType gate_type, core::GgmlType up_type,
 bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
     superroc::core::GgmlType gate_type, superroc::core::GgmlType up_type,
     const void* gate_weights, const void* up_weights, const void* x, void* y,
-    std::size_t batch, std::size_t m, std::size_t k, hipStream_t stream) {
+    std::size_t batch, std::size_t m, std::size_t k, hipStream_t stream,
+    std::size_t cols_limit) {
+  // Optional column limit: compute only output columns [0, cols_limit)
+  // (a multiple of 128, at most m); the rest of y is not written.
+  if (cols_limit != 0 && (cols_limit % 128 != 0 || cols_limit > m)) {
+    return false;
+  }
+  // The lane pair for the 27B gate/up at long prompts: same bits as
+  // the pair tile below, after the short-rows pair of the caller.
+  if (cols_limit == 0 && gate_type == up_type &&
+      (gate_type == superroc::core::GgmlType::kQ4_0_ROCMFP4 ||
+       gate_type == superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST)) {
+    namespace qlane = superroc::models::qwen38_flash_next::rocm;
+    const bool fast =
+        gate_type == superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST;
+    if (qlane::QwenFp4LanePairGemm(
+            gate_weights, up_weights, static_cast<const __half*>(x),
+            static_cast<__half*>(y), batch, m, k, fast, stream)) {
+      return true;
+    }
+  }
   const auto launch = [&]<superroc::core::GgmlType Type,
                           superroc::core::GgmlType UpType = Type>() {
     const auto tile = [&]<bool Full>() {
       HalfPrefillGemmKernel<256, 256, 8, 4, Type, HalfEpilogue::kGateUp, Full,
                             UpType>
-          <<<dim3((batch + 255) / 256, (m + 127) / 128), 1024, 0, stream>>>(
+          <<<dim3((batch + 255) / 256,
+                  (cols_limit != 0 ? cols_limit : m + 127) / 128),
+             1024, 0, stream>>>(
               gate_weights, static_cast<const short*>(x),
               static_cast<float*>(y), batch, m, k, nullptr, up_weights);
       SUPERROC_CHECK_LAUNCH("HalfPrefillGemmKernel");

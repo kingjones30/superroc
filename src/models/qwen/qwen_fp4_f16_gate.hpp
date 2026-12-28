@@ -140,6 +140,14 @@ constexpr bool QwenMoeExpertsFitF16(core::GgmlType gate, core::GgmlType up,
   return IsQwenFp4GateType(gate) && gate == up && gate == down;
 }
 
+// The shapes that route has kernels for; experts of another shape, such as
+// Flint's twelve a token, stay on the grouped route.
+constexpr bool QwenMoeShapeFitsF16(int hidden, int n_ff, int n_expert,
+                                   int n_used) noexcept {
+  return hidden % 64 == 0 && n_ff % 64 == 0 && n_expert <= 1024 &&
+         n_used >= 1 && n_used <= 8;
+}
+
 }  // namespace superroc::models::qwen
 
 #endif  // SUPERROC_MODELS_QWEN_QWEN_FP4_F16_GATE_HPP_

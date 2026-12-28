@@ -23,6 +23,7 @@
 #include "src/cli/serve/gemma4_messages.hpp"
 #include "src/cli/serve/gemma4_snapshot_size.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/shared_prefix.hpp"
 #include "src/core/canonical.hpp"
 #include "src/core/env.hpp"
 #include "src/core/gguf_identity.hpp"
@@ -413,8 +414,8 @@ std::optional<std::vector<TextRunnerToken>> Gemma4TextRunner::RenderAndTokenize(
 
   gchat::RenderOptions options;
   options.add_generation_prompt = true;
-  options.enable_thinking =
-      request.reasoning.enabled.value_or(ThinksByDefault());
+  options.continue_final_message = request.continue_final_message;
+  options.enable_thinking = !ThinkingTurnedOff(request);
   options.tools.reserve(request.tools.size());
   for (const auto& tool : request.tools) {
     if (!tool.definition_json.empty()) {
@@ -490,9 +491,8 @@ std::optional<TextPreparedPrompt> Gemma4TextRunner::PreparePrompt(
   // conversation can never exact-prefix-match — so that cache cuts the prompt
   // at the boundary itself; the disk tier's shared-prefix boundaries restore
   // at the same unrounded positions.
-  auto continuation = request;
-  continuation.messages.emplace_back(tokenization::ChatRole::kUser, "");
-  if (const auto continued = RenderAndTokenize(continuation)) {
+  if (const auto continued = RenderAndTokenize(
+          WithNextTurn(request, tokenization::ChatRole::kUser))) {
     const std::size_t stable = static_cast<std::size_t>(
         std::mismatch(prepared.tokens.begin(), prepared.tokens.end(),
                       continued->begin(), continued->end())
@@ -599,6 +599,7 @@ TextPrefillStep Gemma4TextRunner::Prefill(
   s.ClearPending();
   s.set_cycle_start(std::nullopt);
   s.kept() = {};
+  s.set_reply_begins(true);
 
   if (offset == 0) {
     engine.Reset();
@@ -609,6 +610,7 @@ TextPrefillStep Gemma4TextRunner::Prefill(
     // reset also cleared the verify hidden rows the chain drafts from).
     if (drafter_ != nullptr) {
       drafter_->ResetDraftMode();
+      drafter_->BeginContext();
     }
     if (dflash_ != nullptr) {
       // A fresh prefill rebuilds the DFlash drafter's history from the
@@ -761,6 +763,16 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
   Gemma4RunnerState& s = RequireGemma4State(state);
   const std::size_t vocab = engine_->config().vocab_size;
   auto& pending = s.pending();
+  if (s.reply_begins()) {
+    s.set_reply_begins(false);
+    // A sampled reply draws again for every draft. With a seed it is the same
+    // every time, so what the drafter took from other conversations goes.
+    s.set_repeatable(sampler.config().seed >= 0 &&
+                     sampler.config().uses_random_sampling());
+    if (drafter_ != nullptr && s.repeatable()) {
+      drafter_->KeepThisContext();
+    }
+  }
   // The cycle runs on a sampler copy: each kept row is sampled and accepted
   // on it in the exact order plain serving would accept the same tokens, so
   // penalized and constrained requests draw the plain-path distributions.
@@ -840,12 +852,14 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
     }
     frontier_logprobs = capture_for(logits, frontier);
     working.Accept(frontier);
-    // Right behind a prompt the drafter goes on from the prompt's last row.
+    // Right behind a prompt the drafter goes on from the prompt's last row. A
+    // prompt that came whole from the cache has none: a reply that must be the
+    // same with and without the cache does not use it.
     static const bool from_prompt = [] {
       const char* env = core::GetEnv("SUPERROC_G4_DRAFT_FROM_PROMPT");
       return env == nullptr || std::string_view(env) != "0";
     }();
-    if (from_prompt) {
+    if (from_prompt && !s.repeatable()) {
       chain_hidden = s.engine().PromptHidden();
     }
   }
@@ -1284,6 +1298,8 @@ void Gemma4TextRunner::Step(TextRunnerState& state, TextRunnerToken token,
     throw std::runtime_error("gemma4 advance failed: " + error);
   }
   s.set_position(s.engine().Position());
+  if (s.copies() != nullptr)
+    s.copies()->Commit(token, std::span<const std::int32_t>{}, 0);
   if (dflash_ != nullptr) {
     // A plain decode step is a committed row like a verify row: the
     // drafter reads its captured taps (the single-row block path captured
@@ -1293,6 +1309,26 @@ void Gemma4TextRunner::Step(TextRunnerState& state, TextRunnerToken token,
       FeedDFlashTaps(state, 0, 1);
     }
   }
+}
+
+std::string Gemma4TextRunner::CallOpening(std::string_view name) const {
+  return "<|tool_call>call:" + std::string(name) + "{";
+}
+
+bool Gemma4TextRunner::TakeBack(TextRunnerState& state,
+                                std::size_t tokens) const {
+  Gemma4RunnerState& s = RequireGemma4State(state);
+  // The DFlash2 drafter has read the rows' taps and only goes forward.
+  if (dflash_ != nullptr || tokens == 0 || tokens > s.engine().Position() ||
+      !s.engine().Rollback(static_cast<std::uint32_t>(tokens)))
+    return false;
+  s.set_position(s.engine().Position());
+  s.ClearPending();
+  s.set_cycle_start(std::nullopt);
+  s.kept() = {};
+  if (s.copies() != nullptr)
+    s.copies()->TakeBack(tokens);
+  return true;
 }
 
 std::size_t Gemma4TextRunner::CheckpointPosition(
@@ -1385,7 +1421,9 @@ void Gemma4TextRunner::RestoreOrFork(TextRunnerState& state,
 
 void Gemma4TextRunner::PreparePrefixReuse(
     TextRunnerState& state, std::span<const TextRunnerToken> prefix) const {
+  RequireGemma4State(state).set_reply_begins(true);
   if (drafter_ != nullptr) {
+    drafter_->BeginContext();
     drafter_->NoteContext(
         std::vector<std::int32_t>(prefix.begin(), prefix.end()));
   }
@@ -1464,6 +1502,16 @@ std::size_t Gemma4TextRunner::SerializePersistentSnapshot(
   std::memcpy(destination.data() + logits_offset, gemma_snapshot->logits.data(),
               logits_bytes);
   return destination.size();
+}
+
+std::vector<TextModelRunner::SnapshotRows>
+Gemma4TextRunner::PersistentSnapshotRows(
+    const TextRunnerSnapshot& snapshot) const {
+  (void)PersistentSnapshotPayloadBytes(snapshot);
+  return Gemma4FullBlockRows(
+      engine_->config(),
+      dynamic_cast<const Gemma4RunnerSnapshot&>(snapshot).position,
+      kGemma4PersistentSnapshotHeaderBytes);
 }
 
 void Gemma4TextRunner::RestorePersistentSnapshot(

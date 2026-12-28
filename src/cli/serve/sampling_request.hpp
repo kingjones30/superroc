@@ -1,10 +1,13 @@
 #ifndef SUPERROC_SERVER_SAMPLING_REQUEST_HPP_
 #define SUPERROC_SERVER_SAMPLING_REQUEST_HPP_
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -136,6 +139,54 @@ inline OffSampler CheckOffSampler(std::string_view field,
   return OffSampler::kOff;
 }
 
+/// `logit_bias`: token ids as strings, each with a number from -100 to 100
+/// that is added to the token's logit. Values of 0 and an empty object ask for
+/// nothing.
+inline std::optional<SamplingRequestError> ReadLogitBias(
+    const json::Value& body, std::shared_ptr<const sampling::LogitBias>* bias) {
+  const json::Value* value = body.find("logit_bias");
+  if (value == nullptr || value->is_null()) {
+    return std::nullopt;
+  }
+  const auto refuse = [](std::string message) {
+    return SamplingRequestError{
+        .message = "'logit_bias' " + std::move(message),
+        .code = "invalid_logit_bias",
+    };
+  };
+  if (!value->is_object()) {
+    return refuse("must be an object of token ids, each with a number");
+  }
+  auto read = std::make_shared<sampling::LogitBias>();
+  for (const auto& [key, amount] : value->members()) {
+    sampling::TokenId token = 0;
+    const auto end = key.data() + key.size();
+    const auto [stop, error] = std::from_chars(key.data(), end, token);
+    if (error != std::errc{} || stop != end) {
+      return refuse("has the key '" + key +
+                    "', which is not a token id: ask /tokenize for the ids "
+                    "of a text");
+    }
+    const double number = amount.is_number() ? amount.as_double() : 0.0;
+    if (!amount.is_number() || !(number >= -100.0 && number <= 100.0)) {
+      return refuse("must hold numbers from -100 to 100");
+    }
+    if (number != 0.0) {
+      read->entries.emplace_back(token, static_cast<float>(number));
+    }
+  }
+  std::ranges::sort(read->entries);
+  const auto same = std::ranges::adjacent_find(
+      read->entries, {}, &std::pair<sampling::TokenId, float>::first);
+  if (same != read->entries.end()) {
+    return refuse("names token " + std::to_string(same->first) + " twice");
+  }
+  if (!read->entries.empty()) {
+    *bias = std::move(read);
+  }
+  return std::nullopt;
+}
+
 }  // namespace detail
 
 /// Reads all shared sampling controls, using defaults for omitted fields.
@@ -153,9 +204,6 @@ inline std::optional<SamplingRequestError> ParseSamplingConfig(
   // These controls alter proposal/target probabilities. Reject unsupported
   // spellings instead of accepting a request with a different distribution.
   for (const auto& [field, value] : body.members()) {
-    if (field == "logit_bias" &&
-        (value.is_null() || (value.is_object() && value.empty())))
-      continue;
     const detail::OffSampler off_sampler =
         detail::CheckOffSampler(field, value);
     if (off_sampler == detail::OffSampler::kOff) {
@@ -176,8 +224,7 @@ inline std::optional<SamplingRequestError> ParseSamplingConfig(
         field == "tfs_z" || field == "mirostat" || field == "mirostat_eta" ||
         field == "mirostat_tau" || field == "dynatemp_range" ||
         field == "dynatemp_exponent" || field.starts_with("xtc_") ||
-        field.starts_with("dry_") || field == "top_n_sigma" ||
-        field == "logit_bias") {
+        field.starts_with("dry_") || field == "top_n_sigma") {
       return SamplingRequestError{
           .message = "request field '" + field + "' is not supported",
           .code = "unsupported_sampling",
@@ -226,6 +273,9 @@ inline std::optional<SamplingRequestError> ParseSamplingConfig(
   }
   if (auto error = detail::ReadSamplingFloat(body, "presence_penalty",
                                              &output->presence_penalty, true)) {
+    return error;
+  }
+  if (auto error = detail::ReadLogitBias(body, &output->logit_bias)) {
     return error;
   }
 

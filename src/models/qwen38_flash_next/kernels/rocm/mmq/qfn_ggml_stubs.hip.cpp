@@ -18,6 +18,7 @@ namespace qfn_mmq {
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 // ----------------------------------------------------------------------------
@@ -133,8 +134,11 @@ struct qfn_stack_pool : public ggml_hip_pool {
             abort();
         }
         (void)hipDeviceSynchronize();
-        if (base) (void)hipFree(base);
         size_t next = capacity ? capacity : (size_t) 256 << 20;
+        /* No capacity while the arena is missing: the request after one that
+         * found no memory must not take it for present. */
+        capacity = 0;
+        (void)hipFree(std::exchange(base, nullptr));
         while (next < bytes) next *= 2;
         HIP_CHECK(superroc::hip::AllocateDevice(&base, next));
         capacity = next;

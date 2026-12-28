@@ -25,6 +25,7 @@
 #include "src/models/qwen/chat_json.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/tokenizer.hpp"
+#include "src/models/tool_call_index.hpp"
 
 namespace superroc::tokenization {
 
@@ -34,59 +35,30 @@ std::size_t RenderedPromptBoundBytes(std::uint32_t context_tokens) noexcept {
                   std::size_t{context_tokens} * kMaxRenderedBytesPerToken);
 }
 
-ChatTemplateOptions ResolveQwenChatOptions(const ReasoningOptions& reasoning,
-                                           bool add_vision_id) {
-  return ResolveQwenChatOptions(reasoning, add_vision_id,
-                                QwenChatTemplate::Profile::kQwen38Reasoning);
+ChatTemplateOptions ResolveChatOptions(const MakerProfile& maker,
+                                       const ReasoningOptions& reasoning,
+                                       bool add_vision_id) {
+  const AppliedThinking applied = ApplyThinking(maker, reasoning);
+  ChatTemplateOptions options;
+  options.add_vision_id = add_vision_id;
+  options.enable_thinking = !applied.off;
+  options.open_thinking = maker.opened_on_request && applied.word == "on";
+  options.names_level = !maker.Levels().empty();
+  if (!applied.off)
+    options.reasoning_strength = applied.level;
+  options.preserve_thinking =
+      reasoning.preserve_thinking.value_or(options.preserve_thinking);
+  return options;
 }
 
 ChatTemplateOptions ResolveQwenChatOptions(const ReasoningOptions& reasoning,
                                            bool add_vision_id,
                                            QwenChatTemplate::Profile profile) {
-  ChatTemplateOptions options;
-  options.add_vision_id = add_vision_id;
-  options.enable_thinking = reasoning.enabled.value_or(options.enable_thinking);
-  options.preserve_thinking =
-      reasoning.preserve_thinking.value_or(options.preserve_thinking);
-  // Explicit reasoning_strength wins over the Qwen effort map.
-  if (reasoning.reasoning_strength.has_value() &&
-      !reasoning.reasoning_strength->empty()) {
-    options.reasoning_strength = *reasoning.reasoning_strength;
-  }
-  if (profile == QwenChatTemplate::Profile::kQwen4) {
-    // Qwen4 supports xhigh, high (default), low, and off (when thinking is
-    // disabled). Medium has no distinct prompt string and maps to high.
-    switch (reasoning.effort.value_or(ReasoningEffort::kHigh)) {
-      case ReasoningEffort::kMinimal:
-      case ReasoningEffort::kLow:
-        options.reasoning_effort = QwenReasoningEffort::kLow;
-        break;
-      case ReasoningEffort::kMedium:
-      case ReasoningEffort::kHigh:
-        options.reasoning_effort = QwenReasoningEffort::kHigh;
-        break;
-      case ReasoningEffort::kXHigh:
-      case ReasoningEffort::kMax:
-        options.reasoning_effort = QwenReasoningEffort::kXHigh;
-        break;
-    }
-    return options;
-  }
-  switch (reasoning.effort.value_or(ReasoningEffort::kXHigh)) {
-    case ReasoningEffort::kMinimal:
-    case ReasoningEffort::kLow:
-      options.reasoning_effort = QwenReasoningEffort::kLow;
-      break;
-    case ReasoningEffort::kMedium:
-      options.reasoning_effort = QwenReasoningEffort::kMedium;
-      break;
-    case ReasoningEffort::kHigh:
-    case ReasoningEffort::kXHigh:
-    case ReasoningEffort::kMax:
-      options.reasoning_effort = QwenReasoningEffort::kXHigh;
-      break;
-  }
-  return options;
+  return ResolveChatOptions(
+      MakerProfileOf(profile == QwenChatTemplate::Profile::kQwen4
+                         ? MakerModel::kQwen4
+                         : MakerModel::kQwen38),
+      reasoning, add_vision_id);
 }
 
 namespace {
@@ -110,10 +82,19 @@ std::string TemplateSha256(std::string_view value) {
   return crypto::Sha256Hex({begin, value.size()});
 }
 
+bool VenusTemplatesEnabled() {
+  const char* flag = std::getenv("SUPERROC_AGENT_VENUS_TEMPLATE");
+  return flag && std::string_view(flag) == "1";
+}
+
 bool IsQwen38ReasoningTemplate(std::string_view value) {
+  // inclusionAI/Agent-Venus-125BA6B, revision 9a2d2b8b7ced.
+  constexpr std::string_view kVenus125 =
+      "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375";
   const std::string hash = TemplateSha256(value);
   return hash == QwenChatTemplate::OfficialTemplateSha256() ||
-         hash == QwenChatTemplate::UnslothArtifactTemplateSha256();
+         hash == QwenChatTemplate::UnslothArtifactTemplateSha256() ||
+         (hash == kVenus125 && VenusTemplatesEnabled());
 }
 
 /// A supported family whose file carries a template text this build has not
@@ -139,8 +120,17 @@ bool AcceptUnpinnedTemplate(std::string_view family, const std::string& sha,
   return true;
 }
 
+// inclusionAI/Agent-Venus-35BA3B, b462b7c093d3, tokenizer-compat.
+constexpr std::string_view kVenus35 =
+    "f17820a8b73d39297bb9a6e22eb7bb5cdbaa9c9aff9e79866c01a46625dcc95f";
+
+bool IsQwen4TemplateDigest(std::string_view hash) {
+  return hash == QwenChatTemplate::Qwen4TemplateSha256() ||
+         (hash == kVenus35 && VenusTemplatesEnabled());
+}
+
 bool IsQwen4Template(std::string_view value) {
-  return TemplateSha256(value) == QwenChatTemplate::Qwen4TemplateSha256();
+  return IsQwen4TemplateDigest(TemplateSha256(value));
 }
 
 bool IsQwen4Artifact(const core::GgufReader& reader) {
@@ -190,20 +180,16 @@ std::string_view Trim(std::string_view value) {
 
 void AppendReasoningInstruction(std::string& output,
                                 const ChatTemplateOptions& options) {
-  if (!options.enable_thinking) {
+  if (!options.enable_thinking || !options.names_level) {
     return;
   }
-  switch (options.reasoning_effort) {
-    case QwenReasoningEffort::kLow:
-      output.append(kLowReasoningInstruction);
-      return;
-    case QwenReasoningEffort::kMedium:
-      return;
-    case QwenReasoningEffort::kDefault:
-    case QwenReasoningEffort::kHigh:
-    case QwenReasoningEffort::kXHigh:
-      output.append(kXHighReasoningInstruction);
-      return;
+  // The template has a sentence for two of its levels and none for medium.
+  const std::string_view level =
+      MakerProfileOf(MakerModel::kQwen38).Written(options.reasoning_strength);
+  if (level == "low") {
+    output.append(kLowReasoningInstruction);
+  } else if (level == "xhigh") {
+    output.append(kXHighReasoningInstruction);
   }
 }
 
@@ -211,8 +197,8 @@ std::optional<std::string_view> ResolveQwen4Effort(
     const ChatTemplateOptions& options, std::string* error_msg) {
   if (!options.reasoning_strength.empty()) {
     const std::string_view strength = options.reasoning_strength;
-    if (strength != "xhigh" && strength != "high" && strength != "low" &&
-        strength != "off") {
+    if (strength != "off" &&
+        MakerProfileOf(MakerModel::kQwen4).Level(strength) == nullptr) {
       if (error_msg != nullptr) {
         *error_msg = "Unexpected reasoning effort " +
                      options.reasoning_strength +
@@ -242,23 +228,7 @@ std::optional<std::string_view> ResolveQwen4Effort(
   if (!options.enable_thinking) {
     return std::string_view{"off"};
   }
-  switch (options.reasoning_effort) {
-    case QwenReasoningEffort::kDefault:
-    case QwenReasoningEffort::kHigh:
-      return std::string_view{"high"};
-    case QwenReasoningEffort::kXHigh:
-      return std::string_view{"xhigh"};
-    case QwenReasoningEffort::kLow:
-      return std::string_view{"low"};
-    case QwenReasoningEffort::kMedium:
-      if (error_msg != nullptr) {
-        *error_msg =
-            "Unexpected reasoning effort medium. Supported efforts are xhigh, "
-            "high, low and off.";
-      }
-      return std::nullopt;
-  }
-  return std::string_view{"high"};
+  return MakerProfileOf(MakerModel::kQwen4).Written("");
 }
 
 // Message text is text. Content spans are tokenized without special matching,
@@ -817,7 +787,7 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
       return nullptr;
     }
     const std::string sha = TemplateSha256(*template_str);
-    if ((sha != Qwen4TemplateSha256()) &&
+    if (!IsQwen4TemplateDigest(sha) &&
         !AcceptUnpinnedTemplate("Qwen4", sha, error_msg)) {
       return nullptr;
     }
@@ -907,25 +877,6 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateDefault(
       std::string(raw_template), TemplateSha256(raw_template), profile));
 }
 
-std::vector<std::string> QwenChatTemplate::ReasoningEffortLevels(
-    Profile profile) {
-  // Keep in step with ResolveQwenChatOptions.
-  switch (profile) {
-    case Profile::kQwen38Reasoning:
-      return {"low", "medium", "xhigh"};
-    case Profile::kQwen4:
-      return {"low", "high", "xhigh"};
-    case Profile::kLegacyChatMl:
-    case Profile::kMuseGlimmer:
-    case Profile::kLfm2:
-    case Profile::kMiniCpm5:
-    case Profile::kFlint:
-    case Profile::kNorth:
-      break;
-  }
-  return {};
-}
-
 QwenChatTemplate::Profile QwenChatTemplate::ProfileFor(
     const core::GgufReader& reader) {
   // The same choice as RenderAndTokenize, which reads the pre-tokenizer.
@@ -935,20 +886,8 @@ QwenChatTemplate::Profile QwenChatTemplate::ProfileFor(
              : Profile::kQwen38Reasoning;
 }
 
-std::vector<std::string> QwenChatTemplate::ReasoningEffortLevels(
-    const core::GgufReader& reader) {
-  if (ProfileFor(reader) == Profile::kQwen4)
-    return ReasoningEffortLevels(Profile::kQwen4);
-  // Every other Qwen file is rendered with the Qwen3.8 formatter, also those
-  // of models that were never taught its effort instructions. Only a template
-  // that has the setting, pinned or reworded, says that the model was.
-  const auto text =
-      reader.GetMetadataString("tokenizer.chat_template").value_or("");
-  if (text.find("reasoning_effort") != std::string_view::npos ||
-      IsQwen38ReasoningTemplate(text)) {
-    return ReasoningEffortLevels(Profile::kQwen38Reasoning);
-  }
-  return {};
+bool QwenChatTemplate::IsAgentVenusTemplate(std::string_view text) {
+  return TemplateSha256(text) == kVenus35;
 }
 
 std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
@@ -1068,7 +1007,7 @@ std::vector<const ChatMessage*> ReorderQwen4Messages(
   // every explicit tool_call_id resolves.
   std::vector<const ChatMessage*> ordered;
   ordered.reserve(messages.size());
-  std::vector<std::string_view> call_ids;
+  models::ToolCallIndex calls;
   struct PendingTool {
     std::size_t position{0};
     const ChatMessage* msg{nullptr};
@@ -1098,12 +1037,9 @@ std::vector<const ChatMessage*> ReorderQwen4Messages(
     if (msg.role != ChatRole::kTool) {
       flush_pending();
       if (msg.role == ChatRole::kAssistant) {
-        call_ids.clear();
-        for (const auto& call : msg.tool_calls) {
-          if (!call.id.empty()) {
-            call_ids.emplace_back(call.id);
-          }
-        }
+        calls.Clear();
+        for (const auto& call : msg.tool_calls)
+          calls.Add(call.id);
       }
       ordered.push_back(&msg);
       continue;
@@ -1112,14 +1048,8 @@ std::vector<const ChatMessage*> ReorderQwen4Messages(
       unresolved = true;
     }
     std::optional<std::size_t> position;
-    if (!msg.tool_call_id.empty()) {
-      for (std::size_t idx = 0; idx < call_ids.size(); ++idx) {
-        if (call_ids[idx] == msg.tool_call_id) {
-          position = idx;
-          break;
-        }
-      }
-    }
+    if (!msg.tool_call_id.empty())
+      position = calls.First(msg.tool_call_id);
     if (!position.has_value()) {
       unresolved = true;
     }
@@ -1181,8 +1111,12 @@ std::optional<std::string> RenderQwen4(
   bool seen_assistant = false;
   std::optional<std::size_t> final_user_start;
 
+  // A continued message comes back longer than it was sent, so its turn is not
+  // part of the stable conversation.
+  std::size_t last_start = 0;
   for (std::size_t idx = 0; idx < ordered.size(); ++idx) {
     const ChatMessage& msg = *ordered[idx];
+    last_start = output.size();
     if (msg.role == ChatRole::kSystem || msg.role == ChatRole::kDeveloper) {
       output.append(kImStart).append("system\n");
       AppendContent(output, content_spans, msg.content);
@@ -1254,8 +1188,12 @@ std::optional<std::string> RenderQwen4(
   if (stable_prefix_bytes != nullptr) {
     *stable_prefix_bytes = std::min(mutable_reasoning.value_or(output.size()),
                                     final_user_start.value_or(output.size()));
+    if (options.continue_final_message)
+      *stable_prefix_bytes = std::min(*stable_prefix_bytes, last_start);
   }
-  if (options.add_generation_prompt) {
+  if (options.continue_final_message) {
+    LeaveTurnOpen(&output, std::string(kImEnd) + "\n");
+  } else if (options.add_generation_prompt) {
     output.append(
         GenerationPrompt(*effort != "off", QwenChatTemplate::Profile::kQwen4));
   }
@@ -1288,30 +1226,35 @@ std::optional<std::string> QwenChatTemplate::Render(
 }
 
 void OrderToolResults(std::vector<ChatMessage>* messages) {
-  std::vector<std::string_view> calls;
+  models::ToolCallIndex calls;
+  // Position of the call that a result answers, and the place of the result.
+  std::vector<std::pair<std::size_t, std::size_t>> results;
   for (std::size_t at = 0; at < messages->size(); ++at) {
     if ((*messages)[at].role == ChatRole::kAssistant) {
-      calls.clear();
+      calls.Clear();
       for (const auto& call : (*messages)[at].tool_calls)
-        calls.emplace_back(call.id);
+        calls.Add(call.id);
     }
     if ((*messages)[at].role != ChatRole::kTool)
       continue;
+    results.clear();
     std::size_t end = at;
     bool answers = true;
     while (end < messages->size() && (*messages)[end].role == ChatRole::kTool) {
       const std::string& id = (*messages)[end].tool_call_id;
-      answers =
-          answers && !id.empty() && std::ranges::find(calls, id) != calls.end();
+      const auto call = id.empty() ? std::nullopt : calls.First(id);
+      answers = answers && call.has_value();
+      results.emplace_back(call.value_or(0), end);
       ++end;
     }
-    if (answers) {
-      std::stable_sort(messages->begin() + static_cast<std::ptrdiff_t>(at),
-                       messages->begin() + static_cast<std::ptrdiff_t>(end),
-                       [&](const ChatMessage& a, const ChatMessage& b) {
-                         return std::ranges::find(calls, a.tool_call_id) <
-                                std::ranges::find(calls, b.tool_call_id);
-                       });
+    if (answers && !std::ranges::is_sorted(results)) {
+      std::ranges::sort(results);
+      std::vector<ChatMessage> ordered;
+      ordered.reserve(results.size());
+      for (const auto& [call, place] : results)
+        ordered.push_back(std::move((*messages)[place]));
+      std::ranges::move(ordered,
+                        messages->begin() + static_cast<std::ptrdiff_t>(at));
     }
     at = end - 1;
   }
@@ -1426,8 +1369,12 @@ std::optional<std::string> QwenChatTemplate::RenderForProfile(
   const std::string later_system_turn = std::string(kImStart) + "system\n";
   bool seen_assistant = false;
   std::optional<std::size_t> final_user_start;
+  // A continued message comes back longer than it was sent, so its turn is not
+  // part of the stable conversation.
+  std::size_t last_start = 0;
   for (; message_index < messages.size(); ++message_index) {
     const auto& msg = messages[message_index];
+    last_start = output.size();
     // Agent clients send system messages in the middle of a chat, such as
     // reminders. Each one stays where it was sent, so the prompt before it
     // does not change and its cached state is used again. The reference
@@ -1501,11 +1448,17 @@ std::optional<std::string> QwenChatTemplate::RenderForProfile(
     }
   }
 
-  if (stable_prefix_bytes != nullptr)
+  if (stable_prefix_bytes != nullptr) {
     *stable_prefix_bytes = std::min(mutable_reasoning.value_or(output.size()),
                                     final_user_start.value_or(output.size()));
-  if (options.add_generation_prompt)
+    if (options.continue_final_message)
+      *stable_prefix_bytes = std::min(*stable_prefix_bytes, last_start);
+  }
+  if (options.continue_final_message) {
+    LeaveTurnOpen(&output, std::string(kImEnd) + "\n");
+  } else if (options.add_generation_prompt) {
     output.append(GenerationPrompt(options.enable_thinking));
+  }
 
   if (output.size() > options.max_output_bytes) {
     if (error_msg != nullptr) {

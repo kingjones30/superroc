@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "src/models/closed_thought_history.hpp"
+#include "src/models/qwen/chat_json.hpp"
 
 namespace superroc::tokenization {
 namespace {
@@ -29,32 +30,6 @@ void AppendAtemCall(std::string& out, const ChatMessage::ToolCall& call) {
   }
   out.append(kGlimmerCallEnd);
   out.append(kGlimmerCallClose);
-}
-
-void AppendJsonString(std::string* out, std::string_view value) {
-  out->push_back('"');
-  for (const unsigned char c : value) {
-    switch (c) {
-      case '"':
-      case '\\':
-        out->push_back('\\');
-        out->push_back(static_cast<char>(c));
-        break;
-      case '\n':
-        out->append("\\n");
-        break;
-      case '\r':
-        out->append("\\r");
-        break;
-      case '\t':
-        out->append("\\t");
-        break;
-      default:
-        out->push_back(static_cast<char>(c));
-        break;
-    }
-  }
-  out->push_back('"');
 }
 
 // First dotted component, matching the pinned template's fn.name.split('.')[0].
@@ -96,17 +71,19 @@ void AppendToolDefs(std::string* out, std::span<const ChatTool> tools) {
       "// Tool metadata\n");
   for (const std::string& ns : ToolNamespaces(tools)) {
     out->append("{\"name\": ");
-    AppendJsonString(out, ns);
+    AppendJsonString(*out, ns);
     out->append(", \"description\": \"\"}\n");
   }
   out->append("// Function schemas");
   for (const ChatTool& tool : tools) {
     out->append("\n{\"name\": ");
-    AppendJsonString(out, tool.name);
+    AppendJsonString(*out, tool.name);
     out->append(", \"description\": ");
-    AppendJsonString(out, tool.description);
+    AppendJsonString(*out, tool.description);
     out->append(", \"parameters\": ");
-    out->append(tool.parameters_json.empty() ? "{}" : tool.parameters_json);
+    out->append(tool.parameters_json.empty()
+                    ? std::string("{}")
+                    : PythonJsonSpacing(tool.parameters_json));
     out->push_back('}');
   }
   out->append(
@@ -125,19 +102,6 @@ void AppendToolDefs(std::string* out, std::span<const ChatTool> tools) {
       "</atem:parameter>\n"
       "</atem:invoke>\n"
       "</atem:function_calls>");
-}
-
-std::string_view ReasoningStrength(QwenReasoningEffort effort) noexcept {
-  switch (effort) {
-    case QwenReasoningEffort::kLow:
-      return "low";
-    case QwenReasoningEffort::kMedium:
-      return "medium";
-    case QwenReasoningEffort::kXHigh:
-      // The pinned template's default is "high". Qwen's xhigh is that default.
-      return "high";
-  }
-  return "high";
 }
 
 // llama.cpp's strftime_now('%Y-%m-%d') on the default system message.
@@ -166,15 +130,10 @@ void AppendSystemTail(std::string* out, const ChatTemplateOptions& options,
                       std::span<const ChatTool> tools) {
   out->append("\n\n");
   out->append("Reasoning strength: ");
-  // The pinned template uses reasoning_strength, else "high". Thinking off
-  // always has the latter, as in Glimmer 1.5.
-  if (!options.enable_thinking) {
-    out->append(ReasoningStrength(QwenReasoningEffort::kDefault));
-  } else if (!options.reasoning_strength.empty()) {
-    out->append(options.reasoning_strength);
-  } else {
-    out->append(ReasoningStrength(options.reasoning_effort));
-  }
+  // Forced off closes the thought behind this; the line is the default then.
+  out->append(MakerProfileOf(MakerModel::kGlimmer1)
+                  .Written(options.enable_thinking ? options.reasoning_strength
+                                                   : std::string_view()));
   out->push_back('.');
   if (!tools.empty()) {
     out->append("\n\n");
@@ -292,8 +251,11 @@ std::optional<std::string> GlimmerRender(  // audit J1
     AppendSystemTail(&out, options, tools);
   }
 
+  // From the first picture on: the turns before it keep the text they had.
+  bool has_images = false;
   for (std::size_t i = only_instructions ? 1 : 0; i < messages.size(); ++i) {
     const ChatMessage& message = messages[i];
+    has_images = has_images || !message.images.empty();
     if (message.role == ChatRole::kSystem ||
         message.role == ChatRole::kDeveloper) {
       out.append("<|start|>system<|message|>");
@@ -336,7 +298,7 @@ std::optional<std::string> GlimmerRender(  // audit J1
       continue;
     }
     if (message.role == ChatRole::kAssistant) {
-      if (!tools.empty() && message.thought.empty() &&
+      if ((!tools.empty() || has_images) && message.thought.empty() &&
           !options.enable_thinking && superroc::models::KeepsClosedThought()) {
         out.append(kGlimmerClosedThought);
       }
@@ -377,20 +339,23 @@ std::optional<std::string> GlimmerRender(  // audit J1
     }
   }
   if (options.add_generation_prompt) {
-    out.append(
-        GlimmerGenerationPrompt(options.enable_thinking, !tools.empty()));
+    out.append(GlimmerGenerationPrompt(options.enable_thinking, !tools.empty(),
+                                       has_images));
   }
   return out;
 }
 
 std::size_t GlimmerPassingTokens(const QwenTokenizer& tokenizer,
-                                 bool enable_thinking, bool has_tools) {
-  if (enable_thinking || !has_tools)
+                                 bool enable_thinking, bool has_tools,
+                                 bool has_images) {
+  if (enable_thinking || (!has_tools && !has_images))
     return 0;
   TokenizerOptions options;
   options.add_bos = false;
   options.parse_special_tokens = true;
-  return tokenizer.Encode(GlimmerGenerationPrompt(false, true), options)
+  return tokenizer
+             .Encode(GlimmerGenerationPrompt(false, has_tools, has_images),
+                     options)
              .size() -
          tokenizer.Encode("<|start|>", options).size();
 }

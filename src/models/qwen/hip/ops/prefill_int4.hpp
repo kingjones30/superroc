@@ -76,7 +76,8 @@ void LaunchInt4GemmPair(const std::uint8_t* gate, const std::uint8_t* up,
                         const std::uint8_t* x, const float* gate_scale,
                         const float* up_scale, const float* token_scale,
                         const Int4Shifts& shifts, void* y, std::size_t batch,
-                        std::size_t m, std::size_t k_out, hipStream_t stream);
+                        std::size_t m, std::size_t k_out, hipStream_t stream,
+                        std::size_t columns = 0);
 }  // namespace superroc::hip
 #endif
 #endif  // SUPERROC_MODELS_QWEN_HIP_OPS_PREFILL_INT4_HPP_

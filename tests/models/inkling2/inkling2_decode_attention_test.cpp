@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <string>
@@ -1145,6 +1146,9 @@ void BenchOne(std::mt19937& rng, const std::string& name, std::uint32_t pos,
 }  // namespace
 
 int main(int argc, char** argv) {
+  // The kernels of this test; inkling2_full_attention_test has the one-pass
+  // form that serves rows of up to 1,024 cells instead.
+  (void)::setenv("SUPERROC_INK_WINDOW_ONEPASS", "0", 0);
   int device_count = 0;
   const hipError_t status = hipGetDeviceCount(&device_count);
   if (status != hipSuccess || device_count == 0) {

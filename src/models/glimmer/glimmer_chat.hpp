@@ -26,34 +26,46 @@ inline constexpr std::string_view kGlimmerClosedThought =
     "<|start|>assistant to=self<|message|><|eom|>";
 
 /// The Glimmer generation prompt. The template knows no thinking-off prompt.
-/// Without tools the engine opens the message to the user itself. With tools
-/// the recipient is the model's to choose, which it learned to do behind a
-/// thought: an empty one stands in front, else it answers without the tool it
-/// needs. (Of 20 requests that need a tool, the first message went to one in
-/// 20 with Glimmer 1.5 and in 18 with 1.0, where the other two ask for a
-/// sentence first; of 20 that need none, in none.) The prompt must not
+/// Without tools or pictures the engine opens the message to the user itself.
+/// With tools the recipient is the model's to choose, which it learned to do
+/// behind a thought: an empty one stands in front, else it answers without the
+/// tool it needs. (Of 20 requests that need a tool, the first message went to
+/// one in 20 with Glimmer 1.5 and in 18 with 1.0, where the other two ask for
+/// a sentence first; of 20 that need none, in none.) The prompt must not
 /// go on to `to=`: the vocabulary spells a recipient with its equals sign
 /// ("=user", "=get"), and behind a bare "=" the model finds none of them.
+///
+/// With a picture and no tools the same empty thought stands in front of the
+/// message to the user: without it the model thinks aloud into the reply.
 [[nodiscard]] constexpr std::string_view GlimmerGenerationPrompt(
-    bool enable_thinking, bool has_tools = false) noexcept {
+    bool enable_thinking, bool has_tools = false,
+    bool has_images = false) noexcept {
   if (enable_thinking)
     return kGlimmerGenerationPrompt;
-  return has_tools ? "<|start|>assistant to=self<|message|><|eom|>"
-                     "<|start|>assistant"
-                   : "<|start|>assistant to=user<|message|>";
+  if (has_tools)
+    return "<|start|>assistant to=self<|message|><|eom|>"
+           "<|start|>assistant";
+  if (has_images)
+    return "<|start|>assistant to=self<|message|><|eom|>"
+           "<|start|>assistant to=user<|message|>";
+  return "<|start|>assistant to=user<|message|>";
 }
 
 static_assert(
     GlimmerGenerationPrompt(false, true).starts_with(kGlimmerClosedThought));
+static_assert(GlimmerGenerationPrompt(false, false, true)
+                  .starts_with(kGlimmerClosedThought));
 
 /// How many tokens at the end of a prompt the next turn may hold in another
-/// form. With thinking off and tools the history does not repeat the empty
-/// thought, and a client that drops the reply goes on with a message of the
-/// user: only the last `<|start|>` in front of the reply is sure to stay. Zero
-/// for the prompts whose end the history repeats as it is.
+/// form. With thinking off and tools, or thinking off with a picture, the
+/// history does not repeat the empty thought, and a client that drops the
+/// reply goes on with a message of the user: only the last `<|start|>` in
+/// front of the reply is sure to stay. Zero for the prompts whose end the
+/// history repeats as it is.
 [[nodiscard]] std::size_t GlimmerPassingTokens(const QwenTokenizer& tokenizer,
                                                bool enable_thinking,
-                                               bool has_tools);
+                                               bool has_tools,
+                                               bool has_images = false);
 
 /// The one token that closes a Glimmer tool-call header recipient (the
 /// parser's kMuseMessage): a single-vocabulary special token whose text is

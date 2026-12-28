@@ -26,6 +26,7 @@
 #include <optional>
 #include <random>
 #include <semaphore>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -34,6 +35,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -122,6 +124,92 @@ constexpr std::size_t kChunkBytes = std::size_t{4} * 1024U * 1024U;
 constexpr std::size_t kMaxVerifyThreads = 64;
 constexpr std::string_view kFileSuffix = ".kvc";
 constexpr std::string_view kTemporaryPrefix = ".tmp-";
+
+// Version 3 keeps the rows of a growing conversation once. A copy is a
+// `.kvs` file: header, identity and tokens as in version 2, the number of
+// pieces, one entry per piece (SHA-256, pack, offset, length), then the bytes
+// that belong to this copy alone. Its rows lie in packs, `.kvp` files with the
+// blocks one save found nowhere else. Blocks are shared because their bytes
+// are equal, never because their tokens are, so a restored payload is the
+// saved one byte for byte. The suffixes are new because earlier releases
+// delete a `.kvc` whose version they do not know.
+constexpr std::uint32_t kSharedFileVersion = 3;
+constexpr std::string_view kSharedSuffix = ".kvs";
+constexpr std::string_view kPackSuffix = ".kvp";
+/// Small, because every range of rows ends in an open block that each copy
+/// writes for itself, and Inkling has a range per layer, plane and head.
+constexpr std::size_t kRowBlockBytes = std::size_t{256} * 1024U;
+constexpr std::size_t kOwnPieceBytes = std::size_t{1024} * 1024U;
+constexpr std::size_t kPieceEntryBytes = 64;
+
+/// Names a pack; all zero stands for the copy's own file.
+using PackId = std::array<std::uint8_t, 16>;
+using BlockDigest = std::array<std::uint8_t, 32>;
+
+struct Piece {
+  BlockDigest digest{};
+  PackId pack{};
+  std::uint64_t offset{0};
+  std::uint64_t bytes{0};
+
+  [[nodiscard]] bool own() const noexcept { return pack == PackId{}; }
+};
+
+struct PlannedPiece {
+  std::size_t bytes{0};
+  bool rows{false};
+};
+
+/// Cuts a payload into row blocks, counted from the start of each range, and
+/// own pieces for everything between them. Empty when there is not one whole
+/// block of rows, or when the ranges are not in order inside the payload.
+std::vector<PlannedPiece> PlanPieces(
+    std::size_t payload_bytes,
+    std::span<const TextModelRunner::SnapshotRows> ranges) {
+  std::vector<PlannedPiece> plan;
+  bool any_rows = false;
+  std::size_t planned = 0;
+  const auto own_until = [&](std::size_t end) {
+    while (planned < end) {
+      const auto bytes = std::min(kOwnPieceBytes, end - planned);
+      plan.push_back({.bytes = bytes, .rows = false});
+      planned += bytes;
+    }
+  };
+  std::size_t previous_end = 0;
+  for (const auto& range : ranges) {
+    if (range.offset < previous_end || range.offset > payload_bytes ||
+        range.bytes > payload_bytes - range.offset)
+      return {};
+    previous_end = range.offset + range.bytes;
+    if (range.bytes < kRowBlockBytes)
+      continue;
+    own_until(range.offset);
+    for (; previous_end - planned >= kRowBlockBytes; planned += kRowBlockBytes)
+      plan.push_back({.bytes = kRowBlockBytes, .rows = true});
+    any_rows = true;
+  }
+  own_until(payload_bytes);
+  return any_rows ? plan : std::vector<PlannedPiece>{};
+}
+
+std::string PackFilename(const PackId& id) {
+  constexpr std::string_view kDigits = "0123456789abcdef";
+  std::string name;
+  for (const std::uint8_t byte : id) {
+    name.push_back(kDigits[byte >> 4U]);
+    name.push_back(kDigits[byte & 15U]);
+  }
+  return name + std::string(kPackSuffix);
+}
+
+struct DigestHash {
+  std::size_t operator()(const BlockDigest& digest) const noexcept {
+    std::size_t value = 0;
+    std::memcpy(&value, digest.data(), sizeof(value));
+    return value;
+  }
+};
 
 [[nodiscard]] constexpr std::size_t ChunkCount(std::size_t payload_bytes) {
   return payload_bytes / kChunkBytes +
@@ -612,7 +700,8 @@ struct ImageFields {
 };
 
 ParseFailure DecodeHeader(std::span<const std::uint8_t> header,
-                          ImageFields* fields) {
+                          ImageFields* fields,
+                          std::uint32_t wanted_version = kFileVersion) {
   if (fields == nullptr || header.size() < kHeaderBytes ||
       (!std::equal(kMagic.begin(), kMagic.end(),
                    header.begin() + kMagicOffset) &&
@@ -632,7 +721,7 @@ ParseFailure DecodeHeader(std::span<const std::uint8_t> header,
       !GetLittleEndian(header, kPayloadBytesOffset, &payload_bytes_u64)) {
     return ParseFailure::kCorrupt;
   }
-  if (file_version != kFileVersion) {
+  if (file_version != wanted_version) {
     return file_version == kLegacyFileVersion ? ParseFailure::kLegacy
                                               : ParseFailure::kCorrupt;
   }
@@ -658,6 +747,26 @@ ParseFailure DecodeHeader(std::span<const std::uint8_t> header,
   return ParseFailure::kNone;
 }
 
+/// The checksum of a metadata region, computed with its own field as zeros.
+std::string MetadataDigest(std::span<const std::uint8_t> metadata) {
+  const std::array<std::uint8_t, kChecksumBytes> zeros{};
+  crypto::Sha256Hasher hasher;
+  hasher.Update(metadata.first(kChecksumOffset));
+  hasher.Update(zeros);
+  hasher.Update(metadata.subspan(kHeaderBytes));
+  return hasher.FinishHex();
+}
+
+bool ReadTokens(std::span<const std::uint8_t> metadata, std::size_t offset,
+                std::span<TextRunnerToken> tokens) {
+  for (TextRunnerToken& token : tokens) {
+    if (!GetLittleEndian(metadata, offset, &token))
+      return false;
+    offset += sizeof(std::uint32_t);
+  }
+  return true;
+}
+
 /// Verifies the metadata region `[0, payload_offset)` of a version-2 image and
 /// decodes identity and tokens. The region must be exactly the metadata extent;
 /// the caller has already confirmed the whole file is `fields.expected_bytes`
@@ -675,13 +784,7 @@ ParseFailure VerifyMetadataRegion(std::span<const std::uint8_t> image,
   if (!IsLowerHexDigest(stored_checksum)) {
     return ParseFailure::kCorrupt;
   }
-  const std::array<std::uint8_t, kChecksumBytes> zeros{};
-  crypto::Sha256Hasher metadata_hasher;
-  metadata_hasher.Update(image.first(kChecksumOffset));
-  metadata_hasher.Update(zeros);
-  metadata_hasher.Update(
-      image.subspan(kHeaderBytes, image.size() - kHeaderBytes));
-  if (metadata_hasher.FinishHex() != stored_checksum) {
+  if (MetadataDigest(image) != stored_checksum) {
     return ParseFailure::kChecksum;
   }
   parsed->persistence.payload_version = fields.payload_version;
@@ -689,13 +792,8 @@ ParseFailure VerifyMetadataRegion(std::span<const std::uint8_t> image,
   std::memcpy(parsed->persistence.compatibility_identity.data(),
               image.data() + kHeaderBytes, fields.identity_bytes);
   parsed->tokens.resize(fields.token_count);
-  std::size_t token_offset = kHeaderBytes + fields.identity_bytes;
-  for (TextRunnerToken& token : parsed->tokens) {
-    if (!GetLittleEndian(image, token_offset, &token)) {
-      return ParseFailure::kCorrupt;
-    }
-    token_offset += sizeof(std::uint32_t);
-  }
+  if (!ReadTokens(image, kHeaderBytes + fields.identity_bytes, parsed->tokens))
+    return ParseFailure::kCorrupt;
   parsed->payload_offset = fields.payload_offset;
   parsed->table_bytes = TableBytes(fields.payload_bytes);
   parsed->table_offset = fields.payload_offset - parsed->table_bytes;
@@ -797,6 +895,177 @@ ParseFailure ParseAndVerifyImage(std::span<const std::uint8_t> image,
   return chunk_failure;
 }
 
+/// Where the number of pieces stands in a version-3 file.
+constexpr std::size_t PieceCountOffset(const ImageFields& fields) {
+  return kHeaderBytes + fields.identity_bytes +
+         fields.token_count * sizeof(std::uint32_t);
+}
+
+/// The verified metadata of a version-3 file.
+struct SharedImage {
+  TextRunnerPersistenceDescriptor persistence;
+  std::vector<TextRunnerToken> tokens;
+  std::vector<Piece> pieces;
+  std::size_t payload_bytes{0};
+  std::size_t metadata_bytes{0};
+  std::size_t file_bytes{0};
+};
+
+std::vector<std::uint8_t> BuildSharedMetadata(
+    const TextRunnerPersistenceDescriptor& persistence,
+    std::span<const TextRunnerToken> tokens, std::size_t payload_bytes,
+    std::span<const Piece> pieces) {
+  const std::size_t identity_bytes = persistence.compatibility_identity.size();
+  (void)CheckedFileBytes(identity_bytes, tokens.size(), payload_bytes);
+  const std::size_t count_offset =
+      kHeaderBytes + identity_bytes + tokens.size() * sizeof(std::uint32_t);
+  std::vector<std::uint8_t> out(count_offset + sizeof(std::uint64_t) +
+                                pieces.size() * kPieceEntryBytes);
+  std::ranges::copy(kMagic, out.begin() + kMagicOffset);
+  PutLittleEndian<std::uint32_t>(out, kFileVersionOffset, kSharedFileVersion);
+  PutLittleEndian<std::uint32_t>(out, kPayloadVersionOffset,
+                                 persistence.payload_version);
+  PutLittleEndian<std::uint32_t>(out, kIdentityBytesOffset,
+                                 static_cast<std::uint32_t>(identity_bytes));
+  PutLittleEndian<std::uint32_t>(out, kTokenCountOffset,
+                                 static_cast<std::uint32_t>(tokens.size()));
+  PutLittleEndian<std::uint64_t>(out, kPayloadBytesOffset, payload_bytes);
+  std::ranges::copy(persistence.compatibility_identity,
+                    out.begin() + kHeaderBytes);
+  std::size_t offset = kHeaderBytes + identity_bytes;
+  for (const TextRunnerToken token : tokens) {
+    PutLittleEndian<std::uint32_t>(out, offset, token);
+    offset += sizeof(std::uint32_t);
+  }
+  PutLittleEndian<std::uint64_t>(out, offset, pieces.size());
+  offset += sizeof(std::uint64_t);
+  for (const Piece& piece : pieces) {
+    std::ranges::copy(piece.digest, out.begin() + offset);
+    std::ranges::copy(piece.pack, out.begin() + offset + 32);
+    PutLittleEndian<std::uint64_t>(out, offset + 48, piece.offset);
+    PutLittleEndian<std::uint64_t>(out, offset + 56, piece.bytes);
+    offset += kPieceEntryBytes;
+  }
+  const std::string checksum = MetadataDigest(out);
+  std::ranges::copy(checksum, out.begin() + kChecksumOffset);
+  return out;
+}
+
+bool ReadAt(int descriptor, std::span<std::uint8_t> bytes,
+            std::uint64_t offset) noexcept {
+  while (!bytes.empty()) {
+    const ssize_t count = ::pread(descriptor, bytes.data(), bytes.size(),
+                                  static_cast<off_t>(offset));
+    if (count < 0 && errno == EINTR)
+      continue;
+    if (count <= 0)
+      return false;
+    bytes = bytes.subspan(static_cast<std::size_t>(count));
+    offset += static_cast<std::uint64_t>(count);
+  }
+  return true;
+}
+
+/// Reads and verifies the metadata of the version-3 file `descriptor`. Every
+/// length is checked against the size of the file before it is allocated.
+ParseFailure ReadSharedMetadata(int descriptor, std::size_t file_bytes,
+                                SharedImage* image) {
+  std::vector<std::uint8_t> metadata(kHeaderBytes);
+  if (file_bytes < metadata.size() || !ReadAt(descriptor, metadata, 0))
+    return ParseFailure::kCorrupt;
+  ImageFields fields;
+  const ParseFailure failure =
+      DecodeHeader(metadata, &fields, kSharedFileVersion);
+  if (failure != ParseFailure::kNone)
+    return failure;
+  const std::size_t count_offset = PieceCountOffset(fields);
+  if (count_offset > file_bytes ||
+      file_bytes - count_offset < sizeof(std::uint64_t))
+    return ParseFailure::kCorrupt;
+  metadata.resize(count_offset + sizeof(std::uint64_t));
+  std::uint64_t count = 0;
+  if (!ReadAt(descriptor, std::span(metadata).subspan(kHeaderBytes),
+              kHeaderBytes) ||
+      !GetLittleEndian(metadata, count_offset, &count) || count == 0 ||
+      count > (file_bytes - metadata.size()) / kPieceEntryBytes)
+    return ParseFailure::kCorrupt;
+  const std::size_t table_offset = metadata.size();
+  metadata.resize(table_offset + count * kPieceEntryBytes);
+  if (!ReadAt(descriptor, std::span(metadata).subspan(table_offset),
+              table_offset))
+    return ParseFailure::kCorrupt;
+  const std::string_view stored(
+      reinterpret_cast<const char*>(metadata.data() + kChecksumOffset),
+      kChecksumBytes);
+  if (MetadataDigest(metadata) != stored)
+    return ParseFailure::kChecksum;
+  image->persistence.payload_version = fields.payload_version;
+  image->persistence.compatibility_identity.assign(
+      metadata.begin() + kHeaderBytes,
+      metadata.begin() + kHeaderBytes +
+          static_cast<std::ptrdiff_t>(fields.identity_bytes));
+  image->tokens.resize(fields.token_count);
+  if (!ReadTokens(metadata, kHeaderBytes + fields.identity_bytes,
+                  image->tokens))
+    return ParseFailure::kCorrupt;
+  image->payload_bytes = fields.payload_bytes;
+  image->metadata_bytes = metadata.size();
+  image->file_bytes = file_bytes;
+  image->pieces.resize(count);
+  std::uint64_t own_end = metadata.size();
+  std::uint64_t payload = 0;
+  std::size_t offset = table_offset;
+  for (Piece& piece : image->pieces) {
+    std::copy_n(metadata.begin() + static_cast<std::ptrdiff_t>(offset),
+                piece.digest.size(), piece.digest.begin());
+    std::copy_n(metadata.begin() + static_cast<std::ptrdiff_t>(offset + 32),
+                piece.pack.size(), piece.pack.begin());
+    (void)GetLittleEndian(metadata, offset + 48, &piece.offset);
+    (void)GetLittleEndian(metadata, offset + 56, &piece.bytes);
+    offset += kPieceEntryBytes;
+    if (piece.bytes == 0 || piece.bytes > kOwnPieceBytes ||
+        (piece.own() && piece.offset != own_end))
+      return ParseFailure::kCorrupt;
+    payload += piece.bytes;
+    if (piece.own())
+      own_end += piece.bytes;
+  }
+  // The own pieces fill the rest of the file, and all pieces the payload.
+  return own_end == file_bytes && payload == image->payload_bytes
+             ? ParseFailure::kNone
+             : ParseFailure::kCorrupt;
+}
+
+/// Memory for one payload that is put together from pieces. Its pages are
+/// first touched by the threads that read them.
+class AnonymousBuffer {
+public:
+  AnonymousBuffer() = default;
+  AnonymousBuffer(const AnonymousBuffer&) = delete;
+  AnonymousBuffer& operator=(const AnonymousBuffer&) = delete;
+  ~AnonymousBuffer() {
+    if (data_ != nullptr)
+      (void)::munmap(data_, size_);
+  }
+
+  [[nodiscard]] bool Allocate(std::size_t size) {
+    void* data = ::mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (data == MAP_FAILED)
+      return false;
+    data_ = data;
+    size_ = size;
+    return true;
+  }
+  [[nodiscard]] std::span<std::uint8_t> bytes() const noexcept {
+    return {static_cast<std::uint8_t*>(data_), size_};
+  }
+
+private:
+  void* data_{nullptr};
+  std::size_t size_{0};
+};
+
 /// What a startup index read decided about one directory entry.
 enum class IndexDisposition : std::uint8_t {
   /// Header valid, metadata verified: safe to index.
@@ -855,9 +1124,18 @@ struct ContinuationDiskStore::Impl {
     std::string key_hash;
     TextRunnerPersistenceDescriptor persistence;
     std::vector<TextRunnerToken> tokens;
+    /// What a restore reads; for a version-2 file also its size.
     std::size_t file_bytes{0};
     std::size_t payload_bytes{0};
     std::filesystem::file_time_type last_access;
+    /// Version 3: the packs that hold its rows (never empty then), and the
+    /// size of its own file.
+    std::vector<PackId> packs{};
+    std::size_t own_bytes{0};
+
+    [[nodiscard]] std::size_t DiskBytes() const noexcept {
+      return packs.empty() ? file_bytes : own_bytes;
+    }
   };
 
   using EntryIterator = std::list<Entry>::iterator;
@@ -974,6 +1252,16 @@ struct ContinuationDiskStore::Impl {
       }
       return result;
     }
+  };
+
+  /// A pack on the disk and how many entries, or saves on their way, name it.
+  struct Pack {
+    std::size_t bytes{0};
+    std::size_t users{0};
+  };
+  struct BlockPlace {
+    PackId pack{};
+    std::uint64_t offset{0};
   };
 
   using PersistenceKey = std::pair<std::uint32_t, std::vector<std::uint8_t>>;
@@ -1117,8 +1405,8 @@ struct ContinuationDiskStore::Impl {
   void Emit(ContinuationDiskEventAction action,
             ContinuationDiskEventReason reason, std::size_t file_bytes,
             std::size_t payload_bytes, std::size_t token_count,
-            double elapsed_ms = 0.0,
-            std::size_t staging_used_bytes = 0) const noexcept {
+            double elapsed_ms = 0.0, std::size_t staging_used_bytes = 0,
+            std::size_t written_bytes = 0) const noexcept {
     if (!event_sink) {
       return;
     }
@@ -1134,6 +1422,7 @@ struct ContinuationDiskStore::Impl {
           .staging_capacity_bytes = options.staging_capacity_bytes,
           .staging_used_bytes = staging_used_bytes,
           .elapsed_ms = elapsed_ms,
+          .written_bytes = written_bytes,
       });
     } catch (...) {
       return;
@@ -1289,6 +1578,7 @@ struct ContinuationDiskStore::Impl {
   /// One restore's image bytes plus the stage timings that produced them.
   struct StagedImage {
     MappedImage mapping;
+    AnonymousBuffer assembled;
     std::vector<std::uint8_t> buffer;
     std::span<const std::uint8_t> bytes;
     bool legacy{false};
@@ -1383,15 +1673,25 @@ struct ContinuationDiskStore::Impl {
       throw std::runtime_error(
           "failed to enumerate continuation disk directory");
     }
+    // Publishers hold a shared directory lock from before temporary-file
+    // creation through rename. Defer orphan cleanup while any is active;
+    // readers must not wait for another store's potentially long write. Held
+    // for the whole index, so a pack that no file names now has no owner.
+    const ScopedFileLock cleanup_lock(directory_fd, LOCK_EX | LOCK_NB);
     for (const auto& directory_entry : iterator) {
       const std::string filename = directory_entry.path().filename().string();
       if (filename.starts_with(kTemporaryPrefix)) {
-        // Publishers hold a shared directory lock from before temporary-file
-        // creation through rename. Defer orphan cleanup while any is active;
-        // readers must not wait for another store's potentially long write.
-        const ScopedFileLock cleanup_lock(directory_fd, LOCK_EX | LOCK_NB);
         if (cleanup_lock)
           RemoveFileOnly(filename);
+        continue;
+      }
+      if (HasSuffix(filename, kSharedSuffix)) {
+        auto access = directory_entry.last_write_time(error);
+        if (error) {
+          error.clear();
+          access = std::filesystem::file_time_type::min();
+        }
+        IndexSharedFile(filename, access);
         continue;
       }
       if (!HasSuffix(filename, kFileSuffix)) {
@@ -1531,6 +1831,7 @@ struct ContinuationDiskStore::Impl {
       retained_entries.fetch_add(1, std::memory_order_relaxed);
       ++index_stats.indexed;
     }
+    SweepPacks(static_cast<bool>(cleanup_lock));
     if (TimingEnabled()) {
       std::ostringstream line;
       line << "event=disk_index files=" << index_stats.files_seen
@@ -1542,6 +1843,84 @@ struct ContinuationDiskStore::Impl {
            << index_stats.metadata_ms << " retained_bytes=" << retained;
       EmitTiming(line.str());
     }
+  }
+
+  /// Indexes one version-3 file from its metadata. Copies that this server may
+  /// not restore (another build, more than the staging budget) are kept and
+  /// counted like version-2 ones.
+  void IndexSharedFile(const std::string& filename,
+                       std::filesystem::file_time_type access) {
+    const auto read_started = std::chrono::steady_clock::now();
+    ++index_stats.files_seen;
+    struct stat status{};
+    SharedImage image;
+    ParseFailure failure = ParseFailure::kCorrupt;
+    if (SafeRegularFile(filename, &status)) {
+      const ScopedFileDescriptor file(::openat(
+          directory_fd, filename.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+      if (file)
+        failure = ReadSharedMetadata(
+            file.get(), static_cast<std::size_t>(status.st_size), &image);
+    }
+    index_stats.bytes_read += image.metadata_bytes;
+    auto packs =
+        failure == ParseFailure::kNone ? HoldPacks(image.pieces) : std::nullopt;
+    index_stats.metadata_ms += MillisSince(read_started);
+    if (!packs.has_value()) {
+      RemoveFileOnly(filename);
+      ++index_stats.removed;
+      Emit(ContinuationDiskEventAction::kRemoved,
+           failure == ParseFailure::kChecksum
+               ? ContinuationDiskEventReason::kChecksumMismatch
+               : ContinuationDiskEventReason::kCorrupt,
+           static_cast<std::size_t>(status.st_size), image.payload_bytes,
+           image.tokens.size());
+      return;
+    }
+    Entry entry{.filename = filename,
+                .key_hash = {},
+                .persistence = std::move(image.persistence),
+                .tokens = std::move(image.tokens),
+                .file_bytes = 0,
+                .payload_bytes = image.payload_bytes,
+                .last_access = access,
+                .packs = std::move(*packs),
+                .own_bytes = image.file_bytes};
+    entry.file_bytes =
+        CheckedFileBytes(entry.persistence.compatibility_identity.size(),
+                         entry.tokens.size(), entry.payload_bytes);
+    retained += entry.own_bytes;
+    retained_entries.fetch_add(1, std::memory_order_relaxed);
+    const bool this_build =
+        IdentityIsThisBuild(entry.persistence.compatibility_identity);
+    if (!this_build || entry.file_bytes > options.staging_capacity_bytes) {
+      Emit(ContinuationDiskEventAction::kSkipped,
+           this_build ? ContinuationDiskEventReason::kStagingCapacity
+                      : ContinuationDiskEventReason::kOtherBuild,
+           entry.file_bytes, entry.payload_bytes, entry.tokens.size());
+      entry.persistence = {};
+      entry.tokens.clear();
+      entries.push_back(std::move(entry));
+      ++index_stats.skipped;
+      return;
+    }
+    entry.key_hash = HashKey(entry.persistence, entry.tokens);
+    const EntryIterator duplicate =
+        FindExact(entry.key_hash, entry.persistence, entry.tokens);
+    entries.push_back(std::move(entry));
+    const EntryIterator added = std::prev(entries.end());
+    if (duplicate != entries.end() &&
+        duplicate->last_access >= added->last_access) {
+      (void)RemoveEntry(added, ContinuationDiskEventReason::kExactReplacement);
+      ++index_stats.removed;
+      return;
+    }
+    if (duplicate != entries.end())
+      (void)RemoveEntry(duplicate,
+                        ContinuationDiskEventReason::kExactReplacement);
+    index.emplace(added->key_hash, added);
+    prefixes[PrefixKey(added->persistence)].Insert(added->tokens, added);
+    ++index_stats.indexed;
   }
 
   [[nodiscard]] EntryIterator FindExact(
@@ -1592,12 +1971,258 @@ struct ContinuationDiskStore::Impl {
     const std::size_t payload_bytes = entry->payload_bytes;
     const std::size_t token_count = entry->tokens.size();
     EraseIndex(entry);
-    retained -= file_bytes;
+    retained -= entry->DiskBytes();
+    const std::vector<PackId> packs = std::move(entry->packs);
     entries.erase(entry);
+    ReleasePacks(packs);
     retained_entries.fetch_sub(1, std::memory_order_relaxed);
+    RemoveUnusedPacks();
     Emit(ContinuationDiskEventAction::kRemoved, reason, file_bytes,
          payload_bytes, token_count);
     return true;
+  }
+
+  /// One entry less for each of `ids`. A pack that no entry names any more
+  /// stays with `users == 0`; RemoveUnusedPacks deletes it once no server
+  /// names it.
+  void ReleasePacks(std::span<const PackId> ids) noexcept {
+    const std::lock_guard lock(packs_mutex);
+    for (const PackId& id : ids) {
+      const auto pack = packs.find(id);
+      if (pack == packs.end() || pack->second.users == 0)
+        continue;
+      --pack->second.users;
+    }
+  }
+
+  using PackIterator = std::map<PackId, Pack>::iterator;
+
+  /// Called with packs_mutex held.
+  void ForgetPack(PackIterator pack) noexcept {
+    std::erase_if(blocks, [&](const auto& block) {
+      return block.second.pack == pack->first;
+    });
+    retained -= pack->second.bytes;
+    packs.erase(pack);
+  }
+
+  [[nodiscard]] bool HasUnusedPacks() {
+    const std::lock_guard lock(packs_mutex);
+    return std::ranges::any_of(
+        packs, [](const auto& pack) { return pack.second.users == 0; });
+  }
+
+  /// The packs that the file `name` of another server names. Empty when the
+  /// file is damaged: its owner cannot use it either. Nullopt when it may name
+  /// packs that cannot be told: a later format, or a head that cannot be read.
+  [[nodiscard]] std::optional<std::vector<PackId>> PacksOfOther(
+      int directory, const std::string& name) {
+    const ScopedFileDescriptor file(
+        ::openat(directory, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (!file) {
+      if (errno == ENOENT)
+        return std::vector<PackId>{};
+      return std::nullopt;
+    }
+    struct stat status{};
+    if (::fstat(file.get(), &status) != 0)
+      return std::nullopt;
+    const auto bytes = static_cast<std::size_t>(status.st_size);
+    if (!S_ISREG(status.st_mode) || bytes < kHeaderBytes)
+      return std::vector<PackId>{};
+    std::vector<std::uint8_t> header(kHeaderBytes);
+    if (!ReadAt(file.get(), header, 0))
+      return std::nullopt;
+    std::uint32_t version = 0;
+    if (std::equal(kMagic.begin(), kMagic.end(),
+                   header.begin() + kMagicOffset) &&
+        GetLittleEndian(header, kFileVersionOffset, &version) &&
+        version > kSharedFileVersion)
+      return std::nullopt;
+    std::vector<PackId> named;
+    SharedImage image;
+    if (ReadSharedMetadata(file.get(), bytes, &image) != ParseFailure::kNone)
+      return named;
+    for (const Piece& piece : image.pieces) {
+      if (!piece.own() && std::ranges::find(named, piece.pack) == named.end())
+        named.push_back(piece.pack);
+    }
+    return named;
+  }
+
+  /// Deletes packs no entry of any server names. The directory lock comes
+  /// first, packs_mutex second. Returns at once when no pack is unused, and
+  /// leaves them all while another server saves or when a file of another
+  /// server may name packs that cannot be told. Called under operation_gate.
+  void RemoveUnusedPacks() noexcept {
+    try {
+      {
+        const std::lock_guard lock(packs_mutex);
+        if (!index_complete)
+          return;
+        bool any = false;
+        for (const auto& [id, pack] : packs) {
+          if (pack.users == 0) {
+            any = true;
+            break;
+          }
+        }
+        if (!any)
+          return;
+      }
+      ScopedFileDescriptor dir(
+          ::openat(directory_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+      if (!dir)
+        return;
+      const ScopedFileLock dir_lock(dir.get(), LOCK_EX | LOCK_NB);
+      if (!dir_lock)
+        return;
+      std::unordered_set<std::string> own;
+      for (const Entry& entry : entries)
+        own.insert(entry.filename);
+      // A stored file never changes, so each one is read once.
+      std::unordered_set<std::string> seen;
+      std::set<PackId> foreign;
+      std::error_code error;
+      for (std::filesystem::directory_iterator file(options.directory, error),
+           end;
+           !error && file != end; file.increment(error)) {
+        const std::string name = file->path().filename().string();
+        if (!HasSuffix(name, kSharedSuffix) || own.contains(name))
+          continue;
+        auto known = files_of_others.find(name);
+        if (known == files_of_others.end()) {
+          auto named = PacksOfOther(dir.get(), name);
+          if (!named)
+            return;
+          known = files_of_others.emplace(name, std::move(*named)).first;
+        }
+        foreign.insert(known->second.begin(), known->second.end());
+        seen.insert(name);
+      }
+      if (error)
+        return;
+      std::erase_if(files_of_others, [&seen](const auto& file) {
+        return !seen.contains(file.first);
+      });
+      std::vector<PackId> garbage;
+      {
+        const std::lock_guard lock(packs_mutex);
+        if (!index_complete)
+          return;
+        for (auto pack = packs.begin(); pack != packs.end();) {
+          const auto current = pack++;
+          if (current->second.users != 0)
+            continue;
+          if (foreign.contains(current->first)) {
+            ForgetPack(current);
+            continue;
+          }
+          garbage.push_back(current->first);
+        }
+      }
+      if (garbage.empty())
+        return;
+      (void)::fsync(directory_fd);
+      const std::lock_guard lock(packs_mutex);
+      for (const PackId& id : garbage) {
+        const auto pack = packs.find(id);
+        if (pack == packs.end() || pack->second.users != 0)
+          continue;
+        RemoveFileOnly(PackFilename(id));
+        ForgetPack(pack);
+      }
+    } catch (...) {
+      return;
+    }
+  }
+
+  /// Takes the packs that `pieces` name for one entry. Nullopt, and nothing
+  /// taken, when one is missing or shorter than its pieces say.
+  [[nodiscard]] std::optional<std::vector<PackId>> HoldPacks(
+      std::span<const Piece> pieces) {
+    std::vector<PackId> held;
+    bool complete = true;
+    {
+      const std::lock_guard lock(packs_mutex);
+      for (const Piece& piece : pieces) {
+        if (piece.own())
+          continue;
+        auto pack = packs.find(piece.pack);
+        if (pack == packs.end()) {
+          struct stat status{};
+          if (!SafeRegularFile(PackFilename(piece.pack), &status)) {
+            complete = false;
+            break;
+          }
+          const auto bytes = static_cast<std::size_t>(status.st_size);
+          pack = packs.emplace(piece.pack, Pack{.bytes = bytes}).first;
+          retained += bytes;
+        }
+        if (std::ranges::find(held, piece.pack) == held.end()) {
+          ++pack->second.users;
+          held.push_back(piece.pack);
+        }
+        if (piece.offset > pack->second.bytes ||
+            piece.bytes > pack->second.bytes - piece.offset) {
+          complete = false;
+          break;
+        }
+      }
+      if (complete) {
+        for (const Piece& piece : pieces)
+          if (!piece.own())
+            blocks.try_emplace(
+                piece.digest,
+                BlockPlace{.pack = piece.pack, .offset = piece.offset});
+      }
+    }
+    if (complete && !held.empty())
+      return held;
+    ReleasePacks(held);
+    return std::nullopt;
+  }
+
+  /// Ends the index: packs that no entry names are what a crash or a removed
+  /// entry left behind. Without the directory lock another server may be about
+  /// to name them, so then they stay for the next start.
+  void SweepPacks(bool locked) {
+    const std::lock_guard lock(packs_mutex);
+    index_complete = true;
+    if (!locked)
+      return;
+    for (auto pack = packs.begin(); pack != packs.end();) {
+      const auto current = pack++;
+      if (current->second.users == 0)
+        ForgetPack(current);
+    }
+    std::unordered_set<std::string> named;
+    for (const auto& [id, pack] : packs)
+      named.insert(PackFilename(id));
+    std::error_code error;
+    for (std::filesystem::directory_iterator file(options.directory, error),
+         end;
+         !error && file != end; file.increment(error)) {
+      const std::string name = file->path().filename().string();
+      if (HasSuffix(name, kPackSuffix) && !named.contains(name))
+        RemoveFileOnly(name);
+    }
+  }
+
+  /// A damaged pack drops every entry that names it: a long conversation has
+  /// one entry per saved point, and trying them one after the other would
+  /// read the same bad block again each time.
+  bool RemoveDamaged(EntryIterator entry, const std::optional<PackId>& damaged,
+                     ContinuationDiskEventReason reason) noexcept {
+    const bool removed = RemoveEntry(entry, reason);
+    if (!damaged.has_value())
+      return removed;
+    for (auto current = entries.begin(); current != entries.end();) {
+      const auto other = current++;
+      if (std::ranges::find(other->packs, *damaged) != other->packs.end())
+        (void)RemoveEntry(other, reason);
+    }
+    return removed;
   }
 
   [[nodiscard]] EntryIterator LeastRecentlyUsed() {
@@ -1616,7 +2241,7 @@ struct ContinuationDiskStore::Impl {
   void EvictToCapacity() {
     while (retained > options.capacity_bytes) {
       const EntryIterator victim = LeastRecentlyUsed();
-      if (victim == entries.end() ||
+      if (victim == entries.end() || HasUnusedPacks() ||
           !RemoveEntry(victim, ContinuationDiskEventReason::kLru)) {
         break;
       }
@@ -1624,12 +2249,54 @@ struct ContinuationDiskStore::Impl {
   }
 
   bool MakeCapacity(std::size_t file_bytes) {
+    RemoveUnusedPacks();
     if (file_bytes > options.capacity_bytes) {
       return false;
     }
+    const std::size_t kept_now = retained.load(std::memory_order_relaxed);
+    std::size_t own = 0;
+    std::map<PackId, std::size_t> named;
+    for (const Entry& entry : entries) {
+      if (entry.DiskBytes() > std::numeric_limits<std::size_t>::max() - own)
+        return false;
+      own += entry.DiskBytes();
+      for (const PackId& id : entry.packs) {
+        const auto found = named.find(id);
+        if (found == named.end())
+          named.emplace(id, 1);
+        else if (found->second < std::numeric_limits<std::size_t>::max())
+          ++found->second;
+      }
+    }
+    if (own > kept_now)
+      return false;
+    std::size_t freeable = 0;
+    {
+      const std::lock_guard lock(packs_mutex);
+      for (const auto& [id, pack] : packs) {
+        std::size_t count = 0;
+        const auto found = named.find(id);
+        if (found != named.end())
+          count = found->second;
+        if (pack.users != count)
+          continue;
+        if (pack.bytes > std::numeric_limits<std::size_t>::max() - freeable)
+          return false;
+        freeable += pack.bytes;
+      }
+    }
+    if (freeable > kept_now - own)
+      return false;
+    const std::size_t rest = kept_now - own - freeable;
+    if (rest > options.capacity_bytes)
+      return false;
+    if (file_bytes > options.capacity_bytes - rest)
+      return false;
+    // Packs that stay for now (another server is saving) give no room, however
+    // many entries go: the save is refused then, and the entries stay.
     while (retained > options.capacity_bytes - file_bytes) {
       const EntryIterator victim = LeastRecentlyUsed();
-      if (victim == entries.end() ||
+      if (victim == entries.end() || HasUnusedPacks() ||
           !RemoveEntry(victim, ContinuationDiskEventReason::kLru)) {
         return false;
       }
@@ -1648,10 +2315,11 @@ struct ContinuationDiskStore::Impl {
     return output.str();
   }
 
-  [[nodiscard]] std::string NewFinalFilename(const std::string& digest) {
+  [[nodiscard]] std::string NewFinalFilename(
+      const std::string& digest, std::string_view suffix = kFileSuffix) {
     for (int attempt = 0; attempt < 64; ++attempt) {
       const std::string filename =
-          digest + "-" + UniqueSuffix() + std::string(kFileSuffix);
+          digest + "-" + UniqueSuffix() + std::string(suffix);
       struct stat status{};
       if (::fstatat(directory_fd, filename.c_str(), &status,
                     AT_SYMLINK_NOFOLLOW) != 0 &&
@@ -1788,6 +2456,324 @@ struct ContinuationDiskStore::Impl {
     return true;
   }
 
+  /// A file under a temporary name, removed again unless it is published.
+  class TemporaryFile {
+  public:
+    explicit TemporaryFile(Impl& store)
+        : store_(store),
+          name_(std::string(kTemporaryPrefix) + store.UniqueSuffix()),
+          file_(::openat(store.directory_fd, name_.c_str(),
+                         O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                         S_IRUSR | S_IWUSR)) {}
+    ~TemporaryFile() {
+      if (!name_.empty())
+        store_.RemoveFileOnly(name_);
+    }
+    TemporaryFile(const TemporaryFile&) = delete;
+    TemporaryFile& operator=(const TemporaryFile&) = delete;
+
+    void Write(std::span<const std::uint8_t> bytes) {
+      if (!file_ || !WriteAll(file_.get(), bytes))
+        throw std::runtime_error("continuation disk write failed");
+    }
+    void WriteFront(std::span<const std::uint8_t> bytes) {
+      if (::lseek(file_.get(), 0, SEEK_SET) < 0)
+        throw std::runtime_error("continuation disk write failed");
+      Write(bytes);
+    }
+    /// Durable first, then visible.
+    void Publish(const std::string& final_name) {
+      if (::fsync(file_.get()) != 0)
+        throw std::runtime_error("continuation disk sync failed");
+      (void)::posix_fadvise(file_.get(), 0, 0, POSIX_FADV_DONTNEED);
+      if (::close(file_.release()) != 0 ||
+          ::renameat(store_.directory_fd, name_.c_str(), store_.directory_fd,
+                     final_name.c_str()) != 0)
+        throw std::runtime_error("continuation disk publication failed");
+      name_.clear();
+    }
+
+  private:
+    Impl& store_;
+    std::string name_;
+    ScopedFileDescriptor file_;
+  };
+
+  /// What one version-3 save left on the disk, not indexed yet.
+  struct SharedSave {
+    std::string filename;
+    std::size_t own_bytes{0};
+    /// Packs of earlier saves it names, taken for the new entry.
+    std::vector<PackId> held;
+    PackId pack{};
+    std::size_t pack_bytes{0};
+    std::vector<std::pair<BlockDigest, std::uint64_t>> pack_blocks;
+  };
+
+  /// Finds a stored block and takes its pack for `save`. A pack that another
+  /// server removed is forgotten, and the block is written again.
+  [[nodiscard]] std::optional<BlockPlace> FindBlock(const BlockDigest& digest,
+                                                    SharedSave& save) {
+    const std::lock_guard lock(packs_mutex);
+    const auto block = blocks.find(digest);
+    if (block == blocks.end())
+      return std::nullopt;
+    const BlockPlace place = block->second;
+    if (std::ranges::find(save.held, place.pack) == save.held.end()) {
+      const auto pack = packs.find(place.pack);
+      struct stat status{};
+      if (!SafeRegularFile(PackFilename(place.pack), &status) ||
+          static_cast<std::size_t>(status.st_size) != pack->second.bytes) {
+        std::erase_if(blocks, [&](const auto& other) {
+          return other.second.pack == place.pack;
+        });
+        return std::nullopt;
+      }
+      ++pack->second.users;
+      save.held.push_back(place.pack);
+    }
+    return place;
+  }
+
+  [[nodiscard]] PackId NewPackId() {
+    PackId id{};
+    for (std::size_t byte = 0; byte < id.size(); byte += 4)
+      PutLittleEndian<std::uint32_t>(id, byte, random_device());
+    if (id == PackId{})
+      id.back() = 1;
+    return id;
+  }
+
+  /// Writes one copy as version 3: the pack with the blocks that no live file
+  /// holds, then the copy's own file, then the directory. Nullopt when that
+  /// failed; nothing is left on the disk or taken then.
+  [[nodiscard]] std::optional<SharedSave> PublishShared(
+      const std::string& digest,
+      const TextRunnerPersistenceDescriptor& persistence,
+      std::span<const TextRunnerToken> tokens, const TextModelRunner& runner,
+      const TextRunnerSnapshot& snapshot, std::size_t payload_bytes,
+      std::span<const PlannedPiece> plan) {
+    const ScopedFileLock publication_lock(directory_fd, LOCK_SH);
+    if (!publication_lock)
+      return std::nullopt;
+    SharedSave save;
+    std::string published_pack;
+    try {
+      std::vector<Piece> pieces;
+      pieces.reserve(plan.size());
+      TemporaryFile file(*this);
+      std::optional<TemporaryFile> pack;
+      // Same length as the final metadata, so the own bytes find their place.
+      const std::size_t metadata_bytes =
+          BuildSharedMetadata(persistence, tokens, payload_bytes,
+                              std::vector<Piece>(plan.size()))
+              .size();
+      file.Write(std::vector<std::uint8_t>(metadata_bytes));
+      std::uint64_t own_end = metadata_bytes;
+      std::unordered_map<BlockDigest, std::uint64_t, DigestHash> fresh;
+      const auto store_piece = [&](std::span<const std::uint8_t> bytes) {
+        crypto::Sha256Hasher hasher;
+        hasher.Update(bytes);
+        Piece piece{.digest = hasher.Finish(), .bytes = bytes.size()};
+        if (!plan[pieces.size()].rows) {
+          piece.offset = own_end;
+          file.Write(bytes);
+          own_end += bytes.size();
+        } else if (const auto place = FindBlock(piece.digest, save)) {
+          piece.pack = place->pack;
+          piece.offset = place->offset;
+        } else {
+          if (!pack.has_value()) {
+            pack.emplace(*this);
+            save.pack = NewPackId();
+          }
+          const auto [block, added] =
+              fresh.try_emplace(piece.digest, save.pack_bytes);
+          if (added) {
+            pack->Write(bytes);
+            save.pack_bytes += bytes.size();
+            save.pack_blocks.emplace_back(piece.digest, block->second);
+          }
+          piece.pack = save.pack;
+          piece.offset = block->second;
+        }
+        pieces.push_back(piece);
+      };
+      std::vector<std::uint8_t> open;
+      open.reserve(kOwnPieceBytes);
+      runner.StreamPersistentSnapshot(snapshot, [&](auto bytes) {
+        while (!bytes.empty()) {
+          if (pieces.size() == plan.size())
+            throw std::runtime_error("snapshot serialization overflow");
+          const std::size_t wanted = plan[pieces.size()].bytes;
+          const std::size_t take = std::min(bytes.size(), wanted - open.size());
+          if (take == wanted) {
+            store_piece(bytes.first(take));
+          } else {
+            open.insert(open.end(), bytes.begin(), bytes.begin() + take);
+            if (open.size() == wanted) {
+              store_piece(open);
+              open.clear();
+            }
+          }
+          bytes = bytes.subspan(take);
+        }
+      });
+      if (pieces.size() != plan.size())
+        throw std::runtime_error("snapshot serialization truncated");
+      if (pack.has_value()) {
+        const std::string name = PackFilename(save.pack);
+        pack->Publish(name);
+        published_pack = name;
+      }
+      file.WriteFront(
+          BuildSharedMetadata(persistence, tokens, payload_bytes, pieces));
+      save.own_bytes = own_end;
+      const std::string filename = NewFinalFilename(digest, kSharedSuffix);
+      file.Publish(filename);
+      save.filename = filename;
+      if (::fsync(directory_fd) != 0)
+        throw std::runtime_error("continuation disk directory sync failed");
+      return save;
+    } catch (const std::exception&) {
+      RemoveFileOnly(save.filename);
+      RemoveFileOnly(published_pack);
+      ReleasePacks(save.held);
+      return std::nullopt;
+    }
+  }
+
+  /// Puts a version-3 payload together: every piece is read and checked by one
+  /// of the verification threads. False when a file could not be read; what the
+  /// bytes said is in `failure`. `damaged` names the pack at fault.
+  [[nodiscard]] bool StageShared(const Entry& entry, const ReadLimit& limit,
+                                 StagedImage* staged, ParsedImage* parsed,
+                                 VerifyStats* stats, ParseFailure* failure,
+                                 std::optional<PackId>* damaged) const {
+    const auto open = [this](const std::string& name) {
+      return ScopedFileDescriptor(::openat(directory_fd, name.c_str(),
+                                           O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    };
+    struct stat status{};
+    if (!SafeRegularFile(entry.filename, &status))
+      return false;
+    const ScopedFileDescriptor file = open(entry.filename);
+    if (!file)
+      return false;
+    const auto metadata_started = std::chrono::steady_clock::now();
+    SharedImage image;
+    *failure = ReadSharedMetadata(
+        file.get(), static_cast<std::size_t>(status.st_size), &image);
+    stats->metadata_ms = MillisSince(metadata_started);
+    if (*failure != ParseFailure::kNone)
+      return true;
+    if (image.payload_bytes > options.staging_capacity_bytes) {
+      *failure = ParseFailure::kCorrupt;
+      return true;
+    }
+    if (!staged->assembled.Allocate(image.payload_bytes))
+      return false;
+    const std::span<std::uint8_t> payload = staged->assembled.bytes();
+    std::vector<std::size_t> starts(image.pieces.size());
+    std::size_t start = 0;
+    for (std::size_t index = 0; index < starts.size(); ++index) {
+      starts[index] = start;
+      start += image.pieces[index].bytes;
+    }
+    const auto chunks_started = std::chrono::steady_clock::now();
+    std::atomic<std::size_t> next{0};
+    std::atomic<bool> stop{false};
+    std::mutex verdict_mutex;
+    bool readable = true;
+    const auto give_up = [&](const Piece* piece, bool read_failed,
+                             ParseFailure why) {
+      const std::lock_guard lock(verdict_mutex);
+      if (stop.exchange(true))
+        return;
+      readable = !read_failed;
+      *failure = why;
+      if (piece != nullptr && !piece->own())
+        *damaged = piece->pack;
+    };
+    const auto worker = [&] {
+      PackId opened{};
+      ScopedFileDescriptor pack;
+      std::size_t index = 0;
+      while (!stop.load(std::memory_order_relaxed) &&
+             (index = next.fetch_add(1, std::memory_order_relaxed)) <
+                 image.pieces.size()) {
+        const Piece& piece = image.pieces[index];
+        if (limit.Late(index + 1, image.pieces.size()))
+          return give_up(nullptr, false, ParseFailure::kLate);
+        bool done = false;
+        bool read_failed = true;
+        ParseFailure why = ParseFailure::kCorrupt;
+        for (int attempt = 0; attempt < 2 && !done; ++attempt) {
+          int descriptor = -1;
+          ScopedFileDescriptor fresh;
+          if (piece.own()) {
+            if (attempt == 0) {
+              descriptor = file.get();
+            } else {
+              fresh = open(entry.filename);
+              descriptor = fresh.get();
+              if (descriptor < 0)
+                break;
+            }
+          } else if (attempt == 0) {
+            if (piece.pack != opened) {
+              pack = open(PackFilename(piece.pack));
+              opened = piece.pack;
+            }
+            descriptor = pack.get();
+            if (descriptor < 0)
+              continue;
+          } else {
+            fresh = open(PackFilename(piece.pack));
+            descriptor = fresh.get();
+            if (descriptor < 0)
+              break;
+            pack = std::move(fresh);
+            opened = piece.pack;
+            descriptor = pack.get();
+          }
+          std::span<std::uint8_t> attempt_bytes =
+              payload.subspan(starts[index], piece.bytes);
+          if (!ReadAt(descriptor, attempt_bytes, piece.offset)) {
+            read_failed = true;
+            why = ParseFailure::kCorrupt;
+            continue;
+          }
+          crypto::Sha256Hasher hasher;
+          hasher.Update(attempt_bytes);
+          if (hasher.Finish() != piece.digest) {
+            read_failed = false;
+            why = ParseFailure::kChecksum;
+            continue;
+          }
+          done = true;
+        }
+        if (!done)
+          return give_up(&piece, read_failed, why);
+      }
+    };
+    std::vector<std::thread> pool;
+    const std::size_t workers = std::min(VerifyThreads(), image.pieces.size());
+    for (std::size_t index = 1; index < workers; ++index)
+      pool.emplace_back(worker);
+    worker();
+    for (std::thread& thread : pool)
+      thread.join();
+    stats->chunks_ms = MillisSince(chunks_started);
+    stats->chunk_count = image.pieces.size();
+    stats->threads = workers;
+    parsed->persistence = std::move(image.persistence);
+    parsed->tokens = std::move(image.tokens);
+    parsed->payload_bytes = image.payload_bytes;
+    staged->bytes = payload;
+    return readable;
+  }
+
   [[nodiscard]] SaveResult Save(
       const TextModelRunner& runner,
       std::span<const TextRunnerToken> checkpoint_tokens,
@@ -1862,6 +2848,7 @@ struct ContinuationDiskStore::Impl {
     std::size_t payload_bytes = 0;
     const auto started = std::chrono::steady_clock::now();
     std::vector<std::uint8_t> header;
+    std::vector<PlannedPiece> plan;
     std::size_t file_bytes = 0;
     try {
       payload_bytes = runner.PersistentSnapshotPayloadBytes(snapshot);
@@ -1883,8 +2870,12 @@ struct ContinuationDiskStore::Impl {
              payload_bytes, checkpoint_tokens.size());
         return {};
       }
-      header = BuildHeader(*descriptor.persistence, checkpoint_tokens,
-                           payload_bytes);
+      if (options.share_rows)
+        plan =
+            PlanPieces(payload_bytes, runner.PersistentSnapshotRows(snapshot));
+      if (plan.empty())
+        header = BuildHeader(*descriptor.persistence, checkpoint_tokens,
+                             payload_bytes);
     } catch (...) {
       Emit(ContinuationDiskEventAction::kSkipped,
            ContinuationDiskEventReason::kSerializationFailure, file_bytes,
@@ -1899,10 +2890,17 @@ struct ContinuationDiskStore::Impl {
       prefixes[written_key].Insert(checkpoint_tokens, entries.end(),
                                    /*overwrite=*/false);
     }
-    const std::string filename = NewFinalFilename(digest);
+    std::string filename;
+    if (plan.empty())
+      filename = NewFinalFilename(digest);
     metadata_lock.Unlock();
-    const bool published =
-        PublishImage(filename, header, runner, snapshot, payload_bytes);
+    std::optional<SharedSave> shared;
+    if (!plan.empty())
+      shared = PublishShared(digest, *descriptor.persistence, checkpoint_tokens,
+                             runner, snapshot, payload_bytes, plan);
+    const bool published = plan.empty() ? PublishImage(filename, header, runner,
+                                                       snapshot, payload_bytes)
+                                        : shared.has_value();
     metadata_lock.Lock();
     if (!published) {
       Emit(ContinuationDiskEventAction::kSkipped,
@@ -1910,9 +2908,20 @@ struct ContinuationDiskStore::Impl {
            checkpoint_tokens.size());
       return {};
     }
-    // No visible entry is evicted until its replacement is fully durable.
-    if (!MakeCapacity(file_bytes)) {
+    std::size_t written_bytes = file_bytes;
+    std::vector<PackId> packs;
+    if (shared.has_value()) {
+      filename = shared->filename;
+      written_bytes = shared->own_bytes + shared->pack_bytes;
+      packs = std::move(shared->held);
+    }
+    // No visible entry is evicted until its replacement is fully durable. The
+    // packs it names are taken already, so evicting their entries keeps them.
+    if (!MakeCapacity(written_bytes)) {
       RemoveFileOnly(filename);
+      if (shared.has_value() && shared->pack_bytes != 0)
+        RemoveFileOnly(PackFilename(shared->pack));
+      ReleasePacks(packs);
       Emit(ContinuationDiskEventAction::kSkipped,
            ContinuationDiskEventReason::kByteCapacity, file_bytes,
            payload_bytes, checkpoint_tokens.size());
@@ -1920,6 +2929,15 @@ struct ContinuationDiskStore::Impl {
     }
 
     pending_mark_guard.dismiss();
+    if (shared.has_value() && shared->pack_bytes != 0) {
+      const std::lock_guard lock(packs_mutex);
+      packs.push_back(shared->pack);
+      this->packs.emplace(shared->pack,
+                          Pack{.bytes = shared->pack_bytes, .users = 1});
+      for (const auto& [block, offset] : shared->pack_blocks)
+        blocks.try_emplace(block,
+                           BlockPlace{.pack = shared->pack, .offset = offset});
+    }
     entries.push_back({
         .filename = filename,
         .key_hash = digest,
@@ -1929,18 +2947,17 @@ struct ContinuationDiskStore::Impl {
         .file_bytes = file_bytes,
         .payload_bytes = payload_bytes,
         .last_access = std::filesystem::file_time_type::clock::now(),
+        .packs = std::move(packs),
+        .own_bytes = shared.has_value() ? shared->own_bytes : 0,
     });
     const EntryIterator added = std::prev(entries.end());
     index.emplace(digest, added);
     prefixes[PrefixKey(added->persistence)].Insert(added->tokens, added);
-    retained += file_bytes;
+    retained += written_bytes;
     retained_entries.fetch_add(1, std::memory_order_relaxed);
     Emit(ContinuationDiskEventAction::kStored,
          ContinuationDiskEventReason::kSaved, file_bytes, payload_bytes,
-         checkpoint_tokens.size(),
-         std::chrono::duration<double, std::milli>(
-             std::chrono::steady_clock::now() - started)
-             .count());
+         checkpoint_tokens.size(), MillisSince(started), 0, written_bytes);
     return {
         .stored = true,
         .file_bytes = file_bytes,
@@ -2035,11 +3052,20 @@ struct ContinuationDiskStore::Impl {
       StagedImage image;
       ContinuationDiskEventReason failure_reason =
           ContinuationDiskEventReason::kCorrupt;
-      if (!StageImage(candidate->filename, &image, &failure_reason)) {
+      ParsedImage parsed;
+      VerifyStats verify;
+      ParseFailure parse_failure = ParseFailure::kNone;
+      std::optional<PackId> damaged;
+      const bool shared = !candidate->packs.empty();
+      if (shared)
+        failure_reason = ContinuationDiskEventReason::kIoFailure;
+      if (shared ? !StageShared(*candidate, limit, &image, &parsed, &verify,
+                                &parse_failure, &damaged)
+                 : !StageImage(candidate->filename, &image, &failure_reason)) {
         const std::size_t file_bytes = candidate->file_bytes;
         const std::size_t payload_bytes = candidate->payload_bytes;
         const std::size_t token_count = candidate->tokens.size();
-        const bool removed = RemoveEntry(candidate, failure_reason);
+        const bool removed = RemoveDamaged(candidate, damaged, failure_reason);
         Emit(ContinuationDiskEventAction::kMiss, failure_reason, file_bytes,
              payload_bytes, token_count);
         if (!removed)
@@ -2047,10 +3073,9 @@ struct ContinuationDiskStore::Impl {
         continue;
       }
 
-      ParsedImage parsed;
-      VerifyStats verify;
-      const ParseFailure parse_failure =
-          ParseAndVerifyImage(image.bytes, &parsed, &verify, limit);
+      if (!shared)
+        parse_failure =
+            ParseAndVerifyImage(image.bytes, &parsed, &verify, limit);
       if (parse_failure == ParseFailure::kLate) {
         Emit(ContinuationDiskEventAction::kMiss,
              ContinuationDiskEventReason::kSlower, candidate->file_bytes,
@@ -2077,7 +3102,7 @@ struct ContinuationDiskStore::Impl {
         const std::size_t file_bytes = candidate->file_bytes;
         const std::size_t payload_bytes = candidate->payload_bytes;
         const std::size_t token_count = candidate->tokens.size();
-        const bool removed = RemoveEntry(candidate, reason);
+        const bool removed = RemoveDamaged(candidate, damaged, reason);
         Emit(ContinuationDiskEventAction::kMiss, reason, file_bytes,
              payload_bytes, token_count);
         if (!removed)
@@ -2110,8 +3135,8 @@ struct ContinuationDiskStore::Impl {
         std::ostringstream line;
         line << "event=disk_restore file_bytes=" << image.bytes.size()
              << " payload_bytes=" << parsed.payload_bytes
-             << " token_count=" << candidate->tokens.size()
-             << " staged=" << (image.legacy ? "heap" : "mmap")
+             << " token_count=" << candidate->tokens.size() << " staged="
+             << (shared ? "pieces" : (image.legacy ? "heap" : "mmap"))
              << " stage_open_ms=" << std::fixed << std::setprecision(3)
              << image.open_ms << " stage_alloc_ms=" << image.alloc_ms
              << " stage_read_ms=" << image.read_ms
@@ -2233,6 +3258,14 @@ struct ContinuationDiskStore::Impl {
   std::list<Entry> entries;
   std::unordered_multimap<std::string, EntryIterator> index;
   std::map<PersistenceKey, PrefixNode> prefixes;
+  /// Guards the three below. The writer looks blocks up while a restore holds
+  /// operation_gate; taken after that gate, never before it.
+  std::mutex packs_mutex;
+  std::map<PackId, Pack> packs;
+  std::unordered_map<BlockDigest, BlockPlace, DigestHash> blocks;
+  bool index_complete{false};
+  /// The packs that files of other servers name, by file name.
+  std::unordered_map<std::string, std::vector<PackId>> files_of_others;
   std::atomic<std::size_t> retained{0};
   std::atomic<std::size_t> retained_entries{0};
   IndexStats index_stats;

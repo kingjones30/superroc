@@ -271,6 +271,35 @@ private:
   double tokens_{kStartMs * kStartTokensPerMs};
 };
 
+/// The prices of one session's rounds. Greedy and sampled replies learn apart,
+/// because a sampled slot's certainty says something else. A request with a
+/// seed draws the same reply every time, whatever stood in the session before:
+/// it starts from the published rates and leaves nothing behind.
+class DFlashReplyPrices {
+public:
+  void SetRepeatable(bool repeatable) noexcept {
+    repeatable_ = repeatable;
+    seeded_ = {};
+  }
+  void StartReply() noexcept {
+    greedy_.StartReply();
+    sampled_.StartReply();
+    seeded_ = {};
+  }
+  [[nodiscard]] DFlashPricedWidth& For(bool sampled) noexcept {
+    if (!sampled) {
+      return greedy_;
+    }
+    return repeatable_ ? seeded_ : sampled_;
+  }
+
+private:
+  DFlashPricedWidth greedy_;
+  DFlashPricedWidth sampled_;
+  DFlashPricedWidth seeded_;
+  bool repeatable_{false};
+};
+
 }  // namespace superroc::hip
 
 #endif  // SUPERROC_MODELS_QWEN_HIP_DFLASH_VALUE_WIDTH_HPP_

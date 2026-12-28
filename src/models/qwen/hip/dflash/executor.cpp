@@ -24,6 +24,7 @@
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/dflash/draft_vocab_gate.hpp"
 #include "src/models/qwen/hip/dflash/dspark_sampling.hpp"
+#include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
 #include "src/models/qwen/hip/ops.hpp"
@@ -326,6 +327,10 @@ void AllocateBuffer(T*& pointer, std::size_t elements) {
 
 /// Widest proposal block; BF16 context injection also uses sixteen rows.
 constexpr std::size_t kDFlashMaxSharedBatch = 8;
+// The rows of a block of 16 tokens. The small-batch route of quantized weights
+// reads each weight row once or twice for them; the prompt's route beyond it
+// works on tiles of 64 rows, whatever their number.
+constexpr std::size_t kDFlashMaxBlockRows = 16;
 
 /// Prompt-sized injection blocks switch from the 8/16-row weight-sharing loop
 /// to one batched launch per projection.
@@ -927,7 +932,18 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
     // whole block and needs no BF16 activation round trip. It also beat the
     // matrix-core W8A8 route once the shared kernel read activations as float4
     // (11.3 vs 12.2 ms per draft block), so there is one route here.
-    if (batch_size <= kDFlashMaxSharedBatch) {
+    // An output head in the 4-bit format of the target: the target's own check
+    // kernel reads it once for up to 16 rows.
+    if (batch_size > kDFlashMaxSharedBatch &&
+        batch_size <= kDFlashMaxBlockRows &&
+        (weight.type == core::GgmlType::kQ4_0_ROCMFP4 ||
+         weight.type == core::GgmlType::kQ4_0_ROCMFP4_FAST) &&
+        superroc_fp4_gemv_verify_m(
+            RocmFp4Qtype(weight.type), weight.data, input, output,
+            static_cast<int>(input_size), static_cast<int>(output_size),
+            static_cast<int>(batch_size), stream_) == SUPERROC_FP4_OK)
+      return;
+    if (batch_size <= kDFlashMaxBlockRows) {
       LaunchBatchedQuantGEMMFp32(weight.type, weight.data, input, output,
                                  batch_size, output_size, input_size, stream_);
       return;

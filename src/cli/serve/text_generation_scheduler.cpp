@@ -161,6 +161,12 @@ struct ScheduledRequest {
   StopSequenceFilter stop_filter;
   // Null when only the model, a stop sequence or a limit ends the reply.
   ChatRequest::ReplyEnd reply_end;
+  // Empty unless a call written as text is turned into a real one. `held` are
+  // the tokens of the answer that may still open such a call: the model has
+  // written them, the client has not seen them.
+  std::optional<TextCallWatch> text_calls;
+  bool text_calls_watched{false};  ///< stays set when the watch is over
+  std::vector<TextDecodeSelection> held;
   // The reply is over with the last token of its last step, so nothing of
   // what the step ran has to be taken back.
   bool step_ends_reply{false};
@@ -466,6 +472,8 @@ GenerationTrace StartGenerationTrace(const ScheduledRequest& request,
       TraceFloat(request.sampling.frequency_penalty);
   sampling["presence_penalty"] = TraceFloat(request.sampling.presence_penalty);
   sampling["constrained"] = request.sampling.constraint != nullptr;
+  if (request.sampling.logit_bias)
+    sampling["logit_bias"] = request.sampling.logit_bias->entries.size();
   trace.record["sampling"] = std::move(sampling);
   return trace;
 }
@@ -912,6 +920,7 @@ struct TextGenerationScheduler::Impl {
         // A cancelled warm-up keeps nothing either (see the completion path).
         request->runner_request.Invalidate();
       } else if (request->runner_request) {
+        DropUnsent(request);
         const auto retained = request->runner_request.Cancel();
         request->result.component_cache = retained.component_cache;
         request->result.cache_snapshot_bytes = retained.snapshot_bytes;
@@ -1016,18 +1025,31 @@ struct TextGenerationScheduler::Impl {
       return device_lost_failure;
     try {
       std::string reason = "unknown failure";
+      bool no_memory = false;
       try {
         std::rethrow_exception(failure);
       } catch (const TextGenerationError&) {
         return failure;
+      } catch (const sampling::ConstraintLimitError& error) {
+        return std::make_exception_ptr(TextGenerationError(
+            TextGenerationErrorCode::kSchemaTooComplex, error.what()));
+      } catch (const std::bad_alloc& error) {
+        no_memory = true;
+        reason = error.what();
       } catch (const std::exception& error) {
         reason = error.what();
       } catch (...) {
         // A non-standard exception keeps the generic reason.
       }
       if (!device_lost.load(std::memory_order_acquire)) {
-        if (runner_pool->runner().DeviceUsable())
-          return failure;
+        if (runner_pool->runner().DeviceUsable()) {
+          // Drivers and the engine's own checks both end with these words.
+          if (!no_memory && reason.find("out of memory") == std::string::npos)
+            return failure;
+          Logger::Error("scheduler", "event=out_of_memory reason=" + reason);
+          return std::make_exception_ptr(TextGenerationError(
+              TextGenerationErrorCode::kOutOfMemory, kOutOfMemoryMessage));
+        }
         MarkDeviceLost(reason);
       }
       return device_lost_failure;
@@ -1086,9 +1108,11 @@ struct TextGenerationScheduler::Impl {
     // Backstop: every completed request carries the flag, even if the firing
     // step took a path without its own check.
     NoteLoopGuardFired(request);
-    if (request->runner_request)
+    if (request->runner_request) {
       request->result.reasoning_budget_fired =
           request->runner_request.reasoning_budget_fired();
+      request->result.decider = request->runner_request.decider();
+    }
     if (request->stop_filter.enabled()) {
       auto tail = request->stop_filter.Finish();
       request->result.text += tail;
@@ -1113,6 +1137,7 @@ struct TextGenerationScheduler::Impl {
     if (request->warmup) {
       request->runner_request.Invalidate();
     } else {
+      DropUnsent(request);
       cache_commit = EndedEarly(request) && !request->step_ends_reply
                          ? request->runner_request.Cancel()
                          : request->runner_request.Commit();
@@ -1697,7 +1722,8 @@ struct TextGenerationScheduler::Impl {
         const char* e = ::superroc::core::GetEnv("SUPERROC_EARLY_FIRST_TOKEN");
         return e == nullptr || e[0] != '0';
       }();
-      if (multi_token_decode && early_first_token) {
+      // A watched reply may still lose its first tokens (TextCallWatch).
+      if (multi_token_decode && early_first_token && !request->text_calls) {
         request->runner_request.SetPromptLogitsHook(
             [this, &request] { PublishPromptLogits(request); });
       }
@@ -2042,6 +2068,74 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
+  /// How many tokens the next step may bring.
+  static std::size_t RemainingTokens(const ScheduledRequest& request) {
+    return request.token_limit - request.result.tokens.size() -
+           request.held.size() + (request.preview_token.has_value() ? 1 : 0);
+  }
+
+  /// The reply of a watched request ends: tokens that the client never got
+  /// (held back, or the opening of a call behind a stop sequence) must not stay
+  /// in the saved conversation.
+  static void DropUnsent(const std::shared_ptr<ScheduledRequest>& request) {
+    if (!request->text_calls_watched)
+      return;
+    request->held.clear();
+    request->runner_request.TakeBackUnsent(request->result.tokens.size());
+  }
+
+  /// The tokens of `step` that the client gets now. Holds the ones back that
+  /// may open a tool call written as text, and replaces them by the opening of
+  /// a real call once that shows (see TextCallWatch).
+  static void WatchTextCalls(const std::shared_ptr<ScheduledRequest>& request,
+                             TextDecodeStep* step) {
+    if (!request->text_calls)
+      return;
+    auto& held = request->held;
+    std::vector<TextDecodeSelection> publish;
+    const auto release = [&] {
+      std::ranges::move(held, std::back_inserter(publish));
+      held.clear();
+    };
+    for (std::size_t i = 0; i < step->selections.size(); ++i) {
+      auto& selection = step->selections[i];
+      const auto verdict = request->text_calls->Feed(selection.piece);
+      if (verdict == TextCallWatch::Verdict::kCall) {
+        // The tokens behind this one belong to the text, too.
+        const std::size_t taken_back =
+            held.size() + step->selections.size() - i;
+        const std::size_t sent = request->result.tokens.size() + publish.size();
+        auto opening = request->runner_request.OpenCall(
+            taken_back, request->text_calls->name(),
+            request->token_limit - sent);
+        if (!opening.empty()) {
+          Logger::Info("scheduler",
+                       "request=" + std::to_string(request->id) +
+                           " event=text_call_opened name=" +
+                           request->text_calls->name() +
+                           " tokens_taken_back=" + std::to_string(taken_back) +
+                           " tokens_written=" + std::to_string(opening.size()));
+          held.clear();
+          std::ranges::move(opening, std::back_inserter(publish));
+          step->stop = false;
+          break;
+        }
+      }
+      held.push_back(std::move(selection));
+      if (verdict != TextCallWatch::Verdict::kHold)
+        release();
+    }
+    if (step->stop ||
+        request->result.tokens.size() + publish.size() + held.size() >=
+            request->token_limit) {
+      release();
+      request->text_calls.reset();
+    } else if (request->text_calls->done()) {
+      request->text_calls.reset();
+    }
+    step->selections = std::move(publish);
+  }
+
   // One log line for a drafter that offers nothing or is never right.
   void WatchDrafter(const TextDecodeStep& step) {
     if (!watch_drafter)
@@ -2062,10 +2156,8 @@ struct TextGenerationScheduler::Impl {
       if (!PrepareFirstSnapshot(request))
         return;
       const auto decode_start = Clock::now();
-      const std::size_t remaining =
-          request->token_limit - request->result.tokens.size() +
-          (request->preview_token.has_value() ? 1 : 0);
-      const auto step = [&] {
+      const std::size_t remaining = RemainingTokens(*request);
+      auto step = [&] {
         const ::superroc::core::SpecRequestTagScope spec_tag(
             request->trace_request_id);
         return request->runner_request.DecodeStep(remaining);
@@ -2074,6 +2166,7 @@ struct TextGenerationScheduler::Impl {
       WatchDrafter(step);
 
       CheckPreviewResult(request, step);
+      WatchTextCalls(request, &step);
       for (const auto& selection : step.selections) {
         if (!PublishDecodedSelection(request, selection)) {
           return;
@@ -2111,7 +2204,9 @@ struct TextGenerationScheduler::Impl {
   }
 
   bool PrepareFirstSnapshot(const std::shared_ptr<ScheduledRequest>& request) {
-    if (request->result.tokens.empty() && !request->preview_stops) {
+    // A watched reply may still lose its first tokens.
+    if (request->result.tokens.empty() && !request->preview_stops &&
+        !request->text_calls) {
       const auto preview_start = Clock::now();
       const auto preview = request->runner_request.PreviewFirstToken();
       if (preview && !preview->stop) {
@@ -2313,8 +2408,7 @@ struct TextGenerationScheduler::Impl {
       prepared.push_back({
           .request = request,
           .decode_start = Clock::now(),
-          .remaining = request->token_limit - request->result.tokens.size() +
-                       (request->preview_token.has_value() ? 1 : 0),
+          .remaining = RemainingTokens(*request),
       });
     }
     if (prepared.empty()) {
@@ -2379,7 +2473,7 @@ struct TextGenerationScheduler::Impl {
       const auto& item = prepared[index];
       if (CompleteIfStopped(item.request))
         continue;
-      const auto& step = steps[index];
+      auto& step = steps[index];
       if (step.failure) {
         if (!CompleteIfStopped(item.request))
           CompleteFailure(item.request, step.failure, true);
@@ -2414,6 +2508,7 @@ struct TextGenerationScheduler::Impl {
         item.request->shared_admission = false;
       try {
         CheckPreviewResult(item.request, step);
+        WatchTextCalls(item.request, &step);
       } catch (...) {
         CompleteFailure(item.request, std::current_exception());
         continue;
@@ -2604,7 +2699,7 @@ struct TextGenerationScheduler::Impl {
                            runner_pool->capacity() == 8;
     const auto cold_stream = [](const auto& r) {
       return r->publish_token_pieces && !r->own_deadline && !r->warmup &&
-             r->sampling.temperature == 0.F && !r->sampling.constraint &&
+             r->sampling.temperature == 0.F && !r->sampling.shapes_rows() &&
              !r->sampling.uses_random_sampling() &&
              r->runner_request.prompt_tokens() <= 64;
     };
@@ -2635,7 +2730,8 @@ struct TextGenerationScheduler::Impl {
     const auto cold_short = [](const auto& r) {
       return !r->cache_prompt && !r->runner_request.cache_hit() && !r->warmup &&
              !r->own_deadline && r->sampling.temperature == 0.F &&
-             !r->sampling.constraint && !r->sampling.uses_random_sampling() &&
+             !r->sampling.shapes_rows() &&
+             !r->sampling.uses_random_sampling() &&
              (r->publish_token_pieces
                   ? r->runner_request.prompt_tokens() <= 64
                   : r->token_limit <= 32 &&
@@ -3151,7 +3247,7 @@ struct TextGenerationScheduler::Impl {
             std::all_of(batch.begin(), batch.end(), [](const auto& r) {
               return r->publish_token_pieces && !r->own_deadline &&
                      r->sampling.temperature == 0.F &&
-                     !r->sampling.constraint &&
+                     !r->sampling.shapes_rows() &&
                      !r->sampling.uses_random_sampling();
             });
         // For eight resident chats, the opening two previews can also
@@ -3580,6 +3676,11 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   // The reader needs the text as it is returned (see the stop sequences).
   if (impl_->incremental_text_is_exact)
     request->reply_end = std::move(metadata.reply_end);
+  // Only a step of several tokens leaves the state at the published ones.
+  if (impl_->incremental_text_is_exact && impl_->multi_token_decode &&
+      !request->sampling.logprobs)
+    request->text_calls = std::move(metadata.text_calls);
+  request->text_calls_watched = request->text_calls.has_value();
   request->id = impl_->next_request_id.fetch_add(1, std::memory_order_relaxed);
   request->client_id =
       metadata.client_id.empty() ? "anonymous" : std::move(metadata.client_id);

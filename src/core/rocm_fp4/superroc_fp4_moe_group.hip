@@ -870,7 +870,7 @@ int superroc_fp4_route_logits_gemm_legacy_launch(const float * x, const float * 
                                          float * logits, hipStream_t stream);
 
 int superroc_fp4_route_logits_gemm_launch(const float * x, const float * gate, int K, int E, int T,
-                                  float * logits, hipStream_t stream) {
+                                  float * logits, hipStream_t stream, long long position) {
     if (!x || !gate || !logits || K <= 0 || E <= 0 || T <= 0) {
         return SUPERROC_FP4_ERR_ARG;
     }
@@ -883,7 +883,7 @@ int superroc_fp4_route_logits_gemm_launch(const float * x, const float * gate, i
     if (lv2_off) {
         return superroc_fp4_route_logits_gemm_legacy_launch(x, gate, K, E, T, logits, stream);
     }
-    if (superroc::hip::TryLaunchPromptRouter(x, gate, K, E, T, logits, stream)) {
+    if (superroc::hip::TryLaunchPromptRouter(x, gate, K, E, T, logits, stream, position)) {
         return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK : 3;
     }
     // superroc_fp4_k_route_logits_lv2 steps K by 32 and loads float4s, so a short row would

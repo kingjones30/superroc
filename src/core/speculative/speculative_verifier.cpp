@@ -519,7 +519,7 @@ namespace {
 // gap when the request goes back to plain greedy decoding.
 bool SampledThroughout(const sampling::SamplingConfig& config) noexcept {
   return config.uses_random_sampling() || config.penalties_enabled() ||
-         config.constraint != nullptr;
+         config.shapes_rows();
 }
 
 // A greedy step takes the target's argmaxes as they are. A reasoning budget, a
@@ -542,6 +542,8 @@ void SpeculativeVerifier::BeginRequest() noexcept {
 
 void SpeculativeVerifier::SetRequestSampling(
     const sampling::SamplingConfig& sampling) noexcept {
+  if (draft_backend_ != nullptr)
+    draft_backend_->SetRepeatable(sampling.seed >= 0);
   // Requests that never decode greedily need lossless sampled proposals, and
   // a greedy-only drafter (DSpark) supplies none.
   const bool otherwise_sampled = SampledThroughout(sampling);
@@ -946,7 +948,7 @@ bool SpeculativeVerifier::AppendGrammar(PreparedStep& prepared,
                                         const StepRequest& request) const {
   auto& tokens = prepared.proposal.tokens;
   const std::size_t rows = target_executor_->MaxVerificationRows();
-  if (!request.sampler.config().constraint || !use_batched_verification_ ||
+  if (!request.sampler.KnowsAhead() || !use_batched_verification_ ||
       request.max_emitted_tokens < 2 || rows < 2)
     return !tokens.empty();
   const std::size_t room =

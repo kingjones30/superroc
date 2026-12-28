@@ -33,7 +33,7 @@ class CheckDocsTest(unittest.TestCase):
                 "from pathlib import Path\n"
                 "root = Path(__file__).resolve().parent.parent\n"
                 "(root / 'site/index.html').write_text((root / 'README.md').read_text())\n")
-            self.assertEqual(DOCS.check_site(root), [])
+            self.assertEqual(DOCS.check_site(root), ["site/index.html is missing"])
             (root / "site/index.html").write_text("one")
             self.assertEqual(DOCS.check_site(root), [])
             (root / "README.md").write_text("two")
@@ -46,6 +46,14 @@ class CheckDocsTest(unittest.TestCase):
                 self.assertEqual(DOCS.check_site(root), [])
             finally:
                 (root / "site").chmod(0o755)
+
+    def test_half_a_project_page_is_an_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertEqual(DOCS.check_site(root), [])  # A package has no page.
+            (root / "site").mkdir()
+            (root / "site/index.html").write_text("one")
+            self.assertEqual(DOCS.check_site(root), ["site/build.py is missing"])
 
     def test_anchors_number_repeats_and_skip_code(self):
         anchors = DOCS.extract_anchors(

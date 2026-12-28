@@ -78,8 +78,8 @@ by a maintainer:
    `ctest -L gpu`) and the CPU suite (`cmake --preset cpu-test`, then
    `ctest -L cpu`) on the commit to release, plus `tools/ci/check-format.py`,
    `tools/ci/check-docs.py`, `tools/ci/check-dependencies.py`,
-   `tools/ci/check-tests-called.py`, `tools/ci/check-async-streams.py` and
-   `tools/ci/check-nan-blind.py`.
+   `tools/ci/check-tests-called.py`, `tools/ci/check-async-streams.py`,
+   `tools/ci/check-scratch-growth.py` and `tools/ci/check-nan-blind.py`.
 2. Update `version.txt` and move the `[Unreleased]` section of `CHANGELOG.md`
    under the new version and date in the same commit.
 3. Build that commit for every other AMD chip, each with

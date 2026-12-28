@@ -1445,6 +1445,106 @@ void TestConcurrentTargetOnlySteps() {
            "batched tails retain isolated tokens, frontier, RNG and counters");
   }
 
+  // A text to read comes out word for word, several words in a pass, each with
+  // the number the target gave it, and the reply behind it is the target's.
+  {
+    SpeculativeOptions options;
+    options.max_draft_tokens = 2;
+    options.initial_draft_tokens = 2;
+    options.enable_adaptive_draft_length = false;
+    options.use_batched_verification = true;
+    SampledTargetExecutor target({-INFINITY, 0.4F, 0.2F}, true);
+    SpeculativeVerifier verifier(
+        target, std::make_unique<BinarySampledDraftBackend>(0.5F, 0.5F),
+        options);
+    std::vector<TokenId> sequence{0, 0};
+    Expect(verifier.Prime(std::span(sequence).first(1)) == 0, "read prime");
+    superroc::sampling::SamplingConfig config;
+    config.logprobs = true;
+    config.given = std::make_shared<const std::vector<TokenId>>(
+        std::vector<TokenId>{2, 1, 1, 2, 2, 2, 1, 2});
+    superroc::sampling::SamplerState sampler(config, sequence);
+    std::vector<TokenId> emitted;
+    std::size_t passes = 0;
+    while (emitted.size() < config.given->size()) {
+      const auto left =
+          static_cast<std::uint32_t>(config.given->size() - emitted.size());
+      std::vector<SpeculativeVerifier::StepRequest> one{
+          {verifier, sequence, static_cast<std::uint32_t>(sequence.size() - 1),
+           sequence.back(), 99, left, sampler, true, 0}};
+      const auto step = SpeculativeVerifier::VerifyBatch(one).front();
+      ++passes;
+      Expect(
+          !step.emitted_tokens.empty() &&
+              step.emitted_target_logprobs.size() == step.emitted_tokens.size(),
+          "every read word has a number");
+      for (std::size_t i = 0; i < step.emitted_tokens.size(); ++i) {
+        const auto token = step.emitted_tokens[i];
+        const double want =
+            (token == 1 ? 0.4 : 0.2) - std::log(std::exp(0.4) + std::exp(0.2));
+        Expect(std::abs(step.emitted_target_logprobs[i].logprob - want) < 1e-5,
+               "the number is the target's");
+        emitted.push_back(token);
+        sequence.push_back(token);
+        sampler.Accept(token);
+      }
+    }
+    Expect(emitted == *config.given, "the text comes out as it is");
+    Expect(passes < config.given->size(), "known words share a pass");
+  }
+
+  // A logit bias moves the target's choice, never the drafter's: what comes
+  // out follows it, also for the words that were drafted without it.
+  for (const bool batched : {false, true}) {
+    for (const float temperature : {0.0F, 1.0F}) {
+      for (const auto& [bias, want] :
+           {std::pair{std::pair{TokenId{2}, 100.0F}, TokenId{2}},
+            std::pair{std::pair{TokenId{1}, -100.0F}, TokenId{2}},
+            std::pair{std::pair{TokenId{2}, -100.0F}, TokenId{1}}}) {
+        SpeculativeOptions options;
+        options.max_draft_tokens = 2;
+        options.initial_draft_tokens = 2;
+        options.enable_adaptive_draft_length = false;
+        options.use_batched_verification = true;
+        SampledTargetExecutor target({-INFINITY, 0.4F, 0.2F}, true);
+        SpeculativeVerifier verifier(
+            target, std::make_unique<BinarySampledDraftBackend>(0.5F, 0.5F),
+            options);
+        std::vector<TokenId> sequence{0, 0};
+        Expect(verifier.Prime(std::span(sequence).first(1)) == 0, "bias prime");
+        superroc::sampling::SamplingConfig config;
+        config.temperature = temperature;
+        config.seed = 3;
+        config.logit_bias = std::make_shared<superroc::sampling::LogitBias>(
+            superroc::sampling::LogitBias{{bias}});
+        superroc::sampling::SamplerState sampler(config, sequence);
+        std::vector<TokenId> emitted;
+        while (emitted.size() < 12) {
+          const auto position = static_cast<std::uint32_t>(sequence.size() - 1);
+          SpeculativeVerifier::StepResult step;
+          if (batched) {
+            std::vector<SpeculativeVerifier::StepRequest> one{
+                {verifier, sequence, position, sequence.back(), 99, 3,
+                 sampler}};
+            step = SpeculativeVerifier::VerifyBatch(one).front();
+          } else {
+            step = verifier.VerifyStep(sequence, position, sequence.back(), 99,
+                                       3, sampler);
+          }
+          Expect(!step.emitted_tokens.empty(), "a biased step goes on");
+          for (const auto token : step.emitted_tokens) {
+            emitted.push_back(token);
+            sequence.push_back(token);
+            sampler.Accept(token);
+          }
+        }
+        Expect(std::ranges::all_of(emitted,
+                                   [&](auto token) { return token == want; }),
+               "every word of a drafted reply follows the bias");
+      }
+    }
+  }
+
   ScriptedTargetExecutor tail_target({10, 11, 12, 13}, 900);
   ScriptedTargetExecutor draft_target({10, 11, 12, 13}, 900);
   auto tail_backend = std::make_unique<HiddenAwareDraftBackend>();

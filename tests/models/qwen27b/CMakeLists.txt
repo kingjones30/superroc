@@ -21,6 +21,8 @@ add_qwen27b_test(qwen_dflash_loader_test dflash_loader_test.cpp
   "cpu;dflash;dflash2;external-model")
 add_qwen27b_test(qwen_dflash_value_width_test dflash_value_width_test.cpp
   "cpu;dflash;dflash2")
+add_qwen27b_test(qwen_prompt_pass_test prompt_pass_test.cpp
+  "cpu;prefill;correctness")
 if (ENGINE_ENABLE_HIP)
   add_qwen27b_test(qwen_sampling_hip_test sampling_test.hip
     "hip;gpu;sampling;correctness")

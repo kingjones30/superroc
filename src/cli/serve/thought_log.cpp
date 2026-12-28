@@ -159,7 +159,10 @@ json::Value ThoughtControls(const ReasoningOptions& reasoning,
       controls["loop_guard"] = std::to_string(guard->min_period) + ":" +
                                std::to_string(guard->max_period) + ":" +
                                std::to_string(guard->repeats);
-    if (guard->answer.times != 0)
+    if (guard->answer.decider != ReasoningDecider::kOff)
+      controls["decider"] =
+          std::string(ReasoningDeciderName(guard->answer.decider));
+    else if (guard->answer.times != 0)
       controls["answer_watch"] = std::to_string(guard->answer.times) + ":" +
                                  std::to_string(guard->answer.gap);
   }

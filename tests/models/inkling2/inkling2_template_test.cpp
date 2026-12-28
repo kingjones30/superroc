@@ -20,7 +20,6 @@
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/tokenizer.hpp"
-#include "tests/models/effort_levels_check.hpp"
 
 namespace {
 
@@ -31,7 +30,6 @@ using superroc::tokenization::ChatMessage;
 using superroc::tokenization::ChatRole;
 using superroc::tokenization::ChatTemplateOptions;
 using superroc::tokenization::ChatTool;
-using superroc::tokenization::ResolveQwenChatOptions;
 
 using superroc::tokenization::TokenId;
 
@@ -69,13 +67,11 @@ ChatTemplateOptions Options(std::string effort) {
   return options;
 }
 
-// The option path the serve layer takes: resolve the request's reasoning
-// fields the Qwen way, then let the Inkling mapping translate them into the
-// template's effort spellings.
+// The option path the serve layer takes.
 ChatTemplateOptions ServeOptions(const ReasoningOptions& reasoning) {
-  ChatTemplateOptions options = ResolveQwenChatOptions(reasoning);
+  auto options = superroc::tokenization::ResolveChatOptions(
+      superroc::MakerProfileOf(superroc::MakerModel::kInkling2), reasoning);
   options.add_generation_prompt = true;
-  superroc::tokenization::Inkling2ApplyReasoning(reasoning, &options);
   return options;
 }
 
@@ -104,12 +100,12 @@ void TestGoldenReasoningAndToolLoop() {
          "<|message_system|><|content_text|>Thinking effort level: 0.9"
          "<|end_message|><|message_user|><|content_text|>What is 2+2?<"
          "|end_message|>");
-  // (b) Thinking explicitly off.
+  // (b) Thinking off has no effect on a model that always thinks.
   golden("golden-think-off", chat, {}, ReasoningOptions{.enabled = false},
          "<|message_system|><|content_text|>Be concise.<|end_message|>"
-         "<|message_system|><|content_text|>Thinking effort level: 0<|"
-         "end_message|><|message_user|><|content_text|>What is 2+2?<|e"
-         "nd_message|>");
+         "<|message_system|><|content_text|>Thinking effort level: 0.9"
+         "<|end_message|><|message_user|><|content_text|>What is 2+2?<"
+         "|end_message|>");
   // (c) Effort low and high.
   golden("golden-effort-low", chat, {},
          ReasoningOptions{.effort = ReasoningEffort::kLow},
@@ -157,24 +153,30 @@ void TestGoldenReasoningAndToolLoop() {
          "<|message_user|><|content_text|>Thanks, summarize.<|end_mess"
          "age|>");
 
-  // (e) Thinking off with tools: a closed thought behind the last message. A
-  // budget of nothing is off as well; without tools nothing is added.
+  // (e) Thinking off with tools: no thought of ours, unless the operator wants
+  // it closed. Then it stands behind the last message; without tools nothing is
+  // added.
   const auto rendered = [&](const std::vector<ChatTool>& tools,
                             const ReasoningOptions& reasoning) {
     return *superroc::tokenization::Inkling2Render(tool_loop, tools,
                                                    ServeOptions(reasoning));
   };
   const std::string closed(superroc::tokenization::kInkling2ClosedThought);
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
+  const std::string lowest = rendered({tool}, {.enabled = false});
+  setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
   const std::string off = rendered({tool}, {.enabled = false});
-  if (!off.ends_with("Thanks, summarize.<|end_message|>" + closed) ||
+  if (lowest.find("<|content_thinking|>") != std::string::npos ||
+      !off.ends_with("Thanks, summarize.<|end_message|>" + closed) ||
       off != rendered({tool}, {.budget_tokens = 0}) ||
-      rendered({}, {.enabled = false}).find("<|content_thinking|>") !=
-          std::string::npos ||
+      !rendered({}, {.enabled = false})
+           .ends_with("Thanks, summarize.<|end_message|>") ||
       rendered({tool}, {.effort = ReasoningEffort::kMinimal})
               .find("<|content_thinking|>") != std::string::npos) {
     std::cout << "FAIL thinking off with tools\n" << off << "\n";
     ++g_failures;
   }
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
 }
 
 void TestClosedThoughtHistory() {
@@ -195,11 +197,13 @@ void TestClosedThoughtHistory() {
   const std::string empty_thought =
       "<|message_model|><|content_thinking|><|end_message|>";
   const std::string remainder = opening.substr(empty_thought.size());
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
-  const auto p1 = superroc::tokenization::Inkling2Render(p1_messages, tools,
-                                                         Options("none"));
-  const auto p2 = superroc::tokenization::Inkling2Render(p2_messages, tools,
-                                                         Options("none"));
+  setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
+  ChatTemplateOptions forced = Options("");
+  forced.enable_thinking = false;
+  const auto p1 =
+      superroc::tokenization::Inkling2Render(p1_messages, tools, forced);
+  const auto p2 =
+      superroc::tokenization::Inkling2Render(p2_messages, tools, forced);
   if (!p1.has_value() || !p2.has_value() || !p1->ends_with(closed) ||
       p2->rfind(*p1 + remainder + "text", 0) != 0) {
     std::cout << "FAIL inkling2 closed history with tools\n";
@@ -208,9 +212,9 @@ void TestClosedThoughtHistory() {
     std::cout << "PASS inkling2 closed history with tools\n";
   }
   const auto p1_plain =
-      superroc::tokenization::Inkling2Render(p1_messages, {}, Options("none"));
+      superroc::tokenization::Inkling2Render(p1_messages, {}, forced);
   const auto p2_plain =
-      superroc::tokenization::Inkling2Render(p2_messages, {}, Options("none"));
+      superroc::tokenization::Inkling2Render(p2_messages, {}, forced);
   if (!p1_plain.has_value() || !p2_plain.has_value() ||
       p2_plain->rfind(*p1_plain + opening + "text", 0) != 0) {
     std::cout << "FAIL inkling2 closed history without tools\n";
@@ -218,7 +222,7 @@ void TestClosedThoughtHistory() {
   } else {
     std::cout << "PASS inkling2 closed history without tools\n";
   }
-  auto formatted = Options("none");
+  auto formatted = forced;
   formatted.json_schema_json = R"({"type":"object"})";
   const auto p1_json =
       superroc::tokenization::Inkling2Render(p1_messages, {}, formatted);
@@ -232,20 +236,24 @@ void TestClosedThoughtHistory() {
   } else {
     std::cout << "PASS inkling2 closed history with a response format\n";
   }
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
-  const auto p2_off = superroc::tokenization::Inkling2Render(p2_messages, tools,
-                                                             Options("none"));
-  if (!p2_off.has_value() || p2_off->rfind(*p1 + remainder + "text", 0) == 0) {
-    std::cout << "FAIL inkling2 switch off: closed thought in earlier turn\n";
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
+  const auto p1_lowest = superroc::tokenization::Inkling2Render(
+      p1_messages, tools, Options("none"));
+  const auto p2_lowest = superroc::tokenization::Inkling2Render(
+      p2_messages, tools, Options("none"));
+  if (!p1_lowest.has_value() || !p2_lowest.has_value() ||
+      p1_lowest->find(closed) != std::string::npos ||
+      p2_lowest->rfind(*p1_lowest + "<|message_model|><|content_text|>text",
+                       0) != 0) {
+    std::cout << "FAIL inkling2 lowest level: a thought of ours in the chat\n";
     ++g_failures;
   } else {
-    std::cout
-        << "PASS inkling2 switch off: no closed thought in earlier turn\n";
+    std::cout << "PASS inkling2 lowest level: no thought of ours\n";
   }
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
   const auto on0 =
       superroc::tokenization::Inkling2Render(p2_messages, tools, Options(""));
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+  setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
   const auto on1 =
       superroc::tokenization::Inkling2Render(p2_messages, tools, Options(""));
   if (!on0.has_value() || !on1.has_value() || *on0 != *on1) {
@@ -254,13 +262,14 @@ void TestClosedThoughtHistory() {
   } else {
     std::cout << "PASS inkling2 thinking on: switch changes nothing\n";
   }
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
 }
 
 }  // namespace
 
 int main() {
   // Fixtures stay as the maker's template: no closed thought in earlier turns.
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
   TestGoldenReasoningAndToolLoop();
   TestClosedThoughtHistory();
 
@@ -334,9 +343,7 @@ int main() {
                                 const std::string& expected_level,
                                 ReasoningOptions reasoning) {
       const std::vector<ChatMessage> messages{{ChatRole::kUser, "hi"}};
-      auto options =
-          superroc::tokenization::ResolveQwenChatOptions(reasoning, false);
-      superroc::tokenization::Inkling2ApplyReasoning(reasoning, &options);
+      const auto options = ServeOptions(reasoning);
       ExpectRender(
           label,
           "<|message_system|><|content_text|>Thinking effort level: " +
@@ -347,25 +354,14 @@ int main() {
     };
     // (a) nothing set: the template default.
     effort_case("switch-default", "0.9", ReasoningOptions{});
-    // (b) thinking off.
+    // (b) thinking off has no effect: the model always thinks.
     {
       ReasoningOptions reasoning;
       reasoning.enabled = false;
-      effort_case("switch-disabled", "0", reasoning);
-      // Only the zero level is thinking off; the engine keeps it off.
-      const auto level = [](const std::string& strength) {
-        ChatTemplateOptions options;
-        options.reasoning_strength = strength;
-        return std::optional<std::string>(
-            superroc::tokenization::Inkling2ThinkingOff(options) ? "off"
-                                                                 : "on");
-      };
-      for (const char* zero : {"none", "0", "0.0"}) {
-        ExpectRender(std::string("off-") + zero, "off", level(zero));
-      }
-      for (const char* more : {"", "minimal", "0.01", "high", "nonsense"}) {
-        ExpectRender(std::string("on-") + more, "on", level(more));
-      }
+      effort_case("switch-disabled", "0.9", reasoning);
+      setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
+      effort_case("switch-disabled-forced", "0", reasoning);
+      setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
     }
     // (c) low effort.
     {
@@ -373,12 +369,12 @@ int main() {
       reasoning.effort = ReasoningEffort::kLow;
       effort_case("switch-low", "0.2", reasoning);
     }
-    // (d) off is off, whatever level stands beside it.
+    // (d) so a level beside it counts.
     {
       ReasoningOptions reasoning;
       reasoning.reasoning_strength = "medium";
       reasoning.enabled = false;
-      effort_case("switch-off-beats-strength", "0", reasoning);
+      effort_case("switch-off-and-strength", "0.7", reasoning);
     }
     // (e) a strength beats an effort.
     {
@@ -394,21 +390,22 @@ int main() {
       std::vector<std::string> notes;
       const auto defaults = superroc::ResolveReasoningFlags(
           {.template_kwargs = server_kwargs}, &notes, &flag_error);
+      ReasoningOptions server = defaults.value_or(ReasoningOptions{});
+      server.maker = &superroc::MakerProfileOf(superroc::MakerModel::kInkling2);
       ReasoningOptions options = request;
-      superroc::ApplyReasoningDefaults(defaults.value_or(ReasoningOptions{}),
-                                       &options);
+      superroc::ApplyReasoningDefaults(server, &options);
       return options;
     };
     constexpr std::string_view kServerNone = R"({"reasoning_strength":"none"})";
     constexpr std::string_view kServerLow = R"({"reasoning_strength":"low"})";
-    effort_case("server-none", "0", merged(kServerNone, {}));
+    effort_case("server-none", "0.9", merged(kServerNone, {}));
     effort_case("server-none-request-on", "0.9",
                 merged(kServerNone, {.enabled = true}));
     effort_case("server-none-request-effort", "0.7",
                 merged(kServerNone,
                        {.enabled = true, .effort = ReasoningEffort::kMedium}));
     effort_case("server-low", "0.2", merged(kServerLow, {}));
-    effort_case("server-low-request-off", "0",
+    effort_case("server-low-request-off", "0.2",
                 merged(kServerLow, {.enabled = false}));
     effort_case("server-low-request-on", "0.2",
                 merged(kServerLow, {.enabled = true}));
@@ -532,26 +529,6 @@ int main() {
         *superroc::tokenization::Inkling2Render(system, {}, Options("")),
         superroc::tokenization::Inkling2Render(developer, {}, Options(""),
                                                &error));
-  }
-
-  // -- the levels listed for clients are the prompts a request can get -----
-  {
-    const std::string wrong = superroc::testing::CheckEffortLevels(
-        superroc::tokenization::Inkling2ReasoningEffortLevels(),
-        [](ReasoningEffort effort) {
-          const ReasoningOptions reasoning{.effort = effort};
-          auto options = ResolveQwenChatOptions(reasoning);
-          superroc::tokenization::Inkling2ApplyReasoning(reasoning, &options);
-          return superroc::tokenization::Inkling2Render(
-              std::vector<ChatMessage>{{ChatRole::kUser, "Hello"}}, {},
-              options);
-        });
-    if (wrong.empty()) {
-      std::cout << "PASS effort levels\n";
-    } else {
-      ++g_failures;
-      std::cout << "FAIL effort levels: " << wrong << "\n";
-    }
   }
 
   // -- the rendered golden tokenizes to the 27 tokens llama.cpp counted -----

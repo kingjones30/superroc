@@ -12,6 +12,7 @@
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/model_family.hpp"
+#include "src/core/reasoning_fields.hpp"
 #include "src/models/deepseek_v4_flash/tool_calls.hpp"
 
 namespace superroc::models::deepseek_v4_flash {
@@ -45,38 +46,12 @@ constexpr std::string_view kMaxReasoningPrompt =
     "solution from multiple angles and are certain that no assumption "
     "remains unchecked and no error remains undiscovered.\n\n";
 
-enum class NativeEffort : std::uint8_t {
-  kLow,
-  kHigh,
-  kMax,
-};
-
-NativeEffort MapEffort(ReasoningEffort effort) noexcept {
-  switch (effort) {
-    case ReasoningEffort::kMinimal:
-    case ReasoningEffort::kLow:
-      return NativeEffort::kLow;
-    case ReasoningEffort::kMedium:
-    case ReasoningEffort::kHigh:
-    case ReasoningEffort::kXHigh:
-      return NativeEffort::kHigh;
-    case ReasoningEffort::kMax:
-      return NativeEffort::kMax;
-  }
-  return NativeEffort::kLow;
-}
-
+// The template writes nothing for its low level.
 void AppendEffortPrompt(std::string& output, ReasoningEffort effort) {
-  switch (MapEffort(effort)) {
-    case NativeEffort::kLow:
-      return;
-    case NativeEffort::kHigh:
-      output.append(kHighReasoningPrompt);
-      return;
-    case NativeEffort::kMax:
-      output.append(kMaxReasoningPrompt);
-      return;
-  }
+  if (effort == ReasoningEffort::kHigh)
+    output.append(kHighReasoningPrompt);
+  else if (effort == ReasoningEffort::kMax)
+    output.append(kMaxReasoningPrompt);
 }
 
 std::string Sha256(std::string_view value) {
@@ -279,27 +254,14 @@ void AppendToolCalls(std::string& output,
 
 ChatTemplateOptions ResolveDeepSeekChatOptions(
     const ReasoningOptions& reasoning) {
+  const AppliedThinking applied =
+      ApplyThinking(MakerProfileOf(MakerModel::kDeepSeekV4Flash), reasoning);
   return {
-      .enable_thinking = reasoning.enabled.value_or(true),
-      .reasoning_effort = reasoning.effort.value_or(ReasoningEffort::kHigh),
+      .enable_thinking = !applied.off,
+      .reasoning_effort = ReasoningEffortFromName(applied.level)
+                              .value_or(ReasoningEffort::kHigh),
       .preserve_thinking = reasoning.preserve_thinking.value_or(false),
   };
-}
-
-std::string_view DeepSeekReasoningEffortName(ReasoningEffort effort) noexcept {
-  switch (MapEffort(effort)) {
-    case NativeEffort::kLow:
-      return "low";
-    case NativeEffort::kHigh:
-      return "high";
-    case NativeEffort::kMax:
-      return "max";
-  }
-  return "low";
-}
-
-std::vector<std::string> ReasoningEffortLevels() {
-  return {"low", "high", "max"};
 }
 
 std::string RenderChat(std::span<const ChatMessage> messages,

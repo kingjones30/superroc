@@ -50,44 +50,49 @@ std::optional<Prompt> Prepare(const tok::QwenTokenizer& tokenizer,
 
   // Same order the renderers emit markers: message order, then each
   // message's image parts stable-sorted by content offset.
-  std::vector<std::shared_ptr<const PreparedImage>> prepared;
+  std::vector<const tok::ChatMessage::ImagePart*> ordered;
   for (const tok::ChatMessage& message : messages) {
-    std::vector<const tok::ChatMessage::ImagePart*> ordered;
-    ordered.reserve(message.images.size());
+    const auto begin = static_cast<std::ptrdiff_t>(ordered.size());
     for (const auto& image : message.images)
       ordered.push_back(&image);
-    std::stable_sort(ordered.begin(), ordered.end(),
+    std::stable_sort(ordered.begin() + begin, ordered.end(),
                      [](const auto* left, const auto* right) {
                        return left->offset < right->offset;
                      });
+  }
+  std::vector<std::shared_ptr<const PreparedImage>> prepared;
+  try {
+    // A few bytes of a file can hold a large picture: add up the sizes in the
+    // headers before the first picture takes memory.
+    std::size_t image_tokens = 0;
     for (const auto* image : ordered) {
-      if (!image->bytes) {
-        if (error_msg != nullptr)
-          *error_msg = "image part has no encoded bytes";
-        return std::nullopt;
-      }
-      try {
-        const char* timing_env = std::getenv("SUPERROC_GLIMMER_VISION_TIMING");
-        const bool timing = timing_env != nullptr && timing_env[0] == '1' &&
-                            timing_env[1] == '\0';
-        const auto started = timing ? std::chrono::steady_clock::now()
-                                    : std::chrono::steady_clock::time_point{};
-        const core::Image decoded = core::DecodeImage(*image->bytes);
-        PreparedImage image_inputs = PreprocessImage(decoded);
-        if (timing) {
-          image_inputs.preprocess_ms =
-              std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - started)
-                  .count();
-        }
-        prepared.push_back(
-            std::make_shared<const PreparedImage>(std::move(image_inputs)));
-      } catch (const std::exception& e) {
-        if (error_msg != nullptr)
-          *error_msg = e.what();
-        return std::nullopt;
-      }
+      if (!image->bytes)
+        throw std::invalid_argument("image part has no encoded bytes");
+      image_tokens += OutputTokens(core::ReadImageSize(*image->bytes));
+      if (image_tokens > options.max_image_tokens)
+        throw std::invalid_argument(std::string(tok::kTooManyImageTokens));
     }
+    const char* timing_env = std::getenv("SUPERROC_GLIMMER_VISION_TIMING");
+    const bool timing =
+        timing_env != nullptr && std::string_view(timing_env) == "1";
+    for (const auto* image : ordered) {
+      const auto started = timing ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
+      PreparedImage image_inputs =
+          PreprocessImage(core::DecodeImage(*image->bytes));
+      if (timing) {
+        image_inputs.preprocess_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started)
+                .count();
+      }
+      prepared.push_back(
+          std::make_shared<const PreparedImage>(std::move(image_inputs)));
+    }
+  } catch (const std::exception& e) {
+    if (error_msg != nullptr)
+      *error_msg = e.what();
+    return std::nullopt;
   }
   if (prepared.size() != markers.size()) {
     if (error_msg != nullptr)

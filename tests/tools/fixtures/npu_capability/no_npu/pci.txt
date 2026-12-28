@@ -1,0 +1,5 @@
+# synthetic fixture: a machine that has no XDNA NPU at all.
+# format: lspci -nnk
+c5:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Device [1022:1586] (rev 00)
+	Kernel driver in use: amdgpu
+	Kernel modules: amdgpu

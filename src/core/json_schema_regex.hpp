@@ -12,6 +12,20 @@ namespace superroc::sampling {
 // Every admitted prefix has an accepting continuation within the length bounds.
 class JsonSchemaRegex {
 public:
+  /// While one of these lives, all patterns that this thread compiles share
+  /// the work that a single pattern may take. A pattern beyond it is refused
+  /// as an unsupported one is. Inner ones change nothing.
+  class SharedWork {
+  public:
+    SharedWork();
+    ~SharedWork();
+    SharedWork(const SharedWork&) = delete;
+    SharedWork& operator=(const SharedWork&) = delete;
+
+  private:
+    const bool outermost_;
+  };
+
   static std::shared_ptr<const JsonSchemaRegex> Compile(
       std::span<const std::string> patterns, std::uint32_t maximum);
   [[nodiscard]] std::uint32_t Start() const { return 0; }

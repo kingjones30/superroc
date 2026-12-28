@@ -30,6 +30,13 @@ bool OwnBf16Fixed(hipDataType type, int k) {
   return type == HIP_R_16BF && k != 2560 && k % 32 == 0;
 }
 
+// Flash-Next's BF16 projections that DenseBf16Gemm computes in the library's
+// order, but with each token's start by its place in the text.
+bool OwnBf16Placed(hipDataType type, int m, int k) {
+  return type == HIP_R_16BF && k == 2560 &&
+         (m == 512 || m == 256 || m == 128 || m == 64);
+}
+
 // SUPERROC_CANONICAL_CACHE=1: see BlasLt::Gemm.
 bool CanonicalHalf(hipDataType type, int k) {
   return ::superroc::core::CanonicalCacheOn() && k % 32 == 0 &&
@@ -140,8 +147,7 @@ std::unique_ptr<BlasLt::Plan> BlasLt::MakePlan(hipDataType type, int m, int n,
         // to one 4096-token prefill chunk) and library kernel checked bitwise
         // by dense_gemm_bench take it.
         p->own_bf16 =
-            type == HIP_R_16BF && k == 2560 &&
-            (m == 512 || m == 256 || m == 128 || m == 64) && n <= 4096 &&
+            OwnBf16Placed(type, m, k) && n <= 4096 &&
             hipblaslt_ext::getIndexFromAlgo(p->algorithm) == 4438 &&
             hipblaslt_ext::getKernelNameFromAlgo(handle_, p->algorithm)
                     .find("_MT32x32x64_MI16x16x1_") != std::string::npos;
@@ -155,7 +161,7 @@ std::unique_ptr<BlasLt::Plan> BlasLt::MakePlan(hipDataType type, int m, int n,
 
 bool BlasLt::Gemm(const void* weights, const void* input, float* out,
                   hipDataType type, int m, int n, int k, std::string* error,
-                  int input_pitch) {
+                  int input_pitch, std::int64_t position) {
   if (m <= 0 || n <= 0 || k <= 0) {
     AssignError(error, "hipBLASLt dimensions must be positive");
     return false;
@@ -182,6 +188,9 @@ bool BlasLt::Gemm(const void* weights, const void* input, float* out,
                : UnquantizedF16Gemm(weights, static_cast<const __half*>(input),
                                     out, n, m, k, stream_);
   }
+  if (position >= 0 && OwnBf16Placed(type, m, k))
+    return DenseBf16Gemm(weights, input, out, n, m, k, stream_, false, 0, 0,
+                         static_cast<std::uint64_t>(position));
   Plan* p = FindPlan(type, m, n, k, error);
   if (p == nullptr)
     return false;

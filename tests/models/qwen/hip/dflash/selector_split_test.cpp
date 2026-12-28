@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
+#include "tests/testing/or_inf.hpp"
 
 #if !defined(ENGINE_ENABLE_HIP)
 int main() {
@@ -207,24 +208,31 @@ int main() {
         const Out want = run(false, rows, temperature);
         const Out got = run(true, rows, temperature);
         ++cases;
-        const bool same =
-            !want.tokens.empty() && !got.tokens.empty() &&
-            std::memcmp(want.tokens.data(), got.tokens.data(),
-                        want.tokens.size() * sizeof(std::uint32_t)) == 0 &&
-            std::memcmp(want.conf.data(), got.conf.data(),
-                        want.conf.size() * sizeof(float)) == 0 &&
-            std::memcmp(want.cand_ids.data(), got.cand_ids.data(),
-                        want.cand_ids.size() * sizeof(std::uint32_t)) == 0 &&
-            std::memcmp(want.cand_probs.data(), got.cand_probs.data(),
-                        want.cand_probs.size() * sizeof(float)) == 0;
+        // Tokens and ids decide and are equal; a probability may differ in its
+        // last bits, because the merged selector adds its terms in another
+        // order. Without a temperature there is nothing to add.
+        const auto far = [](const auto& x, const auto& y) {
+          double worst = x.size() == y.size() ? 0.0 : HUGE_VAL;
+          for (std::size_t i = 0; i < x.size() && i < y.size(); ++i)
+            worst = std::max(worst, superroc::test::OrInf(std::fabs(
+                                        static_cast<double>(x[i]) - y[i])));
+          return worst;
+        };
+        const double limit = temperature > 0.0F ? 1.0e-6 : 0.0;
+        const bool same = !want.tokens.empty() && want.tokens == got.tokens &&
+                          want.cand_ids == got.cand_ids &&
+                          far(want.conf, got.conf) <= limit &&
+                          far(want.cand_probs, got.cand_probs) <= limit;
         if (!same) {
           ++bad;
           std::fprintf(stderr,
-                       "mismatch seed=%u rows=%u temperature=%.1f "
-                       "want_token=%u got_token=%u\n",
+                       "mismatch seed=%u rows=%u temperature=%.1f tokens %s, "
+                       "ids %s, confidence %.3g, probabilities %.3g\n",
                        seed, rows, static_cast<double>(temperature),
-                       want.tokens.empty() ? 0U : want.tokens[1],
-                       got.tokens.empty() ? 0U : got.tokens[1]);
+                       want.tokens == got.tokens ? "equal" : "OTHER",
+                       want.cand_ids == got.cand_ids ? "equal" : "OTHER",
+                       far(want.conf, got.conf),
+                       far(want.cand_probs, got.cand_probs));
         }
       }
     }
@@ -232,7 +240,7 @@ int main() {
   char numbers[128];
   std::snprintf(numbers, sizeof(numbers), "cases=%zu mismatches=%zu", cases,
                 bad);
-  Report("selector-split-memcmp", bad == 0, numbers);
+  Report("selector-split", bad == 0, numbers);
   return g_fail;
 }
 #endif

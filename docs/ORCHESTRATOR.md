@@ -105,6 +105,8 @@ as here. The reply comes when all is done; the note is in `output`, each task's 
 
 Reasoning fields are merged by what they ask for, not by name: a task's `enable_thinking: false` wins over the request's
 `reasoning_effort: "high"`, and a task that only turns thinking on keeps the request's level.
+A task with `reasoning_budget_tokens: -1` uses the server's thinking limit for that task's reply length.
+Omitting the task limit or passing `null` keeps the request's limit.
 
 **No tools.** `tools` is refused here. If your agent's steps need tools, run the tools in your client and put what they returned
 into a task, or use `NAME:team`, which works with the tools your client declares.
@@ -133,7 +135,8 @@ A second plan with the same `messages` finds them in the cache too, and so does 
 
 `best_of: 4` writes four candidates with the seeds `seed` to `seed + 3` and then asks the model for the number of the best
 one. The judge sees the whole task and the candidates; it does not think, writes at most 32 tokens at temperature 0, and
-ignores the task's `response_format` and `stop`. `judge` replaces the question it is asked. The first number from 1 to
+ignores the task's `response_format` and `stop`. A model that [always thinks](SERVER.md#reasoning-controls) judges at its
+weakest level, with at most 1,024 tokens, 768 of them for its thought. `judge` replaces the question it is asked. The first number from 1 to
 `best_of` in its reply counts. Use a temperature above 0, or all candidates are the same.
 
 The result then has `best_of: {n, chosen, judged}`. `judged` is false when the judge failed, ran into the time limit or named

@@ -871,21 +871,17 @@ int main(int argc, char** argv) {
     reference->SetDumpLayer(dump_layer);
   }
 
-  // The render options are the engine's own resolve: thinking off renders the
-  // smallest effort (the template has no off level) and, in a transcript,
-  // every assistant turn carries the empty thought block; the effort names map
-  // as low/high/max.
+  // The render options are the engine's own resolve. The template has no off
+  // level: without thinking this tool renders the lowest effort, and in a
+  // transcript every assistant turn carries the empty thought block.
   ReasoningOptions reasoning;
   if (!think_on) {
-    reasoning.enabled = false;
+    reasoning.effort = ReasoningEffort::kLow;
   } else if (effort_name == "low") {
     reasoning.effort = ReasoningEffort::kLow;
   } else if (effort_name == "max") {
     reasoning.effort = ReasoningEffort::kMax;
   }
-  // --effort names an effort for this request: the off rule must read it as
-  // an ask, not as the seat's default (see NemoChonkThinkingDisabled).
-  reasoning.request_think_or_effort = effort_name != "high";
   NemoChonkChatOptions chat_options = ResolveNemoChonkChatOptions(reasoning);
   chat_options.empty_thought_block = ppl_empty_think || !think_on;
   std::vector<ChatTool> tools;
@@ -932,7 +928,7 @@ int main(int argc, char** argv) {
     // its generation prompt's first assistant tokens (the runner appends
     // them), so the dump does too: a prompt has to be compared with the ids
     // the server actually prefills.
-    if (superroc::tokenization::NemoChonkThinkingDisabled(reasoning)) {
+    if (!think_on) {
       const auto prefill = superroc::tokenization::NemoChonkEmptyThinkPrefill();
       ids.insert(ids.end(), prefill.begin(), prefill.end());
     }
@@ -946,8 +942,7 @@ int main(int argc, char** argv) {
 
   if (!ppl_path.empty()) {
     std::cout << "ppl_effort: "
-              << superroc::tokenization::NemoChonkReasoningEffort(
-                     chat_options.chat.reasoning_effort)
+              << chat_options.chat.reasoning_strength
               << '\n';
     std::cout << "ppl_empty_thought_block: "
               << (chat_options.empty_thought_block ? 1 : 0) << '\n';
@@ -1022,8 +1017,7 @@ int main(int argc, char** argv) {
   if (chat) {
     std::cout << "rendered_prompt_bytes: " << rendered_bytes << '\n';
     std::cout << "effort: "
-              << superroc::tokenization::NemoChonkReasoningEffort(
-                     chat_options.chat.reasoning_effort)
+              << chat_options.chat.reasoning_strength
               << '\n';
     std::cout << "think: " << (think_on ? 1 : 0) << '\n';
     std::cout << "prefill_empty_think: "

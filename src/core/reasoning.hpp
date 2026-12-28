@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace superroc {
 
@@ -19,6 +20,30 @@ enum class ReasoningEffort : std::uint8_t {
   kXHigh,
   kMax,
 };
+
+/// The server can observe the choice classifier. Only a request may ask
+/// for an early end. Neither mode turns thinking on.
+enum class ReasoningDecider : std::uint8_t { kOff, kObserve, kClose, kLoops };
+
+[[nodiscard]] constexpr std::string_view ReasoningDeciderName(
+    ReasoningDecider mode) noexcept {
+  switch (mode) {
+    case ReasoningDecider::kClose:
+      return "close";
+    case ReasoningDecider::kLoops:
+      return "loops";
+    case ReasoningDecider::kObserve:
+      return "observe";
+    case ReasoningDecider::kOff:
+      return "off";
+  }
+  return "off";
+}
+
+/// Who decided how a reply thinks.
+enum class ReasoningSource : std::uint8_t { kMaker, kServer, kRequest };
+
+struct MakerProfile;
 
 struct ReasoningOptions {
   std::optional<bool> enabled;
@@ -35,10 +60,19 @@ struct ReasoningOptions {
   std::optional<std::string> close_message;
   /// Words at the very beginning of the thought. Only the operator sets them.
   std::optional<std::string> open_message;
-  /// Thinking was asked for by name: the request itself set a switch, a level
-  /// or a limit, or the server was started with --think on. A model without an
-  /// off level reads a low effort that nobody asked for as thinking off.
-  bool request_think_or_effort = false;
+  std::optional<ReasoningDecider> decider;
+  /// The loaded model's row of the makers' table, or null for a model that has
+  /// none. Only the server sets it; ApplyReasoningDefaults hands it on.
+  const MakerProfile* maker = nullptr;
+  /// What was asked for: a level as it was written, "on" or "off"; every way of
+  /// saying off is "off". Empty when nobody asked. `source` says who did.
+  std::string asked;
+  ReasoningSource source = ReasoningSource::kMaker;
+  /// `budget_tokens` is the server's own limit, not one of the request.
+  bool budget_from_server = false;
+  /// The server's own limit, where `budget_tokens` is a shorter one that leaves
+  /// room for an answer (LeaveRoomForAnswer).
+  std::optional<std::size_t> shortened_from;
 };
 
 }  // namespace superroc

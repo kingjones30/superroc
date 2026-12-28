@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -29,6 +30,7 @@
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/shutdown_signals.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/trace.hpp"
 #include "src/core/json.hpp"
@@ -197,6 +199,8 @@ struct FakeControl {
   std::optional<TextRunnerToken> block_advance_label;
   std::optional<TextRunnerToken> block_prefill_label;
   std::optional<TextRunnerToken> throw_advance_label;
+  std::string throw_advance_text{"injected scheduler runner failure"};
+  bool throw_advance_bad_alloc{false};
   // Set while the injected runner failure is in flight, so a test's
   // cancellation check can observe exactly the failing step.
   std::atomic<bool> advance_threw{false};
@@ -660,7 +664,11 @@ public:
       }
       if (control_->throw_advance_label == fake.label) {
         control_->advance_threw.store(true, std::memory_order_release);
-        throw std::runtime_error("injected scheduler runner failure");
+        if (control_->throw_advance_bad_alloc)
+          throw std::bad_alloc();
+        if (control_->throw_advance_text.empty())
+          throw superroc::sampling::ConstraintLimitError();
+        throw std::runtime_error(control_->throw_advance_text);
       }
       control_->events.push_back({
           .kind = EventKind::kAdvance,
@@ -2986,6 +2994,43 @@ void TestQueuedAndPrefillCancellation() {
   }
 }
 
+// A server that is told to end while it warms up finishes the pass that runs
+// and reads no further one; a pass cut in the middle can upset the GPU.
+void TestSignalEndsWarmupBehindThePass() {
+  using superroc::server::ShutdownSignals;
+  superroc::server::TextRequestMetadata warmup;
+  warmup.warmup = true;
+  warmup.cache_prompt = false;
+  const std::vector<TextRunnerToken> prompt(40, 4);
+  const auto asked = [] { return ShutdownSignals::Requested() != 0; };
+  for (const int signal : {0, SIGINT, SIGTERM}) {
+    const ShutdownSignals signals;
+    Expect(ShutdownSignals::Requested() == 0, "nothing is asked for yet");
+    auto control = std::make_shared<FakeControl>();
+    control->prefill_capacity = 8;
+    control->block_prefill_label = 4;
+    auto scheduler = MakeScheduler(control, 1);
+    superroc::server::TextGenerationBackend::Result result;
+    {
+      const ShutdownSignals::Watch watch;
+      auto request = scheduler->Submit(prompt, 2, 0.0F, asked, false, warmup);
+      control->WaitForPrefill(4);
+      if (signal != 0)
+        Expect(::raise(signal) == 0, "raise the signal inside the first pass");
+      control->ReleasePrefill();
+      result = request.Wait();
+    }
+    Expect(ShutdownSignals::Requested() == signal, "the signal is kept");
+    std::size_t passes = 0;
+    for (const auto& event : control->Events())
+      passes += event.kind == EventKind::kPrefill ? 1 : 0;
+    Expect(result.cancelled == (signal != 0) &&
+               result.tokens.empty() == (signal != 0) &&
+               passes == (signal != 0 ? 1U : 5U),
+           "a signal ends the warm-up behind the running pass");
+  }
+}
+
 void TestDecodeCancellationAndStateReclamation() {
   auto control = std::make_shared<FakeControl>();
   control->block_advance_label = 5;
@@ -3056,6 +3101,57 @@ void TestRunnerFailureInvalidatesAndDoesNotPoisonReplacement() {
   Expect(replacement.Wait().tokens == ExpectedTokens(8, 2),
          "replacement request succeeds after runner failure");
   Expect(control->device_probes == 1, "successful work never probes");
+}
+
+// A request that found no memory says so: the client can wait, free some or
+// send less. The model stays, and the next request that fits is served.
+void TestMissingMemoryIsNamed() {
+  for (const bool bad_alloc : {false, true}) {
+    auto control = std::make_shared<FakeControl>();
+    control->throw_advance_label = 9;
+    control->throw_advance_bad_alloc = bad_alloc;
+    control->throw_advance_text = "HIP error in x.cpp:1 (y): out of memory";
+    auto scheduler = MakeScheduler(control, 1);
+    bool named = false;
+    try {
+      auto request = scheduler->Submit({9, 90}, 2, 0.0F);
+      (void)request.Wait();
+    } catch (const TextGenerationError& error) {
+      named = error.code() == TextGenerationErrorCode::kOutOfMemory &&
+              error.http_status() == 503 && error.retryable() &&
+              std::string_view(error.stable_code()) == "out_of_memory" &&
+              std::string_view(error.what()).starts_with("out of GPU memory");
+    }
+    Expect(named, "a request without memory is answered in those words");
+    Expect(!scheduler->device_lost(), "the device is not lost");
+    control->throw_advance_label.reset();
+    auto next = scheduler->Submit({8, 80}, 2, 0.0F);
+    Expect(next.Wait().tokens == ExpectedTokens(8, 2),
+           "the next request is served");
+  }
+}
+
+// A schema beyond the limits ends its own request with a refusal.
+void TestTooComplexSchemaIsRefused() {
+  auto control = std::make_shared<FakeControl>();
+  control->throw_advance_label = 9;
+  control->throw_advance_text.clear();
+  auto scheduler = MakeScheduler(control, 1);
+  bool named = false;
+  try {
+    auto request = scheduler->Submit({9, 90}, 2, 0.0F);
+    (void)request.Wait();
+  } catch (const TextGenerationError& error) {
+    named = error.http_status() == 400 && !error.retryable() &&
+            std::string_view(error.stable_code()) == "schema_too_complex" &&
+            std::string_view(error.what()).find("JSON schema") !=
+                std::string_view::npos;
+  }
+  Expect(named, "a schema beyond the limits is refused in those words");
+  control->throw_advance_label.reset();
+  auto next = scheduler->Submit({8, 80}, 2, 0.0F);
+  Expect(next.Wait().tokens == ExpectedTokens(8, 2),
+         "the request behind it is served");
 }
 
 void TestIdleDeviceProbe() {
@@ -4670,6 +4766,37 @@ void TestAnswerWatchIsReported() {
          "token times are kept only where they are asked for");
 }
 
+void TestDeciderIsReported() {
+  auto control = std::make_shared<FakeControl>();
+  control->output_pieces.assign(4, "Answer: B." + std::string(200, ' '));
+  auto texts = std::make_shared<superroc::sampling::TokenTexts>();
+  for (int token = 0; token < 100; ++token)
+    texts->Add("");
+  for (const auto& piece : control->output_pieces)
+    texts->Add(piece);
+  auto scheduler = MakeScheduler(control, 1);
+  superroc::sampling::SamplingConfig config;
+  const auto plain = scheduler->Submit({1}, 4, config).Wait();
+  auto guard = std::make_shared<superroc::sampling::ReasoningLoopGuard>();
+  guard->forced = guard->ends = {5};
+  guard->texts = texts;
+  guard->answer = {.times = 2,
+                   .gap = 200,
+                   .kinds = superroc::sampling::ReasoningAnswerRule::kLetters,
+                   .decider = superroc::ReasoningDecider::kObserve,
+                   .choices = 2};
+  config.reasoning_loop_guard = guard;
+  const auto observed = scheduler->Submit({1}, 4, config).Wait();
+  Expect(observed.text == plain.text && observed.tokens == plain.tokens &&
+             !observed.loop_guard_fired && !observed.answer_watch_fired &&
+             superroc::server::GenerationLogDetails(observed).find(
+                 "decider=observe choice_at=3 choice_closed=0") !=
+                 std::string::npos &&
+             superroc::server::GenerationLogDetails(plain).find("decider=") ==
+                 std::string::npos,
+         "observation reports the decision without changing the reply");
+}
+
 void TestLogprobsCarryThroughScheduler() {
   auto control = std::make_shared<FakeControl>();
   control->incremental_text_is_exact = true;
@@ -4918,6 +5045,7 @@ int main() {
   TestIgnoreEosIsRequestScoped();
   TestEmptyTokenIsPublished();
   TestAnswerWatchIsReported();
+  TestDeciderIsReported();
   TestLogprobsCarryThroughScheduler();
   TestLogprobsFollowStopSequences();
   TestEarlyFirstTokenFromPromptLogits();
@@ -5029,12 +5157,15 @@ int main() {
   TestMidGenerationRequestJoinsNextDecodeBatch();
   TestFifoReplacementAdmissionWithOneSlot();
   TestQueuedAndPrefillCancellation();
+  TestSignalEndsWarmupBehindThePass();
   TestServerMetricsAreLive();
   TestMetricsDuringCacheAdmission();
   TestSessionStatesFollowAdmittedRequests();
   TestDecodeCancellationAndStateReclamation();
   TestFourResidentRequestsMakeProgress();
   TestRunnerFailureInvalidatesAndDoesNotPoisonReplacement();
+  TestMissingMemoryIsNamed();
+  TestTooComplexSchemaIsRefused();
   TestDeviceLossIsStickyAndReported();
   TestIdleDeviceProbe();
   TestStallMonitor();

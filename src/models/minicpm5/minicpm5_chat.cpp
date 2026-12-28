@@ -351,7 +351,9 @@ std::optional<std::string> MiniCpm5Render(
     }
   }
 
-  if (options.add_generation_prompt) {
+  if (options.continue_final_message) {
+    LeaveTurnOpen(&out, "<|im_end|>\n");
+  } else if (options.add_generation_prompt) {
     out.append("<|im_start|>assistant\n");
     if (!options.enable_thinking) {
       out.append("<think>\n\n</think>\n\n");

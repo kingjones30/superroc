@@ -271,6 +271,25 @@ void RunCase(std::size_t k, std::size_t m, std::size_t batch, GgmlType type,
       plan.shifts, y, batch, m, plan.k_out, stream);
   HIP(hipStreamSynchronize(stream));
   const auto got = Download(y, batch * m + guard);
+  if (m >= 256) {
+    // The leading columns only: the same values there, nothing in the others.
+    const std::size_t some = m / 2 / 128 * 128;
+    auto* part = Upload(y_init);
+    superroc::hip::LaunchInt4GemmPair(
+        gate.device, up.device, x4, gate.device_scale, up.device_scale,
+        ts_device, plan.shifts, part, batch, m, plan.k_out, stream, some);
+    HIP(hipStreamSynchronize(stream));
+    const auto left = Download(part, batch * m + guard);
+    std::size_t bad = 0;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+      const bool inside = i < batch * m && i % m < some;
+      bad += std::memcmp(&left[i], inside ? &got[i] : &y_init[i],
+                         sizeof(__half)) != 0;
+    }
+    CHECK(bad == 0, "%zu values are wrong with %zu of %zu columns", bad, some,
+          m);
+    HIP(hipFree(part));
+  }
   // The reference runs the same Horner sum over the packed values, with the
   // same shifts.
   const std::size_t steps = plan.k_out / 16;

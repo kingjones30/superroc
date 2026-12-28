@@ -3,6 +3,7 @@
 #include "src/core/amd/wmma.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 #include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
 #include "src/core/hip_launch_check.hpp"
@@ -1761,9 +1762,10 @@ void LaunchBatchedQuantGEMM(core::GgmlType type, const void* w,
     // payload, so the scratch has to hold both.
     const std::size_t req_bytes = QuantizedActivationBytes(batch, k);
     if (s_act_q8_scratch_bytes < req_bytes) {
-      if (s_act_q8_scratch != nullptr) {
-        (void)hipFree(s_act_q8_scratch);
-      }
+      // No size while the buffer is missing: the request after one that found
+      // no memory must not take it for present.
+      s_act_q8_scratch_bytes = 0;
+      (void)hipFree(std::exchange(s_act_q8_scratch, nullptr));
       HIP_CHECK(hipMalloc(&s_act_q8_scratch, req_bytes));
       s_act_q8_scratch_bytes = req_bytes;
     }
@@ -1905,6 +1907,9 @@ void LaunchBatchedQuantGEMMFp32(core::GgmlType type, const void* w,
     // arithmetic for other projections and the final unpadded group.
     const bool exact_width = q8_projection || (m == 34816 && k == 5120) ||
                              (m == 5120 && k == 17408) ||
+                             (type == core::GgmlType::kQ4_K &&
+                              ((k == 6656 && (m == 19968 || m == 4096)) ||
+                               (m == 6656 && (k == 19968 || k == 4096)))) ||
                              (type == core::GgmlType::kQ6_K &&
                               ((k == 5120 && (m == 248320 || m == 17408)) ||
                                (m == 5120 && k == 6144)));

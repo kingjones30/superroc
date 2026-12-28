@@ -107,7 +107,17 @@ inline const std::map<std::string, Type>& TypeNameTable() {
       {"Q4_0_ROCMFP4_FAST_STEPS2", (Type)131},
       {"Q4_0_ROCMFP4_STEPS3", (Type)132},
       {"Q4_0_ROCMFP4_FAST_STEPS3", (Type)133},
+      {"Q4_0_ROCMFP4_STEPS4", (Type)134},
+      {"Q4_0_ROCMFP4_FAST_STEPS4", (Type)135},
       {"G4_Q4", (Type)120}, {"G4_Q4_FAST", (Type)121},
+      {"q4_0_rocmfp4", (Type)100}, {"q4_0_rocmfp4_fast", (Type)101},
+      {"q4_0_rocmfp4_steps2", (Type)130},
+      {"q4_0_rocmfp4_fast_steps2", (Type)131},
+      {"q4_0_rocmfp4_steps3", (Type)132},
+      {"q4_0_rocmfp4_fast_steps3", (Type)133},
+      {"q4_0_rocmfp4_steps4", (Type)134},
+      {"q4_0_rocmfp4_fast_steps4", (Type)135},
+      {"g4_q4", (Type)120}, {"g4_q4_fast", (Type)121},
   };
   return m;
 }

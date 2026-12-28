@@ -48,14 +48,46 @@ std::vector<std::uint8_t> OverWhite(std::vector<std::uint8_t> pixels) {
   return pixels;
 }
 
+// How many times a file with several scans may read a block of 8 x 8 values,
+// all scans together. An ordinary progressive picture of kMaxImagePixels reads
+// about 13 million blocks.
+constexpr std::uint64_t kMaxJpegBlockReads = 128 * 1024 * 1024;
+
 struct JpegError {
   jpeg_error_mgr manager{};
   std::jmp_buf jump;
+  // Stop at the first damage instead of reading on: the file is refused.
+  bool stop_at_damage{false};
 };
+
+struct JpegWork {
+  jpeg_progress_mgr manager{};
+  std::uint64_t blocks{0};
+};
+
+// Called before each row of a scan that is only collected, not shown yet.
+void CountJpegWork(j_common_ptr common) {
+  const auto& decoder = *reinterpret_cast<j_decompress_ptr>(common);
+  auto& work = *reinterpret_cast<JpegWork*>(common->progress);
+  std::uint64_t blocks = std::uint64_t{decoder.MCUs_per_row} *
+                         static_cast<unsigned>(decoder.blocks_in_MCU);
+  if (decoder.comps_in_scan == 1)
+    blocks *= static_cast<unsigned>(decoder.cur_comp_info[0]->v_samp_factor);
+  // This code takes time for every value of a block, also for those that the
+  // file leaves out.
+  if (decoder.arith_code)
+    blocks *= 1 + static_cast<unsigned>(
+                      std::clamp(decoder.Se - decoder.Ss + 1, 0, 64)) /
+                      8;
+  work.blocks += blocks;
+  if (work.blocks > kMaxJpegBlockReads)
+    std::longjmp(reinterpret_cast<JpegError*>(common->err)->jump, 1);
+}
 
 struct JpegDecoder {
   jpeg_decompress_struct decoder{};
   JpegError error;
+  JpegWork work;
   Image image;
   std::vector<std::uint8_t> cmyk_row;
   bool created{false};
@@ -75,7 +107,20 @@ Image DecodeJpeg(std::span<const std::uint8_t> bytes,
     std::longjmp(reinterpret_cast<JpegError*>(common->err)->jump, 1);
   };
   state->error.manager.output_message = [](j_common_ptr) {};
+  state->error.manager.emit_message = [](j_common_ptr common, int level) {
+    if (level >= 0)
+      return;
+    ++common->err->num_warnings;
+    if (reinterpret_cast<JpegError*>(common->err)->stop_at_damage)
+      std::longjmp(reinterpret_cast<JpegError*>(common->err)->jump, 1);
+  };
   if (setjmp(state->error.jump) != 0) {
+    if (state->work.blocks > kMaxJpegBlockReads)
+      throw std::invalid_argument(
+          "the JPEG image has too many scans for its size; save it again as an "
+          "ordinary JPEG");
+    if (state->error.stop_at_damage && state->error.manager.num_warnings != 0)
+      throw std::invalid_argument("corrupt or truncated JPEG image");
     throw std::invalid_argument("invalid JPEG image");
   }
   jpeg_create_decompress(&state->decoder);
@@ -90,7 +135,14 @@ Image DecodeJpeg(std::span<const std::uint8_t> bytes,
   const bool cmyk = state->decoder.jpeg_color_space == JCS_CMYK ||
                     state->decoder.jpeg_color_space == JCS_YCCK;
   state->decoder.out_color_space = cmyk ? JCS_CMYK : JCS_RGB;
+  if (state->error.manager.num_warnings != 0)
+    throw std::invalid_argument("corrupt or truncated JPEG image");
+  state->error.stop_at_damage = true;
+  // Reads every scan of a progressive picture.
+  state->work.manager.progress_monitor = CountJpegWork;
+  state->decoder.progress = &state->work.manager;
   jpeg_start_decompress(&state->decoder);
+  state->decoder.progress = nullptr;
   state->image.width = state->decoder.output_width;
   state->image.height = state->decoder.output_height;
   state->image.pixels.resize(std::size_t{state->image.width} *
@@ -118,8 +170,6 @@ Image DecodeJpeg(std::span<const std::uint8_t> bytes,
     }
   }
   jpeg_finish_decompress(&state->decoder);
-  if (state->error.manager.num_warnings != 0)
-    throw std::invalid_argument("corrupt or truncated JPEG image");
   return std::move(state->image);
 }
 
@@ -154,6 +204,11 @@ Image DecodePng(std::span<const std::uint8_t> bytes, AlphaMode alpha,
     throw std::runtime_error("cannot initialize PNG metadata");
   if (setjmp(png_jmpbuf(state->png)) != 0)
     throw std::invalid_argument("invalid PNG image");
+  // Texts, colour profiles and suggested palettes are passed over: nothing
+  // reads them, and a few of their bytes can unpack to megabytes.
+  static constexpr png_byte kPassedOver[] = "iCCP\0iTXt\0sPLT\0tEXt\0zTXt";
+  png_set_keep_unknown_chunks(state->png, PNG_HANDLE_CHUNK_NEVER, kPassedOver,
+                              sizeof(kPassedOver) / 5);
   png_set_read_fn(
       state->png, state.get(),
       [](png_structp png, png_bytep output, png_size_t count) {

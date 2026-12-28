@@ -27,7 +27,10 @@ engine starts:
 
 A switch is on the exact list only when the code behind it keeps every value
 bit for bit and a served A/B on the family's reference file returned
-byte-identical greedy texts with and without it. A variable that is already
+byte-identical greedy texts with and without it. One switch keeps this only for
+prompts read in one pass: with `SUPERROC_TAIL_CAPTURE` on Flash-Next and
+Qwen4-35B-A3B, a raw completion whose prompt may be saved can be read in two
+passes, and the short second one can round differently. A variable that is already
 set, by the command line, the environment or a recipe file, is left alone
 whatever its value, so `SUPERROC_INK_LOOP_FUSE=0 superroc serve ...` still
 turns that one off. `0` turns off the on/off switches; a switch with a

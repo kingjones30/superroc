@@ -251,9 +251,10 @@ public:
   [[nodiscard]] std::uint32_t max_context() const override;
   [[nodiscard]] std::vector<SessionState> session_states() const override;
   [[nodiscard]] ReasoningOptions reasoning_defaults() const override;
-  [[nodiscard]] std::vector<std::string> reasoning_effort_levels()
-      const override;
-  [[nodiscard]] bool has_thinking_switch() const override;
+  [[nodiscard]] bool format_starts_reply(
+      const ChatRequest& request) const override;
+  [[nodiscard]] std::optional<std::string> response_format_refusal(
+      const ChatRequest& request) const override;
   [[nodiscard]] InitialOutputState initial_output_state(
       const ChatRequest& request) const override;
   [[nodiscard]] bool muse_channel_parse() const override;
@@ -304,23 +305,33 @@ public:
       const std::vector<std::string>& stop_sequences = {},
       bool return_progress = false, bool cache_prompt = true) override;
 
+  std::shared_ptr<GenerationRequest> start_tokens(
+      std::vector<std::uint32_t> prompt, std::size_t max_tokens,
+      const sampling::SamplingConfig& sampling,
+      const CancellationCheck& is_cancelled = {}, bool stream_output = false,
+      bool ignore_eos = false, std::string_view client_id = "anonymous",
+      const std::vector<std::string>& stop_sequences = {},
+      bool return_progress = false, bool cache_prompt = true) override;
+
   /// Runs one short greedy generation through the normal request path, so
   /// the first real request does not pay the first-use costs (kernel code,
   /// decode graphs, draft buffers, fresh scratch pages). It is a raw-text
   /// prompt that reuses nothing, leaves no state behind and is not a request
   /// in the metrics. Returns the tokens generated; zero when no text model
-  /// that runs through the scheduler is loaded.
-  std::size_t warm_up(std::size_t max_tokens);
+  /// that runs through the scheduler is loaded. `is_cancelled` is asked between
+  /// two passes and ends it there.
+  std::size_t warm_up(std::size_t max_tokens,
+                      const CancellationCheck& is_cancelled = {});
 
-  /// Runs one long-prompt greedy generation (the drafter's conditioning
-  /// scales with prompt length, so the short warm-up does not reach its
-  /// first-touch cost) through the same drafted request path. Like the
-  /// short warm-up it reuses nothing, leaves no state behind and is not a
-  /// request in the metrics. No-op for families that do not opt in (the
-  /// load marks Inkling 2). Returns the tokens generated; zero when the
-  /// family does not opt in or no scheduler-backed model is loaded.
-  std::size_t warm_up_drafted(std::size_t prompt_tokens,
-                              std::size_t max_tokens);
+  /// Reads long prompts and generates a token of each, through the same request
+  /// path: wide prompt passes and a drafter's context conditioning have
+  /// first-touch costs that the short warm-up does not reach. Like that one it
+  /// reuses nothing, leaves no state behind and is not a request in the
+  /// metrics. No `lengths`: those that the loaded family asks for. Returns the
+  /// tokens read; zero when the family asks for none or no scheduler-backed
+  /// model is loaded.
+  std::size_t warm_up_long(std::vector<std::size_t> lengths,
+                           const CancellationCheck& is_cancelled = {});
 
   /// Builds the process-wide word-ban token set once, so process start logs the
   /// per-word token counts before serving. No-op when the ban is unset.

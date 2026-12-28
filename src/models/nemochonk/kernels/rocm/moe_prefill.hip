@@ -2389,7 +2389,8 @@ bool MoePrefill(const float* sc, const std::uint16_t* gate_f16,
                 const void* down_exps, const float* routed_norm, float* out,
                 std::uint32_t tokens, float eps, void* work,
                 std::size_t work_bytes, hipStream_t stream, bool panel,
-                bool scored, float floor) {
+                bool scored, float floor,
+                const std::function<bool()>& between) {
   if (work == nullptr || work_bytes < MoePrefillWorkBytes(tokens)) {
     return false;
   }
@@ -2429,6 +2430,9 @@ bool MoePrefill(const float* sc, const std::uint16_t* gate_f16,
   }
   if (!MoePrefillExpertsUp(up_exps, w, tokens, stream, panel,
                            !panel && routed >= kRowsUpFrom)) {
+    return false;
+  }
+  if (between && !between()) {
     return false;
   }
   if (!MoePrefillExpertsDown(down_exps, w, tokens, stream, panel,

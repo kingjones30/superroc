@@ -9,6 +9,8 @@
 #include <limits>
 #include <utility>
 
+#include "src/core/maker_profile.hpp"
+
 namespace superroc {
 namespace {
 
@@ -22,6 +24,7 @@ constexpr std::array<std::pair<std::string_view, ReasoningEffort>, 6> kEfforts{
 
 constexpr std::string_view kKwargs = "chat_template_kwargs";
 constexpr std::string_view kCloseMessage = "reasoning_budget_message";
+constexpr std::string_view kDecider = "reasoning_decider";
 constexpr std::array<std::string_view, 8> kKwargsNames{
     "enable_thinking", "thinking",         "thinking_mode",
     "thinking_option", "reasoning_effort", "reasoning_strength",
@@ -235,6 +238,8 @@ public:
     if (!config->is_object())
       return Bad(Wrong::kRefuse, "'output_config' must be an object");
     for (const auto& [key, value] : config->members()) {
+      if (key == "format")
+        continue;  // The server's ParseAnthropicOutputFormat reads it.
       if (key != "effort")
         return Bad(Wrong::kRefuse, "unsupported output_config member: " + key);
       if (value.is_null())
@@ -338,6 +343,10 @@ public:
                     Given(*kwargs, "reasoning_strength"), wrong);
   }
 
+  bool UsesServerBudget() const {
+    return !limit_field_.empty() && limit_ == -1.0;
+  }
+
   // Settles what the fields ask for together.
   void Finish() {
     if (limit_ >= 0.0)
@@ -359,9 +368,6 @@ public:
     } else if (!on_field_.empty() || limit_turns_on_) {
       wish_->enabled = true;
     }
-    wish_->request_think_or_effort = wish_->enabled.has_value() ||
-                                     wish_->effort.has_value() ||
-                                     wish_->budget_tokens.value_or(0) > 0;
   }
 
 private:
@@ -448,16 +454,35 @@ const std::vector<std::string_view>& ReasoningFieldNames() {
                                                    "thinking_budget",
                                                    "thinking_token_budget",
                                                    kCloseMessage,
+                                                   kDecider,
                                                    kKwargs};
   return names;
 }
 
-bool ReadReasoningFields(const json::Value& body, ReasoningFormat format,
-                         ReasoningOptions* wish,
-                         std::vector<std::string>* notes, std::string* error) {
+static bool ReadReasoningOverrides(const json::Value& body,
+                                   ReasoningFormat format,
+                                   ReasoningOptions* wish,
+                                   std::vector<std::string>* notes,
+                                   std::string* error,
+                                   bool* use_server_budget) {
   if (!body.is_object())
     return true;
   Reader reader(wish, notes, error);
+  if (const auto* value = Given(body, kDecider)) {
+    const auto mode = value->get_str();
+    if (mode == "off")
+      wish->decider = ReasoningDecider::kOff;
+    else if (mode == "observe")
+      wish->decider = ReasoningDecider::kObserve;
+    else if (mode == "close")
+      wish->decider = ReasoningDecider::kClose;
+    else if (mode == "loops")
+      wish->decider = ReasoningDecider::kLoops;
+    else
+      return reader.Bad(
+          Wrong::kRefuse,
+          "'reasoning_decider' must be off, observe, loops or close");
+  }
   const bool messages = format == ReasoningFormat::kMessages;
   const bool responses = format == ReasoningFormat::kResponses;
   const bool local = format == ReasoningFormat::kLocal;
@@ -494,7 +519,15 @@ bool ReadReasoningFields(const json::Value& body, ReasoningFormat format,
       !reader.Kwargs(Given(body, kKwargs), "chat_template_kwargs.", checked))
     return false;
   reader.Finish();
+  if (use_server_budget)
+    *use_server_budget = reader.UsesServerBudget();
   return true;
+}
+
+bool ReadReasoningFields(const json::Value& body, ReasoningFormat format,
+                         ReasoningOptions* wish,
+                         std::vector<std::string>* notes, std::string* error) {
+  return ReadReasoningOverrides(body, format, wish, notes, error, nullptr);
 }
 
 std::vector<std::string> UnreadReasoningFields(const json::Value& body) {
@@ -516,8 +549,55 @@ std::vector<std::string> UnreadReasoningFields(const json::Value& body) {
   return names;
 }
 
-void ApplyReasoningDefaults(const ReasoningOptions& defaults,
+namespace {
+
+// A limit of nothing is thinking off.
+void NoLimitIsOff(ReasoningOptions* options) {
+  if (options->budget_tokens != std::size_t{0})
+    return;
+  options->budget_tokens.reset();
+  options->enabled = false;
+}
+
+std::string AskedFor(const ReasoningOptions& options) {
+  if (options.enabled == false)
+    return "off";
+  if (options.reasoning_strength && !options.reasoning_strength->empty())
+    return *options.reasoning_strength;
+  if (options.effort)
+    return std::string(ReasoningEffortName(*options.effort));
+  return options.enabled == true ? "on" : "";
+}
+
+}  // namespace
+
+void ApplyReasoningDefaults(const ReasoningOptions& server,
                             ReasoningOptions* request) {
+  ReasoningOptions defaults = server;
+  NoLimitIsOff(&defaults);
+  NoLimitIsOff(request);
+  if (request->enabled == false) {
+    request->effort.reset();
+    request->reasoning_strength.reset();
+  }
+  request->maker = defaults.maker;
+  request->asked = AskedFor(*request);
+  request->source = ReasoningSource::kRequest;
+  if (request->asked.empty()) {
+    request->asked = AskedFor(defaults);
+    request->source = request->asked.empty() ? ReasoningSource::kMaker
+                                             : ReasoningSource::kServer;
+  }
+  if (request->maker != nullptr && !CanTurnOff(*request->maker)) {
+    // The model always thinks: an off from either side decides nothing.
+    if (defaults.enabled == false)
+      defaults.enabled.reset();
+    if (request->asked == "off") {
+      request->enabled.reset();
+      request->source = AskedFor(defaults).empty() ? ReasoningSource::kMaker
+                                                   : ReasoningSource::kServer;
+    }
+  }
   if (!request->effort.has_value() && !request->reasoning_strength.has_value())
     request->reasoning_strength = defaults.reasoning_strength;
   if (!request->enabled.has_value())
@@ -526,14 +606,32 @@ void ApplyReasoningDefaults(const ReasoningOptions& defaults,
     request->effort = defaults.effort;
   if (!request->preserve_thinking.has_value())
     request->preserve_thinking = defaults.preserve_thinking;
-  if (!request->budget_tokens.has_value())
+  if (!request->budget_tokens.has_value()) {
     request->budget_tokens = defaults.budget_tokens;
+    request->budget_from_server = true;
+  }
   if (!request->close_message.has_value())
     request->close_message = defaults.close_message;
   request->open_message = defaults.open_message;
-  request->request_think_or_effort |= defaults.request_think_or_effort;
+  if (!request->decider)
+    request->decider = defaults.decider;
   if (request->enabled == false)
     request->reasoning_strength.reset();
+  if (request->maker != nullptr)
+    SettleThinking(request);
+}
+
+void LeaveRoomForAnswer(std::size_t reply_tokens, ReasoningOptions* request) {
+  // The shortest reply that holds the smallest reserve twice.
+  constexpr std::size_t kLeastReply = 512;
+  if (!request->budget_from_server || !request->budget_tokens.has_value() ||
+      request->enabled == false || reply_tokens < kLeastReply)
+    return;
+  const std::size_t room =
+      reply_tokens -
+      std::clamp<std::size_t>(reply_tokens / 4, kLeastReply / 2, 2048);
+  if (*request->budget_tokens > room)
+    request->shortened_from = std::exchange(request->budget_tokens, room);
 }
 
 bool WriteMergedReasoningFields(const json::Value& request,
@@ -542,9 +640,14 @@ bool WriteMergedReasoningFields(const json::Value& request,
                                 std::string* error, ReasoningFormat format) {
   ReasoningOptions defaults;
   ReasoningOptions wish;
+  bool use_server_budget = false;
   if (!ReadReasoningFields(request, format, &defaults, notes, error) ||
-      !ReadReasoningFields(task, ReasoningFormat::kChat, &wish, notes, error))
+      !ReadReasoningOverrides(task, ReasoningFormat::kChat, &wish, notes, error,
+                              &use_server_budget))
     return false;
+  // A task's -1 selects the server limit. Omitted and null inherit the parent.
+  if (use_server_budget)
+    defaults.budget_tokens.reset();
   ApplyReasoningDefaults(defaults, &wish);
   if (wish.enabled == false) {
     wish.effort.reset();
@@ -574,6 +677,9 @@ bool WriteMergedReasoningFields(const json::Value& request,
     (*chat)["reasoning_budget_tokens"] = *wish.budget_tokens;
   if (wish.close_message.has_value())
     (*chat)[std::string(kCloseMessage)] = *wish.close_message;
+  if (wish.decider)
+    (*chat)[std::string(kDecider)] =
+        std::string(ReasoningDeciderName(*wish.decider));
   return true;
 }
 
@@ -615,6 +721,10 @@ std::optional<ReasoningOptions> ResolveReasoningFlags(
     options.close_message = std::string(*flags.close_message);
   if (flags.open_message.has_value() && !flags.open_message->empty())
     options.open_message = std::string(*flags.open_message);
+  if (flags.decider == "observe")
+    options.decider = ReasoningDecider::kObserve;
+  else if (!flags.decider.empty() && flags.decider != "off")
+    return fail("SUPERROC_REASONING_DECIDER must be off or observe");
 
   if (!flags.template_kwargs.empty()) {
     json::Value kwargs;
@@ -661,9 +771,9 @@ std::optional<ReasoningOptions> ResolveReasoningFlags(
     notes->push_back(
         "thinking is off by default; the level in --chat-template-kwargs is "
         "for requests that turn it on");
-  // An effort alone may mean less than thinking on: a model without levels
-  // reads a low one as off. An operator who typed --think on said on.
-  options.request_think_or_effort = flags.think == "on";
+  if (options.budget_tokens == std::size_t{0} && options.enabled == true)
+    notes->push_back("--reasoning-budget 0 turns thinking off by default");
+  NoLimitIsOff(&options);
   return options;
 }
 

@@ -21,15 +21,10 @@
 namespace q = superroc::models::qwen38_flash_next::rocm;
 namespace {
 
-// The 2048-wide profile: four streams, eight routed slots, router row
-// stride num_experts + 1; a ragged token count.
+// Four streams, router row stride num_experts + 1; a ragged token count.
 constexpr std::uint32_t kTokens = 37;
-constexpr std::uint32_t kSlots = 8;
-constexpr std::uint32_t kHidden = 2048;
 constexpr std::uint32_t kStreams = 4;
 constexpr std::uint32_t kGateStride = 257;
-constexpr std::size_t kOut = std::size_t{kTokens} * kHidden;
-constexpr std::size_t kResidual = kOut * kStreams;
 constexpr float kEps = 1e-6F;
 
 /// The two 16-bit forms the test decodes: the BF16 residual, the F16 norm.
@@ -208,8 +203,12 @@ std::uint16_t HostRound(float x) {
   return static_cast<std::uint16_t>((u + 0x7fffU + ((u >> 16) & 1U)) >> 16);
 }
 
+template<std::uint32_t kHidden, std::uint32_t kSlots>
 void CheckBf16() {
-  const char* const name = "BF16";
+  constexpr std::size_t kOut = std::size_t{kTokens} * kHidden;
+  constexpr std::size_t kResidual = kOut * kStreams;
+  const std::string name = "BF16, width " + std::to_string(kHidden) + ", " +
+                           std::to_string(kSlots) + " experts,";
   const Form format = Form::kBf16;
   const auto parts = q::HcInjectPartsVec4(kHidden);
   const auto residual = MakeValues(kResidual, 0x13579U, 6.0F);
@@ -224,13 +223,12 @@ void CheckBf16() {
     const auto bits = Download(&d_res16);
     for (std::size_t i = 0; i < kResidual; ++i) {
       if (bits[i] != HostRound(residual[i])) {
-        throw std::runtime_error(std::string(name) + " narrowing at " +
-                                 std::to_string(i));
+        throw std::runtime_error(name + " narrowing at " + std::to_string(i));
       }
     }
     HipBuffer<std::uint16_t> d_again(kResidual);
     q::NarrowResidual(d_wide.get(), d_again.get(), kResidual, nullptr);
-    ExpectBytes(&d_again, &d_res16, std::string(name) + " round trip");
+    ExpectBytes(&d_again, &d_res16, name + " round trip");
   }
 
   // Shared inputs: block output, inject logits, norm weights, the next
@@ -275,8 +273,7 @@ void CheckBf16() {
   for (unsigned mode = 0; mode < 3; ++mode) {
     const bool defer = mode != 0;
     const bool inject_next = mode == 2;
-    const std::string what =
-        std::string(name) + " combine mode " + std::to_string(mode);
+    const std::string what = name + " combine mode " + std::to_string(mode);
     clear();
     Copy(&d_ref, &d_wide);
     Copy(&d_act16, &d_res16);
@@ -346,8 +343,7 @@ void CheckBf16() {
     const bool normalize = mode == 1 || mode >= 3;
     const bool prior = mode >= 2;
     const bool inject_next = mode == 4;
-    const std::string what =
-        std::string(name) + " MoE combine mode " + std::to_string(mode);
+    const std::string what = name + " MoE combine mode " + std::to_string(mode);
     clear();
     Copy(&d_ref, &d_wide);
     Copy(&d_act16, &d_res16);
@@ -396,11 +392,12 @@ void CheckBf16() {
 /// and the mixer that rebuilds its norm rows must give the bits they give for
 /// F32 rows of the same values, and the projection's F16 rows must be its F32
 /// rows rounded once.
+template<std::uint32_t kHidden, std::uint32_t kSlots>
 void CheckHalfRows() {
   constexpr std::uint32_t kRows = 300;  // a partial last token tile
   constexpr std::size_t kBlock = std::size_t{kRows} * kHidden;
   constexpr std::size_t kDim = std::size_t{kStreams} * kHidden;
-  constexpr std::uint32_t kRank = 256;
+  constexpr std::uint32_t kRank = kHidden / 8;
   const std::uint32_t parts = q::HcInjectPartsVec4(kHidden);
   const std::size_t q8_bytes = q::Q8TiledBytes(kRows, kDim);
   const auto blocks = [](std::size_t rows, std::size_t cols) {
@@ -513,8 +510,10 @@ void CheckHalfRows() {
   ExpectBytes(&half.q8_moe, &wide.q8_moe, "half rows: MoE Q8 norm");
   ExpectBytes(&half.mixed_moe, &wide.mixed_moe, "half rows: MoE mixed rows");
   // The projections that write such rows: padded and packed input.
-  for (const std::uint32_t cols : {4096U, 512U}) {
-    const std::uint32_t pitch = cols == 4096U ? cols + 32U : cols;
+  constexpr std::uint32_t kInner = kHidden == 2560 ? 6144 : 4096;
+  constexpr std::uint32_t kShared = kHidden / 4;
+  for (const std::uint32_t cols : {kInner, kShared}) {
+    const std::uint32_t pitch = cols == kInner ? cols + 32U : cols;
     HipBuffer<std::uint8_t> d_w(std::size_t{kHidden} * (cols / 32) * 34);
     Upload(&d_w, blocks(kHidden, cols));
     Rows x(std::size_t{kRows} * pitch, 0xACE5U + cols, 1.0F);
@@ -531,7 +530,130 @@ void CheckHalfRows() {
     ExpectBytes(&d_half, &d_ref,
                 "half rows: projection from " + std::to_string(cols));
   }
-  std::cout << "F16 block rows give the bits of F32 rows\n";
+  std::cout << "F16 block rows give the bits of F32 rows, width " << kHidden
+            << ", " << kSlots << " experts\n";
+}
+
+/// Norm rows left out: the mixer that rebuilds them from the 16-bit residual
+/// must give what it gives for the rows themselves. Behind the attention's
+/// combine both start from the same values; behind the experts' combine the
+/// residual was rounded once, so the rebuilt rows carry that rounding.
+template<std::uint32_t kHidden, std::uint32_t kSlots>
+void CheckRebuiltRows() {
+  constexpr std::uint32_t kRows = 300;  // a partial last token tile
+  constexpr std::size_t kBlock = std::size_t{kRows} * kHidden;
+  constexpr std::size_t kDim = std::size_t{kStreams} * kHidden;
+  constexpr std::uint32_t kRank = kHidden / 8;
+  const std::string name = "rebuilt rows, width " + std::to_string(kHidden) +
+                           ", " + std::to_string(kSlots) + " experts, ";
+  const std::uint32_t parts = q::HcInjectPartsVec4(kHidden);
+  const std::size_t q8_bytes = q::Q8TiledBytes(kRows, kDim);
+  std::vector<std::uint8_t> up(kDim * (kRank / 32) * 34);
+  std::uint32_t state = 0x5EED5U;
+  for (std::size_t b = 0; b < up.size(); b += 34) {
+    const __half scale = __float2half_rn(1.0F / 1024.0F);
+    std::memcpy(up.data() + b, &scale, sizeof(scale));
+    for (std::size_t i = 0; i < 32; ++i) {
+      up[b + 2 + i] = static_cast<std::uint8_t>(
+          static_cast<int>((NextRandom(&state) >> 8) % 255U) - 127);
+    }
+  }
+  HipBuffer<std::uint8_t> d_up(up.size());
+  Upload(&d_up, up);
+  HipBuffer<float> d_wide(kBlock * kSlots);
+  HipBuffer<__half> d_expert(kBlock * kSlots);
+  HipBuffer<__half> d_low(std::size_t{kRows} * kRank);
+  Upload(&d_wide, MakeValues(kBlock * kSlots, 0x1234ABCDU, 1.0F));
+  q::NarrowActivations(d_wide.get(), d_expert.get(), false, kBlock * kSlots,
+                       nullptr);
+  q::NarrowActivations(d_wide.get(), d_low.get(), false,
+                       std::size_t{kRows} * kRank, nullptr);
+  HipBuffer<float> d_block(kBlock), d_shared(kBlock);
+  HipBuffer<float> d_res(kRows * kDim), d_gamma(kDim);
+  HipBuffer<float> d_inject(std::size_t{kRows} * kStreams * parts);
+  HipBuffer<float> d_inject_w(kDim * kStreams);
+  HipBuffer<float> d_weights(std::size_t{kRows} * kSlots);
+  HipBuffer<float> d_gate(std::size_t{kRows} * kGateStride);
+  Upload(&d_block, MakeValues(kBlock, 0xB10C0U, 2.0F));
+  Upload(&d_shared, MakeValues(kBlock, 0xDEADBEEFU, 1.0F));
+  Upload(&d_res, MakeValues(kRows * kDim, 0x13579U, 6.0F));
+  Upload(&d_gamma, MakeValues(kDim, 0x98765U, 0.5F, 1.0F));
+  Upload(&d_inject,
+         MakeValues(std::size_t{kRows} * kStreams * parts, 0x24680U, 0.5F));
+  Upload(&d_inject_w, MakeValues(kDim * kStreams, 0xDED1U, 0.1F));
+  Upload(&d_weights,
+         MakeValues(std::size_t{kRows} * kSlots, 0xBADC0FFEU, 0.5F, 0.5F));
+  Upload(&d_gate,
+         MakeValues(std::size_t{kRows} * kGateStride, 0xC0FFEE11U, 3.0F));
+  struct Pass {
+    HipBuffer<std::uint16_t> res{kRows * kDim}, mixed{kBlock},
+        mixed_moe{kBlock};
+    HipBuffer<__half> norm{kRows * kDim};
+    HipBuffer<std::uint8_t> q8, q8_moe;
+    HipBuffer<float> w{std::size_t{kRows} * kStreams}, inject,
+        rms{std::size_t{kRows} * kStreams};
+    Pass(std::size_t q8_bytes, std::uint32_t parts)
+        : q8(q8_bytes),
+          q8_moe(q8_bytes),
+          inject(std::size_t{kRows} * kStreams * parts) {}
+  };
+  Pass rows(q8_bytes, parts), rebuilt(q8_bytes, parts);
+  for (Pass* const p : {&rows, &rebuilt}) {
+    const bool left_out = p == &rebuilt;
+    __half* const norm = left_out ? nullptr : p->norm.get();
+    float* const rms = left_out ? p->rms.get() : nullptr;
+    CheckHip(hipMemset(p->q8.get(), 0, q8_bytes), "clear Q8");
+    CheckHip(hipMemset(p->q8_moe.get(), 0, q8_bytes), "clear Q8");
+    q::NarrowResidual(d_res.get(), p->res.get(), kRows * kDim, nullptr);
+    const auto mix = [&](HipBuffer<std::uint16_t>* mixed, bool deferred) {
+      return q::HcMixF16Gemm(d_up.get(), d_low.get(), norm, nullptr, nullptr,
+                             reinterpret_cast<__half*>(mixed->get()), nullptr,
+                             nullptr, kRows, kHidden, kRank, nullptr,
+                             q::kTokGroupDefault,
+                             left_out ? p->res.get() : nullptr, rms,
+                             left_out ? d_gamma.get() : nullptr,
+                             left_out && deferred ? d_block.get() : nullptr,
+                             left_out && deferred ? p->w.get() : nullptr);
+    };
+    if (!q::HcCombineF16Res(p->res.get(), d_block.get(), d_inject.get(), parts,
+                            d_gamma.get(), norm, p->q8.get(), kRows, kHidden,
+                            kStreams, kEps, nullptr, p->w.get(),
+                            p->inject.get(), d_inject_w.get(), rms) ||
+        !mix(&p->mixed, true))
+      throw std::runtime_error(name + "attention rejected");
+    if (!q::HcCombineMoeF16Res(p->res.get(), d_expert.get(), d_weights.get(),
+                               d_shared.get(), d_gate.get(), kGateStride,
+                               kSlots, d_inject.get(), parts, d_gamma.get(),
+                               norm, p->q8_moe.get(), kRows, kHidden, kStreams,
+                               kEps, nullptr, d_block.get(), p->w.get(),
+                               p->inject.get(), d_inject_w.get(), rms) ||
+        !mix(&p->mixed_moe, false))
+      throw std::runtime_error(name + "experts rejected");
+  }
+  ExpectBytes(&rebuilt.res, &rows.res, name + "residual");
+  ExpectBytes(&rebuilt.q8, &rows.q8, name + "Q8 norm");
+  ExpectBytes(&rebuilt.q8_moe, &rows.q8_moe, name + "experts' Q8 norm");
+  const auto apart = [&](HipBuffer<std::uint16_t>* a,
+                         HipBuffer<std::uint16_t>* b, double most,
+                         const std::string& what) {
+    const auto x = Download(a);
+    const auto y = Download(b);
+    double error = 0.0;
+    double size = 0.0;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const double u = Decode16(x[i], Form::kF16);
+      const double v = Decode16(y[i], Form::kF16);
+      error += (u - v) * (u - v);
+      size += v * v;
+    }
+    const double part = std::sqrt(error / size);
+    if (!(size > 0.0) || !(part <= most))
+      throw std::runtime_error(name + what + " apart by " +
+                               std::to_string(part));
+    std::cout << name << what << " apart by " << part << '\n';
+  };
+  apart(&rebuilt.mixed, &rows.mixed, 2e-3, "attention's mixed rows");
+  apart(&rebuilt.mixed_moe, &rows.mixed_moe, 5e-3, "experts' mixed rows");
 }
 
 /// The wave-per-row norm of 128-wide rows (256 rows and more) against the
@@ -572,9 +694,20 @@ void CheckNarrowNorm() {
 
 int main() {
   try {
-    CheckBf16();
+    CheckBf16<2048, 8>();
+    CheckBf16<2560, 7>();
+    CheckBf16<2560, 8>();
+    CheckBf16<2560, 10>();
+    CheckBf16<2560, 9>();  // the kernel for any count
     CheckNarrowNorm();
-    CheckHalfRows();
+    CheckHalfRows<2048, 8>();
+    CheckHalfRows<2560, 7>();
+    CheckHalfRows<2560, 8>();
+    CheckHalfRows<2560, 10>();
+    CheckRebuiltRows<2048, 8>();
+    CheckRebuiltRows<2560, 7>();
+    CheckRebuiltRows<2560, 8>();
+    CheckRebuiltRows<2560, 10>();
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

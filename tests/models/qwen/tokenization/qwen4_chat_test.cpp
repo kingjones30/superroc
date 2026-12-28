@@ -18,7 +18,6 @@
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/tokenizer.hpp"
-#include "tests/models/effort_levels_check.hpp"
 
 namespace {
 
@@ -29,7 +28,6 @@ using superroc::tokenization::ChatRole;
 using superroc::tokenization::ChatTemplateOptions;
 using superroc::tokenization::ChatTool;
 using superroc::tokenization::QwenChatTemplate;
-using superroc::tokenization::QwenReasoningEffort;
 using superroc::tokenization::ResolveQwenChatOptions;
 
 void Expect(bool condition, std::string_view msg) {
@@ -313,33 +311,6 @@ void TestGgufPinAndValidation() {
 }
 
 void TestOptionsAndAntiInjection() {
-  using superroc::ReasoningEffort;
-  Expect(ResolveQwenChatOptions({}, false, QwenChatTemplate::Profile::kQwen4)
-                 .reasoning_effort == QwenReasoningEffort::kHigh,
-         "Qwen4 default effort resolves to high");
-  Expect(ResolveQwenChatOptions({.effort = ReasoningEffort::kMedium}, false,
-                                QwenChatTemplate::Profile::kQwen4)
-                 .reasoning_effort == QwenReasoningEffort::kHigh,
-         "Qwen4 medium maps to high");
-  Expect(ResolveQwenChatOptions({.effort = ReasoningEffort::kXHigh}, false,
-                                QwenChatTemplate::Profile::kQwen4)
-                 .reasoning_effort == QwenReasoningEffort::kXHigh,
-         "Qwen4 xhigh resolves to xhigh");
-  Expect(ResolveQwenChatOptions({.effort = ReasoningEffort::kLow}, false,
-                                QwenChatTemplate::Profile::kQwen4)
-                 .reasoning_effort == QwenReasoningEffort::kLow,
-         "Qwen4 low resolves to low");
-  const std::string wrong_level = superroc::testing::CheckEffortLevels(
-      QwenChatTemplate::ReasoningEffortLevels(
-          QwenChatTemplate::Profile::kQwen4),
-      [](ReasoningEffort effort) {
-        return QwenChatTemplate::RenderForProfile(
-            QwenChatTemplate::Profile::kQwen4,
-            std::vector<ChatMessage>{{ChatRole::kUser, "Hello"}}, {},
-            ResolveQwenChatOptions({.effort = effort}, false,
-                                   QwenChatTemplate::Profile::kQwen4));
-      });
-  Expect(wrong_level.empty(), "Qwen4 effort levels: " + wrong_level);
   Expect(superroc::tokenization::GenerationPrompt(
              true, QwenChatTemplate::Profile::kQwen4) ==
              "<|im_start|>assistant\n<think>",

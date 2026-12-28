@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "src/core/json.hpp"
+#include "src/core/maker_profile.hpp"
 
 namespace superroc::server::orchestration {
 
@@ -44,18 +45,38 @@ struct Task {
 // Token limit of the judge run of best_of. It runs with thinking off; the
 // room above the one number is for families that write an empty thought first.
 inline constexpr std::size_t kJudgeMaxTokens = 32;
+// The judge of a model that always thinks: its thought ends early enough that
+// the number fits behind it.
+inline constexpr std::size_t kThinkingJudgeMaxTokens = 1024;
+inline constexpr std::size_t kThinkingJudgeThought = 768;
+
+// How the judge run of a model goes.
+struct Judge {
+  std::size_t max_tokens{kJudgeMaxTokens};
+  // Tokens of its thought; 0 is thinking off.
+  std::size_t thought{0};
+  // The level of its thought; empty leaves it to the model.
+  std::string effort;
+};
+
+// Thinking off, or the weakest level of a model without an off. `maker` is null
+// for a model that has no row in the makers' table.
+[[nodiscard]] Judge JudgeOf(const MakerProfile* maker);
 
 // Completion-token limits for the tasks that name none (0 in `limits`): an
 // equal part of what the others leave of `total`, `per_task` at most. runs[i]
-// is the number of candidates of task i; more than one also costs a judge.
+// is the number of candidates of task i; more than one also costs a judge of
+// `judge` tokens.
 // False, with `limits` as it was, when the named limits do not fit or the parts
 // would be too small for a reply.
 bool ShareTokenBudget(std::size_t total, std::size_t per_task,
                       std::span<const int> runs,
-                      std::vector<std::size_t>* limits);
+                      std::vector<std::size_t>* limits,
+                      std::size_t judge = kJudgeMaxTokens);
 
 struct Plan {
   std::vector<Task> tasks;
+  Judge judge;
   // Generations at once: single runs, best_of candidates and judges alike.
   std::size_t max_concurrency{4};
   // Aggregate completion-token cap, checked by the HTTP layer before Run.

@@ -3,9 +3,12 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <iostream>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -14,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -668,6 +672,54 @@ void TestChatStreamingLogprobsFollowHeldWhiteSpace() {
   check(tags, {{"I"}, {"\n", "think."}, {"Yes."}});
 }
 
+// The reply to continue_final_message stands behind the client's text: the
+// space between the two words is part of it, and a new reply still has none.
+void TestGemma4ContinuedReplyKeepsItsFirstSpace() {
+  using State = superroc::server::TextGenerationBackend::InitialOutputState;
+  for (const bool continued : {true, false}) {
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.gemma4_channels = true;
+      backend.initial_output_state_override = State::kContent;
+      backend.pieces = {" ", "important", " rivers", ".", "\n", "\n"};
+      auto response = superroc::server::HandleOpenAiChat(
+          Request(std::string(R"({"model":"test-model","messages":[
+              {"role":"user","content":"Write about the Rhine."},
+              {"role":"assistant","content":"One of the most"}],
+              "logprobs":true,"continue_final_message":)") +
+                  (continued ? "true" : "false") + R"(,"stream":)" +
+                  (stream ? "true}" : "false}")),
+          backend);
+      Expect(response.status == 200, "Gemma 4 goes on with a begun message");
+      std::string text;
+      std::string reported;
+      const auto read = [&](const superroc::json::Value& choice,
+                            const std::string& field) {
+        text += choice.find(field)->member_str("content");
+        const auto* logprobs = choice.find("logprobs");
+        if (logprobs == nullptr || logprobs->is_null())
+          return;
+        for (const auto& entry : logprobs->find("content")->items())
+          reported += entry.member_str("token");
+      };
+      if (stream) {
+        for (const auto& chunk : CollectChunks(response))
+          for (const auto& choice : chunk.find("choices")->items())
+            read(choice, "delta");
+      } else {
+        read(superroc::json::parse(response.body).find("choices")->items()[0],
+             "message");
+      }
+      const std::string want =
+          continued ? " important rivers." : "important rivers.";
+      Expect(text == want, "the front of the reply is as written: '" + text +
+                               "' for '" + want + "'");
+      if (stream)
+        Expect(reported == want, "its first space is reported: " + reported);
+    }
+  }
+}
+
 void TestChatSupportListIsAccepted() {
   FakeBackend backend;
   backend.pieces = {R"({"a": 1})"};
@@ -684,6 +736,7 @@ void TestChatSupportListIsAccepted() {
       "description": "weather", "parameters": {"type": "object"}}}] ,
     "tool_choice": "auto", "parallel_tool_calls": false,
     "response_format": {"type": "json_object"},
+    "tool_repeat_guard": ["get_weather"], "reasoning_decider": "off",
     "thinking": {"type": "disabled"}, "reasoning_effort": "none",
     "reasoning_budget_tokens": -1, "thinking_budget_tokens": -1,
     "reasoning_budget_message": "Done.",
@@ -692,7 +745,7 @@ void TestChatSupportListIsAccepted() {
     "chat_template_kwargs": {"enable_thinking": false},
     "modalities": ["text"],
     "cache_prompt": true, "return_progress": false,
-    "logprobs": true, "top_logprobs": 5
+    "logprobs": true, "top_logprobs": 5, "logit_bias": {"42": -100}
   })");
   // Every field the support list advertises must survive the parser.
   for (const std::string_view field : superroc::server::ChatAcceptedFields()) {
@@ -1911,6 +1964,45 @@ void TestInklingBlockStreamServing() {
       }
     }
   }
+  // A call is sent while the model writes it: its name once the arguments are
+  // open, then their text piece by piece. A client that shows or runs a long
+  // file otherwise sees nothing until the last byte.
+  const std::string kFile =
+      "<|message_model|>get_weather<|content_invoke_tool_json|>"
+      "{\"name\": \"get_weather\", \"args\": {\"days\": 3, \"city\": \"" +
+      std::string(200, 'x') + "\\n\\u00eb<|end_message|>\\\"q\"}}" + kEnd;
+  for (const bool offered : {true, false}) {
+    std::string text = kFile;
+    if (!offered)
+      text.replace(text.find("\"get_weather\""), 13, "\"get_weather2\"");
+    std::list<FakeBackend> backends;  // A streamed body reads its backend.
+    const auto serve = [&](std::size_t chunk) {
+      FakeBackend& backend = backends.emplace_back();
+      backend.inkling = true;
+      for (std::size_t at = 0; at < text.size(); at += chunk)
+        backend.pieces.push_back(text.substr(at, chunk));
+      return superroc::server::HandleOpenAiChat(
+          Request(tool_body("auto", chunk < text.size())), backend);
+    };
+    std::string sent;
+    serve(5).streaming_body([&](std::string_view part) {
+      sent += part;
+      return true;
+    });
+    std::size_t pieces = 0;
+    for (std::size_t at = 0;
+         (at = sent.find("\"tool_calls\":[", at)) != std::string::npos; ++at)
+      ++pieces;
+    // A tool that was not offered may be damaged text, so it waits.
+    Expect(offered ? pieces > 20 : pieces == 1,
+           "an offered Inkling call arrives piece by piece");
+    const auto whole = collect(serve(text.size()), false);
+    const auto joined = collect(serve(5), true);
+    Expect(whole.calls.size() == 1 && joined.calls.size() == 1 &&
+               joined.calls[0].find("function")->member_str("arguments") ==
+                   whole.calls[0].find("function")->member_str("arguments"),
+           "the pieces of an Inkling call join to the whole call");
+  }
 }
 
 void TestGlmCallRenamesTheOneUnknownKeyToTheMissingRequiredField() {
@@ -2548,6 +2640,38 @@ void TestHistoricalTypedArgumentsUseTojson() {
          "Typed historical integers render in decimal");
 }
 
+void TestNullableAssistantToolHistory() {
+  // Clients that serialize unset optional fields replay tool_calls as null.
+  const std::string prefix =
+      R"({"role":"assistant","content":"recorded","reasoning_content":"ok")";
+  for (const auto suffix :
+       {"", R"(,"tool_calls":null)", R"(,"tool_calls":[])"}) {
+    const auto item = superroc::json::parse(prefix + suffix + "}");
+    superroc::tokenization::ChatMessage message;
+    superroc::core::ImageReadBudget budget;
+    std::string error;
+    Expect(superroc::server::ParseOpenAiResponseMessage(item, &message, budget,
+                                                        &error) &&
+               message.role == superroc::tokenization::ChatRole::kAssistant &&
+               message.content == "recorded" && message.thought == "ok" &&
+               message.tool_calls.empty(),
+           "Absent, null and empty assistant tool lists replay the same turn");
+  }
+  for (const auto source :
+       {R"({"role":"user","content":"hi","tool_calls":null})",
+        R"({"role":"assistant","content":"hi","tool_calls":false})",
+        R"({"role":"assistant","content":"hi","tool_calls":{}})",
+        R"({"role":"assistant","content":"hi","tool_calls":[null]})"}) {
+    superroc::tokenization::ChatMessage message;
+    superroc::core::ImageReadBudget budget;
+    std::string error;
+    Expect(!superroc::server::ParseOpenAiResponseMessage(
+               superroc::json::parse(source), &message, budget, &error) &&
+               !error.empty(),
+           "Malformed tool lists and tool lists on other roles stay invalid");
+  }
+}
+
 void TestMalformedHistoricalFunctions() {
   for (const auto source :
        {R"({"arguments":"{}"})", R"({"name":"","arguments":"{}"})",
@@ -2775,6 +2899,220 @@ void TestQwenToolBoundariesAndSchema() {
         }
       }
     }
+  }
+}
+
+void TestToolRepeatGuard() {
+  using superroc::json::parse;
+  using superroc::server::ChatRequest;
+  using superroc::server::HandleOpenAiChat;
+  auto history = [](std::string_view mode) {
+    auto request = superroc::json::parse(R"({
+        "messages":[{"role":"user","content":"save"}],
+        "tools":[{"type":"function","function":{"name":"write_file","parameters":{"type":"object"}}}]
+    })");
+    if (mode != "absent")
+      request["tool_repeat_guard"] = superroc::json::parse(R"(["write_file"])");
+    auto batch =
+        superroc::json::parse(R"({"role":"assistant","content":null})");
+    for (int i = 0; i < (mode == "two" ? 2 : 3); ++i) {
+      const auto id = std::to_string(mode == "duplicate id" && i == 2 ? 0 : i);
+      auto assistant =
+          superroc::json::parse(R"({"role":"assistant","content":null})");
+      auto call =
+          superroc::json::parse(R"({"function":{"name":"write_file"}})");
+      call["id"] = id;
+      call["function"]["arguments"] =
+          mode == "type" && i == 1 ? R"({"value":"1"})" : R"({"value":1})";
+      if (mode == "decimal" && i == 1)
+        call["function"]["arguments"] = R"({"value":1.0000000000000001})";
+      if (mode == "nested decimal")
+        call["function"]["arguments"] =
+            i == 2 ? R"({"value":[{"x":9007199254740993.0}]})"
+                   : R"({"value":[{"x":9007199254740992.0}]})";
+      if (mode == "exponent" && i == 0)
+        call["function"]["arguments"] = R"({"value":1e0})";
+      if (mode == "formatted")
+        call["function"]["arguments"] =
+            i == 1 ? R"({ "value" : "\u0041" })" : R"({"value":"A"})";
+      if (mode == "same decimal")
+        call["function"]["arguments"] = R"({"value":1.0000000000000001})";
+      if (mode == "one turn") {
+        batch["tool_calls"].push_back(call);
+        continue;
+      }
+      if (mode == "progress" && i == 1)
+        assistant["content"] = "This time the destination exists.";
+      if (mode == "assistant parts" || mode == "assistant split" ||
+          mode == "assistant mixed" || mode == "assistant type") {
+        assistant["content"] = parse(
+            R"([{"type":"text","text":"a"},{"type":"text","text":"bc"}])");
+        if (i == 1 && mode == "assistant split")
+          assistant["content"] = parse(
+              R"([{"type":"text","text":"ab"},{"type":"text","text":"c"}])");
+        if (i == 2 && mode == "assistant mixed")
+          assistant["content"] = "abc";
+        if (i == 0 && mode == "assistant type")
+          assistant["content"] = parse(
+              R"([{"type":"input_text","text":"a"},{"type":"text","text":"bc"}])");
+      }
+      if (mode == "assistant absent" && i == 1)
+        assistant = parse(R"({"role":"assistant"})");
+      if (mode == "oversize")
+        call["function"]["arguments"] =
+            std::string(R"({"value":")") + std::string(65537, 'x') + R"("})";
+      assistant["tool_calls"].push_back(call);
+      if (mode == "multiple" && i == 1)
+        assistant["tool_calls"].push_back(call);
+      auto result =
+          superroc::json::parse(R"({"role":"tool","content":"saved"})");
+      result["tool_call_id"] = mode == "unlinked" && i == 1 ? "wrong" : id;
+      if (mode == "blank")
+        result["content"] = " ";
+      if (mode == "nbsp")
+        result["content"] = "\u00a0";
+      if (mode == "blank parts")
+        result["content"] = superroc::json::parse(
+            R"([{"type":"text","text":"\t\u00a0"},{"type":"text","text":"\u3000\n"}])");
+      if (mode == "unicode spaces")
+        result["content"] =
+            "\u0085\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+            "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
+      if (mode == "padded result")
+        result["content"] = "\u2009\u3000\u597d\u00a0";
+      if ((mode == "changed" && i == 0) || (mode == "latest changed" && i == 2))
+        result["content"] = "retry";
+      if (mode == "same parts" || mode == "different parts" ||
+          mode == "mixed parts" || mode == "part type") {
+        result["content"] = superroc::json::parse(
+            R"([{"type":"text","text":"1"},{"type":"text","text":"23"}])");
+        if (i == 1 && mode == "different parts")
+          result["content"] = superroc::json::parse(
+              R"([{"type":"text","text":"12"},{"type":"text","text":"3"}])");
+        if (i == 1 && mode == "mixed parts")
+          result["content"] = "123";
+        if (i == 1 && mode == "part type")
+          result["content"] = superroc::json::parse(
+              R"([{"type":"input_text","text":"1"},{"type":"text","text":"23"}])");
+      }
+      if (mode == "file with null" || mode == "file with text") {
+        // These files differ by a BOM or a final newline. Rendering loses
+        // both distinctions. A stray text field must not override the file.
+        auto part = superroc::json::parse(
+            R"({"type":"file","file":{"filename":"a.txt"},"text":null})");
+        part["file"]["file_data"] = i == 0   ? "YWJj"
+                                    : i == 1 ? "YWJjCg=="
+                                             : "77u/YWJj";
+        if (mode == "file with text")
+          part["text"] = "same";
+        result["content"] = superroc::json::parse("[]");
+        result["content"].push_back(part);
+      }
+      if (mode == "user" && i == 1)
+        request["messages"].push_back(
+            superroc::json::parse(R"({"role":"user","content":"again"})"));
+      request["messages"].push_back(assistant);
+      request["messages"].push_back(result);
+    }
+    if (mode == "one turn") {
+      request["messages"].push_back(batch);
+      for (int i = 2; i >= 0; --i) {
+        auto result =
+            superroc::json::parse(R"({"role":"tool","content":"saved"})");
+        result["tool_call_id"] = std::to_string(i);
+        request["messages"].push_back(result);
+      }
+    }
+    return request;
+  };
+  for (bool stream : {false, true}) {
+    for (std::string_view mode : {"guard",
+                                  "absent",
+                                  "two",
+                                  "unlinked",
+                                  "duplicate id",
+                                  "blank",
+                                  "nbsp",
+                                  "blank parts",
+                                  "unicode spaces",
+                                  "padded result",
+                                  "type",
+                                  "changed",
+                                  "latest changed",
+                                  "same parts",
+                                  "different parts",
+                                  "mixed parts",
+                                  "part type",
+                                  "one turn",
+                                  "progress",
+                                  "oversize",
+                                  "multiple",
+                                  "user",
+                                  "other",
+                                  "parallel",
+                                  "required",
+                                  "forced",
+                                  "schema",
+                                  "file with null",
+                                  "file with text",
+                                  "assistant parts",
+                                  "assistant absent",
+                                  "assistant split",
+                                  "assistant mixed",
+                                  "assistant type",
+                                  "decimal",
+                                  "nested decimal",
+                                  "exponent",
+                                  "formatted",
+                                  "same decimal"}) {
+      auto body = history(mode);
+      body["stream"] = stream;
+      if (mode == "other")
+        body["tool_repeat_guard"] = parse(R"(["read_file"])");
+      if (mode == "parallel")
+        body["parallel_tool_calls"] = true;
+      if (mode == "required")
+        body["tool_choice"] = "required";
+      if (mode == "forced")
+        body["tool_choice"] =
+            parse(R"({"type":"function","function":{"name":"write_file"}})");
+      if (mode == "schema")
+        body["response_format"] = parse(R"({"type":"json_object"})");
+      FakeBackend backend;
+      backend.pieces = {
+          "<tool_call><function=write_file></function></tool_call>"};
+      const auto response = HandleOpenAiChat(Request(body.dump()), backend);
+      std::string output = response.body;
+      if (response.streaming_body)
+        response.streaming_body([&](std::string_view part) {
+          output += part;
+          return true;
+        });
+      const auto& chat = backend.last_request;
+      const bool guarded =
+          mode == "guard" || mode == "same parts" || mode == "padded result" ||
+          mode == "assistant parts" || mode == "assistant absent" ||
+          mode == "formatted" || mode == "same decimal";
+      Expect(
+          response.status == 200 && chat.tools.empty() == guarded &&
+              chat.constrained_tools != guarded &&
+              (chat.tool_choice == ChatRequest::ToolChoice::kNone) == guarded &&
+              chat.messages.size() == body["messages"].size(),
+          std::string("repeat guard policy: ") + std::string(mode));
+      if (mode != "schema")
+        Expect((output.find("\"tool_calls\":") == std::string::npos) == guarded,
+               "only a guarded loop suppresses the next structured action");
+    }
+  }
+  for (const char* bad : {"true", R"([""])", "[1]"}) {
+    auto body = history("guard");
+    body["tool_repeat_guard"] = parse(bad);
+    FakeBackend backend;
+    const auto response = HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 400 &&
+               response.body.find("invalid_tool_repeat_guard") !=
+                   std::string::npos,
+           "validate tool repeat guard names before generation");
   }
 }
 
@@ -3293,6 +3631,100 @@ void TestMuseAtemNamesAreDecoded() {
          "a quoted parameter name reaches the client decoded");
   Expect(arguments.member_str("a&b") == "x &amp; y",
          "the parameter value is passed through as the model wrote it");
+}
+
+void TestMuseCallsAreSentWhileTheyAreWritten() {
+  const std::string text =
+      "<|start|>assistant to=self<|message|>Two files.<|eom|>"
+      "<|start|>assistant to=write<|message|><atem:function_calls>\n"
+      "<atem:invoke name=\"write\">\n"
+      "<atem:parameter name=\"mode\">420</atem:parameter>\n"
+      "<atem:parameter name=\"text\">" +
+      std::string(200, 'x') +
+      "\n\"q\" \\ </atem:para <b>\xC3\xAB</atem:parameter>\n"
+      "</atem:invoke>\n"
+      "<atem:invoke name=\"write\">\n"
+      "<atem:parameter name=\"text\">b</atem:parameter>\n"
+      "</atem:invoke>\n</atem:function_calls><|eot|>";
+  std::list<FakeBackend> backends;  // A streamed body reads its backend.
+  const auto serve = [&](std::size_t chunk, std::string_view reply) {
+    FakeBackend& backend = backends.emplace_back();
+    backend.muse = true;
+    backend.native_tools = true;
+    for (std::size_t at = 0; at < reply.size(); at += chunk)
+      backend.pieces.push_back(std::string(reply.substr(at, chunk)));
+    if (!reply.ends_with("<|eot|>"))
+      backend.finish_reason =
+          superroc::server::TextGenerationBackend::FinishReason::kLength;
+    auto body = superroc::json::parse(R"({
+      "model":"test-model",
+      "messages":[{"role":"user","content":"write two files"}],
+      "tools":[{"type":"function","function":{
+        "name":"write","description":"Write",
+        "parameters":{"type":"object","properties":{
+          "text":{"type":"string"},"mode":{"type":"integer"}}}}}]})");
+    body["stream"] = chunk < reply.size();
+    return superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+  };
+  const auto whole = superroc::json::parse(serve(text.size(), text).body);
+  const auto& calls = whole.find("choices")
+                          ->items()[0]
+                          .find("message")
+                          ->find("tool_calls")
+                          ->items();
+  Expect(calls.size() == 2, "both calls are read from the whole reply");
+  const auto streamed = [&](std::size_t chunk, std::string_view reply) {
+    std::vector<std::string> arguments;
+    std::size_t pieces = 0;
+    std::string sent;
+    serve(chunk, reply).streaming_body([&](std::string_view part) {
+      sent += part;
+      return true;
+    });
+    for (std::size_t at = 0;
+         (at = sent.find("data: {", at)) != std::string::npos;) {
+      const auto end = sent.find('\n', at);
+      const auto event =
+          superroc::json::parse(sent.substr(at + 6, end - at - 6));
+      at = end;
+      const auto* choices = event.find("choices");
+      if (!choices || choices->empty())
+        continue;
+      const auto* delta = choices->items()[0].find("delta");
+      const auto* found = delta ? delta->find("tool_calls") : nullptr;
+      if (!found)
+        continue;
+      ++pieces;
+      for (const auto& call : found->items()) {
+        const auto index =
+            static_cast<std::size_t>(call.find("index")->as_double(0));
+        if (index == arguments.size())
+          arguments.emplace_back();
+        arguments.at(index) += call.find("function")->member_str("arguments");
+      }
+    }
+    return std::pair(pieces, arguments);
+  };
+  for (const std::size_t chunk : {1U, 2U, 3U, 5U, 7U, 64U}) {
+    const auto [pieces, arguments] = streamed(chunk, text);
+    // Two calls; the first starts once 128 bytes of it are written.
+    Expect(pieces > (chunk < 64 ? 12U : 2U),
+           "a Muse call arrives piece by piece");
+    Expect(
+        arguments.size() == 2 &&
+            arguments[0] ==
+                calls[0].find("function")->member_str("arguments") &&
+            arguments[1] == calls[1].find("function")->member_str("arguments"),
+        "the pieces of a Muse call join to the whole call");
+  }
+  // Wherever the token limit cuts the reply, what was sent is the start of the
+  // whole call.
+  const auto first = calls[0].find("function")->member_str("arguments");
+  for (std::size_t cut = 60; cut < text.size(); cut += 9) {
+    const auto [pieces, arguments] = streamed(4, text.substr(0, cut));
+    Expect(arguments.empty() || first.starts_with(arguments[0]),
+           "a cut Muse call is the start of the whole one");
+  }
 }
 
 void TestMuseSpacedSelfRecipientIsNotATool() {
@@ -3983,9 +4415,9 @@ void TestBackendSamplingDefaults() {
 }
 
 void TestModelSamplingDefaults() {
-  using superroc::sampling::TextModelPreset;
+  using superroc::MakerModel;
   FakeBackend backend;
-  backend.defaults.model = TextModelPreset::kQwen38;
+  backend.defaults.model = MakerModel::kQwen38;
   backend.defaults.supplied = {};
   auto constraint = std::make_shared<superroc::sampling::TokenConstraint>();
   constraint->grammar = superroc::sampling::JsonConstraint::Object();
@@ -4035,7 +4467,7 @@ void TestModelSamplingDefaults() {
   Expect(config.temperature == 0.0F && config.presence_penalty == 0.0F &&
              config.top_k == 40,
          "Explicit request zero overrides server and model presets");
-  backend.defaults.model = TextModelPreset::kDeepSeekV4Flash;
+  backend.defaults.model = MakerModel::kDeepSeekV4Flash;
   backend.defaults.supplied = {};
   for (const bool thinking : {false, true}) {
     backend.reasoning_defaults_value.enabled = thinking;
@@ -4299,7 +4731,7 @@ void TestUnsupportedSamplingControlsAreRejected() {
        {"draft_temperature", "temperature_draft", "draft_top_k", "draft_top_p",
         "draft_min_p", "draft_seed", "draft_policy", "samplers", "typical_p",
         "tfs_z", "mirostat", "dynatemp_range", "xtc_probability",
-        "dry_multiplier", "top_n_sigma", "logit_bias"}) {
+        "dry_multiplier", "top_n_sigma"}) {
     auto request = Request(
         R"({"model":"test-model","messages":[{"role":"user","content":"hello"}]})");
     auto body = superroc::json::parse(request.body);
@@ -4310,6 +4742,97 @@ void TestUnsupportedSamplingControlsAreRejected() {
                response.body.find("unsupported_sampling") != std::string::npos,
            "unsupported sampling must not be silently ignored");
   }
+}
+
+// Text files inside a request become text of the prompt, on both APIs alike;
+// everything that is no text is refused by name.
+void TestTextFiles() {
+  using superroc::json::parse;
+  const auto chat = [](const std::string& file, const std::string& role,
+                       std::string* error) {
+    superroc::tokenization::ChatMessage message;
+    superroc::core::ImageReadBudget budget;
+    // The same file as a Chat Completions part and as a Responses part.
+    const auto item =
+        parse(R"({"type":"message","role":")" + role +
+              R"(","content":[{"type":"input_text","text":"Sum:"},)"
+              R"({"type":"input_file",)" +
+              file + R"(},{"type":"input_text","text":"Thanks"}]})");
+    return superroc::server::ParseOpenAiResponseMessage(item, &message, budget,
+                                                        error)
+               ? message.content
+               : std::string("refused");
+  };
+  std::string error;
+  // "a,b\n1,2\n", with and without a data URL, and with a wrong media type.
+  for (const std::string data :
+       {"data:text/csv;base64,YSxiCjEsMgo=", "YSxiCjEsMgo=",
+        "data:application/octet-stream;base64,YSxiCjEsMgo="}) {
+    Expect(chat(R"("filename":"t.csv","file_data":")" + data + "\"", "user",
+                &error) ==
+               "Sum:\n<document>\n<title>t.csv</title>\na,b\n1,2\n"
+               "</document>\nThanks",
+           "the text of the file, with its name: " + data);
+  }
+  // "Zürich" in UTF-8 behind a byte order mark, and no name.
+  Expect(chat(R"("file_data":"77u/WsO8cmljaA==")", "user", &error) ==
+             "Sum:\n<document>\nZ\xC3\xBCrich\n</document>\nThanks",
+         "a file without a name");
+  for (const auto& [file, why] :
+       std::initializer_list<std::pair<std::string, std::string>>{
+           {R"("filename":"p.pdf","file_data":"JVBERi0xLjcK")",
+            "'p.pdf' is a PDF"},
+           {R"("filename":"x.bin","file_data":"AAEC")",
+            "'x.bin' is not a text file"},
+           {R"("filename":"l1.txt","file_data":"WvxyaWNo")",
+            "'l1.txt' is not a text file"},
+           {R"("filename":"x","file_data":"abc")", "not valid base64"},
+           {R"("filename":"x","file_data":"data:text/plain,hi")",
+            "must be base64-encoded"},
+           {R"("file_id":"file-1")", "'file_id' is not supported"},
+           {R"("file_url":"https://a/b.txt")", "'file_url' is not supported"},
+           {R"("filename":"x")", "'file_data'"}}) {
+    error.clear();
+    Expect(chat(file, "user", &error) == "refused" &&
+               error.find(why) != std::string::npos,
+           "refused by name: " + why + " | " + error);
+  }
+  Expect(chat(R"("file_data":"YQ==")", "assistant", &error) == "refused",
+         "an assistant sends no files");
+}
+
+void TestLogitBias() {
+  FakeBackend backend;
+  const auto send = [&](const std::string& bias) {
+    return superroc::server::HandleOpenAiChat(
+        Request(R"({"model":"test-model","messages":[{"role":"user",
+            "content":"hello"}],"logit_bias":)" +
+                bias + "}"),
+        backend);
+  };
+  Expect(send(R"({"42":-100,"7":1.5,"9":0})").status == 200,
+         "token ids with numbers");
+  const auto bias = backend.last_sampling.logit_bias;
+  Expect(bias && bias->entries ==
+                     std::vector<std::pair<superroc::sampling::TokenId, float>>{
+                         {7, 1.5F}, {42, -100.0F}},
+         "the bias reaches the sampler, ordered and without zeros");
+  for (const char* none : {"null", "{}", R"({"42":0})"}) {
+    Expect(send(none).status == 200 && !backend.last_sampling.logit_bias,
+           std::string("nothing to add: ") + none);
+  }
+  const int calls = backend.chat_calls;
+  for (const char* wrong :
+       {"0.8", "true", "[[42,1]]", R"({"the":1})", R"({"-1":1})",
+        R"({"4.0":1})", R"({" 4":1})", R"({"":1})", R"({"99999999999":1})",
+        R"({"42":101})", R"({"42":-100.5})", R"({"42":"1"})", R"({"42":null})",
+        R"({"42":1,"042":2})"}) {
+    const auto response = send(wrong);
+    Expect(response.status == 400 &&
+               response.body.find("invalid_logit_bias") != std::string::npos,
+           std::string("a bias that cannot be read is refused: ") + wrong);
+  }
+  Expect(backend.chat_calls == calls, "a refused bias writes nothing");
 }
 
 void TestNeutralSamplerFieldsAreAccepted() {
@@ -8253,6 +8776,7 @@ void TestBracketDenseContent() {
 }
 
 struct ToolBoundaryOutput {
+  std::size_t argument_deltas{0};
   std::string content, reasoning, finish;
   std::vector<std::string> arguments, names;
   bool failed{false};
@@ -8345,6 +8869,8 @@ ToolBoundaryOutput ToolBoundaryRequest(
         out.reasoning += message->member_str("reasoning_content");
         if (const auto* calls = message->find("tool_calls")) {
           Expect(!terminal, "tool deltas precede the terminal event");
+          if (stream)
+            ++out.argument_deltas;
           AppendToolDeltas(chat_calls, *calls, stream);
         }
         if (!choice.member_str("finish_reason").empty()) {
@@ -8393,6 +8919,7 @@ ToolBoundaryOutput ToolBoundaryRequest(
         const auto* delta = event.find("delta");
         if (api == 1 || delta->member_str("type") == "input_json_delta") {
           Expect(tools.contains(index), "arguments follow their tool header");
+          ++out.argument_deltas;
           out.arguments[tools.at(index)] +=
               api == 1 ? event.member_str("delta")
                        : delta->member_str("partial_json");
@@ -8435,6 +8962,153 @@ ToolBoundaryOutput ToolBoundaryRequest(
   }
   Expect(terminal || out.failed, "stream terminates or reports its error");
   return out;
+}
+
+void TestFlintStreamsStringArguments() {
+  using Format = superroc::sampling::JsonConstraint::ToolFormat;
+  const auto format = Format::kFlint;
+  const auto split = [](std::string_view text, std::size_t size) {
+    std::vector<std::string> pieces;
+    for (std::size_t i = 0; i < text.size(); i += size)
+      pieces.emplace_back(text.substr(i, size));
+    return pieces;
+  };
+  const std::string start =
+      "<tool_call>record<arg_key>data</arg_key><arg_value>";
+  const auto value =
+      std::string(360, 'x') + "\n\"quote\" \\ </arg_va <b>\xC3\xAB\n";
+  const auto open = start +
+                    "{\"n\":1}</arg_value>"
+                    "<arg_key>text</arg_key><arg_value>" +
+                    value;
+  const auto full = open + "</arg_value></tool_call>";
+  auto expected = superroc::json::parse(R"({"data":{"n":1}})");
+  expected["text"] = value;
+  for (const int api : {0, 1, 2}) {
+    const auto whole = ToolBoundaryRequest({full}, format, api, false);
+    Expect(!whole.failed &&
+               whole.arguments == std::vector<std::string>{expected.dump()},
+           "buffered Flint arguments keep typed values and text");
+    for (const int size : {1, 7, 19}) {
+      const auto streamed =
+          ToolBoundaryRequest(split(full, size), format, api, true);
+      Expect(!streamed.failed && streamed.content.empty() &&
+                 streamed.names == std::vector<std::string>{"record"} &&
+                 streamed.arguments == whole.arguments &&
+                 streamed.argument_deltas > 8,
+             "Flint split arguments stream before the envelope closes");
+    }
+    const auto interrupted = [&](const std::string& raw) {
+      return ToolBoundaryRequest(split(raw, 7), format, api, true,
+                                 FakeBackend::InitialOutputState::kContent,
+                                 FakeBackend::FinishReason::kLength);
+    };
+    const auto cut = interrupted(open + "</arg_val");
+    Expect(!cut.failed && cut.argument_deltas > 8 &&
+               cut.arguments.size() == 1 &&
+               expected.dump().starts_with(cut.arguments.front()),
+           "Flint withholds a fragmented closing tag on interruption");
+    bool invalid = false;
+    try {
+      (void)superroc::json::parse(cut.arguments.front());
+    } catch (const std::exception&) {
+      invalid = true;
+    }
+    Expect(invalid, "a cut Flint call is not executable JSON");
+    const auto typed =
+        interrupted(start + "{\"field\":\"" + std::string(300, 'x'));
+    Expect(!typed.failed && typed.arguments.empty(),
+           "incomplete typed JSON waits for the full Flint call");
+    const auto envelope = interrupted(
+        R"(<tool_call>{"name":"record","arguments":{"text":")" + value);
+    const auto unknown = interrupted(
+        "<tool_call>record<arg_key>other</arg_key><arg_value>" + value);
+    Expect(!envelope.failed && envelope.arguments.empty() && !unknown.failed &&
+               unknown.arguments.empty(),
+           "Flint leaves fallback JSON and unknown keys buffered");
+  }
+}
+
+void TestFlintCallMarkersInsideStringArguments() {
+  using Constraint = superroc::sampling::JsonConstraint;
+  const auto format = Constraint::ToolFormat::kFlint;
+  const auto record = Constraint::ToolParameters(
+      superroc::json::parse(
+          R"({"type":"object","properties":{"text":{"type":"string"},"data":{"type":"object"}},"additionalProperties":false})"),
+      false, format);
+  const auto noop = Constraint::ToolParameters(
+      superroc::json::parse(
+          R"({"type":"object","properties":{},"additionalProperties":false})"),
+      false, format);
+  const auto grammar = Constraint::WithTools(
+      nullptr, {{"record", record}, {"noop", noop}}, false, true, format);
+  const std::string open =
+      "<tool_call>record<arg_key>text</arg_key><arg_value>";
+  const std::string next = "<tool_call>noop</tool_call>";
+  for (const std::size_t size : {0, 141}) {
+    const auto text = std::string(size, 'x') + "\"</tool_call>\",\"猫☕\"" +
+                      next + " | </arg_val \\\n";
+    auto expected = superroc::json::Value::object();
+    expected["text"] = text;
+    const auto prefix = open + text;
+    const auto reply = prefix + "</arg_value></tool_call>" + next;
+    Expect(Accepts(*grammar, reply), "Flint permits markers inside data");
+    std::vector<std::string> bytes;
+    for (char c : reply)
+      bytes.emplace_back(1, c);
+    for (int api : {0, 1, 2}) {
+      const auto full = ToolBoundaryRequest({reply}, format, api, false);
+      const auto stream = ToolBoundaryRequest(bytes, format, api, true);
+      Expect(!full.failed && !stream.failed && full.content.empty() &&
+                 stream.content.empty() &&
+                 full.names == std::vector<std::string>{"record", "noop"} &&
+                 full.arguments ==
+                     std::vector<std::string>{expected.dump(), "{}"} &&
+                 stream.names == full.names &&
+                 stream.arguments == full.arguments,
+             "Flint reads through the real argument close and keeps the next "
+             "call");
+      const auto cut =
+          ToolBoundaryRequest({prefix}, format, api, true,
+                              FakeBackend::InitialOutputState::kContent,
+                              FakeBackend::FinishReason::kLength);
+      Expect(!cut.failed && cut.content.empty() && cut.names.size() <= 1 &&
+                 (cut.names.empty() ||
+                  (cut.names.front() == "record" &&
+                   expected.dump().starts_with(cut.arguments.front()) &&
+                   cut.arguments.front().size() < expected.dump().size())),
+             "a nested example cannot complete a truncated call");
+    }
+  }
+
+  const std::string object =
+      R"({"nested":["escaped \" \\ </arg_value>","</arg_value>猫"]})";
+  const auto typed =
+      "<tool_call>record<arg_key>data</arg_key><arg_value>" + object;
+  const auto reply = typed + "</arg_value></tool_call>" + next;
+  Expect(Accepts(*grammar, reply), "Flint permits literal tags in JSON");
+  const std::vector<std::string> arguments = {"{\"data\":" + object + "}",
+                                              "{}"};
+  std::vector<std::string> pieces;
+  for (char c : reply)
+    pieces.emplace_back(1, c);
+  for (int api : {0, 1, 2}) {
+    const auto full = ToolBoundaryRequest({reply}, format, api, false);
+    const auto stream = ToolBoundaryRequest(pieces, format, api, true);
+    Expect(!full.failed && !stream.failed && full.content.empty() &&
+               stream.content.empty() &&
+               full.names == std::vector<std::string>{"record", "noop"} &&
+               stream.names == full.names && full.arguments == arguments &&
+               stream.arguments == arguments,
+           "Flint only closes typed JSON outside quoted strings");
+    constexpr std::string_view close = "</arg_value>";
+    const auto cut = ToolBoundaryRequest(
+        {typed.substr(0, typed.rfind(close) + close.size())}, format, api, true,
+        FakeBackend::InitialOutputState::kContent,
+        FakeBackend::FinishReason::kLength);
+    Expect(!cut.failed && cut.content.empty() && cut.arguments.empty(),
+           "a literal JSON tag never completes the interrupted argument");
+  }
 }
 
 void TestToolTagBoundaries() {
@@ -9583,18 +10257,67 @@ void TestUnknownToolNamesKeptWithAuto() {
         std::string("an offered name with signs is called, ") + choice);
   }
 }
+
+// The time of a long tool list follows its length, not the names in it.
+void TestTimeOfLongToolLists() {
+  constexpr std::size_t kNames = 10000;
+  std::vector<std::string> plain;
+  std::unordered_set<std::string> table;
+  for (std::size_t i = 0; i < kNames; ++i) {
+    plain.push_back(std::to_string(10000000 + i));
+    table.insert(plain.back());
+  }
+  std::vector<std::string> unfavourable;
+  for (std::uint64_t number = 0; unfavourable.size() < kNames; ++number) {
+    std::string name(8, 'A');
+    for (std::size_t i = 0; i < name.size(); ++i)
+      name[i] = static_cast<char>('A' + (number >> (4 * i)) % 16);
+    if (std::hash<std::string>{}(name) % table.bucket_count() == 0)
+      unfavourable.push_back(std::move(name));
+  }
+  const auto milliseconds = [](const std::vector<std::string>& names) {
+    std::string body = R"({"tools":[)";
+    for (const std::string& name : names)
+      body += (body.ends_with('[') ? R"({"type":"function","name":")"
+                                   : R"(,{"type":"function","name":")") +
+              name + "\"}";
+    const auto parsed = superroc::json::parse(body + "]}");
+    superroc::server::ChatRequest request;
+    const auto start = std::chrono::steady_clock::now();
+    const auto refused =
+        superroc::server::ParseOpenAiResponseControls(parsed, &request);
+    const std::chrono::duration<double, std::milli> spent =
+        std::chrono::steady_clock::now() - start;
+    Expect(!refused && request.tools.size() == names.size(),
+           "A long tool list is accepted");
+    return spent.count();
+  };
+  const double usual = milliseconds(plain);
+  const double chosen = milliseconds(unfavourable);
+  if (chosen > 10 * usual + 100)
+    std::cerr << kNames << " tools took " << chosen << " ms, others " << usual
+              << " ms\n";
+  Expect(chosen <= 10 * usual + 100,
+         "The names in a tool list do not decide its time");
+}
+
 int main() {
+  TestTimeOfLongToolLists();
   TestGemma4StructuredReplyKeepsItsChannels();
+  TestGemma4ContinuedReplyKeepsItsFirstSpace();
   TestOwnCallsStreamWhileWritten();
   TestUnknownToolNamesKeptWithAuto();
   TestToolCallRenderParseRoundTrip();
   TestLing3NativeToolCallsParseWithoutGrammar();
   TestInklingBlockStreamServing();
   TestGlmCallRenamesTheOneUnknownKeyToTheMissingRequiredField();
+  TestFlintStreamsStringArguments();
+  TestFlintCallMarkersInsideStringArguments();
   TestToolTagBoundaries();
   TestStreamingQuotedAndMalformedTools();
   TestIncrementalToolArguments();
   TestHistoricalTypedArgumentsUseTojson();
+  TestNullableAssistantToolHistory();
   TestStreamingPromptProgress();
   TestResponsesPromptProgress();
   TestToolMarkersInsideConstrainedReasoning();
@@ -9625,6 +10348,7 @@ int main() {
   TestCancelledBufferedReplyIsAnError();
   TestCachePromptOption();
   TestToolChoiceEnforcement();
+  TestToolRepeatGuard();
   TestStreamingIsLive();
   TestChatLogprobsValidation();
   TestChatLogprobsNonStreamingShape();
@@ -9643,6 +10367,8 @@ int main() {
   TestFlatToolFieldsReachTemplate();
   TestAllSamplingControlsReachBackend();
   TestUnsupportedSamplingControlsAreRejected();
+  TestTextFiles();
+  TestLogitBias();
   TestNeutralSamplerFieldsAreAccepted();
   TestSamplingRanges();
   TestAssistantReasoningContentReachesBackend();
@@ -9675,6 +10401,7 @@ int main() {
   TestLfm2RequiredCallNeverLeaksAsContent();
   TestMuseToolRecipientMatchesBothTransports();
   TestMuseAtemNamesAreDecoded();
+  TestMuseCallsAreSentWhileTheyAreWritten();
   TestMuseSpacedSelfRecipientIsNotATool();
   TestFlintArgValueKeepsDataNewlines();
   TestMiniCpm5StructuredToolCalls();

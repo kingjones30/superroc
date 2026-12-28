@@ -32,8 +32,8 @@
 //
 // Exactness: a code of any step set (fp4_steps.hpp) is at most 20 with at
 // most 4 significant bits, the ue4m3 scale has 4: the product has at most 8,
-// exactly representable in F16, and its range ([2^-12, 2400]) sits inside
-// F16's.
+// exactly representable in F16, and its range ([2^-14, 2400]) sits inside
+// F16's normal numbers.
 //
 // The F16 codes of every nibble have a zero low byte, so a code is one table
 // byte shifted to the F16 high position; the magic-number trick used for Q8_0
@@ -382,6 +382,29 @@ std::size_t Fp4DenseShortTokens();
 /// (fp4_lane_gemm.inc) for this shape on the current device.
 bool Fp4DenseLaneGemmTakes(std::size_t batch, std::size_t m, std::size_t k);
 
+/// The Qwen 27B long-prompt lane route: the 256x128 register-weight
+/// tile with the large tile's K order (kOwnStart), bit-identical to
+/// the Qwen large tile. It takes products of up to 6,144 columns, and wider
+/// ones where the GPU has no IOMMU (gpu_iommu.hpp); SUPERROC_QWEN_FP4_LANE "1"
+/// gives it every width, "0" none. It takes
+/// only shapes the large tile takes today at batch >= 512, m a
+/// multiple of 256 (128 for the pair), k a multiple of 256, gfx1151.
+/// Types 130/131 arrive as 100/101 (the reader remaps them and selects
+/// the step set the decode tables read), so they route the same way.
+std::size_t QwenFp4LaneMostColumns();
+bool QwenFp4LaneStoreGemm(const void* w, const __half* x, float* y,
+                          std::size_t batch, std::size_t m, std::size_t k,
+                          bool fast, hipStream_t stream);
+bool QwenFp4LaneHalfGemm(const void* w, const __half* x, __half* y,
+                         std::size_t batch, std::size_t m, std::size_t k,
+                         bool fast, hipStream_t stream);
+bool QwenFp4LaneResidualGemm(const void* w, const __half* x, float* y,
+                             std::size_t batch, std::size_t m, std::size_t k,
+                             bool fast, hipStream_t stream);
+bool QwenFp4LanePairGemm(const void* gate, const void* up, const __half* x,
+                         __half* y, std::size_t batch, std::size_t m,
+                         std::size_t k, bool fast, hipStream_t stream);
+
 /// One product that a pass of few rows takes through the kernels of
 /// fp4_short_rows.inc: they read neighbouring blocks of a weight row together,
 /// give the bits of the other kernels and need less time.
@@ -416,6 +439,14 @@ void W8A8ShortReference(const void* w, const void* x, float* y, std::size_t n,
 bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
                     std::size_t batch, std::size_t m, std::size_t k, bool fast,
                     hipStream_t stream, std::uint32_t order = kTokGroupDefault);
+
+/// The same product with `k` neighbouring input values only, whose first weight
+/// `w` points to in a matrix of `row_k` values a row: a part of the sum over
+/// all of them. `x` holds the `k` values of every row close together.
+bool Fp4RegWF16GemmPart(const void* w, std::size_t row_k, const __half* x,
+                        float* out, std::size_t batch, std::size_t m,
+                        std::size_t k, bool fast, hipStream_t stream,
+                        std::uint32_t order = kTokGroupDefault);
 
 /// Register-weight up projection whose epilogue reads the finished F32
 /// gate rows and stores silu(gate) * up as F16 rows [batch][m].
@@ -453,11 +484,13 @@ bool Fp4SplitF16Gemm(const void* w, const __half* x, float* q, float* gate,
 /// order is the GridTile launch order the kernel's trailing argument takes
 /// (every order returns the same bits); 1 = the order this launcher passed
 /// before the parameter existed.
+/// half_out: `out` points to F16 rows, the F32 results rounded once; false is
+/// returned where only the F32 kernel takes the shape.
 bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
                         std::uint32_t n_tokens, std::uint32_t m,
                         std::uint32_t k, bool fast, hipStream_t stream,
                         bool plain = true, std::uint32_t order = 1u,
-                        std::uint32_t x_stride = 0);
+                        std::uint32_t x_stride = 0, bool half_out = false);
 
 bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    const float* conv_w, const float* history, float* qkvz,
@@ -470,6 +503,8 @@ bool Fp4SsmF16Gemm(const void* w0, const void* w1, const __half* x,
                    std::uint32_t order = kTokGroupDefault);
 
 // Optional SSM projection view. Keep the original launcher ABI.
+/// channels_only leaves the columns of `w1` out: `qkvz` keeps its row pitch and
+/// somebody else writes them.
 bool Fp4SsmF16Gemm78(const void* packed78, const void* w0, const void* w1,
                      const __half* x, const float* conv_w, const float* history,
                      float* qkvz, float* convolved, std::uint32_t n_tokens,
@@ -479,7 +514,7 @@ bool Fp4SsmF16Gemm78(const void* packed78, const void* w0, const void* w1,
                      std::uint32_t checkpoint_tokens = 0,
                      std::uint32_t checkpoint2_tokens = 0,
                      std::uint32_t order = kTokGroupDefault,
-                     std::uint32_t x_stride = 0);
+                     std::uint32_t x_stride = 0, bool channels_only = false);
 
 // Occupancy proof hook: every ported
 // instantiation must hold >= 2 waves/SIMD. Returns the minimum

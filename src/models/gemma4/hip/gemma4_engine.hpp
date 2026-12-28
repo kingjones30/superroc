@@ -125,6 +125,9 @@ public:
   [[nodiscard]] std::size_t size() const noexcept {
     return head.size() + row_bytes;
   }
+  /// Bytes of the shared immutable prefix, 0 without one. row_bytes stays
+  /// the logical size, so this never exceeds size().
+  [[nodiscard]] std::size_t SharedBytes() const noexcept;
   /// The same bytes in the same order as the vector form: head, then rows.
   [[nodiscard]] bool CopyTo(std::span<std::uint8_t> out,
                             std::string* error = nullptr) const;
@@ -215,6 +218,11 @@ public:
   [[nodiscard]] bool SaveSnapshotBehind(std::uint32_t p, StateCopy& out,
                                         std::span<float> logits,
                                         std::string* error_msg = nullptr);
+  /// The logits after row `row` of the last prompt pass (0 is its first
+  /// token), as Prefill computes them for its last row. Refused once any other
+  /// pass has run.
+  [[nodiscard]] bool PromptRowLogits(std::uint32_t row, std::span<float> logits,
+                                     std::string* error_msg = nullptr);
   /// Restores a snapshot written by the same model geometry; refuses one
   /// whose position does not fit this session or whose header geometry
   /// (ring rows, window, block count, block pattern, per-layer KV heads

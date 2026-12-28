@@ -29,10 +29,12 @@ int superroc_fp4_route_logits_tiled(const float* x, const float* gate, int k,
 /// 64 experts x 64 tokens, 128 threads, each an 8x4 register tile, K stepped by
 /// 32 in float4. fp32 accumulate, k ascending, no atomics, one writer per
 /// output. Replaces the 64x32 scalar tile. Returns SUPERROC_FP4_ERR_ARG
-/// unless K is a multiple of 32.
+/// unless K is a multiple of 32. `position` is the first row's place in its
+/// text, see superroc::hip::TryLaunchPromptRouter.
 int superroc_fp4_route_logits_gemm_launch(const float* x, const float* gate,
                                           int K, int E, int T, float* logits,
-                                          hipStream_t stream = nullptr);
+                                          hipStream_t stream = nullptr,
+                                          long long position = -1);
 
 /// The tile superroc_fp4_route_logits_gemm_launch used to run. Same K %
 /// 32 rule. The unit test reports max_abs / top-8 of the kernel against

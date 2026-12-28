@@ -21,10 +21,12 @@
 
 #include "src/core/model_config.hpp"
 #include "src/core/quant/stock_experts.hpp"
+#include "src/models/glimmer/hip/glimmer_npu.hpp"
 #include "src/models/inkling2/hip/inkling2_decode.hpp"
 #include "src/models/inkling2/inkling2_state.hpp"
 #include "src/models/qwen/forward.hpp"
 #include "src/models/qwen/generator.hpp"
+#include "src/models/qwen/hip/qw_npu.hpp"
 #include "src/models/qwen/state.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -36,6 +38,8 @@
 
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/models/glimmer/vision/device_input.hpp"
+#include "src/models/qwen/hip/detail/prompt_pass.hpp"
+#include "src/models/qwen/hip/detail/prompt_pass_row.hpp"
 #include "src/models/qwen/hip/detail/two_stage_head.hpp"
 #include "src/models/qwen/hip/detail/verify_debug.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
@@ -50,6 +54,15 @@ class SpmTokenizer;
 }
 
 namespace superroc::hip {
+
+/// Prompt rows that one pair of pieces takes (SUPERROC_PROMPT_PAIR), or 0 for a
+/// family that reads its prompt one piece at a time. `with_npu` is whether the
+/// executor that reads the prompt has the NPU: the pair is the default for it
+/// alone, not for an executor that only shares the process with one. A caller
+/// that cannot ask its executor passes whether the process has one, which
+/// stays on the safe side of the answer.
+[[nodiscard]] std::size_t QwenPromptPairRows(const core::ModelConfig& config,
+                                             bool with_npu);
 
 class HipblasLtGemm;
 class QwenGpuExecutor;
@@ -93,6 +106,12 @@ public:
       Grow(count);
     }
   }
+  /// Room for `count` and no more, for a count that no later call passes.
+  void reserve_exactly(std::size_t count) {
+    if (count > capacity_) {
+      Move(count);
+    }
+  }
   void resize(std::size_t count) {
     if (count > capacity_) {
       Grow(count);
@@ -131,6 +150,9 @@ private:
     while (capacity < count) {
       capacity *= 2;
     }
+    Move(capacity);
+  }
+  void Move(std::size_t capacity) {
     void* fresh = nullptr;
     if (hipHostMalloc(&fresh, capacity * sizeof(float), 0) != hipSuccess) {
       throw std::bad_alloc();
@@ -339,11 +361,20 @@ public:
   [[nodiscard]] std::uint32_t KvSharedRows() const noexcept {
     return kv_ != nullptr ? kv_->begin : 0;
   }
+  /// Every KV segment on the kv_ and kv_window_ chains (through `previous`),
+  /// each with the rows and scales bytes the payload counts for it. The
+  /// cache charges one segment once however many snapshots hold it.
+  void AppendKvSegments(
+      std::vector<std::pair<const void*, std::size_t>>&) const;
   [[nodiscard]] QwenRecurrentStateStorage RecurrentStateStorage()
       const noexcept {
     return recurrent_state_storage_;
   }
   [[nodiscard]] std::size_t CompactPayloadBytes() const;
+  /// Offset and length of each run of attention rows in the compact payload
+  /// that a longer conversation continues: one per plane, layer and head.
+  [[nodiscard]] std::vector<std::pair<std::size_t, std::size_t>>
+  CompactGrowingRows() const;
   [[nodiscard]] std::size_t SerializeCompact(
       std::span<std::uint8_t> destination) const;
   [[nodiscard]] static models::qwen::vision::RopeLayout ReadRopeLayout(
@@ -595,6 +626,8 @@ public:
   /// BeginRecurrentLogPass, for graph keys.
   [[nodiscard]] std::uint64_t RecurrentIoIdentity() const noexcept;
   [[nodiscard]] bool BeginSsmReplayCapture();
+  /// Takes the log that a check writes now, before any graph is recorded.
+  void ReserveSsmReplayLog();
   void DisableSsmReplayCapture();
   void MarkSsmReplayPosition(std::uint32_t position) noexcept;
   [[nodiscard]] bool CanReplaySsmPosition(
@@ -686,7 +719,8 @@ public:
   // Flint: load-time F16 copy of every layer's MoE router matrix,
   // [num_layers][expert_count][hidden_size] halves (layer l at byte offset
   // l * expert_count * hidden_size * 2). Filled once by
-  // PrepareFlintRouterF16 before any step; null unless the copy is live.
+  // PrepareFlintRouterF16 before any step, by Inkling 2's first prompt pass
+  // with SUPERROC_INK_ROUTER_F16=1; null unless the copy is live.
   void* d_flint_router_f16{nullptr};
   // Flint prompt path, per session (no process-global mutable scratch).
   // F16 activation scratch (batch*k halves), grown as needed, never freed.
@@ -852,6 +886,10 @@ public:
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
       const core::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
+  /// Rows of the widest prompt pass, for which the working buffers have room.
+  [[nodiscard]] static std::uint32_t PromptRows(
+      const core::ModelConfig& config, std::uint32_t max_context,
+      const QwenExecutionPolicy& policy);
   /// What EstimateMemoryUsage leaves out, because a session allocates it on
   /// first use or because an option asks for it: the second recurrent state of
   /// a verified draft (`drafts`), the recurrent state of a checkpoint inside
@@ -1324,6 +1362,19 @@ public:
       bool enabled, std::span<const std::uint32_t> target_layer_ids = {},
       std::uint32_t first_row = 0);
 
+  /// The host memory in which the widest prompt pass hands its rows to a
+  /// drafter that reads `layers` layers of the target.
+  [[nodiscard]] static std::size_t PromptHiddenBytes(
+      const core::ModelConfig& config, std::uint32_t max_context,
+      const QwenExecutionPolicy& policy, std::size_t layers);
+  /// Takes that memory and the one for the logits of a checked draft now, so
+  /// that no request has to ask for them when the memory is full. False: they
+  /// do not fit; a request asks again.
+  [[nodiscard]] bool ReserveDraftMemory(std::size_t layers);
+  /// The same for what a check of drafts or of text a grammar fixes writes: the
+  /// log and the logits of its rows.
+  [[nodiscard]] bool ReserveCheckMemory();
+
   /// Returns the flattened [prompt_tokens, hidden_size] capture from the most
   /// recent ForwardPromptBatch call.
   [[nodiscard]] std::span<const float> GetPromptHiddenStates() const noexcept {
@@ -1345,6 +1396,14 @@ public:
   [[nodiscard]] std::uint32_t GetMaxPromptBatch() const noexcept {
     return arena_.GetMaxBatch();
   }
+  /// Rows of a pass that is not the last one of its prompt.
+  [[nodiscard]] std::uint32_t GetPromptPassRows() const noexcept {
+    return weights_.config.inkling2
+               ? arena_.GetMaxBatch()
+               : std::min(arena_.GetMaxBatch(),
+                          std::max(policy_.prompt_batch,
+                                   QwenExecutionPolicy::kMinPromptBatch));
+  }
   [[nodiscard]] std::uint32_t GetMaxContext() const noexcept {
     return arena_.GetMaxContext();
   }
@@ -1357,6 +1416,8 @@ public:
       const core::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
+  // Part of the above: the NPU's copy of the weights.
+  [[nodiscard]] std::size_t NpuWeightCopyBytes() const noexcept;
   void SetCancellationCheck(std::function<bool()> check) {
     cancellation_check_ = std::move(check);
     vision_input_.SetCancellationCheck(cancellation_check_);
@@ -1446,6 +1507,11 @@ public:
   /// LeavePromptRows goes back to the end of the pass, `rows` tokens long.
   void StandAtPromptRow(std::uint32_t begin, std::uint32_t position);
   void LeavePromptRows(std::size_t rows);
+  /// Rows of the first piece of the prompt pass that ran last; 0 when it ran
+  /// on its own.
+  [[nodiscard]] std::size_t LastPromptPairFirstRows() const noexcept {
+    return prompt_pair_first_;
+  }
   void RestoreSnapshot(const QwenGpuSnapshot& snapshot);
   void RestoreCompactSnapshot(std::span<const std::uint8_t> payload,
                               std::uint32_t expected_valid_context);
@@ -1471,6 +1537,9 @@ public:
 private:
   void CheckPrefillCancellation() const;
   void PrefillLayerCheckpoint(std::uint32_t layer);
+  /// Gives the NPU its part of the prompt pass (SUPERROC_NPU), or prints why
+  /// the GPU does all of it.
+  void PrepareNpu();
   std::function<bool()> cancellation_check_;
   std::array<hipEvent_t, 2> prefill_events_{};
   void CheckReset() const {
@@ -1528,12 +1597,56 @@ private:
   [[nodiscard]] tokenization::TokenId ForwardPromptChunk(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t start_pos, bool compute_logits);
-  // Output norm and LM head of one row of the pass that ran last.
-  void LaunchPromptRowHead(std::size_t row);
+  // Output norm and LM head of one row of the pass that ran last: `values` is
+  // the row PromptPassRowDevice handed over.
+  void LaunchPromptRowHead(const float* values);
+  /// Device values of `row` of the prompt pass that ran last. A pair keeps the
+  /// first piece's rows in a buffer of their own, so the half the row lies in
+  /// decides where they are. Throws past the pass's rows instead of reading
+  /// there.
+  [[nodiscard]] const float* PromptPassRowDevice(std::size_t row) const;
   [[nodiscard]] bool ArmRecurrentRows(std::span<const std::uint32_t> positions);
+  /// The dense and expert Qwen stack over one piece of the prompt.
+  [[nodiscard]] detail::PromptPass QwenPromptPass(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t start_pos, bool compute_logits, std::optional<int> half);
+  /// Reads how the NPU runs of a prompt pass ended; throws when one failed.
+  void EndNpuPass(std::size_t rows);
+  /// Rows of the first of two pieces that run as a pair at the head of `rows`
+  /// prompt rows; 0 when the next piece runs on its own.
+  [[nodiscard]] std::size_t PairedFirstRows(std::size_t rows,
+                                            std::uint32_t start_pos);
+  [[nodiscard]] tokenization::TokenId ForwardPromptPair(
+      std::span<const tokenization::TokenId> prompt_tokens, std::size_t first,
+      std::uint32_t start_pos, bool compute_logits);
+  /// Leaves a pair's rows where one pass leaves them when a reader will ask
+  /// for them (rows armed): the second piece's rows move over the first
+  /// piece's place, and the first piece's rows are copied in front of them.
+  /// `rows_in_pass` is the arena's own rows, where the second piece's rows
+  /// are. Records the split either way, so a reader asks for a row through
+  /// PromptPassRowDevice.
+  void LayPairRows(float* rows_in_pass, std::size_t first, std::size_t rows);
   // GLIMMER: attention-only prefill. Dequant-BF16 GEMM, tiled SWA attention.
   [[nodiscard]] tokenization::TokenId ForwardGlimmerPromptChunk(
       std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t start_pos, bool compute_logits);
+  /// The Glimmer stack over one piece of the prompt; `half` as in
+  /// QwenPromptPass. A paired pass stops before and after its feed-forward
+  /// block and again after it, so the pair driver can order the two halves.
+  [[nodiscard]] detail::PromptPass GlimmerPromptPass(
+      std::span<const tokenization::TokenId> prompt_tokens,
+      std::uint32_t start_pos, bool compute_logits, std::optional<int> half);
+  /// How many of the next `rows` one Glimmer pass takes: with the NPU, the
+  /// whole pairs in front, so that a few rows more do not cost the pair. The
+  /// rest follows in a pass of its own. `rows` where there is no pair.
+  [[nodiscard]] std::size_t GlimmerPairableRows(std::size_t rows,
+                                                std::uint32_t start_pos);
+  /// Rows of the first of two Glimmer pieces that run as a pair at the head
+  /// of `rows` prompt rows; 0 when the piece runs on its own.
+  [[nodiscard]] std::size_t GlimmerPairedFirstRows(std::size_t rows,
+                                                   std::uint32_t start_pos);
+  [[nodiscard]] tokenization::TokenId ForwardGlimmerPromptPair(
+      std::span<const tokenization::TokenId> prompt_tokens, std::size_t first,
       std::uint32_t start_pos, bool compute_logits);
   // LFM2: single-token loop over ExecuteLfm2DecodeStep (batched prefill later).
   [[nodiscard]] tokenization::TokenId ForwardLfm2PromptChunk(
@@ -1655,6 +1768,12 @@ private:
   struct HipFreeDeleter {
     void operator()(void* p) const noexcept { (void)hipFree(p); }
   };
+  // A pair of prompt pieces: the hidden rows of the first, then the input of
+  // each piece's feed-forward block.
+  std::array<std::unique_ptr<void, HipFreeDeleter>, 3> d_pair_rows_;
+  // A pair of Glimmer pieces: the first piece's hidden rows and its
+  // half-precision activation scratch; the second piece uses the arena's.
+  std::array<std::unique_ptr<void, HipFreeDeleter>, 2> d_glimmer_pair_rows_;
   std::unique_ptr<void, HipFreeDeleter> d_prompt_checkpoint_conv_;
   // INKLING2 prompt checkpoint (armed position): the local slots' full rings
   // (K block then V block) and the per-slot conv state. Captured mid-pass by
@@ -1722,12 +1841,24 @@ private:
   };
   std::vector<PromptRow> prompt_rows_;
   const PromptRow* standing_row_{nullptr};
+  // The dense prompt pass that ran last: `rows` of it, of which the first
+  // piece of a pair took `first` (0 when it ran on its own). Its first rows
+  // live in d_pair_rows_[0] and the rest in the arena's rows, so a row is
+  // asked for through PromptPassRowDevice; a step that is not a prompt pass
+  // clears the two, and a later row of that pass throws instead of reading.
+  std::size_t prompt_pass_rows_{0};
+  std::size_t prompt_pass_first_{0};
+  // The first piece of the last prompt pass, however its rows lie now.
+  std::size_t prompt_pair_first_{0};
   std::size_t verification_logits_capacity_{0};
   std::size_t last_verification_rows_{0};
   std::size_t last_hidden_offset_{0};
   std::uint64_t lfm2_short_split_passes_{0};
   float* d_target_layer_features_{nullptr};
   GpuSamplingWorkspace sampling_workspace_;
+  // The NPU's part of the prompt pass; null = the GPU does all of it.
+  std::unique_ptr<QwNpu> qw_npu_;
+  std::unique_ptr<GlimmerNpu> glimmer_npu_;
   std::optional<tokenization::TokenId> next_token_;
   bool capture_prompt_hidden_{false};
   // First prompt row a capture request wants on the host; the drafter prime

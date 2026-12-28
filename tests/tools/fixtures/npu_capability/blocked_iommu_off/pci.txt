@@ -1,0 +1,9 @@
+# saved from amdaimax2 on 2026-10-27
+# format: lspci -nnk
+c6:00.1 Signal processing controller [1180]: Advanced Micro Devices, Inc. [AMD] Device [1022:17f0] (rev 11)
+	Subsystem: Advanced Micro Devices, Inc. [AMD] Device [1022:17f0]
+	Kernel driver in use: amdxdna
+	Kernel modules: amdxdna
+c5:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Device [1022:1586] (rev 00)
+	Kernel driver in use: amdgpu
+	Kernel modules: amdgpu

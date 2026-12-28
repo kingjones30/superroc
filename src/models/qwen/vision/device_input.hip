@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 #include "src/models/qwen/vision/device_input.hpp"
 
@@ -52,18 +53,20 @@ void DeviceInput::RestoreLayout(const RopeLayout& layout, hipStream_t stream) {
   if (layout == layout_ && (descriptor_ != nullptr || layout.images.empty()))
     return;
   const auto length = layout.PrefixLength();
-  if (descriptor_ == nullptr)
-    Check(hipMalloc(&descriptor_, sizeof(DeviceRope)));
   if (length > capacity_) {
     Check(hipStreamSynchronize(stream));
-    if (positions_ != nullptr)
-      Check(hipFree(positions_));
-    positions_ = nullptr;
+    // The descriptor on the GPU names the positions, and an equal layout is
+    // not written again: without memory for the new ones nothing may remain.
     capacity_ = 0;
+    layout_ = {};
+    Check(hipFree(std::exchange(descriptor_, nullptr)));
+    Check(hipFree(std::exchange(positions_, nullptr)));
     Check(
         hipMalloc(&positions_, std::size_t{length} * 3 * sizeof(std::int32_t)));
     capacity_ = length;
   }
+  if (descriptor_ == nullptr)
+    Check(hipMalloc(&descriptor_, sizeof(DeviceRope)));
   std::vector<std::array<std::int32_t, 3>> positions(length);
   for (std::uint32_t token = 0; token < length; ++token)
     positions[token] = layout.Position(token);

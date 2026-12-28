@@ -7,7 +7,9 @@
 //      inside the tag that would end it leaves that tag's first bytes at the
 //      end of the reasoning text (kept as written; openai_chat_test pins it);
 //   3. no call is exposed that the complete generation does not contain, and
-//      a buffered reply never holds a call with cut-off arguments.
+//      a buffered reply never holds a call with cut-off arguments;
+//   4. a buffered /v1/responses reply is the same with and without log
+//      probabilities, which make the server read the reply piece by piece.
 // Run with --report to list every violation instead of stopping at the first,
 // and with --full to try every two-piece split of every cut (quadratic).
 // --dump-stop, --dump-stop-sequence and --dump-length print every reply for
@@ -93,6 +95,7 @@ public:
       const superroc::server::ChatRequest& request, std::size_t max_tokens,
       const superroc::sampling::SamplingConfig& sampling,
       const CancellationCheck& is_cancelled, bool stream_output) override {
+    asked = request;
     return std::make_shared<FormatRequest>(
         Backend::start_chat(request, max_tokens, sampling, is_cancelled,
                             stream_output),
@@ -109,6 +112,7 @@ public:
   }
 
   std::vector<std::string> pieces;
+  superroc::server::ChatRequest asked;
   FinishReason finish{FinishReason::kStop};
   InitialOutputState initial{InitialOutputState::kContent};
   std::optional<superroc::sampling::JsonConstraint::ToolFormat> tool_format;
@@ -266,17 +270,64 @@ Reply Streamed(superroc::server::HttpResponse& response) {
   return reply;
 }
 
+void Serve(const Family& family, std::vector<std::string> pieces,
+           Backend::FinishReason finish, FakeBackend* backend) {
+  backend->initial = family.initial;
+  backend->tool_format = family.format;
+  backend->channels = family.channels;
+  backend->pythonic = family.pythonic;
+  backend->blocks = family.blocks;
+  backend->native_tools = family.native_tools;
+  backend->pieces = std::move(pieces);
+  backend->finish = finish;
+}
+
+/// A buffered /v1/responses reply to the request of Body().
+Reply RunResponses(const Family& family, const std::vector<std::string>& pieces,
+                   Backend::FinishReason finish, bool logprobs) {
+  FakeBackend backend;
+  Serve(family, pieces, finish, &backend);
+  (void)superroc::server::HandleOpenAiChat(Request(Body(family, false)),
+                                           backend);
+  superroc::sampling::SamplingConfig sampling;
+  sampling.logprobs = logprobs;
+  Reply reply;
+  const auto asked = backend.asked;
+  superroc::server::HttpResponse response;
+  try {
+    response = superroc::server::CreateOpenAiResponse(
+        Request("{}"), backend, asked, 1024, sampling, false);
+  } catch (const std::exception& error) {
+    // The HTTP server answers it with status 500.
+    response = {.status = 500, .body = error.what()};
+  }
+  reply.status = response.status;
+  if (response.status != 200) {
+    reply.error = true;
+    reply.error_text = response.body;
+    return reply;
+  }
+  const auto output = superroc::json::parse(response.body);
+  reply.finish = output.member_str("status");
+  for (const auto& item : output.find("output")->items()) {
+    const auto type = item.member_str("type");
+    if (type == "function_call") {
+      reply.calls.push_back(
+          {item.member_str("name"), item.member_str("arguments")});
+      continue;
+    }
+    const bool reasoning = type == "reasoning";
+    for (const auto& part :
+         item.find(reasoning ? "summary" : "content")->items())
+      (reasoning ? reply.reasoning : reply.content) += part.member_str("text");
+  }
+  return reply;
+}
+
 Reply RunTo(const Family& family, std::vector<std::string> pieces, bool stream,
             Backend::FinishReason finish) {
   FakeBackend backend;
-  backend.initial = family.initial;
-  backend.tool_format = family.format;
-  backend.channels = family.channels;
-  backend.pythonic = family.pythonic;
-  backend.blocks = family.blocks;
-  backend.native_tools = family.native_tools;
-  backend.pieces = std::move(pieces);
-  backend.finish = finish;
+  Serve(family, std::move(pieces), finish, &backend);
   auto response = superroc::server::HandleOpenAiChat(
       Request(Body(family, stream)), backend);
   return stream ? Streamed(response) : Buffered(response);
@@ -509,6 +560,30 @@ void CheckOtherEndingsKeepText(const Family& family, Report& report) {
   }
 }
 
+void CheckLogprobsChangeNothing(const Family& family, Report& report) {
+  for (std::size_t cut = 0; cut <= family.raw.size(); ++cut) {
+    const auto pieces = Bytes(family.raw.substr(0, cut));
+    for (const auto finish :
+         {Backend::FinishReason::kStop, Backend::FinishReason::kStopSequence,
+          Backend::FinishReason::kLength}) {
+      const Reply plain = RunResponses(family, pieces, finish, false);
+      const Reply logged = RunResponses(family, pieces, finish, true);
+      ++report.runs;
+      if (plain.error || logged.error || logged.finish != plain.finish ||
+          logged.content != plain.content ||
+          logged.reasoning != plain.reasoning || logged.calls != plain.calls)
+        report.Fail(
+            family, "log probabilities change a buffered reply", cut, "bytes",
+            "ending=" + std::to_string(static_cast<int>(finish)) + " without " +
+                std::to_string(plain.status) + " [" + plain.content + "] " +
+                std::to_string(plain.calls.size()) + " calls, with " +
+                std::to_string(logged.status) + " [" + logged.content + "] " +
+                std::to_string(logged.calls.size()) + " calls " +
+                logged.error_text);
+    }
+  }
+}
+
 // --dump: every reply of every cut for one way of ending, one line each, to
 // compare two builds (the replies of endings other than the token limit must
 // not differ between them).
@@ -680,6 +755,7 @@ int main(int argc, char** argv) {
       continue;
     CheckFamily(family, full, report);
     CheckOtherEndingsKeepText(family, report);
+    CheckLogprobsChangeNothing(family, report);
     if (report.list)
       std::cout << "family " << family.name << ": bytes=" << family.raw.size()
                 << " runs so far=" << report.runs << "\n";

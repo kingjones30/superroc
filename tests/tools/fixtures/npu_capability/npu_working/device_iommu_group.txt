@@ -1,0 +1,5 @@
+# synthetic fixture: an NPU with the IOMMU enabled in passthrough mode.
+# the NPU is in an IOMMU group of
+# type identity, which is passthrough mode.
+# format: basename of readlink /sys/bus/pci/devices/0000:c6:00.1/iommu_group
+0

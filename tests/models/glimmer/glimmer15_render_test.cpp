@@ -2,7 +2,7 @@
 // pinned 1.5 chat template, and the tokenized prompt equal to the GGUF
 // tokenizer's encode of the golden text. CPU only; opens GLIMMER15_GGUF
 // (tokenizer only). Exit 0 pass, 1 fail, 77 skipped (GLIMMER15_GGUF unset or
-// unreadable, goldens file unreadable).
+// unreadable, goldens path unset or the file cannot be opened).
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -95,37 +95,30 @@ tok::ChatTool ParseTool(const Value& value) {
   return tool;
 }
 
-tok::QwenReasoningEffort ParseEffort(const std::string& effort) {
-  if (effort == "low") {
-    return tok::QwenReasoningEffort::kLow;
-  }
-  if (effort == "medium") {
-    return tok::QwenReasoningEffort::kMedium;
-  }
-  if (effort == "high") {
-    return tok::QwenReasoningEffort::kHigh;
-  }
-  return tok::QwenReasoningEffort::kXHigh;
-}
-
-std::optional<Value> LoadGoldens() {
+// Skip (77) only when the path is unset or the file cannot be opened.
+// A file that opens and does not parse is a fail (1).
+std::optional<Value> LoadGoldens(int* status) {
   const char* path = SUPERROC_GLIMMER15_RENDER_GOLDENS;
   if (path == nullptr || *path == '\0') {
     std::cerr << "SKIP glimmer15_render_test: goldens path not set\n";
+    *status = 77;
     return std::nullopt;
   }
   std::ifstream file(path, std::ios::binary);
   if (!file) {
     std::cerr << "SKIP glimmer15_render_test: cannot open " << path << "\n";
+    *status = 77;
     return std::nullopt;
   }
   std::ostringstream buffer;
   buffer << file.rdbuf();
   try {
+    *status = 0;
     return superroc::json::parse(buffer.str());
   } catch (const std::exception& error) {
     std::cerr << "FAIL glimmer15_render_test: goldens parse: " << error.what()
               << "\n";
+    *status = 1;
     return std::nullopt;
   }
 }
@@ -144,7 +137,7 @@ std::size_t CommonPrefix(const std::string& rendered,
 
 int main() {
   // Fixtures stay as the maker's template: no closed thought in earlier turns.
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
   const char* env = std::getenv("GLIMMER15_GGUF");
   if (env == nullptr) {
     std::cerr << "SKIP glimmer15_render_test: GLIMMER15_GGUF is not set\n";
@@ -165,9 +158,13 @@ int main() {
   if (tokenizer == nullptr) {
     return Fail("tokenizer: " + error);
   }
-  const auto goldens = LoadGoldens();
-  if (!goldens.has_value() || !goldens->is_object()) {
-    return 77;
+  int goldens_status = 0;
+  const auto goldens = LoadGoldens(&goldens_status);
+  if (!goldens.has_value()) {
+    return goldens_status;
+  }
+  if (!goldens->is_object()) {
+    return Fail("goldens file is not an object");
   }
   if (goldens->member_str("template_sha256") !=
       std::string(tok::kGlimmer15ChatTemplateSha256)) {
@@ -189,7 +186,7 @@ int main() {
             : case_value.find("add_generation_prompt")->as_bool(true);
     options.current_date = goldens->member_str("current_date");
     if (const Value* effort = case_value.find("reasoning_effort")) {
-      options.reasoning_effort = ParseEffort(effort->str());
+      options.reasoning_strength = effort->str();
     }
     if (const Value* enable = case_value.find("enable_thinking")) {
       options.enable_thinking = enable->as_bool();
@@ -278,7 +275,7 @@ int main() {
     ++passed;
   }
   {
-    setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+    setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
     tok::ChatTool tool;
     tool.name = "get_weather";
     tool.description = "Get weather";
@@ -304,7 +301,7 @@ int main() {
         p2->rfind(*p1 + " to=user<|message|>" + "text", 0) != 0) {
       return Fail("closed history: P2 does not start with P1+to=user+text");
     }
-    setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+    setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
     const auto p2_off = tok::Glimmer15Render(*tokenizer, p2_messages, tools,
                                              off, &error, nullptr, nullptr);
     if (!p2_off.has_value() ||
@@ -315,10 +312,10 @@ int main() {
     on.add_generation_prompt = true;
     on.enable_thinking = true;
     on.current_date = goldens->member_str("current_date");
-    setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+    setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
     const auto on0 = tok::Glimmer15Render(*tokenizer, p2_messages, tools, on,
                                           &error, nullptr, nullptr);
-    setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+    setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
     const auto on1 = tok::Glimmer15Render(*tokenizer, p2_messages, tools, on,
                                           &error, nullptr, nullptr);
     if (!on0.has_value() || !on1.has_value() || *on0 != *on1) {

@@ -795,6 +795,9 @@ void TestFullPrefill(std::uint32_t pos0, std::uint32_t n_rows,
 /// the same bits. `kv` KV heads: 2 as in the 26B, 4 as in the 31B.
 void TestFullPrefillScratchMatch(std::uint32_t pos0, std::uint32_t n_rows,
                                  std::uint32_t kv, std::uint64_t seed) {
+  // A lean pass takes one half per key only from the scratch.
+  if (g_lean)
+    return;
   const std::uint32_t q_heads = kv * 8;
   const std::vector<float> factors = ModelFactors();
   const std::uint32_t n_keys = pos0 + n_rows;
@@ -860,11 +863,12 @@ void TestFullPrefillScratchMatch(std::uint32_t pos0, std::uint32_t n_rows,
 }
 
 /// The first position whose keys and values a sliding prompt pass from `pos0`
-/// loads: the kernel works on blocks of 16 rows and reads from the window start
-/// of a block's first row, whether the pass starts there or not. The engine
-/// keeps those rows; everything below may hold anything.
+/// uses: the exact form works on blocks of 16 rows and reads from the window
+/// start of a block's first row, whether the pass starts there or not; the
+/// lean one uses nothing that its rows do not see. The engine keeps those rows;
+/// everything below may hold anything.
 std::uint32_t FirstLoaded(std::uint32_t pos0) {
-  const std::uint32_t block = pos0 / 16 * 16;
+  const std::uint32_t block = g_lean ? pos0 : pos0 / 16 * 16;
   return block + 1 > kWindow ? block + 1 - kWindow : 0;
 }
 

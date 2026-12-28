@@ -21,7 +21,8 @@ constexpr std::uint32_t kMaxExtent = 65536;
 Gemma4Status Gemma4RouterLogitsRows(const float* x, const float* gate,
                                     std::uint32_t k, std::uint32_t n_expert,
                                     std::uint32_t n_rows, float* logits,
-                                    hipStream_t stream) {
+                                    hipStream_t stream,
+                                    std::int64_t position) {
   if (x == nullptr || gate == nullptr || logits == nullptr) {
     return Gemma4Status::kBadArgument;
   }
@@ -38,7 +39,7 @@ Gemma4Status Gemma4RouterLogitsRows(const float* x, const float* gate,
   }
   const int rc = superroc_fp4_route_logits_gemm_launch(
       x, gate, static_cast<int>(k), static_cast<int>(n_expert),
-      static_cast<int>(n_rows), logits, stream);
+      static_cast<int>(n_rows), logits, stream, position);
   if (rc == SUPERROC_FP4_OK) {
     return Gemma4Status::kOk;
   }

@@ -60,6 +60,11 @@ std::vector<std::string_view> ChatAcceptedFields();
 /// the whole request, because conforming Responses clients routinely send them.
 std::optional<HttpResponse> ParseOpenAiResponseControls(const json::Value& body,
                                                         ChatRequest* chat);
+/// Responses asks for the log probabilities of the answer with
+/// `top_logprobs` or with `include: ["message.output_text.logprobs"]`.
+/// `team`: the request goes to `NAME:team`, whose reply cannot carry them.
+std::optional<HttpResponse> ParseOpenAiResponseLogprobs(
+    const json::Value& body, bool team, sampling::SamplingConfig* sampling);
 bool ParseOpenAiResponseMessage(const json::Value& item,
                                 tokenization::ChatMessage* message,
                                 core::ImageReadBudget& budget,
@@ -69,22 +74,50 @@ void LogReasoningNotes(const std::vector<std::string>& notes);
 /// Says in the log which fields of `body` look like a thinking setting and are
 /// not read, once for each name.
 void WarnUnreadReasoningFields(const json::Value& body);
+/// Says with which thinking the reply was made (superroc::ThinkingHeader).
+inline constexpr std::string_view kReasoningHeader = "X-SuperRoc-Reasoning";
+/// How the loaded model thinks: its levels, weakest first, what a request
+/// without a thinking setting gets, and whether thinking can be turned off.
+/// Null for a model that does not think.
+[[nodiscard]] json::Value ReasoningCaps(const TextGenerationBackend& backend);
+/// Adds that header to a reply that generated something. Where it differs from
+/// what was asked for, the log says so once.
+void ReportReasoning(const TextGenerationBackend& backend,
+                     const ChatRequest& chat, HttpResponse* reply);
 /// Reads every thinking setting of `body`, and the other template arguments,
 /// into `chat` and completes them with the server's `defaults`. Chat,
-/// Messages and Responses all come through here.
+/// Messages and Responses all come through here, and call LeaveRoomForAnswer
+/// when they know the length of the reply.
 std::optional<HttpResponse> ParseReasoningControls(
     const json::Value& body, ReasoningFormat format,
     const ReasoningOptions& defaults, ChatRequest* chat);
+
+/// For a chat whose format is known. A model that always thinks does so before
+/// a required format too, and half of a reply with a length stays for the
+/// format, unless the request limits the thought itself.
+void LeaveRoomForFormat(const TextGenerationBackend& backend,
+                        std::size_t reply_tokens, ChatRequest* chat);
 
 /// Messages tools and tool_choice, mapped onto the Chat tool declarations so
 /// framing, schema constraints and replayed tool turns match Chat.
 std::optional<HttpResponse> ParseAnthropicToolControls(const json::Value& body,
                                                        ChatRequest* chat);
+/// The JSON schema of a Messages reply, `output_config.format`. It becomes the
+/// response format of Chat Completions.
+std::optional<HttpResponse> ParseAnthropicOutputFormat(
+    const json::Value& body, const TextGenerationBackend& backend,
+    ChatRequest* chat);
 /// One Messages image block (base64 or HTTPS URL source), appended to the
 /// message at the current end of its text.
 bool ParseAnthropicImage(const json::Value& block,
                          tokenization::ChatMessage* message,
                          core::ImageReadBudget& budget, std::string* error);
+/// One Messages `document` or `search_result` block of a user turn or a tool
+/// result, appended to the message as text with its title in front. Only text
+/// is read: a PDF or a stored file is refused.
+bool ParseAnthropicSource(const json::Value& block,
+                          tokenization::ChatMessage* message,
+                          core::ImageReadBudget& budget, std::string* error);
 /// One Messages turn with tool_use or tool_result blocks. Each tool_result
 /// becomes a tool message, with its images; text and images in the same user
 /// turn follow as a user message.

@@ -124,7 +124,10 @@ def run(binary, model, mode, backend, sampling=None):
 
 def sampling_backends(draft, policies, selection):
     if selection in ("ar", "both"):
-        yield "AR", []
+        # The server takes the MTP drafter of the model file by itself, the
+        # prompt command does not. A drafter draws more random numbers, so one
+        # seed gives other words with it: say on both sides that there is none.
+        yield "AR", ["--speculative", "off"]
     if selection == "ar":
         return
     for policy in policies:
@@ -290,7 +293,7 @@ def check_http(binary, model, draft, policies, selection="both"):
                             ("typical_p", 0.9), ("tfs_z", 0.9),
                             ("mirostat", 2), ("dynatemp_range", 0.5),
                             ("xtc_probability", 0.5), ("dry_multiplier", 0.8),
-                            ("top_n_sigma", 2), ("logit_bias", {"42": 1})):
+                            ("top_n_sigma", 2), ("logit_bias", {"42": 101})):
                         request(path, {**payload, field: value}, expected=400)
                 # Suffix-conditioned infill is not implemented (docs/SERVER.md).
                 request("/infill", {"input_prefix": prompt}, expected=501)

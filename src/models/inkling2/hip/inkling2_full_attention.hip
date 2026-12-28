@@ -18,7 +18,13 @@
 // A row's bits do not depend on the rows beside it: the runs and their blocks
 // follow from the positions, and from a tile that holds keys behind the first
 // row on, every row takes its own copy of the values, zero behind its position.
+//
+// A layer with a window reads half-precision K and V from a ring: a row sees
+// `window` keys, itself included. The pass starts at the run of the first
+// row's oldest key, and a plane row is the key's place in the ring. Keys
+// outside a row's window or behind its position weigh nothing.
 #if defined(ENGINE_ENABLE_HIP)
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -425,6 +431,338 @@ bool OnePassOn() {
   return on;
 }
 
+constexpr float kWindowWeightScale = 1024.0F;
+constexpr std::uint32_t kWindowSplits = 9;  // a run each for 1,024 keys
+
+struct WindowRowsArgs {
+  const float* q;
+  const __half* k;
+  const __half* v;
+  const float* table;
+  float* part;
+  std::uint32_t q_stride;
+  std::uint32_t table_stride;
+  std::uint32_t part_stride;
+  std::uint32_t pos0;
+  std::uint32_t n_rows;
+  std::uint32_t splits;
+  std::uint32_t heads;
+  std::uint32_t extent;
+  std::uint32_t plane_rows;
+  std::uint32_t window;
+};
+
+/// FullRowsKernel for rows that see `window` keys, half-precision planes. A
+/// block takes one KV head, five rows and every `splits`-th run of 128 keys
+/// from the first row's oldest.
+template<std::uint32_t kTiles>
+__global__ void __launch_bounds__(kThreads)
+    WindowRowsKernel(const WindowRowsArgs a) {
+  __shared__
+      __attribute__((aligned(16))) std::uint16_t qt[kTiles * kSlices * kTile];
+  __shared__
+      __attribute__((aligned(16))) std::uint16_t vt[kWaves * kSlices * kTile];
+  __shared__
+      __attribute__((aligned(16))) std::uint16_t pt[kTiles * kWaves * kTile];
+  __shared__ float s_top[kTiles * 16];
+  __shared__ float s_sum[kWaves][kTiles * 16];
+
+  const std::uint32_t lane = threadIdx.x % 32;
+  const std::uint32_t sub = lane % 16;
+  const std::uint32_t half_id = lane / 16;
+  const std::uint32_t wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
+  const std::uint32_t row0 = blockIdx.z * kTiles * kRows;
+  const std::uint32_t rows = min(a.n_rows - row0, kTiles * kRows);
+  const auto oldest = [&](std::uint32_t at) {
+    return at >= a.window ? at + 1 - a.window : 0U;
+  };
+  const std::uint32_t t_first = oldest(a.pos0);
+  const std::uint32_t t_common = oldest(a.pos0 + a.n_rows - 1);
+  const std::uint32_t t_end = a.pos0 + a.n_rows;
+  const std::uint32_t plane = blockIdx.y * a.plane_rows;
+  const std::uint32_t head0 = blockIdx.y * kGroup;
+
+  const auto row_of = [&](std::uint32_t i) {
+    return half_id == 0 ? 2 * i / kGroup : (2 * i + 1) / kGroup;
+  };
+  const auto head_of = [&](std::uint32_t i) {
+    return head0 + (half_id == 0 ? 2 * i % kGroup : (2 * i + 1) % kGroup);
+  };
+  if (threadIdx.x < kTiles * 16) {
+    const std::uint32_t t = threadIdx.x / 16;
+    const std::uint32_t pair = threadIdx.x % 16;
+    const std::uint32_t r = t * kRows + pair / kGroup;
+    s_top[threadIdx.x] =
+        pair < kRows * kGroup && r < rows ? -INFINITY : INFINITY;
+  }
+#pragma unroll
+  for (std::uint32_t t = 0; t < kTiles; ++t) {
+    const std::uint32_t pair = threadIdx.x % 16;
+    const std::uint32_t at = threadIdx.x / 16 * 8;
+    const std::uint32_t r = t * kRows + pair / kGroup;
+    const bool live = pair < kRows * kGroup && r < rows;
+    const float* from =
+        a.q + static_cast<std::size_t>(row0 + (live ? r : 0)) * a.q_stride +
+        static_cast<std::size_t>(head0 + pair % kGroup) * kDim + at;
+    std::uint16_t* const to = qt + (t * kSlices + at / 16) * kTile +
+                              at % 16 / 8 * kTileHalf + pair * 8;
+#pragma unroll
+    for (std::uint32_t e = 0; e < 8; e += 4) {
+      const float4 x = *reinterpret_cast<const float4*>(from + e);
+      const float f[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+      for (std::uint32_t j = 0; j < 4; ++j) {
+        to[e + j] = __builtin_bit_cast(
+            std::uint16_t,
+            static_cast<_Float16>(live ? f[j] * kQueryScale : 0.0F));
+      }
+    }
+  }
+  float m[kTiles][8];
+  float l[kTiles][8];
+  v8f o[kTiles];
+#pragma unroll
+  for (std::uint32_t t = 0; t < kTiles; ++t) {
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i) {
+      m[t][i] = -INFINITY;
+      l[t][i] = 0.0F;
+      o[t][i] = 0.0F;
+    }
+  }
+
+  const std::uint32_t v_key = lane % 8 * 2;
+  const std::uint32_t v_dim = lane / 8 * 32;
+  uint4 k_raw[kSlices];
+  uint4 v_raw[2][4];
+  const std::uint32_t ring0 = t_first / a.plane_rows * a.plane_rows;
+  const auto fetch = [&](std::uint32_t tb) {
+    const auto slot_of = [&](std::uint32_t key) {
+      key = min(max(key, t_first), t_end - 1);
+      std::uint32_t slot = key - ring0;
+      slot = min(slot, slot - a.plane_rows);
+      slot = min(slot, slot - a.plane_rows);
+      return slot;
+    };
+    const std::uint32_t k_at =
+        ((plane + slot_of(tb + sub)) * kDim + half_id * (kDim / 2)) * 2;
+    const std::uint32_t v0 = ((plane + slot_of(tb + v_key)) * kDim + v_dim) * 2;
+    const std::uint32_t v1 =
+        ((plane + slot_of(tb + v_key + 1)) * kDim + v_dim) * 2;
+#pragma unroll
+    for (std::uint32_t s = 0; s < kSlices; ++s) {
+      k_raw[s] = LoadAt<uint4>(a.k, k_at + s * 16);
+    }
+#pragma unroll
+    for (std::uint32_t j = 0; j < 4; ++j) {
+      v_raw[0][j] = LoadAt<uint4>(a.v, v0 + j * 16);
+      v_raw[1][j] = LoadAt<uint4>(a.v, v1 + j * 16);
+    }
+  };
+
+  std::uint16_t* const v_to = vt + (wave * kSlices + v_dim / 16) * kTile +
+                              v_key / 8 * kTileHalf + v_key % 8;
+  std::uint16_t* const p_to =
+      pt + wave * kTile + sub / 8 * kTileHalf + half_id * 8 + sub % 8;
+  const std::uint32_t step = a.splits * kRun;
+  const std::uint32_t run0 = t_first / kRun;
+  const std::uint32_t begin =
+      (run0 + (blockIdx.x + a.splits - run0 % a.splits) % a.splits) * kRun;
+  if (begin < t_end) {
+    fetch(begin + wave * kKeys);
+  }
+  __syncthreads();
+  for (std::uint32_t run = begin; run < t_end; run += step) {
+    const std::uint32_t tb = run + wave * kKeys;
+    v8f s[kTiles];
+#pragma unroll
+    for (std::uint32_t t = 0; t < kTiles; ++t) {
+      s[t] = Zeros();
+    }
+#pragma unroll
+    for (std::uint32_t j = 0; j < kSlices / 2; ++j) {
+      union Fragment {
+        uint4 u[2];
+        std::uint32_t w[8];
+        v16h f;
+      };
+      Fragment mine;
+      Fragment other;
+      mine.u[0] = k_raw[2 * j];
+      mine.u[1] = k_raw[2 * j + 1];
+#pragma unroll
+      for (std::uint32_t e = 0; e < 8; ++e) {
+        other.w[e] = Neighbour<16>(mine.w[e]);
+      }
+      const v16h low = Finish(half_id == 0 ? mine.f : other.f);
+      const v16h high = Finish(half_id == 0 ? other.f : mine.f);
+#pragma unroll
+      for (std::uint32_t t = 0; t < kTiles; ++t) {
+        const std::uint16_t* const from =
+            qt + (t * kSlices + j) * kTile + sub * 8;
+        s[t] = Wmma(LoadTileRow(from), low, s[t]);
+        s[t] = Wmma(LoadTileRow(from + kSlices / 2 * kTile), high, s[t]);
+        KeepOrder();
+      }
+    }
+#pragma unroll
+    for (std::uint32_t t = 0; t < kTiles; ++t) {
+      s[t] = Finish(s[t]);
+    }
+#pragma unroll
+    for (std::uint32_t j = 0; j < 4; ++j) {
+      const std::uint32_t x[4] = {v_raw[0][j].x, v_raw[0][j].y, v_raw[0][j].z,
+                                  v_raw[0][j].w};
+      const std::uint32_t y[4] = {v_raw[1][j].x, v_raw[1][j].y, v_raw[1][j].z,
+                                  v_raw[1][j].w};
+#pragma unroll
+      for (std::uint32_t w = 0; w < 4; ++w) {
+        const std::uint32_t d = j * 8 + w * 2;
+        std::uint16_t* const to = v_to + d / 16 * kTile + d % 16 * 8;
+        *reinterpret_cast<std::uint32_t*>(to) =
+            __builtin_amdgcn_perm(y[w], x[w], 0x05040100U);
+        *reinterpret_cast<std::uint32_t*>(to + 8) =
+            __builtin_amdgcn_perm(y[w], x[w], 0x07060302U);
+      }
+      KeepOrder();
+    }
+    if (run + step < t_end) {
+      fetch(tb + step);
+    }
+
+    const std::uint32_t key = tb + sub;
+#pragma unroll
+    for (std::uint32_t t = 0; t < kTiles; ++t) {
+#pragma unroll
+      for (std::uint32_t i = 0; i < 8; ++i) {
+        const std::uint32_t r = t * kRows + row_of(i);
+        const std::uint32_t at = a.pos0 + row0 + r;
+        const std::uint32_t distance = min(at > key ? at - key : 0U, a.extent);
+        const float bias = LoadAt<float>(
+            a.table, ((row0 + (r < rows ? r : 0)) * a.table_stride +
+                      distance * a.heads + head_of(i)) *
+                         sizeof(float));
+        s[t][i] = key <= at && key >= oldest(at) ? s[t][i] * kScoreScale + bias
+                                                 : -INFINITY;
+      }
+      s[t] = Finish(s[t]);
+#pragma unroll
+      for (std::uint32_t i = 0; i < 8; ++i) {
+        const float top = HalfWaveMax(s[t][i]);
+        if (sub == 0) {
+          atomicMax(&s_top[t * 16 + 2 * i + half_id], top);
+        }
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (std::uint32_t t = 0; t < kTiles; ++t) {
+#pragma unroll
+      for (std::uint32_t i = 0; i < 8; ++i) {
+        const float now = s_top[t * 16 + 2 * i + half_id];
+        const float shrink = now > m[t][i] ? expf(m[t][i] - now) : 1.0F;
+        m[t][i] = now;
+        o[t][i] *= shrink;
+        const float p = s[t][i] == -INFINITY ? 0.0F : expf(s[t][i] - now);
+        l[t][i] = l[t][i] * shrink + p;
+        p_to[t * kWaves * kTile + i * 16] = __builtin_bit_cast(
+            std::uint16_t, static_cast<_Float16>(p * kWindowWeightScale));
+      }
+      o[t] = Finish(o[t]);
+    }
+    __syncthreads();
+
+    const std::uint16_t* const v_from = vt + wave * kTile + sub * 8;
+#pragma unroll
+    for (std::uint32_t j = 0; j < kWaves; ++j) {
+      const std::uint32_t t0 = run + j * kKeys;
+      const v16h values = LoadTileRow(v_from + j * kSlices * kTile);
+      if (t0 + kKeys - 1 <= a.pos0 && t0 >= t_common) {
+#pragma unroll
+        for (std::uint32_t t = 0; t < kTiles; ++t) {
+          o[t] = Wmma(LoadTileRow(pt + (t * kWaves + j) * kTile + sub * 8),
+                      values, o[t]);
+        }
+      } else {
+#pragma unroll
+        for (std::uint32_t t = 0; t < kTiles; ++t) {
+          const v16h weights =
+              LoadTileRow(pt + (t * kWaves + j) * kTile + sub * 8);
+#pragma unroll
+          for (std::uint32_t r = 0; r < kRows; ++r) {
+            const std::uint32_t row = t * kRows + r;
+            if (row >= rows) {
+              continue;
+            }
+            const std::uint32_t at = a.pos0 + row0 + row;
+            const std::uint32_t from = oldest(at) > t0 ? oldest(at) - t0 : 0;
+            const std::uint32_t to = at < t0 ? 0 : at - t0 + 1;
+            v8u kept = __builtin_bit_cast(v8u, values);
+#pragma unroll
+            for (std::uint32_t e = 0; e < 8; ++e) {
+              kept[e] &=
+                  (2 * e >= from && 2 * e < to ? 0x0000FFFFU : 0U) |
+                  (2 * e + 1 >= from && 2 * e + 1 < to ? 0xFFFF0000U : 0U);
+            }
+            const v8f sum = Wmma(weights, __builtin_bit_cast(v16h, kept), o[t]);
+#pragma unroll
+            for (std::uint32_t i = 0; i < 8; ++i) {
+              o[t][i] = row_of(i) == r ? sum[i] : o[t][i];
+            }
+            o[t] = Finish(o[t]);
+          }
+        }
+      }
+      KeepOrder();
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (std::uint32_t t = 0; t < kTiles; ++t) {
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i) {
+      const float sum = HalfWaveSum(l[t][i]);
+      if (sub == 0) {
+        s_sum[wave][t * 16 + 2 * i + half_id] = sum;
+      }
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < kTiles * 16) {
+    const std::uint32_t pair = threadIdx.x;
+    const std::uint32_t t = pair / 16;
+    const std::uint32_t p = pair % 16;
+    const std::uint32_t r = t * kRows + p / kGroup;
+    if (p < kRows * kGroup && r < rows) {
+      float sum = 0.0F;
+#pragma unroll
+      for (std::uint32_t w = 0; w < kWaves; ++w) {
+        sum += s_sum[w][pair];
+      }
+      float* part = a.part + static_cast<std::size_t>(row0 + r) * a.part_stride;
+      const std::size_t slot =
+          static_cast<std::size_t>(blockIdx.x) * a.heads + head0 + p % kGroup;
+      part[slot * 2] = s_top[pair];
+      part[slot * 2 + 1] = sum;
+    }
+  }
+#pragma unroll
+  for (std::uint32_t t = 0; t < kTiles; ++t) {
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i) {
+      const std::uint32_t r = t * kRows + row_of(i);
+      if (r < rows) {
+        const std::size_t slot =
+            static_cast<std::size_t>(blockIdx.x) * a.heads + head_of(i);
+        a.part[static_cast<std::size_t>(row0 + r) * a.part_stride +
+               static_cast<std::size_t>(a.splits) * a.heads * 2 + slot * kDim +
+               wave * 16 + sub] = o[t][i] * (1.0F / kWindowWeightScale);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 bool LaunchInkling2FullAttentionRows(const Inkling2FullAttention& x,
@@ -457,6 +795,62 @@ bool LaunchInkling2FullAttentionRows(const Inkling2FullAttention& x,
   a.extent = x.extent;
   a.plane_rows = x.plane_rows;
   hipLaunchKernelGGL(FullRowsKernel,
+                     dim3(a.splits, x.kv_heads, (x.rows + kRows - 1) / kRows),
+                     dim3(kThreads), 0, stream, a);
+  HIP_CHECK(hipGetLastError());
+  CombineArgs c{};
+  c.part = x.partials;
+  c.gate = x.gate;
+  c.out = x.out;
+  c.codes = x.codes;
+  c.deltas = x.deltas;
+  c.part_stride = x.partials_stride;
+  c.gate_stride = x.gate_stride;
+  c.out_stride = x.out_stride;
+  c.splits = a.splits;
+  c.heads = x.heads;
+  hipLaunchKernelGGL(FullCombineKernel,
+                     dim3((x.heads * kDim + 255) / 256, x.rows), dim3(256), 0,
+                     stream, c);
+  HIP_CHECK(hipGetLastError());
+  return true;
+}
+
+bool Inkling2WindowAttentionOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_WINDOW_ONEPASS");
+    return e == nullptr || std::string_view(e) != "0";
+  }();
+  return on;
+}
+
+bool LaunchInkling2WindowAttentionRows(const Inkling2WindowAttention& x,
+                                       hipStream_t stream) {
+  if (!Inkling2WindowAttentionOn() || x.rows == 0 || x.rows > 8 || x.head_dim != kDim ||
+      x.heads != x.kv_heads * kGroup || x.q == nullptr || x.k == nullptr ||
+      x.v == nullptr || x.table == nullptr || x.partials == nullptr ||
+      x.out == nullptr || x.window == 0 || x.window > x.plane_rows ||
+      (x.pos0 + x.rows > x.window && x.plane_rows < x.window + x.rows - 1) ||
+      (x.codes != nullptr && (x.rows != 1 || x.deltas == nullptr))) {
+    return false;
+  }
+  WindowRowsArgs a{};
+  a.q = x.q;
+  a.k = x.k;
+  a.v = x.v;
+  a.table = x.table;
+  a.part = x.partials;
+  a.q_stride = x.q_stride;
+  a.table_stride = x.table_stride;
+  a.part_stride = x.partials_stride;
+  a.pos0 = x.pos0;
+  a.n_rows = x.rows;
+  a.splits = kWindowSplits;
+  a.heads = x.heads;
+  a.extent = x.extent;
+  a.plane_rows = x.plane_rows;
+  a.window = x.window;
+  hipLaunchKernelGGL((WindowRowsKernel<1>),
                      dim3(a.splits, x.kv_heads, (x.rows + kRows - 1) / kRows),
                      dim3(kThreads), 0, stream, a);
   HIP_CHECK(hipGetLastError());

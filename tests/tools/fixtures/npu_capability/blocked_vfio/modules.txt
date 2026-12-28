@@ -1,0 +1,6 @@
+# synthetic fixture.
+# format: /proc/modules
+vfio_pci 53248 0
+vfio_pci_core 98304 1 vfio_pci
+vfio_iommu_type1 45056 0
+amdgpu 21188608 3

@@ -1327,6 +1327,61 @@ void LaneGemmCase(std::size_t batch, std::size_t m, std::size_t k, bool fast,
   Check(lane == takes, "lane gemm route");
 }
 
+// The dense kernel's F16 rows: its F32 rows rounded once, nothing behind them.
+void HalfOutputCase(std::size_t batch, std::size_t m, std::size_t k, bool fast,
+                    std::size_t space) {
+  g_hip_case = __func__;
+  const std::size_t stride = k + space;
+  const auto w = MakeFp4(m, k, fast);
+  std::vector<__half> x(batch * stride);
+  for (__half& v : x) {
+    v = __float2half(static_cast<float>(Next() & 0xFFFF) / 65535.f - 0.5f);
+  }
+  const std::size_t count = batch * m;
+  const std::size_t guard = 1024;
+  Dev d_w(w.size()), d_x(x.size() * 2), d_wide(count * 4),
+      d_half(count * 2 + guard);
+  LFP_HIP_CHECK(hipMemcpy(d_w.p, w.data(), w.size(), hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(
+      hipMemcpy(d_x.p, x.data(), x.size() * 2, hipMemcpyHostToDevice));
+  LFP_HIP_CHECK(hipMemset(d_half.p, 0x6B, count * 2 + guard));
+  hipStream_t st = nullptr;
+  LFP_HIP_CHECK(hipStreamCreate(&st));
+  const auto run = [&](void* out, bool half) {
+    return rocm::Fp4DenseRegF16Gemm(
+        d_w.p, static_cast<const __half*>(d_x.p), static_cast<float*>(out),
+        static_cast<std::uint32_t>(batch), static_cast<std::uint32_t>(m),
+        static_cast<std::uint32_t>(k), fast, st, true, 1U,
+        static_cast<std::uint32_t>(stride), half);
+  };
+  const bool ok = run(d_wide.p, false) && run(d_half.p, true);
+  LFP_LAUNCHED();
+  LFP_HIP_CHECK(hipStreamSynchronize(st));
+  LFP_HIP_CHECK(hipStreamDestroy(st));
+  Check(ok, "half output launcher returned false");
+  std::vector<float> wide(count);
+  std::vector<std::uint16_t> half(count + guard / 2);
+  LFP_HIP_CHECK(
+      hipMemcpy(wide.data(), d_wide.p, count * 4, hipMemcpyDeviceToHost));
+  LFP_HIP_CHECK(hipMemcpy(half.data(), d_half.p, count * 2 + guard,
+                          hipMemcpyDeviceToHost));
+  std::size_t real = 0;
+  std::size_t wrong = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    const __half want = __float2half_rn(wide[i]);
+    real += std::isfinite(wide[i]) && wide[i] != 0.0F ? 1 : 0;
+    wrong += std::memcmp(&half[i], &want, 2) != 0 ? 1 : 0;
+  }
+  const bool inside =
+      std::all_of(half.begin() + static_cast<std::ptrdiff_t>(count), half.end(),
+                  [](std::uint16_t v) { return v == 0x6B6B; });
+  std::printf("half output batch=%zu m=%zu k=%zu fast=%d wrong=%zu of %zu\n",
+              batch, m, k, static_cast<int>(fast), wrong, count);
+  Check(real > count / 2, "half output reference is not a real result");
+  Check(wrong == 0, "half output is not the rounded F32 output");
+  Check(inside, "half output wrote past the last row");
+}
+
 // Activation rows with a space behind each one against the same rows packed.
 // The space holds NaN, so a read outside a row shows in the output. form 0:
 // Fp4DenseF16Gemm, 1: Fp4DenseRegF16Gemm, 2: Fp4SplitF16Gemm, 3: the fused
@@ -1910,6 +1965,11 @@ int main() {
   SpacedRowsCase(2, 1024, 12288, 2560, false);
   SpacedRowsCase(3, 1024, 12288, 2048, false);
   SpacedRowsCase(3, 1024, 16384, 2560, true);
+  if (rocm::Fp4DenseLaneGemmTakes(1024, 2048, 4096)) {
+    HalfOutputCase(1024, 2048, 4096, true, 0);
+    HalfOutputCase(3712, 2560, 6144, true, 32);
+    HalfOutputCase(1024, 2048, 4096, false, 64);
+  }
   // The routes differ by device and switch; the bits never do.
   const bool lane = rocm::Fp4DenseLaneGemmTakes(4096, 2048, 2048);
   for (const bool fast : {true, false}) {

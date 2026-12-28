@@ -31,6 +31,7 @@
 #include "src/models/qwen/hip/ops/swiglu.hpp"  // LFM2
 #include "src/models/qwen/hip/ops/token.hpp"  // LFM2
 #include "src/models/qwen/moe/qwen_moe_prefill.hpp"  // LFM2 (grouped experts)
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace superroc::hip {
 namespace {
@@ -324,6 +325,19 @@ bool FlintRouterF16PfEnabled() {
   static const bool on = [] {
     const char* e = std::getenv("SUPERROC_FLINT_ROUTER_F16_PF");
     return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
+// SUPERROC_FLINT_ROUTER=blas keeps the library product. Unset takes the
+// engine's F16 GEMM: each output keeps two K16 chains in K order, so a
+// row's scores do not depend on the pass length. The 64-row library gate
+// would mix that kernel with the per-token dots, so the kernel runs at
+// every length the F16 copy can feed.
+bool FlintRouterOwnEnabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FLINT_ROUTER");
+    return e == nullptr || std::strcmp(e, "blas") != 0;
   }();
   return on;
 }
@@ -1363,6 +1377,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
           layer.ffn_gate_exps.type == layer.ffn_up_exps.type &&
           layer.ffn_gate_exps.type == layer.ffn_down_exps.type;
       bool experts_done = false;
+      int grouped_rc = 0;
       if (fp4_separate) {
         // Half-precision activations for the routed experts are this
         // family's default: faster than the 8-bit grouped route and level
@@ -1382,19 +1397,19 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
           if (f16_rc == 0) {
             experts_done = true;
           } else if (f16_rc != 1) {
-            throw std::runtime_error("flint F16 routed experts failed");
+            throw QwenMoePassError("flint F16 routed experts failed", f16_rc);
           }
         }
         if (!experts_done &&
-            LaunchKatMoeRoutedGrouped(
+            (grouped_rc = LaunchKatMoeRoutedGrouped(
                 static_cast<int>(layer.ffn_gate_exps.type),
                 layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
                 layer.ffn_down_exps.data, arena_.d_normed, arena_.d_moe_ids,
                 arena_.d_moe_weights, static_cast<int>(batch),
                 static_cast<int>(n_used), static_cast<int>(n_expert),
                 static_cast<int>(H), static_cast<int>(expert_ff),
-                arena_.d_ffn_out, arena_.stream) != 0) {
-          throw std::runtime_error("flint grouped prefill experts failed");
+                arena_.d_ffn_out, arena_.stream)) != 0) {
+          throw QwenMoePassError("flint grouped prefill experts failed", grouped_rc);
         }
         experts_done = true;
       }
@@ -1577,8 +1592,14 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       }
       // The fused pass left the normed rows in F16; LaunchLfm2MoeRouteBatch
       // reads F32 rows.
-      if (FlintRouterGemmEnabled() && (fused || batch >= 64) &&
-          arena_.hipblas_handle != nullptr) {
+      const bool own_router =
+          FlintRouterOwnEnabled() && FlintRouterGemmEnabled() &&
+          FlintRouterF16PfEnabled() &&
+          arena_.d_flint_router_f16 != nullptr && n_expert != 0 &&
+          (H % 32U) == 0;
+      if (own_router ||
+          (FlintRouterGemmEnabled() && (fused || batch >= 64) &&
+           arena_.hipblas_handle != nullptr)) {
         const char* router_f16_layer = nullptr;
         if (FlintRouterF16PfEnabled() &&
             arena_.d_flint_router_f16 != nullptr) {
@@ -1607,18 +1628,33 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                               arena_.stream);
             FlintCheckGpu("flint prefill router f16 cast failed");
           }
-          const float one = 1.0F;
-          const float zero = 0.0F;
-          HIPBLAS_CHECK(hipblasSetStream(arena_.hipblas_handle,
-                                         arena_.stream));
-          HIPBLAS_CHECK(hipblasGemmEx(
-              arena_.hipblas_handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
-              static_cast<int>(n_expert), static_cast<int>(batch),
-              static_cast<int>(H), &one, router_f16_layer, HIP_R_16F,
-              static_cast<int>(H), x_f16, HIP_R_16F,
-              static_cast<int>(H), &zero, arena_.d_moe_logits, HIP_R_32F,
-              static_cast<int>(n_expert), HIPBLAS_COMPUTE_32F,
-              HIPBLAS_GEMM_DEFAULT));
+          bool ran = false;
+          if (FlintRouterOwnEnabled()) {
+            ran = ::superroc::models::qwen38_flash_next::rocm::
+                UnquantizedF16Gemm(
+                    router_f16_layer,
+                    static_cast<const __half*>(x_f16),
+                    arena_.d_moe_logits, batch, n_expert, H,
+                    arena_.stream);
+          }
+          if (!ran) {
+            if (arena_.hipblas_handle == nullptr) {
+              throw std::runtime_error(
+                  "flint prefill router gemm failed");
+            }
+            const float one = 1.0F;
+            const float zero = 0.0F;
+            HIPBLAS_CHECK(hipblasSetStream(arena_.hipblas_handle,
+                                           arena_.stream));
+            HIPBLAS_CHECK(hipblasGemmEx(
+                arena_.hipblas_handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                static_cast<int>(n_expert), static_cast<int>(batch),
+                static_cast<int>(H), &one, router_f16_layer, HIP_R_16F,
+                static_cast<int>(H), x_f16, HIP_R_16F,
+                static_cast<int>(H), &zero, arena_.d_moe_logits,
+                HIP_R_32F, static_cast<int>(n_expert),
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+          }
           FlintCastOnceInvalidate(arena_);  // (scratch holds the router cast now)
         } else {
           LaunchHipblasGEMM(arena_.hipblas_handle, layer.ffn_gate_inp.data,
@@ -1652,6 +1688,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
           !IsRocmFp4(layer.ffn_down_exps.type);
       bool expert_y_written = false;
       bool grouped_ran = false;
+      int grouped_rc = 0;
       QwenMoeRowTail tail;
       if (fused) {
         tail.x_half = ffn_half;
@@ -1675,21 +1712,21 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
                                static_cast<const float*>(layer.ffn_norm.data),
                                arena_.d_normed, nullptr, batch, H, eps,
                                arena_.stream);
-          if (LaunchKatMoeRoutedGrouped(
+          if ((grouped_rc = LaunchKatMoeRoutedGrouped(
                   static_cast<int>(layer.ffn_gate_exps.type),
                   layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
                   layer.ffn_down_exps.data, arena_.d_normed, arena_.d_moe_ids,
                   arena_.d_moe_weights, static_cast<int>(batch),
                   static_cast<int>(n_used), static_cast<int>(n_expert),
                   static_cast<int>(H), static_cast<int>(expert_ff),
-                  arena_.d_ffn_out, arena_.stream) != 0 ||
+                  arena_.d_ffn_out, arena_.stream)) != 0 ||
               LaunchQwenMoeRowTail(arena_.d_ffn_out, tail,
                                    static_cast<int>(batch),
                                    static_cast<int>(H), arena_.stream) != 0) {
-            throw std::runtime_error("flint grouped prefill experts failed");
+            throw QwenMoePassError("flint grouped prefill experts failed", grouped_rc);
           }
         } else if (rc != 0) {
-          throw std::runtime_error("flint F16 routed experts failed");
+          throw QwenMoePassError("flint F16 routed experts failed", rc);
         }
         expert_y_written = true;
       } else if (flint_stock) {
@@ -1862,19 +1899,19 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         if (f16_rc == 0) {
           expert_y_written = true;
         } else if (f16_rc != 1) {
-          throw std::runtime_error("flint F16 routed experts failed");
+          throw QwenMoePassError("flint F16 routed experts failed", f16_rc);
         }
       }
       if (!expert_y_written &&
-          LaunchKatMoeRoutedGrouped(
+          (grouped_rc = LaunchKatMoeRoutedGrouped(
               static_cast<int>(layer.ffn_gate_exps.type),
               layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
               layer.ffn_down_exps.data, arena_.d_normed, arena_.d_moe_ids,
               arena_.d_moe_weights, static_cast<int>(batch),
               static_cast<int>(n_used), static_cast<int>(n_expert),
               static_cast<int>(H), static_cast<int>(expert_ff),
-              arena_.d_ffn_out, arena_.stream) != 0) {
-        throw std::runtime_error("flint grouped prefill experts failed");
+              arena_.d_ffn_out, arena_.stream)) != 0) {
+        throw QwenMoePassError("flint grouped prefill experts failed", grouped_rc);
       }
       }
       if (!expert_y_written) {

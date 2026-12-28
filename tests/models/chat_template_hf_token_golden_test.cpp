@@ -101,14 +101,14 @@ void TestQwenGoldens(const json::Value& fixture,
   CheckQwenCase(fixture, "chat", *tokenizer, base, {}, options);
 
   options.enable_thinking = true;
-  options.reasoning_effort = qwen::QwenReasoningEffort::kLow;
+  options.reasoning_strength = "low";
   CheckQwenCase(fixture, "thinking_low", *tokenizer, base, {}, options);
-  options.reasoning_effort = qwen::QwenReasoningEffort::kMedium;
+  options.reasoning_strength = "medium";
   CheckQwenCase(fixture, "thinking_medium", *tokenizer, base, {}, options);
-  options.reasoning_effort = qwen::QwenReasoningEffort::kXHigh;
+  options.reasoning_strength = "xhigh";
   CheckQwenCase(fixture, "thinking_xhigh", *tokenizer, base, {}, options);
 
-  options.reasoning_effort = qwen::QwenReasoningEffort::kMedium;
+  options.reasoning_strength = "medium";
   options.preserve_thinking = false;
   CheckQwenCase(fixture, "history_drop", *tokenizer, history, {}, options);
   options.enable_thinking = false;
@@ -137,7 +137,7 @@ int main() {
     return 77;
   }
 
-  std::ifstream input(SUPERROC_CHAT_TEMPLATE_HF_GOLDENS, std::ios::binary);
+  std::ifstream input = superroc::testing::chat_goldens::OpenGoldens();
   Expect(input.good(), "Hugging Face golden fixture opens");
   const std::string fixture_text{std::istreambuf_iterator<char>(input),
                                  std::istreambuf_iterator<char>()};

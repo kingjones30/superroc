@@ -73,6 +73,10 @@ public:
   [[nodiscard]] std::uint32_t ExtraDraftCapacity() const noexcept override {
     return depth_;
   }
+  void SetRepeatable(bool repeatable) noexcept override {
+    if (inner_ != nullptr)
+      inner_->SetRepeatable(repeatable);
+  }
   void SetAdaptiveDraftLimit(std::uint32_t limit) noexcept override {
     neural_limit_ = limit;
   }

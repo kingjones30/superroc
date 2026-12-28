@@ -1,6 +1,7 @@
 #ifndef SUPERROC_CORE_SPECULATIVE_SPECULATIVE_VERIFIER_HPP_
 #define SUPERROC_CORE_SPECULATIVE_SPECULATIVE_VERIFIER_HPP_
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -353,6 +354,16 @@ public:
   /// total_prompt_tokens is the final prompt length this chunk belongs to
   /// (zero when unknown); with a bounded-window drafter it lets the verifier
   /// skip rows that can never enter the drafter's attention window.
+  /// How many layers of the target the drafter reads of a prompt's rows. Zero:
+  /// none, it goes by the tokens.
+  [[nodiscard]] std::size_t PromptHiddenLayers() const noexcept {
+    if (draft_backend_ == nullptr ||
+        !draft_backend_->RequiresTargetHiddenStates())
+      return 0;
+    return std::max<std::size_t>(draft_backend_->TargetHiddenLayerIds().size(),
+                                 1U);
+  }
+
   /// Called by Prime and ExtendPrompt when the target's last logits are
   /// readable, before the drafter consumes the prompt.
   void SetTargetLogitsHook(std::function<void(tokenization::TokenId)> hook) {

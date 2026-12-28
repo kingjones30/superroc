@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "src/cli/serve/openai_chat.hpp"
+#include "src/cli/serve/team.hpp"
 #include "src/core/json.hpp"
 #include "src/core/reasoning_fields.hpp"
 
@@ -141,6 +142,52 @@ bool CopyThinking(const json::Value& body, json::Value* chat,
   LogReasoningNotes(notes);
   WarnUnreadReasoningFields(body);
   return read;
+}
+
+// `logprobs` and `top_logprobs` stand beside `options` in this dialect. The
+// second has a meaning only with the first.
+bool CopyLogprobs(const json::Value& body, json::Value* chat,
+                  std::string* error) {
+  const json::Value* wanted = body.find("logprobs");
+  if (wanted == nullptr || wanted->is_null()) {
+    return true;
+  }
+  if (!wanted->is_bool()) {
+    *error = "'logprobs' must be true or false";
+    return false;
+  }
+  if (!wanted->as_bool()) {
+    return true;
+  }
+  (*chat)["logprobs"] = true;
+  if (const json::Value* top = body.find("top_logprobs");
+      top != nullptr && !top->is_null()) {
+    (*chat)["top_logprobs"] = *top;
+  }
+  return true;
+}
+
+// The log probabilities of a chat choice, or of one chunk of it, as the list
+// of this dialect, put behind what `out` holds.
+void ReadLogprobs(const json::Value& choice, json::Value* out) {
+  const json::Value* logprobs = choice.find("logprobs");
+  if (logprobs == nullptr || !logprobs->is_object()) {
+    return;
+  }
+  const json::Value* content = logprobs->find("content");
+  if (content == nullptr || !content->is_array()) {
+    return;
+  }
+  for (const auto& entry : content->items()) {
+    json::Value item = json::Value::object();
+    for (const char* field : {"token", "logprob", "bytes", "top_logprobs"}) {
+      const json::Value* value = entry.find(field);
+      if (value != nullptr && !(value->is_array() && value->size() == 0)) {
+        item[field] = *value;
+      }
+    }
+    out->push_back(std::move(item));
+  }
 }
 
 // One message of the other dialect as a chat message.
@@ -381,14 +428,23 @@ private:
           }
         }
       }
+      ReadLogprobs(choice, &logprobs_);
       if (!content.empty() || !thinking.empty()) {
-        out->append(reply_.Piece(content, thinking, nullptr).dump())
-            .append("\n");
+        json::Value line = reply_.Piece(content, thinking, nullptr);
+        AddLogprobs(&line);
+        out->append(line.dump()).append("\n");
       }
     }
     if (const auto* finish = choice.find("finish_reason");
         finish != nullptr && finish->is_string()) {
       finish_ = finish->str();
+    }
+  }
+
+  void AddLogprobs(json::Value* line) {
+    if (logprobs_.size() != 0) {
+      (*line)["logprobs"] =
+          std::exchange(logprobs_, json::Value(json::Value::array()));
     }
   }
 
@@ -403,8 +459,9 @@ private:
       entry["function"] = std::move(function);
       tool_calls.push_back(std::move(entry));
     }
-    out->append(reply_.Last(reply_.Piece("", "", &tool_calls), finish_, counts_)
-                    .dump())
+    json::Value line = reply_.Piece("", "", &tool_calls);
+    AddLogprobs(&line);
+    out->append(reply_.Last(std::move(line), finish_, counts_).dump())
         .append("\n");
     finished_ = true;
   }
@@ -413,6 +470,8 @@ private:
   std::string pending_;
   std::string finish_{"stop"};
   Counts counts_;
+  // Of tokens whose text no line has shown yet.
+  json::Value logprobs_ = json::Value::array();
   std::map<int, std::pair<std::string, std::string>> calls_;
   bool finished_{false};
 };
@@ -443,7 +502,9 @@ HttpResponse Run(const HttpRequest& request, TextGenerationBackend& backend,
         return out.empty() ? true : writer(out);
       });
     };
-    reply.headers.clear();
+    std::erase_if(reply.headers, [](const auto& header) {
+      return header.first != kReasoningHeader;
+    });
     reply.headers.emplace_back("Content-Type", kNdjson);
     reply.sse_heartbeat_payload.clear();
     return reply;
@@ -466,9 +527,11 @@ HttpResponse Run(const HttpRequest& request, TextGenerationBackend& backend,
   std::string thinking;
   std::string finish = "stop";
   json::Value tool_calls = json::Value::array();
+  json::Value logprobs = json::Value::array();
   if (const auto* choices = result.find("choices");
       choices != nullptr && choices->is_array() && choices->size() != 0) {
     const json::Value& choice = choices->items()[0];
+    ReadLogprobs(choice, &logprobs);
     finish = choice.member_str("finish_reason", "stop");
     if (const auto* message = choice.find("message");
         message != nullptr && message->is_object()) {
@@ -493,10 +556,32 @@ HttpResponse Run(const HttpRequest& request, TextGenerationBackend& backend,
   }
   Counts counts;
   ReadUsage(result, &counts);
-  reply.body =
-      out.Last(out.Piece(content, thinking, &tool_calls), finish, counts)
-          .dump();
+  json::Value line = out.Piece(content, thinking, &tool_calls);
+  if (logprobs.size() != 0) {
+    line["logprobs"] = std::move(logprobs);
+  }
+  reply.body = out.Last(std::move(line), finish, counts).dump();
   return reply;
+}
+
+// Clients of this dialect load a model with a request that asks for nothing.
+// The served model is always loaded, so it is one line without text, also when
+// `keep_alive` is 0: this server does not unload.
+HttpResponse Loaded(const TextGenerationBackend& backend,
+                    const std::string& model, bool generate) {
+  std::string base = model;
+  const bool team = team::StripTeamSuffix(&base);
+  if ((team && !TeamModelEnabled()) ||
+      (!AcceptAnyModelName() && base != backend.model_id())) {
+    return Fail(404, "Not Found", "model '" + model + "' not found");
+  }
+  if (!backend.ready()) {
+    return Fail(503, "Service Unavailable", "the model is not ready");
+  }
+  json::Value line = Reply(model, generate).Piece("", "", nullptr);
+  line["done"] = true;
+  line["done_reason"] = "load";
+  return Json(200, "OK", line);
 }
 
 // Common head of /api/chat and /api/generate. Returns false with *refusal set.
@@ -530,7 +615,8 @@ bool Begin(const HttpRequest& request, TextGenerationBackend& backend,
     CopyOptions(*options, chat);
   }
   std::string error;
-  if (!CopyFormat(*body, chat, &error) || !CopyThinking(*body, chat, &error)) {
+  if (!CopyFormat(*body, chat, &error) || !CopyThinking(*body, chat, &error) ||
+      !CopyLogprobs(*body, chat, &error)) {
     *refusal = Fail(400, "Bad Request", error);
     return false;
   }
@@ -592,8 +678,10 @@ HttpResponse HandleLocalApiShow(const HttpRequest& request,
   json::Value capabilities = json::Value::array();
   capabilities.push_back("completion");
   capabilities.push_back("tools");
-  if (backend.has_thinking_switch())
+  if (auto reasoning = ReasoningCaps(backend); reasoning.is_object()) {
     capabilities.push_back("thinking");
+    out["reasoning"] = std::move(reasoning);
+  }
   out["capabilities"] = std::move(capabilities);
   return Json(200, "OK", out);
 }
@@ -608,7 +696,11 @@ HttpResponse HandleLocalApiChat(const HttpRequest& request,
     return refusal;
   }
   const json::Value* messages = body.find("messages");
-  if (messages == nullptr || !messages->is_array()) {
+  if (messages == nullptr || messages->is_null() ||
+      (messages->is_array() && messages->size() == 0)) {
+    return Loaded(backend, chat.member_str("model"), false);
+  }
+  if (!messages->is_array()) {
     return Fail(400, "Bad Request", "messages must be an array");
   }
   json::Value converted = json::Value::array();
@@ -634,6 +726,16 @@ HttpResponse HandleLocalApiGenerate(const HttpRequest& request,
   if (!Begin(request, backend, &body, &chat, &stream, &refusal)) {
     return refusal;
   }
+  const json::Value* prompt = body.find("prompt");
+  if (prompt != nullptr && !prompt->is_null() && !prompt->is_string()) {
+    return Fail(400, "Bad Request", "'prompt' must be a string");
+  }
+  const json::Value* images = body.find("images");
+  const bool pictures =
+      images != nullptr && images->is_array() && images->size() != 0;
+  if (!pictures && body.member_str("prompt").empty()) {
+    return Loaded(backend, chat.member_str("model"), true);
+  }
   if (const auto* raw = body.find("raw"); raw != nullptr && raw->as_bool()) {
     return Fail(400, "Bad Request",
                 "raw prompts are not supported here; use /v1/completions");
@@ -649,8 +751,7 @@ HttpResponse HandleLocalApiGenerate(const HttpRequest& request,
   json::Value user = json::Value::object();
   user["role"] = "user";
   user["content"] = body.member_str("prompt");
-  if (const auto* images = body.find("images");
-      images != nullptr && images->is_array()) {
+  if (pictures) {
     user["images"] = *images;
   }
   messages.push_back(ChatMessage(user));

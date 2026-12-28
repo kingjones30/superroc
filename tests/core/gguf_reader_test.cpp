@@ -483,6 +483,44 @@ void TestSplitGgufDiscovery() {
   std::filesystem::remove_all(temp_dir);
 }
 
+void TestSplitTensorTotals() {
+  using Reader = superroc::core::GgufReader;
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      ("superroc-gguf-totals-" + std::to_string(static_cast<long>(getpid())));
+  Expect(std::filesystem::create_directory(dir), "Create split fixture");
+  const auto first = dir / "model-00001-of-00002.gguf";
+  const auto second = dir / "model-00002-of-00002.gguf";
+  auto write = [&](int index, int total) {
+    GgufBuilder shard;
+    shard.AddMetadataUint32("split.no", index);
+    shard.AddMetadataUint32("split.count", 2);
+    if (total != 0)
+      shard.AddMetadataInt32("split.tensors.count", total);
+    shard.AddTensor(index ? "b" : "a", {4}, superroc::core::GgmlType::kF32, 0);
+    WriteBinaryFile(index ? second : first, shard.Build(32));
+  };
+  write(0, 2);
+  for (int total : {3, -1}) {
+    write(1, total);
+    for (const auto& entry : {first, second}) {
+      std::string err;
+      Expect(!Reader::OpenFile(entry, &err) &&
+                 err.find("split.tensors.count") != std::string::npos,
+             "Reject contradictory totals from either entry shard");
+    }
+    Expect(!Reader::OpenFile(first, nullptr, Reader::FileRole::kMetadata),
+           "Reading only the tables rejects contradictory totals too");
+  }
+  write(1, 0);
+  for (const auto& entry : {first, second})
+    Expect(Reader::OpenFile(entry) != nullptr,
+           "Secondary shards can omit the first shard's tensor total");
+  write(0, 0);
+  Expect(!Reader::OpenFile(first), "At least one total must be declared");
+  std::filesystem::remove_all(dir);
+}
+
 void TestTensorOverlay() {
   const auto temp_dir =
       std::filesystem::temp_directory_path() /
@@ -857,12 +895,12 @@ void TestVisionMetadataArrays() {
 }
 
 void TestFileSampling() {
+  using superroc::MakerModel;
   using superroc::sampling::FileSampling;
   using superroc::sampling::ReadFileSampling;
   using superroc::sampling::ResolveTextSampling;
   using superroc::sampling::SamplingConfig;
   using superroc::sampling::SamplingOverrides;
-  using superroc::sampling::TextModelPreset;
   const auto read = [](GgufBuilder& builder) {
     auto bytes = builder.Build();
     auto reader =
@@ -880,7 +918,7 @@ void TestFileSampling() {
          "the file's recommendation is read, what it leaves out stays empty");
 
   // A family without a preset takes the file's values.
-  auto got = ResolveTextSampling(TextModelPreset::kUnspecified, false,
+  auto got = ResolveTextSampling(MakerModel::kUnspecified, false,
                                  SamplingConfig{}, SamplingOverrides{}, file);
   Expect(got.temperature == 1.0F && got.top_k == 64 && got.top_p == 0.95F &&
              got.min_p == 0.0F && got.repeat_penalty == 1.0F,
@@ -888,44 +926,72 @@ void TestFileSampling() {
   // The operator's own flags win one by one.
   SamplingOverrides supplied;
   supplied.temperature = true;
-  got = ResolveTextSampling(TextModelPreset::kUnspecified, true,
-                            SamplingConfig{}, supplied, file);
+  got = ResolveTextSampling(MakerModel::kUnspecified, true, SamplingConfig{},
+                            supplied, file);
   Expect(got.temperature == 0.0F && got.top_k == 64 &&
              got.can_use_unmodified_argmax(),
          "--temperature 0 stays greedy");
   // Presets know what changes without thinking; a file does not.
-  got = ResolveTextSampling(TextModelPreset::kQwen38, false, SamplingConfig{},
+  got = ResolveTextSampling(MakerModel::kQwen38, false, SamplingConfig{},
                             SamplingOverrides{}, file);
   Expect(got.temperature == 0.7F && got.top_k == 20 && got.top_p == 0.8F,
          "a preset is not touched by the file");
 
   GgufBuilder none;
   none.AddMetadataString("general.architecture", "gemma4");
-  got = ResolveTextSampling(TextModelPreset::kUnspecified, true,
-                            SamplingConfig{}, SamplingOverrides{}, read(none));
+  got = ResolveTextSampling(MakerModel::kUnspecified, true, SamplingConfig{},
+                            SamplingOverrides{}, read(none));
   Expect(got.temperature == 0.0F && got.top_k == 0 && got.top_p == 1.0F,
          "a file without the keys stays greedy");
 
-  // Two families whose files carry no keys: their makers' values.
-  GgufBuilder flint;
-  flint.AddMetadataString("general.architecture", "flint");
-  const FileSampling flint_values = read(flint);
-  Expect(flint_values.temperature == 1.0F && flint_values.top_k == 20 &&
-             flint_values.top_p == 0.95F && !flint_values.min_p,
+  // Where the file says nothing the maker's own values count.
+  got = ResolveTextSampling(MakerModel::kFlint, true, SamplingConfig{},
+                            SamplingOverrides{}, read(none));
+  Expect(got.temperature == 1.0F && got.top_k == 20 && got.top_p == 0.95F &&
+             got.min_p == 0.0F,
          "a Flint file without keys");
-  GgufBuilder nemochonk;
-  nemochonk.AddMetadataString("general.architecture", "nemochonk");
-  const FileSampling nemochonk_values = read(nemochonk);
-  Expect(nemochonk_values.temperature == 1.0F && !nemochonk_values.top_k &&
-             nemochonk_values.top_p == 1.0F && nemochonk_values.min_p == 0.005F,
+  got = ResolveTextSampling(MakerModel::kNemoChonk, true, SamplingConfig{},
+                            SamplingOverrides{}, read(none));
+  Expect(got.temperature == 1.0F && got.top_k == 0 && got.top_p == 1.0F &&
+             got.min_p == 0.005F,
          "a NemoChonk file without keys");
   GgufBuilder own;
-  own.AddMetadataString("general.architecture", "flint");
   own.AddMetadataFloat32("general.sampling.temp", 0.5F);
-  const FileSampling own_values = read(own);
-  Expect(
-      own_values.temperature == 0.5F && !own_values.top_k && !own_values.top_p,
-      "a file with a key of its own is taken as it is");
+  got = ResolveTextSampling(MakerModel::kFlint, true, SamplingConfig{},
+                            SamplingOverrides{}, read(own));
+  Expect(got.temperature == 0.5F && got.top_k == 0 && got.top_p == 1.0F,
+         "a file with a key of its own is taken as it is");
+
+  // The values follow the mode, by what each maker's page names.
+  struct Values {
+    MakerModel model;
+    bool thinking;
+    float temperature;
+    float top_p;
+    int top_k;
+    float presence;
+  };
+  for (const Values& want :
+       {Values{MakerModel::kQwen4, true, 1.0F, 0.95F, 20, 0.0F},
+        Values{MakerModel::kQwen4, false, 0.7F, 0.8F, 20, 1.5F},
+        Values{MakerModel::kQwen38, true, 1.0F, 0.95F, 20, 0.0F},
+        Values{MakerModel::kQwen38, false, 0.7F, 0.8F, 20, 1.5F},
+        Values{MakerModel::kAgentVenus, true, 1.0F, 0.95F, 20, 0.0F},
+        Values{MakerModel::kAgentVenus, false, 1.0F, 0.95F, 20, 0.0F},
+        Values{MakerModel::kGemma4, true, 1.0F, 0.95F, 64, 0.0F},
+        Values{MakerModel::kGemma4, false, 1.0F, 0.95F, 64, 0.0F},
+        Values{MakerModel::kGlimmer15, true, 1.0F, 0.95F, 64, 0.0F},
+        Values{MakerModel::kGlimmer1, true, 1.0F, 0.95F, 64, 0.0F},
+        Values{MakerModel::kInkling2, true, 1.0F, 1.0F, 0, 0.0F},
+        Values{MakerModel::kFlint, true, 1.0F, 0.95F, 20, 0.0F},
+        Values{MakerModel::kLing3, true, 0.6F, 0.95F, 20, 0.0F}}) {
+    got = ResolveTextSampling(want.model, want.thinking, SamplingConfig{},
+                              SamplingOverrides{});
+    Expect(got.temperature == want.temperature && got.top_p == want.top_p &&
+               got.top_k == want.top_k && got.presence_penalty == want.presence,
+           std::string(superroc::MakerProfileOf(want.model).name) +
+               (want.thinking ? " with" : " without") + " a thought");
+  }
 
   GgufBuilder bad;
   bad.AddMetadataFloat32("general.sampling.temp",
@@ -1043,6 +1109,7 @@ int main() {
   TestBasicGgufParsing();
   TestQwen38_27BParsing();
   TestSplitGgufDiscovery();
+  TestSplitTensorTotals();
   TestLoomGgufImport();
   TestTensorOverlay();
   TestVisionExclusionValidation();

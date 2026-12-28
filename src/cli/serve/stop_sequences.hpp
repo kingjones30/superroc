@@ -45,8 +45,7 @@ inline std::optional<std::string> ParseStopSequences(
     const json::Value* value, StopSequenceFormat format,
     std::vector<std::string>* output) {
   output->clear();
-  if (value == nullptr ||
-      (format == StopSequenceFormat::kOpenAi && value->is_null()))
+  if (value == nullptr || value->is_null())
     return std::nullopt;
   if (format == StopSequenceFormat::kOpenAi && value->is_string()) {
     output->push_back(value->str());
@@ -134,11 +133,18 @@ public:
     }
     // Hold back the longest tail that may still grow into a match: a prefix of
     // a sequence within the text it is matched in, or of a tag.
-    std::size_t keep = pending_.size() - read_;
+    // The unread tag prefix may turn out to be ordinary text. A stop can
+    // end inside it, so search back from the last classified byte.
+    const auto classified = std::string_view(pending_).substr(0, read_);
+    const auto undecided = std::string_view(pending_).substr(read_);
+    std::size_t keep = 0;
     const auto hold = [&](std::string_view pattern, std::size_t reach) {
       for (auto length = std::min(reach, pattern.size() - 1); length > keep;
            --length) {
-        if (std::string_view(pending_).ends_with(pattern.substr(0, length))) {
+        const auto overlap =
+            std::min(undecided.size(), pattern.size() - length);
+        if (classified.ends_with(pattern.substr(0, length)) &&
+            undecided.starts_with(pattern.substr(length, overlap))) {
           keep = length;
           break;
         }
@@ -147,11 +153,11 @@ public:
     const bool in_answer = !answers_.empty() && answers_.back().second == read_;
     for (std::size_t i = 0; i < sequences_.size(); ++i) {
       if (everywhere_[i])
-        hold(sequences_[i], pending_.size());
+        hold(sequences_[i], read_);
       else if (in_answer)
-        hold(sequences_[i], pending_.size() - answers_.back().first);
+        hold(sequences_[i], read_ - answers_.back().first);
     }
-    auto safe = pending_.substr(0, pending_.size() - keep);
+    auto safe = pending_.substr(0, read_ - keep);
     Drop(safe.size());
     return safe;
   }

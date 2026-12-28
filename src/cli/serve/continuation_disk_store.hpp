@@ -63,6 +63,9 @@ struct ContinuationDiskEvent {
   std::size_t staging_capacity_bytes{0};
   std::size_t staging_used_bytes{0};
   double elapsed_ms{0.0};
+  /// kStored: what the save added to the disk, less than file_bytes when
+  /// earlier copies hold a part of its rows.
+  std::size_t written_bytes{0};
 };
 
 struct ContinuationDiskStoreOptions {
@@ -73,6 +76,10 @@ struct ContinuationDiskStoreOptions {
   /// Minimum token advance over the longest stored prefix that is still a
   /// prefix of the checkpoint before writing it. Zero disables the gate.
   std::size_t min_checkpoint_step_tokens{0};
+  /// Writes the rows that a runner names (PersistentSnapshotRows) once for all
+  /// copies that hold them. Copies written so are always read, whatever this
+  /// says; an earlier release leaves them alone.
+  bool share_rows{false};
 };
 
 /// Restart-safe, provider-neutral exact-prefix snapshot store.

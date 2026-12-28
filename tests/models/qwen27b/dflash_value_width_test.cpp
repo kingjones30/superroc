@@ -247,6 +247,51 @@ void TestPricedWidth() {
   std::cout << "PASS priced width\n";
 }
 
+// A seeded reply draws again for every checked slot: what other replies taught
+// the drafter must not move the number of slots.
+void TestSeededReplyStartsFresh() {
+  using superroc::hip::DFlashReplyPrices;
+  const double* ms = superroc::hip::kInklingCheckMs[1];
+  const std::vector<float> sure(7, 0.9995F);
+  const auto refuse = [&](DFlashReplyPrices& prices) {
+    for (int round = 0; round < 200; ++round) {
+      prices.For(true).Observe(std::vector<float>{0.9995F}, 0,
+                               ms[2] + superroc::hip::kInklingDraftMs[1]);
+    }
+  };
+  DFlashReplyPrices prices;
+  prices.SetRepeatable(true);
+  prices.StartReply();
+  const std::size_t first = prices.For(true).Choose(sure, ms);
+  Expect(first == 7U, "a fresh drafter checks seven sure slots");
+  refuse(prices);
+  Expect(prices.For(true).Choose(sure, ms) == 0U,
+         "within its reply a seeded request learns like any other");
+  // The next request comes in either order: told before or after the start.
+  prices.SetRepeatable(true);
+  prices.StartReply();
+  Expect(prices.For(true).Choose(sure, ms) == first,
+         "the same seed after another seeded reply gets the same widths");
+  prices.SetRepeatable(false);
+  prices.StartReply();
+  Expect(prices.For(true).Choose(sure, ms) == first,
+         "a seeded reply leaves nothing behind for the others");
+  refuse(prices);
+  prices.StartReply();
+  Expect(prices.For(true).Choose(sure, ms) == 0U,
+         "replies without a seed keep what the drafter learned");
+  prices.StartReply();
+  prices.SetRepeatable(true);
+  Expect(prices.For(true).Choose(sure, ms) == first,
+         "the same seed after a reply without one gets the same widths");
+  Expect(prices.For(false).Choose(sure, ms) == first,
+         "greedy replies keep rates of their own");
+  prices.SetRepeatable(false);
+  Expect(prices.For(true).Choose(sure, ms) == 0U,
+         "and the learned rates are still there afterwards");
+  std::cout << "PASS seeded reply starts fresh\n";
+}
+
 }  // namespace
 
 int main() {
@@ -258,6 +303,7 @@ int main() {
     TestCalibratedBins();
     TestCalibratedPriors();
     TestPricedWidth();
+    TestSeededReplyStartsFresh();
     TestCalibratedDraftCost();
     TestCalibratedLearning();
     return 0;

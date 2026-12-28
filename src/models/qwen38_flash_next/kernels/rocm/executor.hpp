@@ -28,6 +28,7 @@
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/gate_npu.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/split_head.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
@@ -278,6 +279,8 @@ private:
   std::function<bool()> is_cancelled_;
   std::vector<float*> rollback_allocations_;
   std::uint32_t rollback_depth_{0};
+  /// The rows of them that ReserveRollback took: a reset keeps these.
+  std::uint32_t rollback_reserved_{0};
   /// Every linear layer's `state` is its rollback-row buffer and
   /// `state_next` its own allocation (an odd number of swaps). Captured
   /// graphs key on it: they bake in both addresses.
@@ -350,6 +353,13 @@ public:
       std::string* error_msg = nullptr) const;
   [[nodiscard]] bool EnsureRollback(Session& session, std::uint32_t depth,
                                     std::string* error_msg) const;
+  /// Takes the rows for `depth` drafts now and keeps them over resets; what
+  /// does not fit is asked for by the first draft that needs it.
+  void ReserveRollback(Session& session, std::uint32_t depth) const;
+  /// How many of `rows` rows a checked pass of this session can take: all, or
+  /// where no memory is left for the ones to take back, those it has.
+  [[nodiscard]] std::size_t RowsWithRollback(Session& session,
+                                             std::size_t rows) const;
   [[nodiscard]] std::size_t SessionBytes(
       core::SessionMode mode, std::uint32_t max_context,
       std::uint32_t rollback_depth) const noexcept;
@@ -440,9 +450,12 @@ public:
                                           std::string* error_msg) const;
   /// Ends the next pass of `session` in the two-stage head (split_head.hpp),
   /// a pass of at most kVecBatch logit rows that downloads none: its rows hold
-  /// the tokens whose logits come within `slack` of the top. False when this
-  /// model runs without that head.
-  bool RequestSplitHead(const Session& session, float slack) const noexcept;
+  /// the tokens whose logits come within `slack` of the top. With `top` above
+  /// 0 tokens below the `top` best logits may be missing
+  /// (SamplerState::PartialLogitTop). False when this model runs without that
+  /// head.
+  bool RequestSplitHead(const Session& session, float slack,
+                        std::size_t top = 0) const noexcept;
   /// The tokens logit row `row` of the pass just finished kept.
   void ReadSplitHead(std::uint32_t row, sampling::PartialLogitRow* out) const;
   /// Computes the complete rows of `session`'s last two-stage pass with the
@@ -641,8 +654,10 @@ private:
   void DropReadyQ8() const;
   bool Dense(const DeviceTensor& w, const Q8Input& q, float* out,
              std::string* error_msg) const;
+  /// `position`: the first row's place in its text, see BlasLt::Gemm.
   bool Dense(const DeviceTensor& w, const float* x, float* out,
-             std::uint32_t n_tokens, std::string* error_msg) const;
+             std::uint32_t n_tokens, std::string* error_msg,
+             std::int64_t position = -1) const;
   /// out = (up . x) * silu(gate . x); s_.shexp_gate is scratch.
   /// With `down` (the projection that consumes the result), a wide batch
   /// leaves only that projection's staged input form (F16 rows in
@@ -1086,7 +1101,15 @@ private:
   // scratch, and what it keeps on the device and for the host.
   SplitHeadMemory split_;  ///< null pointers: the full head serves
   SplitHeadTop* split_top_host_{nullptr};
-  float* split_slack_host_{nullptr};  ///< pinned, read by graph replays
+  /// The device's slack and draw_top, in this order.
+  struct SplitReach {
+    float slack;
+    std::int32_t top;
+  };
+  static_assert(sizeof(SplitReach) == 8);
+  static_assert(offsetof(SplitReach, top) == 4);
+  SplitReach* split_reach_host_{nullptr};  ///< pinned, read by graph replays
+  bool split_raise_{false};                ///< SUPERROC_FN_SPLIT_HEAD_TOPK
   mutable bool split_request_{false};
   mutable bool draft_estimate_now_{false};   ///< this drafter pass uses it
   mutable bool draft_estimate_used_{false};  ///< the last draft read did
@@ -1437,6 +1460,8 @@ private:
   /// down projection reads.
   mutable bool shexp_half_ready_{false};
   mutable const float* fp4_x_ready_{nullptr};
+  // The gates of the linear-attention layers, when the NPU computes them.
+  std::unique_ptr<GateNpu> gate_npu_;
   // What s_.x_q8t / s_.x_half currently hold (input pointer, rows, cols,
   // and the half type), so a projection over the same rows skips its
   // activation pass. Cleared whenever the source buffer is rewritten.

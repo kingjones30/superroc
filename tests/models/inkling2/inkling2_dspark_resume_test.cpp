@@ -1,8 +1,8 @@
-// Follow-up resume: a snapshot restore that re-feeds the recorded prefix
-// rewinds to it (drafting continues), while a re-fed prefix with different
-// tokens takes the cold path (floor, no drafts). A recorded assistant turn
-// that opens with a thinking channel still resumes when the re-feed carries
-// only the answer channel; an edited answer after the thinking still floors.
+// Follow-up resume: a snapshot restore rewinds to the restored position and
+// drafting goes on, whatever text follows there: the rows below it belong to
+// the same tokens. A follow-up turn renders the reply before it differently (a
+// thinking channel left out, an edited answer). When the rows below belong to
+// another conversation, the cold path is taken (floor, no drafts).
 // Needs the draft sidecar and the target model:
 //   inkling2_dspark_resume_test <drafter.gguf> <target.gguf>
 // Exit 77 when a path is missing. Sets SUPERROC_INK_DSPARK_RESUME=1 itself.
@@ -193,7 +193,7 @@ int main(int argc, char** argv) {
     seq.push_back(300);
   }
 
-  // Turn 2, edited history: same restore point, one token changed.
+  // Turn 2, edited text: same restore point, one token behind it changed.
   auto snapshot2 = backend->Snapshot();
   backend->RestoreSnapshot(*snapshot2);
   suffix[2] ^= 0xFFFFU;
@@ -205,13 +205,52 @@ int main(int argc, char** argv) {
   }
   {
     auto proposal = backend->Propose(seq, resume_at + resume_rows, kLinks);
-    if (!proposal.tokens.empty()) {
-      Fail("edited history drafted past the floor");
+    if (proposal.tokens.empty()) {
+      Fail("edited text behind the restored position stopped drafting");
     }
-    std::cout << "RESUME edited drafts=0 floor=" << backend->TestInjectedFloor()
-              << "\n";
+    std::cout << "RESUME edited drafts=" << proposal.tokens.size()
+              << " floor=" << backend->TestInjectedFloor() << "\n";
+    if (backend->TestInjectedFloor() != 0) {
+      Fail("edited text behind the restored position raised the floor");
+    }
+    auto rows = SyntheticTaps(proposal.tokens.size() + 1, width, 0x24681357ULL);
+    for (std::size_t r = 0; r < proposal.tokens.size() + 1; ++r) {
+      backend->UpdateTargetHidden(
+          std::span<const float>(rows.data() + r * width, width));
+    }
+    backend->AcceptFeedback(proposal.tokens, 400);
+  }
+
+  // Another conversation used the drafter in between: the rows it holds below
+  // the restored position are not this snapshot's.
+  auto snapshot4 = backend->Snapshot();
+  std::vector<superroc::tokenization::TokenId> other(kPrimeRows + 8U);
+  for (std::size_t i = 0; i < other.size(); ++i) {
+    other[i] = static_cast<superroc::tokenization::TokenId>(3001 + i);
+  }
+  auto other_taps = SyntheticTaps(other.size(), width, 0x5EED5EEDULL);
+  superroc::speculative::DraftTargetContext between;
+  between.prompt_tokens = other;
+  between.prompt_hidden_states = other_taps;
+  between.hidden_size = width;
+  between.first_token = other.front();
+  between.skip_tokens = 0;
+  if (!backend->PrimeTargetContext(between)) {
+    Fail("prime of the other conversation");
+  }
+  backend->RestoreSnapshot(*snapshot4);
+  if (!backend->AppendTargetContext(follow, resume_at)) {
+    Fail("append after the other conversation failed");
+  }
+  {
+    auto proposal = backend->Propose(seq, resume_at + resume_rows, kLinks);
+    if (!proposal.tokens.empty()) {
+      Fail("drafted from the rows of another conversation");
+    }
+    std::cout << "RESUME other conversation drafts=0 floor="
+              << backend->TestInjectedFloor() << "\n";
     if (backend->TestInjectedFloor() != resume_at) {
-      Fail("edited history did not raise the floor");
+      Fail("rows of another conversation did not raise the floor");
     }
   }
 
@@ -315,8 +354,8 @@ int main(int argc, char** argv) {
     seq3.insert(seq3.end(), proposal.tokens.begin(), proposal.tokens.end());
     seq3.push_back(600);
   }
-  // Turn 3, edited answer: same restore point, one answer token changed.
-  // The thinking skip must not hide a real edit: still floors.
+  // Turn 3, edited answer: same restore point, one answer token changed. The
+  // rows below the restored position are the same as before.
   backend2->RestoreSnapshot(*snapshot3);
   answer_suffix[4] = 7004;
   if (!backend2->AppendTargetContext(follow3, gen_at)) {
@@ -326,13 +365,13 @@ int main(int argc, char** argv) {
     auto proposal = backend2->Propose(
         seq3, gen_at + static_cast<std::uint32_t>(answer_suffix.size()),
         kLinks);
-    if (!proposal.tokens.empty()) {
-      Fail("edited answer after thinking drafted past the floor");
+    if (proposal.tokens.empty()) {
+      Fail("edited answer after thinking stopped drafting");
     }
-    std::cout << "RESUME thinking-edited drafts=0 floor="
-              << backend2->TestInjectedFloor() << "\n";
-    if (backend2->TestInjectedFloor() != gen_at) {
-      Fail("edited answer after thinking did not raise the floor");
+    std::cout << "RESUME thinking-edited drafts=" << proposal.tokens.size()
+              << " floor=" << backend2->TestInjectedFloor() << "\n";
+    if (backend2->TestInjectedFloor() != 0) {
+      Fail("edited answer after thinking raised the floor");
     }
   }
   std::cout << "PASS inkling2_dspark_resume_test\n";

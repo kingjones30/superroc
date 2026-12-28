@@ -9,6 +9,7 @@
 
 #include "src/core/sampling.hpp"
 #include "src/core/speculative/draft_backend.hpp"
+#include "src/core/speculative/lookup_draft_backend.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -154,6 +155,10 @@ public:
   }
 
   void Reset() noexcept override { ++reset_calls_; }
+  void SetRepeatable(bool repeatable) noexcept override {
+    repeatable_ = repeatable;
+  }
+  [[nodiscard]] bool Repeatable() const noexcept { return repeatable_; }
 
   std::uint32_t TargetHistoryCapacity() const noexcept override {
     return history_capacity_;
@@ -197,6 +202,7 @@ private:
   std::uint32_t history_capacity_{0};
   bool supports_sampled_{false};
   std::size_t reset_calls_{0};
+  bool repeatable_{false};
   std::vector<ReceivedContext> primed_;
   std::vector<ReceivedContext> appended_;
 };
@@ -453,6 +459,28 @@ void TestSampledRequestSkipsDrafterPrime() {
          "a sampled request skips the target's prompt hidden capture");
 }
 
+// The drafter hears whether the request gives a seed, through the prompt copies
+// in front of it as well.
+void TestSeededRequestTellsTheDrafter() {
+  for (const bool copies : {false, true}) {
+    PromptCaptureTarget target;
+    auto drafter = std::make_unique<WindowedRecordingBackend>(0U);
+    auto* view = drafter.get();
+    std::unique_ptr<IDraftBackend> backend = std::move(drafter);
+    if (copies) {
+      backend = std::make_unique<superroc::speculative::LookupDraftBackend>(
+          std::move(backend));
+    }
+    SpeculativeVerifier verifier(target, std::move(backend));
+    verifier.SetRequestSampling(SampledConfig());
+    Expect(view->Repeatable(), "a seed makes the request repeatable");
+    auto open = SampledConfig();
+    open.seed = -1;
+    verifier.SetRequestSampling(open);
+    Expect(!view->Repeatable(), "without a seed the drafter keeps learning");
+  }
+}
+
 void TestSampledRequestSkipsDrafterAppend() {
   PromptCaptureTarget target;
   auto backend = std::make_unique<WindowedRecordingBackend>(0U);
@@ -547,6 +575,7 @@ int main() {
   TestExtendPromptSkipsPerChunkBoundary();
   TestAFailedCopyLeavesThePromptPassAlone();
   TestSampledRequestSkipsDrafterPrime();
+  TestSeededRequestTellsTheDrafter();
   TestSampledRequestSkipsDrafterAppend();
   TestGreedyRequestPrimesAfterSampled();
   TestBudgetedRequestPrimesTheDrafter();

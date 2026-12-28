@@ -1,0 +1,6 @@
+# synthetic fixture.
+# format: lspci -nnk
+c6:00.1 Signal processing controller [1180]: Advanced Micro Devices, Inc. [AMD] Device [1022:17f0] (rev 11)
+	Subsystem: Advanced Micro Devices, Inc. [AMD] Device [1022:17f0]
+	Kernel driver in use: vfio-pci
+	Kernel modules: amdxdna

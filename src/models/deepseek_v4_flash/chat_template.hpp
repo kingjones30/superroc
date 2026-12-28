@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/maker_profile.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/text/content_spans.hpp"
 
@@ -43,15 +44,15 @@ struct ChatTool {
 struct ChatTemplateOptions {
   // Literal encoder options; user-facing defaults are resolved below.
   bool enable_thinking{false};
+  /// One of the maker's levels: low, high or max.
   ReasoningEffort reasoning_effort{ReasoningEffort::kLow};
   bool preserve_thinking{false};
   bool tools_present{false};
   bool require_tool_call{false};
 };
 
-/// User-facing defaults follow DeepSeek's API: thinking enabled, high effort.
-/// Explicit options override them; the checkpoint encoder itself has no
-/// default thinking mode.
+/// The settings by the maker's table: his API thinks at high effort by default.
+/// The checkpoint encoder itself has no default thinking mode.
 [[nodiscard]] ChatTemplateOptions ResolveDeepSeekChatOptions(
     const ReasoningOptions& reasoning);
 
@@ -88,13 +89,6 @@ struct ChatTemplateOptions {
 [[nodiscard]] constexpr std::string_view EncoderReferenceSha256() noexcept {
   return "abc0d26120250dda0ae077dc64aa28836026e61e970854aaeb792445e6a0dde6";
 }
-
-/// Native DeepSeek effort name after mapping provider-neutral effort levels.
-[[nodiscard]] std::string_view DeepSeekReasoningEffortName(
-    ReasoningEffort effort) noexcept;
-
-/// The native levels a request can choose between, weakest first.
-[[nodiscard]] std::vector<std::string> ReasoningEffortLevels();
 
 }  // namespace superroc::models::deepseek_v4_flash
 

@@ -3,7 +3,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
+#include "src/cli/serve/text_model_runner.hpp"
 #include "src/models/gemma4/config.hpp"
 
 namespace superroc::server {
@@ -28,6 +30,26 @@ namespace superroc::server {
     bytes += c.IsFull(b) ? row * p : 2 * row * (p - first);
   }
   return bytes;
+}
+
+/// The V-hat planes of the full blocks inside a payload that holds the engine
+/// snapshot at position P from byte `offset` on. They stand last, behind the
+/// rings, one behind the other in block order, positions 0..P-1 each.
+[[nodiscard]] inline std::vector<TextModelRunner::SnapshotRows>
+Gemma4FullBlockRows(const models::gemma4::Config& c, std::uint32_t p,
+                    std::size_t offset) {
+  std::vector<TextModelRunner::SnapshotRows> planes;
+  std::size_t bytes = 0;
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    if (!c.IsFull(b))
+      continue;
+    planes.push_back(
+        {.offset = bytes, .bytes = 2ULL * c.HeadCountKv(b) * c.HeadDim(b) * p});
+    bytes += planes.back().bytes;
+  }
+  for (auto& plane : planes)
+    plane.offset += offset + Gemma4SnapshotBytes(c, p) - bytes;
+  return planes;
 }
 
 /// Bytes of a saved conversation of `tokens` tokens: the state above and the

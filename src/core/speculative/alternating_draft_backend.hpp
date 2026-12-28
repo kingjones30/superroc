@@ -311,6 +311,10 @@ public:
     ClearStep();
   }
 
+  void SetRepeatable(bool repeatable) noexcept override {
+    children_[0]->SetRepeatable(repeatable);
+    children_[1]->SetRepeatable(repeatable);
+  }
   void SetAdaptiveDraftLimit(std::uint32_t limit) noexcept override {
     children_[0]->SetAdaptiveDraftLimit(limit);
     children_[1]->SetAdaptiveDraftLimit(limit);

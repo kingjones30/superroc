@@ -12,6 +12,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 
 #include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace {
 
@@ -330,7 +332,8 @@ int main(int argc, char** argv) try {
   // BF16 indexer projections (query 512 x 2560, key 128 x 2560, and a TP2
   // rank's halves): the library kernel against BlasLt::Gemm, which runs
   // DenseBf16Gemm where that reproduces the library. Timed at the requested
-  // tokens; every token count up to it must match bitwise.
+  // tokens, also as rows from place 0 and 700 of their text; every token
+  // count up to it must match bitwise.
   {
     std::string error;
     auto blas = q::BlasLt::Create(nullptr, &error);
@@ -374,12 +377,45 @@ int main(int argc, char** argv) try {
       const int t = static_cast<int>(tokens);
       char name[16];
       std::snprintf(name, sizeof(name), "bf%d", m);
-      std::printf("%s-lib", name);
-      report("", MedianMs([&] { lib(t); }, reps), 2.0 * tokens * m * k,
-             Hash(y_lib, bytes));
-      std::printf("%s-own", name);
-      report("", MedianMs([&] { own(t); }, reps), 2.0 * tokens * m * k,
-             Hash(y_own, bytes));
+      // The time first, then the hash: as arguments of one call the hash may
+      // be taken before the run.
+      const auto timed = [&](const std::string& what, const float* y,
+                             const std::function<void()>& run) {
+        const double ms = MedianMs(run, reps);
+        const auto rows = host(y, std::size_t{tokens} * m);
+        if (std::all_of(rows.begin(), rows.end(),
+                        [](float v) { return v == 0.0F; }))
+          throw std::runtime_error(std::string(name) + what +
+                                   ": the output is all zero");
+        std::printf("%s%s", name, what.c_str());
+        report("", ms, 2.0 * tokens * m * k, Hash(y, bytes));
+        return rows;
+      };
+      const auto library = timed("-lib", y_lib, [&] { lib(t); });
+      timed("-own", y_own, [&] { own(t); });
+      for (const std::int64_t at : {0, 700}) {
+        const auto placed = timed("-at" + std::to_string(at), y_own, [&] {
+          if (!blas->Gemm(w, x, y_own, HIP_R_16BF, m, t, k, &error, 0, at))
+            throw std::runtime_error(error);
+        });
+        std::size_t other = 0;
+        float largest = 0.0F;
+        for (std::size_t i = 0; i < placed.size(); ++i) {
+          other += placed[i] != library[i];
+          largest = std::max(
+              largest, superroc::test::OrInf(std::abs(placed[i] - library[i])));
+        }
+        std::printf(
+            "%s-at%d: %zu of %zu values other than the library's, "
+            "largest difference %g\n",
+            name, static_cast<int>(at), other, placed.size(), largest);
+      }
+      if (tokens > 4096) {  // the plans of every length take too long
+        for (void* p : {static_cast<void*>(w), static_cast<void*>(x),
+                        static_cast<void*>(y_lib), static_cast<void*>(y_own)})
+          CheckHip(hipFree(p), "hipFree");
+        continue;
+      }
       int routed = 0;
       int differ = 0;
       std::string library_only;

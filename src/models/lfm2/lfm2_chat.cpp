@@ -425,7 +425,9 @@ std::optional<std::string> Lfm2Render(std::span<const ChatMessage> messages,
     out.append("<|im_end|>\n");
   }
 
-  if (options.add_generation_prompt) {
+  if (options.continue_final_message) {
+    LeaveTurnOpen(&out, "<|im_end|>\n");
+  } else if (options.add_generation_prompt) {
     if (options.require_tool_call) {
       // LFM2: superroc extension, the pinned template has no "required";
       // prefill past thinking into a tool call so a required call cannot be

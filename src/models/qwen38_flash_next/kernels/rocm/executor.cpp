@@ -63,6 +63,7 @@
 // The 4-bit prefill route's column plan and GEMM kernels (superroc_core).
 #include "src/models/qwen/hip/detail/int4_plan.hpp"
 #include "src/models/qwen/hip/ops/prefill_int4.hpp"
+#include "src/npu/npu_request.hpp"
 
 namespace superroc::models::qwen38_flash_next::rocm {
 namespace {
@@ -636,11 +637,11 @@ bool PfHcMix2048() {
   }();
   return on;
 }
-/// The wide prompt pass of the 2048-wide profile keeps the four-stream
-/// residual in BF16 between combines (F32 inside each combine, rounded to
-/// nearest even only on store; BF16 keeps the F32 exponent range). Outside
-/// the layer loop everything reads F32 rows that hold exactly the BF16
-/// values. Not exact; quality gated. SUPERROC_FN_PF_RES_BF16=0 keeps F32.
+/// The wide prompt pass keeps the four-stream residual in BF16 between combines
+/// (F32 inside each combine, rounded to nearest even only on store; BF16 keeps
+/// the F32 exponent range). Outside the layer loop everything reads F32 rows
+/// that hold exactly the BF16 values. Not exact; quality gated.
+/// SUPERROC_FN_PF_RES_BF16=0 keeps F32.
 bool PfResBf16() {
   // Off with the canonical cache, like the fused mixer route above.
   static const bool on = LfnEnvDefaultOn("SUPERROC_FN_PF_RES_BF16") &&
@@ -1823,7 +1824,7 @@ void Session::Reset(bool reuse_mtp) {
   // makes later MTP requests allocate and record those shapes again. Its full
   // bound is already included in speculative SessionBytes and AllocatedBytes.
   if (!reuse_mtp || !mtp_enabled_)
-    TrimRollback(0);
+    TrimRollback(std::min(rollback_reserved_, rollback_depth_));
   snapshot_lineage_.reset();
   position_ = 0;
   spec_tokens_ = 0;
@@ -2800,6 +2801,40 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
           });
   if (!e->PrepareSplitHead(error_msg))
     return nullptr;
+  // The small buffers of the routed 4-bit experts for the rows of a check, so
+  // that no request has to ask for them. What does not fit is asked for then.
+  if (std::ranges::any_of(model.layers(), [](const DeviceLayer& l) {
+        return IsFp4(l.ffn_gate_exps.type);
+      })) {
+    const auto routed = static_cast<int>(
+        kVecBatch * std::max(c.num_experts_file, c.num_experts_used) *
+        c.expert_ff);
+    const auto input = static_cast<int>(kVecBatch * c.hidden_size);
+    if (superroc_fp4_slot_stream_attach_grow(e->stream_, __func__, 0) < 0 ||
+        superroc_fp4_slots_warm_moe(0, routed,
+                                    (std::max(routed, input) + 31) / 32 * 32) !=
+            SUPERROC_FP4_OK)
+      (void)hipGetLastError();  // answered here, not an error of a launch
+  }
+  // The GPU does this gate in the time the NPU needs, so no user is offered it.
+  if (::superroc::npu::UnofferedPathRequested("SUPERROC_FN_NPU_GATE")) {
+    std::vector<GateNpu::Source> gates;
+    std::uint32_t columns = 0;
+    for (const DeviceLayer& l : model.layers()) {
+      const bool has = l.linear && l.ssm_in.empty() && !l.ssm_gate.empty() &&
+                       l.ssm_gate.cols == c.hidden_size;
+      gates.push_back(
+          {static_cast<int>(l.ssm_gate.type), has ? l.ssm_gate.data : nullptr});
+      if (has)
+        columns = static_cast<std::uint32_t>(l.ssm_gate.rows);
+    }
+    std::string why;
+    e->gate_npu_ =
+        GateNpu::Create(gates, static_cast<std::uint32_t>(c.hidden_size),
+                        columns, e->stream_, &why);
+    if (!e->gate_npu_ && why != "off")
+      std::fprintf(stderr, "superroc: npu prefill off: %s\n", why.c_str());
+  }
   for (void* p : a) {
     if (p == nullptr) {
       return nullptr;
@@ -3130,6 +3165,20 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
     session.rollback_depth_ = row + 1;
   }
   return true;
+}
+
+void Executor::ReserveRollback(Session& session, std::uint32_t depth) const {
+  session.rollback_reserved_ =
+      static_cast<std::uint32_t>(RowsWithRollback(session, depth + 1)) - 1;
+}
+
+std::size_t Executor::RowsWithRollback(Session& session,
+                                       std::size_t rows) const {
+  if (rows <= 1 ||
+      EnsureRollback(session, static_cast<std::uint32_t>(rows) - 1, nullptr))
+    return rows;
+  (void)hipGetLastError();  // answered here, not an error of a launch
+  return std::min<std::size_t>(rows, session.rollback_depth_ + 1);
 }
 
 std::size_t Executor::SessionBytes(
@@ -3712,7 +3761,8 @@ bool Executor::Fp4FfnHalfOnly(const DeviceLayer& l,
 }
 
 bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
-                     std::uint32_t n_tokens, std::string* error_msg) const {
+                     std::uint32_t n_tokens, std::string* error_msg,
+                     std::int64_t position) const {
   if (FnInt4Applies(w, n_tokens)) {
     return FnInt4Dense(w, x, out, n_tokens, error_msg);
   }
@@ -3935,7 +3985,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   const hipDataType type = bf16 ? HIP_R_16BF : HIP_R_16F;
   PrepareHalfInput(x, n_tokens, w.cols, BlasLt::TakesPitch(type, m, k), bf16);
   return blaslt_->Gemm(w.data, s_.x_half, out, type, m, n, k, error_msg,
-                       half_pitch_);
+                       half_pitch_, position);
 }
 
 // FLASHNEXT: S8. The superroc_fp4 grouped/WMMA entry points launch on the NULL
@@ -5002,11 +5052,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // Whether the next mixer can rebuild the norm rows a combine leaves out:
   // its fused projection is then their only reader.
   const bool rebuild_ok =
-      prefill_phase && next63 && fused_inject && inject_parts_ == 2 &&
-      c.hidden_size == 2048 && c.hc_count == 4 && c.hc_low_rank == 256 &&
-      ActiveExperts() == 8 && PfHcMix2048() && s_.xn_q8t != nullptr &&
-      next63->up.type == GgmlType::kQ8_0 && next63->up.rows == 8192 &&
-      next63->up.cols == 256;
+      prefill_phase && next63 && fused_inject && c.hc_count == 4 &&
+      ((c.hidden_size == 2048 && inject_parts_ == 2 && c.hc_low_rank == 256 &&
+        ActiveExperts() == 8 && PfHcMix2048()) ||
+       (c.hidden_size == 2560 && inject_parts_ == 3 && c.hc_low_rank == 320)) &&
+      s_.xn_q8t != nullptr && next63->up.type == GgmlType::kQ8_0 &&
+      next63->up.rows == c.HcDim() && next63->up.cols == c.hc_low_rank;
   // Only the two combines that skip the norm rows read F16 rows.
   if (!rebuild_ok || pack_mode != 0 || InvRmsAt(res) == nullptr)
     (void)SettleHalfRows(n_tokens);
@@ -6096,6 +6147,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   std::uint32_t z_stride = c.SsmValueDim();
   bool alpha32_done = false;
   bool convolved = false;
+  bool gate_on_npu = false;
   if (!l.ssm_in.empty()) {
     // Wide prefill convolves QKV in the projection's LDS tile. The raw
     // boundary rows remain available for the rolling history update. The
@@ -6135,6 +6187,10 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
         !FnInt4Applies(l.ssm_gate, n_tokens) && ssm_geometry &&
         l.ssm_qkv.cols == c.hidden_size && l.ssm_gate.cols == c.hidden_size) {
       PrepareHalfInput(x, n_tokens, c.hidden_size, true);
+      gate_on_npu = gate_npu_ != nullptr &&
+                    gate_npu_->Begin(
+                        static_cast<std::size_t>(&l - model_->layers().data()),
+                        s_.x_half, half_pitch_, n_tokens);
       ssm_fused = Fp4SsmF16Gemm78(
           l.ssm78, l.ssm_qkv.data, l.ssm_gate.data,
           static_cast<const __half*>(s_.x_half), l.ssm_conv1d.f32(),
@@ -6143,7 +6199,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
           c.ssm_conv_kernel, stream_,
           l.ssm_qkv.type == GgmlType::kQ4_0_ROCMFP4_FAST,
           l.ssm_gate.type == GgmlType::kQ4_0_ROCMFP4_FAST, checkpoint.tokens,
-          checkpoint2.tokens, kTokGroupDefault, half_pitch_);
+          checkpoint2.tokens, kTokGroupDefault, half_pitch_, gate_on_npu);
     }
     // For two or three verify rows, the FP4 GEMV reads pairs of weight
     // rows. The concatenation preserves pair boundaries and uses the same
@@ -6397,6 +6453,10 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       return false;
     }
   } else if (!LogsRows(s, n_tokens)) {
+    if (gate_on_npu && !gate_npu_->Finish(s_.qkvz + channels, qkv_stride)) {
+      AssignError(error_msg, "the NPU did not compute the gate");
+      return false;
+    }
     GatedDeltaNet(
         qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
         l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
@@ -6428,11 +6488,15 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
             "pad SSM F16 rows", error_msg)) {
       return false;
     }
-    if (!Fp4DenseRegF16Gemm(l.ssm_out.data, out_half, out, ssm_rows,
-                            static_cast<std::uint32_t>(l.ssm_out.rows),
-                            static_cast<std::uint32_t>(l.ssm_out.cols), true,
-                            stream_, /*plain=*/true, /*order=*/1U,
-                            half_stride)) {
+    const auto project = [&](bool half) {
+      return Fp4DenseRegF16Gemm(l.ssm_out.data, out_half, out, ssm_rows,
+                                static_cast<std::uint32_t>(l.ssm_out.rows),
+                                static_cast<std::uint32_t>(l.ssm_out.cols),
+                                true, stream_, /*plain=*/true, /*order=*/1U,
+                                half_stride, half);
+    };
+    half_block_ = half_rows_ok_ && out == s_.block_out && project(true);
+    if (!half_block_ && !project(false)) {
       AssignError(error_msg, "SSM output F16 GEMM failed");
       return false;
     }
@@ -6571,10 +6635,14 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
           NarrowActivations(s_.ctx, rows, false, need, stream_);
         else
           NarrowRows(s_.ctx, rows, false, out_rows, cols, pitch, stream_);
-        if (Fp4DenseRegF16Gemm(l.attn_out.data, rows, dst, out_rows,
-                               static_cast<std::uint32_t>(l.attn_out.rows),
-                               cols, true, stream_, /*plain=*/true,
-                               /*order=*/1U, pitch))
+        const auto project = [&](bool half) {
+          return Fp4DenseRegF16Gemm(l.attn_out.data, rows, dst, out_rows,
+                                    static_cast<std::uint32_t>(l.attn_out.rows),
+                                    cols, true, stream_, /*plain=*/true,
+                                    /*order=*/1U, pitch, half);
+        };
+        half_block_ = half_rows_ok_ && dst == s_.block_out && project(true);
+        if (half_block_ || project(false))
           return true;
       }
     }
@@ -6829,7 +6897,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
           x, nullptr, n_tokens, c.hidden_size, s_.mixed_fp4_q, s_.mixed_fp4_d};
       ik_ok = Dense(l.indexer_k, iq, index_rows, error_msg);
     } else {
-      ik_ok = Dense(l.indexer_k, x, index_rows, n_tokens, error_msg);
+      ik_ok = Dense(l.indexer_k, x, index_rows, n_tokens, error_msg, start_pos);
     }
     if (!ik_ok) {
       return false;
@@ -6849,7 +6917,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
           x, nullptr, n_tokens, c.hidden_size, s_.mixed_fp4_q, s_.mixed_fp4_d};
       iq_ok = Dense(l.indexer_q, iq, index_q, error_msg);
     } else {
-      iq_ok = Dense(l.indexer_q, x, index_q, n_tokens, error_msg);
+      iq_ok = Dense(l.indexer_q, x, index_q, n_tokens, error_msg, start_pos);
     }
     if (!iq_ok) {
       return false;
@@ -9210,6 +9278,10 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     }
     return false;
   }
+  if (std::string why; gate_npu_ && !gate_npu_->Settle(n, &why)) {
+    AssignError(error_msg, why);
+    return false;
+  }
   pf_times.Report(n);
   if (prof_token) {
     LfnLaunchArm(false);
@@ -9294,6 +9366,8 @@ bool Executor::ForwardBody(
   moe_fuse_pending_ = false;
   moe8_fuse_pending_ = false;
   shexp_half_ready_ = false;
+  half_block_ = false;
+  half_shexp_ = false;
   inject_fused_ = nullptr;
   const bool mark = decode_prof_ && n == 1 && !speculative && !prefill_phase;
   if (first_layer == 0) {
@@ -9332,7 +9406,8 @@ bool Executor::ForwardBody(
   } res16_pass{this};
   res16_on_ = PfResBf16() && s_.res16 != nullptr && prefill_phase &&
               n >= kWidePrefillRows && n <= options_.max_batch && wide_mixer_ &&
-              c.hc_count == 4 && c.hidden_size == 2048;
+              c.hc_count == 4 &&
+              (c.hidden_size == 2048 || c.hidden_size == 2560);
   res16_live_ = false;
   res16_base_ = s_.res;
   res16_rows_ = n;
@@ -9398,11 +9473,14 @@ bool Executor::ForwardBody(
     const bool half_rows =
         HalfBlockRows() && prefill_phase && il + 1 < end_layer &&
         il + 1 < c.num_layers && !c.IsPleLayer(il + 1) &&
-        c.hidden_size == 2048 && ActiveExperts() == 8 && wide_mixer_ &&
-        MatrixRows(n) && n >= kWidePrefillRows && n <= options_.max_batch &&
-        s_.inv_rms != nullptr && res16_on_ && PfHcMix2048() &&
-        PackMode63() == 0 && WmmaExperts(l, n) &&
-        l.hc_ffn.up.type == GgmlType::kQ8_0 &&
+        ((c.hidden_size == 2048 && ActiveExperts() == 8 && PfHcMix2048()) ||
+         (c.hidden_size == 2560 &&
+          (ActiveExperts() == 7 || ActiveExperts() == 8 ||
+           ActiveExperts() == 10))) &&
+        l.shexp_down.type == GgmlType::kQ8_0 && wide_mixer_ && MatrixRows(n) &&
+        n >= kWidePrefillRows && n <= options_.max_batch &&
+        s_.inv_rms != nullptr && res16_on_ && PackMode63() == 0 &&
+        WmmaExperts(l, n) && l.hc_ffn.up.type == GgmlType::kQ8_0 &&
         layers[il + 1].hc_attn.up.type == GgmlType::kQ8_0;
     if (l.linear) {
       const auto capture =
@@ -9627,13 +9705,14 @@ bool Executor::ForwardBody(
                             hipMemcpyDeviceToDevice, stream_),
                         "two-stage head input copy", error_msg) &&
                   Check(superroc::hip::DirectMemcpyAsync(
-                            split_.slack, split_slack_host_, sizeof(float),
+                            split_.slack, split_reach_host_, sizeof(SplitReach),
                             hipMemcpyHostToDevice, stream_),
                         "two-stage head slack upload", error_msg) &&
                   SplitHeadLogits(out_head.data, split_.copy, q.data,
                                   static_cast<int>(out_head.rows), rows, cols,
-                                  split_.slack, split_.scratch, split_.top,
-                                  stream_) &&
+                                  split_.slack,
+                                  split_raise_ ? split_.draw_top : nullptr,
+                                  split_.scratch, split_.top, stream_) &&
                   Check(superroc::hip::DirectMemcpyAsync(
                             split_top_host_, split_.top,
                             offsetof(SplitHeadTop, entries) +
@@ -10345,10 +10424,13 @@ bool Executor::RestoreSnapshot(Session& session,
   session.snapshot_lineage_.reset();
   // Every live state region is overwritten below. Retain only scratch that
   // the restored operation can use; this never allocates new rollback rows.
-  // Explicit reset and failed restoration still release all scratch.
+  // Explicit reset and failed restoration still release all scratch but the
+  // rows that ReserveRollback took.
   const auto remaining = session.max_context_ - h.position;
-  session.TrimRollback(std::min({next_drafts, options_.max_speculative - 1,
-                                 remaining ? remaining - 1 : 0}));
+  session.TrimRollback(
+      std::max(session.rollback_reserved_,
+               std::min({next_drafts, options_.max_speculative - 1,
+                         remaining ? remaining - 1 : 0})));
   // A borrowed restore may reuse its source slot. Keep recorded graphs, but
   // let unrecorded shapes run eagerly once in the restored request before
   // recording them, just as they would in a fresh execution slot.
@@ -10534,7 +10616,7 @@ bool Executor::PrepareSplitHead(std::string* error_msg) {
   void* slack_host = nullptr;
   if (!Check(host_allocations_.Allocate(&top_host, sizeof(SplitHeadTop)),
              "pinned two-stage head result", error_msg) ||
-      !Check(host_allocations_.Allocate(&slack_host, sizeof(float)),
+      !Check(host_allocations_.Allocate(&slack_host, sizeof(SplitReach)),
              "pinned two-stage head slack", error_msg) ||
       !SplitHeadBuild(head.data, split_.copy, rows, cols, stream_) ||
       !Check(hipStreamSynchronize(stream_), "two-stage head build",
@@ -10542,8 +10624,9 @@ bool Executor::PrepareSplitHead(std::string* error_msg) {
     return false;
   }
   split_top_host_ = static_cast<SplitHeadTop*>(top_host);
-  split_slack_host_ = static_cast<float*>(slack_host);
-  *split_slack_host_ = 0.0F;
+  split_reach_host_ = static_cast<SplitReach*>(slack_host);
+  *split_reach_host_ = {};
+  split_raise_ = LfnEnvExact1("SUPERROC_FN_SPLIT_HEAD_TOPK");
   // Rows from either head meet in one reply, so they must be the same.
   if (!SplitHeadMatchesFull(head.data, rows, cols, stream_)) {
     split::Free(&split_);
@@ -10563,11 +10646,13 @@ bool Executor::PrepareSplitHead(std::string* error_msg) {
   return true;
 }
 
-bool Executor::RequestSplitHead(const Session& session,
-                                float slack) const noexcept {
+bool Executor::RequestSplitHead(const Session& session, float slack,
+                                std::size_t top) const noexcept {
   split_request_ = split_.copy != nullptr && session.split_input_ != nullptr;
   if (split_request_)
-    *split_slack_host_ = slack;
+    *split_reach_host_ = {slack, top <= superroc::hip::split_head::kFloorTop
+                                     ? static_cast<std::int32_t>(top)
+                                     : 0};
   return split_request_;
 }
 

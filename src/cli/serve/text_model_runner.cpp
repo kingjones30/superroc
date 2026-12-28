@@ -27,6 +27,7 @@
 #include "src/core/diagnostics/build_info.hpp"
 #include "src/core/env.hpp"
 #include "src/core/json.hpp"
+#include "src/core/json_schema_regex.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
@@ -107,7 +108,7 @@ std::optional<ChatRequest> ChannelRequest(const ChatRequest& request,
         "a call of the function 'self' cannot be required: what this model "
         "writes to \"self\" is its thought");
   if (request.reasoning.budget_tokens != 0U ||
-      runner.InitialOutputState(request) !=
+      OutputStateFor(runner, request) !=
           TextGenerationBackend::InitialOutputState::kReasoning)
     return std::nullopt;
   auto direct = request;
@@ -138,10 +139,28 @@ std::optional<std::size_t> TextModelRunner::CountImagePromptTokens(
   return prompt->tokens.size();
 }
 
+void CheckLogitBias(const TextModelRunner& runner,
+                    const sampling::SamplingConfig& sampling) {
+  const auto vocabulary = runner.VocabularySize();
+  if (!sampling.logit_bias || vocabulary == 0 ||
+      sampling.logit_bias->entries.back().first < vocabulary)
+    return;
+  throw std::invalid_argument(
+      "'logit_bias' names token " +
+      std::to_string(sampling.logit_bias->entries.back().first) +
+      ", but the model's tokens end at " + std::to_string(vocabulary - 1));
+}
+
 std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& original, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
     std::optional<sampling::JsonConstraint::ToolFormat>* tool_format) {
+  if (original.continue_final_message && !runner.ContinueRefusedOn().empty())
+    throw std::invalid_argument(
+        "'continue_final_message' is not supported on " +
+        std::string(runner.ContinueRefusedOn()));
+  if (sampling)
+    CheckLogitBias(runner, *sampling);
   // Output parsing needs the model's dialect even without tool constraints
   // (for example Qwen's whitespace boundary after </think>).
   const auto format = runner.ToolFormat();
@@ -187,7 +206,7 @@ std::optional<ChatRequest> ConstrainChatRequest(
     // the reader ends the reply there (FirstCallEnd).
     const bool tools = !request.tools.empty() &&
                        request.tool_choice != ChatRequest::ToolChoice::kNone;
-    const bool thinking = runner.InitialOutputState(request) ==
+    const bool thinking = OutputStateFor(runner, request) ==
                           TextGenerationBackend::InitialOutputState::kReasoning;
     if (tools && runner.VocabularySize() != 0 &&
         (!thinking || request.reasoning.budget_tokens ||
@@ -279,6 +298,7 @@ std::optional<ChatRequest> ConstrainChatRequest(
     if (!request.tools.empty() &&
         request.tool_choice != ChatRequest::ToolChoice::kNone) {
       std::vector<sampling::JsonConstraint::Tool> tools;
+      const sampling::JsonSchemaRegex::SharedWork patterns;
       const auto arguments =
           messages ? sampling::JsonConstraint::ToolFormat::kJson : format;
       const bool required =
@@ -312,7 +332,8 @@ std::optional<ChatRequest> ConstrainChatRequest(
             "Tool arguments must follow the chosen function's schema.";
       if (request.response_format)
         instruction += " The JSON response schema applies to the final answer.";
-    } else if (messages && (request.reasoning.enabled.value_or(false) ||
+    } else if (messages && (runner.ThinksBeforeFormat() ||
+                            request.reasoning.enabled.value_or(false) ||
                             request.reasoning.budget_tokens.value_or(0) > 0)) {
       // JSON behind a thought. Without that wish the reply starts with it.
       grammar = sampling::JsonConstraint::WithTools(
@@ -349,7 +370,7 @@ std::optional<ChatRequest> ConstrainChatRequest(
     constrained.messages.insert(constrained.messages.begin(),
                                 std::move(message));
   }
-  const auto output_state = runner.InitialOutputState(request);
+  const auto output_state = OutputStateFor(runner, request);
   const bool thinking =
       output_state == TextGenerationBackend::InitialOutputState::kReasoning;
   // A channel thought names its own opener and end (Gemma4ReasoningTags);
@@ -952,6 +973,13 @@ std::string_view DiskEventReasonName(
   return "unknown";
 }
 
+/// SUPERROC_KVC_SHARED=1 (default off): a growing conversation writes the rows
+/// it saved before only once.
+bool ShareRowsOnDisk() {
+  const char* text = ::superroc::core::GetEnv("SUPERROC_KVC_SHARED");
+  return text != nullptr && std::string_view(text) == "1";
+}
+
 void EmitDiskEvent(const ContinuationDiskEvent& event) noexcept {
   switch (event.reason) {
     case ContinuationDiskEventReason::kHit:
@@ -978,7 +1006,8 @@ void EmitDiskEvent(const ContinuationDiskEvent& event) noexcept {
          << " staging_capacity_bytes=" << event.staging_capacity_bytes
          << " staging_used_bytes=" << event.staging_used_bytes;
     if (event.reason == ContinuationDiskEventReason::kSaved) {
-      line << " write_ms=" << event.elapsed_ms;
+      line << " write_ms=" << event.elapsed_ms
+           << " written_bytes=" << event.written_bytes;
       Logger::Info("cache", line.str());
     } else if (event.reason == ContinuationDiskEventReason::kSlower) {
       // Refused unread on every turn that memory serves well enough; a read
@@ -1463,6 +1492,7 @@ struct TextRunnerPool::Impl {
                   disk_cache_options->staging_capacity_bytes,
               .min_checkpoint_step_tokens =
                   disk_cache_options->min_checkpoint_step_tokens,
+              .share_rows = ShareRowsOnDisk(),
           },
           EmitDiskEvent);
       prefix_price = std::make_shared<LongerPrefixPrice>();
@@ -1520,19 +1550,14 @@ std::size_t TextModelRunner::PrepareConstraintVocabulary() const {
   return constraint_vocabulary_ ? constraint_vocabulary_->size() : 0;
 }
 
-bool TextModelRunner::HasThinkingSwitch() const {
-  ChatRequest request;
-  tokenization::ChatMessage message;
-  message.role = tokenization::ChatRole::kUser;
-  message.content = "Hi";
-  request.messages.push_back(std::move(message));
-  request.reasoning.request_think_or_effort = true;
-  request.reasoning.enabled = false;
-  if (ThinkingOffNeedsBudget(request))
-    return true;
-  const auto off = RenderAndTokenize(request);
-  request.reasoning.enabled = true;
-  return RenderAndTokenize(request) != off;
+bool TextModelRunner::FormatStartsReply(const ChatRequest& request) const {
+  const auto tags = ReasoningBudgetTags();
+  const bool tool_calls = !request.tools.empty() &&
+                          request.tool_choice != ChatRequest::ToolChoice::kNone;
+  return request.response_format && tags.model_opens && tags.opener_is_tag &&
+         (!tool_calls || InklingBlockParse()) && !ThinksBeforeFormat() &&
+         !request.reasoning.enabled.value_or(false) &&
+         !request.reasoning.budget_tokens;
 }
 
 std::vector<TextRunnerToken> TextModelRunner::TokenizeRawPrompt(
@@ -1973,6 +1998,28 @@ TextModelRunner::BuildReasoningWordBan(std::span<const TextRunnerToken> prompt,
 
 namespace {
 
+// Only a single user question, optionally preceded by instructions. Never
+// interrupt a tool, structured output, a code block or a continued turn.
+bool DeciderEligible(const ChatRequest& request) {
+  using tokenization::ChatRole;
+  if (request.messages.empty() ||
+      request.messages.back().role != ChatRole::kUser ||
+      !request.tools.empty() || request.response_format || request.team ||
+      request.subagent || request.reasoning.budget_tokens == 0)
+    return false;
+  for (const auto& message : request.messages) {
+    if ((&message != &request.messages.back() &&
+         message.role != ChatRole::kSystem &&
+         message.role != ChatRole::kDeveloper) ||
+        !message.images.empty() || !message.tool_calls.empty() ||
+        !message.thought.empty() ||
+        message.content.find('`') != std::string::npos ||
+        message.content.find("~~~") != std::string::npos)
+      return false;
+  }
+  return true;
+}
+
 // A wish about thinking that this engine cannot carry out is said once per
 // kind and process, never dropped without a word.
 void ReportReasoningControlMissing(
@@ -2018,15 +2065,8 @@ void ArmReasoningControls(const TextModelRunner& runner,
   }
   const bool tool_calls = !request.tools.empty() &&
                           request.tool_choice != ChatRequest::ToolChoice::kNone;
-  // A client that asks for JSON and says nothing of thinking gets JSON from the
-  // first word on. With tools beside it a model may think about the choice, but
-  // not Inkling 2: its thought can use up the whole reply.
-  const bool off =
-      runner.ThinkingOffNeedsBudget(request) ||
-      (tags.model_opens && tags.opener_is_tag && request.response_format &&
-       (!tool_calls || runner.InklingBlockParse()) &&
-       !request.reasoning.enabled.value_or(false) &&
-       !request.reasoning.budget_tokens);
+  const bool off = runner.ThinkingOffNeedsBudget(request) ||
+                   runner.FormatStartsReply(request);
   // Nobody reads a thought that is turned off.
   const std::string_view message =
       off ? std::string_view()
@@ -2053,7 +2093,7 @@ void ArmReasoningControls(const TextModelRunner& runner,
   // keeps the fast argmax path until the sampler reports a forced or a banned
   // token.
   if (!sampling->reasoning_loop_guard) {
-    const auto periods = SharedReasoningLoopGuardPeriods();
+    auto periods = SharedReasoningLoopGuardPeriods();
     auto answer = SharedReasoningAnswerRule();
     if (answer) {
       // The question says what an answer to it looks like.
@@ -2065,6 +2105,26 @@ void ArmReasoningControls(const TextModelRunner& runner,
                           ? sampling::ReasoningAnswerRule::kLetters
                           : sampling::ReasoningAnswerRule::kNumbers;
     }
+    // Preserve existing operator guards. Observe never adds a forced token.
+    const auto mode =
+        request.reasoning.decider.value_or(ReasoningDecider::kOff);
+    if (mode != ReasoningDecider::kOff && !periods && !answer &&
+        !runner.ThinkingTurnedOff(request) && DeciderEligible(request)) {
+      const auto count =
+          sampling::DeciderChoices(request.messages.back().content);
+      if (mode != ReasoningDecider::kClose || count != 0) {
+        const bool classify = mode != ReasoningDecider::kLoops && count != 0;
+        answer = sampling::ReasoningAnswerRule{
+            .times = classify ? 2U : 0U,
+            .gap = 200,
+            .kinds = sampling::ReasoningAnswerRule::kLetters,
+            .decider = mode,
+            .choices = count};
+        if (mode != ReasoningDecider::kClose)
+          periods = sampling::ReasoningLoopGuardPeriods{
+              .min_period = 16, .max_period = 256, .repeats = 4};
+      }
+    }
     if (periods || answer) {
       sampling->reasoning_loop_guard = runner.BuildReasoningLoopGuard(
           periods.value_or(sampling::ReasoningLoopGuardPeriods{}), prompt,
@@ -2073,7 +2133,10 @@ void ArmReasoningControls(const TextModelRunner& runner,
         if (periods)
           ReportReasoningControlMissing("loop_guard", tags);
         if (answer)
-          ReportReasoningControlMissing("answer_watch", tags);
+          ReportReasoningControlMissing(
+              answer->decider == ReasoningDecider::kOff ? "answer_watch"
+                                                        : "decider",
+              tags);
       }
     }
   }
@@ -2082,12 +2145,47 @@ void ArmReasoningControls(const TextModelRunner& runner,
         runner.BuildReasoningWordBan(prompt, close.tool_calls);
 }
 
+std::optional<TextCallWatch> WatchForTextCalls(
+    const TextModelRunner& runner, const ChatRequest& request,
+    const sampling::SamplingConfig& sampling,
+    TextGenerationBackend::InitialOutputState initial) {
+  static const bool enabled = [] {
+    const char* env = core::GetEnv("SUPERROC_TEXT_CALLS");
+    return env != nullptr && std::string_view(env) == "1";
+  }();
+  const std::string opener = runner.CallOpening({});
+  if (!enabled || opener.empty() || request.tools.empty() || request.team ||
+      request.tool_choice != ChatRequest::ToolChoice::kAuto ||
+      request.response_format || sampling.constraint)
+    return std::nullopt;
+  TextCallWatch::Rules rules{.names = {},
+                             .thought_start = {},
+                             .thought_ends = {},
+                             .call_opener = opener,
+                             .in_thought = false};
+  for (const auto& tool : request.tools)
+    rules.names.push_back(tool.name);
+  using State = TextGenerationBackend::InitialOutputState;
+  if (initial != State::kContent) {
+    const auto tags = runner.ReasoningBudgetTags();
+    if (tags.ends.empty())
+      return std::nullopt;
+    // The prompt opened the thought, or the model decides whether to.
+    rules.in_thought = initial == State::kReasoning;
+    if (!rules.in_thought)
+      rules.thought_start = tags.start;
+    rules.thought_ends.assign(tags.ends.begin(), tags.ends.end());
+  }
+  return TextCallWatch(std::move(rules));
+}
+
 std::string WriteOpeningWords(const TextModelRunner& runner,
                               const ChatRequest& request,
                               TextGenerationBackend::InitialOutputState initial,
                               std::vector<TextRunnerToken>* prompt) {
   const auto& words = request.reasoning.open_message;
-  if (!words || words->empty() || runner.ThinkingTurnedOff(request) ||
+  if (!words || words->empty() || request.continue_final_message ||
+      runner.ThinkingTurnedOff(request) ||
       request.reasoning.budget_tokens == std::size_t{0} ||
       runner.ThinkingOffNeedsBudget(request))
     return {};
@@ -2115,6 +2213,8 @@ std::string WriteOpeningWords(const TextModelRunner& runner,
 std::string WriteSettledOpening(const TextModelRunner& runner,
                                 const ChatRequest& request,
                                 std::vector<TextRunnerToken>* prompt) {
+  if (request.continue_final_message)
+    return {};
   if (std::ranges::any_of(request.messages, [](const auto& message) {
         return !message.images.empty();
       }))
@@ -3023,7 +3123,7 @@ TextRunnerPool::Request::PreviewVerifiedNext() {
   if (!impl_ || !impl_->decode_ready || impl_->generated.empty() ||
       impl_->pending_selection || impl_->stopped ||
       impl_->sampler.config().temperature != 0.F ||
-      impl_->sampler.config().constraint ||
+      impl_->sampler.config().shapes_rows() ||
       impl_->sampler.config().uses_random_sampling())
     return std::nullopt;
   auto sampler = impl_->sampler;
@@ -3101,6 +3201,10 @@ std::uint32_t TextRunnerPool::Request::loop_guard_repeats() const noexcept {
 
 bool TextRunnerPool::Request::answer_watch_fired() const noexcept {
   return impl_ != nullptr && impl_->sampler.AnswerWatchFired();
+}
+
+sampling::DeciderReport TextRunnerPool::Request::decider() const noexcept {
+  return impl_ ? impl_->sampler.decider() : sampling::DeciderReport{};
 }
 
 bool TextRunnerPool::Request::reasoning_budget_fired() const noexcept {
@@ -3885,7 +3989,7 @@ void TextRunnerPool::Request::Advance() {
 
 TextDecodeStep TextRunnerPool::Request::AdvanceThroughGrammar(
     std::size_t max_tokens) {
-  if (max_tokens == 0 || (*this && !impl_->sampler.config().constraint)) {
+  if (max_tokens == 0 || (*this && !impl_->sampler.KnowsAhead())) {
     Advance();
     return {};
   }
@@ -3953,6 +4057,62 @@ TextDecodeStep TextRunnerPool::Request::DecodeStep(std::size_t max_tokens) {
   impl_->stopped = step.stop;
   impl_->state_reusable = true;
   return step;
+}
+
+std::vector<TextDecodeSelection> TextRunnerPool::Request::OpenCall(
+    std::size_t taken_back, std::string_view name, std::size_t max_tokens) {
+  if (!*this || !impl_->decode_ready || impl_->pending_selection.has_value() ||
+      taken_back > impl_->generated.size() ||
+      impl_->sampler.config().constraint)
+    return {};
+  const TextModelRunner& runner = *impl_->runner;
+  const std::string text = runner.CallOpening(name);
+  if (text.empty())
+    return {};
+  const std::vector<TextRunnerToken> opening = runner.TokenizeControl(text);
+  auto& state = dynamic_cast<TextRunnerState&>(impl_->lease.state());
+  if (opening.empty() || opening.size() > max_tokens ||
+      !runner.TakeBack(state, taken_back))
+    return {};
+  impl_->state_reusable = false;
+  impl_->generated.resize(impl_->generated.size() - taken_back);
+  // The sampler forgets the tokens the same way: it reads the reply again. Its
+  // random draws go on from where they are.
+  sampling::SamplerState sampler(
+      impl_->sampler.config(),
+      impl_->sampler.config().repeat_penalty == 1.0F
+          ? std::span<const TextRunnerToken>(impl_->prompt)
+          : runner.PenaltyHistory(impl_->prompt));
+  sampler.SetRngState(impl_->sampler.rng_state());
+  for (const TextRunnerToken token : impl_->generated)
+    sampler.Accept(token);
+  impl_->sampler = std::move(sampler);
+  std::vector<TextDecodeSelection> selections;
+  for (const TextRunnerToken token : opening) {
+    runner.Advance(state, token);
+    impl_->sampler.Accept(token);
+    impl_->generated.push_back(token);
+    selections.push_back({.stop = false,
+                          .token = token,
+                          .piece = runner.Decode({&token, 1}),
+                          .logprobs = std::nullopt});
+  }
+  impl_->stopped = false;
+  impl_->state_reusable = true;
+  return selections;
+}
+
+void TextRunnerPool::Request::TakeBackUnsent(std::size_t sent) {
+  if (!*this || !impl_->decode_ready || impl_->generated.size() <= sent)
+    return;
+  const std::size_t unsent = impl_->generated.size() - sent;
+  auto& state = dynamic_cast<TextRunnerState&>(impl_->lease.state());
+  if (impl_->pending_selection.has_value() ||
+      !impl_->runner->TakeBack(state, unsent)) {
+    Invalidate();
+    return;
+  }
+  impl_->generated.resize(sent);
 }
 
 TextRunnerPool::Request::CommitMetrics TextRunnerPool::Request::Commit() {

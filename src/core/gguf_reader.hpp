@@ -64,6 +64,9 @@ enum class GgmlType : std::uint16_t {
   /// The same with step set 3.
   kQ4_0_ROCMFP4_STEPS3 = 132,
   kQ4_0_ROCMFP4_FAST_STEPS3 = 133,
+  /// The same with step set 4.
+  kQ4_0_ROCMFP4_STEPS4 = 134,
+  kQ4_0_ROCMFP4_FAST_STEPS4 = 135,
 };
 
 [[nodiscard]] constexpr std::string_view ToString(GgmlType type) noexcept {
@@ -128,6 +131,10 @@ enum class GgmlType : std::uint16_t {
       return "Q4_0_ROCMFP4_STEPS3";
     case GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3:
       return "Q4_0_ROCMFP4_FAST_STEPS3";
+    case GgmlType::kQ4_0_ROCMFP4_STEPS4:
+      return "Q4_0_ROCMFP4_STEPS4";
+    case GgmlType::kQ4_0_ROCMFP4_FAST_STEPS4:
+      return "Q4_0_ROCMFP4_FAST_STEPS4";
   }
   return "UNKNOWN";
 }

@@ -269,6 +269,14 @@ void TestExpertTypes() {
           "one expert tensor of another type");
   }
   Check(!QwenMoeExpertsFitF16(kT101, kT101, kT100), "experts of two types");
+  // Hidden size, expert width, experts, experts a token.
+  using superroc::models::qwen::QwenMoeShapeFitsF16;
+  Check(QwenMoeShapeFitsF16(2048, 512, 256, 8), "eight experts a token");
+  Check(!QwenMoeShapeFitsF16(2048, 512, 256, 12), "twelve experts a token");
+  Check(!QwenMoeShapeFitsF16(2048, 512, 256, 0), "no expert a token");
+  Check(!QwenMoeShapeFitsF16(2048, 480, 256, 8), "width of half a tile");
+  Check(!QwenMoeShapeFitsF16(2080, 512, 256, 8), "hidden size of half a tile");
+  Check(!QwenMoeShapeFitsF16(2048, 512, 2048, 8), "too many experts");
 }
 
 }  // namespace

@@ -12,7 +12,8 @@ inline bool NeedsMatchingDevice(std::span<const char* const> options) {
   if (options.empty())
     return false;
   const std::string_view command = options[0];
-  if (command != "bench" && command != "prompt" && command != "video" &&
+  if (command != "quality-capture" && command != "logits" &&
+      command != "bench" && command != "prompt" && command != "video" &&
       command != "transcribe" && command != "chat" && command != "serve")
     return false;
   for (const char* option : options.subspan(1)) {

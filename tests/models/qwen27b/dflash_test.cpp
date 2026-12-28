@@ -134,6 +134,28 @@ void TestLengthController() {
              "cost evaluation does not mutate acceptance history");
     }
   }
+  // A drafter with blocks of 16 tokens: 15 proposals for one request, and what
+  // the tables were measured at for several.
+  DFlashLengthController blocks(DFlashDraftPolicy::kAdaptive, 20, false, true);
+  Expect(blocks.Choose(100) == 7 && blocks.Choose(5) == 5,
+         "a request starts with half a block of 16");
+  blocks.Observe(7, 7);
+  Expect(blocks.Choose(100) == 15 && blocks.Choose(9) == 9,
+         "one request in a short context drafts the whole block once most "
+         "proposals are taken");
+  for (int round = 0; round < 32; ++round) {
+    const auto drafted = blocks.Choose(100, 65536);
+    blocks.Observe(drafted, drafted);
+  }
+  Expect(blocks.Choose(100, 65536) == 15,
+         "sustained full acceptance reaches the whole block at depth");
+  for (const auto users : {2U, 3U, 4U, 5U, 6U, 7U, 8U})
+    Expect(blocks.Choose(100, 2048, users) == 7,
+           "several requests stay within the measured widths");
+  for (int round = 0; round < 32; ++round)
+    blocks.Observe(2, blocks.Choose(100, 65536));
+  Expect(blocks.Choose(100, 65536) < 7,
+         "rows beyond the measured widths cost no less than those before");
   DFlashLengthController q8(DFlashDraftPolicy::kAdaptive, 7, true);
   Expect(q8.Choose(7, 131072) == q8.Choose(7, 2048),
          "Q4 context calibration leaves the Q8 policy unchanged");

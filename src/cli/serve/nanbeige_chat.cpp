@@ -529,7 +529,9 @@ std::optional<std::string> NanbeigeRender(std::span<const ChatMessage> messages,
     output.append(kImEnd).append("\n");
   }
 
-  if (options.add_generation_prompt) {
+  if (options.continue_final_message) {
+    tokenization::LeaveTurnOpen(&output, std::string(kImEnd) + "\n");
+  } else if (options.add_generation_prompt) {
     output.append(kImStart).append("assistant\n");
     if (options.enable_thinking) {
       output.append(kThinkOpen).append("\n");

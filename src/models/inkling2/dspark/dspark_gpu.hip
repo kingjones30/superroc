@@ -3903,7 +3903,9 @@ struct InkDsparkGpuSession::Device : InkDsparkTables {
   }
 
   void EnsureSampleBuffers() {
-    if (sample_partial_scores != nullptr) {
+    // The last one made: a request that found no memory for it must not leave
+    // the others to be taken for all of them.
+    if (sample_ids != nullptr) {
       return;
     }
     sample_partial_scores =

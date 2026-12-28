@@ -109,6 +109,45 @@ int main() {
           Require(bulk == split, "projection changed across prefill chunks");
         }
       }
+      if (type == HIP_R_16BF && k == 2560) {
+        // Flash-Next's own projections: a row has the same bits in every pass
+        // that reads it.
+        const auto run = [&](int first, int rows, std::int64_t position) {
+          Check(hipMemset(c.data, 0xFF, std::size_t(m) * rows * sizeof(float)));
+          Require(
+              warmed->Gemm(
+                  a.data, static_cast<__half*>(b.data) + std::size_t(first) * k,
+                  static_cast<float*>(c.data), type, m, rows, k, &error, 0,
+                  position),
+              error);
+          std::vector<float> out(std::size_t(m) * rows);
+          Check(hipMemcpy(out.data(), c.data, out.size() * sizeof(float),
+                          hipMemcpyDeviceToHost));
+          return out;
+        };
+        for (const int at : {0, 777}) {
+          const auto whole = run(0, 2000, at);
+          for (int sample = 0; sample < 64; ++sample) {
+            const int row = (sample * 79) % 2000;
+            const int col = (sample * 127) % m;
+            double expected = 0.0;
+            for (int j = 0; j < k; ++j)
+              expected +=
+                  double(AsFloat(weights[std::size_t(col) * k + j], type)) *
+                  AsFloat(input[std::size_t(row) * k + j], type);
+            Require(
+                std::abs(whole[std::size_t(row) * m + col] - expected) < 0.002,
+                "placed projection differs from the F64 reference");
+          }
+          for (const int cut : {1, 17, 32, 100, 128, 300, 1024, 1991}) {
+            const auto rest = run(cut, 2000 - cut, at + cut);
+            Require(std::equal(rest.begin(), rest.end(),
+                               whole.begin() + std::ptrdiff_t(cut) * m),
+                    "projection changed with the place in the pass, row " +
+                        std::to_string(cut));
+          }
+        }
+      }
       if (BlasLt::TakesPitch(type, m, k)) {
         // Padded rows, and the weight rows in pieces of 64 (another tile),
         // must give the same bits.

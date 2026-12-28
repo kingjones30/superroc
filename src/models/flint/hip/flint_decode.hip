@@ -14,6 +14,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "src/core/hip/direct_step.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
@@ -120,6 +121,7 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
   if (pos >= arena.GetMaxContext()) {
     throw std::runtime_error("flint token position exceeds the GPU context");
   }
+  const DirectStep step(arena.stream);
 
   auto scratch = arena.GetScratchView();
   const std::size_t hidden = config.hidden_size;

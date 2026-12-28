@@ -97,7 +97,8 @@ if (ENGINE_ENABLE_HIP)
     ENVIRONMENT "SUPERROC_TEST_STEPS2=1;SUPERROC_TEST_HC267_TIME=1")
   # Again on one work-group processor, where the groups of a launch run one
   # after another: a group that reads what another one writes cannot hide.
-  foreach(name IN ITEMS batch_once_ops batch_attention_ops hc2560_ops index_step_ops)
+  foreach(name IN ITEMS batch_once_ops batch_attention_ops hc2560_ops index_step_ops
+      split_head_ops)
     add_test(NAME qwen38_flash_next.${name}_narrow
       COMMAND qwen38_flash_next_${name}_test)
     set_tests_properties(qwen38_flash_next.${name}_narrow PROPERTIES
@@ -205,6 +206,11 @@ if (ENGINE_ENABLE_HIP)
   add_executable(qwen38_flash_next_split_probe EXCLUDE_FROM_ALL
     split_probe.cpp)
   target_link_libraries(qwen38_flash_next_split_probe PRIVATE
+    superroc_qwen38_flash_next)
+  # One prompt pass against two, with a picture in the prompt and without.
+  add_executable(qwen38_flash_next_picture_split_probe EXCLUDE_FROM_ALL
+    picture_split_probe.cpp)
+  target_link_libraries(qwen38_flash_next_picture_split_probe PRIVATE
     superroc_qwen38_flash_next)
   # Serial against batched decode of one cohort (drafts, tokens, state).
   add_executable(qwen38_flash_next_batch_parity_probe EXCLUDE_FROM_ALL

@@ -175,9 +175,20 @@ std::string WhyNoText(const TaskContent& reply, std::size_t max_tokens) {
 
 }  // namespace
 
+Judge JudgeOf(const MakerProfile* maker) {
+  if (maker == nullptr || maker->model == MakerModel::kNeverThinks ||
+      CanTurnOff(*maker))
+    return {};
+  const auto levels = maker->Levels();
+  return {.max_tokens = kThinkingJudgeMaxTokens,
+          .thought = kThinkingJudgeThought,
+          .effort = levels.empty() ? std::string()
+                                   : std::string(levels.front().word)};
+}
+
 bool ShareTokenBudget(std::size_t total, std::size_t per_task,
                       std::span<const int> runs,
-                      std::vector<std::size_t>* limits) {
+                      std::vector<std::size_t>* limits, std::size_t judge) {
   std::size_t left = total;
   const auto take = [&](std::size_t limit, std::size_t count) {
     if (count != 0 && limit > left / count)
@@ -188,7 +199,7 @@ bool ShareTokenBudget(std::size_t total, std::size_t per_task,
   std::size_t open_runs = 0;
   for (std::size_t i = 0; i < limits->size(); ++i) {
     const auto count = static_cast<std::size_t>(runs[i]);
-    if ((count > 1 && !take(kJudgeMaxTokens, 1)) || !take((*limits)[i], count))
+    if ((count > 1 && !take(judge, 1)) || !take((*limits)[i], count))
       return false;
     if ((*limits)[i] == 0)
       open_runs += count;
@@ -240,9 +251,9 @@ void AddUsage(json::Value* sum, const json::Value& part,
   }
 }
 
-// The judge names a number: it does not think, and nothing the task asks of its
-// own reply applies to it.
-json::Value JudgeBody(const json::Value& chat_body) {
+// The judge names a number: it does not think where the model can do without,
+// and nothing the task asks of its own reply applies to it.
+json::Value JudgeBody(const json::Value& chat_body, const Judge& judge) {
   constexpr std::string_view kNotForTheJudge[] = {"response_format",
                                                   "stop",
                                                   "reasoning_budget_tokens",
@@ -250,19 +261,25 @@ json::Value JudgeBody(const json::Value& chat_body) {
                                                   "thinking",
                                                   "reasoning_effort",
                                                   "reasoning_budget_message",
+                                                  "reasoning_decider",
                                                   "chat_template_kwargs"};
   json::Value body = json::Value::object();
   for (const auto& [key, value] : chat_body.members())
     if (std::ranges::find(kNotForTheJudge, key) == std::end(kNotForTheJudge))
       body[key] = value;
-  body["reasoning_effort"] = "none";
+  if (judge.thought == 0)
+    body["reasoning_effort"] = "none";
+  else
+    body["reasoning_budget_tokens"] = judge.thought;
+  if (!judge.effort.empty())
+    body["reasoning_effort"] = judge.effort;
   // How earlier turns are written stays: the shared part of the prompt is then
   // the one the candidates read.
   if (const auto* kwargs = chat_body.find("chat_template_kwargs");
       kwargs != nullptr && kwargs->is_object())
     if (const auto* preserve = kwargs->find("preserve_thinking"))
       body["chat_template_kwargs"]["preserve_thinking"] = *preserve;
-  body["max_tokens"] = kJudgeMaxTokens;
+  body["max_tokens"] = judge.max_tokens;
   body["temperature"] = 0;
   return body;
 }
@@ -302,10 +319,10 @@ struct SchedulerState {
   bool deadline_hit{false};
 };
 
-std::size_t EffectiveWeight(const Task& task) {
+std::size_t EffectiveWeight(const Task& task, const Judge& judge) {
   std::size_t weight = task.max_tokens;
   if (task.best_of > 1) {
-    weight = weight * static_cast<std::size_t>(task.best_of) + kJudgeMaxTokens;
+    weight = weight * static_cast<std::size_t>(task.best_of) + judge.max_tokens;
   }
   return weight;
 }
@@ -422,7 +439,7 @@ Result Run(const Plan& plan, const ChatFn& chat,
       return rank[i];
     }
     if (rank_state[i] == 1) {
-      return EffectiveWeight(plan.tasks[i]);
+      return EffectiveWeight(plan.tasks[i], plan.judge);
     }
     rank_state[i] = 1;
     std::size_t best = 0;
@@ -430,7 +447,7 @@ Result Run(const Plan& plan, const ChatFn& chat,
       best = std::max(best, longest(next));
     }
     rank_state[i] = 2;
-    rank[i] = EffectiveWeight(plan.tasks[i]) + best;
+    rank[i] = EffectiveWeight(plan.tasks[i], plan.judge) + best;
     return rank[i];
   };
   for (std::size_t i = 0; i < count; ++i) {
@@ -784,7 +801,7 @@ Result Run(const Plan& plan, const ChatFn& chat,
       listing += "Candidate " + std::to_string(attempt + 1) + ":\n";
       listing += candidates[static_cast<std::size_t>(attempt)].text;
     }
-    json::Value judge_body = JudgeBody(chat_body);
+    json::Value judge_body = JudgeBody(chat_body, plan.judge);
     if (const json::Value* messages = chat_body.find("messages");
         messages != nullptr && messages->is_array()) {
       json::Value extended = json::Value::array();
@@ -798,12 +815,15 @@ Result Run(const Plan& plan, const ChatFn& chat,
       judge_body["messages"] = std::move(extended);
     }
     TaskContent judged = generate(judge_body, {});
+    // A verdict can arrive after the backend's last cancellation poll.
+    // A disconnect cancels the task. A timeout keeps the finished candidates.
+    if (cancelled_top())
+      return CancelledResult(task, "cancelled", 0, 0);
     int picked = 0;
     if (judged.error.is_null()) {
       AddUsage(usage_sum, judged.usage, cached_sum);
-      picked = ParseChosen(judged.text, best_of);
-    } else if (cancelled_top()) {
-      return finish_failed(std::move(judged.error));
+      if (!DeadlinePassed(run_start, plan.deadline))
+        picked = ParseChosen(judged.text, best_of);
     }
     // Without a verdict the finished work is kept, and the result says so.
     if (picked != 0 &&

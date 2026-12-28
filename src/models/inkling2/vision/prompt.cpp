@@ -294,6 +294,7 @@ std::optional<Prompt> Place(const tokenization::QwenTokenizer& tokenizer,
   prompt.formatted = draft->formatted;
   std::size_t cursor = 0;
   std::size_t image_i = 0;
+  std::size_t image_tokens = 0;
   while (true) {
     const std::size_t at = draft->formatted.find(kMediaMarker, cursor);
     const std::size_t end =
@@ -316,9 +317,9 @@ std::optional<Prompt> Place(const tokenization::QwenTokenizer& tokenizer,
         *error_msg = "inkling2 image has no bytes";
       return std::nullopt;
     }
-    core::Image decoded;
+    core::ImageSize decoded;
     try {
-      decoded = core::DecodeImage(*part->bytes);
+      decoded = core::ReadImageSize(*part->bytes);
     } catch (const std::exception& ex) {
       if (error_msg != nullptr)
         *error_msg = ex.what();
@@ -338,6 +339,12 @@ std::optional<Prompt> Place(const tokenization::QwenTokenizer& tokenizer,
                      std::to_string(decoded.width) + "x" +
                      std::to_string(decoded.height) + ")";
       }
+      return std::nullopt;
+    }
+    image_tokens += static_cast<std::size_t>(n_tokens);
+    if (image_tokens > options.max_image_tokens) {
+      if (error_msg != nullptr)
+        *error_msg = tokenization::kTooManyImageTokens;
       return std::nullopt;
     }
     prompt.tokens.push_back(*content_image);

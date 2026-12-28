@@ -2699,6 +2699,8 @@ __device__ __forceinline__ void FinalizeSelectorMerged(
     shared_top_scores[threadIdx.x] = merged_scores[threadIdx.x];
     shared_top_ids[threadIdx.x] = merged_ids[threadIdx.x];
   }
+  // Threads of every wave score the candidates, so they take the ids from the
+  // list itself: the copy above belongs to thread zero, behind the barrier.
   const uint32_t predecessor = *predecessor_token;
   const hip_bfloat16* predecessor_row =
       predecessor_codebook + (uint64_t)predecessor * selector_rank;
@@ -2707,7 +2709,7 @@ __device__ __forceinline__ void FinalizeSelectorMerged(
     const uint32_t candidate_index = threadIdx.x / kLanes;
     const uint32_t part = threadIdx.x % kLanes;
     if (candidate_index < selector_top_k) {
-      const uint32_t candidate = shared_top_ids[candidate_index];
+      const uint32_t candidate = merged_ids[candidate_index];
       const hip_bfloat16* successor_row =
           successor_codebook + (uint64_t)candidate * selector_rank;
       float term = 0.0F;
@@ -2741,7 +2743,7 @@ __device__ __forceinline__ void FinalizeSelectorMerged(
       const uint32_t candidate_index = threadIdx.x / kOldLanes;
       const uint32_t part = threadIdx.x % kOldLanes;
       if (candidate_index < selector_top_k) {
-        const uint32_t candidate = shared_top_ids[candidate_index];
+        const uint32_t candidate = merged_ids[candidate_index];
         const hip_bfloat16* successor_row =
             successor_codebook + (uint64_t)candidate * selector_rank;
         float partial = 0.0F;

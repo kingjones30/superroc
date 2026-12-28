@@ -1,0 +1,6 @@
+# synthetic fixture: an NPU with the IOMMU enabled in passthrough mode.
+# the driver initialised, the firmware loaded, and there are no SVA bind failures.
+# format: journalctl -k | grep amdxdna
+amdxdna 0000:c6:00.1: [drm] Load firmware amdnpu/17f0_11/npu_7.sbin
+amdxdna 0000:c6:00.1: enabling device (0000 -> 0002)
+[drm] Initialized amdxdna_accel_driver 0.7.0 for 0000:c6:00.1 on minor 0

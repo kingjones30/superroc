@@ -438,6 +438,16 @@ HttpResponse HandleChatDuplicates(const HttpRequest& request,
   // The text is the client's own: braces in it name nothing.
   HttpResponse reply =
       HandleOrchestrations(inner, backend, options, /*literal_text=*/true);
+  // Every task reads the same settings as this one request.
+  ChatRequest one;
+  if (!ParseReasoningControls(body, ReasoningFormat::kChat,
+                              backend.reasoning_defaults(), &one)) {
+    if (const auto* format = body.find("response_format");
+        format != nullptr && format->is_object() &&
+        format->member_str("type") != "text")
+      one.response_format = sampling::JsonConstraint::Object();
+    ReportReasoning(backend, one, &reply);
+  }
 
   if (reply.streaming_body) {
     auto translator =

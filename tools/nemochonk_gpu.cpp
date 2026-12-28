@@ -397,8 +397,7 @@ bool BuildTranscriptPlan(const std::string& path,
   }
   superroc::tokenization::NemoChonkChatOptions options;
   options.chat.add_generation_prompt = true;
-  options.chat.reasoning_effort =
-      superroc::tokenization::QwenReasoningEffort::kHigh;
+  options.chat.reasoning_strength = "high";
   std::vector<ChatMessage> history;
   std::size_t scored = 0;
   for (const TranscriptTurn& turn : turns) {

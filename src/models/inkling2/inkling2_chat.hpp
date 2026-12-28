@@ -24,8 +24,6 @@ namespace superroc::tokenization {
 /// ignored. Effort is `options.reasoning_strength` -- one of the template's
 /// seven names ("none" "minimal" "low" "medium" "high" "xhigh" "max") or a
 /// number in [0.0, 0.99]; empty means the template's own default ("high").
-/// `options.reasoning_effort` is not read: Qwen's three-step scale has no
-/// faithful spelling on Inkling's seven-step one.
 [[nodiscard]] std::optional<std::string> Inkling2Render(
     std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
     const ChatTemplateOptions& options = {}, std::string* error_msg = nullptr,
@@ -36,19 +34,10 @@ namespace superroc::tokenization {
 /// tools and earlier calls this way, and the model writes its own calls so.
 [[nodiscard]] json::Value Inkling2SortedKeys(const json::Value& value);
 
-/// Applies the usual thinking switches to the Inkling render options, which
-/// ResolveQwenChatOptions filled from `reasoning`: enabled == false or a budget
-/// of zero forces "none"; then a reasoning_strength stands as it is; then a set
-/// effort maps to its template name; otherwise the strength is left empty (the
-/// template default "high").
-void Inkling2ApplyReasoning(const ReasoningOptions& reasoning,
-                            ChatTemplateOptions* options);
-
-/// The reasoning_effort levels a request can choose between, weakest first.
-/// "max" is accepted too and renders as "xhigh".
-[[nodiscard]] std::vector<std::string> Inkling2ReasoningEffortLevels();
-
-/// Thinking off with tools: stands behind the last message. The model opens a
+/// The template cannot turn thinking off: at its lowest level the model thinks
+/// too. The two texts below are for SUPERROC_FORCE_THINK_OFF=1.
+///
+/// With tools this stands behind the last message. The model opens a
 /// thought even at effort zero; where that is kept from opening it says it has
 /// no such tool. Behind a closed thought it calls the tool that fits, and the
 /// words decide: after "No thinking needed." it went on to think in ten of 24
@@ -57,7 +46,7 @@ inline constexpr std::string_view kInkling2ClosedThought =
     "<|message_model|><|content_thinking|>The tools above are mine to use. If "
     "one fits, I call it now.<|end_message|>";
 
-/// Thinking off without tools: how the reply begins. Left alone the model opens
+/// Without tools this is how the reply begins. Left alone the model opens
 /// a thought at effort zero too, and the engine closes it at once: these
 /// tokens, one pass for nearly each of them. The answer needs the closed
 /// thought. Without it 122 of 150 school maths problems came out right, with it
@@ -69,11 +58,6 @@ inline constexpr std::string_view kInkling2AnswerOpening =
 inline constexpr std::string_view kInkling2EmptyThought =
     "<|message_model|><|content_thinking|><|end_message|>";
 static_assert(kInkling2AnswerOpening.starts_with(kInkling2EmptyThought));
-
-/// True when the resolved effort is the template's zero ("none", 0). The model
-/// still opens a thought at that level: whoever wants thinking off has to keep
-/// the block from opening.
-[[nodiscard]] bool Inkling2ThinkingOff(const ChatTemplateOptions& options);
 
 /// Renders and tokenizes: framing bytes read as special tokens, message
 /// content as text. A message that carries images uses the vision layout

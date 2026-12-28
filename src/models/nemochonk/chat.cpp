@@ -11,13 +11,16 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/tool_call_index.hpp"
+
 namespace superroc::tokenization {
 namespace {
 
-// The template's `tojson` is Jinja's: json.dumps with sort_keys, the default
-// ", " / ": " separators and ensure_ascii, then the HTML-safe replacements of
-// <, >, & and ' (jinja2.utils.htmlsafe_json_dumps). The fixtures compare
-// against jinja2 output, so the serializer below reproduces those choices.
+// The template's `tojson` is the one of transformers: json.dumps with
+// ensure_ascii=False and the default ", " / ": " separators. Members keep their
+// order and text stays as it is. Jinja's own filter sorts the keys and writes
+// <, >, & and ' as escapes: the model would then read its past calls, code
+// above all, in other words than it wrote them.
 struct JsonValue {
   enum class Kind : std::uint8_t {
     kNull,
@@ -487,64 +490,40 @@ std::string CanonicalNumber(std::string_view literal) {
   return out;
 }
 
-void AppendHex4(std::string* out, std::uint32_t value) {
-  static constexpr char kHex[] = "0123456789abcdef";
-  out->append("\\u");
-  out->push_back(kHex[(value >> 12) & 0xFU]);
-  out->push_back(kHex[(value >> 8) & 0xFU]);
-  out->push_back(kHex[(value >> 4) & 0xFU]);
-  out->push_back(kHex[value & 0xFU]);
-}
-
 void AppendJsonString(std::string* out, std::string_view text) {
   out->push_back('"');
-  std::size_t index = 0;
-  while (index < text.size()) {
-    std::uint32_t code_point = 0;
-    const std::size_t begin = index;
-    if (!DecodeUtf8(text, &index, &code_point)) {
-      // The parser rejected malformed UTF-8, so this only guards strings that
-      // reach the serializer from elsewhere; keep the byte as an escape.
-      code_point = static_cast<unsigned char>(text[begin]);
-      index = begin + 1;
-    }
-    switch (code_point) {
+  for (const char c : text) {
+    switch (c) {
       case '"':
         out->append("\\\"");
-        continue;
+        break;
       case '\\':
         out->append("\\\\");
-        continue;
+        break;
       case '\b':
         out->append("\\b");
-        continue;
+        break;
       case '\f':
         out->append("\\f");
-        continue;
+        break;
       case '\n':
         out->append("\\n");
-        continue;
+        break;
       case '\r':
         out->append("\\r");
-        continue;
+        break;
       case '\t':
         out->append("\\t");
-        continue;
-      default:
         break;
-    }
-    if (code_point < 0x20U) {
-      AppendHex4(out, code_point);
-    } else if (code_point >= 0x80U) {
-      if (code_point > 0xFFFFU) {
-        const std::uint32_t adjusted = code_point - 0x10000U;
-        AppendHex4(out, 0xD800U + (adjusted >> 10));
-        AppendHex4(out, 0xDC00U + (adjusted & 0x3FFU));
-      } else {
-        AppendHex4(out, code_point);
-      }
-    } else {
-      out->push_back(static_cast<char>(code_point));
+      default:
+        if (static_cast<unsigned char>(c) < 0x20U) {
+          static constexpr char kHex[] = "0123456789abcdef";
+          out->append("\\u00");
+          out->push_back(kHex[(static_cast<unsigned char>(c) >> 4) & 0xFU]);
+          out->push_back(kHex[static_cast<unsigned char>(c) & 0xFU]);
+        } else {
+          out->push_back(c);
+        }
     }
   }
   out->push_back('"');
@@ -553,25 +532,16 @@ void AppendJsonString(std::string* out, std::string_view text) {
 void AppendJson(const JsonValue& value, std::string* out);
 
 void AppendJsonObject(const JsonValue& value, std::string* out) {
-  std::vector<const std::pair<std::string, JsonValue>*> ordered;
-  ordered.reserve(value.members.size());
-  for (const auto& member : value.members) {
-    ordered.push_back(&member);
-  }
-  std::sort(ordered.begin(), ordered.end(),
-            [](const auto* left, const auto* right) {
-              return left->first < right->first;
-            });
   out->push_back('{');
   bool first = true;
-  for (const auto* member : ordered) {
+  for (const auto& member : value.members) {
     if (!first) {
       out->append(", ");
     }
     first = false;
-    AppendJsonString(out, member->first);
+    AppendJsonString(out, member.first);
     out->append(": ");
-    AppendJson(member->second, out);
+    AppendJson(member.second, out);
   }
   out->push_back('}');
 }
@@ -609,29 +579,9 @@ void AppendJson(const JsonValue& value, std::string* out) {
   }
 }
 
-// Jinja's tojson on a value: json.dumps with sort_keys and the default
-// separators, then the HTML-safe replacements.
 std::string ToTemplateJson(const JsonValue& value) {
   std::string out;
   AppendJson(value, &out);
-  for (std::size_t index = 0; index < out.size();) {
-    const char c = out[index];
-    if (c == '<') {
-      out.replace(index, 1, "\\u003c");
-      index += 6;
-    } else if (c == '>') {
-      out.replace(index, 1, "\\u003e");
-      index += 6;
-    } else if (c == '&') {
-      out.replace(index, 1, "\\u0026");
-      index += 6;
-    } else if (c == '\'') {
-      out.replace(index, 1, "\\u0027");
-      index += 6;
-    } else {
-      ++index;
-    }
-  }
   return out;
 }
 
@@ -862,8 +812,13 @@ bool BuildSegments(std::span<const ChatMessage> messages,
     }
     if (IsSystemRole(message.role)) {
       if (!AppendControlSegment(segments, "[SYSTEM_PROMPT]", error_msg) ||
-          !AppendContent(segments, message, role, &text_state, error_msg) ||
-          !AppendControlSegment(segments, "[/SYSTEM_PROMPT]", error_msg)) {
+          !AppendContent(segments, message, role, &text_state, error_msg)) {
+        return false;
+      }
+      // The JSON instruction belongs inside its system message, as text.
+      if (!message.framing_suffix.empty())
+        AppendTextSegment(segments, message.framing_suffix);
+      if (!AppendControlSegment(segments, "[/SYSTEM_PROMPT]", error_msg)) {
         return false;
       }
       continue;
@@ -905,8 +860,9 @@ bool BuildSegments(std::span<const ChatMessage> messages,
         }
         settings.members.emplace_back(
             "reasoning_effort",
-            JsonValue::String(std::string(
-                NemoChonkReasoningEffort(options.chat.reasoning_effort))));
+            JsonValue::String(
+                std::string(MakerProfileOf(MakerModel::kNemoChonk)
+                                .Written(options.chat.reasoning_strength))));
         AppendJsonSegment(segments, settings);
         if (!AppendControlSegment(segments, "[/MODEL_SETTINGS]", error_msg)) {
           return false;
@@ -969,33 +925,27 @@ bool BuildSegments(std::span<const ChatMessage> messages,
     if (message.role == ChatRole::kTool) {
       results.push_back(&message);
       if (last) {
-        std::vector<std::string> ids;
-        ids.reserve(calls.size());
-        for (const auto* call : calls) {
-          ids.push_back(call->id);
-        }
-        const auto emit_result = [&](const ChatMessage& result) {
-          bool result_state = false;
-          return AppendControlSegment(segments, "[TOOL_RESULTS]", error_msg) &&
-                 AppendContent(segments, result, "tool", &result_state,
-                               error_msg) &&
-                 AppendControlSegment(segments, "[/TOOL_RESULTS]", error_msg);
-        };
-        for (const std::string& id : ids) {
-          if (id.empty()) {
-            continue;
-          }
-          for (const ChatMessage* result : results) {
-            if (result->tool_call_id == id && !emit_result(*result)) {
-              return false;
-            }
-          }
-        }
+        // Each result once: at the first call with its id, the ones without a
+        // call behind them.
+        models::ToolCallIndex known;
+        for (const auto* call : calls)
+          known.Add(call->id);
+        std::vector<std::pair<std::size_t, const ChatMessage*>> ordered;
+        ordered.reserve(results.size());
         for (const ChatMessage* result : results) {
-          const bool matched = !result->tool_call_id.empty() &&
-                               std::find(ids.begin(), ids.end(),
-                                         result->tool_call_id) != ids.end();
-          if (!matched && !emit_result(*result)) {
+          const auto call = result->tool_call_id.empty()
+                                ? std::nullopt
+                                : known.First(result->tool_call_id);
+          ordered.emplace_back(call.value_or(calls.size()), result);
+        }
+        std::ranges::stable_sort(
+            ordered, {}, &std::pair<std::size_t, const ChatMessage*>::first);
+        for (const auto& [call, result] : ordered) {
+          bool result_state = false;
+          if (!AppendControlSegment(segments, "[TOOL_RESULTS]", error_msg) ||
+              !AppendContent(segments, *result, "tool", &result_state,
+                             error_msg) ||
+              !AppendControlSegment(segments, "[/TOOL_RESULTS]", error_msg)) {
             return false;
           }
         }
@@ -1023,70 +973,27 @@ std::optional<TokenId> NemoChonkControlTokenId(std::string_view text) noexcept {
   return std::nullopt;
 }
 
-bool NemoChonkThinkingDisabled(const ReasoningOptions& reasoning) noexcept {
-  return !reasoning.enabled.value_or(true);
-}
-
 std::span<const TokenId> NemoChonkEmptyThinkPrefill() noexcept {
   static constexpr TokenId kPrefill[] = {kNemoChonkThinkOpenId,
                                          kNemoChonkThinkCloseId};
   return kPrefill;
 }
 
-std::string_view NemoChonkReasoningEffort(QwenReasoningEffort effort) noexcept {
-  switch (effort) {
-    case QwenReasoningEffort::kLow:
-      return "low";
-    case QwenReasoningEffort::kXHigh:
-      return "max";
-    case QwenReasoningEffort::kDefault:
-    case QwenReasoningEffort::kMedium:
-    case QwenReasoningEffort::kHigh:
-      return "high";
-  }
-  return "high";
-}
-
 NemoChonkChatOptions ResolveNemoChonkChatOptions(
-    const ReasoningOptions& reasoning, bool add_generation_prompt) noexcept {
+    const ReasoningOptions& reasoning, bool add_generation_prompt) {
+  const AppliedThinking applied =
+      ApplyThinking(MakerProfileOf(MakerModel::kNemoChonk), reasoning);
   NemoChonkChatOptions options;
   options.chat.add_generation_prompt = add_generation_prompt;
   options.chat.preserve_thinking =
       reasoning.preserve_thinking.value_or(options.chat.preserve_thinking);
-  // The template has one effort switch and no off value: a request that
-  // disables thinking takes its smallest effort ("low"). Otherwise the
-  // provider-neutral level maps minimal/low -> low, medium/high -> high,
-  // xhigh/max -> max, and the default is high (the template's own default).
-  if (NemoChonkThinkingDisabled(reasoning)) {
-    options.chat.reasoning_effort = QwenReasoningEffort::kLow;
-    // The off shape's answer starts after an empty thought block: the serve
-    // path pre-fills those two controls as the generation prompt's first
-    // assistant tokens, so a finished assistant turn that carries no
-    // reasoning has to render the same block in history. Otherwise the next
-    // request's prompt would diverge from the retained session right after
-    // [/INST] and could not reuse it.
-    options.empty_thought_block = true;
-    return options;
-  }
-  switch (reasoning.effort.value_or(ReasoningEffort::kHigh)) {
-    case ReasoningEffort::kMinimal:
-    case ReasoningEffort::kLow:
-      options.chat.reasoning_effort = QwenReasoningEffort::kLow;
-      break;
-    case ReasoningEffort::kMedium:
-    case ReasoningEffort::kHigh:
-      options.chat.reasoning_effort = QwenReasoningEffort::kHigh;
-      break;
-    case ReasoningEffort::kXHigh:
-    case ReasoningEffort::kMax:
-      options.chat.reasoning_effort = QwenReasoningEffort::kXHigh;
-      break;
-  }
+  options.chat.reasoning_strength = applied.level;
+  // Forced off: the serve path writes the two controls of an empty thought
+  // behind the prompt, so an earlier turn without a thought has them as well.
+  // Otherwise the next prompt would leave the retained session right after
+  // [/INST] and could not reuse it.
+  options.empty_thought_block = applied.off;
   return options;
-}
-
-std::vector<std::string> NemoChonkReasoningEffortLevels() {
-  return {"low", "high", "max"};
 }
 
 std::optional<std::string> NemoChonkRender(

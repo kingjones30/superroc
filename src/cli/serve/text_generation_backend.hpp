@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "src/cli/serve/component_cache_metrics.hpp"
+#include "src/cli/serve/scored_texts.hpp"
+#include "src/core/maker_profile.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/text_sampling_defaults.hpp"
@@ -33,11 +35,19 @@ enum class TextGenerationErrorCode : std::uint8_t {
   kSchedulerStopping,
   kToolChoiceUnsatisfied,
   kDeviceLost,
+  kOutOfMemory,
+  kSchemaTooComplex,
 };
 
 /// Client-facing message for a GPU context that can no longer execute work.
 inline constexpr const char* kDeviceLostMessage =
     "GPU context lost; restart required";
+
+/// Client-facing message for a request that found no memory to run in.
+inline constexpr const char* kOutOfMemoryMessage =
+    "out of GPU memory: this request needs more memory than is free now. Close "
+    "other programs that use the GPU, send a shorter prompt, or start the "
+    "server with a smaller --context";
 
 class TextGenerationError final : public std::runtime_error {
 public:
@@ -56,9 +66,12 @@ public:
       case TextGenerationErrorCode::kOutputBackpressure:
       case TextGenerationErrorCode::kSchedulerStopping:
       case TextGenerationErrorCode::kDeviceLost:
+      case TextGenerationErrorCode::kOutOfMemory:
         return 503;
       case TextGenerationErrorCode::kToolChoiceUnsatisfied:
         return 502;
+      case TextGenerationErrorCode::kSchemaTooComplex:
+        return 400;
     }
     return 500;
   }
@@ -80,13 +93,18 @@ public:
         return "tool_choice_unsatisfied";
       case TextGenerationErrorCode::kDeviceLost:
         return "device_lost";
+      case TextGenerationErrorCode::kOutOfMemory:
+        return "out_of_memory";
+      case TextGenerationErrorCode::kSchemaTooComplex:
+        return "schema_too_complex";
     }
     return "generation_error";
   }
   [[nodiscard]] bool retryable() const noexcept {
     return code_ != TextGenerationErrorCode::kOutputLimit &&
            code_ != TextGenerationErrorCode::kToolChoiceUnsatisfied &&
-           code_ != TextGenerationErrorCode::kDeviceLost;
+           code_ != TextGenerationErrorCode::kDeviceLost &&
+           code_ != TextGenerationErrorCode::kSchemaTooComplex;
   }
 
 private:
@@ -115,6 +133,9 @@ struct ChatRequest {
   bool parallel_tool_calls{true};
   ReasoningOptions reasoning;
   bool add_vision_id{false};
+  /// The model goes on with the text of the last message, an assistant's: that
+  /// turn stays open behind it, and the reply is what comes after it.
+  bool continue_final_message{false};
   /// Bypass prompt reuse for this request; its completed state may be retained.
   bool cache_prompt{true};
   /// Optional streaming prompt progress; never changes prompt or cache
@@ -193,7 +214,7 @@ public:
     /// Zero means generate until EOS or the remaining context is exhausted.
     std::size_t max_tokens{0};
     sampling::SamplingConfig sampling;
-    sampling::TextModelPreset model{sampling::TextModelPreset::kUnspecified};
+    MakerModel model{MakerModel::kUnspecified};
     sampling::SamplingOverrides supplied{sampling::SamplingOverrides::All()};
     sampling::FileSampling file;
 
@@ -243,6 +264,7 @@ public:
     /// for a reasoning budget that was spent.
     bool answer_watch_fired{false};
     bool reasoning_budget_fired{false};
+    sampling::DeciderReport decider;
     /// Milliseconds from the first token to each one, for the thought log only:
     /// empty unless the request asked for them.
     std::vector<float> token_ms;
@@ -369,18 +391,24 @@ public:
   [[nodiscard]] virtual SamplingDefaults sampling_defaults() const {
     return {};
   }
+  /// The operator's thinking settings, and in `maker` how the loaded model
+  /// thinks (src/core/maker_profile.hpp).
   [[nodiscard]] virtual ReasoningOptions reasoning_defaults() const {
     return {};
   }
-  /// The reasoning_effort levels that change what the loaded model is told,
-  /// weakest first. Every other accepted level is mapped onto one of them.
-  /// Empty when the model has no levels.
-  [[nodiscard]] virtual std::vector<std::string> reasoning_effort_levels()
-      const {
-    return {};
+  /// The required format of `request` begins the reply of this model, so it
+  /// answers without a thought.
+  [[nodiscard]] virtual bool format_starts_reply(
+      const ChatRequest& /*request*/) const {
+    return false;
   }
-  /// Whether a request can turn the loaded model's thinking on and off.
-  [[nodiscard]] virtual bool has_thinking_switch() const { return false; }
+  /// Why this model cannot be held to the response format of `request`, or
+  /// null when it can.
+  [[nodiscard]] virtual std::optional<std::string> response_format_refusal(
+      const ChatRequest& /*request*/) const {
+    return std::nullopt;
+  }
+
   /// The loaded tokenizer's control tokens, or null when it owns none. The
   /// parser treats a pipe-wrapped spelling as call framing only when this trie
   /// knows it; every other lookalike stays literal argument data (#383).
@@ -480,6 +508,16 @@ public:
       const std::vector<std::string>& stop_sequences = {},
       bool return_progress = false, bool cache_prompt = true);
 
+  /// The same for a prompt of token ids, which is used as it is: no BOS is put
+  /// in front. Throws `std::invalid_argument` where the backend takes none.
+  virtual std::shared_ptr<GenerationRequest> start_tokens(
+      std::vector<std::uint32_t> prompt, std::size_t max_tokens,
+      const sampling::SamplingConfig& sampling,
+      const CancellationCheck& is_cancelled = {}, bool stream_output = false,
+      bool ignore_eos = false, std::string_view client_id = "anonymous",
+      const std::vector<std::string>& stop_sequences = {},
+      bool return_progress = false, bool cache_prompt = true);
+
   std::shared_ptr<GenerationRequest> start_chat(
       const ChatRequest& request, std::size_t max_tokens, float temperature,
       const CancellationCheck& is_cancelled = {}, bool stream_output = false) {
@@ -497,6 +535,9 @@ public:
       const ChatRequest&) const {
     return std::nullopt;
   }
+
+  /// Log probabilities of texts this model read lately.
+  [[nodiscard]] ScoredTexts& scored_texts() noexcept { return scored_texts_; }
 
   /// Token ids of raw text. `add_special` adds what a raw prompt starts with
   /// (the BOS the model's file asks for). Empty when the backend cannot tell.
@@ -519,7 +560,21 @@ public:
       const ChatRequest&) const {
     return std::nullopt;
   }
+
+private:
+  ScoredTexts scored_texts_;
 };
+
+inline std::shared_ptr<TextGenerationBackend::GenerationRequest>
+TextGenerationBackend::start_tokens(
+    std::vector<std::uint32_t> /*prompt*/, std::size_t /*max_tokens*/,
+    const sampling::SamplingConfig& /*sampling*/,
+    const CancellationCheck& /*is_cancelled*/, bool /*stream_output*/,
+    bool /*ignore_eos*/, std::string_view /*client_id*/,
+    const std::vector<std::string>& /*stop_sequences*/,
+    bool /*return_progress*/, bool /*cache_prompt*/) {
+  throw std::invalid_argument("this model takes no token ids as a prompt");
+}
 
 inline std::shared_ptr<TextGenerationBackend::GenerationRequest>
 TextGenerationBackend::start_complete(

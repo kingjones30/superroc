@@ -19,6 +19,7 @@
 //
 // Exit 0 = all checks passed, 1 = a check failed, 77 = no GPU.
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -801,6 +802,161 @@ void TestQkvGroup() {
               g_failures == before ? "PASS" : "FAIL");
 }
 
+float ToFloat(float v) {
+  return v;
+}
+float ToFloat(__half v) {
+  return __half2float(v);
+}
+
+void ExactHalves(std::vector<float>& v) {
+  for (float& x : v) {
+    x = __half2float(__float2half(x));
+  }
+}
+
+/// The half-row kernels join a product and a sum that the F32 ones round apart.
+/// `rel`: allowed error of a value against itself, beside 1e-6 of the RMS.
+template<typename T>
+void CheckNear(const std::string& what, const std::vector<float>& ref,
+               const std::vector<T>& got, double rel) {
+  double square = 0.0;
+  for (const float v : ref) {
+    square += static_cast<double>(v) * v;
+  }
+  const double rms = std::sqrt(square / static_cast<double>(ref.size()));
+  std::size_t wrong = ref.size() == got.size() ? 0 : 1;
+  for (std::size_t i = 0; wrong == 0 && i < ref.size(); ++i) {
+    const double want = ref[i];
+    const double err = std::fabs(static_cast<double>(ToFloat(got[i])) - want);
+    wrong += err <= rel * std::fabs(want) + 1e-6 * rms ? 0 : 1;
+  }
+  Check(wrong == 0, what);
+}
+
+void TestHalfRows(std::uint32_t rows) {
+  const int before = g_failures;
+  const std::size_t n = static_cast<std::size_t>(rows) * kDim;
+  std::vector<float> o(n);
+  std::vector<float> x(n);
+  std::vector<float> moe(n);
+  std::vector<float> dense(n);
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    const Row row = MakeRow(900 + r, r == 0);
+    for (std::size_t i = 0; i < kDim; ++i) {
+      const std::size_t at = static_cast<std::size_t>(r) * kDim + i;
+      o[at] = row.o[i];
+      x[at] = row.x[i];
+      moe[at] = row.o[kDim - 1 - i] * 0.25F;
+      dense[at] = row.x[kDim - 1 - i];
+    }
+  }
+  ExactHalves(o);
+  ExactHalves(dense);
+  std::vector<__half> o_half(n);
+  std::vector<__half> dense_half(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    o_half[i] = __float2half(o[i]);
+    dense_half[i] = __float2half(dense[i]);
+  }
+  const Row weights = MakeRow(11, false);
+  Buffers w;
+  DeviceBuffer<float> d_o(n);
+  DeviceBuffer<float> d_x(n);
+  DeviceBuffer<float> d_moe(n);
+  DeviceBuffer<float> d_dense(n);
+  DeviceBuffer<__half> d_o_half(n);
+  DeviceBuffer<__half> d_dense_half(n);
+  DeviceBuffer<float> ref_attn(n);
+  DeviceBuffer<float> ref_m(n);
+  DeviceBuffer<float> ref_router(n);
+  DeviceBuffer<float> ref_moe_in(n);
+  DeviceBuffer<float> ref_normed(n);
+  DeviceBuffer<float> ref_x(n);
+  DeviceBuffer<float> got_attn(n);
+  DeviceBuffer<float> got_router(n);
+  DeviceBuffer<float> got_x(n);
+  DeviceBuffer<__half> got_m(n);
+  DeviceBuffer<__half> got_moe_in(n);
+  DeviceBuffer<__half> got_norm(n);
+  DeviceBuffer<float> d_norm_w(kDim);
+  if (!w.valid() || !UploadRow(weights, w) || !d_o.Upload(o) ||
+      !d_x.Upload(x) || !d_moe.Upload(moe) || !d_dense.Upload(dense) ||
+      !d_o_half.Upload(o_half) || !d_dense_half.Upload(dense_half) ||
+      !d_norm_w.Upload(weights.w_post_attn)) {
+    Check(false, "half-row buffers");
+    return;
+  }
+  const float router_s = 1.0F / std::sqrt(static_cast<float>(kDim));
+  Check(gpu::Gemma4AttnTailRows(
+            d_o.get(), d_x.get(), w.w_post_attn.get(), w.w_ffn_norm.get(),
+            w.w_router.get(), router_s, w.w_pre_ffw2.get(), kEps, kDim, rows,
+            nullptr, ref_attn.get(), ref_m.get(), ref_router.get(),
+            ref_moe_in.get(), nullptr) == gpu::Gemma4Status::kOk,
+        "float attn tail");
+  Check(gpu::Gemma4AttnTailRowsHalf(
+            d_o_half.get(), d_x.get(), w.w_post_attn.get(), w.w_ffn_norm.get(),
+            w.w_router.get(), router_s, w.w_pre_ffw2.get(), kEps, kDim, rows,
+            got_attn.get(), got_m.get(), got_router.get(), got_moe_in.get(),
+            nullptr) == gpu::Gemma4Status::kOk,
+        "half attn tail");
+  hipops::LaunchBatchedRMSNorm(d_dense.get(), w.w_post_attn.get(),
+                               ref_normed.get(), nullptr, rows, kDim, kEps,
+                               nullptr);
+  Check(gpu::Gemma4FfnTailRows(
+            d_moe.get(), ref_normed.get(), ref_attn.get(), w.w_post_ffw2.get(),
+            w.w_post_ffw.get(), w.layer_scale.get(), kEps, kDim, rows, nullptr,
+            nullptr, nullptr, ref_x.get(), nullptr) == gpu::Gemma4Status::kOk,
+        "float ffn tail");
+  Check(
+      gpu::Gemma4FfnTailRowsHalf(
+          d_moe.get(), d_dense_half.get(), ref_attn.get(), w.w_post_attn.get(),
+          w.w_post_ffw2.get(), w.w_post_ffw.get(), w.layer_scale.get(), kEps,
+          kDim, rows, got_x.get(), nullptr) == gpu::Gemma4Status::kOk,
+      "half ffn tail");
+  hipops::LaunchBatchedRMSNorm(d_x.get(), d_norm_w.get(), ref_normed.get(),
+                               nullptr, rows, kDim, kEps, nullptr);
+  Check(gpu::Gemma4NormRowsHalf(d_x.get(), d_norm_w.get(), kEps, kDim, rows,
+                                got_norm.get(),
+                                nullptr) == gpu::Gemma4Status::kOk,
+        "half norm rows");
+  if (!HipOk(hipDeviceSynchronize(), "half rows")) {
+    return;
+  }
+  const std::string tag = "half rows=" + std::to_string(rows) + " ";
+  std::vector<float> a;
+  std::vector<float> b;
+  std::vector<__half> h;
+  Check(ref_attn.Download(a) && got_attn.Download(b), tag + "attn download");
+  CheckNear(tag + "attn_out", a, b, 1e-6);
+  Check(ref_router.Download(a) && got_router.Download(b),
+        tag + "router download");
+  CheckNear(tag + "router_in", a, b, 1e-6);
+  Check(ref_m.Download(a) && got_m.Download(h), tag + "m download");
+  CheckNear(tag + "m_out", a, h, 0x1.01p-11);
+  Check(ref_moe_in.Download(a) && got_moe_in.Download(h),
+        tag + "moe_in download");
+  CheckNear(tag + "moe_in", a, h, 0x1.01p-11);
+  Check(ref_x.Download(a) && got_x.Download(b), tag + "x download");
+  CheckNear(tag + "x_out", a, b, 1e-6);
+  Check(ref_normed.Download(a) && got_norm.Download(h), tag + "norm download");
+  CheckNear(tag + "norm", a, h, 0x1.01p-11);
+  Check(gpu::Gemma4AttnTailRowsHalf(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                    1.0F, nullptr, kEps, kDim, rows, nullptr,
+                                    nullptr, nullptr, nullptr,
+                                    nullptr) == gpu::Gemma4Status::kBadArgument,
+        tag + "attn refuses null");
+  Check(gpu::Gemma4FfnTailRowsHalf(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                   nullptr, nullptr, kEps, kDim, rows, nullptr,
+                                   nullptr) == gpu::Gemma4Status::kBadArgument,
+        tag + "ffn refuses null");
+  Check(gpu::Gemma4NormRowsHalf(nullptr, nullptr, kEps, kDim, rows, nullptr,
+                                nullptr) == gpu::Gemma4Status::kBadArgument,
+        tag + "norm refuses null");
+  std::printf("%s half rows %u\n", g_failures == before ? "PASS" : "FAIL",
+              rows);
+}
+
 void TestArgumentChecks() {
   const int before = g_failures;
   Check(gpu::Gemma4AttnTail(nullptr, nullptr, nullptr, nullptr, nullptr, 1.0F,
@@ -844,6 +1000,9 @@ int main() {
   TestPromptTails(17, false);
   TestPromptTails(1000, false);
   TestPromptTails(2048, true);
+  TestHalfRows(1);
+  TestHalfRows(3);
+  TestHalfRows(128);
   std::printf("RESULT %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }

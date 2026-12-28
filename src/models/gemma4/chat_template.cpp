@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/models/closed_thought_history.hpp"
+#include "src/models/tool_call_index.hpp"
 
 namespace superroc::models::gemma4::chat {
 namespace {
@@ -218,21 +219,40 @@ std::string RenderToolCall(const ToolCall& call) {
   return out;
 }
 
-/// The tool a result belongs to: the latest call with its id among the
-/// messages before it. A client may send a system message between the two.
-std::string ResolveToolResponseName(std::span<const Message* const> before,
-                                    const Message& result) {
-  if (!result.tool_call_id.empty()) {
-    for (auto message = before.rbegin(); message != before.rend(); ++message) {
-      for (const ToolCall& call : (*message)->tool_calls) {
-        if (call.id == result.tool_call_id) {
-          return call.name;
-        }
+/// The tool a result belongs to: the call with its id in the latest message
+/// before it that has one. A client may send a system message between the two.
+class ToolNames {
+public:
+  explicit ToolNames(std::span<const Message* const> messages) {
+    for (const Message* message : messages) {
+      calls_before_.push_back(calls_.size());
+      for (const ToolCall& call : message->tool_calls) {
+        index_.Add(call.id);
+        calls_.push_back({&call, calls_before_.back()});
       }
     }
   }
-  return result.name.empty() ? "unknown" : result.name;
-}
+
+  /// Name for the result in message number `at`.
+  std::string Of(std::size_t at, const Message& result) {
+    if (!result.tool_call_id.empty()) {
+      const std::string& id = result.tool_call_id;
+      if (const auto latest = index_.LastBefore(id, calls_before_[at]))
+        return calls_[*index_.First(id, calls_[*latest].message_begin)]
+            .call->name;
+    }
+    return result.name.empty() ? "unknown" : result.name;
+  }
+
+private:
+  struct Call {
+    const ToolCall* call;
+    std::size_t message_begin;  // The first call of its message.
+  };
+  models::ToolCallIndex index_;
+  std::vector<Call> calls_;
+  std::vector<std::size_t> calls_before_;
+};
 
 /// A member as the template's truthiness reads it: present, not null, not
 /// false, not an empty string (the `|trim`ed description of a declaration is
@@ -652,6 +672,7 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
       }
     }
   };
+  ToolNames tool_names(loop_messages);
   for (std::size_t index = 0; index < loop_messages.size(); ++index) {
     const Message& message = *loop_messages[index];
     if (message.role == "tool") {
@@ -664,9 +685,7 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
       if (out.empty() || out.ends_with("<turn|>\n")) {
         out += "<|turn>model\n";
       }
-      append_result(ResolveToolResponseName(
-                        std::span(loop_messages).first(index), message),
-                    message);
+      append_result(tool_names.Of(index, message), message);
       prev_message_type = "tool_response";
       prev_non_tool_role = "assistant";
       const bool last = index + 1 == loop_messages.size();
@@ -691,9 +710,14 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
         (preserve_thinking && !message.tool_calls.empty());
     if (!message.reasoning.empty() && thinking_gate) {
       out += "<|channel>thought\n" + message.reasoning + "\n<channel|>";
-    } else if (role == "model" && !continue_same_model_turn &&
-               message.reasoning.empty() && !enable_thinking &&
-               ::superroc::models::KeepsClosedThought()) {
+    } else if (role == "model" && message.reasoning.empty() &&
+               (options.continue_final_message &&
+                        index + 1 == loop_messages.size()
+                    ? enable_thinking || !continue_same_model_turn
+                    : !continue_same_model_turn && !enable_thinking &&
+                          ::superroc::models::KeepsClosedThought())) {
+      // A message that the model goes on with has no thought to come: with
+      // thinking on, a turn that opens without one makes it repeat itself.
       out += "<|channel>thought\n<channel|>";
     }
 
@@ -722,9 +746,7 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
         if (follow.role != "tool") {
           break;
         }
-        append_result(
-            ResolveToolResponseName(std::span(loop_messages).first(k), follow),
-            follow);
+        append_result(tool_names.Of(k, follow), follow);
         results_done = k + 1;
         tool_response_out = true;
         prev_message_type = "tool_response";
@@ -769,7 +791,11 @@ std::optional<std::string> RenderChat(const std::vector<Message>& messages,
   }
 
   // ----- generation prompt -----
-  if (options.add_generation_prompt) {
+  if (options.continue_final_message) {
+    constexpr std::string_view kTurnEnd = "<turn|>\n";
+    if (out.ends_with(kTurnEnd))
+      out.resize(out.size() - kTurnEnd.size());
+  } else if (options.add_generation_prompt) {
     const std::string_view previous = prev_message_type != nullptr
                                           ? std::string_view(prev_message_type)
                                           : std::string_view();

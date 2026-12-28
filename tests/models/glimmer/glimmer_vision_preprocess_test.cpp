@@ -80,7 +80,8 @@ int main() {
     }
     Check(pixels_ok, "solid image pixels");
     // Block-diagonal window mask: zero inside a window's block, -inf outside.
-    Check(prepared.sp_mask.size() == std::size_t{1024} * 1024, "mask size");
+    const std::vector<float> mask = vision::WindowMask(prepared);
+    Check(mask.size() == std::size_t{1024} * 1024, "mask size");
     bool mask_ok = true;
     std::size_t offset = 0;
     for (std::size_t w = 0; w < kFixtureWindowCount; ++w) {
@@ -88,7 +89,7 @@ int main() {
           static_cast<std::size_t>(kFixtureWindowSizes[w]);
       for (std::size_t a = 0; a < length; ++a) {
         for (std::size_t b = 0; b < 1024; ++b) {
-          const float value = prepared.sp_mask[(offset + a) * 1024 + b];
+          const float value = mask[(offset + a) * 1024 + b];
           const bool inside = b >= offset && b < offset + length;
           if (inside ? value != 0.0F : !std::isinf(value) || value > 0.0F) {
             mask_ok = false;
@@ -119,7 +120,7 @@ int main() {
     }
     Check(identity, "square identity permutation and raster positions");
     bool unmasked = true;
-    for (const float value : prepared.sp_mask) {
+    for (const float value : vision::WindowMask(prepared)) {
       unmasked = unmasked && value == 0.0F;
     }
     Check(unmasked, "square single window has no masked pair");

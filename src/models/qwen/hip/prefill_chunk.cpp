@@ -9,13 +9,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/core/canonical.hpp"
 #include "src/core/env.hpp"
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
+#include "src/core/hip/direct_step.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"       // ported FP4->F16 GEMMs
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"  // KAT:
@@ -819,6 +822,24 @@ bool KatMoeGrouped(int n_expert, int n_used) {
   return on && n_expert > 0 && n_expert <= 256 && n_used > 0 && n_used <= 8;
 }
 
+// How a long prompt's pieces run (SUPERROC_PROMPT_PAIR): 1 = two at a time,
+// half a layer apart, which is the default while the NPU takes part; "turn" =
+// the same pieces one after the other, to compare; 0 = one piece at a time.
+// `has_npu` is this executor's own: the pair is the default for an executor
+// that has the NPU, not for one that only shares the process with one.
+enum class PairOrder : std::uint8_t { kNone, kInterleaved, kInTurn };
+PairOrder PromptPair(bool has_npu) {
+  static const std::string_view text = [] {
+    const char* e = ::superroc::core::GetEnv("SUPERROC_PROMPT_PAIR");
+    return std::string_view(e != nullptr ? e : "");
+  }();
+  const bool on =
+      text == "1" || (text.empty() && has_npu && QwenNpuPromptRows() != 0);
+  return on               ? PairOrder::kInterleaved
+         : text == "turn" ? PairOrder::kInTurn
+                          : PairOrder::kNone;
+}
+
 // ROC FP4 (100/101) prefill on the promoted F16 WMMA kernels.
 bool IsQwenFp4(core::GgmlType type) {
   return type == core::GgmlType::kQ4_0_ROCMFP4 ||
@@ -1206,10 +1227,9 @@ bool QwenGpuExecutor::CanCheckpointPromptInPass() const noexcept {
   return config.lfm2 && vision_input_.layout().images.empty();
 }
 
-void QwenGpuExecutor::LaunchPromptRowHead(std::size_t row) {
+void QwenGpuExecutor::LaunchPromptRowHead(const float* values) {
   const auto& config = weights_.config;
-  LaunchRMSNorm(arena_.d_hidden + (row * config.hidden_size),
-                static_cast<const float*>(weights_.output_norm.data),
+  LaunchRMSNorm(values, static_cast<const float*>(weights_.output_norm.data),
                 arena_.d_normed, config.hidden_size, 1e-6F, arena_.stream);
   LaunchGEMV(weights_.output.data, weights_.output.type, arena_.d_normed,
              arena_.d_logits, config.vocab_size, config.hidden_size,
@@ -1220,6 +1240,71 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t start_pos, bool compute_logits) {
   CheckReset();
+  const auto& config = weights_.config;
+  if (prompt_tokens.empty()) {
+    return 0;
+  }
+  if (prompt_tokens.size() > arena_.GetMaxBatch()) {
+    throw std::length_error("prompt chunk exceeds the GPU batch length");
+  }
+  // GLIMMER: sandwich norms, separate gate, NORM RoPE, SWA. Not the qwen path.
+  if (config.attention_only) {
+    if (glimmer_npu_) {
+      glimmer_npu_->ResetPass();
+    }
+    const std::size_t first =
+        GlimmerPairedFirstRows(prompt_tokens.size(), start_pos);
+    const tokenization::TokenId token =
+        first != 0 ? ForwardGlimmerPromptPair(prompt_tokens, first, start_pos,
+                                              compute_logits)
+                   : ForwardGlimmerPromptChunk(prompt_tokens, start_pos,
+                                               compute_logits);
+    EndNpuPass(prompt_tokens.size());
+    return token;
+  }
+  if (config.lfm2) {
+    return ForwardLfm2PromptChunk(prompt_tokens, start_pos, compute_logits);
+  }
+  if (config.flint) {
+    return ForwardFlintPromptChunk(prompt_tokens, start_pos, compute_logits);
+  }
+  if (config.inkling2) {
+    return ForwardInkling2PromptChunk(prompt_tokens, start_pos, compute_logits);
+  }
+  if (config.llama) {
+    return ForwardLlamaPromptChunk(prompt_tokens, start_pos, compute_logits);
+  }
+  if (qw_npu_) {
+    qw_npu_->ResetPass();
+  }
+  const tokenization::TokenId token =
+      QwenPromptPass(prompt_tokens, start_pos, compute_logits, std::nullopt)
+          .Finish();
+  // One piece: every row is where one pass leaves it.
+  prompt_pass_first_ = 0;
+  prompt_pair_first_ = 0;
+  prompt_pass_rows_ = prompt_tokens.size();
+  EndNpuPass(prompt_tokens.size());
+  return token;
+}
+
+void QwenGpuExecutor::EndNpuPass(std::size_t rows) {
+  // Read once, at the end: a run that failed left its columns unwritten.
+  if ((qw_npu_ && !qw_npu_->EndPass(rows)) ||
+      (glimmer_npu_ && !glimmer_npu_->EndPass(rows))) {
+    throw std::runtime_error("the NPU failed in this prompt; it is off now");
+  }
+}
+
+// `half` is empty for a pass on its own. One of two passes that share the GPU
+// keeps the input of its feed-forward block in a buffer of its own: the other
+// pass runs its mixer between the norm that writes it and the projections that
+// read it, and the arena's scratch is free for that.
+detail::PromptPass QwenGpuExecutor::QwenPromptPass(
+    std::span<const tokenization::TokenId> prompt_tokens,
+    std::uint32_t start_pos, bool compute_logits, std::optional<int> half) {
+  void* const ffn_input =
+      half ? d_pair_rows_[1 + *half].get() : arena_.d_scratch_bf16;
   const auto& config = weights_.config;
   const std::size_t hidden_size = config.hidden_size;
   const std::size_t intermediate_size = config.intermediate_size;
@@ -1234,28 +1319,6 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   const std::size_t time_step_rank = config.ssm_time_step_rank;
   const float eps = 1e-6F;
 
-  if (batch_size == 0) {
-    return 0;
-  }
-  if (batch_size > arena_.GetMaxBatch()) {
-    throw std::length_error("prompt chunk exceeds the GPU batch length");
-  }
-  // GLIMMER: sandwich norms, separate gate, NORM RoPE, SWA. Not the qwen path.
-  if (config.attention_only) {
-    return ForwardGlimmerPromptChunk(prompt_tokens, start_pos, compute_logits);
-  }
-  if (config.lfm2) {
-    return ForwardLfm2PromptChunk(prompt_tokens, start_pos, compute_logits);
-  }
-  if (config.flint) {
-    return ForwardFlintPromptChunk(prompt_tokens, start_pos, compute_logits);
-  }
-  if (config.inkling2) {
-    return ForwardInkling2PromptChunk(prompt_tokens, start_pos, compute_logits);
-  }
-  if (config.llama) {
-    return ForwardLlamaPromptChunk(prompt_tokens, start_pos, compute_logits);
-  }
   auto scratch = arena_.GetScratchView(batch_size);
   const auto attention_workspace =
       arena_.GetScratchView(arena_.GetMaxBatch()).ffn;
@@ -1325,6 +1388,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                                           batch_size, m, k, arena_.stream);
         return;
       case models::qwen::QwenGemmRoute::kHipPrefillF32Blas:
+        DirectStepYield();
         LaunchHipblasGEMM(arena_.hipblas_handle, w.data, false, fp32_input,
                           output, batch_size, m, k, arena_.d_scratch_bf16,
                           arena_.stream);
@@ -1349,6 +1413,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
         } else if (batch_size > 1) {
           LaunchDequantizeToBf16(w.type, w.data, arena_.d_weights_bf16, m * k,
                                  arena_.stream);
+          DirectStepYield();
           if (arena_.hipblaslt_gemm != nullptr && m >= 1024 && k >= 1024 &&
               arena_.hipblaslt_gemm->RunBf16(arena_.d_weights_bf16, bf16_input,
                                              output, batch_size, m, k,
@@ -1852,7 +1917,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
               static_cast<const float*>(layer.ffn_gate_inp.data), moe_hidden,
               moe_expert, moe_tokens, moe_used, arena_.d_moe_logits,
               arena_.d_moe_ids, arena_.d_moe_weights, arena_.stream,
-              static_cast<int>(config.ExpertsInFile())) != 0) {
+              static_cast<int>(config.ExpertsInFile()), start_pos) != 0) {
         throw std::runtime_error("qwen35moe prefill route launch failed");
       }
       kat_prof.route_ms += kat_prof.Take();
@@ -2050,7 +2115,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
           if (f16_rc == SUPERROC_FP4_OK) {
             expert_y_written = true;
           } else if (f16_rc != 1) {
-            throw std::runtime_error("qwen35moe F16 routed experts failed");
+            throw QwenMoePassError("qwen35moe F16 routed experts failed",
+                                   f16_rc);
           }
         }
         if (!expert_y_written &&
@@ -2064,13 +2130,15 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
         }
         kat_prof.routed_ms += kat_prof.Take();
         kat_prof.Arm();
-        if (LaunchKatMoeSharedDense(
-                static_cast<int>(layer.ffn_gate_shexp.type),
-                layer.ffn_gate_shexp.data, layer.ffn_up_shexp.data,
-                layer.ffn_down_shexp.data, arena_.d_normed, arena_.d_moe_sig,
-                moe_tokens, moe_hidden, moe_ffs, arena_.d_moe_shexp_y,
-                arena_.stream) != 0) {
-          throw std::runtime_error("qwen35moe grouped prefill shared failed");
+        const int shared_rc = LaunchKatMoeSharedDense(
+            static_cast<int>(layer.ffn_gate_shexp.type),
+            layer.ffn_gate_shexp.data, layer.ffn_up_shexp.data,
+            layer.ffn_down_shexp.data, arena_.d_normed, arena_.d_moe_sig,
+            moe_tokens, moe_hidden, moe_ffs, arena_.d_moe_shexp_y,
+            arena_.stream);
+        if (shared_rc != SUPERROC_FP4_OK) {
+          throw QwenMoePassError("qwen35moe grouped prefill shared failed",
+                                 shared_rc);
         }
         kat_prof.shared_ms += kat_prof.Take();
       } else {
@@ -2130,11 +2198,21 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                                arena_.stream);
       kat_prof.combine_ms += kat_prof.Take();
     } else {
+      // The NPU computes the last columns of gate and up, or all of them.
+      std::uint32_t npu_columns = 0;
       if (half_prefill) {
         LaunchBatchedRMSNormFp16(arena_.d_hidden, nullptr,
                                  static_cast<const float*>(layer.ffn_norm.data),
-                                 nullptr, arena_.d_scratch_bf16, batch_size,
-                                 hidden_size, eps, arena_.stream);
+                                 nullptr, ffn_input, batch_size, hidden_size,
+                                 eps, arena_.stream);
+        if (qw_npu_) {
+          npu_columns =
+              qw_npu_->Begin(half.value_or(0), half.has_value(), l, ffn_input,
+                             static_cast<std::uint32_t>(batch_size));
+        }
+        if (half) {
+          co_yield l;
+        }
       } else if (ffn_feeds_q8_only) {
         // The post-attention residual add folds into the norm: one pass reads
         // the hidden state and the attention output, writes the updated hidden
@@ -2200,14 +2278,21 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
             IsFusedSwiGluGemmEpilogueSupported(
                 layer.ffn_gate.type, batch_size, intermediate_size,
                 batch_size * intermediate_size * sizeof(float));
-        if (int4_ffn != nullptr) {
-          const Int4Scratch& packed = int4.Pack(
-              arena_.d_scratch_bf16, *int4_ffn, batch_size, arena_.stream);
+        const std::size_t gpu_columns = intermediate_size - npu_columns;
+        // The kernels take 0 as "no limit of the columns". Without the NPU's
+        // columns they must take their limit as they did before the NPU took
+        // part, so that they choose the same kernel.
+        const std::size_t column_limit = npu_columns != 0 ? gpu_columns : 0;
+        if (half_prefill && gpu_columns == 0) {
+          // Nothing of gate and up is left for the GPU.
+        } else if (int4_ffn != nullptr) {
+          const Int4Scratch& packed =
+              int4.Pack(ffn_input, *int4_ffn, batch_size, arena_.stream);
           LaunchInt4GemmPair(int4_gate->w, int4_up->w, packed.x4,
                              int4_gate->scale, int4_up->scale, packed.xs,
                              int4_ffn->shifts, arena_.d_ffn_up, batch_size,
-                             intermediate_size, int4_ffn->k_out, arena_.stream);
-          ffn_down_input = arena_.d_ffn_up;
+                             intermediate_size, int4_ffn->k_out, arena_.stream,
+                             column_limit);
         } else if (half_prefill) {
           if ((IsQwenFp4(layer.ffn_gate.type) ||
                IsQwenFp4(layer.ffn_up.type)) &&
@@ -2221,38 +2306,41 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
             // would save the F32 round trip; follow-up, not this change.)
             // ported only when SUPERROC_QWEN_FP4_PORTED=1; otherwise the
             // else arm runs (dual declines FP4, singles + SwiGLU epilogue).
-            gemm_weight(layer.ffn_gate, arena_.d_scratch_bf16, nullptr,
-                        arena_.d_ffn_gate, intermediate_size, hidden_size);
-            gemm_weight(layer.ffn_up, arena_.d_scratch_bf16, nullptr,
-                        arena_.d_ffn_up, intermediate_size, hidden_size);
+            gemm_weight(layer.ffn_gate, ffn_input, nullptr, arena_.d_ffn_gate,
+                        intermediate_size, hidden_size);
+            gemm_weight(layer.ffn_up, ffn_input, nullptr, arena_.d_ffn_up,
+                        intermediate_size, hidden_size);
             LaunchBatchedSwiGLUActivation(
                 arena_.d_ffn_gate, arena_.d_ffn_up, arena_.d_ffn_act,
                 arena_.d_scratch_bf16, batch_size * intermediate_size,
                 arena_.stream);
             LaunchFloatToFp16(arena_.d_ffn_act, arena_.d_ffn_up,
                               batch_size * intermediate_size, arena_.stream);
-            ffn_down_input = arena_.d_ffn_up;
           } else {
+            // The kernel for short passes writes every column, so it is not
+            // asked when the NPU has a share.
             const bool paired =
-                TryLaunchShortRowsPair(
-                    layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
-                    layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up,
-                    arena_.d_ffn_gate, batch_size, intermediate_size,
-                    hidden_size, arena_.stream) ||
+                (npu_columns == 0 &&
+                 TryLaunchShortRowsPair(
+                     layer.ffn_gate.type, layer.ffn_up.type,
+                     layer.ffn_gate.data, layer.ffn_up.data, ffn_input,
+                     arena_.d_ffn_up, arena_.d_ffn_gate, batch_size,
+                     intermediate_size, hidden_size, arena_.stream)) ||
                 TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
                     layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
-                    layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up,
-                    batch_size, intermediate_size, hidden_size, arena_.stream);
+                    layer.ffn_up.data, ffn_input, arena_.d_ffn_up, batch_size,
+                    intermediate_size, hidden_size, arena_.stream,
+                    column_limit);
             if (!paired) {
-              gemm_weight(layer.ffn_gate, arena_.d_scratch_bf16,
-                          arena_.d_normed, arena_.d_ffn_gate, intermediate_size,
-                          hidden_size);
+              // No kernel for the two types together: each computes all of its
+              // columns, and the NPU's are written over them below.
+              gemm_weight(layer.ffn_gate, ffn_input, arena_.d_normed,
+                          arena_.d_ffn_gate, intermediate_size, hidden_size);
               LaunchBatchedQuantGEMMSwiGLUFp16(
-                  layer.ffn_up.type, layer.ffn_up.data, arena_.d_scratch_bf16,
+                  layer.ffn_up.type, layer.ffn_up.data, ffn_input,
                   arena_.d_ffn_gate, arena_.d_ffn_up, batch_size,
                   intermediate_size, hidden_size, arena_.stream);
             }
-            ffn_down_input = arena_.d_ffn_up;
           }
         } else if (fused_dual_swiglu) {
           LaunchBatchedDualQuantGEMMSwiGLUQuantizeQ8_1(
@@ -2274,6 +2362,15 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
           gemm_weight(layer.ffn_up, arena_.d_scratch_bf16, arena_.d_normed,
                       arena_.d_ffn_up, intermediate_size, hidden_size,
                       arena_.d_scratch_q8_act);
+        }
+
+        if (half_prefill) {
+          if (npu_columns != 0 &&
+              !qw_npu_->Finish(half.value_or(0), arena_.d_ffn_up,
+                               static_cast<std::uint32_t>(intermediate_size))) {
+            throw std::runtime_error("the NPU's part of a layer was not read");
+          }
+          ffn_down_input = arena_.d_ffn_up;
         }
 
         // opt-c164-swiglu-quant: when ffn_down reads Q8_0 the only consumer of
@@ -2411,12 +2508,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
 
   if (!compute_logits) {
     kat_prof.Dump(batch_size, start_pos, weights_);  // KAT:
-    return 0;
+    co_return 0;
   }
   kat_prof.Arm();  // KAT:
 
   // 4-5. Output norm and LM head of the final token.
-  LaunchPromptRowHead(batch_size - 1);
+  LaunchPromptRowHead(scratch.decode.hidden.data() +
+                      (batch_size - 1) * hidden_size);
 
   // 6. GPU Argmax. The sampled-token view enters its documented alias epoch
   // only after all SSM layer uses of alpha have completed.
@@ -2431,12 +2529,173 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
   kat_prof.head_ms += kat_prof.Take();             // KAT:
   kat_prof.Dump(batch_size, start_pos, weights_);  // KAT:
 
-  return CheckedSampleToken(next_token_id, config.vocab_size);
+  co_return CheckedSampleToken(next_token_id, config.vocab_size);
+}
+
+std::size_t QwenPromptPairRows(const core::ModelConfig& config, bool with_npu) {
+  return PromptPair(with_npu) != PairOrder::kNone && !config.attention_only &&
+                 !config.lfm2 && !config.flint && !config.inkling2 &&
+                 !config.llama && config.expert_count == 0
+             ? 2 * std::size_t{QwenExecutionPolicy::kPromptBatch}
+             : 0;
+}
+
+std::size_t QwenGpuExecutor::PairedFirstRows(std::size_t rows,
+                                             std::uint32_t start_pos) {
+  if (QwenPromptPairRows(weights_.config, qw_npu_ != nullptr) == 0 ||
+      cpu_prefix_ || !vision_input_.layout().images.empty() ||
+      std::getenv("KAT_PREFILL_PROF") != nullptr) {
+    return 0;
+  }
+  // Two pieces of about the same length: each one works in the time of the
+  // other. The NPU works on whole blocks of 512 rows, so the first piece is a
+  // number of them.
+  constexpr std::size_t kBlock = 512;
+  constexpr std::size_t kShortest = 4 * kBlock;
+  // The pair's buffers hold two ordinary passes, not two of the longer last
+  // one.
+  const std::size_t widest = GetPromptPassRows();
+  if (rows < kShortest) {
+    return 0;
+  }
+  const std::size_t past = rows > widest ? rows - widest : 0;
+  std::size_t first =
+      std::min(widest, std::max(rows / 2 / kBlock * kBlock,
+                                (past + kBlock - 1) / kBlock * kBlock));
+  const std::size_t second = std::min(widest, rows - first);
+  if (!UseQwen27bFp16Prefill(weights_, first) ||
+      !UseQwen27bFp16Prefill(weights_, second)) {
+    return 0;
+  }
+  // The NPU's time goes with whole blocks. When the last piece is more than a
+  // block longer, one block moves over; the padded rows stay the same in sum.
+  // Not when a checkpoint lies in this prompt.
+  if (qw_npu_ && first >= 2 * kBlock && second == rows - first &&
+      second > first + kBlock &&
+      (prompt_checkpoint_position_ <= start_pos ||
+       prompt_checkpoint_position_ - start_pos > rows) &&
+      UseQwen27bFp16Prefill(weights_, first + kBlock) &&
+      UseQwen27bFp16Prefill(weights_, second - kBlock)) {
+    first += kBlock;
+  }
+  // A checkpoint inside a pass needs that pass's own last row, which only the
+  // second half computes.
+  if (prompt_checkpoint_position_ > start_pos &&
+      prompt_checkpoint_position_ < start_pos + first) {
+    return 0;
+  }
+  // Rows a pass saves are read by their place in one pass, which the arena's
+  // rows hold up to the batch. A caller that arms rows over more rows than
+  // one batch would leave the first piece's rows outside them; no caller does
+  // (a saved pass is at most one batch), so refuse the pair for that rare
+  // case instead of a saved state of the wrong rows.
+  if (!prompt_rows_.empty() && rows > arena_.GetMaxBatch()) {
+    return 0;
+  }
+  if (d_pair_rows_[0] != nullptr) {
+    return first;
+  }
+  const std::size_t values = widest * weights_.config.hidden_size;
+  const std::array<std::size_t, 3> bytes = {
+      values * sizeof(float), values * sizeof(__half), values * sizeof(__half)};
+  std::array<std::unique_ptr<void, HipFreeDeleter>, 3> buffers;
+  for (std::size_t i = 0; i < buffers.size(); ++i) {
+    void* p = nullptr;
+    if (hipMalloc(&p, bytes[i]) != hipSuccess) {
+      return 0;
+    }
+    buffers[i].reset(p);
+  }
+  d_pair_rows_ = std::move(buffers);
+  return first;
+}
+
+// Two neighbouring pieces of the prompt, half a layer apart. Every value is the
+// one that two passes in a row compute: the order of the layers inside a piece
+// and of the pieces inside a layer is the same, and what a piece keeps between
+// its mixer and its feed-forward block has a buffer of its own.
+tokenization::TokenId QwenGpuExecutor::ForwardPromptPair(
+    std::span<const tokenization::TokenId> prompt_tokens, std::size_t first,
+    std::uint32_t start_pos, bool compute_logits) {
+  CheckReset();
+  float* const last_hidden = arena_.d_hidden;
+  struct RestoreHidden {
+    ~RestoreHidden() { arena.d_hidden = hidden; }
+    QwenGpuArena& arena;
+    float* hidden;
+  } restore{arena_, last_hidden};
+  // The second half works on the arena's own rows: what follows the prompt
+  // reads its last hidden state there.
+  const auto select = [&](int half) {
+    arena_.d_hidden =
+        half == 0 ? static_cast<float*>(d_pair_rows_[0].get()) : last_hidden;
+  };
+  if (qw_npu_) {
+    qw_npu_->ResetPass();
+  }
+  detail::PromptPass a =
+      QwenPromptPass(prompt_tokens.first(first), start_pos, false, 0);
+  detail::PromptPass b = QwenPromptPass(
+      prompt_tokens.subspan(first),
+      start_pos + static_cast<std::uint32_t>(first), compute_logits, 1);
+  if (PromptPair(qw_npu_ != nullptr) == PairOrder::kInTurn) {
+    select(0);
+    (void)a.Finish();
+  }
+  const tokenization::TokenId token = detail::RunPromptPair(a, b, select);
+  LayPairRows(last_hidden, first, prompt_tokens.size());
+  EndNpuPass(prompt_tokens.size());
+  return token;
+}
+
+void QwenGpuExecutor::LayPairRows(float* rows_in_pass, std::size_t first,
+                                  std::size_t rows) {
+  prompt_pass_first_ = first;
+  prompt_pair_first_ = first;
+  prompt_pass_rows_ = rows;
+  // The readers of a pass's rows read them by their place in one pass, so a
+  // pass whose rows are saved lays both pieces' rows out as one pass would:
+  // the second piece's rows move over the first piece's place, and the first
+  // piece's rows (the pair's own buffer) are copied in front of them. Nobody
+  // asking for a row keeps the split, which PromptPassRowDevice reads (the
+  // drafter takes its rows through the per-piece capture, which both pieces
+  // make in order).
+  if (prompt_rows_.empty() || first == 0) {
+    return;
+  }
+  // PairedFirstRows refuses the pair for this; a reader would find the rows
+  // split.
+  if (rows > arena_.GetMaxBatch()) {
+    throw std::logic_error("a prompt pass with saved rows fits one batch");
+  }
+  const std::size_t hidden_size = weights_.config.hidden_size;
+  const std::size_t row_bytes = hidden_size * sizeof(float);
+  // The second piece's rows move from the last one back, in blocks no longer
+  // than the first piece: a block and its place in the same rows then never
+  // meet, so the move needs no buffer between them.
+  for (std::size_t left = rows - first; left > 0;) {
+    const std::size_t take = std::min(first, left);
+    left -= take;
+    HIP_CHECK(hipMemcpyAsync(rows_in_pass + (first + left) * hidden_size,
+                             rows_in_pass + left * hidden_size,
+                             take * row_bytes, hipMemcpyDeviceToDevice,
+                             arena_.stream));
+  }
+  HIP_CHECK(hipMemcpyAsync(rows_in_pass, d_pair_rows_[0].get(),
+                           first * row_bytes, hipMemcpyDeviceToDevice,
+                           arena_.stream));
+  // The rows lie as one pass leaves them now, so a reader finds them there.
+  prompt_pass_first_ = 0;
+  // The pass's last row is where one pass leaves it now.
+  last_hidden_offset_ = (rows - 1) * hidden_size;
 }
 
 std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardVerificationChunk(
     std::span<const tokenization::TokenId> candidate_tokens,
     std::uint32_t start_pos, bool capture_logits) {
+  std::optional<DirectStep> direct_step;
+  if (!candidate_tokens.empty() && candidate_tokens.size() <= 16)
+    direct_step.emplace(arena_.stream);
   // llama verifies through its own prefill path (adjacent-pair
   // RoPE, fp32 KV); the decode-equivalent stack below is Qwen-shaped.
   if (weights_.config.llama) {

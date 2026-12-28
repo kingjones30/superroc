@@ -236,7 +236,7 @@ std::optional<std::vector<TextRunnerToken>> Raon1TextRunner::RenderAndTokenize(
   // byte-identical serve gate depends on it. The template itself carries no
   // reasoning-effort line (CONTRACT raon1 §6: effort steering is not
   // implemented, so it is not rendered here either).
-  options.enable_thinking = request.reasoning.enabled.value_or(true);
+  options.enable_thinking = !ThinkingTurnedOff(request);
 
   std::string error;
   auto rendered = rchat::RenderChat(messages, tools, options, &error);
@@ -289,7 +289,7 @@ TextGenerationBackend::InitialOutputState Raon1TextRunner::InitialOutputState(
   // The generation prompt opens ` thinking\n` when thinking is on, so the
   // model's first bytes already are reasoning content. When thinking is off
   // the prompt closes the block itself and the reply starts as content.
-  return request.reasoning.enabled.value_or(true)
+  return !ThinkingTurnedOff(request)
              ? TextGenerationBackend::InitialOutputState::kReasoning
              : TextGenerationBackend::InitialOutputState::kContent;
 }

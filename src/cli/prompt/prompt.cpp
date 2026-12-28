@@ -21,6 +21,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/layer_placement.hpp"
 #include "src/core/image.hpp"
+#include "src/core/maker_profile.hpp"
 #include "src/core/model_family.hpp"
 #include "src/core/reasoning_fields.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
@@ -30,6 +31,7 @@
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
+#include "src/models/maker_model.hpp"
 #include "src/models/minicpm5/minicpm5_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/generator.hpp"
@@ -277,6 +279,10 @@ bool IsDeepSeekV4Flash(const core::GgufReader& reader) {
       superroc::core::ModelFamilyId::kDeepSeek4);
 }
 
+const MakerProfile& MakerOf(const core::GgufReader& reader) {
+  return MakerProfileOf(models::IdentifyMakerModel(reader));
+}
+
 ReasoningOptions PromptReasoningOptions(const PromptOptions& options) {
   ReasoningOptions reasoning;
   if (options.reasoning_mode == "on") {
@@ -297,23 +303,10 @@ ReasoningOptions PromptReasoningOptions(const PromptOptions& options) {
 }
 
 void ResolvePromptSampling(const core::GgufReader& reader, PromptOptions* opt) {
-  sampling::TextModelPreset preset = sampling::TextModelPreset::kUnspecified;
-  const auto artifact_architecture =
-      reader.GetMetadataString("general.architecture");
-  if (superroc::core::IsModelFamily(
-          artifact_architecture.value_or(""),
-          superroc::core::ModelFamilyId::kDeepSeek4)) {
-    preset = sampling::TextModelPreset::kDeepSeekV4Flash;
-  } else if (superroc::core::IsModelFamily(
-                 artifact_architecture.value_or(""),
-                 superroc::core::ModelFamilyId::kQwen4Exp)) {
-    preset = sampling::TextModelPreset::kQwen38;
-  } else if (const auto config = reader.ExtractModelConfig()) {
-    preset = sampling::TextPreset(*config);
-  }
   opt->sampling = sampling::ResolveTextSampling(
-      preset, PromptReasoningOptions(*opt).enabled, opt->sampling,
-      opt->sampling_supplied, sampling::ReadFileSampling(reader));
+      models::IdentifyMakerModel(reader), PromptReasoningOptions(*opt).enabled,
+      opt->sampling, opt->sampling_supplied,
+      sampling::ReadFileSampling(reader));
 }
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -661,7 +654,8 @@ std::shared_ptr<models::qwen::vision::Encoder> LoadQwenVision(
 std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
     const PromptOptions& opt, const tokenization::QwenTokenizer& tokenizer,
     std::span<const tokenization::ChatMessage> messages,
-    const std::shared_ptr<models::qwen::vision::Encoder>& encoder) {
+    const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
+    const MakerProfile& maker) {
   if (!encoder)
     throw std::invalid_argument(
         "image input requires a matching --mmproj BF16 sidecar");
@@ -669,11 +663,7 @@ std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
   return std::make_shared<models::qwen::vision::Prompt>(
       models::qwen::vision::Prepare(
           tokenizer, messages, {},
-          tokenization::ResolveQwenChatOptions(
-              reasoning, opt.add_vision_id,
-              tokenizer.UsesQwen4PreTokenizer()
-                  ? tokenization::QwenChatTemplate::Profile::kQwen4
-                  : tokenization::QwenChatTemplate::Profile::kQwen38Reasoning),
+          tokenization::ResolveChatOptions(maker, reasoning, opt.add_vision_id),
           encoder->identity(), kDefaultContext));
 }
 
@@ -1118,8 +1108,12 @@ std::optional<std::string> RenderChatForModel(
     const ReasoningOptions& reasoning, bool add_vision_id,
     std::vector<tokenization::ContentSpan>* content_spans) {
   const auto profile = tokenization::QwenChatTemplate::ProfileFor(reader);
+  // Where the command names no level: the same start level as the server's.
+  ReasoningOptions settled = reasoning;
+  settled.maker = &MakerOf(reader);
+  TakeStartLevel(&settled);
   const auto chat_options =
-      tokenization::ResolveQwenChatOptions(reasoning, add_vision_id, profile);
+      tokenization::ResolveChatOptions(MakerOf(reader), settled, add_vision_id);
   const auto span = std::span<const tokenization::ChatMessage>(messages.data(),
                                                                messages.size());
   std::string chat_error;
@@ -1185,10 +1179,7 @@ std::optional<std::string> RenderChatForModel(
       return rendered;
     }
     case ChatTemplateFamily::kInkling2: {
-      // As serve: the thinking switches map to the template's effort line.
-      auto options = chat_options;
-      tokenization::Inkling2ApplyReasoning(reasoning, &options);
-      auto rendered = tokenization::Inkling2Render(span, {}, options,
+      auto rendered = tokenization::Inkling2Render(span, {}, chat_options,
                                                    &chat_error, content_spans);
       if (!rendered.has_value()) {
         std::cerr << "Error formatting inkling2 chat template: " << chat_error
@@ -1380,7 +1371,7 @@ int RunPrompt(std::span<const char* const> args) {
       if (!opt.image_paths.empty()) {
         AttachImages(opt, messages.back());
         auto vision = PrepareVision(opt, model->tokenizer(), messages,
-                                    model->VisionEncoder());
+                                    model->VisionEncoder(), MakerOf(*reader));
         session->ConfigureVision(vision);
         return GenerateFlashNextResponse(opt, *model, *session, vision->tokens);
       }
@@ -1412,8 +1403,8 @@ int RunPrompt(std::span<const char* const> args) {
         auto encoder = LoadQwenVision(opt, *reader);
         if (!opt.image_paths.empty()) {
           AttachImages(opt, messages.back());
-          auto vision =
-              PrepareVision(opt, gpu_exec->GetTokenizer(), messages, encoder);
+          auto vision = PrepareVision(opt, gpu_exec->GetTokenizer(), messages,
+                                      encoder, MakerOf(*reader));
           prompt_tokens = vision->tokens;
           gpu_exec->ConfigureVision(std::move(vision), std::move(encoder));
         }
@@ -1711,7 +1702,8 @@ int RunChat(std::span<const char* const> args) {
         AttachImages(opt, history.back());
       first_turn = false;
       if (!opt.image_paths.empty()) {
-        auto vision = PrepareVision(opt, *tokenizer, history, vision_encoder);
+        auto vision = PrepareVision(opt, *tokenizer, history, vision_encoder,
+                                    MakerOf(*reader));
         prompt_tokens = vision->tokens;
         if (flash_session)
           flash_session->ConfigureVision(vision);
@@ -1747,8 +1739,7 @@ int RunChat(std::span<const char* const> args) {
 
     std::cout << '\n';
     tokenization::ChatMessage reply{tokenization::ChatRole::kAssistant, ""};
-    if (tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id)
-            .enable_thinking) {
+    if (!ApplyThinking(MakerOf(*reader), reasoning).off) {
       constexpr std::string_view end = "</think>";
       const auto boundary = assistant_reply.find(end);
       reply.thought = assistant_reply.substr(0, boundary);

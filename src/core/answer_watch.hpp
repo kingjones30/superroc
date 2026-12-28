@@ -8,6 +8,8 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/reasoning.hpp"
+
 namespace superroc::sampling {
 
 /// `SUPERROC_REASONING_ANSWER_WATCH=<times>:<gap>`, for example `3:200`: a
@@ -22,6 +24,9 @@ struct ReasoningAnswerRule {
   /// The answers that count. A question with lettered choices is answered by a
   /// letter; in any other thought "so I" or "option B" states nothing.
   std::uint8_t kinds{kBoth};
+  /// On eligible questions the classifier replaces the fixed repeat test.
+  ReasoningDecider decider{ReasoningDecider::kOff};
+  std::uint8_t choices{0};
   [[nodiscard]] bool operator==(const ReasoningAnswerRule&) const = default;
 };
 
@@ -34,6 +39,9 @@ struct ReasoningAnswerRule {
 /// Whether `question` offers lettered choices: a line that begins with "A" and
 /// a mark, as in "A.", "A)", "(A)", "**A:**", and a later one with "B" alike.
 [[nodiscard]] bool OffersLetteredChoices(std::string_view question) noexcept;
+
+/// The classifier's narrower contract. Zero for a free-form answer.
+[[nodiscard]] std::uint8_t DeciderChoices(std::string_view question) noexcept;
 
 /// The text of every token of a vocabulary, in one block.
 class TokenTexts {
@@ -65,8 +73,9 @@ private:
 ///    front of a word in small letters is the article;
 ///  - a whole number of up to six digits behind "answer (is | would be |
 ///    should be | =)" or in "boxed{". Leading zeros do not count.
-/// A statement is known one to four characters behind its end, when what
-/// follows is read. The state is a few words and a short tail: no allocation,
+/// The watch looks ahead one to four characters. After whitespace the opt-in
+/// decider checks a bare "A" for an article and other choices for "is not".
+/// The state is a few words and a short tail: no allocation,
 /// no regular expression, cheap to copy with a sampler.
 class AnswerScanner {
 public:
@@ -89,14 +98,18 @@ private:
     kLetter,
     /// Behind "A" and white space: a word in small letters makes it an article.
     kArticle,
+    /// After a choice, wait for the end of an affirmative clause.
+    kConfirmation,
     kDigits,
     /// Behind digits and a point: another digit makes it a fraction.
     kPoint,
   };
 
+  enum class Example : std::uint8_t { kOutside, kString, kEscape };
+  [[nodiscard]] bool StartsQuotedExample() const noexcept;
   void ReadCharacter(char32_t c) noexcept;
   void Settle(char32_t c) noexcept;
-  void State() noexcept;
+  void State(bool question = false) noexcept;
   void Append(char c) noexcept;
   /// The character `back` places from the end of the tail, 0 where none is.
   [[nodiscard]] char Tail(std::size_t back) const noexcept {
@@ -110,11 +123,14 @@ private:
   void SkipBlank(std::size_t* back) const noexcept;
   /// "answer", or with `number` also "boxed{", and the words that may follow.
   [[nodiscard]] bool AnswerWord(std::size_t back, bool number) const noexcept;
-  [[nodiscard]] bool LetterMayFollow() const noexcept;
+  [[nodiscard]] bool LetterMayFollow() noexcept;
   [[nodiscard]] bool NumberMayFollow() const noexcept;
 
   ReasoningAnswerRule rule_;
   bool met_{false};
+  Example example_{Example::kOutside};
+  std::array<char, sizeof("is the answer") - 1> confirmation_{};
+  std::uint8_t confirmation_size_{0};
   // A character that is not complete yet.
   std::uint8_t missing_{0};
   char32_t partial_{0};
@@ -134,6 +150,12 @@ private:
   std::uint32_t current_{UINT32_MAX};
   std::uint32_t times_{0};
   std::uint64_t counted_at_{0};
+  // Features of the prefix up to the candidate statement.
+  std::uint64_t first_at_{0};
+  bool changed_{false};
+  bool explicit_answer_{false};
+  // Count statements separately from the classifier's historical cue count.
+  std::uint32_t statements_{0};
 };
 
 }  // namespace superroc::sampling

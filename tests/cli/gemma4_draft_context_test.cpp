@@ -287,7 +287,10 @@ void BlockDrafts() {
   Expect(!fixed.shortened && fixed.limit == 7, "seven drafts fit one check");
   const auto longer =
       ChooseGemma4BlockDrafts(DFlashDraftPolicy::kFixed, 15, 16, 16);
-  Expect(longer.shortened && longer.limit == 7, "fifteen drafts become seven");
+  Expect(!longer.shortened && longer.limit == 15, "fifteen drafts fit sixteen");
+  const auto wider =
+      ChooseGemma4BlockDrafts(DFlashDraftPolicy::kFixed, 15, 16, 8);
+  Expect(wider.shortened && wider.limit == 7, "fifteen drafts become seven");
   const auto small =
       ChooseGemma4BlockDrafts(DFlashDraftPolicy::kFixed, 7, 5, 16);
   Expect(small.shortened && small.limit == 4, "a block of five drafts four");

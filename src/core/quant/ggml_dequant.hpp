@@ -210,7 +210,9 @@ inline constexpr std::int8_t kValuesMxfp4[16] = {
     case core::GgmlType::kQ4_0_ROCMFP4_STEPS2:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS2:
     case core::GgmlType::kQ4_0_ROCMFP4_STEPS3:
+    case core::GgmlType::kQ4_0_ROCMFP4_STEPS4:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3:
+    case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS4:
     case core::GgmlType::kMXFP4:
     case core::GgmlType::kQ8_0_ROCMFPX:
       return 32;

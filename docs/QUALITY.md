@@ -3,6 +3,12 @@
 Three commands measure what quantization costs and spend extra bytes where
 they buy the most. All runs are CPU only.
 
+To compare two `superroc logits` folders, read matching `window-<w>.bin`
+files as rows of little-endian float32 whose width is the vocabulary in
+`manifest.json`, turn each row into a probability distribution, and take
+KL(reference || candidate) on every row. The mean of those values is the
+divergence between the two runs.
+
 ## Commands
 
 `qlab_cpu tape MODEL.gguf LIST.txt OUT.tape [--window 256] [--score-from 64] [--topk 256]`

@@ -1,0 +1,1 @@
+BOOT_IMAGE=/vmlinuz-7.0.0-34-generic root=/dev/mapper/ubuntu--vg-ubuntu--lv ro amd_iommu=off amdgpu.sg_display=0 amdgpu.cwsr_enable=0 pcie_aspm=off amdgpu.gttsize=131072 ttm.pages_limit=33554432 nvme_core.default_ps_max_latency_us=0

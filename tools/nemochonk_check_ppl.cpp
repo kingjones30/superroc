@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
   }
   tokenization::NemoChonkChatOptions chat;
   chat.chat.add_generation_prompt = true;
-  chat.chat.reasoning_effort = tokenization::QwenReasoningEffort::kLow;
+  chat.chat.reasoning_strength = "low";
   const std::vector<tokenization::ChatMessage> ask{
       {tokenization::ChatRole::kUser, "Write a long, detailed text."}};
   auto frame = tokenization::NemoChonkRenderAndTokenize(*tokenizer, ask, {},

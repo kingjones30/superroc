@@ -197,7 +197,8 @@ public:
   /// Bind + listen. Returns false and sets *error on failure.
   bool start(std::string* error);
 
-  /// Blocking accept loop. The CLI handles SIGINT/SIGTERM; embedded callers
+  /// Blocking accept loop. With `handle_signals` it ends on a signal that a
+  /// ShutdownSignals of the caller takes, as the CLI does; embedded callers
   /// retain their own process signal handlers and call stop() explicitly.
   void run(bool handle_signals = false);
 
@@ -211,6 +212,7 @@ private:
   HttpResponse handle_request(const HttpRequest& req);
   bool device_lost();
   void handle_connection(int client_fd);
+  void refuse_connection(int client_fd);
   void reap_workers();
   void register_routes();
 

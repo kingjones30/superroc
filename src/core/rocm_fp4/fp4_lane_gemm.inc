@@ -1,9 +1,10 @@
 // Included once by fp4_f16_prefill.hip, inside its anonymous namespace.
 
-/// Where a finished tile goes: one [batch][m] matrix, the q|gate pair of the
-/// 512-row interleave, raw rows plus the fused convolution, or one [batch][m]
-/// matrix of halves (y points to halves then).
-enum class LaneGemmOut { kDense, kSplit, kConv, kHalf };
+/// Where a finished tile goes: one [batch][m] matrix, the q|gate pair of
+/// the 512-row interleave, raw rows plus the fused convolution, one
+/// [batch][m] matrix of halves (y points to halves then), or the
+/// residual add (y points to floats, y += value).
+enum class LaneGemmOut { kDense, kSplit, kConv, kHalf, kResidual };
 
 /// Wide FP4 prompt GEMM with the weights held in registers: one 256-row by
 /// 128-token tile per group, eight waves of 32 rows, two K blocks per stage.
@@ -25,7 +26,10 @@ enum class LaneGemmOut { kDense, kSplit, kConv, kHalf };
 /// every output bit is equal. Needs m % 32 == 0 and K % 64 == 0.
 /// Rows [0, split) come from w0 (type 101 when kFast0), the rest from w1.
 /// kPartial leaves out the columns of 16 tokens behind the last one.
-template<LaneGemmOut kOut, bool kFast0, bool kFast1, bool kPartial = false>
+/// kOwnStart replays the large tile's K order (its first 256-column
+/// block is the row group's own, wrapping around). Needs k % 256 == 0.
+template<LaneGemmOut kOut, bool kFast0, bool kFast1, bool kPartial = false,
+         bool kOwnStart = false>
 __launch_bounds__(256) __global__ void Fp4LaneGemmKernel(
     const void* __restrict__ w0, const void* __restrict__ w1,
     const __half* __restrict__ x, float* __restrict__ y,
@@ -60,6 +64,21 @@ __launch_bounds__(256) __global__ void Fp4LaneGemmKernel(
   const std::uint32_t r_block = row_tile * kRows;
   const std::uint32_t t_block = tok_tile * kToks;
   const int num_kb = static_cast<int>(k / 32);
+  // K stages of 64 columns run in the large tile's order when kOwnStart
+  // holds: the first 256-column block is the row group's own, wrapping
+  // around, so the sums match it bit for bit. Needs k % 256 == 0.
+  const int num_stages = num_kb / 2;
+  const int num_blocks =
+      (kOwnStart && k % 256 == 0) ? static_cast<int>(k / 256) : 0;
+  const int first_block =
+      num_blocks > 0 ? static_cast<int>(row_tile % (unsigned)num_blocks)
+                     : 0;
+  const auto stage_kb0 = [&](int s) {
+    if (num_blocks == 0) return s * 2;
+    const int at = (s >> 2) + first_block;
+    return (((at >= num_blocks ? at - num_blocks : at) << 2) | (s & 3))
+           << 1;
+  };
 
   v8f acc[kRowTiles][kTokTiles];
 #pragma unroll
@@ -118,8 +137,8 @@ __launch_bounds__(256) __global__ void Fp4LaneGemmKernel(
       }
     };
 
-    fetch(0);
-    for (int kb0 = 0; kb0 < num_kb; kb0 += 2) {
+    fetch(stage_kb0(0));
+    for (int s = 0; s < num_stages; ++s) {
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
         s_lds[((tid & 1) * kToks + stage_tok) * 4 + (c ^ stage_swizzle)] =
@@ -133,8 +152,8 @@ __launch_bounds__(256) __global__ void Fp4LaneGemmKernel(
       std::uint32_t now_tail[kRowTiles];
       __builtin_memcpy(now4, code4, sizeof(now4));
       __builtin_memcpy(now_tail, tail, sizeof(now_tail));
-      if (kb0 + 2 < num_kb) {
-        fetch(kb0 + 2);
+      if (s + 1 < num_stages) {
+        fetch(stage_kb0(s + 1));
       }
       __builtin_amdgcn_sched_barrier(0);
       std::uint32_t lo[kRowTiles][8];
@@ -277,6 +296,19 @@ __launch_bounds__(256) __global__ void Fp4LaneGemmKernel(
           dst[2 * v] = __floats2half2_rn(value.x, value.y);
           dst[2 * v + 1] = __floats2half2_rn(value.z, value.w);
         }
+      } else if constexpr (kOut == LaneGemmOut::kResidual) {
+        // Adds after the dot product, like the residual epilogue.
+        const std::size_t row = r0 + row_l;
+        auto* dst = reinterpret_cast<float4*>(y + tok * m + row);
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+          const float4 add = at(tok_l, v);
+          const float4 cur = dst[v];
+          dst[v] = float4{__fadd_rn(cur.x, add.x),
+                          __fadd_rn(cur.y, add.y),
+                          __fadd_rn(cur.z, add.z),
+                          __fadd_rn(cur.w, add.w)};
+        }
       } else {
         const std::size_t row = r0 + row_l;
         auto* dst = reinterpret_cast<float4*>(
@@ -286,6 +318,279 @@ __launch_bounds__(256) __global__ void Fp4LaneGemmKernel(
         for (int v = 0; v < 4; ++v) {
           dst[v] = at(tok_l, v);
         }
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+  }
+}
+
+/// The rounding guard of the Qwen prefill epilogue: the barrier keeps
+/// the producer from fusing with the conversion, so halfway values
+/// round like the standalone float producer.
+__device__ __forceinline__ __half LaneRoundHalf(float value) {
+  __asm__ volatile("" : "+v"(value));
+  return __float2half_rn(value);
+}
+
+__device__ __forceinline__ float LanePinned(float value) {
+  __asm__ volatile("" : "+v"(value));
+  return value;
+}
+
+/// 1 / (1 + exp(-g)) with the bits of the plain expression in a file that is
+/// compiled for exact division. This file's options turn that expression into
+/// the short exponential and a bare reciprocal, one unit apart now and then:
+/// enough for other words in one reply of seven. Here the steps are written
+/// out: exp as the compiler expands it, then the full division.
+__device__ __forceinline__ float LaneSigmoidExact(float g) {
+  constexpr float kHi = 0x1.715476p+0F;
+  constexpr float kLo = 0x1.4ae0bep-26F;
+  const float x = -g;
+  const float t = LanePinned(__fmul_rn(x, kHi));
+  const float low = __fmaf_rn(x, kLo, __fmaf_rn(x, kHi, -t));
+  const float whole = __builtin_rintf(t);
+  const float part = LanePinned(LanePinned(t - whole) + low);
+  float e = __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f(part),
+                                    static_cast<int>(whole));
+  e = x < -0x1.9d1da0p+6F ? 0.0F : e;
+  e = x > 0x1.62e430p+6F ? __builtin_inff() : e;
+  const float den = LanePinned(1.0F + e);
+  bool unused = false;
+  bool scaled = false;
+  const float d = __builtin_amdgcn_div_scalef(1.0F, den, false, &unused);
+  const float n = __builtin_amdgcn_div_scalef(1.0F, den, true, &scaled);
+  float r = __builtin_amdgcn_rcpf(d);
+  r = __fmaf_rn(__fmaf_rn(-d, r, 1.0F), r, r);
+  float q = LanePinned(__fmul_rn(n, r));
+  q = __fmaf_rn(__fmaf_rn(-d, q, n), r, q);
+  const float rest = __fmaf_rn(-d, q, n);
+  return __builtin_amdgcn_div_fixupf(
+      __builtin_amdgcn_div_fmasf(rest, r, q, scaled), den, 1.0F);
+}
+
+/// Gate/up pair form of the lane tile: one 128-channel by 128-token
+/// group, eight waves of 16 channels; row tile 0 of a wave is the 16
+/// gate rows, row tile 1 the 16 up rows of the same channels (two
+/// weight tensors, one type). K stages run in the large tile's
+/// kOwnStart order keyed to the row group's number, so every output
+/// bit equals today's pair kernel. The gate and up sums of a channel
+/// share a lane, so the fused epilogue (sigmoid of the gate,
+/// RoundActivation, half store) needs no exchange between lanes; it
+/// still goes through the lane transpose, whose 16 contiguous halves
+/// per lane beat scattered half stores across the token stride.
+template<bool kFast, bool kOwnStart = false>
+__launch_bounds__(256) __global__ void Fp4LanePairGemmKernel(
+    const void* __restrict__ w_gate, const void* __restrict__ w_up,
+    const __half* __restrict__ x, __half* __restrict__ y,
+    std::uint32_t batch, std::uint32_t m, std::uint32_t k,
+    std::uint32_t order, std::uint32_t x_stride) {
+  using Word4 = __attribute__((__ext_vector_type__(4))) std::uint32_t;
+  using Word8 = __attribute__((__ext_vector_type__(8))) std::uint32_t;
+  constexpr int kChan = 128;
+  constexpr int kToks = 128;
+  constexpr int kRowTiles = 2;  // 0 = gate, 1 = up
+  constexpr int kTokTiles = 8;
+  constexpr int kOutToks = 16;
+  constexpr int kStride = 36;
+  constexpr int kStageChunks = 2 * kToks * 4;
+  constexpr int kOutChunks = 8 * kOutToks * kStride / 4;
+  __shared__ __attribute__((aligned(16)))
+  Word4 s_lds[kOutChunks < kStageChunks ? kStageChunks : kOutChunks];
+
+  const int tid = static_cast<int>(threadIdx.x) & 255;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int sub = lane & 15;
+  const int half = lane >> 4;
+  unsigned row_tile = 0;
+  unsigned tok_tile = 0;
+  GridTile(order, &row_tile, &tok_tile);
+  const std::uint32_t r_block = row_tile * kChan;
+  const std::uint32_t t_block = tok_tile * kToks;
+  const int num_kb = static_cast<int>(k / 32);
+  const int num_stages = num_kb / 2;
+  const int num_blocks =
+      (kOwnStart && k % 256 == 0) ? static_cast<int>(k / 256) : 0;
+  const int first_block =
+      num_blocks > 0 ? static_cast<int>(row_tile % (unsigned)num_blocks)
+                     : 0;
+  const auto stage_kb0 = [&](int s) {
+    if (num_blocks == 0) return s * 2;
+    const int at = (s >> 2) + first_block;
+    return (((at >= num_blocks ? at - num_blocks : at) << 2) | (s & 3))
+           << 1;
+  };
+
+  v8f acc[kRowTiles][kTokTiles];
+#pragma unroll
+  for (int i = 0; i < kRowTiles; ++i) {
+#pragma unroll
+    for (int j = 0; j < kTokTiles; ++j) {
+      acc[i][j] = v8f{};
+    }
+  }
+
+  // Two lanes stage one token's 64 elements, half each. The four
+  // 16-byte chunks of a token's K block are permuted by token so that
+  // a fragment read (16 tokens at once) covers all bank groups.
+  const int stage_tok = tid >> 1;
+  const std::uint32_t x_off =
+      min(t_block + static_cast<std::uint32_t>(stage_tok), batch - 1) *
+          x_stride * 2 +
+      (tid & 1) * 64;
+  const int stage_swizzle = (stage_tok >> 1) & 3;
+  const int read_swizzle = (sub >> 1) & 3;
+
+  // One channel set for both tensors: the gate and up rows of the
+  // wave's 16 channels share the K ownership of the single tile.
+  constexpr std::uint32_t kBlockBytes = kFast ? 17 : 18;
+  const std::uint32_t owned_k = (sub & 1) ^ half;
+  const std::uint32_t w_row =
+      min(r_block + static_cast<std::uint32_t>(wave * 16 + sub), m - 1);
+  const std::uint32_t w_off =
+      (w_row * static_cast<std::uint32_t>(num_kb) + owned_k) *
+      kBlockBytes;
+  const auto* g_base = static_cast<const std::uint8_t*>(w_gate);
+  const auto* u_base = static_cast<const std::uint8_t*>(w_up);
+  std::uint32_t code4_g[4], code4_u[4];
+  std::uint32_t tail_g, tail_u;
+  Word4 act[4];
+  const auto fetch = [&](int kb0) {
+    const std::uint8_t* g_stage =
+        g_base + static_cast<std::size_t>(kb0) * kBlockBytes;
+    const std::uint8_t* u_stage =
+        u_base + static_cast<std::size_t>(kb0) * kBlockBytes;
+    const std::uint8_t* x_stage = reinterpret_cast<const std::uint8_t*>(x) +
+                                  static_cast<std::size_t>(kb0) * 64;
+    // Opaque scalars: the stage step stays out of the vector registers.
+    __asm__("" : "+s"(g_stage));
+    __asm__("" : "+s"(u_stage));
+    __asm__("" : "+s"(x_stage));
+    const std::uint8_t* gb = g_stage + static_cast<std::size_t>(w_off);
+    __builtin_memcpy(code4_g, gb, 16);
+    __builtin_memcpy(&tail_g, gb + kBlockBytes - 4, 4);
+    const std::uint8_t* ub = u_stage + static_cast<std::size_t>(w_off);
+    __builtin_memcpy(code4_u, ub, 16);
+    __builtin_memcpy(&tail_u, ub + kBlockBytes - 4, 4);
+    const auto* src = reinterpret_cast<const Word4*>(
+        x_stage + static_cast<std::size_t>(x_off));
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      act[c] = src[c];
+    }
+  };
+
+  fetch(stage_kb0(0));
+  for (int s = 0; s < num_stages; ++s) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      s_lds[((tid & 1) * kToks + stage_tok) * 4 + (c ^ stage_swizzle)] =
+          act[c];
+    }
+    __syncthreads();
+    // The stage stores waited for every load, so this stage's weights
+    // have arrived too. The next loads go out first and the decode runs
+    // in their shadow.
+    std::uint32_t now4_g[4], now4_u[4];
+    std::uint32_t now_tail_g, now_tail_u;
+    __builtin_memcpy(now4_g, code4_g, sizeof(now4_g));
+    __builtin_memcpy(now4_u, code4_u, sizeof(now4_u));
+    __builtin_memcpy(&now_tail_g, &tail_g, sizeof(now_tail_g));
+    __builtin_memcpy(&now_tail_u, &tail_u, sizeof(now_tail_u));
+    if (s + 1 < num_stages) {
+      fetch(stage_kb0(s + 1));
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    std::uint32_t lo_g[8], hi_g[8], lo_u[8], hi_u[8];
+    fp4_f16::Fp4DecodeBlockTail<kFast>(now4_g, now_tail_g, lo_g, hi_g);
+    fp4_f16::Fp4DecodeBlockTail<kFast>(now4_u, now_tail_u, lo_u, hi_u);
+    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+    for (int kb = 0; kb < 2; ++kb) {
+      const auto side = [&](const std::uint32_t own[8]) {
+        std::uint32_t v[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+          v[q] = kb == 0 ? own[q]
+                         : __builtin_amdgcn_permlanex16(
+                               own[q], own[q], 0x76543210U, 0xFEDCBA98U,
+                               false, false);
+        }
+        v16h out;
+        __builtin_memcpy(&out, v, 32);
+        return out;
+      };
+      const v16h ga_lo = side(lo_g);
+      const v16h ga_hi = side(hi_g);
+      const v16h ua_lo = side(lo_u);
+      const v16h ua_hi = side(hi_u);
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int j = 0; j < kTokTiles; ++j) {
+        const Word4* tok = s_lds + (kb * kToks + j * 16 + sub) * 4;
+        const auto fragment = [&](int h) {
+          const Word4 c0 = tok[(2 * h) ^ read_swizzle];
+          const Word4 c1 = tok[(2 * h + 1) ^ read_swizzle];
+          return __builtin_bit_cast(
+              v16h, Word8{c0[0], c0[1], c0[2], c0[3], c1[0], c1[1], c1[2],
+                          c1[3]});
+        };
+        const v16h b_lo = fragment(0);
+        const v16h b_hi = fragment(1);
+        __builtin_amdgcn_sched_barrier(0);
+        acc[0][j] = Wmma(ga_lo, b_lo, acc[0][j]);
+        acc[0][j] = Wmma(ga_hi, b_hi, acc[0][j]);
+        acc[1][j] = Wmma(ua_lo, b_lo, acc[1][j]);
+        acc[1][j] = Wmma(ua_hi, b_hi, acc[1][j]);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+    __syncthreads();
+  }
+
+  // Transpose through group memory so that one token's 16 gate and 16
+  // up rows sit side by side; the even lane of a pair then fuses both
+  // halves for its 16 channels into 16 contiguous halves.
+  float* scratch = reinterpret_cast<float*>(s_lds) + wave * 16 * kStride;
+  const std::uint32_t r0 = r_block + wave * 16;
+  const auto fuse = [&](float g, float u) {
+    return LaneRoundHalf(
+        __fmul_rn(LanePinned(__fmul_rn(g, LaneSigmoidExact(g))), u));
+  };
+#pragma unroll
+  for (int j = 0; j < kTokTiles; ++j) {
+#pragma unroll
+    for (int i = 0; i < kRowTiles; ++i) {
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        scratch[sub * kStride + 16 * i + 2 * l + half] = acc[i][j][l];
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+    // A lane pair stores one token's 32 rows as gate and up halves.
+    const int tok_l = lane >> 1;
+    const std::size_t tok = t_block + j * 16 + tok_l;
+    // All sixteen results first, then the stores: 6 % less time than a store
+    // after every result.
+    __half held[16];
+    if ((lane & 1) == 0) {
+#pragma unroll
+      for (int v = 0; v < 4; ++v) {
+        const float4 g4 = *reinterpret_cast<const float4*>(
+            scratch + tok_l * kStride + v * 4);
+        const float4 u4 = *reinterpret_cast<const float4*>(
+            scratch + tok_l * kStride + 16 + v * 4);
+        held[4 * v] = fuse(g4.x, u4.x);
+        held[4 * v + 1] = fuse(g4.y, u4.y);
+        held[4 * v + 2] = fuse(g4.z, u4.z);
+        held[4 * v + 3] = fuse(g4.w, u4.w);
+      }
+    }
+    if ((lane & 1) == 0 && tok < batch && r0 < m) {
+      auto* dst = reinterpret_cast<__half*>(y) + tok * m + r0;
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        dst[c] = held[c];
       }
     }
     __builtin_amdgcn_wave_barrier();

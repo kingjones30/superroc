@@ -168,8 +168,8 @@ struct Grow {
   }
   void* Ensure(std::size_t bytes) {
     if (bytes > cap) {
-      if (p != nullptr)
-        (void)hipFree(p);
+      cap = 0;
+      (void)hipFree(std::exchange(p, nullptr));
       Check(hipMalloc(&p, bytes));
       cap = bytes;
     }
@@ -1255,12 +1255,13 @@ struct LtF16 {
   }
 
   void Ensure() {
-    if (handle != nullptr)
-      return;
-    if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS)
+    if (handle == nullptr && hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS)
       throw std::runtime_error("vision hipblasLt create failed");
-    workspace_capacity = 128ULL * 1024ULL * 1024ULL;
-    Check(hipMalloc(&workspace, workspace_capacity));
+    if (workspace != nullptr)
+      return;
+    constexpr std::size_t kWorkspaceBytes = 128ULL * 1024ULL * 1024ULL;
+    Check(hipMalloc(&workspace, kWorkspaceBytes));
+    workspace_capacity = kWorkspaceBytes;
   }
 
   LtPlan* Plan(int n_out, int n_tok, int n_in) {

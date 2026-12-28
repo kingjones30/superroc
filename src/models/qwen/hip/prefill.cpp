@@ -47,6 +47,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptBatch(
   }
   if (compute_logits)
     last_kept_.Clear();
+  // A row of an earlier pass is gone: asking for one now must throw.
+  prompt_pass_rows_ = 0;
+  prompt_pass_first_ = 0;
   replaying_ssm_state_ = false;
   arena_.DisableSsmReplayCapture();
   if (capture_prompt_hidden_) {
@@ -78,20 +81,29 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptBatch(
   }
 
   // KAT: chunk limit is the arena batch. A one-token probe was not the fix.
-  const std::size_t chunk_limit = arena_.GetMaxBatch();
+  const std::size_t chunk_limit = GetPromptPassRows();
 
   tokenization::TokenId next_token = 0;
   try {
-    for (std::size_t offset = 0; offset < prompt_tokens.size();
-         offset += chunk_limit) {
+    std::size_t offset = 0;
+    while (offset < prompt_tokens.size()) {
       CheckPrefillCancellation();
-      const std::size_t chunk_size =
-          std::min<std::size_t>(chunk_limit, prompt_tokens.size() - offset);
-      const bool is_last = offset + chunk_size == prompt_tokens.size();
+      const auto rest = prompt_tokens.subspan(offset);
+      const std::uint32_t position =
+          start_pos + static_cast<std::uint32_t>(offset);
+      const std::size_t first = PairedFirstRows(rest.size(), position);
+      std::size_t rows = std::min(first + chunk_limit, rest.size());
+      if (first == 0) {
+        // The pass that ends the prompt takes up to what the arena holds.
+        rows = rest.size() <= arena_.GetMaxBatch() ? rest.size() : chunk_limit;
+        rows = GlimmerPairableRows(rows, position);
+      }
+      const bool logits = compute_logits && rows == rest.size();
       next_token =
-          ForwardPromptChunk(prompt_tokens.subspan(offset, chunk_size),
-                             start_pos + static_cast<std::uint32_t>(offset),
-                             compute_logits && is_last);
+          first != 0
+              ? ForwardPromptPair(rest.first(rows), first, position, logits)
+              : ForwardPromptChunk(rest.first(rows), position, logits);
+      offset += rows;
     }
   } catch (...) {
     (void)hipStreamSynchronize(arena_.stream);

@@ -17,7 +17,7 @@ constexpr std::string_view kToolsHeader =
     "\n"
     "You are provided with function signatures within <tools></tools> XML "
     "tags:\n"
-    "<tools>\n";
+    "<tools>";
 
 constexpr std::string_view kToolsFooter =
     "</tools>\n"
@@ -107,7 +107,6 @@ void AppendToolPreamble(std::string& out, std::span<const ChatTool> tools) {
   out.append(kToolsHeader);
   for (const ChatTool& tool : tools) {
     AppendToolFnJson(out, tool);
-    out.push_back('\n');
   }
   out.append(kToolsFooter);
 }

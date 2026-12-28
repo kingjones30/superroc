@@ -1439,6 +1439,8 @@ bool ComponentTextCache::Lease::TryReserveGridSnapshot(
        (!impl_->cache->queue || purpose == SnapshotPurpose::kHistory)))
     return false;
   plan.boundary = boundary;
+  if (tokens.empty())
+    tokens = std::span<const cache::Token>(impl_->prompt).first(boundary);
   plan.tokens.assign(tokens.begin(), tokens.end());
   // As for a pass ending here: the copy never displaces the frontier this
   // request branched from.

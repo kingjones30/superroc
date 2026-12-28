@@ -321,7 +321,8 @@ int LaunchQwenMoeRoute(const float* x, const float* gate, int k, int n_expert,
 int LaunchQwenMoeRouteBatch(const float* x, const float* gate, int k,
                             int n_expert, int n_tokens, int n_used,
                             float* logits, int* ids, float* weights,
-                            hipStream_t stream, int n_select) {
+                            hipStream_t stream, int n_select,
+                            long long position) {
   const int bad =
       ValidateRouteArgs(x, gate, k, n_expert, n_used, logits, ids, weights);
   if (bad != 0) {
@@ -347,7 +348,8 @@ int LaunchQwenMoeRouteBatch(const float* x, const float* gate, int k,
   // synchronisations it needed on the null stream (80 per 40-layer prefill
   // chunk). Same kernel, same arithmetic.
   if (superroc_fp4_route_logits_gemm_launch(x, gate, k, n_expert, n_tokens,
-                                        logits, stream) != SUPERROC_FP4_OK) {
+                                        logits, stream, position) !=
+      SUPERROC_FP4_OK) {
     return 2;
   }
   const int head_blocks =

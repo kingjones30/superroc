@@ -34,7 +34,6 @@
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/tokenizer.hpp"
-#include "tests/models/effort_levels_check.hpp"
 
 namespace {
 
@@ -181,7 +180,7 @@ void CheckGlimmer15Render(const tok::QwenTokenizer& tokenizer) {
 
   tok::ChatTemplateOptions on;
   on.current_date = "2026-12-19";
-  on.reasoning_effort = tok::QwenReasoningEffort::kXHigh;
+  on.reasoning_strength = "xhigh";
   std::string error;
   const auto on_rendered =
       tok::Glimmer15Render(tokenizer, msgs, no_tools, on, &error);
@@ -232,31 +231,12 @@ void CheckGlimmer15Render(const tok::QwenTokenizer& tokenizer) {
   }
 }
 
-// The levels listed for clients are the prompts a request can get. The 1.0
-// render reads nothing from the tokenizer but the opening token, so both
-// templates are checked with either file.
-void CheckEffortLevels(const tok::QwenTokenizer& tokenizer) {
-  const std::vector<tok::ChatMessage> messages{
-      tok::ChatMessage(tok::ChatRole::kUser, "Hello")};
-  for (const bool template_15 : {false, true}) {
-    const std::string wrong = superroc::testing::CheckEffortLevels(
-        tok::GlimmerReasoningEffortLevels(template_15),
-        [&](superroc::ReasoningEffort effort) {
-          auto options = tok::ResolveQwenChatOptions({.effort = effort});
-          options.current_date = "2026-12-19";
-          return template_15
-                     ? tok::Glimmer15Render(tokenizer, messages, {}, options)
-                     : tok::GlimmerRender(tokenizer, messages, {}, options);
-        });
-    Expect(wrong.empty(), std::string(template_15 ? "1.5" : "1.0") +
-                              " effort levels " + wrong);
-  }
-}
-
-// Thinking off has one prompt, whatever level the request or the server names:
-// that of a chat without a wish, but for its end. So a chat that names no level
-// finds its stored conversation when it turns thinking off.
+// SUPERROC_FORCE_THINK_OFF=1: thinking off has one prompt, whatever level the
+// request or the server names: that of a chat without a wish, but for its end.
+// So a chat that names no level finds its stored conversation when it turns
+// thinking off.
 void CheckOffPrompt(const tok::QwenTokenizer& tokenizer) {
+  setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
   const std::vector<tok::ChatMessage> messages{
       tok::ChatMessage(tok::ChatRole::kSystem, "Be brief."),
       tok::ChatMessage(tok::ChatRole::kUser, "Hello")};
@@ -273,8 +253,13 @@ void CheckOffPrompt(const tok::QwenTokenizer& tokenizer) {
   for (const bool template_15 : {false, true}) {
     const auto prompt = [&](superroc::ReasoningOptions request,
                             const superroc::ReasoningOptions& server) {
-      superroc::ApplyReasoningDefaults(server, &request);
-      auto options = tok::ResolveQwenChatOptions(request);
+      const auto& maker = superroc::MakerProfileOf(
+          template_15 ? superroc::MakerModel::kGlimmer15
+                      : superroc::MakerModel::kGlimmer1);
+      auto defaults = server;
+      defaults.maker = &maker;
+      superroc::ApplyReasoningDefaults(defaults, &request);
+      auto options = tok::ResolveChatOptions(maker, request);
       options.current_date = "2026-12-19";
       return (template_15
                   ? tok::Glimmer15Render(tokenizer, messages, {}, options)
@@ -773,7 +758,6 @@ int main() {
   }
 
   CheckGlimmer15Render(*tokenizer);
-  CheckEffortLevels(*tokenizer);
   CheckOffPrompt(*tokenizer);
   CheckGlimmer15OffTools(*tokenizer);
   CheckResultWithoutCall(*tokenizer);

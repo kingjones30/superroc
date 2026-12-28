@@ -38,7 +38,9 @@ enum {
   // No free slot set for an unseen stream. Reported as
   // -SUPERROC_FP4_ERR_BUSY (negative, never a valid set index) by the resolver,
   // attach() and every entry that resolves a set.
-  SUPERROC_FP4_ERR_BUSY = 4
+  SUPERROC_FP4_ERR_BUSY = 4,
+  /* The scratch of the call did not fit into the memory that is free. */
+  SUPERROC_FP4_ERR_MEMORY = 5
 };
 
 // The id of an expert slot that stays empty: its weight is zero and the grouped

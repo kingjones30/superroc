@@ -65,10 +65,13 @@ bool TryLaunchShortRowsPair(core::GgmlType gate_type, core::GgmlType up_type,
                             const void* w, const void* up, const void* x,
                             void* y, float* scratch, std::size_t batch,
                             std::size_t m, std::size_t k, hipStream_t stream);
+// Optional: computes only output columns [0, cols_limit) (a multiple of 128,
+// at most m); the rest of y is not written. 0 = all columns.
 bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
     core::GgmlType gate_type, core::GgmlType up_type, const void* gate_weights,
     const void* up_weights, const void* input, void* output, std::size_t batch,
-    std::size_t m, std::size_t k, hipStream_t stream);
+    std::size_t m, std::size_t k, hipStream_t stream,
+    std::size_t cols_limit = 0);
 // NemoChonk's dense 4-bit projections as unpacked FP16 panels (two bytes per
 // weight, 256-row packs). PackDensePanel needs rows % 256 == 0 and
 // cols % 64 == 0. DensePanelGemm multiplies any number of prompt rows and gives
@@ -79,18 +82,22 @@ bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
 // c * c, c = max(0, relu_limit * tanh(v / relu_limit)): the feed-forward
 // activation in the store step, same bits as a pass of its own over the floats.
 // PackHalfPanel makes the same panel from rows of halves.
+// With `first_rows` > 0 (a multiple of 256, panels only) only the first that
+// many of the `rows` outputs of each input row are computed and written, at the
+// places the whole product gives them.
 bool PackDensePanel(const void* weights, void* panel, unsigned rows,
                     unsigned cols);
 bool PackHalfPanel(const void* weights, void* panel, unsigned rows,
                    unsigned cols);
 bool DensePanelGemm(const void* weights, const void* input, float* output,
                     unsigned batch, unsigned rows, unsigned cols, void* padded,
-                    bool panel, float relu_limit = 0.0F);
+                    bool panel, float relu_limit = 0.0F,
+                    unsigned first_rows = 0);
 // Same panel products, stored as halves (FP32 accumulation, final store
 // rounds to FP16). No activation limit: the plain store only.
 bool DensePanelGemmHalf(const void* weights, const void* input, __half* output,
                         unsigned batch, unsigned rows, unsigned cols,
-                        void* padded, bool panel);
+                        void* padded, bool panel, unsigned first_rows = 0);
 }  // namespace superroc::hip
 #endif
 #endif

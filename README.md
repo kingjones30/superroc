@@ -31,20 +31,22 @@ Super Roc is its own engine project. Issues, pull requests and forks are welcome
 
 ## Newest models
 
-Our premier and newest models, and our largest frontier model, on one Ryzen AI Max+ 395 (128 GB). Click a card for the model's Hugging Face page: the speed video,
-the files, the recipe, and the setup behind every number (release, prompt length, ROCm build, drafter). *Lead* compares
-with the fastest numbers other engines posted for the same model on this chip, read on 2026-12-26; it lists only the
-categories Super Roc leads.
+Our premier and newest models, and our largest frontier model, on one Ryzen AI Max+ 395 (128 GB). Click a card for the
+model's Hugging Face page: the speed video, the files, the recipe, and the setup behind every number (release, prompt
+length, ROCm build, drafter). The 0.27.1 rows are the means of the four texts of note ¹² below. *Lead* compares the means
+over all four with the fastest numbers other engines posted for the same model on this chip, read on 2026-12-27; it lists
+only the categories Super Roc leads. For Qwen4, Muse Glimmer 1.5 and NemoChonk the other numbers were made on the same
+texts, for the rest on texts of their own.
 
-| | Model | Prompt tok/s | Generation tok/s | Lead over the best other number |
+| | Model | Prompt tok/s | Generation tok/s, prose / code | Lead over the best other number |
 |---|---|---:|---:|---|
-| [<img src="docs/media/newest/nemochonk-nano-95b-a7b.png" width="300" alt="">](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF) | **[NemoChonk Nano 95B-A7B](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF)**<br>95B-A7B MoE · release 0.27.0<br>[Uncensored](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Uncensored-ROCmFP4-GGUF): 2,614 / 79.0 | 2,901 | 95.1 | **1.07×** generation |
-| [<img src="docs/media/newest/muse-glimmer-1.5-30b.png" width="300" alt="">](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF) | **[Muse Glimmer 1.5 30B](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF)**<br>30B dense, vision · release 0.26.5<br>[Uncensored](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-Uncensored-ROCmFP4-GGUF): 706 / 43.2 | 719 | 42.9 | **1.4×** generation |
-| [<img src="docs/media/newest/qwen3.8-27b.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF) | **[Qwen3.8 27B](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF)**<br>27B dense · release 0.27.0<br>[Uncensored](https://huggingface.co/kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF): 720 / 44.4 | 690 | 68.1 | — |
-| [<img src="docs/media/newest/muse-glimmer-30b.png" width="300" alt="">](https://huggingface.co/kingjones777/Muse-Glimmer-30B-ROCmFP4-Strix-Halo-DFlash-GGUF) | **[Muse Glimmer 30B](https://huggingface.co/kingjones777/Muse-Glimmer-30B-ROCmFP4-Strix-Halo-DFlash-GGUF)**<br>30B dense, vision · release 0.26.9<br>[Uncensored](https://huggingface.co/kingjones777/Muse-Glimmer-30B-Uncensored-ROCmFP4-GGUF): 614 / 44.1 | 616 | 48.1 | **1.2×** prompt, **1.3×** generation |
-| [<img src="docs/media/newest/flint-1.1-40b-a2.5b.png" width="300" alt="">](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | **[Flint 1.1 40B-A2.5B](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF)**<br>40B-A2.5B MoE · release 0.27.0<br>[Uncensored](https://huggingface.co/kingjones777/Flint-1.1-Uncensored-40B-A2.5B-ROCmFP4-GGUF): 3,272 / 100.2 | 3,546 | 114.7 | — |
-| [<img src="docs/media/newest/qwen4-35b-a3b.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | **[Qwen4 35B-A3B](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF)**<br>35B-A3B MoE, vision · release 0.27.0 | 4,208 | 169.8 | — |
-| [<img src="docs/media/newest/inkling-2-mini.png" width="300" alt="">](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | **[Inkling 2 Mini](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF)**<br>26.4B-A3.4B MoE, vision · release 0.27.0 | 2,384 | 94.7 | — |
+| [<img src="docs/media/newest/nemochonk-nano-95b-a7b.png" width="300" alt="">](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF) | **[NemoChonk Nano 95B-A7B](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF)**<br>95B-A7B MoE · release 0.27.1<br>[Uncensored](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Uncensored-ROCmFP4-GGUF): 2,614 / 79.0 | 2,608 | 75 / 81 | **1.08×** generation |
+| [<img src="docs/media/newest/muse-glimmer-1.5-30b.png" width="300" alt="">](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF) | **[Muse Glimmer 1.5 30B](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF)**<br>30B dense, vision · release 0.27.1<br>[Uncensored](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-Uncensored-ROCmFP4-GGUF): 706 / 43.2 | 658 | 100 / 138 | **1.10×** generation |
+| [<img src="docs/media/newest/qwen3.8-27b.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF) | **[Qwen3.8 27B](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF)**<br>27B dense · release 0.27.1<br>[Uncensored](https://huggingface.co/kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF): 720 / 44.4 | 685 | 25 / 46 | **1.06×** prompt |
+| [<img src="docs/media/newest/muse-glimmer-30b.png" width="300" alt="">](https://huggingface.co/kingjones777/Muse-Glimmer-30B-ROCmFP4-Strix-Halo-DFlash-GGUF) | **[Muse Glimmer 30B](https://huggingface.co/kingjones777/Muse-Glimmer-30B-ROCmFP4-Strix-Halo-DFlash-GGUF)**<br>30B dense, vision · release 0.27.1<br>[Uncensored](https://huggingface.co/kingjones777/Muse-Glimmer-30B-Uncensored-ROCmFP4-GGUF): 614 / 44.1 | 663 | 65 / 79 | **1.3×** prompt, **3.0×** generation |
+| [<img src="docs/media/newest/flint-1.1-40b-a2.5b.png" width="300" alt="">](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | **[Flint 1.1 40B-A2.5B](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF)**<br>40B-A2.5B MoE · release 0.27.1<br>[Uncensored](https://huggingface.co/kingjones777/Flint-1.1-Uncensored-40B-A2.5B-ROCmFP4-GGUF): 3,272 / 100.2 | 3,336 | 107 / 98 | **1.03×** prompt |
+| [<img src="docs/media/newest/qwen4-35b-a3b.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | **[Qwen4 35B-A3B](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF)**<br>35B-A3B MoE, vision · release 0.27.1 | 4,543 | 96 / 189 | fastest in both, by less than 1 % |
+| [<img src="docs/media/newest/inkling-2-mini.png" width="300" alt="">](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | **[Inkling 2 Mini](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF)**<br>26.4B-A3.4B MoE, vision · release 0.27.1 | 2,505 | 93 / 92 | **1.02×** prompt, **1.01×** generation |
 | [<img src="docs/media/newest/qwen3.8-flash-next.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF) | **[Qwen3.8 Flash-Next](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF)** · frontier<br>177B MoE · releases 0.22.8 and 0.26.6<br>[Uncensored](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-Uncensored-ROCmFP4-STRIX_LEAN-imatrix-GGUF) | 2,171 | 86.5 | — |
 
 ## Quick start
@@ -108,7 +110,7 @@ cache. An 11,731-token prompt runs at **4,169** prompt tok/s (3,402 on 0.26.2); 
 (158.0) and 90.6 on prose (87.5), 512 tokens each, with 72 % of drafted tokens accepted in both. Greedy replies are identical.
 
 Release 0.26.0, measured 2026-12-16: the ROCmFP4 file + overlay with the recipe on its
-[card](docs/models/qwen4-35b-a3b/README.md#dflash2-and-mtp-drafting-0260) (DFlash2 and MTP drafting), against release
+[card](docs/models/qwen4-35b-a3b/README.md#recipe) (DFlash2 and MTP drafting), against release
 0.25.0 with the MTP head alone. One request (`-j 1`), temperature 0, cold cache, thinking on (the model's default), 256
 generated tokens, which are mostly reasoning; each prompt is a long technical document followed by a request for a
 five-sentence summary.
@@ -283,12 +285,16 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | Qwen3.8-Flash-Next | 177B MoE | [STRIX_LEAN](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF) | MTP head | 2,171.4 ¹⁰ | 86.5 ¹⁰ | — | [card](docs/models/qwen3.8-flash-next/SUPERROC.md) |
 | Qwen3.8-Flash-Next | 177B MoE | [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | shared MTP Q8_0 | 1,469.6 ³ | 52.4 ³ | — | [guide](docs/models/qwen3.8-flash-next/README.md) |
 | Qwen3.8-27B | 27B dense | [STRIX imatrix, head/embedding Q6_K](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF) | DFlash2 | 680.0 ⁵ | 31.0 ⁵ | 64.0 ⁵ | [card](docs/models/qwen3.8-27b/SUPERROC.md) |
+| Qwen3.8-27B | 27B dense, vision | [FAST-w2](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF) | DFlash2 | 685.4 ¹² | 25.4 ¹² | 46.0 ¹² | [card](docs/models/qwen3.8-27b/SUPERROC.md) |
 | Qwen3.8-27B | 27B dense | [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | DFlash2 | 545.6 | 27.2 | 44.3 | [card](docs/models/qwen3.8-27b/SUPERROC.md) |
 | Qwen3.8-27B Uncensored | 27B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF) | MTP Q4_0 + lookup | 720.2 ¹¹ | 44.4 ¹¹ | — | [card](docs/models/qwen3.8-27b-uncensored/README.md) |
 | Qwen3.8-27B Fable Cold Fusion Heretic | 27B dense, vision | [FAST imatrix](https://huggingface.co/kingjones777/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-Heretic-ROCmFP4-FAST-imatrix-GGUF) | MTP Q4_0 | 657.2 ⁵ | 28.7 ⁵ | 43.0 ⁵ | [card](docs/models/qwen3.8-27b-fable-heretic/README.md) |
-| Muse Glimmer 1.5 | 30B dense, vision | [ROCmFP4 FAST](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF) | DFlash2 (Meta) | 719.4 ⁸ | 38.1 ⁸ | 42.9 ⁸ | [card](docs/models/muse-glimmer-1.5/README.md) |
+| Muse Glimmer 1.5 | 30B dense, vision | [ROCmFP4 FAST](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF) | DFlash2 (Meta) | 658.4 ¹² | 100.1 ¹² | 137.6 ¹² | [card](docs/models/muse-glimmer-1.5/README.md) |
 | Muse Glimmer 1.5 Uncensored | 30B dense, vision | [ROCmFP4 FAST](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-Uncensored-ROCmFP4-GGUF) | DFlash2 (Meta) | 706 ⁸ | 43.2 ¹¹ | — | [card](docs/models/muse-glimmer-1.5/README.md) |
-| NemoChonk Nano 95B A7B (Mistral 5 Nano Preview) | 95B-A7B MoE | [ROCmFP4 FAST + MXFP4](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF) | embedded MTP | 2,639.5 ⁹ | 79.5 ⁹ | — | [card](docs/models/nemochonk-nano-95b-a7b/README.md) |
+| Muse Glimmer 30B | 30B dense, vision | [ROCmFP4 FAST](https://huggingface.co/kingjones777/Muse-Glimmer-30B-ROCmFP4-Strix-Halo-DFlash-GGUF) | DFlash2 Q4_K | 663.2 ¹² | 65.3 ¹² | 78.9 ¹² | [model page](https://huggingface.co/kingjones777/Muse-Glimmer-30B-ROCmFP4-Strix-Halo-DFlash-GGUF) |
+| Gemma 4 26B-A4B | 26B-A4B MoE, vision | [ROCmFP4 COHERENT](https://huggingface.co/kingjones777/Gemma-4-26B-A4B-it-ROCmFP4-GGUF) | MTP sidecar Q8_0 | 3,337.6 ¹² | 74.8 ¹² | 100.7 ¹² | [model page](https://huggingface.co/kingjones777/Gemma-4-26B-A4B-it-ROCmFP4-GGUF) |
+| Gemma 4 31B | 31B dense, vision | [ROCmFP4 COHERENT](https://huggingface.co/kingjones777/Gemma-4-31B-it-ROCmFP4-GGUF) | MTP sidecar Q8_0 | 497.2 ¹² | 18.4 ¹² | 32.4 ¹² | [model page](https://huggingface.co/kingjones777/Gemma-4-31B-it-ROCmFP4-GGUF) |
+| NemoChonk Nano 95B A7B (Mistral 5 Nano Preview) | 95B-A7B MoE | [ROCmFP4 FAST + MXFP4](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF) | embedded MTP | 2,608.3 ¹² | 75.3 ¹² | 81.1 ¹² | [card](docs/models/nemochonk-nano-95b-a7b/README.md) |
 | Agnes-3.0-Flash-Preview | 33B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Agnes-3.0-Flash-Preview-MTP-ROCmFP4-GGUF) | MTP sidecar Q8_0 | 423.0 | 21.5 | 29.2 | [card](docs/models/agnes-3.0-flash/README.md) |
 | OxCoder-9B | 9B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/OxCoder-9B-MTP-ROCmFP4-GGUF) | MTP (own block) | 1,437.7 | 51.8 | 76.4 | [card](docs/models/oxcoder-9b/README.md) |
 | Ornith-1.5-9B | 9B dense | [STRIX_LEAN](https://huggingface.co/kingjones777/Ornith-1.5-9B-ROCmFP4-STRIX-LEAN-GGUF) | none | 1,703.1 | 42.3 | 42.7 | [card](docs/models/ornith-1.5-9b/README.md) |
@@ -299,16 +305,16 @@ exact files, the serve command, more measurements, quality numbers where they ex
 | LFM2.5-8B-A1B | 8B-A1B MoE | [LEAN](https://huggingface.co/kingjones777/LFM2.5-8B-A1B-ROCmFP4-LEAN-GGUF) | none | 4,037.2 | 153.4 | 158.5 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-2.6B | 2.6B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-2.6B-ROCmFP4-LEAN-GGUF) | none | 3,317.9 | 104.9 | 108.6 | [card](docs/models/lfm2.5/README.md) |
 | LFM2.5-1.2B-Instruct | 1.2B dense | [LEAN](https://huggingface.co/kingjones777/LFM2.5-1.2B-Instruct-ROCmFP4-GGUF) | none | 6,992.6 | 210.7 | 223.3 | [card](docs/models/lfm2.5/README.md) |
-| Qwen4-35B-A3B | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN imatrix + shared-expert overlay](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | DFlash2 + MTP (recipe file) | 3,255.0 ⁷ | 114.3 ⁷ | 126.0 ⁷ | [card](docs/models/qwen4-35b-a3b/README.md) |
+| Qwen4-35B-A3B | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN-w2](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | MTP (recipe file) | 4,542.5 ¹² | 95.9 ¹² | 189.2 ¹² | [card](docs/models/qwen4-35b-a3b/README.md) |
 | Qwen4-35B-A3B-Cyber | 35B-A3B MoE, vision | [ROCmFP4 STRIX_LEAN imatrix + shared-expert overlay](https://huggingface.co/kingjones777/Qwen4-35B-A3B-Cyber-ROCmFP4-GGUF) | DFlash2 + MTP (recipe file) | 3,293.8 ⁷ | 118.7 ⁷ | 121.6 ⁷ | [model page](https://huggingface.co/kingjones777/Qwen4-35B-A3B-Cyber-ROCmFP4-GGUF) |
 | Qwen4-35B-A3B | 35B-A3B MoE, vision | [official Q4_K_M](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) | MTP Q8_0, 2 draft tokens | 2,797.6 ⁴ | 88.5 ⁴ | — | [card](docs/models/qwen4-35b-a3b/README.md) |
 | North Mini Code 1.0 | 49-layer MoE, 128 experts | [ROCmFP4 STRIX](https://huggingface.co/kingjones777/North-Mini-Code-1.0-ROCmFP4-STRIX-GGUF) | none | 2,504.8 ⁶ | 67.1 ⁶ | 71.5 ⁶ | [card](docs/models/north-mini-code/README.md) |
-| Flint 1.1 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | Flint DFlash2 (`--recipe tuned`) | 3,318.1 ¹¹ | 106.1 ¹¹ | — | [card](docs/models/flint-1.1/README.md) |
+| Flint 1.1 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | Flint DFlash2 (`--recipe tuned`) | 3,335.7 ¹² | 106.8 ¹² | 97.6 ¹² | [card](docs/models/flint-1.1/README.md) |
 | Flint 1.1 40B-A2.5B Uncensored | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-Uncensored-40B-A2.5B-ROCmFP4-GGUF) | Flint DFlash2 (`--recipe tuned`) | 3,271.9 ¹¹ | 100.2 ¹¹ | — | [card](docs/models/flint-1.1/README.md) |
 | Flint 1.1 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,825 ¹ | 69.9 ¹ | — | [card](docs/models/flint-1.1/README.md) |
 | Flint 40B-A2.5B | 40B-A2.5B MoE | [COHERENT-PAS](https://huggingface.co/kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF) | none (`--recipe tuned`) | 2,753 ¹ | 69.2 ¹ | — | [card](docs/models/flint/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0, 7 draft tokens | 2,426.9 ¹¹ | 69.9 ¹¹ | — | [card](docs/models/inkling-2-mini/README.md) |
-| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DFlash2 Q8_0 (`--recipe tuned`) | 1,879.5 ⁷ | 55.5 ⁷ | 68.7 ⁷ | [card](docs/models/inkling-2-mini/README.md) |
+| Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DFlash2 Q8_0 (`--recipe tuned`) | 2,505.1 ¹² | 93.3 ¹² | 92.3 ¹² | [card](docs/models/inkling-2-mini/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 (`--recipe tuned`) | 1,997.4 ¹ | 51.6 ¹ | — | [card](docs/models/inkling-2-mini/README.md) |
 | Inkling 2 Mini | 26.4B-A3.4B MoE, vision | [ROCmFP4 A4H8X](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | DSpark Q8_0 | 1,592.2 ² | 42.0 ² | 49.2 ² | [card](docs/models/inkling-2-mini/README.md) |
 
@@ -336,10 +342,6 @@ answer, six coding prompts), the recipe file or the switches in the card.
 *Code* after an 881- or 903-token prose or code prompt, 256 generated tokens; server-reported, mean of 3 runs, the recipe
 file (DFlash2, 4 draft tokens).
 
-⁹ Release 0.26.6 code, measured 2026-12-20 on a Ryzen AI Max+ 395 with the code built with ROCm 10.2 and the power profile
-set to performance: *Prompt* on a cold 16,384-token prompt; *Generation* greedy at low reasoning effort (reasoning tokens);
-the recipe file's settings, some of them approximate (see the card).
-
 ¹⁰ *Prompt*: release 0.22.8, measured 2026-12-11 on a Ryzen AI Max+ 395 (ROCm 7.13 build), the engine benchmark on an
 8,192-token prompt (2,063.1 tok/s on 2,048 tokens). *Generation*: release 0.26.6 code, measured 2026-12-20 in Lemonade (engine
 built with ROCm 10.2, power profile set to performance), median of three first-run short coding requests, nothing from the
@@ -353,6 +355,13 @@ set to performance): medians of three first-run requests, nothing from the promp
 prompts of 13,600 to 22,400 tokens; *Generation* on three short coding requests. Flint's *Prompt* figures are the engine's own
 instead: release 0.26.6 (ROCm 7.2.4 build), a 2,020-token prompt, median of 3, with the drafter and `--recipe tuned`. Inkling's *Prompt* figure was measured
 the same way in Lemonade with Super Roc built with ROCm 7.13.
+
+¹² Release 0.27.1, measured 2026-12-28 on a Ryzen AI Max+ 395 (128 GB; engine built with ROCm 7.2.4): four texts of 3,200 to 46,000
+tokens (prose and code), one request, temperature 0, cold prompt cache, 128 tokens written, median of two server starts. The
+prompt column is the mean of the four texts, the generation columns the mean of the two prose and of the two code texts.
+Thinking: off for Qwen3.8 27B and Gemma 4, effort `high` for Muse Glimmer and `low` for NemoChonk; Flint and Inkling 2
+always think; Qwen4 got the bare text without a chat form. NemoChonk ran with `SUPERROC_NEMO_PREFILL_MASS=2`,
+`SUPERROC_NEMO_GDP_HALF=1` and `SUPERROC_NEMO_HC_BF16=1`; the last two are off by default ([guide](docs/models/nemochonk-nano-95b-a7b/README.md)).
 
 ² Release 0.21.2, 2026-12-01: a 1,617-token prompt, 256 generated tokens, the DSpark serve command in the card.
 
@@ -391,6 +400,12 @@ See the card for memory requirements, the different test method and the output-f
 
 Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
 
+- **Every model thinks the way its maker recommends** (0.27.1), and a request can change it. Muse Glimmer, NemoChonk,
+  Inkling 2, Flint and LFM2.5 have no off: an app that asks for it gets the model as its maker made it, and the header
+  `X-SuperRoc-Reasoning` of every answer says what was applied.
+- **Faster prompts** (0.27.1): Gemma 4 26B 2,941 to 3,320 tok/s over four prompts of 3,761 to 45,983 tokens, Qwen3.8
+  27B 4 to 5 %, and Flash-Next about 4.5 % on a build of its file that is not public yet.
+- **A GPU reset is fixed** (0.27.1): a request refused for lack of GPU memory could make the next one read freed memory.
 - **Better 4-bit files at the same size**: more step sets (file types 130 to 133), 8-bit small parts and
   statistics-guided rounding. The mean divergence from the full-precision model falls from 0.115 to 0.064 for Qwen4 35B
   (10,240 positions). Older releases cannot read these files.
@@ -439,8 +454,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.27.0-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.27.0 release](https://github.com/kingjones30/superroc/releases/tag/v0.27.0) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.27.1-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.27.1 release](https://github.com/kingjones30/superroc/releases/tag/v0.27.1) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 

@@ -1,6 +1,8 @@
 #ifndef SUPERROC_SERVER_COPY_DRAFTS_HPP_
 #define SUPERROC_SERVER_COPY_DRAFTS_HPP_
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -73,6 +75,12 @@ public:
     search_.AcceptFeedback(
         std::span<const Token>(tokens_).last(copy_.empty() ? 0 : kept),
         Token{0});
+    copy_.clear();
+  }
+
+  /// The state gave its last `count` tokens back.
+  void TakeBack(std::size_t count) {
+    tokens_.resize(tokens_.size() - std::min(count, tokens_.size()));
     copy_.clear();
   }
 

@@ -103,6 +103,15 @@ public:
     cycle_start_ = p;
   }
 
+  /// A prompt was read, or came whole from the cache, and no decode step ran
+  /// since.
+  [[nodiscard]] bool reply_begins() const noexcept { return reply_begins_; }
+  void set_reply_begins(bool begins) noexcept { reply_begins_ = begins; }
+  /// The running reply is sampled and has a seed: nothing but its request may
+  /// change how many drafts are checked.
+  [[nodiscard]] bool repeatable() const noexcept { return repeatable_; }
+  void set_repeatable(bool repeatable) noexcept { repeatable_ = repeatable; }
+
   /// The AUTO drafter switch (SUPERROC_G4_DRAFT_AUTO=1, both drafters
   /// loaded): every request starts on DFlash2 and switches to MTP for the
   /// rest of the request when the mean accepted tokens per cycle over the
@@ -138,6 +147,8 @@ private:
   PendingFrontier pending_;
   std::optional<std::uint32_t> cycle_start_;
   Gemma4DraftAutoSwitch draft_auto_;
+  bool reply_begins_{false};
+  bool repeatable_{false};
   std::unique_ptr<CopyDrafts> copies_;
 };
 
@@ -161,6 +172,11 @@ struct Gemma4RunnerSnapshot final : public TextRunnerSnapshot {
 
   [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
     return state.size() + logits.size() * sizeof(float);
+  }
+
+  void AppendSharedPieces(std::vector<SharedPiece>& pieces) const override {
+    if (state.prefix != nullptr)
+      pieces.push_back({state.prefix.get(), state.SharedBytes()});
   }
 
   std::shared_ptr<models::gemma4::gpu::Engine> engine;
@@ -256,8 +272,8 @@ public:
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return Gemma4ReasoningTags();
   }
-  [[nodiscard]] bool ThinksByDefault() const override {
-    return kGemma4ThinksByDefault;
+  [[nodiscard]] MakerModel Maker() const override {
+    return MakerModel::kGemma4;
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override {
     return static_cast<std::uint32_t>(tokenizer_->GetVocabSize());
@@ -273,6 +289,9 @@ public:
 
   /// Mirrors what the template wrote into the prompt instead of sniffing the
   /// output, see Gemma4InitialOutputState.
+  [[nodiscard]] std::string_view ContinueRefusedOn() const override {
+    return {};
+  }
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override;
 
@@ -320,6 +339,9 @@ public:
   /// per step and never needs this.
   void PrepareCancellation(TextRunnerState& state) const override;
   void Advance(TextRunnerState& state, TextRunnerToken token) const override;
+  [[nodiscard]] std::string CallOpening(std::string_view name) const override;
+  [[nodiscard]] bool TakeBack(TextRunnerState& state,
+                              std::size_t tokens) const override;
   /// Advance for a reader that takes a row within `slack` of its best logit.
   void Step(TextRunnerState& state, TextRunnerToken token,
             std::optional<float> slack) const;
@@ -353,6 +375,8 @@ public:
   [[nodiscard]] std::size_t SerializePersistentSnapshot(
       const TextRunnerSnapshot& snapshot,
       std::span<std::uint8_t> destination) const override;
+  [[nodiscard]] std::vector<SnapshotRows> PersistentSnapshotRows(
+      const TextRunnerSnapshot& snapshot) const override;
   void RestorePersistentSnapshot(
       TextRunnerState& state,
       std::span<const std::uint8_t> payload) const override;

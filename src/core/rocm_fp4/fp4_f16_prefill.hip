@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_iommu.hpp"
 #include "src/core/amd/wmma.hpp"
 #include "src/core/rocm_fp4/q4_down91.hpp"
 #include "src/core/rocm_fp4/q4_ssm86.hpp"
@@ -1167,7 +1168,7 @@ __launch_bounds__(256) __global__ void Fp4RegWF16GemmKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
     std::uint32_t order = 0, const float* __restrict__ gate_in = nullptr,
-    __half* __restrict__ y16 = nullptr) {
+    __half* __restrict__ y16 = nullptr, std::size_t row_k = 0) {
   constexpr int BM = 256;
   constexpr int BN = 128;
   constexpr int BK = 2;
@@ -1208,7 +1209,7 @@ __launch_bounds__(256) __global__ void Fp4RegWF16GemmKernel(
     const int r = r_block + owned_row(p);
     a_live[p] = r < m_i;
     a_ptr[p] = w_bytes + static_cast<std::size_t>(a_live[p] ? r : (m_i - 1)) *
-                             static_cast<std::size_t>(num_kb) * kBlockBytes;
+                             ((row_k == 0 ? k : row_k) / 32) * kBlockBytes;
   }
   static_assert(kBPer == 1, "register tile stages one activation unit");
   const int b_tok = t_block + (tid / BK);
@@ -2845,6 +2846,150 @@ bool Fp4DenseLaneGemmTakes(std::size_t batch, std::size_t m, std::size_t k) {
   return batch > Fp4DenseShortTokens() && LaneGemmTakes(batch, m, k);
 }
 
+// The Qwen 27B long-prompt lane route: the widest product it takes. Its groups
+// read the weights in many places at once. Where an IOMMU stands before the
+// GPU, products of 17,408 columns lose by that (24 instead of 17 ms, 31 with
+// pages of 4 KiB) and keep the large tile; products of up to 6,144 columns win
+// everywhere. SUPERROC_QWEN_FP4_LANE=0 turns the route off, 1 gives it every
+// width.
+std::size_t QwenFp4LaneMostColumns() {
+  static const std::size_t most = []() -> std::size_t {
+    constexpr std::size_t kAll = std::numeric_limits<std::size_t>::max();
+    const char* v = std::getenv("SUPERROC_QWEN_FP4_LANE");
+    if (v != nullptr && std::strcmp(v, "0") == 0)
+      return 0;
+    if (v != nullptr && std::strcmp(v, "1") == 0)
+      return kAll;
+    int device = 0;
+    char bus[32] = {};
+    const bool direct =
+        hipGetDevice(&device) == hipSuccess &&
+        hipDeviceGetPCIBusId(bus, sizeof(bus), device) == hipSuccess &&
+        superroc::hip::ReadGpuIommu(superroc::hip::GpuDeviceDir(bus)) ==
+            superroc::hip::GpuIommu::kOff;
+    return direct ? kAll : 6144;
+  }();
+  return most;
+}
+
+// The order in which the groups of a launch start (GridTile): four token tiles
+// walk the row tiles together, eight for the pair, so they read the same
+// weights at the same time. One token tile at a time holds five times as many
+// weight pages open. Timed as whole prompts, with an IOMMU and without.
+// SUPERROC_QWEN_FP4_LANE_ORDER=WIDE,NARROW,PAIR sets it for products beyond
+// 6,144 columns, for narrower ones and for the pair.
+static std::uint32_t QwenFp4LaneOrder(std::size_t k, bool pair) {
+  static const auto orders = [] {
+    std::array<unsigned, 3> o{4, 4, 8};
+    if (const char* v = std::getenv("SUPERROC_QWEN_FP4_LANE_ORDER")) {
+      (void)std::sscanf(v, "%u,%u,%u", &o[0], &o[1], &o[2]);
+    }
+    return o;
+  }();
+  return orders[pair ? 2 : k > 6144 ? 0 : 1];
+}
+
+// Shapes the Qwen large tile takes today: batch >= 512, m a multiple
+// of m_align (256 alone, 128 for the pair) and k of 256, gfx1151.
+// Singles also need m >= 1024, where the large tile starts for FP4;
+// the pair kernel is the large tile at any m.
+static bool QwenFp4LaneTakes(std::size_t batch, std::size_t m, std::size_t k,
+                             std::size_t m_align) {
+  return k <= QwenFp4LaneMostColumns() && LaneGemmEnabled() && batch >= 512 &&
+         batch != 0 && m != 0 && k != 0 && m % m_align == 0 && k % 256 == 0;
+}
+
+bool QwenFp4LaneStoreGemm(const void* w, const __half* x, float* y,
+                          std::size_t batch, std::size_t m, std::size_t k,
+                          bool fast, hipStream_t stream) {
+  if (m < 1024 || !QwenFp4LaneTakes(batch, m, k, 256)) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>(m / 256));
+  const auto launch = [&](auto kernel_fn) {
+    hipLaunchKernelGGL(
+        kernel_fn, grid, dim3(kThreads), 0, stream, w, w, x, y, nullptr,
+        nullptr, static_cast<std::uint32_t>(batch),
+        static_cast<std::uint32_t>(m), static_cast<std::uint32_t>(k),
+        static_cast<std::uint32_t>(m), 0U, 0U, QwenFp4LaneOrder(k, false),
+        static_cast<std::uint32_t>(k));
+  };
+  fast
+      ? launch(
+            (Fp4LaneGemmKernel<LaneGemmOut::kDense, true, true, false, true>))
+      : launch((
+            Fp4LaneGemmKernel<LaneGemmOut::kDense, false, false, false, true>));
+  return true;
+}
+
+bool QwenFp4LaneHalfGemm(const void* w, const __half* x, __half* y,
+                         std::size_t batch, std::size_t m, std::size_t k,
+                         bool fast, hipStream_t stream) {
+  if (m < 1024 || !QwenFp4LaneTakes(batch, m, k, 256)) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>(m / 256));
+  const auto launch = [&](auto kernel_fn) {
+    hipLaunchKernelGGL(
+        kernel_fn, grid, dim3(kThreads), 0, stream, w, w, x,
+        reinterpret_cast<float*>(y), nullptr, nullptr,
+        static_cast<std::uint32_t>(batch), static_cast<std::uint32_t>(m),
+        static_cast<std::uint32_t>(k), static_cast<std::uint32_t>(m), 0U, 0U,
+        QwenFp4LaneOrder(k, false), static_cast<std::uint32_t>(k));
+  };
+  fast
+      ? launch((Fp4LaneGemmKernel<LaneGemmOut::kHalf, true, true, false, true>))
+      : launch(
+            (Fp4LaneGemmKernel<LaneGemmOut::kHalf, false, false, false, true>));
+  return true;
+}
+
+bool QwenFp4LaneResidualGemm(const void* w, const __half* x, float* y,
+                             std::size_t batch, std::size_t m, std::size_t k,
+                             bool fast, hipStream_t stream) {
+  if (m < 1024 || !QwenFp4LaneTakes(batch, m, k, 256)) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>(m / 256));
+  const auto launch = [&](auto kernel_fn) {
+    hipLaunchKernelGGL(
+        kernel_fn, grid, dim3(kThreads), 0, stream, w, w, x, y, nullptr,
+        nullptr, static_cast<std::uint32_t>(batch),
+        static_cast<std::uint32_t>(m), static_cast<std::uint32_t>(k),
+        static_cast<std::uint32_t>(m), 0U, 0U, QwenFp4LaneOrder(k, false),
+        static_cast<std::uint32_t>(k));
+  };
+  fast
+      ? launch((
+            Fp4LaneGemmKernel<LaneGemmOut::kResidual, true, true, false, true>))
+      : launch((Fp4LaneGemmKernel<LaneGemmOut::kResidual, false, false, false,
+                                  true>));
+  return true;
+}
+
+bool QwenFp4LanePairGemm(const void* gate, const void* up, const __half* x,
+                         __half* y, std::size_t batch, std::size_t m,
+                         std::size_t k, bool fast, hipStream_t stream) {
+  if (!QwenFp4LaneTakes(batch, m, k, 128)) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>(m / 128));
+  const auto launch = [&](auto kernel_fn) {
+    hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, gate, up, x,
+                       y, static_cast<std::uint32_t>(batch),
+                       static_cast<std::uint32_t>(m),
+                       static_cast<std::uint32_t>(k), QwenFp4LaneOrder(k, true),
+                       static_cast<std::uint32_t>(k));
+  };
+  fast ? launch((Fp4LanePairGemmKernel<true, true>))
+       : launch((Fp4LanePairGemmKernel<false, true>));
+  return true;
+}
+
 bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
                     std::size_t batch, std::size_t m, std::size_t k, bool fast,
                     hipStream_t stream, std::uint32_t order) {
@@ -2859,7 +3004,7 @@ bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
   const auto launch = [&](auto kernel_fn) {
     hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w, x, out,
                        batch, m, k, tg, static_cast<const float*>(nullptr),
-                       static_cast<__half*>(nullptr));
+                       static_cast<__half*>(nullptr), std::size_t{0});
   };
   if (PartialTokenTile(batch)) {
     fast ? launch((Fp4RegWF16GemmKernel<true, false, true>))
@@ -2867,6 +3012,30 @@ bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
   } else {
     fast ? launch((Fp4RegWF16GemmKernel<true>))
          : launch((Fp4RegWF16GemmKernel<false>));
+  }
+  return true;
+}
+
+bool Fp4RegWF16GemmPart(const void* w, std::size_t row_k, const __half* x,
+                        float* out, std::size_t batch, std::size_t m,
+                        std::size_t k, bool fast, hipStream_t stream,
+                        std::uint32_t order) {
+  if (m == 0 || k == 0 || batch == 0 || k % 32 != 0 || row_k % 32 != 0 ||
+      row_k < k) {
+    return false;
+  }
+  // The order of the whole matrix is the best one for its parts too.
+  const std::uint32_t tg = RegWOrder(batch, m, row_k, order);
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>((m + 255) / 256));
+  if (fast) {
+    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<true>), grid, dim3(kThreads), 0,
+                       stream, w, x, out, batch, m, k, tg, nullptr, nullptr,
+                       row_k);
+  } else {
+    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<false>), grid, dim3(kThreads), 0,
+                       stream, w, x, out, batch, m, k, tg, nullptr, nullptr,
+                       row_k);
   }
   return true;
 }
@@ -2888,7 +3057,8 @@ bool Fp4RegWUpSwiGLUGemm(const void* w, const __half* x, const float* gate,
                   static_cast<unsigned int>((m + 255) / 256));
   const auto launch = [&](auto kernel_fn) {
     hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w, x,
-                       nullptr, batch, m, k, tg, gate, out);
+                       nullptr, batch, m, k, tg, gate, out,
+                       std::size_t{0});
   };
   if (PartialTokenTile(batch)) {
     fast ? launch((Fp4RegWF16GemmKernel<true, true, true>))
@@ -3050,7 +3220,7 @@ bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
                         std::uint32_t n_tokens, std::uint32_t m,
                         std::uint32_t k, bool fast, hipStream_t stream,
                         bool plain, std::uint32_t order,
-                        std::uint32_t x_stride) {
+                        std::uint32_t x_stride, bool half_out) {
   if (x_stride == 0)
     x_stride = k;
   if (x_stride < k || x_stride % 8 != 0)
@@ -3060,10 +3230,16 @@ bool Fp4DenseRegF16Gemm(const void* w, const __half* x, float* out,
     return false;
   }
   if (plain && LaneGemmTakes(n_tokens, m, k)) {
-    LaunchLaneGemm<LaneGemmOut::kDense>(w, x, out, nullptr, n_tokens, m, k,
-                                        fast, stream, order, x_stride);
+    if (half_out)
+      LaunchLaneGemm<LaneGemmOut::kHalf>(w, x, out, nullptr, n_tokens, m, k,
+                                         fast, stream, order, x_stride);
+    else
+      LaunchLaneGemm<LaneGemmOut::kDense>(w, x, out, nullptr, n_tokens, m, k,
+                                          fast, stream, order, x_stride);
     return true;
   }
+  if (half_out)
+    return false;
   const dim3 grid(n_tokens / 128u, m / 256u);
   // plain=false is the kernel's split q|gate store (the rows of one 512-row
   // group alternate between `out` and the null `gate`), not a dense output:
@@ -3107,7 +3283,7 @@ bool Fp4SsmF16Gemm78(const void* packed78, const void* w0, const void* w1, const
                    std::uint32_t kernel, hipStream_t stream, bool fast_qkv,
                    bool fast_gate, std::uint32_t checkpoint_tokens,
                    std::uint32_t checkpoint2_tokens, std::uint32_t order,
-                   std::uint32_t x_stride) {
+                   std::uint32_t x_stride, bool channels_only) {
   if (x_stride == 0)
     x_stride = k;
   if (x_stride < k || x_stride % 8 != 0)
@@ -3127,7 +3303,8 @@ bool Fp4SsmF16Gemm78(const void* packed78, const void* w0, const void* w1, const
     return v && v[0] == '1' && !v[1];
   }();
   const bool small = wide2048 && narrow;
-  const dim3 grid((n_tokens + 127) / 128, m / (small ? 128 : 256));
+  const dim3 grid((n_tokens + 127) / 128,
+                  (channels_only ? channels : m) / (small ? 128 : 256));
   const auto launch = [&](auto kernel_fn) {
     hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w0, w1, x,
                        qkvz, std::size_t{n_tokens}, std::size_t{m},
@@ -3332,6 +3509,26 @@ int Fp4F16PrefillMinWavesPerSimd(char* report, std::size_t report_bytes) {
       {"ssm-pf94-4", (const void*)Fp4SsmF16GemmKernel<256, 128, 2, 8, 1, false, false, 8192, 8192, true, true, false, true, 3>},
       {"lane-dense-f", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kDense, false, false>},
       {"lane-dense-t", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kDense, true, true>},
+      {"lane-own-dense-f",
+       (const void*)Fp4LaneGemmKernel<LaneGemmOut::kDense, false,
+                                      false, false, true>},
+      {"lane-own-dense-t",
+       (const void*)Fp4LaneGemmKernel<LaneGemmOut::kDense, true,
+                                      true, false, true>},
+      {"lane-own-half-f",
+       (const void*)Fp4LaneGemmKernel<LaneGemmOut::kHalf, false,
+                                      false, false, true>},
+      {"lane-own-half-t",
+       (const void*)Fp4LaneGemmKernel<LaneGemmOut::kHalf, true,
+                                      true, false, true>},
+      {"lane-own-res-f",
+       (const void*)Fp4LaneGemmKernel<LaneGemmOut::kResidual,
+                                      false, false, false, true>},
+      {"lane-own-res-t",
+       (const void*)Fp4LaneGemmKernel<LaneGemmOut::kResidual,
+                                      true, true, false, true>},
+      {"lane-pair-f", (const void*)Fp4LanePairGemmKernel<false, true>},
+      {"lane-pair-t", (const void*)Fp4LanePairGemmKernel<true, true>},
       {"lane-half-f", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kHalf, false, false>},
       {"lane-half-t", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kHalf, true, true>},
       {"lane-split-f", (const void*)Fp4LaneGemmKernel<LaneGemmOut::kSplit, false, false>},

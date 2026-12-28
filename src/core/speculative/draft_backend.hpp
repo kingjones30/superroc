@@ -296,6 +296,12 @@ public:
   /// policies must reset so cache reuse does not change seeded generation.
   virtual void BeginRequest() noexcept {}
 
+  /// Whether the coming request gives a seed, told before its prompt is read. A
+  /// sampled reply draws again for every draft that is checked, so what a
+  /// drafter learned from other replies must not move how many that are: with
+  /// `repeatable` it proposes by this request alone.
+  virtual void SetRepeatable(bool repeatable) noexcept { (void)repeatable; }
+
   /// Draft rows a backend can fill without its adaptive length (prompt lookup).
   /// Zero for neural drafters.
   [[nodiscard]] virtual std::uint32_t ExtraDraftCapacity() const noexcept {

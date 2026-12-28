@@ -23,6 +23,45 @@ void Expect(bool condition, const std::string& message) {
   }
 }
 
+/// Reports each piece's log probability in front of it, as the scheduler does.
+class LoggedRequest final : public Backend::GenerationRequest {
+public:
+  explicit LoggedRequest(std::shared_ptr<GenerationRequest> inner)
+      : inner_(std::move(inner)) {}
+  Backend::Result Wait(const Backend::TokenCallback& on_token,
+                       const Backend::ProgressCallback& on_progress,
+                       const Backend::StartCallback& on_start) override {
+    superroc::sampling::TokenId token = 0;
+    const auto logged = [&](std::string_view piece) {
+      if (on_meta_) {
+        Backend::TokenMeta meta;
+        meta.token = token;
+        meta.piece = std::string(piece);
+        meta.logprobs.token = token;
+        meta.logprobs.logprob = -0.5;
+        meta.logprobs.text = std::string(piece);
+        if (top_)
+          meta.logprobs.top = {{token, -0.5, meta.piece}, {99, -1.5, "other"}};
+        if (!on_meta_(meta))
+          return false;
+      }
+      ++token;
+      return !on_token || on_token(piece);
+    };
+    return inner_->Wait(logged, on_progress, on_start);
+  }
+  void SetTokenMetaCallback(
+      const Backend::TokenMetaCallback& callback) override {
+    on_meta_ = callback;
+  }
+  void Cancel() noexcept override { inner_->Cancel(); }
+  bool top_{false};
+
+private:
+  std::shared_ptr<GenerationRequest> inner_;
+  Backend::TokenMetaCallback on_meta_;
+};
+
 /// CPU fake backend: answers with the last message and records what it got.
 class FakeBackend final : public Backend {
 public:
@@ -30,7 +69,12 @@ public:
   bool ready() const override { return ready_; }
   std::uint32_t max_context() const override { return 4096; }
   SamplingDefaults sampling_defaults() const override { return defaults; }
-  bool has_thinking_switch() const override { return thinks_; }
+  superroc::ReasoningOptions reasoning_defaults() const override {
+    superroc::ReasoningOptions reasoning;
+    reasoning.maker = maker;
+    return reasoning;
+  }
+  const superroc::MakerProfile* maker{nullptr};
   std::size_t count_tokens(std::string_view text) const override {
     return text.size();
   }
@@ -59,7 +103,21 @@ public:
       reasoning_ = request.reasoning;
       messages_ = request.messages;
     }
+    ++calls_;
     Result result;
+    if (sampling.logprobs) {
+      top_logprobs_ = sampling.logprobs_top_n;
+      std::size_t token = 0;
+      for (const std::string text : {"answer:", "hi"}) {
+        superroc::sampling::CapturedTokenLogprobs logged;
+        logged.token = static_cast<superroc::sampling::TokenId>(token++);
+        logged.logprob = -0.5;
+        logged.text = text;
+        if (sampling.logprobs_top_n > 0)
+          logged.top = {{logged.token, -0.5, text}, {99, -1.5, "other"}};
+        result.token_logprobs.push_back(std::move(logged));
+      }
+    }
     const std::string last =
         request.messages.empty() ? "" : request.messages.back().content;
     result.text = "answer:" + last;
@@ -73,6 +131,16 @@ public:
     return result;
   }
 
+  std::shared_ptr<GenerationRequest> start_chat(
+      const superroc::server::ChatRequest& request, std::size_t max_tokens,
+      const superroc::sampling::SamplingConfig& sampling,
+      const CancellationCheck& is_cancelled, bool stream_output) override {
+    auto logged = std::make_shared<LoggedRequest>(Backend::start_chat(
+        request, max_tokens, sampling, is_cancelled, stream_output));
+    logged->top_ = sampling.logprobs_top_n > 0;
+    return logged;
+  }
+
   SamplingDefaults defaults;
   bool ready_{true};
   std::mutex mutex_;
@@ -81,7 +149,8 @@ public:
   float temperature_{-1};
   long long seed_{-2};
   std::size_t tools_{0};
-  bool thinks_{true};
+  std::size_t calls_{0};
+  std::size_t top_logprobs_{0};
   superroc::ReasoningOptions reasoning_;
   std::vector<superroc::tokenization::ChatMessage> messages_;
 };
@@ -334,11 +403,112 @@ void TestThinking() {
                Request("/api/show", R"({"model":"test-model"})"), backend)
         .body;
   };
-  Expect(capabilities().find("\"thinking\"") != std::string::npos,
-         "show lists thinking for a model that has a switch");
-  backend.thinks_ = false;
-  Expect(capabilities().find("\"thinking\"") == std::string::npos,
-         "show does not list thinking for a model without one");
+  backend.maker = &superroc::MakerProfileOf(superroc::MakerModel::kGlimmer15);
+  Expect(
+      capabilities().find("\"thinking\"") != std::string::npos &&
+          capabilities().find(
+              R"("reasoning":{"levels":["low","medium","high","xhigh"],"default":"xhigh","can_turn_off":false})") !=
+              std::string::npos,
+      "show says how a model thinks: " + capabilities());
+  backend.maker = &superroc::MakerProfileOf(superroc::MakerModel::kNeverThinks);
+  Expect(capabilities().find("\"thinking\"") == std::string::npos &&
+             capabilities().find("\"reasoning\"") == std::string::npos,
+         "show lists no thinking for a model without it");
+}
+
+// A request that asks for nothing loads the model: one line, no text written.
+void TestLoad() {
+  for (const bool generate : {false, true}) {
+    FakeBackend backend;
+    const auto send = [&](const std::string& body) {
+      const auto request =
+          Request(generate ? "/api/generate" : "/api/chat", body);
+      return generate
+                 ? superroc::server::HandleLocalApiGenerate(request, backend)
+                 : superroc::server::HandleLocalApiChat(request, backend);
+    };
+    for (const char* body :
+         {R"({"model":"test-model"})",
+          R"({"model":"test-model:latest","messages":[],"prompt":""})",
+          R"({"model":"test-model","messages":null,"prompt":null,
+              "stream":false,"keep_alive":0})"}) {
+      const HttpResponse response = send(body);
+      Expect(response.status == 200 && !response.streaming_body,
+             "a load is answered: " + response.body);
+      const auto line = superroc::json::parse(response.body);
+      Expect(line.find("done")->as_bool() &&
+                 line.member_str("done_reason") == "load" &&
+                 line.member_str("model") == "test-model",
+             "it says that the model is loaded: " + response.body);
+      Expect(generate
+                 ? line.member_str("response", "none").empty()
+                 : line.find("message")->member_str("content", "none").empty(),
+             "it holds no text: " + response.body);
+    }
+    Expect(send(R"({"model":"other"})").status == 404,
+           "a model that is not served cannot be loaded");
+    backend.ready_ = false;
+    Expect(send(R"({"model":"test-model"})").status == 503,
+           "a model that is not ready is not loaded");
+    Expect(backend.calls_ == 0, "a load writes nothing");
+    Expect(send(generate ? R"({"model":"test-model","prompt":7})"
+                         : R"({"model":"test-model","messages":7})")
+                   .status == 400,
+           "a prompt of another type is no load");
+  }
+}
+
+void TestLogprobs() {
+  for (const bool generate : {false, true}) {
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      const auto send = [&](const std::string& fields) {
+        const auto request =
+            Request(generate ? "/api/generate" : "/api/chat",
+                    R"({"model":"test-model","prompt":"hi",
+                "messages":[{"role":"user","content":"hi"}],"stream":)" +
+                        std::string(stream ? "true" : "false") + fields + "}");
+        return generate
+                   ? superroc::server::HandleLocalApiGenerate(request, backend)
+                   : superroc::server::HandleLocalApiChat(request, backend);
+      };
+      const auto read = [&](const HttpResponse& response) {
+        std::string all = response.body;
+        if (response.streaming_body)
+          response.streaming_body([&](std::string_view piece) {
+            all.append(piece);
+            return true;
+          });
+        std::vector<superroc::json::Value> entries;
+        for (const auto& line : Lines(all)) {
+          if (const auto* found = line.find("logprobs"))
+            entries.insert(entries.end(), found->items().begin(),
+                           found->items().end());
+        }
+        return entries;
+      };
+      const auto with = read(send(R"(,"logprobs":true,"top_logprobs":2)"));
+      Expect(backend.top_logprobs_ == 2, "top_logprobs reaches the sampler");
+      Expect(
+          with.size() == 2 && with[0].member_str("token") == "answer:" &&
+              with[1].member_str("token") == "hi" &&
+              with[0].find("logprob")->as_double() == -0.5 &&
+              with[0].find("bytes")->size() == 7 &&
+              with[0].find("top_logprobs")->size() == 2 &&
+              with[0].find("top_logprobs")->items()[1].member_str("token") ==
+                  "other",
+          "each token has its log probability: " + std::to_string(with.size()));
+      const auto plain = read(send(R"(,"logprobs":true)"));
+      Expect(plain.size() == 2 && !plain[0].contains("top_logprobs"),
+             "no other tokens unless asked for");
+      Expect(read(send("")).empty() &&
+                 read(send(R"(,"logprobs":false,"top_logprobs":2)")).empty(),
+             "none unless asked for");
+      Expect(send(R"(,"logprobs":"yes")").status == 400 &&
+                 send(R"(,"logprobs":true,"top_logprobs":21)").status == 400,
+             "values that cannot be honoured are refused");
+    }
+  }
 }
 
 }  // namespace
@@ -351,6 +521,8 @@ int main() {
   TestRefusals();
   TestTools();
   TestThinking();
+  TestLoad();
+  TestLogprobs();
   std::cout << "local_api_test: ok\n";
   return 0;
 }

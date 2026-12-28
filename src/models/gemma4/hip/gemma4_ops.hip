@@ -2,6 +2,8 @@
 // the CPU reference's arithmetic order (reference.cpp): f32 multiplies in the
 // written order, the square sum of the norm in a fixed tree.
 
+#include <hip/hip_fp16.h>
+
 #include <climits>
 #include <cmath>
 
@@ -80,12 +82,13 @@ __device__ __forceinline__ float NormValue(float x, float inv_rms, float w) {
 /// thread over its own strided indices, then the halving tree over all 256
 /// partial sums. Copying it exactly is what keeps the fused tails
 /// bit-identical to the unfused sequence.
-__device__ void SquareSumTree(const float* __restrict__ row, std::size_t dim,
+template<typename T>
+__device__ void SquareSumTree(const T* __restrict__ row, std::size_t dim,
                               float* red, float* out_sum) {
   const std::size_t tid = threadIdx.x;
   float sum_sq = 0.0F;
   for (std::size_t i = tid; i < dim; i += kThreads) {
-    const float val = row[i];
+    const float val = static_cast<float>(row[i]);
     sum_sq += val * val;
   }
   red[tid] = sum_sq;
@@ -102,14 +105,15 @@ __device__ void SquareSumTree(const float* __restrict__ row, std::size_t dim,
 /// One block for one row: the attention tail of the decode block, the
 /// arithmetic of the shared norm, residual add and router input kernels in
 /// the same order. `red` is the caller's shared reduction array.
+template<typename In, typename Out>
 __device__ void AttnTailRow(
-    const float* __restrict__ o, const float* __restrict__ x,
+    const In* __restrict__ o, const float* __restrict__ x,
     const float* __restrict__ w_post_attn, const float* __restrict__ w_ffn_norm,
     const float* __restrict__ w_router_scale, float router_s,
     const float* __restrict__ w_pre_ffw2, float eps, std::size_t dim,
     float* __restrict__ attn_post_norm_out, float* __restrict__ attn_out,
-    float* __restrict__ m_out, float* __restrict__ router_in_out,
-    float* __restrict__ moe_in_out, float* red) {
+    Out* __restrict__ m_out, float* __restrict__ router_in_out,
+    Out* __restrict__ moe_in_out, float* red) {
   const std::size_t tid = threadIdx.x;
 
   float sum_sq = 0.0F;
@@ -117,7 +121,7 @@ __device__ void AttnTailRow(
   const float inv_rms_o = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
   for (std::size_t i = tid; i < dim; i += kThreads) {
     const float w = (w_post_attn != nullptr) ? w_post_attn[i] : 1.0F;
-    const float normed = NormValue(o[i], inv_rms_o, w);
+    const float normed = NormValue(static_cast<float>(o[i]), inv_rms_o, w);
     if (attn_post_norm_out != nullptr) {
       attn_post_norm_out[i] = normed;
     }
@@ -135,8 +139,8 @@ __device__ void AttnTailRow(
     const float val = attn_out[i];
     const float w_norm = (w_ffn_norm != nullptr) ? w_ffn_norm[i] : 1.0F;
     const float w_moe = (w_pre_ffw2 != nullptr) ? w_pre_ffw2[i] : 1.0F;
-    m_out[i] = (val * inv_rms) * w_norm;
-    moe_in_out[i] = (val * inv_rms) * w_moe;
+    m_out[i] = static_cast<Out>((val * inv_rms) * w_norm);
+    moe_in_out[i] = static_cast<Out>((val * inv_rms) * w_moe);
     router_in_out[i] = ((val * router_scale) * router_s) * w_router_scale[i];
   }
 }
@@ -150,9 +154,9 @@ __global__ void AttnTailKernel(
     float* __restrict__ m_out, float* __restrict__ router_in_out,
     float* __restrict__ moe_in_out) {
   __shared__ float red[kThreads];
-  AttnTailRow(o, x, w_post_attn, w_ffn_norm, w_router_scale, router_s,
-              w_pre_ffw2, eps, dim, attn_post_norm_out, attn_out, m_out,
-              router_in_out, moe_in_out, red);
+  AttnTailRow<float, float>(o, x, w_post_attn, w_ffn_norm, w_router_scale,
+                            router_s, w_pre_ffw2, eps, dim, attn_post_norm_out,
+                            attn_out, m_out, router_in_out, moe_in_out, red);
 }
 
 __global__ void AttnTailRowsKernel(
@@ -165,27 +169,48 @@ __global__ void AttnTailRowsKernel(
     float* __restrict__ moe_in_out) {
   __shared__ float red[kThreads];
   const std::size_t off = static_cast<std::size_t>(blockIdx.x) * dim;
-  AttnTailRow(
+  AttnTailRow<float, float>(
       o + off, x + off, w_post_attn, w_ffn_norm, w_router_scale, router_s,
       w_pre_ffw2, eps, dim,
       attn_post_norm_out != nullptr ? attn_post_norm_out + off : nullptr,
       attn_out + off, m_out + off, router_in_out + off, moe_in_out + off, red);
 }
 
+__global__ void AttnTailRowsHalfKernel(
+    const __half* __restrict__ o, const float* __restrict__ x,
+    const float* __restrict__ w_post_attn, const float* __restrict__ w_ffn_norm,
+    const float* __restrict__ w_router_scale, float router_s,
+    const float* __restrict__ w_pre_ffw2, float eps, std::size_t dim,
+    float* __restrict__ attn_out, __half* __restrict__ m_out,
+    float* __restrict__ router_in_out, __half* __restrict__ moe_in_out) {
+  __shared__ float red[kThreads];
+  const std::size_t off = static_cast<std::size_t>(blockIdx.x) * dim;
+  AttnTailRow<__half, __half>(o + off, x + off, w_post_attn, w_ffn_norm,
+                              w_router_scale, router_s, w_pre_ffw2, eps, dim,
+                              nullptr, attn_out + off, m_out + off,
+                              router_in_out + off, moe_in_out + off, red);
+}
+
 /// One block for one row: the feed-forward tail of the decode block. The
 /// residual value is recomputed from its operands where it is needed again,
 /// which is the same pair of multiplies and the same add. `red` is the
 /// caller's shared reduction array.
+template<typename M, bool kNormM>
 __device__ void FfnTailRow(
-    const float* __restrict__ moe, const float* __restrict__ m,
-    const float* __restrict__ attn_out, const float* __restrict__ w_post_ffw2,
-    const float* __restrict__ w_post_ffw, const float* __restrict__ layer_scale,
-    float eps, std::size_t dim, float* __restrict__ ffn_moe_out,
-    float* __restrict__ combined_out, float* __restrict__ post_norm_out,
-    float* __restrict__ x_out, float* red) {
+    const float* __restrict__ moe, const M* __restrict__ m,
+    const float* __restrict__ attn_out, const float* __restrict__ w_post_ffw1,
+    const float* __restrict__ w_post_ffw2, const float* __restrict__ w_post_ffw,
+    const float* __restrict__ layer_scale, float eps, std::size_t dim,
+    float* __restrict__ ffn_moe_out, float* __restrict__ combined_out,
+    float* __restrict__ post_norm_out, float* __restrict__ x_out, float* red) {
   const std::size_t tid = threadIdx.x;
 
   float sum_sq = 0.0F;
+  float inv_rms_m = 0.0F;
+  if constexpr (kNormM) {
+    SquareSumTree(m, dim, red, &sum_sq);
+    inv_rms_m = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
+  }
   SquareSumTree(moe, dim, red, &sum_sq);
   const float inv_rms_moe = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
   for (std::size_t i = tid; i < dim; i += kThreads) {
@@ -194,7 +219,11 @@ __device__ void FfnTailRow(
     if (ffn_moe_out != nullptr) {
       ffn_moe_out[i] = normed;
     }
-    const float combined = m[i] + normed;
+    float mv = static_cast<float>(m[i]);
+    if constexpr (kNormM) {
+      mv = NormValue(mv, inv_rms_m, w_post_ffw1[i]);
+    }
+    const float combined = mv + normed;
     if (combined_out != nullptr) {
       combined_out[i] = combined;
     }
@@ -230,8 +259,9 @@ __global__ void FfnTailKernel(
     float* __restrict__ combined_out, float* __restrict__ post_norm_out,
     float* __restrict__ x_out) {
   __shared__ float red[kThreads];
-  FfnTailRow(moe, m, attn_out, w_post_ffw2, w_post_ffw, layer_scale, eps, dim,
-             ffn_moe_out, combined_out, post_norm_out, x_out, red);
+  FfnTailRow<float, false>(moe, m, attn_out, nullptr, w_post_ffw2, w_post_ffw,
+                           layer_scale, eps, dim, ffn_moe_out, combined_out,
+                           post_norm_out, x_out, red);
 }
 
 __global__ void FfnTailRowsKernel(
@@ -243,12 +273,42 @@ __global__ void FfnTailRowsKernel(
     float* __restrict__ x_out) {
   __shared__ float red[kThreads];
   const std::size_t off = static_cast<std::size_t>(blockIdx.x) * dim;
-  FfnTailRow(moe + off, m + off, attn_out + off, w_post_ffw2, w_post_ffw,
-             layer_scale, eps, dim,
-             ffn_moe_out != nullptr ? ffn_moe_out + off : nullptr,
-             combined_out != nullptr ? combined_out + off : nullptr,
-             post_norm_out != nullptr ? post_norm_out + off : nullptr,
-             x_out + off, red);
+  FfnTailRow<float, false>(
+      moe + off, m + off, attn_out + off, nullptr, w_post_ffw2, w_post_ffw,
+      layer_scale, eps, dim,
+      ffn_moe_out != nullptr ? ffn_moe_out + off : nullptr,
+      combined_out != nullptr ? combined_out + off : nullptr,
+      post_norm_out != nullptr ? post_norm_out + off : nullptr, x_out + off,
+      red);
+}
+
+__global__ void FfnTailRowsHalfKernel(
+    const float* __restrict__ moe, const __half* __restrict__ dense,
+    const float* __restrict__ attn_out, const float* __restrict__ w_post_ffw1,
+    const float* __restrict__ w_post_ffw2, const float* __restrict__ w_post_ffw,
+    const float* __restrict__ layer_scale, float eps, std::size_t dim,
+    float* __restrict__ x_out) {
+  __shared__ float red[kThreads];
+  const std::size_t off = static_cast<std::size_t>(blockIdx.x) * dim;
+  FfnTailRow<__half, true>(moe + off, dense + off, attn_out + off, w_post_ffw1,
+                           w_post_ffw2, w_post_ffw, layer_scale, eps, dim,
+                           nullptr, nullptr, nullptr, x_out + off, red);
+}
+
+__global__ void NormRowsHalfKernel(const float* __restrict__ x,
+                                   const float* __restrict__ w, float eps,
+                                   std::size_t dim, __half* __restrict__ out) {
+  __shared__ float red[kThreads];
+  const std::size_t off = static_cast<std::size_t>(blockIdx.x) * dim;
+  const float* row = x + off;
+  __half* dst = out + off;
+  float sum_sq = 0.0F;
+  SquareSumTree(row, dim, red, &sum_sq);
+  const float inv_rms = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
+  for (std::size_t i = threadIdx.x; i < dim; i += kThreads) {
+    const float ww = (w != nullptr) ? w[i] : 1.0F;
+    dst[i] = static_cast<__half>(NormValue(row[i], inv_rms, ww));
+  }
 }
 
 // Device helpers copied from the rows-verify GEMV so this file can run that
@@ -745,6 +805,49 @@ Gemma4Status Gemma4FfnTailRows(const float* moe, const float* m,
   FfnTailRowsKernel<<<rows, kThreads, 0, stream>>>(
       moe, m, attn_out, w_post_ffw2, w_post_ffw, layer_scale, eps, dim,
       ffn_moe_out, combined_out, post_norm_out, x_out);
+  return Launched();
+}
+
+Gemma4Status Gemma4AttnTailRowsHalf(
+    const __half* o, const float* x, const float* w_post_attn,
+    const float* w_ffn_norm, const float* w_router_scale, float router_s,
+    const float* w_pre_ffw2, float eps, std::size_t dim, std::uint32_t rows,
+    float* attn_out, __half* m_out, float* router_in_out, __half* moe_in_out,
+    hipStream_t stream) {
+  if (o == nullptr || x == nullptr || w_router_scale == nullptr ||
+      attn_out == nullptr || m_out == nullptr || router_in_out == nullptr ||
+      moe_in_out == nullptr || dim == 0 || rows == 0) {
+    return Gemma4Status::kBadArgument;
+  }
+  AttnTailRowsHalfKernel<<<rows, kThreads, 0, stream>>>(
+      o, x, w_post_attn, w_ffn_norm, w_router_scale, router_s, w_pre_ffw2, eps,
+      dim, attn_out, m_out, router_in_out, moe_in_out);
+  return Launched();
+}
+
+Gemma4Status Gemma4FfnTailRowsHalf(
+    const float* moe, const __half* dense, const float* attn_out,
+    const float* w_post_ffw1, const float* w_post_ffw2, const float* w_post_ffw,
+    const float* layer_scale, float eps, std::size_t dim, std::uint32_t rows,
+    float* x_out, hipStream_t stream) {
+  if (moe == nullptr || dense == nullptr || attn_out == nullptr ||
+      w_post_ffw1 == nullptr || layer_scale == nullptr || x_out == nullptr ||
+      dim == 0 || rows == 0) {
+    return Gemma4Status::kBadArgument;
+  }
+  FfnTailRowsHalfKernel<<<rows, kThreads, 0, stream>>>(
+      moe, dense, attn_out, w_post_ffw1, w_post_ffw2, w_post_ffw, layer_scale,
+      eps, dim, x_out);
+  return Launched();
+}
+
+Gemma4Status Gemma4NormRowsHalf(const float* x, const float* w, float eps,
+                                std::size_t dim, std::uint32_t rows,
+                                __half* out, hipStream_t stream) {
+  if (x == nullptr || w == nullptr || out == nullptr || dim == 0 || rows == 0) {
+    return Gemma4Status::kBadArgument;
+  }
+  NormRowsHalfKernel<<<rows, kThreads, 0, stream>>>(x, w, eps, dim, out);
   return Launched();
 }
 

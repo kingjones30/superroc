@@ -88,7 +88,7 @@ Text serving defaults match llama.cpp for context and generation length:
 | `--context` | `0`: native context from model metadata, per session; the largest that fits when the GPU has less free memory |
 | `--max-tokens` | `-1`: until EOS or remaining context is exhausted |
 | `--sessions` | `1` |
-| Thinking / reasoning effort | Enabled; Qwen `xhigh`, DeepSeek `high` |
+| Thinking and its level | The start level of the model ([table](#reasoning-controls)) |
 
 A GPU that cannot hold the context for every session first reads long prompts in
 smaller passes: 2048, 1024 or 512 tokens instead of 4096. The working memory shrinks
@@ -129,61 +129,37 @@ setting independently, including when changing thinking mode.
 | DeepSeek V4 Flash 0731 (agentic) | 1.0 | 0.95 | 0 | 0 |
 | Qwen3.8 27B / Flash-Next, Qwen4, thinking | 1.0 | 0.95 | 20 | 0 |
 | Qwen3.8 27B / Flash-Next, Qwen4, thinking off | 0.7 | 0.8 | 20 | 1.5 |
+| Agent Venus 35B, thinking on or off | 1.0 | 0.95 | 20 | 0 |
 | Ling 3 | 0.6 | 0.95 | 20 | 0 |
 | Raon 1 | 1.0 | 0.95 | 20 | 0 |
 
 Every other model takes the values its file recommends (`general.sampling.temp`,
 `top_k`, `top_p`, `min_p`, `penalty_repeat` and `penalty_last_n`): Gemma 4 and
 Muse Glimmer files carry 1.0 / 0.95 / 64, Inkling 2 Mini 1.0 / 1.0 / 50. Files
-without these keys get their makers' values for Flint (1.0 / 0.95 / 20) and
-NemoChonk (1.0 / 1.0 / 0, min-p 0.005) and are served greedy otherwise.
+without these keys get their makers' values for Flint (1.0 / 0.95 / 20),
+NemoChonk (1.0 / 1.0 / 0, min-p 0.005), Gemma 4 and Muse Glimmer (1.0 / 0.95 / 64)
+and Inkling 2 Mini (temperature 1.0), and are served greedy otherwise.
 `--temperature 0` serves any model greedy.
 Min-p and frequency penalty default to zero; repetition penalty is 1.0.
 AR and DFlash2/MTP/DSpark use the same target defaults.
 Use `--temperature 0` or request `"temperature": 0` for greedy
 output; `bench` remains greedy by default. Audio and image generation retain
 their own settings.
-Use `--think off` or request `"reasoning_effort": "none"` to disable thinking.
-Some models open their thought themselves instead of finding it open at the end
-of the prompt: Inkling 2, Flint, NemoChonk, Gemma 4 and the small LFM2.5 models.
-Inkling 2's lowest effort still opens one.
-With thinking off the engine closes a block such a model opens at once, empty, and
-lets no other open, so the model goes on with a tool call or the answer.
-Behind an empty block Inkling 2 Mini says that it has no such tool and ends its
-reply without the call. With thinking off (or a budget of 0) and tools on offer its
-prompt therefore ends in a closed thought, "The tools above are mine to use. If one
-fits, I call it now.": of 24 tasks for one of three tools it then called the right
-one in all, and none for ten plain questions.
-The templates of Flint and the small LFM2.5 models have no switch. Behind an empty
-block Flint does its thinking in the answer, and LFM2.5 8B-A1B answers without the
-tool that the question needs; with thinking off or a budget of 0 their prompt
-therefore ends in the closed thought "No thinking needed.", which a repetition
-penalty does not count. Flint then calls tools
-as it does when it thinks, but answers some reckoning questions less well: of 20
-short ones Flint 1.1 had 20 right with thinking on and 19 with thinking off, at
-temperature 0. A `reasoning_budget_tokens` counts from the block the model opens, on every
-turn of a chat and with tools offered, and works the same way once it is spent.
-A reply that starts with its answer or a tool call is not counted and not cut.
+How thinking is set, and what each model makes of it, stands under
+[Reasoning controls](#reasoning-controls).
+A `reasoning_budget_tokens` counts from the block that a model opens itself, on every
+turn of a chat and with tools offered. A reply that starts with its answer or a tool
+call is not counted and not cut.
 Muse Glimmer writes messages, each to itself (its thought), to the user or to a
-tool. With thinking off the prompt opens the message to the user; with tools on
-offer it ends behind an empty thought instead, and the model chooses between the
-answer and a call. Of 20 questions that need a tool and 20 that need none, with
-four tools on offer at temperature 0, Glimmer 1.5 called for all of the first
-and none of the others, Glimmer 1.0 for 18 and none. The two are requests to say
-in a sentence what it will do and then to call: Glimmer 1.0 says the sentence
-and ends its reply. `"tool_choice": "required"` makes it call, but the one of
-them that was tried got a call of `run_command` that echoes the sentence. A
-`reasoning_budget_tokens` of 16 cuts the thought before the model has chosen:
-Glimmer 1.0 then called for 19 of the 20 and for one of the others, Glimmer 1.5
-for ten of ten and for three of ten that need no tool. With thinking off it
-called for none of those. With tools a `reasoning_budget_tokens` of 0 is the
-same as thinking off. A function named `self` is offered but its call cannot
-come back: what the model writes to `self` is its thought, so a call of it
-stands in `reasoning_content`, and a `tool_choice` that asks for it is refused.
+tool. A `reasoning_budget_tokens` of 16 cuts the thought before the model has chosen
+between a call and the answer: of 20 questions that need a tool and 20 that need none,
+with four tools on offer at temperature 0, Glimmer 1.0 then called for 19 of the first
+and for one of the others, Glimmer 1.5 for ten of ten and for three of ten. A function
+named `self` is offered but its call cannot come back: what the model writes to `self`
+is its thought, so a call of it stands in `reasoning_content`, and a `tool_choice` that
+asks for it is refused.
 With a function whose name begins with `self` (`self_check`) on offer, a model
 that wants to think again after a spent budget can end up calling that function.
-DeepSeek maps `minimal`/`low` to `low`, `medium`/`high`/`xhigh` to `high`,
-and `max` to `max`.
 The [functional suite](../tests/functional/README.md) with
 `--suite sampling-defaults --sampling-preset qwen38` (or
 `deepseek4`) compares omitted and explicit settings, including C2 replay.
@@ -373,6 +349,9 @@ The attention of a prompt pass computes with one half-precision number each for
 queries, keys and weights. `SUPERROC_G4_LEAN_ATTENTION=0` adds a second one that
 carries what the first rounds away, at twice the products.
 
+The rows between the kernels of a prompt block of Gemma 4 26B stay in 16 bits as well; `SUPERROC_G4_HALF_ROWS=0` keeps
+32 bits.
+
 Gemma 4 31B also drafts with a block drafter
 (`--speculative dflash2 --dflash-model <file>`). A turn whose whole prompt comes
 from the cache, or a long chat restored after another one, runs without the
@@ -558,12 +537,20 @@ progress for `--stall-timeout-ms`, however many pictures a prompt has.
 `"detail": "low"` makes a picture cheaper for everybody.
 
 `SIGINT` and `SIGTERM` cancel active requests and drain accepted disk writes
-before exiting. `--cache-disk` is on by default (`auto`): an automatic
+before exiting. The pass that runs on the GPU is finished first, also during the
+warm-up; while the weights load, a signal ends the process at once. A second
+signal is ignored until all requests have ended. Behind the log line
+`event=shutdown_finishing` it ends the process at once, and conversations that
+are not on the disk by then are lost (`event=shutdown_at_once`).
+`--cache-disk` is on by default (`auto`): an automatic
 per-model directory under the user cache dir, falling back to RAM only with a
 warning. It is sized from the loaded model, 8 to 32 GiB and at most a quarter of
 the free space ([how](KV-CACHE.md#the-disk-tier)); `--cache-disk-bytes N` sets
 the size by hand. `--cache-disk off` turns the tier off and an explicit `DIR` keeps the
-strict behaviour.
+strict behaviour. A server that starts removes the conversations that other
+models and other route names left in the automatic directories and nobody used
+for 30 days; `--cache-disk-expire-days N` sets another number, 0 keeps them
+([what counts as used](KV-CACHE.md#the-disk-tier)).
 
 On Flash-Next, `--cache-disk-bytes` counts every file the cache manages,
 including temporary files of unfinished writes and files a crash left
@@ -583,6 +570,10 @@ Flash-Next ignores `--cache-disk-staging-bytes` and logs
 internal 1 MiB pinned buffer, piece by piece; a larger buffer did not change
 restore or write speed and took pinned RAM and device heap from the cache and
 the sessions. Remove the option from Flash-Next command lines.
+
+With `SUPERROC_KVC_SHARED=1` in the server's environment the other models write
+the earlier rows of a growing chat only once
+([how](KV-CACHE.md#the-disk-tier)). It is off by default.
 
 For the other models, `--cache-disk-staging-bytes 0` (the default) selects the
 smaller of one eighth of available host RAM after model/session loading
@@ -710,11 +701,71 @@ it logs a `queue_budget_exceeded` warning and starts anyway.
 
 ### Reasoning controls
 
-`--think auto` uses the model's default. Qwen27B and Flash-Next match the
-official Jinja: thinking enabled, `xhigh` effort, prior reasoning preserved.
-Use `--think off` or `chat_template_kwargs.enable_thinking=false` for direct
-answers. DeepSeek defaults to thinking with `high` effort. Quality comparisons
-must use the same reasoning mode and effort.
+A model starts at the level of the table when a request says nothing, and a request can
+change it. That is the maker's default, with three exceptions: Muse Glimmer 1.5, Muse
+Glimmer 1.0 and Inkling 2 Mini start at `low`, because they think long at their maker's
+default. Inkling 2 Mini solved 31 of 32 coding tasks at `low` and at `high`, in 12.6 and
+35.7 seconds a task. The maker of Muse Glimmer recommends `high` or `xhigh` for complex
+problems, coding and agents: ask for it where the answer matters more than the time. The
+levels are the ones that the maker's own chat template knows, weakest first.
+
+| Model | Levels | Default | Can be turned off |
+| --- | --- | --- | --- |
+| Qwen4 | low, high, xhigh | high | yes |
+| Agent Venus 35B | low, high, xhigh | xhigh | yes |
+| Qwen3.8 27B, Flash-Next | low, medium, xhigh | xhigh | yes |
+| Qwen3.8 files whose template has no levels | - | on | yes |
+| Gemma 4 | - | off | yes |
+| Muse Glimmer 1.5 | low, medium, high, xhigh | low (maker: xhigh) | no |
+| Muse Glimmer 1.0 | low, medium, high, xhigh | low (maker: high) | no |
+| NemoChonk | low, high, max | high | no |
+| Inkling 2 Mini | minimal, low, medium, high, xhigh, max, or a number above 0, up to 0.99 | low (maker: high) | no |
+| Flint | - | the model decides | no |
+| LFM2.5 24B | - | on | no |
+| LFM2.5 8B, 1.2B Thinking | - | the model decides | no |
+| DeepSeek V4 Flash 0731 | low, high, max | high | yes |
+| Ling 3 | - | on | yes |
+| Raon 1 | - | on | yes |
+| Other models that think | - | on | yes |
+| Models that never think | - | off | no |
+
+- A level that the maker has reaches the model as it is.
+- Any other level becomes the nearest one of the row, and the higher one of two that are
+  as near. DeepSeek is the exception: its maker maps `xhigh` to `high`.
+- Thinking off is thinking off where the maker has a way to say it. A model without one
+  always thinks, and an application cannot turn that off: the wish has no effect, and the
+  model runs as if nobody had said it. For shorter thoughts ask for a lower level. A token
+  limit of 0 is thinking off as well. A limit above 0 still ends the thought of any model.
+- Inkling 2 Mini also takes a number, and Muse Glimmer 1.0 any word, in
+  `chat_template_kwargs.reasoning_strength`.
+- Flint decides itself whether a reply starts with a thought. Where a request asks it to
+  think, the prompt opens the thought.
+
+The answer says what the model ran with, in a header that comes before the first byte of
+a stream, on Chat Completions, Responses, Messages, `/api/chat` and `/api/generate`:
+
+```
+X-SuperRoc-Reasoning: applied=high; asked=high; source=request
+```
+
+`applied` is what the template got: a level, `on`, `off`, or `model` where the model
+decides itself. `asked` is the word that was sent (`off` for every way to say off, `on`
+for a switch, `-` for nothing). `source` says whose word counts: `request`, `server` (its
+flags, or the start level of a model that starts below its maker's default) or `maker`.
+Muse Glimmer 1.5 answers a request for off with `applied=low; asked=off; source=server`.
+Where the two differ, the log says why, once for each pair. Responses also repeats the
+level in `reasoning.effort`, where that API has a word for it. `/props` and `/api/show`
+list the loaded model's row of the table:
+
+```json
+{"reasoning": {"levels": ["low", "medium", "high", "xhigh"], "default": "low", "can_turn_off": false, "maker_default": "xhigh"}}
+```
+
+`SUPERROC_FORCE_THINK_OFF=1` turns thinking off for the models without an off too: the
+server closes the thought for them, at the end of the prompt and in earlier turns. Expect
+worse answers. Flint 1.1 solved 19 of 30 programming tasks behind a closed thought and 44
+of 45 with its own, and Inkling 2 Mini behind an empty one says that it has no such tool.
+Quality comparisons must use the same reasoning mode and level.
 
 Chat Completions, Messages, Responses and `/api` read the same settings,
 whichever of the common names a client uses. A field that is absent or null
@@ -743,8 +794,7 @@ leaves its part to the server's flags, and those leave it to the model.
 - A field that looks like a thinking setting and is not in the table is not an
   error. The log names it once: `request field '...' is not a thinking setting
   this server reads`.
-- On a model whose thinking cannot be turned on or off the settings have no
-  effect; the log says so once at the start.
+- On a model that does not think the settings have no effect; the log says so.
 - Raw prompts (`/v1/completions`, `/completion`) have no template, so thinking
   settings do nothing there: `reasoning`, `reasoning_effort`, `thinking` and
   `chat_template_kwargs` are a 400, the other names a line in the log.
@@ -772,9 +822,10 @@ Thinking off, for each way in:
 | `superroc prompt`, `superroc chat` | `--think off` |
 
 `--reasoning-budget N` caps reasoning at N tokens on Chat, Responses and
-Messages requests, as in llama.cpp: `-1` (the default) is unlimited and `0`
-ends reasoning at once. A request overrides it with one of the limits above,
-where `-1` keeps the server default. `thinking.budget_tokens` counts when
+Messages requests, as in llama.cpp: `-1` (the default) is unlimited and `0` is
+thinking off. A request overrides it with one of the limits above,
+where `-1` keeps the server default, and a request with a shorter reply ends the
+thought in time for an answer (see below). `thinking.budget_tokens` counts when
 `thinking.type` is not `disabled`; Messages needs it positive and takes it only
 with `enabled`. Once the budget is spent and the last token completes its UTF-8
 character, the model's reasoning end is forced: `\n</think>` for Qwen,
@@ -799,8 +850,7 @@ cut that much earlier. A budget too short for them and one token of thought cuts
 without them. They are not written at a budget of 0, with thinking off, or when the
 model ends its thought itself.
 
-Three settings of the operator, all off by default, help with a model that thinks for
-too long.
+The following controls for long thoughts are off by default.
 
 `SUPERROC_REASONING_ANSWER_WATCH=<times>:<gap>`, for example `3:200`, ends a thought
 that has its answer and goes on. The server reads the thought as it grows; when it
@@ -834,13 +884,88 @@ Gemma 4 except behind a tool result) runs without them, and the log says so once
 `SUPERROC_THINK_LOG=<absolute path>` writes one JSON line for every finished reply that
 held a thought: time (UTC), model, the thinking controls in force, the counts of prompt,
 thought and reply tokens, how the reply finished, what ended the thought (`none` for the
-model itself, `budget`, `loop_guard`, `answer_watch`), the seconds from the first token
+model itself, `budget`, `loop_guard`, `answer_watch`, `decider`), the seconds from the first token
 to the end of the thought, the thought, and the first 2,000 characters of what followed.
 **The file holds the content of conversations.** It is meant for the owner of the
 machine. It is created readable by its owner only and is only appended to; a link or a
 file that others may use is refused: the log stays off and the server says so. The prompt is
 counted, not written. A file that cannot be written never stops the server or a reply:
 the log says so once.
+
+#### Reasoning decider
+
+For Chat Completions, `"tool_repeat_guard":["write_file"]` lets the server
+answer without tools for one turn after three consecutive identical calls
+and results. Only list tools whose identical results mean no progress.
+Each round must have one linked, distinct call ID, identical assistant text,
+the same typed arguments in the same order and a nonblank matching result.
+Results containing only Unicode whitespace leave tools available.
+Numbers must have identical JSON spelling, including in nested arguments.
+Whitespace and equivalent string escapes may differ. When argument strings
+differ and either exceeds 128 KiB, the guard leaves tools available.
+The detector skips oversized history fields, images and tool results with
+file attachments. Assistant messages and tool results must match part by
+part, including each text part’s type and boundaries. Missing and null
+assistant content both count as empty. The guard keeps the history intact
+and removes all offered tools for that one response,
+so avoid this option for polling or workflows that need a different tool
+immediately. Forced tool use, explicit parallel requests, schemas and team
+requests bypass the guard. Omit the field to keep the default behavior.
+It cannot stop repetition inside one reply. For one JSON action per reply
+use a matching `response_format` with a single object schema.
+
+The experimental `reasoning_decider` request field acts only on newly generated
+thought tokens. Start with `observe`. Compare correct final answers and time to
+answer on your own questions before enabling intervention. Early closure can
+interrupt a useful correction. No mode switches thinking on or raises a budget.
+
+| Request value | Effect |
+| --- | --- |
+| `off` | Default. Also overrides server observation. |
+| `observe` | Reports repeated reasoning spans and stable choices. Never forces a token. |
+| `loops` | Ends the thought after four consecutive, identical copies of a block of 16 to 256 tokens. |
+| `close` | Ends the thought when the classifier predicts a stable multiple-choice answer. |
+
+Set `SUPERROC_REASONING_DECIDER=observe` for server-wide observation. The
+request wins. Existing operator settings `SUPERROC_REASONING_LOOP_GUARD` and
+`SUPERROC_REASONING_ANSWER_WATCH` take precedence and run independently of this
+request field. The decider skips tools, structured output, images, continued
+conversations, messages with backticks or tilde fences, and requests with
+thinking disabled. Only the generated thought can be cut. A cut uses the
+model's normal closing sequence and any configured closing words. Use `off`
+where repeated passages in a thought are intentional.
+
+For example, send this body to `/v1/chat/completions` with your served model ID.
+
+```json
+{
+  "model": "your-model",
+  "messages": [{"role": "user", "content": "Which is even?\nA. three\nB. four\n\nAnswer: <letter>"}],
+  "enable_thinking": true,
+  "reasoning_decider": "observe",
+  "temperature": 0
+}
+```
+
+The classifier requires choices labelled `A. `, `B. ` and so on through at most
+`J. `, each on its own line, and the literal final line `Answer: <letter>`.
+It leaves other formats alone. The decider counts a cued letter followed by
+a period or exclamation mark, optionally after "is correct", "is right" or
+"is the answer". It waits for punctuation even across token boundaries.
+Questions cannot close thinking. Ambiguous continuations break the streak.
+A small CPU logistic regression estimates
+agreement with the eventual choice using repeated statements at least 200
+characters apart, earlier changes, explicit answer wording, thought length
+and the span of the agreement. It cannot assess correctness. It uses a
+shared vocabulary text table and needs no extra model file. Observation and
+intervention may change which speculative decoding paths are available.
+
+On eligible requests the completion log includes `decider`, `choice_at`
+(first stable choice), `choice_closed` (closure started), `repeated_at`
+(first exact pair), `stalled_at` (four exact copies), and `stall_period`
+(block length). Positions count generated reasoning tokens from one. Zero
+means no signal or that the mode did not check for it. `loop_guard_fired=1`
+reports an actual loop intervention. These fields contain no thought text.
 
 On LFM2 and LFM2.5 a required tool call (`tool_choice` `required` or a named
 tool) begins with the call. Such a reply has no reasoning, whatever the request
@@ -852,10 +977,20 @@ counted: `completion_tokens_details.reasoning_tokens` on Chat,
 `output_tokens_details.thinking_tokens` on Messages. It is 0 when the reply has
 no reasoning.
 
-Request budgets must fit a signed 32-bit integer. A budget larger than
-`max_tokens` is accepted and never reached. The server does not automatically
-reserve part of `max_tokens` for the answer: clients must set a smaller
-reasoning budget when they need that room.
+Request budgets must fit a signed 32-bit integer. A budget of the request that is
+larger than its `max_tokens` is accepted and never reached: the server does not
+change what a client asks for, so a client sets a smaller budget when it needs room
+for the answer. The server's own limit, from `--reasoning-budget` or a recipe, makes
+that room itself. Where the reply has a length of 512 tokens or more, from the request
+(`max_tokens`, `max_completion_tokens`, `max_output_tokens`, `num_predict`) or else from
+`--max-tokens`, a quarter of it stays for the answer, at least 256 and at most 2048
+tokens, and the thought ends that much earlier: with `--reasoning-budget 8000`, a
+request with `"max_tokens": 6000` thinks for at most 4500 tokens. Its completed line in
+the log then says `reasoning_budget=4500 reasoning_budget_shortened_from=8000`. A shorter
+reply, one without a length and a server without a limit work as before.
+In team mode each worker uses its own reply length. When the lead resumes, the
+server uses the remaining length. A client-supplied thinking limit stays in effect
+across all those turns.
 
 When a model's vocabulary cannot carry out a request to turn thinking off or to
 limit it, the server logs `event=reasoning_control_unavailable` once and serves
@@ -1120,8 +1255,9 @@ server with no proxy in between:
 
 | Route | Reply |
 |---|---|
-| `GET /api/version` | `{"version"}` |
-| `GET /api/tags` | the served model |
+| `GET /`, `HEAD /` | a line that says the server runs; needs no API key |
+| `GET /api/version` | `{"version"}`; also with `HEAD` |
+| `GET /api/tags` | the served model; also with `HEAD` |
 | `GET /api/ps` | the served model while it is loaded and ready, else an empty list |
 | `POST /api/show` | context length and capabilities (`thinking` for a model whose thinking a request can turn on and off); `NAME:latest` names the served model as `NAME` does |
 | `POST /api/chat` | `messages` (text, `images`, tool calls and tool results) -> `message` lines |
@@ -1132,6 +1268,12 @@ tools, reasoning, prompt caching and scheduling are the ones
 `/v1/chat/completions` uses. A reply streams unless `"stream": false`; every
 line carries `model`, `created_at` and `done`, and the last one adds
 `done_reason`, `total_duration`, `prompt_eval_count` and `eval_count`.
+A request without `messages`, or without a `prompt` and `images`, asks to load
+the model: it is answered at once with one line without text whose
+`done_reason` is `load`, also with `"keep_alive": 0`, because the server keeps
+its model. `"logprobs": true` adds a `logprobs` list to the lines, one entry
+for each token with `token`, `logprob` and `bytes`; `top_logprobs` (0 to 20)
+adds that many likely tokens to each entry.
 `options` maps `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`,
 `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`
 and `num_predict` (the token limit; a negative value keeps the server's).
@@ -1177,8 +1319,23 @@ with
 no native effect are accepted and ignored so conforming clients interoperate
 (for example Codex): `include`, `reasoning.summary`, `text.verbosity`,
 `client_metadata` and `prompt_cache_key`.
-`store` and `background` must be false or null when present; server-side
-conversations and `previous_response_id` remain unsupported.
+
+The defaults of the API itself are accepted where they change nothing here:
+
+| Field | Accepted | Refused |
+| --- | --- | --- |
+| `store` | `true` and `false`. No response is kept, and every reply says `"store": false` | |
+| `truncation` | `"disabled"`: a prompt that does not fit is an error (`context_length_exceeded`) | `"auto"`: the server does not drop older items |
+| `stream_options` | `{"include_obfuscation": false}` | `true`: the server adds no padding to its events |
+| `background` | `false` | `true` |
+| `previous_response_id`, `conversation` | `null` | any value: send the earlier items in `input` |
+
+`top_logprobs` (0 to 20) and `include: ["message.output_text.logprobs"]` return the
+log probability of every token of the answer, with that many alternatives: in
+`logprobs` of the `output_text` part, and in a stream in every
+`response.output_text.delta`. Either one of the two is enough; `top_logprobs: 0`, the
+API's default, asks for nothing by itself. Reasoning items have
+no place for them, and `NAME:team` does not return them.
 
 Function-call output accepts either a text string or an array of `input_text`
 and `input_image` parts. Images stay inside the corresponding tool result;
@@ -1190,7 +1347,8 @@ Chat Completions also accepts `image_url` parts in `role:"tool"` content.
 Existing text-string outputs keep their prompt representation. Images remain
 unsupported in assistant/system/developer messages; `detail` may be `"auto"`,
 `"low"`, `"high"` or `"original"` (the model's own resolution policy; NemoChonk
-uses a smaller size for `"low"`), and file IDs and `input_file` parts remain unsupported.
+uses a smaller size for `"low"`), and file IDs remain unsupported. For
+`input_file` see [Text files](#text-files).
 
 Responses report `incomplete` with reason `max_output_tokens` when generation
 hits its limit. Otherwise they report `completed`. `stream: true` sends typed
@@ -1220,8 +1378,8 @@ The other compatibility routes are deliberately limited:
 
 | Route | Supported request | Output limit |
 | --- | --- | --- |
-| `/v1/completions` | One prompt string, buffered or SSE completion | `max_tokens` |
-| `/v1/messages` | Text, image, thinking and tool blocks, optional text system instructions and custom tools; buffered or SSE | `max_tokens` |
+| `/v1/completions` | Raw prompts as text or token ids, buffered or SSE completion, scoring of a given text | `max_tokens` |
+| `/v1/messages` | Text, image, document (text), search result, thinking and tool blocks, optional text system instructions and custom tools; buffered or SSE | `max_tokens` |
 | `/completion` | One prompt string, non-streaming completion | `n_predict` |
 
 All four routes validate the loaded model, positive integer limits and shared
@@ -1242,7 +1400,14 @@ before the `text` block, with an empty `signature`, for every accepted
 `thinking.display` (`summarized`, `omitted` or `updates`). Replay assistant
 `thinking` blocks unchanged so later turns reuse the cached prompt.
 `output_config.effort` (`low`, `medium`, `high`, `xhigh` or `max`) sets the
-reasoning effort used while thinking is on; it never enables thinking. Other
+reasoning effort used while thinking is on; it never enables thinking.
+`output_config.format` (`{"type":"json_schema","schema":…}`) holds the reply to a
+JSON schema, with the rules of [Structured output](#structured-output): the JSON is the
+text of the `text` block, and a thought before it is free. Its beta name
+`output_format` is read the same way, with two differences: beside
+`output_config.format` it is not read, and a schema or a model with which it cannot
+be honoured does not fail the request, which is answered without it and leaves
+a line in the log with the reason. Other
 `output_config` members are rejected. Messages maps custom `tools`
 (`input_schema`) and `tool_choice` (`auto`, `any`, `tool`, `none`, with
 `disable_parallel_tool_use`) onto the Chat tool path, so framing, schema
@@ -1252,7 +1417,25 @@ the following `tool_result` blocks. Server tools such as `web_search` are
 rejected. Messages accepts `image` blocks in user turns and in `tool_result`
 content, with a `base64` source (PNG, JPEG or WebP) or an HTTPS `url` source,
 under the same limits and model requirements as Chat Completions images;
-images in assistant turns, `file` sources and `document` blocks are rejected.
+images in assistant turns and `file` sources are rejected.
+
+`document` blocks with a `text` or `content` source and `search_result` blocks are
+read in user turns and in `tool_result` content. Their text goes into the prompt where
+the block stands, with the title in front:
+
+```text
+<document>
+<title>My Document</title>
+<context>What the client says about it.</context>
+The grass is green.
+</document>
+```
+
+A `search_result` has a `<source>` line in place of `<context>`. A PDF or stored
+file (`base64`, `url` or `file` source) is refused: send its text. The server
+returns no citations, so `citations: {"enabled": true}` is refused as well.
+`redacted_thinking` blocks in assistant turns are accepted and left out of the prompt:
+only the service that wrote them can read them.
 Completions routes accept `stop`;
 Messages accepts `stop_sequences`. Responses has no stop-sequence field.
 `POST /v1/messages/count_tokens` accepts the same text, images, system, thinking and
@@ -1322,6 +1505,18 @@ ordinary continuation.
 - `stream`
 - `stream_options.include_usage`
 - `return_progress` (see [Prompt progress](#prompt-progress))
+- `continue_final_message` (boolean, default false): the model goes on with the
+  text of the last message instead of beginning a reply. That message must be an
+  assistant's, with text and without tool calls. The reply holds only the new
+  part, so put it behind the text you sent. The prompt ends with the text as
+  the model's template writes a finished message: most templates take white
+  space off its ends, and its thought is closed or left out, whatever the
+  request says of thinking (send the message's own thought as
+  `reasoning_content`). `add_generation_prompt` changes nothing. A request is
+  refused with a 400 when it also has a `response_format` or a required tool
+  call, with a `:team` model, and on models that cannot do it yet:
+  DeepSeek V4, Flint, Inkling 2, Ling 3, Llama, Muse Glimmer, NemoChonk,
+  North and Raon 1
 - `logprobs` (boolean) and `top_logprobs` (0 to 20): the log probability of each
   generated token and of the most likely alternatives. `logprobs.content` lists
   every generated token in order, reasoning tokens included, so with thinking
@@ -1352,6 +1547,55 @@ ordinary continuation.
 
 Streaming objects use `chat.completion.chunk` and end with the compatibility
 sentinel expected by common clients.
+
+### Text files
+
+A Chat Completions message may hold a part
+`{"type": "file", "file": {"filename": "a.csv", "file_data": "data:text/csv;base64,..."}}`
+and a Responses message or function output a part
+`{"type": "input_file", "filename": "a.csv", "file_data": "..."}`. `file_data`
+is base64, with or without the data URL in front. The text goes into the prompt
+where the part stands, between `<document>` lines and with the file's name, as
+the documents of `/v1/messages` do. Any text in UTF-8 is read: plain text,
+Markdown, CSV, JSON, source code. The bytes decide, not the media type. A PDF
+or another binary file is refused, and so are `file_id` and `file_url`: this
+server stores and fetches no files.
+
+### Prompts, lists and scoring a text
+
+`prompt` on `/v1/completions` is a text, a list of token ids, or a list of up to
+256 of either. Token ids are used as they are; a text gets the start token the
+model's file asks for. `n` (up to 8) gives several replies to each prompt; a
+`seed` goes up by one from reply to reply. `choices` follow the order of the
+prompts, each with its `n` replies, and `index` counts through them. As many
+run at once as the server has sessions.
+
+`echo: true` puts the prompt in front of the reply. With `logprobs` (0 to 5) as
+well, the model reads the prompt and reports its log probability for each token
+of it, before temperature, penalties and `logit_bias`. The first token has
+`null`, unless a start token stands in front of it. `max_tokens: 0` returns the
+prompt with its numbers and nothing else, which is how evaluation tools score
+an answer:
+
+```json
+{"model": "m", "prompt": "2 + 2 = 4", "max_tokens": 0, "echo": true, "logprobs": 1}
+```
+
+Score an instruction-tuned model in the form it was trained on. Gemma 4 26B is
+lost in a raw text behind its start token: the same 1,100 tokens of prose cost
+6.0 nats a token raw and 2.97 as the answer in a model turn, and it does not copy
+a text that is repeated twelve times (3.6 nats a token), which it does without
+error in a turn. A second implementation of the model gives the same numbers.
+Where a model is that undecided, the rounding of a pass moves a single number a
+lot: two ways of reading the raw text differ by 0.33 nats a token on average,
+those in the turn by 0.05, at the same total. Gemma 4 31B copies the raw text.
+
+Reading for the numbers is slower than an ordinary prompt, as every token needs
+a row of its own from the model. The numbers of the last 65,536 tokens read are
+kept, so a second answer to the same question, or the next question behind the
+same examples, only reads what is new; `cache_prompt: false` reads all of it
+again. `best_of` may be 1 or the same as `n`. `stream` and `return_progress`
+work with one prompt, `n` 1 and no `echo`; any other combination is refused.
 
 ### Prompt progress
 
@@ -1443,20 +1687,53 @@ labelled executed model state. Stops must be nonempty, at most 4 KiB each and
 16 KiB combined. Messages allows up to 64 sequences.
 
 Nullable Chat Completions defaults retain server settings, including sampling
-and token limits. `logprobs: false`, empty `logit_bias`,
+and token limits. `logprobs: false`,
 `response_format: {"type":"text"}` and `modalities: ["text"]` are accepted.
 Every text endpoint accepts and ignores the extra sampler fields some clients
 send (`mirostat*`, `typical_p`, `tfs_z`, `dynatemp_*`, `top_n_sigma`, `xtc_*`,
 `dry_*`) when they are null or off: `mirostat`, `dynatemp_range`,
 `top_n_sigma` and `xtc_probability` <= 0, `typical_p` and `tfs_z` >= 1,
 `dry_multiplier` 0. A value that turns one on returns `unsupported_sampling`.
-Token biases and audio output remain unsupported and return explicit errors.
+Audio output remains unsupported and returns an explicit error.
+
+`logit_bias` works on every text endpoint: an object of token ids as strings,
+each with a number from -100 to 100 that is added to the token's logit before
+penalties, temperature and the other filters (`{"464": -100}` keeps a token
+out, `100` leaves nearly nothing beside it). `/tokenize` gives the ids of a
+text; a word often has several, with and without a space in front. It also
+holds at temperature 0, for words a drafter proposed, beside a JSON schema or
+tools, and in the `logprobs` of the reply. The end that a thinking budget
+forces is not moved by it. A positive value costs speed, because each step
+then reads the whole row of the model's output on the host; values below 0 do
+so only in the steps where such a token would have won. A key that is not a
+token id of the model, or a number outside the range, is refused.
+
+### Calls written as text
+
+Some clients declare `tools` and also describe a text form of the call in their
+prompt, for example "reply with one JSON object `{"tool": ..., ...}`". A model
+that thinks first tends to follow the prompt: it writes that object into its
+answer, the client gets no `tool_calls`, and program code inside the object is
+often not valid JSON.
+
+`SUPERROC_TEXT_CALLS=1` (Gemma 4, off by default) turns such a text into a real
+call while it is written. The server holds the first words of an answer back
+until they are clear, a few tokens. When they open an object whose first key is
+`tool`, `name`, `function`, `action` or `tool_name` and whose value is a
+declared tool (also in a fenced block), it takes them back and lets the model go
+on behind the opening of a call of its own form; the log line is
+`event=text_call_opened`. Anything else is sent unchanged. It applies to chat
+requests with `tools` and automatic `tool_choice`, not with `response_format`,
+`logprobs` or a DFlash2 drafter, and only on Gemma 4 with its MTP drafter. A
+user who asks to *see* such an object as an example gets the call instead, which
+is why it has to be asked for.
 
 ### Structured output
 
 Chat Completions accepts `response_format: {"type":"json_object"}` or
 `{"type":"json_schema","json_schema":{"name":"Reply","strict":true,"schema":…}}`.
-Responses uses `text: {"format":{"type":"json_schema","name":"Reply","strict":true,"schema":…}}`.
+Responses uses `text: {"format":{"type":"json_schema","name":"Reply","strict":true,"schema":…}}`,
+Messages `output_config: {"format":{"type":"json_schema","schema":…}}`.
 The official SDK supports typed parsing and streaming through
 `client.chat.completions.parse/stream(response_format=Model)` and
 `client.responses.parse/stream(text_format=Model)`.
@@ -1467,12 +1744,11 @@ and counts toward the output budget. The schema stands in the prompt too, behind
 the system message, so a field's `description` tells the model what belongs in it
 (a unit, the meaning of an enum's values). Changing the schema changes the cache
 prefix.
-Flint, Inkling 2 and the small LFM2.5 models open their thought themselves: they
-think before the JSON when the request, or the server's own `--think on`,
-`--reasoning-effort` or `--reasoning-budget`, turns thinking on or sets a
-budget. Otherwise the reply is the JSON alone. With tools offered beside the
-format, Inkling 2 then starts with the JSON or a call; Flint and LFM2.5 think
-first, as they do by default, and `enable_thinking: false` keeps them from it.
+A model that [always thinks](#reasoning-controls) does so before the JSON too. Where such a
+request names a length (`max_tokens`) and no limit for the thought, half of the reply stays
+for the JSON. NemoChonk is the exception: it takes `json_object` without tools or pictures
+and then never thinks first, and the header says `applied=off`; asked to think, it refuses
+the format.
 Gemma 4 thinks in its `<|channel>thought ... <channel|>` channel: the schema
 holds the reply from the first token when thinking is off, and from behind
 `<channel|>` when it is on. Its tool calls stay free text and are parsed after
@@ -1509,6 +1785,11 @@ works while one request is generating, not while several do. So on Qwen4 and Fla
 request with a temperature and a `seed` goes without it whenever the server takes more than
 one request at a time (`-j`): its reply does not depend on who else is writing.
 
+For each place in a call the server works out once which tokens may come next, a few milliseconds each, and keeps the last
+16 of these masks for a set of tools. One call passes ten to twenty places, so the next call works most of them out again.
+`SUPERROC_GRAMMAR_MASKS=128` keeps more (16 to 512). A mask takes one byte per token of the vocabulary, and the server
+holds the masks of up to four sets of tools.
+
 A greedy reply takes the model's best token as it is when the grammar admits it: the
 masked choice would be the same, so no mask is built for it. In a pass that verifies a
 draft, the rows of such tokens are not copied to the host either.
@@ -1544,7 +1825,15 @@ Unsupported keywords, external references and unusable cycles are rejected.
 Schemas are limited to 2 MiB, 5,000 properties, 1,000 enum values and 120,000
 characters in names and enum/const strings. Patterns use ECMA-262 Unicode
 semantics; lookbehind, backreferences, inline flags and unbounded repetition
-of assertions are unsupported.
+of assertions are unsupported. All patterns of a request together may take
+about a second to compile: a date, an address or a file name takes a
+millisecond, repetitions inside repetitions (`(a{1,100}){1,100}`) take the
+whole of it and count as unsupported. A schema that leaves too many alternatives open
+at one place of the reply (dozens of `anyOf` strings that differ only in their
+patterns and lengths) ends its request with HTTP 400 `schema_too_complex`, or
+with that error in the stream when the reply has begun: every other request
+waits while the next tokens are looked up. A choice of 900 words needs a
+seventh of what is allowed.
 
 Function `strict:true` constrains tool arguments independently of the response
 schema. Chat Completions and Responses preserve the supplied parameter schema
@@ -1630,7 +1919,9 @@ Use appropriate HTTP status codes:
 - `499` client cancellation (`request_cancelled`): the recorded internal
   cancellation, and a buffered generation cancelled before it finished
 - `500` internal failure
-- `503` model or backend unavailable, or GPU context lost (`device_lost`)
+- `503` model or backend unavailable, no memory left for this request
+  (`out_of_memory`; the server goes on, and a request that fits is answered), or
+  GPU context lost (`device_lost`)
 
 Generation stops at the request budget or context capacity and reports a
 length finish reason when either limit is reached.
@@ -1649,7 +1940,9 @@ whitespace trimmed, later lines ignored); it is mutually exclusive with
 (exit status 2); the key never appears on the command line or in the logs (the
 debug options line reports `api_key=set-from-file`).
 
-Authentication covers every route, including health, metrics, audio, and video.
+Authentication covers every route, including metrics, audio, and video, except the
+probes `GET /health`, `GET /ready` (with their aliases) and `GET /`. The key is checked
+before the body of a request is read: without it the answer 401 comes at once.
 CORS preflight (`OPTIONS`) does not require credentials. Select the listen
 address with `--host`; it must be a numeric IPv4 or IPv6 address, not a host
 name. `--host ::` is dual-stack: it accepts IPv6 clients and IPv4 clients, and
@@ -1682,9 +1975,17 @@ as the bearer credential when it is set.
 
 Qwen and NemoChonk image inputs have no fixed image-count cap. Their expanded tokens must fit
 the model context; image-byte, pixel, request-body and read-time budgets still
-apply to the submitted history, including base64 images.
+apply to the submitted history, including base64 images. A JPEG that is stored in
+several passes (progressive) may read 134 million blocks of 8 x 8 values, all passes
+together: ten times what an ordinary one of 67 megapixels needs. Above that, and at the
+first damage in a JPEG, the request fails with status 400.
 
-The HTTP transport bounds connection count and request-body size. The scheduler
+The HTTP transport bounds connection count and request-body size. The head of a request
+has to arrive within 30 seconds. A body may take that long and one second more for every
+64 KiB received so far, so a client that sends nothing is dropped after 30 seconds,
+however large a body it has announced. While all connections are in use, further
+clients get status 503 at once; if 32 of them wait for that answer, the next are closed
+without one. The scheduler
 bounds admission and output buffering and propagates client cancellation to
 model runners. An in-flight GPU operation may finish before its request retires.
 See [CLI.md](CLI.md) for supported configuration flags.
@@ -1768,7 +2069,8 @@ Text streams defer HTTP headers until the scheduler admits the request and
 starts its prompt, or until the request has waited five seconds in the queue,
 whichever comes first. Chat's initial role and Responses lifecycle events are
 sent with them. Failures before that point return a JSON error with an
-appropriate 5xx status; device loss is 503 `device_lost`. Later failures, even
+appropriate 5xx status (400 for a schema that is too complex); missing memory
+is 503 `out_of_memory`, device loss 503 `device_lost`. Later failures, even
 before the first token, use terminal SSE errors. Heartbeats begin once headers
 commit, so long prefills and queue waits keep sending bytes. Explicit
 `return_progress: true` sends headers immediately and adds live prefill
@@ -1895,8 +2197,8 @@ failure still logs while a 4xx refusal, which logs at WARN (a 429 admission
 refusal included), is filtered out.
 
 The threshold also covers the lifecycle lines. `event=listening` (the bound
-address, auth mode and connection limits) and `event=shutdown_requested` (the
-signal that asked for a stop) are INFO-tier, so `--log-level=warn` and
+address, auth mode and connection limits), `event=shutdown_requested` (the
+signal that asked for a stop) and `event=shutdown_finishing` are INFO-tier, so `--log-level=warn` and
 `--log-level=error` start and stop with no output at all. Keep the default
 `info` for systemd units and CI that read the startup banner, or confirm boot
 with `GET /health` or `GET /ready`.

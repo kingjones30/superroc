@@ -8,10 +8,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
+#include "src/core/env.hpp"
+#include "src/core/hip/direct_step.hpp"
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"
@@ -458,6 +462,7 @@ void Project(QwenGpuArena& arena, const models::QwenTensorRef& weight,
                          arena.stream);
   CheckGpu("glimmer prefill dequant failed");
   bool ran = false;
+  DirectStepYield();
   if (arena.hipblaslt_gemm != nullptr && m >= 1024 && k >= 1024) {
     ran = arena.hipblaslt_gemm->RunBf16(arena.d_weights_bf16, bf16, y, batch, m,
                                         k, arena.stream);
@@ -914,9 +919,9 @@ bool HalfVerify(const models::QwenModelWeights& weights, std::size_t rows) {
 
 }  // namespace
 
-tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
+detail::PromptPass QwenGpuExecutor::GlimmerPromptPass(
     std::span<const tokenization::TokenId> prompt_tokens,
-    std::uint32_t start_pos, bool compute_logits) {
+    std::uint32_t start_pos, bool compute_logits, std::optional<int> half) {
   CheckReset();
   const auto& config = weights_.config;
   if (!config.attention_only) {
@@ -927,7 +932,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
   }
   const std::size_t batch = prompt_tokens.size();
   if (batch == 0) {
-    return 0;
+    co_return 0;
   }
   if (batch > arena_.GetMaxBatch()) {
     throw std::length_error("prompt chunk exceeds the GPU batch length");
@@ -966,7 +971,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
       if (hipStreamSynchronize(arena_.stream) != hipSuccess) {
         throw std::runtime_error("glimmer prefill synchronize failed");
       }
-      return 0;
+      co_return 0;
     }
     std::uint32_t next_token_id = 0;
     if (hipMemcpyAsync(&next_token_id, arena_.d_alpha_buf, sizeof(std::uint32_t),
@@ -974,7 +979,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
         hipStreamSynchronize(arena_.stream) != hipSuccess) {
       throw std::runtime_error("glimmer prefill token read failed");
     }
-    return CheckedSampleToken(next_token_id, config.vocab_size);
+    co_return CheckedSampleToken(next_token_id, config.vocab_size);
   }
 
   const std::size_t hidden = config.hidden_size;
@@ -984,11 +989,15 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
   const std::size_t intermediate = config.intermediate_size;
   const std::size_t weight_elems = WeightScratchElems(config);
   const std::size_t plane = arena_.GetAttentionKvPlaneElements();
-  auto* bf16 = static_cast<hip_bfloat16*>(arena_.d_scratch_bf16);
+  const bool paired = half.has_value();
+  const int half_index = half.value_or(0);
   // The F16 route keeps its activations in the same scratch the BF16 route
   // uses (2 bytes per element there too); every write lands after the
-  // previous reader is done, per layer.
-  void* act_f16 = arena_.d_scratch_bf16;
+  // previous reader is done, per layer. The first of a pair keeps its own:
+  // the other half's block runs between this one's writes and reads.
+  void* act_f16 = paired && half_index == 0 ? d_glimmer_pair_rows_[1].get()
+                                            : arena_.d_scratch_bf16;
+  auto* bf16 = static_cast<hip_bfloat16*>(act_f16);
   const bool f16 = UseF16ForChunk(batch);
   const bool w8 = !f16 && UseW8A8ForChunk(batch) &&
                   !weights_.layers.empty() &&
@@ -1404,9 +1413,20 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
                            config.norm_eps_pre, arena_.stream);
     }
     CheckGpu("glimmer prefill ffn norm failed");
+    if (paired) {
+      co_yield layer_index;
+    }
     // One Q8_1 activation, dual gate/up, fused SwiGLU-quantize, then down.
     prof.Begin(prof.gemm);
-    if (f16 && FastGemmOn() &&
+    const bool npu_began =
+        f16 && glimmer_npu_ &&
+        glimmer_npu_->Begin(half_index, paired, layer_index, act_f16,
+                            arena_.d_ffn_gate, arena_.d_ffn_up,
+                            arena_.d_ffn_out, batch);
+    if (npu_began) {
+      // The GPU's part is queued; Finish adds the NPU's after the stop.
+    } else if (
+        f16 && FastGemmOn() &&
         ProjectFfnFast(arena_, layer, act_f16, arena_.d_ffn_gate,
                        arena_.d_ffn_out, batch, intermediate, hidden)) {
       // gate/up/down done; SwiGLU and the F16 cast are in the epilogue.
@@ -1460,6 +1480,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
       Project(arena_, layer.ffn_down, arena_.d_ffn_act, bf16, arena_.d_ffn_out,
               batch, hidden, intermediate, weight_elems);
     }
+    if (paired) {
+      co_yield layer_index;
+    }
+    if (npu_began) {
+      (void)glimmer_npu_->Finish(half_index, arena_.d_ffn_out, batch);
+      CheckGpu("glimmer prefill ffn with the npu failed");
+    }
     prof.End(prof.gemm);
     const float* next_attn_norm =
         layer_index + 1 < config.num_layers
@@ -1502,6 +1529,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
         }
       }
     }
+    if (paired) {
+      co_yield layer_index;
+    }
   }
 
   last_hidden_offset_ = (batch - 1) * hidden;
@@ -1511,7 +1541,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
       throw std::runtime_error("glimmer prefill synchronize failed");
     }
     prof.Finish(prof_total, start_pos, batch, false, w8, flop_per_pair);
-    return 0;
+    co_return 0;
   }
   const float* final_hidden = arena_.d_hidden + last_hidden_offset_;
   LaunchRMSNorm(final_hidden, static_cast<const float*>(weights_.output_norm.data),
@@ -1537,7 +1567,150 @@ tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
     throw std::runtime_error("glimmer prefill token read failed");
   }
   prof.Finish(prof_total, start_pos, batch, true, w8, flop_per_pair);
-  return CheckedSampleToken(next_token_id, config.vocab_size);
+  co_return CheckedSampleToken(next_token_id, config.vocab_size);
+}
+
+tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptChunk(
+    std::span<const tokenization::TokenId> prompt_tokens,
+    std::uint32_t start_pos, bool compute_logits) {
+  return GlimmerPromptPass(prompt_tokens, start_pos, compute_logits,
+                           std::nullopt)
+      .Finish();
+}
+
+// Two neighbouring pieces of the prompt, half a layer apart, as in
+// ForwardPromptPair: the second piece's attention of a layer reads the keys
+// and values the first piece wrote in that layer, so the first stays one
+// half-layer ahead. Every value is the one two passes in a row compute.
+tokenization::TokenId QwenGpuExecutor::ForwardGlimmerPromptPair(
+    std::span<const tokenization::TokenId> prompt_tokens, std::size_t first,
+    std::uint32_t start_pos, bool compute_logits) {
+  CheckReset();
+  float* const last_hidden = arena_.d_hidden;
+  void* const last_scratch = arena_.d_scratch_bf16;
+  struct RestoreRows {
+    ~RestoreRows() {
+      arena.d_hidden = hidden;
+      arena.d_scratch_bf16 = scratch;
+    }
+    QwenGpuArena& arena;
+    float* hidden;
+    void* scratch;
+  } restore{arena_, last_hidden, last_scratch};
+  // The second half works on the arena's own rows and scratch: what follows
+  // the prompt reads its last hidden state there.
+  const auto select = [&](int half) {
+    arena_.d_hidden =
+        half == 0 ? static_cast<float*>(d_glimmer_pair_rows_[0].get())
+                  : last_hidden;
+    arena_.d_scratch_bf16 =
+        half == 0 ? d_glimmer_pair_rows_[1].get() : last_scratch;
+  };
+  detail::PromptPass a =
+      GlimmerPromptPass(prompt_tokens.first(first), start_pos, false, 0);
+  detail::PromptPass b = GlimmerPromptPass(
+      prompt_tokens.subspan(first),
+      start_pos + static_cast<std::uint32_t>(first), compute_logits, 1);
+  const char* pair_env = ::superroc::core::GetEnv("SUPERROC_PROMPT_PAIR");
+  if (pair_env != nullptr && std::string_view(pair_env) == "turn") {
+    select(0);
+    (void)a.Finish();
+    select(1);
+    return b.Finish();
+  }
+  // Per layer each pass stops after its attention, after its block begins
+  // and after it ends. The order below is the one the halves need: the
+  // first begins, the second's attention runs while the NPU works, the
+  // first finishes, the second begins, the first's next attention runs.
+  select(0);
+  (void)a.Resume();  // the first half's embedding and first attention
+  const std::uint32_t layers = weights_.config.num_layers;
+  for (std::uint32_t layer = 0; layer < layers; ++layer) {
+    select(0);
+    (void)a.Resume();  // the first half's block begins
+    select(1);
+    (void)b.Resume();  // the second half's attention of this layer
+    select(0);
+    (void)a.Resume();  // the first half's block ends
+    select(1);
+    (void)b.Resume();  // the second half's block begins
+    select(0);
+    (void)a.Resume();  // the first half's next attention, or its tail
+    select(1);
+    (void)b.Resume();  // the second half's block ends
+  }
+  select(1);
+  return b.Finish();
+}
+
+std::size_t QwenGpuExecutor::GlimmerPairableRows(std::size_t rows,
+                                                 std::uint32_t start_pos) {
+  constexpr std::size_t kPairRows = 2048;
+  const std::size_t whole = std::min<std::size_t>(rows / kPairRows, 2) * kPairRows;
+  return whole != 0 && whole != rows &&
+                 GlimmerPairedFirstRows(whole, start_pos) != 0
+             ? whole
+             : rows;
+}
+
+std::size_t QwenGpuExecutor::GlimmerPairedFirstRows(std::size_t rows,
+                                                    std::uint32_t start_pos) {
+  const char* pair_env = ::superroc::core::GetEnv("SUPERROC_PROMPT_PAIR");
+  if (pair_env != nullptr && std::string_view(pair_env) == "0") {
+    return 0;
+  }
+  if (glimmer_npu_ == nullptr || !glimmer_npu_->Paired() ||
+      !weights_.config.attention_only || cpu_prefix_ ||
+      !glimmer_vision_input_.Empty()) {
+    return 0;
+  }
+  // Each half takes whole runs of 1,024 rows on the NPU (its runs are
+  // multiples of 512, and a shorter half gains nothing), so the first half
+  // is the prompt's first whole runs of that size.
+  constexpr std::size_t kHalfRows = 1024;
+  if (rows < 2 * kHalfRows || rows > 4096) {
+    return 0;
+  }
+  const std::size_t first = rows / 2 / kHalfRows * kHalfRows;
+  const std::size_t second = rows - first;
+  if (first < kHalfRows || second < kHalfRows || second % kHalfRows != 0 ||
+      !UseF16ForChunk(first) || !UseF16ForChunk(second)) {
+    return 0;
+  }
+  // A row to be saved inside the first half needs that half's own last row,
+  // which only a pass of its own computes at its end.
+  if (prompt_checkpoint_position_ > start_pos &&
+      prompt_checkpoint_position_ < start_pos + first) {
+    return 0;
+  }
+  for (const PromptRow& row : prompt_rows_) {
+    if (row.position > start_pos && row.position < start_pos + first) {
+      return 0;
+    }
+  }
+  if (d_glimmer_pair_rows_[0] != nullptr) {
+    return first;
+  }
+  // The copies: the first half's hidden rows, and its activation scratch at
+  // the arena's own per-row width, for at most 2,048 rows.
+  const std::size_t half_rows = 2048;
+  const std::size_t scratch_view =
+      arena_.GetScratchView(arena_.GetMaxBatch()).decode.bf16.size();
+  const std::size_t row_elems =
+      scratch_view / std::max<std::size_t>(arena_.GetMaxBatch(), 1);
+  const std::array<std::size_t, 2> bytes = {
+      half_rows * weights_.config.hidden_size * sizeof(float),
+      half_rows * row_elems * sizeof(hip_bfloat16)};
+  std::array<std::unique_ptr<void, HipFreeDeleter>, 2> buffers;
+  for (std::size_t i = 0; i < buffers.size(); ++i) {
+    void* p = nullptr;
+    if (hipMalloc(&p, bytes[i]) != hipSuccess) {
+      return 0;
+    }
+    buffers[i].reset(p);
+  }
+  d_glimmer_pair_rows_ = std::move(buffers);
+  return first;
 }
 
 void QwenGpuExecutor::MaterializeGlimmerRowLogits(std::size_t row) {
@@ -1602,6 +1775,8 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
     return {};
   }
   EnsureVerificationLogits(rows);
+  std::optional<DirectStep> direct_step;
+  if (rows <= 16) direct_step.emplace(arena_.stream);
 
   const std::size_t H = config.hidden_size;
   const std::size_t attn =
@@ -2477,6 +2652,8 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
   }
   auto& arena = coordinator.arena_;
   const hipStream_t stream = arena.stream;
+  std::optional<DirectStep> direct_step;
+  if (total <= 16) direct_step.emplace(stream);
   for (const auto& item : items) {
     auto& executor = *item.executor;
     if (&executor != &coordinator) {

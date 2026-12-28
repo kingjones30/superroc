@@ -6299,6 +6299,19 @@ bool LaunchV2Combine(const float* partials, float* out, std::uint32_t heads,
   return false;
 }
 
+bool LaunchInkling2DecodeAttentionWindow(const Inkling2WindowAttention& x,
+                                         hipStream_t stream) {
+  if (DattnS2Probe() != 0) {
+    return false;
+  }
+  for (std::uint32_t r = 0; r < x.rows; ++r) {
+    if (!UseDattnS2(std::min(x.pos0 + r + 1U, x.window), x.head_dim)) {
+      return false;
+    }
+  }
+  return LaunchInkling2WindowAttentionRows(x, stream);
+}
+
 bool LaunchInkling2DecodeAttentionV2(
     const float* q, const __half* k_base, const __half* v_base,
     const float* table, float* scores, std::uint32_t scores_stride, float* out,
@@ -6423,6 +6436,28 @@ bool LaunchInkling2DecodeAttentionV2(
   }
   const float inv_scale =
       1.0F / std::sqrt(static_cast<float>(head_dim));
+  if (use_s2 && (ring != 0 || n_cells == pos + 1U)) {
+    Inkling2WindowAttention one;
+    one.q = q;
+    one.k = k_base;
+    one.v = v_base;
+    one.table = table;
+    one.gate = gate;
+    one.partials = partials;
+    one.out = out;
+    one.codes = ds != nullptr ? qs : nullptr;
+    one.deltas = ds;
+    one.heads = heads;
+    one.kv_heads = kv_heads;
+    one.head_dim = head_dim;
+    one.plane_rows = plane_rows;
+    one.pos0 = pos;
+    one.extent = extent;
+    one.window = n_cells;
+    if (LaunchInkling2DecodeAttentionWindow(one, stream)) {
+      return one.codes != nullptr;
+    }
+  }
   if (use_v6 && !UseDattnV6s() && ring == 0 && n_cells == pos + 1U) {
     Inkling2FullAttention full;
     full.q = q;
@@ -7089,6 +7124,30 @@ bool LaunchInkling2DecodeAttentionS2SharedRows(
   const std::uint32_t group = heads / kv_heads;
   if (group == 0 || group > kS2RowsGroup) {
     return false;
+  }
+  Inkling2WindowAttention all;
+  all.q = q;
+  all.q_stride = q_stride;
+  all.k = k_base;
+  all.v = v_base;
+  all.table = table;
+  all.table_stride = table_stride;
+  all.gate = gate;
+  all.gate_stride = gate_stride;
+  all.partials = partials;
+  all.partials_stride = partials_row_stride;
+  all.out = out;
+  all.out_stride = out_stride;
+  all.heads = heads;
+  all.kv_heads = kv_heads;
+  all.head_dim = head_dim;
+  all.plane_rows = plane_rows;
+  all.pos0 = pos0;
+  all.extent = extent;
+  all.rows = rows;
+  all.window = window;
+  if (LaunchInkling2DecodeAttentionWindow(all, stream)) {
+    return true;
   }
   // Every row must take the production S2 form and the same split count
   // (the one-row router's rule per row).

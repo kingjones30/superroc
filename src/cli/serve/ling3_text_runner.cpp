@@ -284,7 +284,7 @@ TextGenerationBackend::InitialOutputState Ling3TextRunner::InitialOutputState(
   // starts in reasoning and the API surface routes that text to
   // reasoning_content until the block closes. Off keeps the base runner's
   // auto state.
-  return request.reasoning.enabled.value_or(lgchat::kThinksByDefault)
+  return !ThinkingTurnedOff(request)
              ? TextGenerationBackend::InitialOutputState::kReasoning
              : TextGenerationBackend::InitialOutputState::kAuto;
 }
@@ -314,11 +314,11 @@ std::optional<std::vector<TextRunnerToken>> Ling3TextRunner::RenderAndTokenize(
   // overlaps a special spelling is encoded with special parsing off.
   // Ordinary prompts encode exactly as before (see content_spans.hpp).
   std::vector<core::TextSpan> spans;
-  auto rendered = lgchat::RenderChat(
-      messages, tools,
-      /*enable_thinking=*/
-      request.reasoning.enabled.value_or(lgchat::kThinksByDefault),
-      /*add_generation_prompt=*/true, &error, &spans);
+  auto rendered =
+      lgchat::RenderChat(messages, tools,
+                         /*enable_thinking=*/
+                         !ThinkingTurnedOff(request),
+                         /*add_generation_prompt=*/true, &error, &spans);
   if (!rendered.has_value()) {
     return std::nullopt;
   }
@@ -506,19 +506,20 @@ TextDecodeStep Ling3TextRunner::DecodeStep(
   // temperature sampling -- penalties, a grammar, a reasoning budget, loop
   // guard or word ban, a forced token -- would emit tokens the sampler never
   // chose, so those take the one-token path and never draft.
-  const bool greedy = sampler.config().can_use_unmodified_argmax();
+  const bool greedy = sampler.config().can_use_unmodified_argmax() &&
+                      !sampler.LoopGuardCanForce();
   // A sampled request (temperature > 0, nothing else) drafts and verifies by
   // lossless rejection sampling behind SUPERROC_LING3_MTP_SAMPLED=1: every
   // emitted token is drawn from the target's own distribution on its row,
   // so the text has exactly the plain-sampled distribution.
   const auto& config = sampler.config();
-  const bool sampled =
-      !greedy && models::ling3::mtp::MtpSampledEnabled() &&
-      config.uses_random_sampling() && !config.penalties_enabled() &&
-      config.constraint == nullptr && config.reasoning_budget == nullptr &&
-      config.reasoning_loop_guard == nullptr &&
-      config.reasoning_word_ban == nullptr &&
-      !sampler.ForcedToken().has_value();
+  const bool sampled = !greedy && models::ling3::mtp::MtpSampledEnabled() &&
+                       config.uses_random_sampling() &&
+                       !config.penalties_enabled() && !config.shapes_rows() &&
+                       config.reasoning_budget == nullptr &&
+                       config.reasoning_loop_guard == nullptr &&
+                       config.reasoning_word_ban == nullptr &&
+                       !sampler.ForcedToken().has_value();
   // A short answer does not probe an unproven depth. Position() here is
   // the prompt length; max_tokens is what is left of this step's budget.
   const bool depth_ok = models::ling3::mtp::DepthDraftOk(
@@ -818,6 +819,21 @@ std::optional<TextPreparedPrompt> Ling3TextRunner::PreparePrompt(
         "image input requires a matching --mmproj BF16 sidecar");
   }
 
+  // A few bytes of a file can hold a large picture: add up the sizes in the
+  // headers before the first picture takes memory.
+  std::size_t image_tokens = 0;
+  for (const auto& message : request.messages) {
+    for (const auto& image : message.images) {
+      if (!image.bytes || image.bytes->empty())
+        throw std::invalid_argument("image part is empty");
+      const auto size = models::qwen::vision::ResizedImageSize(
+          core::ReadImageSize(*image.bytes));
+      image_tokens += std::size_t{size.width / 32} * (size.height / 32);
+      if (image_tokens > max_context_)
+        throw std::length_error(std::string(tokenization::kTooManyImageTokens));
+    }
+  }
+
   auto plan = std::make_shared<LingImagePlan>();
   std::vector<lgchat::Message> messages;
   messages.reserve(request.messages.size());
@@ -887,11 +903,10 @@ std::optional<TextPreparedPrompt> Ling3TextRunner::PreparePrompt(
     tools.push_back(std::move(out));
   }
   std::string error;
-  auto rendered = lgchat::RenderChat(
-      messages, tools,
-      /*enable_thinking=*/
-      request.reasoning.enabled.value_or(lgchat::kThinksByDefault),
-      /*add_generation_prompt=*/true, &error);
+  auto rendered = lgchat::RenderChat(messages, tools,
+                                     /*enable_thinking=*/
+                                     !ThinkingTurnedOff(request),
+                                     /*add_generation_prompt=*/true, &error);
   if (!rendered.has_value()) {
     throw std::invalid_argument(error.empty() ? "Ling chat render failed"
                                               : error);

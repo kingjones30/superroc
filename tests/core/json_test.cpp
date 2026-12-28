@@ -1,14 +1,20 @@
 #include "src/core/json.hpp"
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <locale>
+#include <random>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -188,11 +194,90 @@ void TestStructures() {
   assert(metadata.member_size("4095") == 4095);
 }
 
+// Names that cost a parser far more than others where it hashes them.
+std::vector<std::string> UnfavourableNames(std::size_t count,
+                                           std::uint64_t buckets) {
+  constexpr std::uint64_t kFactor = (0xc6a4a793ULL << 32) + 0x5bd1e995ULL;
+  std::uint64_t inverse = kFactor;
+  for (int i = 0; i < 6; ++i)
+    inverse *= 2 - kFactor * inverse;
+  const auto mix = [](std::uint64_t value) { return value ^ (value >> 47); };
+  std::vector<std::string> keys;
+  std::mt19937_64 random(1);
+  while (keys.size() < count) {
+    std::uint64_t hash = mix(random() / buckets * buckets);
+    hash = mix(hash * inverse) * inverse;
+    hash ^= 0xc70f6907ULL ^ (8 * kFactor);
+    const std::uint64_t word = mix(hash * inverse) * inverse;
+    std::string key(8, '\0');
+    std::memcpy(key.data(), &word, key.size());
+    if (key.find_first_of("\"\\") == std::string::npos &&
+        std::ranges::all_of(key, [](char c) { return c >= ' ' && c < '\x7f'; }))
+      keys.push_back(std::move(key));
+  }
+  return keys;
+}
+
+// The time of a large object follows its size, not the names of its members.
+void TestTimeOfLargeObjects() {
+  constexpr std::size_t kKeys = 42043;
+  const auto milliseconds = [](const std::vector<std::string>& keys) {
+    std::string text;
+    for (const auto& key : keys)
+      text += (text.empty() ? "{\"" : ",\"") + key + "\":0";
+    text += '}';
+    const auto start = std::chrono::steady_clock::now();
+    const Value value = parse(text);
+    const std::chrono::duration<double, std::milli> spent =
+        std::chrono::steady_clock::now() - start;
+    assert(value.size() == kKeys && value.contains(keys.back()));
+    return spent.count();
+  };
+  std::vector<std::string> plain;
+  for (std::size_t i = 0; i < kKeys; ++i)
+    plain.push_back(std::to_string(10000000 + i));
+  const double usual = milliseconds(plain);
+  const double chosen = milliseconds(UnfavourableNames(kKeys, kKeys));
+  if (chosen > 25 * usual + 100) {
+    std::cerr << kKeys << " members took " << chosen << " ms, others " << usual
+              << " ms\n";
+    std::abort();
+  }
+}
+
+// Equal keys are refused in small and in large objects, wherever they stand.
+void TestDuplicateKeys() {
+  for (const std::size_t count : {2U, 3U, 16U, 17U, 18U, 500U}) {
+    for (const auto& [first, second] :
+         {std::pair<std::size_t, std::size_t>{0, 1},
+          {0, count - 1},
+          {count - 2, count - 1},
+          {count / 2, count - 1}}) {
+      std::string text = "{";
+      std::string unique = "{";
+      for (std::size_t i = 0; i < count; ++i) {
+        const std::string comma = i == 0 ? "\"k" : ",\"k";
+        text += comma + std::to_string(i == second ? first : i) + "\":0";
+        unique += comma + std::to_string(i) + "\":0";
+      }
+      if (first != second)
+        ExpectInvalid(text + "}");
+      assert(parse(unique + "}").size() == count);
+    }
+  }
+  // An escape does not make a key another one.
+  ExpectInvalid(R"({"ab":1,"\u0061b":2})");
+  ExpectInvalid(R"([{"x":{"a":1,"b":2,"a":3}}])");
+  assert(parse(R"({"a":{"a":1},"b":{"a":1}})").size() == 2);
+}
+
 }  // namespace
 
 int main() {
   TestNumbers();
   TestNumberText();
   TestStructures();
+  TestDuplicateKeys();
+  TestTimeOfLargeObjects();
   std::cout << "Shared JSON checks passed.\n";
 }

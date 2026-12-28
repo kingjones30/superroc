@@ -44,6 +44,9 @@ bool ParseDelegateArguments(const std::string& arguments_json,
                             const SubagentOptions& options,
                             std::vector<TeamTask>* out, std::string* error);
 
+// Fit the server default to the output length of this lead or worker turn.
+void SetTurnBudget(ChatRequest* request, std::size_t length);
+
 // Builds the worker ChatRequest for one task. Context "conversation" copies
 // the lead request (same messages, tools, tool_choice) plus one user message;
 // context "none" sends only that message with no tools.

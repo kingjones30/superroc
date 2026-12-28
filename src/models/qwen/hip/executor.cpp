@@ -8,14 +8,18 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/canonical.hpp"
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"  // detach.
 #include "src/models/flint/hip/flint_decode.hpp"
+#include "src/models/lfm2/hip/lfm2_npu.hpp"
+#include "src/models/llama/hip/llama_npu.hpp"
 #include "src/models/llama/spm_tokenizer.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/cpu_prefix.hpp"
 #include "src/models/qwen/hip/detail/kept_draw.hpp"
+#include "src/npu/npu_config.hpp"
 
 namespace superroc::hip {
 namespace {
@@ -120,6 +124,37 @@ QwenGpuExecutor::QwenGpuExecutor(std::shared_ptr<const QwenGpuModel> model,
   // Room for one more session stays free.
   two_stage_ =
       model_->TwoStageHead(GetMemoryUsage().TotalBytes(), arena_.stream);
+  PrepareNpu();
+}
+
+void QwenGpuExecutor::PrepareNpu() {
+  std::string why;
+  if (weights_.config.attention_only ||
+      (weights_.config.lfm2 &&
+       lfm2_npu::Eligible(weights_, core::GetEnv("SUPERROC_NPU"),
+                          core::CanonicalCacheOn(), model_->CpuLayers(),
+                          arena_.GetMaxBatch())) ||
+      (weights_.config.llama &&
+       llama_npu::Eligible(weights_, core::GetEnv("SUPERROC_NPU"),
+                           core::CanonicalCacheOn(), model_->CpuLayers(),
+                           arena_.GetMaxBatch()))) {
+    glimmer_npu_ =
+        GlimmerNpu::Create(weights_, arena_.GetMaxBatch(), arena_.stream, &why);
+    if (glimmer_npu_ == nullptr && why != "off") {
+      std::fprintf(stderr, "superroc: npu prefill off: %s\n", why.c_str());
+    }
+    return;
+  }
+  const char* pair = ::superroc::core::GetEnv("SUPERROC_PROMPT_PAIR");
+  const int halves = pair != nullptr && std::string_view(pair) == "0" ? 1 : 2;
+  // A prompt's longest pass may hold more rows than the NPU's program. The
+  // NPU is made for the program's rows; a longer pass runs on the GPU alone.
+  qw_npu_ = QwNpu::Create(
+      weights_, std::min(arena_.GetMaxBatch(), ::superroc::npu::kProgramRows),
+      halves, arena_.stream, &why);
+  if (qw_npu_ == nullptr && why != "off") {
+    std::fprintf(stderr, "superroc: npu prefill off: %s\n", why.c_str());
+  }
 }
 
 QwenGpuExecutor::~QwenGpuExecutor() {
@@ -193,7 +228,15 @@ QwenGpuMemoryUsage QwenGpuExecutor::GetMemoryUsage() const {
   usage.temporary_scratch_bytes += sampling_workspace_.SizeBytes();
   usage.temporary_scratch_bytes += vision_input_.Bytes();
   usage.temporary_scratch_bytes += glimmer_vision_input_.Bytes();
+  // The NPU's copy of the weights lives with this session: a fit that leaves
+  // it out gives the memory to another session twice.
+  usage.request_state_bytes += NpuWeightCopyBytes();
   return usage;
+}
+
+std::size_t QwenGpuExecutor::NpuWeightCopyBytes() const noexcept {
+  return (qw_npu_ ? qw_npu_->WeightCopyBytes() : 0) +
+         (glimmer_npu_ ? glimmer_npu_->WeightCopyBytes() : 0);
 }
 
 void QwenGpuExecutor::Reset() noexcept {
@@ -208,6 +251,8 @@ void QwenGpuExecutor::Reset() noexcept {
   last_kept_.Clear();
   verification_kept_.Clear();
   last_hidden_offset_ = 0;
+  prompt_pass_rows_ = 0;
+  prompt_pass_first_ = 0;
   try {
     if (cpu_prefix_)
       cpu_prefix_->Reset();
@@ -357,9 +402,22 @@ void QwenGpuExecutor::MaterializePromptRowLogits(std::size_t row) {
   } else {
     // The slot holds this row from now on, not the one of the last step.
     last_kept_.Clear();
-    LaunchPromptRowHead(row);
+    LaunchPromptRowHead(PromptPassRowDevice(row));
     HIP_CHECK(hipStreamSynchronize(arena_.stream));
   }
+}
+
+const float* QwenGpuExecutor::PromptPassRowDevice(std::size_t row) const {
+  const auto place =
+      detail::PromptPassRowPlaceOf(row, prompt_pass_rows_, prompt_pass_first_);
+  const std::size_t hidden_size = weights_.config.hidden_size;
+  if (place.half == 0) {
+    if (d_pair_rows_[0] == nullptr)
+      throw std::logic_error("the pair's own rows are gone");
+    return static_cast<const float*>(d_pair_rows_[0].get()) +
+           place.row * hidden_size;
+  }
+  return arena_.d_hidden + place.row * hidden_size;
 }
 
 void QwenGpuExecutor::StandAtPromptRow(std::uint32_t begin,
@@ -433,6 +491,8 @@ void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
   last_kept_.Clear();
   verification_kept_.Clear();
   last_hidden_offset_ = 0;
+  prompt_pass_rows_ = 0;
+  prompt_pass_first_ = 0;
   arena_.RestoreSnapshot(snapshot);
   vision_input_.RestoreLayout(snapshot.vision_layout_, arena_.stream);
   for (auto& g : graph_executors_)
@@ -455,6 +515,8 @@ void QwenGpuExecutor::RestoreCompactSnapshot(
   last_kept_.Clear();
   verification_kept_.Clear();
   last_hidden_offset_ = 0;
+  prompt_pass_rows_ = 0;
+  prompt_pass_first_ = 0;
   arena_.RestoreCompactSnapshot(payload, expected_valid_context);
   vision_input_.RestoreLayout(QwenGpuSnapshot::ReadRopeLayout(payload),
                               arena_.stream);
@@ -961,6 +1023,37 @@ void QwenGpuExecutor::SetPromptHiddenCapture(
   h_verification_logits_.clear();
   arena_.SetTargetLayerCapture(enabled ? target_layer_ids
                                        : std::span<const std::uint32_t>{});
+}
+
+std::size_t QwenGpuExecutor::PromptHiddenBytes(
+    const core::ModelConfig& config, std::uint32_t max_context,
+    const QwenExecutionPolicy& policy, std::size_t layers) {
+  return std::size_t{QwenGpuArena::PromptRows(config, max_context, policy)} *
+         layers * config.hidden_size * sizeof(float);
+}
+
+bool QwenGpuExecutor::ReserveDraftMemory(std::size_t layers) {
+  try {
+    h_prompt_hidden_.reserve_exactly(std::size_t{GetMaxPromptBatch()} * layers *
+                                     weights_.config.hidden_size);
+    EnsureVerificationLogits(MaxVerificationRows());
+    return true;
+  } catch (const std::exception&) {
+    (void)hipGetLastError();  // answered here, not an error of a launch
+    return false;
+  }
+}
+
+bool QwenGpuExecutor::ReserveCheckMemory() {
+  try {
+    arena_.ReserveSsmReplayLog();
+    if (VerifiesRowsInOnePass())
+      EnsureVerificationLogits(MaxVerificationRows());
+    return true;
+  } catch (const std::exception&) {
+    (void)hipGetLastError();  // answered here, not an error of a launch
+    return false;
+  }
 }
 
 std::span<const float> QwenGpuExecutor::CopyLastHidden() {

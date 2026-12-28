@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -102,6 +103,8 @@ struct ContinuationCache::Entry {
   std::vector<ContinuationToken> live_tokens;
   std::vector<std::uint8_t> live_identity;
   std::size_t snapshot_bytes{0};
+  std::vector<ContinuationSnapshot::SharedPiece> pieces;
+  std::size_t own_bytes{0};
   std::size_t stable_prefix_tokens{0};
   SnapshotPurpose purpose{SnapshotPurpose::kContinuation};
   std::uint64_t state_last_used{0};
@@ -145,6 +148,63 @@ struct ContinuationCache::Impl {
     if (!RemovalFreesMemory(entry))
       held_copies.push_back({entry.snapshot, entry.snapshot_bytes});
     return std::move(entry.snapshot);
+  }
+
+  /// Shared pieces live in the map below, counted once however many retained
+  /// entries hold them. Own bytes are per entry. A removed copy still held
+  /// elsewhere keeps its full size here, even while a retained entry counts
+  /// the same piece: the double count stays conservative, never an
+  /// over-retention.
+  struct Piece {
+    std::size_t bytes{0};
+    std::size_t users{0};
+  };
+  std::unordered_map<const void*, Piece> pieces;
+
+  /// Adds the entry's charged bytes: its own bytes plus each shared piece
+  /// the cache does not already count.
+  void Charge(Entry& entry) {
+    retained_snapshot_bytes += entry.own_bytes;
+    for (const auto& piece : entry.pieces) {
+      Piece& slot = pieces[piece.id];
+      if (slot.users++ == 0) {
+        slot.bytes = piece.bytes;
+        retained_snapshot_bytes += piece.bytes;
+      }
+    }
+  }
+
+  /// Drops the entry's charged bytes, erasing pieces nobody else holds.
+  /// Returns the bytes freed; the entry is retired even when that is 0.
+  std::size_t Discharge(Entry& entry) {
+    std::size_t freed = entry.own_bytes;
+    for (const auto& piece : entry.pieces) {
+      const auto it = pieces.find(piece.id);
+      if (it == pieces.end())
+        continue;
+      if (--it->second.users == 0) {
+        freed += it->second.bytes;
+        pieces.erase(it);
+      }
+    }
+    entry.pieces.clear();
+    entry.own_bytes = 0;
+    retained_snapshot_bytes -= freed;
+    return freed;
+  }
+
+  /// Bytes this removal would give back now: the entry's own bytes plus the
+  /// bytes of pieces no other retained entry holds. A piece shared with a
+  /// peer stays until the peer goes too, so ranking only by age can pick a
+  /// victim that frees almost nothing.
+  [[nodiscard]] std::size_t Reclaimable(const Entry& entry) const {
+    std::size_t bytes = entry.own_bytes;
+    for (const auto& piece : entry.pieces) {
+      const auto it = pieces.find(piece.id);
+      if (it != pieces.end() && it->second.users == 1)
+        bytes += it->second.bytes;
+    }
+    return bytes;
   }
 
   /// Bytes of removed copies whose memory is still in use.
@@ -893,12 +953,22 @@ void ContinuationCache::ShrinkSnapshotsToRoom(
     const auto can_reuse = [&](std::size_t count) {
       return has_fallback || count <= stable_prefix_tokens;
     };
+    // Within the winning class the oldest copy that reclaims a quarter of
+    // what the loop still needs goes first: a copy whose removal only lets
+    // go of handles another entry still holds frees almost nothing, and the
+    // next round would then remove a whole family. Without a qualifying
+    // copy the oldest copy of the class goes, as before.
     const auto oldest = [&](bool allow_source) {
-      std::size_t selected = impl_->entries.size();
-      bool have_candidate = false;
+      const std::size_t no_entry = impl_->entries.size();
+      const std::size_t needed = impl_->retained_snapshot_bytes +
+                                 impl_->reserved_snapshot_bytes - target;
+      std::size_t selected = no_entry;
+      std::size_t qualified = no_entry;
       int selected_prefix = 0;
       std::size_t selected_key = 0;
       std::uint64_t selected_age = 0;
+      std::uint64_t qualified_age = 0;
+      bool have_candidate = false;
       for (std::size_t i = impl_->state_count; i < impl_->entries.size(); ++i) {
         const auto& entry = *impl_->entries[i];
         if (!entry.valid || entry.snapshot == nullptr ||
@@ -924,17 +994,28 @@ void ContinuationCache::ShrinkSnapshotsToRoom(
         }
         const std::uint64_t age = entry.snapshot_last_used;
         if (!have_candidate || prefix < selected_prefix ||
-            (prefix == selected_prefix &&
-             (key < selected_key ||
-              (key == selected_key && age < selected_age)))) {
+            (prefix == selected_prefix && key < selected_key)) {
           selected = i;
-          have_candidate = true;
           selected_prefix = prefix;
           selected_key = key;
           selected_age = age;
+          qualified = no_entry;
+          qualified_age = 0;
+          have_candidate = true;
+        } else if (prefix != selected_prefix || key != selected_key) {
+          continue;
+        }
+        if (age < selected_age) {
+          selected = i;
+          selected_age = age;
+        }
+        if (impl_->Reclaimable(entry) * 4 >= needed &&
+            (qualified == no_entry || age < qualified_age)) {
+          qualified = i;
+          qualified_age = age;
         }
       }
-      return selected;
+      return qualified != no_entry ? qualified : selected;
     };
     while (impl_->retained_snapshot_bytes + impl_->reserved_snapshot_bytes >
            target) {
@@ -944,13 +1025,13 @@ void ContinuationCache::ShrinkSnapshotsToRoom(
       if (victim == impl_->entries.size())
         break;
       auto& entry = *impl_->entries[victim];
-      freed.push_back(std::move(entry.snapshot));
+      freed.push_back(impl_->TakeSnapshot(entry));
       const std::size_t bytes = entry.snapshot_bytes;
       const std::size_t tokens = entry.tokens.size();
       entry.tokens.clear();
       entry.snapshot_bytes = 0;
       entry.valid = false;
-      impl_->retained_snapshot_bytes -= bytes;
+      impl_->Discharge(entry);
       events.push_back(SnapshotEvent{
           .action = SnapshotEventAction::kRemoved,
           .reason = SnapshotEventReason::kHostFloor,
@@ -1036,9 +1117,23 @@ bool ContinuationCache::ReserveSnapshot(
                                   SnapshotEventReason::kEntryCapacity,
                                   snapshot_bytes, token_count));
     } else {
+      // The same quarter rule as the shrink: within the best rank, the
+      // oldest copy whose removal frees a quarter of what the fit still
+      // needs goes first, so a copy holding only shared pieces does not
+      // make the loop remove a whole family. Without one, the oldest copy
+      // of the rank goes, as before.
       const auto oldest_snapshot = [&](bool allow_source) {
-        std::size_t selected = impl_->entries.size();
-        std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
+        const std::size_t no_entry = impl_->entries.size();
+        const std::size_t used = impl_->retained_snapshot_bytes +
+                                 impl_->reserved_snapshot_bytes +
+                                 impl_->HeldBytes();
+        const std::size_t needed = used + snapshot_bytes > fit_cap
+                                       ? used + snapshot_bytes - fit_cap
+                                       : 0;
+        std::size_t selected = no_entry;
+        std::size_t qualified = no_entry;
+        std::uint64_t oldest = 0;
+        std::uint64_t qualified_age = 0;
         int priority = 4;
         for (std::size_t candidate = impl_->state_count;
              candidate < impl_->entries.size(); ++candidate) {
@@ -1051,14 +1146,27 @@ bool ContinuationCache::ReserveSnapshot(
           const int rank = priority_for(candidate);
           if (rank > max_priority)
             continue;
-          if (rank < priority ||
-              (rank == priority && entry.snapshot_last_used < oldest)) {
+          const std::uint64_t age = entry.snapshot_last_used;
+          if (rank < priority) {
             selected = candidate;
             priority = rank;
-            oldest = entry.snapshot_last_used;
+            oldest = age;
+            qualified = no_entry;
+            qualified_age = 0;
+          } else if (rank != priority) {
+            continue;
+          }
+          if (age < oldest) {
+            selected = candidate;
+            oldest = age;
+          }
+          if (impl_->Reclaimable(entry) * 4 >= needed &&
+              (qualified == no_entry || age < qualified_age)) {
+            qualified = candidate;
+            qualified_age = age;
           }
         }
-        return selected;
+        return qualified != no_entry ? qualified : selected;
       };
 
       const auto can_replace_source = [&] {
@@ -1104,7 +1212,7 @@ bool ContinuationCache::ReserveSnapshot(
         entry.tokens.clear();
         entry.snapshot_bytes = 0;
         entry.valid = false;
-        impl_->retained_snapshot_bytes -= removed_bytes;
+        impl_->Discharge(entry);
         events.push_back(make_event(SnapshotEventAction::kRemoved, reason,
                                     removed_bytes, removed_tokens));
       };
@@ -1205,6 +1313,37 @@ std::size_t ContinuationCache::Commit(
   std::shared_ptr<const ContinuationSnapshot> retained_snapshot;
   if (retain_snapshot) {
     retained_snapshot = std::move(snapshot);
+  }
+
+  // Shared pieces are read outside the mutex: the snapshot is immutable, so
+  // naming its pieces does not block another request. A sum past the
+  // snapshot's size or an id given twice means no sharing at all.
+  std::vector<ContinuationSnapshot::SharedPiece> shared_pieces;
+  std::size_t shared_own_bytes = snapshot_bytes;
+  if (retained_snapshot != nullptr) {
+    try {
+      retained_snapshot->AppendSharedPieces(shared_pieces);
+    } catch (...) {
+      // Counted whole then: the reservation below must be given back.
+      shared_pieces.clear();
+    }
+    std::size_t shared_sum = 0;
+    bool shared_ok = true;
+    for (std::size_t i = 0; shared_ok && i < shared_pieces.size(); ++i) {
+      for (std::size_t j = 0; j < i; ++j) {
+        if (shared_pieces[j].id == shared_pieces[i].id)
+          shared_ok = false;
+      }
+      if (shared_pieces[i].id == nullptr ||
+          shared_pieces[i].bytes > snapshot_bytes - shared_sum)
+        shared_ok = false;
+      else
+        shared_sum += shared_pieces[i].bytes;
+    }
+    if (shared_ok)
+      shared_own_bytes = snapshot_bytes - shared_sum;
+    else
+      shared_pieces.clear();
   }
 
   std::vector<std::shared_ptr<const ContinuationSnapshot>> removed_snapshots;
@@ -1339,7 +1478,7 @@ std::size_t ContinuationCache::Commit(
             const std::size_t removed_bytes = snapshot_entry.snapshot_bytes;
             const std::size_t removed_tokens = snapshot_entry.tokens.size();
             removed_snapshots.push_back(impl_->TakeSnapshot(snapshot_entry));
-            impl_->retained_snapshot_bytes -= removed_bytes;
+            impl_->Discharge(snapshot_entry);
             snapshot_entry.tokens.clear();
             snapshot_entry.snapshot_bytes = 0;
             snapshot_entry.valid = false;
@@ -1349,10 +1488,17 @@ std::size_t ContinuationCache::Commit(
                                   : SnapshotEventReason::kEntryCapacity,
                 removed_bytes, removed_tokens));
           }
+          // What this snapshot adds: its own bytes plus the pieces the
+          // cache does not already hold.
+          std::size_t added_bytes = shared_own_bytes;
+          for (const auto& piece : shared_pieces) {
+            if (impl_->pieces.find(piece.id) == impl_->pieces.end())
+              added_bytes += piece.bytes;
+          }
           const std::size_t used =
               impl_->retained_snapshot_bytes + impl_->reserved_snapshot_bytes;
           if (used > impl_->snapshot_capacity_bytes ||
-              snapshot_bytes > impl_->snapshot_capacity_bytes - used) {
+              added_bytes > impl_->snapshot_capacity_bytes - used) {
             retain_snapshot = false;
             skip_reason = SnapshotEventReason::kReservationMismatch;
           } else {
@@ -1360,12 +1506,14 @@ std::size_t ContinuationCache::Commit(
             snapshot_entry.input_identity = std::move(input_identity);
             snapshot_entry.snapshot = std::move(retained_snapshot);
             snapshot_entry.snapshot_bytes = snapshot_bytes;
+            snapshot_entry.pieces = std::move(shared_pieces);
+            snapshot_entry.own_bytes = shared_own_bytes;
             snapshot_entry.stable_prefix_tokens = stable_prefix_tokens;
             snapshot_entry.purpose =
                 learned ? SnapshotPurpose::kBranchPoint : purpose;
             snapshot_entry.valid = !snapshot_entry.tokens.empty();
             snapshot_entry.snapshot_last_used = ++impl_->clock;
-            impl_->retained_snapshot_bytes += snapshot_bytes;
+            impl_->Charge(snapshot_entry);
             retained_bytes = snapshot_bytes;
             if (published_index)
               *published_index = target;

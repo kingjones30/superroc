@@ -81,6 +81,7 @@ public:
   /// grammar.
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
   BuildConstraintVocabulary() const override;
+  [[nodiscard]] MakerModel Maker() const override { return MakerModel::kRaon1; }
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return NativeCallReasoningTags("<tool_call>");
   }
@@ -118,6 +119,9 @@ public:
   /// The rendered generation prompt opens ` thinking` when thinking is on, so
   /// the reply streams as reasoning until the model closes the block. This
   /// mirrors what the template actually wrote instead of sniffing the output.
+  [[nodiscard]] std::string_view ContinueRefusedOn() const override {
+    return "Raon 1 models";
+  }
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest&) const override;
 

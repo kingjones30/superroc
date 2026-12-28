@@ -231,32 +231,63 @@ std::vector<std::uint8_t> ResizeBicubic(const core::Image& image,
 
 }  // namespace
 
+namespace {
+
+// The size of the prepared image. The checks need no pixel, so they come
+// before the resize.
+Size TargetSize(core::ImageSize image) {
+  if (image.width == 0 || image.height == 0)
+    throw std::invalid_argument("image has no RGB8 pixels");
+  const Size target = GridSize(image.width, image.height);
+  // Patch grid: 14-pixel patches, two per 28-pixel aspect cell and merged 2x2
+  // by the projector. The graph's sparse window is 32 patches on a side.
+  const std::uint32_t grid_w = target.width / kPatch;
+  const std::uint32_t grid_h = target.height / kPatch;
+  if (grid_w == 0 || grid_h == 0 || grid_w % kMerge != 0 ||
+      grid_h % kMerge != 0) {
+    throw std::invalid_argument(
+        "image aspect ratio produces a patch grid the 2x2 merge cannot "
+        "consume");
+  }
+  if (std::uint64_t{grid_w / kMerge} * (grid_h / kMerge) > kMaxTokens)
+    throw std::invalid_argument("image exceeds the projector token cap");
+  return target;
+}
+
+}  // namespace
+
+std::uint32_t OutputTokens(core::ImageSize size) {
+  const Size target = TargetSize(size);
+  return target.width / kCell * (target.height / kCell);
+}
+
+std::vector<float> WindowMask(const PreparedImage& image) {
+  const std::size_t tokens = image.tokens();
+  std::vector<float> mask(tokens * tokens,
+                          -std::numeric_limits<float>::infinity());
+  std::size_t offset = 0;
+  for (const std::uint32_t length : image.windows) {
+    for (std::size_t row = offset; row < offset + length; ++row)
+      std::fill_n(mask.data() + row * tokens + offset, length, 0.0F);
+    offset += length;
+  }
+  return mask;
+}
+
 PreparedImage PreprocessImage(const core::Image& image) {
-  if (image.width == 0 || image.height == 0 ||
-      image.pixels.size() !=
-          static_cast<std::size_t>(image.width) * image.height * 3) {
+  if (image.pixels.size() !=
+      static_cast<std::size_t>(image.width) * image.height * 3) {
     throw std::invalid_argument("image has no RGB8 pixels");
   }
-  const Size target = GridSize(image.width, image.height);
+  const Size target = TargetSize({image.width, image.height});
   const std::vector<std::uint8_t> rgb =
       ResizeBicubic(image, target.width, target.height);
 
   PreparedImage out;
   out.width = target.width;
   out.height = target.height;
-  // Patch grid: 14-pixel patches, two per 28-pixel aspect cell and merged 2x2
-  // by the projector. The graph's sparse window is 32 patches on a side.
   out.grid_w = out.width / kPatch;
   out.grid_h = out.height / kPatch;
-  if (out.grid_w == 0 || out.grid_h == 0 || (out.grid_w % kMerge) != 0 ||
-      (out.grid_h % kMerge) != 0) {
-    throw std::invalid_argument(
-        "image aspect ratio produces a patch grid the 2x2 merge cannot "
-        "consume");
-  }
-  if (out.output_tokens() > kMaxTokens) {
-    throw std::invalid_argument("image exceeds the projector token cap");
-  }
   const std::uint32_t tokens = out.tokens();
   const std::uint32_t plane =
       static_cast<std::uint32_t>(out.width) * out.height;
@@ -279,7 +310,6 @@ PreparedImage PreprocessImage(const core::Image& image) {
   const std::uint32_t win = kPositionGrid;
   const std::uint32_t nwin_h = (out.grid_h + win - 1) / win;
   const std::uint32_t nwin_w = (out.grid_w + win - 1) / win;
-  std::vector<std::uint32_t> sp_slens;
   out.sp_perm.reserve(tokens);
   for (std::uint32_t wy = 0; wy < nwin_h; ++wy) {
     for (std::uint32_t wx = 0; wx < nwin_w; ++wx) {
@@ -296,7 +326,7 @@ PreparedImage PreprocessImage(const core::Image& image) {
         }
       }
       if (count > 0)
-        sp_slens.push_back(count);
+        out.windows.push_back(count);
     }
   }
   out.inv_perm.resize(tokens);
@@ -307,19 +337,6 @@ PreparedImage PreprocessImage(const core::Image& image) {
     out.pos_w[i] = static_cast<std::int32_t>(orig % out.grid_w + 1);
     out.pos_h[i] = static_cast<std::int32_t>(orig / out.grid_w + 1);
     out.inv_perm[orig] = static_cast<std::int32_t>(i);
-  }
-
-  out.sp_mask.assign(static_cast<std::size_t>(tokens) * tokens,
-                     -std::numeric_limits<float>::infinity());
-  std::uint32_t offset = 0;
-  for (const std::uint32_t length : sp_slens) {
-    for (std::uint32_t a = 0; a < length; ++a) {
-      for (std::uint32_t b = 0; b < length; ++b) {
-        out.sp_mask[static_cast<std::size_t>(offset + a) * tokens +
-                    (offset + b)] = 0.0F;
-      }
-    }
-    offset += length;
   }
 
   out.ds_perm.reserve(tokens);

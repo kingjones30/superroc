@@ -1,9 +1,14 @@
 #ifndef SUPERROC_MODELS_QWEN_MOE_QWEN_MOE_PREFILL_HPP_
 #define SUPERROC_MODELS_QWEN_MOE_QWEN_MOE_PREFILL_HPP_
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
+#include <stdexcept>
+#include <string>
+
+#include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 
 // KAT S6: expert-grouped MoE prefill.
 //
@@ -30,6 +35,18 @@
 std::size_t KatMoeGroupedScratchBytes(int n_tokens, int n_used, int n_expert,
                                       int hidden, int n_ff, int shared_ff);
 std::size_t KatMoeGroupedScratchHeldBytes();
+
+// Takes that memory before the first pass (a shared expert: n_used = 1 and
+// n_expert = 1). False: not all of it fits; a pass asks again for the rest.
+bool ReserveKatMoeGroupedScratch(int n_tokens, int n_used, int n_expert,
+                                 int hidden, int n_ff);
+
+// The error of a pass over experts that returned `rc`; it names missing memory.
+inline std::runtime_error QwenMoePassError(const char* what, int rc) {
+  return std::runtime_error(std::string(what) + (rc == SUPERROC_FP4_ERR_MEMORY
+                                                     ? ": out of memory"
+                                                     : ""));
+}
 
 int LaunchKatMoeRoutedGrouped(int qtype, const void* gate, const void* up,
                               const void* down, const float* x, const int* ids,
@@ -120,6 +137,7 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
 int LaunchGeluMoeRoutedF16(int qtype, const void* gate_up, const void* down,
                            const float* x, const int* ids, const float* weights,
                            int n_tokens, int n_used, int n_expert, int hidden,
-                           int n_ff, float* y, hipStream_t stream);
+                           int n_ff, float* y, hipStream_t stream,
+                           const __half* x_half = nullptr);
 
 #endif

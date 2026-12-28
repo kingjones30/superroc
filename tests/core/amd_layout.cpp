@@ -5,6 +5,17 @@
 #include "src/core/amd/target.hpp"
 #include "src/core/amd/wmma_layout.hpp"
 
+// The runtime's defaults for shared memory follow this.
+static_assert(superroc::amd::Integrated("gfx1103") &&
+              superroc::amd::Integrated("gfx1150") &&
+              superroc::amd::Integrated("gfx1151") &&
+              superroc::amd::Integrated("gfx1152"));
+static_assert(!superroc::amd::Integrated("gfx1100") &&
+              !superroc::amd::Integrated("gfx1101") &&
+              !superroc::amd::Integrated("gfx1102") &&
+              !superroc::amd::Integrated("gfx1200") &&
+              !superroc::amd::Integrated("gfx1201"));
+
 // Record the registers each lane actually sends, then replay each shuffle
 // from its peer. Do not derive the peer's register from the implementation.
 template<unsigned Wave>

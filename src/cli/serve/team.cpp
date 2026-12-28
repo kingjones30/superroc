@@ -9,6 +9,7 @@
 #include <unordered_set>
 
 #include "src/core/json.hpp"
+#include "src/core/reasoning_fields.hpp"
 
 namespace superroc::server::team {
 namespace {
@@ -307,6 +308,30 @@ std::string WorkerPrompt(const TeamTask& task) {
 }
 }  // namespace
 
+void SetTurnBudget(ChatRequest* request, std::size_t length) {
+  request->output_budget = length;
+  auto& reasoning = request->reasoning;
+  // A required JSON format may already have kept half of the reply. Remember
+  // that shorter limit before the server budget is restored.
+  const bool keep_format_half =
+      request->response_format && reasoning.budget_tokens.has_value();
+  const std::size_t format_half =
+      keep_format_half ? *reasoning.budget_tokens : 0;
+  // The lead may have reserved room for a different reply length.
+  if (reasoning.budget_from_server && reasoning.shortened_from) {
+    reasoning.budget_tokens = reasoning.shortened_from;
+    reasoning.shortened_from.reset();
+  }
+  LeaveRoomForAnswer(length, &reasoning);
+  // Keep the smaller of the restored limit and the half left for the format.
+  if (keep_format_half && reasoning.budget_tokens &&
+      *reasoning.budget_tokens > format_half) {
+    if (!reasoning.shortened_from)
+      reasoning.shortened_from = reasoning.budget_tokens;
+    reasoning.budget_tokens = format_half;
+  }
+}
+
 ChatRequest WorkerRequest(const ChatRequest& lead, const TeamTask& task) {
   ChatRequest worker;
   if (task.context == TeamTask::Context::kNone) {
@@ -334,7 +359,7 @@ ChatRequest WorkerRequest(const ChatRequest& lead, const TeamTask& task) {
   worker.response_format_description.clear();
   worker.constrained_tools = false;
   worker.return_progress = false;
-  worker.output_budget = task.effective_max_tokens;
+  SetTurnBudget(&worker, task.effective_max_tokens);
   return worker;
 }
 

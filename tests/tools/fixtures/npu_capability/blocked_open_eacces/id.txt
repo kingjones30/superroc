@@ -1,0 +1,3 @@
+# synthetic fixture: the invoking user is not in the render group.
+# format: id
+uid=1000(operator) gid=1000(operator) groups=1000(operator),4(adm)

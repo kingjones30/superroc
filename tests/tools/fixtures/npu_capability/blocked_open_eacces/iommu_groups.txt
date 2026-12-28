@@ -1,0 +1,6 @@
+# synthetic fixture.
+# format: ls /sys/kernel/iommu_groups
+0
+1
+2
+3

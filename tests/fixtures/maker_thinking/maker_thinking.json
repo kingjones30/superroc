@@ -1,0 +1,1359 @@
+{
+ "date": "2026-12-19",
+ "words": [
+  "-",
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max"
+ ],
+ "tool": {
+  "type": "function",
+  "function": {
+   "name": "write_file",
+   "description": "Writes 'content' to a file",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string"
+     },
+     "content": {
+      "type": "string"
+     },
+     "lines": {
+      "type": "array",
+      "items": {
+       "type": "integer"
+      }
+     }
+    },
+    "required": [
+     "path",
+     "content"
+    ]
+   }
+  }
+ },
+ "models": {
+  "qwen4": {
+   "template_sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+   "applied": [
+    "high",
+    "off",
+    "low",
+    "low",
+    "high",
+    "high",
+    "xhigh",
+    "xhigh"
+   ],
+   "chats": {
+    "question": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Hello"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      0,
+      1,
+      2,
+      2,
+      0,
+      0,
+      3,
+      3
+     ]
+    },
+    "second question": {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Be brief."
+      },
+      {
+       "role": "user",
+       "content": "Hello"
+      },
+      {
+       "role": "assistant",
+       "content": "Hi."
+      },
+      {
+       "role": "user",
+       "content": "And now?"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      4,
+      5,
+      6,
+      6,
+      4,
+      4,
+      7,
+      7
+     ]
+    },
+    "tools": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      8,
+      9,
+      10,
+      10,
+      8,
+      8,
+      11,
+      11
+     ]
+    },
+    "tool result": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      },
+      {
+       "role": "assistant",
+       "content": "",
+       "tool_calls": [
+        {
+         "id": "call00001",
+         "type": "function",
+         "function": {
+          "name": "write_file",
+          "arguments": {
+           "path": "a.py",
+           "content": "if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}",
+           "lines": [
+            1,
+            2
+           ]
+          }
+         }
+        }
+       ]
+      },
+      {
+       "role": "tool",
+       "tool_call_id": "call00001",
+       "name": "write_file",
+       "content": "It's <done> & saved"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      12,
+      13,
+      14,
+      14,
+      12,
+      12,
+      15,
+      15
+     ]
+    }
+   },
+   "texts": [
+    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nIt's <done> & saved\n<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nIt's <done> & saved\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nIt's <done> & saved\n<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nIt's <done> & saved\n<|im_end|>\n<|im_start|>assistant\n<think>"
+   ]
+  },
+  "venus": {
+   "template_sha256": "f17820a8b73d39297bb9a6e22eb7bb5cdbaa9c9aff9e79866c01a46625dcc95f",
+   "applied": [
+    "xhigh",
+    "off",
+    "low",
+    "low",
+    "high",
+    "high",
+    "xhigh",
+    "xhigh"
+   ],
+   "chats": {
+    "question": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Hello"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      0,
+      1,
+      2,
+      2,
+      3,
+      3,
+      0,
+      0
+     ]
+    },
+    "second question": {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Be brief."
+      },
+      {
+       "role": "user",
+       "content": "Hello"
+      },
+      {
+       "role": "assistant",
+       "content": "Hi."
+      },
+      {
+       "role": "user",
+       "content": "And now?"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      4,
+      5,
+      6,
+      6,
+      7,
+      7,
+      4,
+      4
+     ]
+    },
+    "tools": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      8,
+      9,
+      10,
+      10,
+      11,
+      11,
+      8,
+      8
+     ]
+    },
+    "tool result": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      },
+      {
+       "role": "assistant",
+       "content": "",
+       "tool_calls": [
+        {
+         "id": "call00001",
+         "type": "function",
+         "function": {
+          "name": "write_file",
+          "arguments": {
+           "path": "a.py",
+           "content": "if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}",
+           "lines": [
+            1,
+            2
+           ]
+          }
+         }
+        }
+       ]
+      },
+      {
+       "role": "tool",
+       "tool_call_id": "call00001",
+       "name": "write_file",
+       "content": "It's <done> & saved"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      12,
+      13,
+      14,
+      14,
+      15,
+      15,
+      12,
+      12
+     ]
+    }
+   },
+   "texts": [
+    "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nIt's <done> & saved\n<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nIt's <done> & saved\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nIt's <done> & saved\n<|im_end|>\n<|im_start|>assistant\n<think>",
+    "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nIt's <done> & saved\n<|im_end|>\n<|im_start|>assistant\n<think>"
+   ]
+  },
+  "qwen38": {
+   "template_sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+   "applied": [
+    "xhigh",
+    "off",
+    "low",
+    "low",
+    "medium",
+    "xhigh",
+    "xhigh",
+    "xhigh"
+   ],
+   "chats": {
+    "question": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Hello"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      0,
+      1,
+      2,
+      2,
+      3,
+      0,
+      0,
+      0
+     ]
+    },
+    "second question": {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Be brief."
+      },
+      {
+       "role": "user",
+       "content": "Hello"
+      },
+      {
+       "role": "assistant",
+       "content": "Hi."
+      },
+      {
+       "role": "user",
+       "content": "And now?"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      4,
+      5,
+      6,
+      6,
+      7,
+      4,
+      4,
+      4
+     ]
+    },
+    "tools": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      8,
+      9,
+      10,
+      10,
+      11,
+      8,
+      8,
+      8
+     ]
+    },
+    "tool result": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      },
+      {
+       "role": "assistant",
+       "content": "",
+       "tool_calls": [
+        {
+         "id": "call00001",
+         "type": "function",
+         "function": {
+          "name": "write_file",
+          "arguments": {
+           "path": "a.py",
+           "content": "if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}",
+           "lines": [
+            1,
+            2
+           ]
+          }
+         }
+        }
+       ]
+      },
+      {
+       "role": "tool",
+       "tool_call_id": "call00001",
+       "name": "write_file",
+       "content": "It's <done> & saved"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      12,
+      13,
+      14,
+      14,
+      15,
+      12,
+      12,
+      12
+     ]
+    }
+   },
+   "texts": [
+    "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHi.<|im_end|>\n<|im_start|>user\nAnd now?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nIt's <done> & saved\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nIt's <done> & saved\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nIt's <done> & saved\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWrite it<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nIt's <done> & saved\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+   ]
+  },
+  "gemma31": {
+   "template_sha256": "845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b",
+   "applied": [
+    "off",
+    "off",
+    "on",
+    "on",
+    "on",
+    "on",
+    "on",
+    "on"
+   ],
+   "chats": {
+    "question": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Hello"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      0,
+      0,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+     ]
+    },
+    "second question": {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Be brief."
+      },
+      {
+       "role": "user",
+       "content": "Hello"
+      },
+      {
+       "role": "assistant",
+       "content": "Hi."
+      },
+      {
+       "role": "user",
+       "content": "And now?"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      2,
+      2,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3
+     ]
+    },
+    "tools": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      4,
+      4,
+      5,
+      5,
+      5,
+      5,
+      5,
+      5
+     ]
+    },
+    "tool result": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      },
+      {
+       "role": "assistant",
+       "content": "",
+       "tool_calls": [
+        {
+         "id": "call00001",
+         "type": "function",
+         "function": {
+          "name": "write_file",
+          "arguments": {
+           "path": "a.py",
+           "content": "if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}",
+           "lines": [
+            1,
+            2
+           ]
+          }
+         }
+        }
+       ]
+      },
+      {
+       "role": "tool",
+       "tool_call_id": "call00001",
+       "name": "write_file",
+       "content": "It's <done> & saved"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      6,
+      6,
+      7,
+      7,
+      7,
+      7,
+      7,
+      7
+     ]
+    }
+   },
+   "texts": [
+    "<|turn>user\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+    "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHello<turn|>\n<|turn>model\n",
+    "<|turn>system\nBe brief.<turn|>\n<|turn>user\nHello<turn|>\n<|turn>model\nHi.<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+    "<|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHello<turn|>\n<|turn>model\nHi.<turn|>\n<|turn>user\nAnd now?<turn|>\n<|turn>model\n",
+    "<|turn>system\n<|tool>declaration:write_file{description:<|\"|>Writes 'content' to a file<|\"|>,parameters:{properties:{content:{type:<|\"|>STRING<|\"|>},lines:{items:{type:<|\"|>INTEGER<|\"|>},type:<|\"|>ARRAY<|\"|>},path:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>content<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWrite it<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+    "<|turn>system\n<|think|>\n<|tool>declaration:write_file{description:<|\"|>Writes 'content' to a file<|\"|>,parameters:{properties:{content:{type:<|\"|>STRING<|\"|>},lines:{items:{type:<|\"|>INTEGER<|\"|>},type:<|\"|>ARRAY<|\"|>},path:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>content<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWrite it<turn|>\n<|turn>model\n",
+    "<|turn>system\n<|tool>declaration:write_file{description:<|\"|>Writes 'content' to a file<|\"|>,parameters:{properties:{content:{type:<|\"|>STRING<|\"|>},lines:{items:{type:<|\"|>INTEGER<|\"|>},type:<|\"|>ARRAY<|\"|>},path:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>content<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWrite it<turn|>\n<|turn>model\n<|tool_call>call:write_file{content:<|\"|>if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}<|\"|>,lines:[1,2],path:<|\"|>a.py<|\"|>}<tool_call|><|tool_response>response:write_file{value:<|\"|>It's <done> & saved<|\"|>}<tool_response|>",
+    "<|turn>system\n<|think|>\n<|tool>declaration:write_file{description:<|\"|>Writes 'content' to a file<|\"|>,parameters:{properties:{content:{type:<|\"|>STRING<|\"|>},lines:{items:{type:<|\"|>INTEGER<|\"|>},type:<|\"|>ARRAY<|\"|>},path:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>content<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWrite it<turn|>\n<|turn>model\n<|tool_call>call:write_file{content:<|\"|>if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}<|\"|>,lines:[1,2],path:<|\"|>a.py<|\"|>}<tool_call|><|tool_response>response:write_file{value:<|\"|>It's <done> & saved<|\"|>}<tool_response|><|channel>thought\n"
+   ]
+  },
+  "glimmer15": {
+   "template_sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+   "applied": [
+    "xhigh",
+    "low",
+    "low",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "xhigh"
+   ],
+   "chats": {
+    "question": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Hello"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      0,
+      1,
+      1,
+      1,
+      2,
+      3,
+      0,
+      0
+     ]
+    },
+    "second question": {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Be brief."
+      },
+      {
+       "role": "user",
+       "content": "Hello"
+      },
+      {
+       "role": "assistant",
+       "content": "Hi."
+      },
+      {
+       "role": "user",
+       "content": "And now?"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      4,
+      5,
+      5,
+      5,
+      6,
+      7,
+      4,
+      4
+     ]
+    },
+    "tools": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      8,
+      9,
+      9,
+      9,
+      10,
+      11,
+      8,
+      8
+     ]
+    },
+    "tool result": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      },
+      {
+       "role": "assistant",
+       "content": "",
+       "tool_calls": [
+        {
+         "id": "call00001",
+         "type": "function",
+         "function": {
+          "name": "write_file",
+          "arguments": {
+           "path": "a.py",
+           "content": "if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}",
+           "lines": [
+            1,
+            2
+           ]
+          }
+         }
+        }
+       ]
+      },
+      {
+       "role": "tool",
+       "tool_call_id": "call00001",
+       "name": "write_file",
+       "content": "It's <done> & saved"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      12,
+      13,
+      13,
+      13,
+      14,
+      15,
+      12,
+      12
+     ]
+    }
+   },
+   "texts": [
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 8.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 256.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nBe brief.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant to=user<|message|>Hi.<|eot|><|start|>user<|message|>And now?<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nBe brief.\n\nReasoning strength: 8.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant to=user<|message|>Hi.<|eot|><|start|>user<|message|>And now?<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nBe brief.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant to=user<|message|>Hi.<|eot|><|start|>user<|message|>And now?<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nBe brief.\n\nReasoning strength: 256.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant to=user<|message|>Hi.<|eot|><|start|>user<|message|>And now?<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"], \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., write_file)\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"], \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 8.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., write_file)\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"], \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., write_file)\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"], \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 256.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., write_file)\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"], \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., write_file)\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">a.py</atem:parameter>\n<atem:parameter name=\"content\">if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}</atem:parameter>\n<atem:parameter name=\"lines\">[1, 2]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool write_file<|message|><tool_output name=\"write_file\">\nIt's <done> & saved\n</tool_output><|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"], \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 8.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., write_file)\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">a.py</atem:parameter>\n<atem:parameter name=\"content\">if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}</atem:parameter>\n<atem:parameter name=\"lines\">[1, 2]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool write_file<|message|><tool_output name=\"write_file\">\nIt's <done> & saved\n</tool_output><|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"], \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., write_file)\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">a.py</atem:parameter>\n<atem:parameter name=\"content\">if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}</atem:parameter>\n<atem:parameter name=\"lines\">[1, 2]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool write_file<|message|><tool_output name=\"write_file\">\nIt's <done> & saved\n</tool_output><|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"], \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 256.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., write_file)\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">a.py</atem:parameter>\n<atem:parameter name=\"content\">if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}</atem:parameter>\n<atem:parameter name=\"lines\">[1, 2]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool write_file<|message|><tool_output name=\"write_file\">\nIt's <done> & saved\n</tool_output><|eot|><|start|>assistant"
+   ]
+  },
+  "glimmer1": {
+   "template_sha256": "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678",
+   "applied": [
+    "high",
+    "low",
+    "low",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "xhigh"
+   ],
+   "chats": {
+    "question": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Hello"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      0,
+      1,
+      1,
+      1,
+      2,
+      0,
+      3,
+      3
+     ]
+    },
+    "second question": {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Be brief."
+      },
+      {
+       "role": "user",
+       "content": "Hello"
+      },
+      {
+       "role": "assistant",
+       "content": "Hi."
+      },
+      {
+       "role": "user",
+       "content": "And now?"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      4,
+      5,
+      5,
+      5,
+      6,
+      4,
+      7,
+      7
+     ]
+    },
+    "tools": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      8,
+      9,
+      9,
+      9,
+      10,
+      8,
+      11,
+      11
+     ]
+    },
+    "tool result": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      },
+      {
+       "role": "assistant",
+       "content": "",
+       "tool_calls": [
+        {
+         "id": "call00001",
+         "type": "function",
+         "function": {
+          "name": "write_file",
+          "arguments": {
+           "path": "a.py",
+           "content": "if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}",
+           "lines": [
+            1,
+            2
+           ]
+          }
+         }
+        }
+       ]
+      },
+      {
+       "role": "tool",
+       "tool_call_id": "call00001",
+       "name": "write_file",
+       "content": "It's <done> & saved"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      12,
+      13,
+      13,
+      13,
+      14,
+      12,
+      15,
+      15
+     ]
+    }
+   },
+   "texts": [
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: low.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: medium.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: xhigh.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>Be brief.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant to=user<|message|>Hi.<|eot|><|start|>user<|message|>And now?<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>Be brief.\n\nReasoning strength: low.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant to=user<|message|>Hi.<|eot|><|start|>user<|message|>And now?<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>Be brief.\n\nReasoning strength: medium.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant to=user<|message|>Hi.<|eot|><|start|>user<|message|>And now?<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>Be brief.\n\nReasoning strength: xhigh.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant to=user<|message|>Hi.<|eot|><|start|>user<|message|>And now?<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: high.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"write_file\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n# Valid recipients: \"self\", \"write_file.*\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: low.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"write_file\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n# Valid recipients: \"self\", \"write_file.*\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: medium.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"write_file\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n# Valid recipients: \"self\", \"write_file.*\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: xhigh.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"write_file\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n# Valid recipients: \"self\", \"write_file.*\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: high.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"write_file\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n# Valid recipients: \"self\", \"write_file.*\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">a.py</atem:parameter>\n<atem:parameter name=\"content\">if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}</atem:parameter>\n<atem:parameter name=\"lines\">[1, 2]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool write_file<|message|><tool_output name=\"write_file\">\nIt's <done> & saved\n</tool_output><|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: low.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"write_file\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n# Valid recipients: \"self\", \"write_file.*\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">a.py</atem:parameter>\n<atem:parameter name=\"content\">if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}</atem:parameter>\n<atem:parameter name=\"lines\">[1, 2]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool write_file<|message|><tool_output name=\"write_file\">\nIt's <done> & saved\n</tool_output><|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: medium.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"write_file\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n# Valid recipients: \"self\", \"write_file.*\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">a.py</atem:parameter>\n<atem:parameter name=\"content\">if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}</atem:parameter>\n<atem:parameter name=\"lines\">[1, 2]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool write_file<|message|><tool_output name=\"write_file\">\nIt's <done> & saved\n</tool_output><|eot|><|start|>assistant",
+    "<|im_start|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-19.\n\nReasoning strength: xhigh.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"write_file\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n# Valid recipients: \"self\", \"write_file.*\", \"user\".<|eot|><|start|>user<|message|>Write it<|eot|><|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">a.py</atem:parameter>\n<atem:parameter name=\"content\">if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}</atem:parameter>\n<atem:parameter name=\"lines\">[1, 2]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool write_file<|message|><tool_output name=\"write_file\">\nIt's <done> & saved\n</tool_output><|eot|><|start|>assistant"
+   ]
+  },
+  "nemochonk": {
+   "template_sha256": "4cd6d842cba2a13e460a2049cc8ced4a0dfcae4daf37648e20240170dc368986",
+   "applied": [
+    "high",
+    "low",
+    "low",
+    "low",
+    "high",
+    "high",
+    "max",
+    "max"
+   ],
+   "chats": {
+    "question": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Hello"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      0,
+      1,
+      1,
+      1,
+      0,
+      0,
+      2,
+      2
+     ]
+    },
+    "second question": {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Be brief."
+      },
+      {
+       "role": "user",
+       "content": "Hello"
+      },
+      {
+       "role": "assistant",
+       "content": "Hi."
+      },
+      {
+       "role": "user",
+       "content": "And now?"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      3,
+      4,
+      4,
+      4,
+      3,
+      3,
+      5,
+      5
+     ]
+    },
+    "tools": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      6,
+      7,
+      7,
+      7,
+      6,
+      6,
+      8,
+      8
+     ]
+    },
+    "tool result": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      },
+      {
+       "role": "assistant",
+       "content": "",
+       "tool_calls": [
+        {
+         "id": "call00001",
+         "type": "function",
+         "function": {
+          "name": "write_file",
+          "arguments": {
+           "path": "a.py",
+           "content": "if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}",
+           "lines": [
+            1,
+            2
+           ]
+          }
+         }
+        }
+       ]
+      },
+      {
+       "role": "tool",
+       "tool_call_id": "call00001",
+       "name": "write_file",
+       "content": "It's <done> & saved"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      9,
+      10,
+      10,
+      10,
+      9,
+      9,
+      11,
+      11
+     ]
+    }
+   },
+   "texts": [
+    "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+    "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+    "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+    "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]Hi.</s>[INST]And now?[/INST]",
+    "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hello[/INST]Hi.</s>[INST]And now?[/INST]",
+    "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hello[/INST]Hi.</s>[INST]And now?[/INST]",
+    "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Write it[/INST]",
+    "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Write it[/INST]",
+    "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Write it[/INST]",
+    "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Write it[/INST][TOOL_CALLS]write_file[ARGS]{\"path\": \"a.py\", \"content\": \"if a < b and c > 'é' & 1:\\n\\tx = {\\\"k\\\": '\\\\n'}\", \"lines\": [1, 2]}</s>[TOOL_RESULTS]It's <done> & saved[/TOOL_RESULTS]",
+    "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Write it[/INST][TOOL_CALLS]write_file[ARGS]{\"path\": \"a.py\", \"content\": \"if a < b and c > 'é' & 1:\\n\\tx = {\\\"k\\\": '\\\\n'}\", \"lines\": [1, 2]}</s>[TOOL_RESULTS]It's <done> & saved[/TOOL_RESULTS]",
+    "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Write it[/INST][TOOL_CALLS]write_file[ARGS]{\"path\": \"a.py\", \"content\": \"if a < b and c > 'é' & 1:\\n\\tx = {\\\"k\\\": '\\\\n'}\", \"lines\": [1, 2]}</s>[TOOL_RESULTS]It's <done> & saved[/TOOL_RESULTS]"
+   ]
+  },
+  "inkling2": {
+   "template_sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+   "applied": [
+    "high",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "chats": {
+    "question": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Hello"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      0,
+      5,
+      5
+     ]
+    },
+    "second question": {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Be brief."
+      },
+      {
+       "role": "user",
+       "content": "Hello"
+      },
+      {
+       "role": "assistant",
+       "content": "Hi."
+      },
+      {
+       "role": "user",
+       "content": "And now?"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      6,
+      7,
+      8,
+      9,
+      10,
+      6,
+      11,
+      11
+     ]
+    },
+    "tools": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      12,
+      13,
+      14,
+      15,
+      16,
+      12,
+      17,
+      17
+     ]
+    },
+    "tool result": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      },
+      {
+       "role": "assistant",
+       "content": "",
+       "tool_calls": [
+        {
+         "id": "call00001",
+         "type": "function",
+         "function": {
+          "name": "write_file",
+          "arguments": {
+           "path": "a.py",
+           "content": "if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}",
+           "lines": [
+            1,
+            2
+           ]
+          }
+         }
+        }
+       ]
+      },
+      {
+       "role": "tool",
+       "tool_call_id": "call00001",
+       "name": "write_file",
+       "content": "It's <done> & saved"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      18,
+      19,
+      20,
+      21,
+      22,
+      18,
+      23,
+      23
+     ]
+    }
+   },
+   "texts": [
+    "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+    "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+    "<|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+    "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+    "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+    "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Hello<|end_message|>",
+    "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello<|end_message|><|message_model|><|content_text|>Hi.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And now?<|end_message|>",
+    "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hello<|end_message|><|message_model|><|content_text|>Hi.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And now?<|end_message|>",
+    "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>Hello<|end_message|><|message_model|><|content_text|>Hi.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And now?<|end_message|>",
+    "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Hello<|end_message|><|message_model|><|content_text|>Hi.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And now?<|end_message|>",
+    "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>Hello<|end_message|><|message_model|><|content_text|>Hi.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And now?<|end_message|>",
+    "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Hello<|end_message|><|message_model|><|content_text|>Hi.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And now?<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Write it<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Write it<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>Write it<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Write it<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>Write it<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Write it<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Write it<|end_message|><|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"if a < b and c > 'é' & 1:\\n\\tx = {\\\"k\\\": '\\\\n'}\",\"lines\":[1,2],\"path\":\"a.py\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>write_file<|content_text|>It's <done> & saved<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Write it<|end_message|><|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"if a < b and c > 'é' & 1:\\n\\tx = {\\\"k\\\": '\\\\n'}\",\"lines\":[1,2],\"path\":\"a.py\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>write_file<|content_text|>It's <done> & saved<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>Write it<|end_message|><|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"if a < b and c > 'é' & 1:\\n\\tx = {\\\"k\\\": '\\\\n'}\",\"lines\":[1,2],\"path\":\"a.py\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>write_file<|content_text|>It's <done> & saved<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Write it<|end_message|><|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"if a < b and c > 'é' & 1:\\n\\tx = {\\\"k\\\": '\\\\n'}\",\"lines\":[1,2],\"path\":\"a.py\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>write_file<|content_text|>It's <done> & saved<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>Write it<|end_message|><|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"if a < b and c > 'é' & 1:\\n\\tx = {\\\"k\\\": '\\\\n'}\",\"lines\":[1,2],\"path\":\"a.py\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>write_file<|content_text|>It's <done> & saved<|end_message|>",
+    "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Writes 'content' to a file\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"lines\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Write it<|end_message|><|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"if a < b and c > 'é' & 1:\\n\\tx = {\\\"k\\\": '\\\\n'}\",\"lines\":[1,2],\"path\":\"a.py\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>write_file<|content_text|>It's <done> & saved<|end_message|>"
+   ]
+  },
+  "flint": {
+   "template_sha256": "7940f4ffa3275c36caa4a582f845aaad79da11018b3961e8fbcad6ae29733466",
+   "applied": [
+    "model",
+    "model",
+    "model",
+    "model",
+    "model",
+    "model",
+    "model",
+    "model"
+   ],
+   "chats": {
+    "question": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Hello"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "second question": {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Be brief."
+      },
+      {
+       "role": "user",
+       "content": "Hello"
+      },
+      {
+       "role": "assistant",
+       "content": "Hi."
+      },
+      {
+       "role": "user",
+       "content": "And now?"
+      }
+     ],
+     "tools": false,
+     "texts": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+     ]
+    },
+    "tools": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2
+     ]
+    },
+    "tool result": {
+     "messages": [
+      {
+       "role": "user",
+       "content": "Write it"
+      },
+      {
+       "role": "assistant",
+       "content": "",
+       "tool_calls": [
+        {
+         "id": "call00001",
+         "type": "function",
+         "function": {
+          "name": "write_file",
+          "arguments": {
+           "path": "a.py",
+           "content": "if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}",
+           "lines": [
+            1,
+            2
+           ]
+          }
+         }
+        }
+       ]
+      },
+      {
+       "role": "tool",
+       "tool_call_id": "call00001",
+       "name": "write_file",
+       "content": "It's <done> & saved"
+      }
+     ],
+     "tools": true,
+     "texts": [
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3
+     ]
+    }
+   },
+   "texts": [
+    "<|user|>Hello<|assistant|>",
+    "<|system|>Be brief.<|user|>Hello<|assistant|>Hi.<|user|>And now?<|assistant|>",
+    "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call>\n<|user|>Write it<|assistant|>",
+    "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>{\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call>\n<|user|>Write it<|assistant|><tool_call>write_file<arg_key>path</arg_key><arg_value>a.py</arg_value><arg_key>content</arg_key><arg_value>if a < b and c > 'é' & 1:\n\tx = {\"k\": '\\n'}</arg_value><arg_key>lines</arg_key><arg_value>[1, 2]</arg_value></tool_call><|observation|><tool_response>It's <done> & saved</tool_response><|assistant|>"
+   ]
+  }
+ }
+}

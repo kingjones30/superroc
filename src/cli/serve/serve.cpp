@@ -42,6 +42,7 @@
 #include "src/cli/serve/openai_chat.hpp"
 #include "src/cli/serve/recipe.hpp"
 #include "src/cli/serve/sampling_request.hpp"
+#include "src/cli/serve/shutdown_signals.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
 #include "src/core/diagnostics/linux_sysfs.h"
 #include "src/core/json.hpp"
@@ -110,38 +111,9 @@ private:
 
 // Reports a fatal signal on the way out. A driver or runtime failure during a
 // load can abort the process outright, which runs no destructor and no
-// terminate handler, leaving a log that stops at event=load_started. Only
-// async-signal-safe calls are allowed here, so the line is assembled by hand
-// and written straight to the descriptor.
+// terminate handler, leaving a log that stops at event=load_started.
 extern "C" void ReportFatalSignal(int number) {
-  static constexpr char kPrefix[] =
-      "[ERROR] [server] event=fatal_signal signal=";
-  char digits[8];
-  std::size_t length = 0;
-  int value = number;
-  if (value <= 0) {
-    digits[length++] = '0';
-  } else {
-    char reversed[8];
-    std::size_t count = 0;
-    while (value > 0 && count < sizeof(reversed)) {
-      reversed[count++] = static_cast<char>('0' + (value % 10));
-      value /= 10;
-    }
-    while (count > 0) {
-      digits[length++] = reversed[--count];
-    }
-  }
-  (void)::write(STDERR_FILENO, kPrefix, sizeof(kPrefix) - 1);
-  (void)::write(STDERR_FILENO, digits, length);
-  (void)::write(STDERR_FILENO, "\n", 1);
-  // Restore the default action and re-raise, so the exit status and any core
-  // dump still describe the original fault.
-  struct sigaction restore{};
-  restore.sa_handler = SIG_DFL;
-  (void)::sigemptyset(&restore.sa_mask);
-  (void)::sigaction(number, &restore, nullptr);
-  (void)::raise(number);
+  server::EndBySignal("[ERROR] [server] event=fatal_signal signal=", number);
 }
 
 void InstallFatalSignalReporter() {
@@ -635,6 +607,7 @@ void PrintServeHelp(std::string_view program_name,
     std::string model;
     std::string served_model_name;
     std::string recipe_setting = "family";
+    std::string npu_mode = "off";
     std::uint32_t max_context = 0;
     std::int64_t max_tokens = -1;
     sampling::SamplingConfig sampling_config;
@@ -672,6 +645,7 @@ void PrintServeHelp(std::string_view program_name,
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
     std::size_t cache_disk_staging_bytes = 0;
+    std::uint32_t cache_disk_expire_days = server::kCacheDiskExpireDays;
     bool log_progress = false;
     bool accept_any_model_name = false;
     bool no_warmup = false;
@@ -716,6 +690,12 @@ void PrintServeHelp(std::string_view program_name,
                      "Drafter and tower beside the model: auto (default for "
                      "loom-gguf:), off (default for a plain path)",
                      "Model", &companions_setting);
+    parser.AddOption(
+        "", "--npu", "off|auto|on",
+        "NPU prompt processing: off (default), auto for supported models, "
+        "on also tries preview adapters. GPU fallback applies. "
+        "Check /v1/models and docs/NPU.md",
+        "Model", &npu_mode);
     RegisterSamplingOptions(parser, &sampling_config, "Sampling Defaults", true,
                             true);
 
@@ -848,6 +828,13 @@ void PrintServeHelp(std::string_view program_name,
                      "at most a quarter of the free space; with DIR, " +
                          std::to_string(cache_disk_bytes) + ")",
                      "Cache", &cache_disk_bytes);
+    parser.AddOption(
+        "", "--cache-disk-expire-days", "N",
+        "With --cache-disk auto: at the start, remove the conversations that "
+        "other models and other route names left in the user cache dir and "
+        "nobody used for N days, 0 = keep them (default: " +
+            std::to_string(cache_disk_expire_days) + ")",
+        "Cache", &cache_disk_expire_days);
     parser.AddOption(
         "", "--cache-disk-staging-bytes", "N",
         "Flash-Next: pinned disk transfer buffer allocated at startup within "
@@ -1160,6 +1147,11 @@ int RunServe(std::span<const char* const> args) {
   };
   std::string parse_err;
 
+  // Before the backend, so that SIGINT and SIGTERM stay ours until it is gone.
+  // Taken once the model is loaded: a load is ended at once.
+  std::optional<server::ShutdownSignals> signals;
+  // Before the backend, whose end still writes conversations to the disk.
+  server::CacheDiskUse cache_disk_use;
   std::shared_ptr<server::InferenceBackend> backend;
   // Subagent batch limits; only the llm branch may enable them.
   server::SubagentOptions subagents;
@@ -1379,6 +1371,7 @@ int RunServe(std::span<const char* const> args) {
     std::string model;
     std::string served_model_name;
     std::string recipe_setting = "family";
+    std::string npu_mode = "off";
     std::uint32_t max_context = 0;
     std::int64_t max_tokens = -1;
     sampling::SamplingConfig sampling_config;
@@ -1419,6 +1412,7 @@ int RunServe(std::span<const char* const> args) {
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
     std::size_t cache_disk_staging_bytes = 0;
+    std::uint32_t cache_disk_expire_days = server::kCacheDiskExpireDays;
     bool log_progress = false;
     bool accept_any_model_name = false;
     bool no_warmup = false;
@@ -1458,6 +1452,12 @@ int RunServe(std::span<const char* const> args) {
                          "Drafter and tower beside the model: auto (default "
                          "for loom-gguf:), off (default for a plain path)",
                          "Model", &companions_setting);
+    llm_parser.AddOption(
+        "", "--npu", "off|auto|on",
+        "NPU prompt processing: off (default), auto for supported models, "
+        "on also tries preview adapters. GPU fallback applies. "
+        "Check /v1/models and docs/NPU.md",
+        "Model", &npu_mode);
     llm_parser.AddOption(
         "-n", "--max-tokens", "N",
         "Default new-token limit (default: -1 = until EOS or context full)",
@@ -1609,6 +1609,13 @@ int RunServe(std::span<const char* const> args) {
         "free space; with DIR, " +
             std::to_string(cache_disk_bytes) + ")",
         "Cache", &cache_disk_bytes);
+    llm_parser.AddOption(
+        "", "--cache-disk-expire-days", "N",
+        "With --cache-disk auto: at the start, remove the conversations that "
+        "other models and other route names left in the user cache dir and "
+        "nobody used for N days, 0 = keep them (default: " +
+            std::to_string(cache_disk_expire_days) + ")",
+        "Cache", &cache_disk_expire_days);
     llm_parser.AddOption(
         "", "--cache-disk-staging-bytes", "N",
         "Flash-Next: pinned disk transfer buffer allocated at startup within "
@@ -1882,6 +1889,23 @@ int RunServe(std::span<const char* const> args) {
       max_pending_requests_per_client = max_pending_requests;
     }
     server::SetAcceptAnyModelName(accept_any_model_name);
+    // Read when the model loads. Without --npu, SUPERROC_NPU keeps its value.
+    if (llm_parser.WasSupplied("--npu")) {
+      if (npu_mode != "off" && npu_mode != "auto" && npu_mode != "on") {
+        std::cerr << "Error: --npu must be off, auto or on\n";
+        return 2;
+      }
+      ::setenv("SUPERROC_NPU", npu_mode.c_str(), 1);
+    }
+    if (::getenv("SUPERROC_NPU_DIR") == nullptr) {
+      std::error_code ec;
+      const std::filesystem::path programs =
+          std::filesystem::read_symlink("/proc/self/exe", ec).parent_path() /
+          "npu-programs";
+      if (std::filesystem::is_directory(programs, ec)) {
+        ::setenv("SUPERROC_NPU_DIR", programs.c_str(), 1);
+      }
+    }
     if (!prepare_server_options()) {
       return 2;
     }
@@ -1965,6 +1989,8 @@ int RunServe(std::span<const char* const> args) {
               ::superroc::core::GetEnv("SUPERROC_REASONING_OPEN_MESSAGE"))
         reasoning_open_message = text;
     std::vector<std::string> reasoning_notes;
+    const auto* decider =
+        ::superroc::core::GetEnv("SUPERROC_REASONING_DECIDER");
     const auto reasoning_defaults =
         ResolveReasoningFlags({.think = reasoning_mode,
                                .effort = reasoning_effort,
@@ -1972,6 +1998,7 @@ int RunServe(std::span<const char* const> args) {
                                .budget = reasoning_budget,
                                .close_message = reasoning_close_message,
                                .open_message = reasoning_open_message,
+                               .decider = decider ? decider : "",
                                .template_kwargs = chat_template_kwargs},
                               &reasoning_notes, &parse_err);
     if (!reasoning_defaults.has_value()) {
@@ -2025,7 +2052,7 @@ int RunServe(std::span<const char* const> args) {
                                          cache_disk_directory != "off";
     const char* cache_disk_xdg = std::getenv("XDG_CACHE_HOME");
     const char* cache_disk_home = std::getenv("HOME");
-    const server::CacheDiskAutoResult cache_disk = server::ResolveCacheDisk(
+    server::CacheDiskAutoResult cache_disk = server::ResolveCacheDisk(
         server::CacheDiskAutoInput{
             .arg = cache_disk_directory,
             .model_id = !served_model_name.empty()
@@ -2038,9 +2065,26 @@ int RunServe(std::span<const char* const> args) {
                         ? std::optional<std::string>(cache_disk_home)
                         : std::nullopt,
             .requested_bytes = cache_disk_bytes,
-            .bytes_supplied = llm_parser.WasSupplied("--cache-disk-bytes")},
+            .bytes_supplied = llm_parser.WasSupplied("--cache-disk-bytes"),
+            .expire_days = cache_disk_expire_days},
         server::ProbeCacheDiskDirectory);
     const bool cache_disk_active = cache_disk.enabled;
+    if (cache_disk.enabled)
+      cache_disk_use = std::move(cache_disk.use);
+    if (llm_parser.WasSupplied("--cache-disk-expire-days") &&
+        cache_disk_expire_days != 0 && !cache_disk.automatic) {
+      server::Logger::Warn(
+          "cache",
+          "event=option_ignored option=--cache-disk-expire-days "
+          "reason=needs_automatic_directory");
+    }
+    if (cache_disk.pruned.directories != 0) {
+      server::Logger::Info(
+          "cache", "event=cache_disk_expired directories=" +
+                       std::to_string(cache_disk.pruned.directories) +
+                       " bytes=" + std::to_string(cache_disk.pruned.bytes) +
+                       " idle_days=" + std::to_string(cache_disk_expire_days));
+    }
     // Set when the requested setup has no disk tier: the automatic tier then
     // warns and stays in RAM instead of failing the load.
     bool cache_disk_ram_only_family = false;
@@ -2059,8 +2103,16 @@ int RunServe(std::span<const char* const> args) {
                      " reason=" + cache_disk.reason);
     if (cache_disk.automatic && !cache_disk.enabled) {
       server::Logger::Warn(
-          "cache", "event=cache_disk_auto action=ram_only reason=" +
-                       cache_disk.reason + " dir=" + cache_disk.directory);
+          "cache",
+          "event=cache_disk_auto action=ram_only reason=" + cache_disk.reason +
+              (cache_disk.floor_bytes != 0
+                   ? " free_bytes=" + std::to_string(cache_disk.free_bytes) +
+                         " keep_free_bytes=" +
+                         std::to_string(cache_disk.floor_bytes) +
+                         " other_models_bytes=" +
+                         std::to_string(cache_disk.others_bytes)
+                   : "") +
+              " dir=" + cache_disk.directory);
     }
     if (ink_dual) {
       if (dspark_threshold == 0 ||
@@ -2262,20 +2314,29 @@ int RunServe(std::span<const char* const> args) {
         max_tokens < 0 ? 0 : static_cast<std::size_t>(max_tokens),
         sampling_config, SamplingOptionsSupplied(llm_parser));
     backend->set_reasoning_defaults(*reasoning_defaults);
-    if (!backend->has_thinking_switch())
-      server::Logger::Info("reasoning",
-                           "the loaded model's thinking cannot be turned on or "
-                           "off; thinking settings have no effect");
+    server::ChatRequest default_request;
+    ApplyReasoningDefaults(backend->reasoning_defaults(),
+                           &default_request.reasoning);
+    if (const auto note = ThinkingNote(default_request.reasoning);
+        !note.empty())
+      server::Logger::Warn("reasoning", "server flags: " + note);
     // Build (and log) the reasoning word-ban token set and closing message
     // before serving, so process start carries the per-word token counts.
     backend->WarmReasoningCaches();
+    signals.emplace();
     if (!no_warmup) {
+      // A signal ends the warm-up behind the pass that runs, not inside it.
+      const server::ShutdownSignals::Watch watch;
+      const auto asked_to_stop = [] {
+        return server::ShutdownSignals::Requested() != 0;
+      };
       // The first request after a load otherwise pays for kernel code, decode
       // graphs, draft buffers and fresh scratch pages.
       constexpr std::size_t kWarmupTokens = 24;
       const auto warmup_start = std::chrono::steady_clock::now();
       try {
-        const std::size_t generated = backend->warm_up(kWarmupTokens);
+        const std::size_t generated =
+            backend->warm_up(kWarmupTokens, asked_to_stop);
         if (generated != 0) {
           server::Logger::Info(
               "loader",
@@ -2296,49 +2357,63 @@ int RunServe(std::span<const char* const> args) {
         server::Logger::Warn(
             "loader", std::string("event=warmup_failed ") + exception.what());
       }
-      // One long-prompt warm request through the drafted path: the drafter's
-      // context conditioning is prompt-length triggered, so the short warm-up
-      // above does not reach its first-touch cost and the first long request
-      // pays it (its TTFT, on served runs the prompt row). Runs only for
-      // the family that opts in (Inkling 2); SUPERROC_WARMUP=0 disables it
-      // alone.
-      const char* drafted_warmup_env =
-          ::superroc::core::GetEnv("SUPERROC_WARMUP");
-      if (drafted_warmup_env == nullptr ||
-          std::string_view(drafted_warmup_env) != "0") {
-        constexpr std::size_t kDraftedWarmupPromptTokens = 2048;
-        constexpr std::size_t kDraftedWarmupTokens = 1;
-        const auto drafted_start = std::chrono::steady_clock::now();
+      // Long prompts as well, for families whose first long prompts pay for the
+      // wide prompt passes or the drafter's conditioning. SUPERROC_WARMUP=0
+      // leaves only these out; a list such as 1024,4200 gives their lengths,
+      // for any family.
+      std::vector<std::size_t> lengths;
+      const char* asked = ::superroc::core::GetEnv("SUPERROC_WARMUP");
+      if (asked != nullptr) {
+        std::string_view rest(asked);
+        while (!rest.empty()) {
+          std::size_t length = 0;
+          const auto [next, status] =
+              std::from_chars(rest.data(), rest.data() + rest.size(), length);
+          if (status != std::errc{})
+            break;
+          if (length > 1)
+            lengths.push_back(length);
+          rest.remove_prefix(
+              std::min<std::size_t>(rest.size(), next - rest.data() + 1));
+        }
+      }
+      if (asked == nullptr || std::string_view(asked) != "0") {
+        const auto long_start = std::chrono::steady_clock::now();
         try {
-          const std::size_t generated = backend->warm_up_drafted(
-              kDraftedWarmupPromptTokens, kDraftedWarmupTokens);
-          if (generated != 0) {
+          const std::size_t read =
+              backend->warm_up_long(std::move(lengths), asked_to_stop);
+          if (read != 0) {
             server::Logger::Info(
                 "loader",
-                "event=warmup_drafted generated_tokens=" +
-                    std::to_string(generated) + " prompt_tokens=" +
-                    std::to_string(kDraftedWarmupPromptTokens) +
+                "event=warmup_long prompt_tokens=" + std::to_string(read) +
                     " elapsed_ms=" +
                     std::to_string(
                         std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - drafted_start)
+                            std::chrono::steady_clock::now() - long_start)
                             .count()));
           }
         } catch (const std::exception& exception) {
           server::Logger::Warn(
               "loader",
-              std::string("event=warmup_drafted_failed ") + exception.what());
+              std::string("event=warmup_long_failed ") + exception.what());
         }
       }
+    }
+    if (const int signal = server::ShutdownSignals::Requested(); signal != 0) {
+      server::Logger::Info("server", "event=shutdown_requested signal=" +
+                                         std::to_string(signal) +
+                                         " during=warmup");
+      // Releasing model state on a lost device crashes.
+      if (backend->device_lost())
+        ::_exit(kDeviceLostExitStatus);
+      return 0;
     }
     // The first generation loads kernels the load itself did not need; one
     // last pass covers them.
     pin_watch.reset();
     PinRuntimeMemory("ready");
     const auto effective_sampling =
-        backend->sampling_defaults().Resolve(reasoning_defaults->enabled);
-    server::ChatRequest default_request;
-    ApplyReasoningDefaults(*reasoning_defaults, &default_request.reasoning);
+        backend->sampling_defaults().Resolve(default_request.reasoning.enabled);
     std::ostringstream sampling_log;
     sampling_log << "event=defaults thinking="
                  << backend->thinking_status(default_request)
@@ -2449,6 +2524,8 @@ int RunServe(std::span<const char* const> args) {
       ::_exit(kDeviceLostExitStatus);
     }
   };
+  if (!signals)
+    signals.emplace();
   try {
     server.run(/*handle_signals=*/true);
   } catch (...) {
@@ -2456,6 +2533,11 @@ int RunServe(std::span<const char* const> args) {
     throw;
   }
   exit_if_device_lost();
+  if (backend != nullptr)
+    server::Logger::Info("server",
+                         "event=shutdown_finishing another SIGINT or SIGTERM "
+                         "ends the process at once, also while conversations "
+                         "are written to the disk");
   return 0;
 }
 

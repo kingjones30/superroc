@@ -44,6 +44,7 @@
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
 #include "src/core/model_family.hpp"
+#include "src/core/reasoning_fields.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/speculative/draft_capabilities.hpp"
 #include "src/core/speculative/draft_route.hpp"
@@ -59,12 +60,15 @@
 #include "src/models/inkling2/vision/image_rows.hpp"
 #include "src/models/inkling2/vision/prompt.hpp"
 #include "src/models/lfm2/lfm2_chat.hpp"
+#include "src/models/maker_model.hpp"
 #include "src/models/minicpm5/minicpm5_chat.hpp"
 #include "src/models/north/north_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/generator.hpp"
+#include "src/models/qwen/hip/qw_npu.hpp"
 #include "src/models/qwen/vision/image_cache.hpp"
+#include "src/npu/serve_status.hpp"
 
 // Ling-3.0-flash (bailingmoe3). Outside the HIP guard on purpose: the package's
 // CPU reference backend is a complete implementation, and the bailingmoe3
@@ -292,22 +296,20 @@ struct GlimmerImageContext final : TextPromptContext {
 // preprocessor inputs, or the identity hashing changes.
 inline constexpr std::string_view kGlimmerVisionIdentityVersion = "glimmerv1";
 
-tokenization::ChatTemplateOptions QwenChatOptions(
-    const ChatRequest& request, std::uint32_t max_context,
-    const tokenization::QwenTokenizer* tokenizer = nullptr) {
-  // A Qwen4 artifact (its tokenizer carries the qwen4 pre-tokenizer) maps
-  // the request's effort to the Qwen4 template's levels (default high).
-  auto options = tokenizer != nullptr && tokenizer->UsesQwen4PreTokenizer()
-                     ? tokenization::ResolveQwenChatOptions(
-                           request.reasoning, request.add_vision_id,
-                           tokenization::QwenChatTemplate::Profile::kQwen4)
-                     : tokenization::ResolveQwenChatOptions(
-                           request.reasoning, request.add_vision_id);
+tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
+                                                  std::uint32_t max_context,
+                                                  MakerModel maker) {
+  auto options = tokenization::ResolveChatOptions(
+      MakerProfileOf(maker), request.reasoning, request.add_vision_id);
   options.require_tool_call =
       request.tool_choice == ChatRequest::ToolChoice::kRequired;
   // The rendered prompt may be as long as the context can hold.
   options.max_output_bytes =
       tokenization::RenderedPromptBoundBytes(max_context);
+  options.max_image_tokens = max_context;
+  options.continue_final_message = request.continue_final_message;
+  if (options.continue_final_message)
+    options.add_generation_prompt = false;
   if (request.response_format)
     options.json_schema_json = request.response_format->schema();
   return options;
@@ -316,8 +318,9 @@ tokenization::ChatTemplateOptions QwenChatOptions(
 std::size_t CountQwenImagePromptTokens(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
-    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
-  const auto options = QwenChatOptions(request, max_context, &tokenizer);
+    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
+    MakerModel maker) {
+  const auto options = QwenChatOptions(request, max_context, maker);
   const auto tools =
       request.tool_choice == ChatRequest::ToolChoice::kNone
           ? std::span<const tokenization::ChatTool>{}
@@ -337,10 +340,11 @@ std::size_t CountQwenImagePromptTokens(
 TextPreparedPrompt PrepareQwenPrompt(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
-    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
+    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
+    MakerModel maker) {
   const bool has_images = std::ranges::any_of(
       request.messages, [](const auto& m) { return !m.images.empty(); });
-  const auto options = QwenChatOptions(request, max_context, &tokenizer);
+  const auto options = QwenChatOptions(request, max_context, maker);
   auto prompt = std::make_shared<models::qwen::vision::Prompt>(
       models::qwen::vision::Prepare(
           tokenizer, request.messages,
@@ -815,6 +819,12 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
   // prompt rows from other kernel routes, than one written without it.
   if (::superroc::core::CanonicalCacheOn())
     identity << "prompt_cache=canonical-v1\n";
+  if (const auto settings = ::superroc::npu::CacheSettings();
+      !settings.empty()) {
+    const auto* data = reinterpret_cast<const std::uint8_t*>(settings.data());
+    identity << "npu_request_v1="
+             << ::superroc::crypto::Sha256Hex({data, settings.size()}) << '\n';
+  }
   const std::string canonical = identity.str();
   std::vector<std::uint8_t> bytes{canonical.begin(), canonical.end()};
   AppendEngineBuildIdentity(bytes);
@@ -1123,6 +1133,8 @@ public:
       const noexcept override {
     try {
       auto usage = executor_->GetMemoryUsage();
+      // The claim counts the NPU's copy among the weights.
+      usage.request_state_bytes -= executor_->NpuWeightCopyBytes();
       if (draft_backend_ != nullptr) {
         const auto draft = draft_backend_->GetMemoryUsage();
         usage.request_state_bytes += draft.request_state_bytes;
@@ -1144,6 +1156,23 @@ public:
 
   [[nodiscard]] bool speculative() const noexcept {
     return verifier_ != nullptr;
+  }
+
+  /// Takes the memory that prompts and drafts ask for beside the arena while
+  /// the model loads. `checkpoint`: prompts are read through a saved row, and
+  /// the state at that row needs buffers of its own. False: the memory is full;
+  /// the first request that needs the rest asks again.
+  [[nodiscard]] bool ReserveRequestMemory(bool checkpoint) {
+    const bool drafts =
+        verifier_ == nullptr ||
+        executor_->ReserveDraftMemory(verifier_->PromptHiddenLayers());
+    // With recurrent layers and no drafter the log stays out until a grammar
+    // needs it: every single step would write it too.
+    const bool check =
+        (verifier_ == nullptr && executor_->GetConfig().SsmLayerCount() != 0) ||
+        executor_->ReserveCheckMemory();
+    return (!checkpoint || executor_->ReservePromptCheckpoint()) && drafts &&
+           check;
   }
 
   /// Installs this request's sampler policy before any prompt pass. A request
@@ -2073,6 +2102,15 @@ public:
                                          : 0);
   }
 
+  void AppendSharedPieces(std::vector<SharedPiece>& pieces) const override {
+    if (snapshot == nullptr)
+      return;
+    std::vector<std::pair<const void*, std::size_t>> segments;
+    snapshot->AppendKvSegments(segments);
+    for (const auto& segment : segments)
+      pieces.push_back({segment.first, segment.second});
+  }
+
   std::shared_ptr<const hip::QwenGpuModel> model;
   std::unique_ptr<hip::QwenGpuSnapshot> snapshot;
   std::size_t position;
@@ -2213,6 +2251,8 @@ public:
   // while the F16 route is on — the Glimmer family profile's default
   // (src/models/glimmer/glimmer_profile.hpp), whose reader this mirrors; the
   // switches are read once in glimmer_prefill.hip, so both need a restart.
+  // Two pieces of a prompt that run as a pair, or a whole run of the NPU, are
+  // not cut apart for a checkpoint.
   [[nodiscard]] std::size_t PromptCheckpointInterval() const override {
     if (model_->GetConfig().attention_only) {
       static const bool f16 = superroc::models::glimmer::ResolveProfileBool(
@@ -2227,9 +2267,14 @@ public:
         return rows;
       }
     }
-    return model_->GetConfig().inkling2
-               ? models::inkling2::Inkling2PrefillChunk()
-               : HipTextModelRunner::PromptCheckpointInterval();
+    const std::size_t base =
+        model_->GetConfig().inkling2
+            ? models::inkling2::Inkling2PrefillChunk()
+            : HipTextModelRunner::PromptCheckpointInterval();
+    return std::max<std::size_t>(
+        {base, hip::QwenNpuPromptRows(),
+         hip::QwenPromptPairRows(model_->GetConfig(),
+                                 hip::QwenNpuPromptRows() != 0)});
   }
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     // North Mini Code teaches a JSON array in an action block; it is
@@ -2309,6 +2354,7 @@ public:
     // concatenation path.
     nanbeige_chat_ =
         model_->GetConfig().llama && IsNanbeigeChat(model_->GetReader());
+    maker_ = models::IdentifyMakerModel(model_->GetReader());
     // The executor's Create applies the same upgrade centrally; the runner
     // resolves it here too so its disk identity and state ABI describe the
     // cache the executor actually allocates. One runner owns one session's
@@ -2471,10 +2517,39 @@ public:
         model_->GetConfig(), context, policy,
         SpeculationEnabled() || sampling::GrammarDraftEnabled(),
         speculative_options_.dspark_threshold == 0);
+    usage.temporary_scratch_bytes += hip::QwenGpuExecutor::PromptHiddenBytes(
+        model_->GetConfig(), context, policy, PromptHiddenLayers());
     return usage;
   }
 
-  /// What all sessions share and the first long prompt allocates: the workspace
+  /// How many layers of a prompt's rows the drafters read, at most.
+  [[nodiscard]] std::size_t PromptHiddenLayers() const {
+    std::size_t layers = 0;
+    if (dflash_model_ != nullptr)
+      layers += dflash_model_->GetDFlashConfig().target_layer_ids.size();
+    if (mtp_model_ != nullptr)
+      ++layers;
+    return layers;
+  }
+
+  /// Whether a prompt pass over packed 4-bit experts takes the F16 route.
+  [[nodiscard]] bool PromptExpertsOnF16(const auto& layer) const {
+    const auto& config = model_->GetConfig();
+    if (!models::qwen::QwenMoeShapeFitsF16(
+            static_cast<int>(config.hidden_size),
+            static_cast<int>(config.expert_feed_forward_length),
+            static_cast<int>(config.expert_count),
+            static_cast<int>(config.expert_used_count)))
+      return false;
+    return config.lfm2
+               ? hip::Lfm2PromptExpertsOnF16(model_->GetWeights())
+               : MoeF16ExpertsOn() &&
+                     models::qwen::QwenMoeExpertsFitF16(
+                         layer.ffn_gate_exps.type, layer.ffn_up_exps.type,
+                         layer.ffn_down_exps.type);
+  }
+
+  /// What all sessions share beside the weights: the workspace
   /// of an Inkling 2 pass, or the scratch of a prompt pass over experts: the
   /// larger of the grouped route's and, where it can run, the F16 route's with
   /// the shared expert beside it.
@@ -2490,13 +2565,14 @@ public:
     if (!hip::IsRocmFp4(layer->ffn_gate_exps.type)) {
       // Flint's own pass over stock experts gathers its rows per expert.
       return config.flint && !config.minicpm5
-                 ? prompt_batch *
+                 ? hip::QwenExecutionPolicy::LongestPass(prompt_batch) *
                        (std::size_t{2} * config.hidden_size +
                         std::size_t{2} * config.expert_used_count) *
                        sizeof(float)
                  : 0;
     }
-    const int tokens = static_cast<int>(prompt_batch);
+    const int tokens =
+        static_cast<int>(hip::QwenExecutionPolicy::LongestPass(prompt_batch));
     const int used = static_cast<int>(config.expert_used_count);
     const int experts = static_cast<int>(config.expert_count);
     const int hidden = static_cast<int>(config.hidden_size);
@@ -2505,19 +2581,46 @@ public:
         static_cast<int>(config.expert_shared_feed_forward_length);
     const std::size_t grouped =
         KatMoeGroupedScratchBytes(tokens, used, experts, hidden, ff, shared_ff);
-    const bool f16 =
-        config.lfm2 ? hip::Lfm2PromptExpertsOnF16(model_->GetWeights())
-                    : MoeF16ExpertsOn() && models::qwen::QwenMoeExpertsFitF16(
-                                               layer->ffn_gate_exps.type,
-                                               layer->ffn_up_exps.type,
-                                               layer->ffn_down_exps.type);
-    if (!f16)
+    if (!PromptExpertsOnF16(*layer))
       return grouped;
     return std::max(
         grouped,
         QwenMoeRoutedF16ScratchBytes(tokens, used, experts, hidden, ff) +
             KatMoeGroupedScratchBytes(tokens, 1, 1, hidden, shared_ff,
                                       shared_ff));
+  }
+
+  /// Takes the experts' part of SharedMemory now, so that no request has to ask
+  /// for it when the GPU's memory is full. What does not fit is asked for by
+  /// the first pass that needs it, as before. Inkling 2 and the pass over stock
+  /// experts keep their own way.
+  void ReserveSharedMemory() const {
+    const auto& config = model_->GetConfig();
+    const auto* layer = models::FirstExpertLayer(model_->GetWeights().layers);
+    if (config.inkling2 || layer == nullptr ||
+        !hip::IsRocmFp4(layer->ffn_gate_exps.type))
+      return;
+    const int tokens = static_cast<int>(
+        hip::QwenExecutionPolicy::LongestPass(execution_policy_.prompt_batch));
+    const int used = static_cast<int>(config.expert_used_count);
+    const int experts = static_cast<int>(config.expert_count);
+    const int hidden = static_cast<int>(config.hidden_size);
+    const int ff = static_cast<int>(config.expert_feed_forward_length);
+    const int shared_ff =
+        static_cast<int>(config.expert_shared_feed_forward_length);
+    bool fits =
+        PromptExpertsOnF16(*layer)
+            ? ReserveQwenMoeRoutedF16Scratch(tokens, used, experts, hidden, ff)
+            : ReserveKatMoeGroupedScratch(tokens, used, experts, hidden, ff);
+    if (fits && shared_ff > 0)
+      fits = ReserveKatMoeGroupedScratch(tokens, 1, 1, hidden, shared_ff);
+    if (!fits)
+      Logger::Warn(
+          "loader",
+          "event=prompt_scratch_not_reserved bytes=" +
+              std::to_string(SharedMemory(execution_policy_.prompt_batch)) +
+              " detail=the GPU memory is full; a long prompt can "
+              "fail until some of it is free");
   }
 
   /// The largest context `sessions` sessions have GPU memory for now, up to
@@ -2569,6 +2672,13 @@ public:
     const auto usage =
         SessionMemory(max_context_, execution_policy_.prompt_batch);
     std::size_t resident_weights = model_->GetResidentBytes();
+    // The NPU's copy of the weights, at most: the executor takes its own
+    // share when it is made, and GetMemoryUsage reports it exactly from then
+    // on. Nothing is claimed for a model an NPU cannot take.
+    resident_weights += hip::QwenNpuWeightCopyCeilingBytes(
+        model_->GetWeights(), execution_policy_.prompt_batch);
+    resident_weights +=
+        hip::GlimmerNpuWeightCopyCeilingBytes(model_->GetWeights());
     if (dflash_model_ != nullptr)
       resident_weights += dflash_model_->GetPackedWeightBytes();
     if (mtp_model_ != nullptr)
@@ -2798,11 +2908,11 @@ public:
                       restored_messages.data(), restored_messages.size());
         return tokenization::Glimmer15RenderAndTokenize(
             model_->GetTokenizer(), messages, tools,
-            QwenChatOptions(request, max_context_));
+            QwenChatOptions(request, max_context_, Maker()));
       }
       return tokenization::GlimmerRenderAndTokenize(
           model_->GetTokenizer(), messages, tools,
-          QwenChatOptions(request, max_context_));
+          QwenChatOptions(request, max_context_, Maker()));
     }
     // LFM2: pinned lfm2moe template, same span/tool_choice handling.
     if (superroc::core::IsLfm2Family(model_->GetConfig().architecture)) {
@@ -2814,9 +2924,7 @@ public:
                                    request.tools.data(), request.tools.size());
       if (lfm2_variant_ == nullptr)
         return std::nullopt;
-      auto options = QwenChatOptions(request, max_context_);
-      if (!lfm2_variant_->generation_opens_think && !MayThink(request))
-        options.enable_thinking = false;
+      const auto options = QwenChatOptions(request, max_context_, Maker());
       return tokenization::Lfm2RenderAndTokenize(model_->GetTokenizer(),
                                                  messages, tools, options,
                                                  nullptr, *lfm2_variant_);
@@ -2830,7 +2938,7 @@ public:
                                    request.tools.data(), request.tools.size());
       return tokenization::NorthRenderAndTokenize(
           model_->GetTokenizer(), messages, tools,
-          QwenChatOptions(request, max_context_));
+          QwenChatOptions(request, max_context_, Maker()));
     }
     if (model_->GetConfig().minicpm5) {
       const auto messages = std::span<const tokenization::ChatMessage>(
@@ -2841,7 +2949,7 @@ public:
                                    request.tools.data(), request.tools.size());
       return tokenization::MiniCpm5RenderAndTokenize(
           model_->GetTokenizer(), messages, tools,
-          QwenChatOptions(request, max_context_));
+          QwenChatOptions(request, max_context_, Maker()));
     }
     if (model_->GetConfig().flint) {
       const auto messages = std::span<const tokenization::ChatMessage>(
@@ -2850,9 +2958,7 @@ public:
                              ? std::span<const tokenization::ChatTool>{}
                              : std::span<const tokenization::ChatTool>(
                                    request.tools.data(), request.tools.size());
-      auto options = QwenChatOptions(request, max_context_);
-      options.enable_thinking = MayThink(request);
-      options.open_thinking = AsksToThink(request);
+      const auto options = QwenChatOptions(request, max_context_, Maker());
       return tokenization::FlintRenderAndTokenize(model_->GetTokenizer(),
                                                   messages, tools, options);
     }
@@ -2869,7 +2975,8 @@ public:
                                                           request.tools.size());
         std::string error;
         const auto rendered = NanbeigeRender(
-            messages, tools, QwenChatOptions(request, max_context_), &error);
+            messages, tools, QwenChatOptions(request, max_context_, Maker()),
+            &error);
         if (!rendered.has_value()) {
           return std::nullopt;
         }
@@ -2913,8 +3020,7 @@ public:
                              ? std::span<const tokenization::ChatTool>{}
                              : std::span<const tokenization::ChatTool>(
                                    request.tools.data(), request.tools.size());
-      auto options = QwenChatOptions(request, max_context_);
-      tokenization::Inkling2ApplyReasoning(request.reasoning, &options);
+      auto options = QwenChatOptions(request, max_context_, Maker());
       return tokenization::Inkling2RenderAndTokenize(model_->GetTokenizer(),
                                                      messages, tools, options);
     }
@@ -2923,7 +3029,7 @@ public:
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools},
-        QwenChatOptions(request, max_context_, &model_->GetTokenizer()));
+        QwenChatOptions(request, max_context_, Maker()));
   }
 
   // Inkling 2 vision: render the image slots, encode each image once
@@ -2947,15 +3053,18 @@ public:
                                  request.tools.data(), request.tools.size());
     std::vector<models::inkling2::vision::Placement> slots;
     std::string render_error;
-    auto options = QwenChatOptions(request, max_context_);
-    tokenization::Inkling2ApplyReasoning(request.reasoning, &options);
+    auto options = QwenChatOptions(request, max_context_, Maker());
     auto tokens = tokenization::Inkling2RenderAndTokenize(
         model_->GetTokenizer(), messages, tools, options, &render_error,
         &slots);
     if (!tokens.has_value()) {
-      throw std::runtime_error(render_error.empty()
-                                   ? "inkling2 vision prompt render failed"
-                                   : render_error);
+      // The client's pictures, not the server: too many for the context, or
+      // one that cannot be read.
+      if (render_error == tokenization::kTooManyImageTokens)
+        throw std::length_error(render_error);
+      throw std::invalid_argument(render_error.empty()
+                                      ? "inkling2 vision prompt render failed"
+                                      : render_error);
     }
     std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> ordered;
     for (const auto& message : request.messages) {
@@ -3102,7 +3211,8 @@ public:
         tokenization::HasGlimmer15Template(model_->GetReader())
             ? models::glimmer::vision::Renderer::kGlimmer15
             : models::glimmer::vision::Renderer::kGlimmer10,
-        messages, tools, QwenChatOptions(request, max_context_), &error);
+        messages, tools, QwenChatOptions(request, max_context_, Maker()),
+        &error);
     if (!prompt.has_value()) {
       Logger::LogFormatted(LogLevel::kDebug, "serve",
                            "event=glimmer_prompt_rejected error=%s",
@@ -3112,6 +3222,7 @@ public:
     }
     if (prompt->images.empty())
       return GlimmerPreparedPrompt(model_->GetTokenizer(), request,
+                                   ThinkingTurnedOff(request),
                                    std::move(prompt->tokens));
     // Image parts in marker order, as vision::Prepare preprocessed them.
     std::vector<const tokenization::ChatMessage::ImagePart*> ordered;
@@ -3164,6 +3275,7 @@ public:
     context->prompt = std::make_shared<const models::glimmer::vision::Prompt>(
         std::move(*prompt));
     return GlimmerPreparedPrompt(model_->GetTokenizer(), request,
+                                 ThinkingTurnedOff(request),
                                  context->prompt->tokens, context);
   }
 
@@ -3182,6 +3294,7 @@ public:
         return std::nullopt;
       }
       return GlimmerPreparedPrompt(model_->GetTokenizer(), request,
+                                   ThinkingTurnedOff(request),
                                    std::move(*tokens));
     }
     // LFM2: snapshot before the generation framing, the Flint / DeepSeek
@@ -3255,7 +3368,7 @@ public:
     }
     return PrepareQwenPrompt(request, model_->GetTokenizer(),
                              model_->VisionEncoder(), max_context_,
-                             image_cache_);
+                             image_cache_, Maker());
   }
 
   [[nodiscard]] std::optional<std::size_t> CountImagePromptTokens(
@@ -3274,7 +3387,7 @@ public:
     }
     return CountQwenImagePromptTokens(request, model_->GetTokenizer(),
                                       model_->VisionEncoder(), max_context_,
-                                      image_cache_);
+                                      image_cache_, Maker());
   }
 
   void SetPrefillSampling(
@@ -3315,15 +3428,7 @@ public:
                                                        model_->VisionEncoder());
   }
 
-  [[nodiscard]] bool ThinkingTurnedOff(
-      const ChatRequest& request) const override {
-    if (!model_->GetConfig().inkling2)
-      return TextModelRunner::ThinkingTurnedOff(request);
-    // The template's lowest effort still thinks.
-    auto options = QwenChatOptions(request, max_context_);
-    tokenization::Inkling2ApplyReasoning(request.reasoning, &options);
-    return tokenization::Inkling2ThinkingOff(options);
-  }
+  [[nodiscard]] MakerModel Maker() const override { return maker_; }
 
   [[nodiscard]] std::string SettledOpening(
       const ChatRequest& request) const override {
@@ -3335,11 +3440,25 @@ public:
     return std::string(tokenization::kInkling2AnswerOpening);
   }
 
+  [[nodiscard]] std::string_view ContinueRefusedOn() const override {
+    const auto& config = model_->GetConfig();
+    if (config.attention_only)
+      return "Muse Glimmer models";
+    if (config.inkling2)
+      return "Inkling 2 models";
+    if (config.cohere2moe)
+      return "North models";
+    if (config.flint)
+      return "Flint models";
+    if (config.llama && !nanbeige_chat_)
+      return "Llama models";
+    return {};
+  }
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
     if (model_->GetConfig().llama) {
       if (nanbeige_chat_) {
-        return QwenChatOptions(request, max_context_).enable_thinking
+        return QwenChatOptions(request, max_context_, Maker()).enable_thinking
                    ? TextGenerationBackend::InitialOutputState::kReasoning
                    : TextGenerationBackend::InitialOutputState::kContent;
       }
@@ -3353,25 +3472,25 @@ public:
     if (model_->GetConfig().cohere2moe) {
       // Thinking on prefills the thinking block, so text before its close
       // is reasoning_content. Thinking off already closed that block.
-      return QwenChatOptions(request, max_context_).enable_thinking
+      return QwenChatOptions(request, max_context_, Maker()).enable_thinking
                  ? TextGenerationBackend::InitialOutputState::kReasoning
                  : TextGenerationBackend::InitialOutputState::kContent;
     }
     if (model_->GetConfig().minicpm5) {
       // Thinking on prefills <think>, so text before </think> is
       // reasoning_content. Thinking off already closed that block.
-      return QwenChatOptions(request, max_context_).enable_thinking
+      return QwenChatOptions(request, max_context_, Maker()).enable_thinking
                  ? TextGenerationBackend::InitialOutputState::kReasoning
                  : TextGenerationBackend::InitialOutputState::kContent;
     }
     if (model_->GetConfig().flint)
-      return AsksToThink(request)
+      return QwenChatOptions(request, max_context_, Maker()).open_thinking
                  ? TextGenerationBackend::InitialOutputState::kReasoning
                  : TextGenerationBackend::InitialOutputState::kAuto;
     // Muse-Glimmer: thinking on opens the to=self reasoning channel; thinking
     // off opens the to=user answer header, so output starts as content.
     if (model_->GetConfig().attention_only)
-      return QwenChatOptions(request, max_context_).enable_thinking
+      return QwenChatOptions(request, max_context_, Maker()).enable_thinking
                  ? TextGenerationBackend::InitialOutputState::kReasoning
                  : TextGenerationBackend::InitialOutputState::kContent;
     // Thinking on means the first Glimmer channel is reasoning. The
@@ -3385,29 +3504,10 @@ public:
     if (lfm2_variant_ != nullptr)
       return Lfm2InitialOutputState(
           *lfm2_variant_,
-          QwenChatOptions(request, max_context_).enable_thinking);
-    return QwenChatOptions(request, max_context_).enable_thinking
+          QwenChatOptions(request, max_context_, Maker()).enable_thinking);
+    return QwenChatOptions(request, max_context_, Maker()).enable_thinking
                ? TextGenerationBackend::InitialOutputState::kReasoning
                : TextGenerationBackend::InitialOutputState::kContent;
-  }
-
-  [[nodiscard]] std::vector<std::string> ReasoningEffortLevels()
-      const override {
-    // The same family choice as RenderAndTokenize.
-    const auto& config = model_->GetConfig();
-    if (config.attention_only) {
-      return tokenization::GlimmerReasoningEffortLevels(
-          tokenization::HasGlimmer15Template(model_->GetReader()));
-    }
-    if (config.inkling2) {
-      return tokenization::Inkling2ReasoningEffortLevels();
-    }
-    if (config.llama || config.flint || config.minicpm5 || config.cohere2moe ||
-        superroc::core::IsLfm2Family(config.architecture)) {
-      return {};  // these templates only switch thinking on and off
-    }
-    return tokenization::QwenChatTemplate::ReasoningEffortLevels(
-        model_->GetReader());
   }
 
   [[nodiscard]] bool MuseChannelParse() const override {
@@ -3460,9 +3560,18 @@ public:
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    return std::make_unique<QwenTextRunnerState>(
+    auto state = std::make_unique<QwenTextRunnerState>(
         model_, max_context_, dflash_model_, mtp_model_, speculative_options_,
         execution_policy_, ink_dspark_model_);
+    const auto& config = model_->GetConfig();
+    // The other families keep that state in buffers of the arena.
+    if (!state->ReserveRequestMemory(
+            (config.inkling2 || config.lfm2) &&
+            Descriptor().capabilities.in_pass_checkpoint))
+      Logger::Warn("loader",
+                   "event=request_memory_not_reserved detail=the memory is "
+                   "full; a long prompt can fail until some of it is free");
+    return state;
   }
 
   void PreparePrefixReuse(
@@ -3560,8 +3669,9 @@ public:
                                      std::size_t remaining,
                                      std::size_t budget) const {
     return PromptPassRows(remaining, budget,
-                          qwen.executor().GetMaxPromptBatch(),
-                          hip::MoeF16PromptMinRows(model_->GetWeights()));
+                          qwen.executor().GetPromptPassRows(),
+                          hip::MoeF16PromptMinRows(model_->GetWeights()),
+                          qwen.executor().GetMaxPromptBatch());
   }
 
   /// SUPERROC_INPASS_CHECKPOINT=0 ends a prompt pass at every saved row.
@@ -3841,7 +3951,7 @@ public:
     const bool ink = model_->GetConfig().inkling2;
     const auto raw = [](const auto& s) {
       return s.config().temperature == 0.0F && !s.logprobs_enabled() &&
-             !s.config().constraint;
+             !s.config().shapes_rows();
     };
     if (ink && (decodes.size() < InkRowThreshold() ||
                 !std::ranges::all_of(decodes, [&](const auto& d) {
@@ -4156,6 +4266,18 @@ public:
     return destination.size();
   }
 
+  [[nodiscard]] std::vector<SnapshotRows> PersistentSnapshotRows(
+      const TextRunnerSnapshot& snapshot) const override {
+    (void)PersistentSnapshotPayloadBytes(snapshot);
+    std::vector<SnapshotRows> out;
+    for (const auto& [offset, bytes] :
+         dynamic_cast<const QwenTextRunnerSnapshot&>(snapshot)
+             .snapshot->CompactGrowingRows())
+      out.push_back({.offset = kQwenPersistentSnapshotHeaderBytes + offset,
+                     .bytes = bytes});
+    return out;
+  }
+
   void RestorePersistentSnapshot(
       TextRunnerState& state,
       std::span<const std::uint8_t> payload) const override {
@@ -4293,6 +4415,7 @@ private:
   std::shared_ptr<const hip::QwenMtpGpuModel> mtp_model_;
   std::shared_ptr<const hip::InkDsparkGpuModel> ink_dspark_model_;
   bool nanbeige_chat_{false};
+  MakerModel maker_{MakerModel::kUnspecified};
   std::size_t session_count_{1};
   /// The LFM2 chat template of the file; null for every other family.
   const tokenization::Lfm2TemplateVariant* lfm2_variant_{nullptr};
@@ -4611,11 +4734,13 @@ public:
     return tokens;
   }
 
-  [[nodiscard]] std::vector<std::string> ReasoningEffortLevels()
-      const override {
-    return models::deepseek_v4_flash::ReasoningEffortLevels();
+  [[nodiscard]] MakerModel Maker() const override {
+    return MakerModel::kDeepSeekV4Flash;
   }
 
+  [[nodiscard]] std::string_view ContinueRefusedOn() const override {
+    return "DeepSeek V4 models";
+  }
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
     return models::deepseek_v4_flash::ResolveDeepSeekChatOptions(
@@ -4807,13 +4932,9 @@ public:
       return {.selections = {}, .stop = true};
     const auto stats_before = deepseek.session().DsparkStatistics();
     std::optional<models::deepseek_v4_flash::DsparkSamplerBridge> bridge;
-    // A fired loop guard forces its end through the bridge's sampler, exactly
-    // as a spent reasoning budget would; the bridge already defers to the
-    // host sampler while ForcedToken() is set. An armed word ban installs the
-    // bridge too, so a banned device proposal is rejected through
-    // CanSelectArgmax and redrawn masked; unbanned steps keep the device
-    // argmax with one lookup per token and no row download.
-    if (!sampler.CanUseUnmodifiedArgmax() ||
+    // Accepting the anchor or a draft can force the next token. The bridge
+    // checks each candidate against the sampler state for that row.
+    if (!sampler.CanUseUnmodifiedArgmax() || sampler.LoopGuardCanForce() ||
         sampler.ForcedToken().has_value() || sampler.ReasoningBanActive()) {
       bridge.emplace(sampler);
     }
@@ -4908,7 +5029,7 @@ public:
       states[index] = &deepseek;
       stats_before[index] = deepseek.session().DsparkStatistics();
       auto& sampler = decodes[index].sampler.get();
-      if (!sampler.CanUseUnmodifiedArgmax() ||
+      if (!sampler.CanUseUnmodifiedArgmax() || sampler.LoopGuardCanForce() ||
           sampler.ForcedToken().has_value() || sampler.ReasoningBanActive()) {
         bridges[index].emplace(sampler);
       }
@@ -5293,7 +5414,8 @@ public:
       : model_(std::move(model)),
         max_context_(max_context),
         use_mtp_(use_mtp),
-        max_draft_tokens_(max_draft_tokens) {
+        max_draft_tokens_(max_draft_tokens),
+        maker_(models::IdentifyMakerModel(model_->reader())) {
     // The typed in-process API owns an immutable loaded model but need not
     // supply file fingerprints when disk caching is disabled. Its model
     // lifetime is an exact process-local identity; durable caches still
@@ -5641,14 +5763,14 @@ public:
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools},
-        QwenChatOptions(request, max_context_, &model_->tokenizer()));
+        QwenChatOptions(request, max_context_, Maker()));
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
     auto prepared =
         PrepareQwenPrompt(request, model_->tokenizer(), model_->VisionEncoder(),
-                          max_context_, image_cache_);
+                          max_context_, image_cache_, Maker());
     if (!prepared.context &&
         (request.subagent ||
          (request.output_budget && request.output_budget < 64))) {
@@ -5664,7 +5786,7 @@ public:
       const ChatRequest& request) const override {
     return CountQwenImagePromptTokens(request, model_->tokenizer(),
                                       model_->VisionEncoder(), max_context_,
-                                      image_cache_);
+                                      image_cache_, Maker());
   }
 
   void SetPromptContext(
@@ -5677,19 +5799,14 @@ public:
     session.SetPreferMtp(hint && hint->worker, hint ? hint->budget : 0);
   }
 
-  [[nodiscard]] std::vector<std::string> ReasoningEffortLevels()
-      const override {
-    // Loading refused every file without a recognised template.
-    using Template = tokenization::QwenChatTemplate;
-    return Template::ReasoningEffortLevels(
-        model_->tokenizer().UsesQwen4PreTokenizer()
-            ? Template::Profile::kQwen4
-            : Template::Profile::kQwen38Reasoning);
-  }
+  [[nodiscard]] MakerModel Maker() const override { return maker_; }
 
+  [[nodiscard]] std::string_view ContinueRefusedOn() const override {
+    return {};
+  }
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
-    return QwenChatOptions(request, max_context_).enable_thinking
+    return QwenChatOptions(request, max_context_, Maker()).enable_thinking
                ? TextGenerationBackend::InitialOutputState::kReasoning
                : TextGenerationBackend::InitialOutputState::kContent;
   }
@@ -6379,6 +6496,7 @@ private:
   std::uint32_t max_context_;
   bool use_mtp_;
   std::uint32_t max_draft_tokens_;
+  MakerModel maker_;
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
   cache::Identity component_identity_;
 };
@@ -6409,9 +6527,9 @@ struct InferenceBackend::Impl {
     SamplingDefaults sampling_defaults;
     std::uint32_t max_context{0};
     bool supports_images{false};
-    // Set for the one family whose drafter pays a prompt-length-triggered
-    // first-touch cost (Inkling 2): warm_up_drafted runs only for it.
-    bool long_prompt_warmup{false};
+    // Lengths of the long warm-up prompts of families whose first long prompts
+    // otherwise pay for kernel code and drafter state; empty without any.
+    std::vector<std::size_t> long_warmup;
     ReasoningOptions reasoning_defaults;
     std::string speculative_status;
     std::uint32_t speculative_draft_limit{0};
@@ -6491,7 +6609,8 @@ struct InferenceBackend::Impl {
           .thought_tokens = result.reasoning_tokens,
           .reply_tokens = result.completion_tokens,
           .finish = FinishName(result),
-          .ended_by = result.answer_watch_fired       ? "answer_watch"
+          .ended_by = result.decider.choice_closed    ? "decider"
+                      : result.answer_watch_fired     ? "answer_watch"
                       : result.loop_guard_fired       ? "loop_guard"
                       : result.reasoning_budget_fired ? "budget"
                                                       : "none",
@@ -6600,6 +6719,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     std::string probe_error;
     auto probe = core::GgufReader::OpenFile(
         model_path, &probe_error, core::GgufReader::FileRole::kMetadata);
+    if (probe && ::superroc::npu::Requested()) {
+      const auto route = ::superroc::npu::RouteFor(
+          probe->GetMetadataString("general.architecture").value_or(""));
+      ::superroc::npu::ProcessStatus().route.store(route);
+      if (route == ::superroc::npu::Route::Unavailable) {
+        std::fprintf(stderr,
+                     "superroc: npu prefill off: this model family "
+                     "has no NPU prompt adapter, using GPU\n");
+      }
+    }
     if (probe != nullptr &&
         !ValidatePairedDraft(
             speculative_config,
@@ -7339,6 +7468,11 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       }
       hip::QwenDFlashGpuDraftConfig dflash_config;
       dflash_config.policy = block_drafts.policy;
+      dflash_config.max_draft_tokens = block_drafts.limit;
+      // Asked for: more drafts than the measured seven.
+      dflash_config.flat_verify =
+          block_drafts.limit >
+          speculative::DFlashLengthController::kMeasuredDraftTokens;
       dflash_config.max_context = static_cast<std::uint32_t>(max_context);
       dflash_config.head_softcap =
           reader->GetMetadataFloat32("gemma4.final_logit_softcapping")
@@ -7782,6 +7916,13 @@ bool InferenceBackend::load(
         std::max(hip::MtpDraftTokensDefault(model->GetConfig().is_moe),
                  speculative_config.min_draft_tokens);
   }
+  // Muse Glimmer 1.5's drafter works on blocks of 16 tokens. Where the drafter
+  // or the target's weights do not allow that many, its session drafts fewer.
+  if (speculative_config.backend == TextSpeculativeBackend::kDFlash &&
+      speculative_config.default_draft_tokens &&
+      model->GetConfig().attention_only)
+    speculative_config.max_draft_tokens =
+        speculative::DFlashLengthController::kMaxDraftTokens;
   // A longer draft would not fit one verification, and the request that first
   // drafted to the limit would fail instead of the load.
   if (own_choice &&
@@ -8075,8 +8216,6 @@ bool InferenceBackend::load(
     PrepareVision(model->VisionEncoder());
     PrepareVision(model->GlimmerVisionEncoder());
     auto new_state = std::make_shared<Impl::State>();
-    new_state->sampling_defaults.model =
-        sampling::TextPreset(model->GetConfig());
     new_state->sampling_defaults.supplied = {};
     new_state->speculative_status =
         ink_serial
@@ -8087,7 +8226,8 @@ bool InferenceBackend::load(
     new_state->supports_images = model->VisionEncoder() != nullptr ||
                                  model->GlimmerVisionEncoder() != nullptr ||
                                  inkling_vision != nullptr;
-    new_state->long_prompt_warmup = model->GetConfig().inkling2;
+    if (model->GetConfig().inkling2)
+      new_state->long_warmup = {2048};
     const auto make_runner = [&](std::uint32_t context,
                                  std::uint32_t prompt_batch) {
       return std::make_shared<QwenTextRunner>(
@@ -8171,6 +8311,7 @@ bool InferenceBackend::load(
       runner = make_runner(max_context, fitting_batch);
     }
     runner->SetSessionCount(session_count);
+    runner->ReserveSharedMemory();
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     auto runner_disk_cache = RunnerDiskCache(std::move(disk_cache_config));
@@ -8249,8 +8390,6 @@ bool InferenceBackend::load(
 
   try {
     auto new_state = std::make_shared<Impl::State>();
-    new_state->sampling_defaults.model =
-        sampling::TextModelPreset::kDeepSeekV4Flash;
     new_state->sampling_defaults.supplied = {};
     auto runner = std::make_shared<DeepSeekTextRunner>(
         std::move(model), max_context, use_dspark,
@@ -8337,9 +8476,11 @@ bool InferenceBackend::load(
   try {
     PrepareVision(model->VisionEncoder());
     auto new_state = std::make_shared<Impl::State>();
-    new_state->sampling_defaults.model = sampling::TextModelPreset::kQwen38;
     new_state->sampling_defaults.supplied = {};
     new_state->supports_images = model->VisionEncoder() != nullptr;
+    // The drafter reads a prompt with library kernels that take 0.15 s to load,
+    // which the first reply would wait for.
+    new_state->long_warmup = {700};
     auto runner = std::make_shared<QwenFlashNextTextRunner>(
         std::move(model), max_context,
         speculative_config.backend == TextSpeculativeBackend::kMtp ||
@@ -8405,7 +8546,6 @@ bool InferenceBackend::load(
   }
   try {
     auto new_state = std::make_shared<Impl::State>();
-    new_state->sampling_defaults.model = sampling::TextModelPreset::kRaon1;
     new_state->sampling_defaults.supplied = {};
     const bool disk = DiskCacheEnabled(disk_cache_config);
     auto runner = std::make_shared<Raon1TextRunner>(
@@ -8559,8 +8699,6 @@ bool InferenceBackend::load(std::shared_ptr<Gemma4TextRunner> runner,
   }
   try {
     auto new_state = std::make_shared<Impl::State>();
-    new_state->sampling_defaults.model =
-        sampling::TextModelPreset::kUnspecified;
     new_state->sampling_defaults.supplied = {};
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
@@ -8649,7 +8787,6 @@ bool InferenceBackend::load(
   }
   try {
     auto new_state = std::make_shared<Impl::State>();
-    new_state->sampling_defaults.model = sampling::TextModelPreset::kLing3;
     new_state->sampling_defaults.supplied = {};
     // The Ling installer loads the tower but this flag is what the chat parser
     // consults before it accepts image parts; without it an image request is
@@ -8795,7 +8932,11 @@ std::vector<InferenceBackend::SessionState> InferenceBackend::session_states()
 InferenceBackend::SamplingDefaults InferenceBackend::sampling_defaults() const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
-  return state != nullptr ? state->sampling_defaults : SamplingDefaults{};
+  if (state == nullptr)
+    return {};
+  auto defaults = state->sampling_defaults;
+  defaults.model = state->scheduler->runner().Maker();
+  return defaults;
 #else
   return {};
 #endif
@@ -8804,38 +8945,52 @@ InferenceBackend::SamplingDefaults InferenceBackend::sampling_defaults() const {
 ReasoningOptions InferenceBackend::reasoning_defaults() const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
-  return state != nullptr ? state->reasoning_defaults : ReasoningOptions{};
+  if (state == nullptr)
+    return {};
+  auto defaults = state->reasoning_defaults;
+  defaults.maker = &MakerProfileOf(state->scheduler->runner().Maker());
+  TakeStartLevel(&defaults);
+  return defaults;
 #else
   return {};
 #endif
 }
 
-std::vector<std::string> InferenceBackend::reasoning_effort_levels() const {
+bool InferenceBackend::format_starts_reply(const ChatRequest& request) const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
-  return state != nullptr ? state->scheduler->runner().ReasoningEffortLevels()
-                          : std::vector<std::string>{};
+  return state != nullptr &&
+         state->scheduler->runner().FormatStartsReply(request);
 #else
-  return {};
-#endif
-}
-
-bool InferenceBackend::has_thinking_switch() const {
-#if defined(ENGINE_ENABLE_HIP)
-  const auto state = impl_->Snapshot();
-  return state != nullptr && state->scheduler->runner().HasThinkingSwitch();
-#else
+  (void)request;
   return false;
 #endif
+}
+
+std::optional<std::string> InferenceBackend::response_format_refusal(
+    const ChatRequest& request) const {
+#if defined(ENGINE_ENABLE_HIP)
+  if (const auto state = impl_->Snapshot(); state != nullptr) {
+    auto sampling = sampling::SamplingConfig{};
+    try {
+      static_cast<void>(
+          ConstrainChatRequest(request, state->scheduler->runner(), &sampling));
+    } catch (const std::exception& error) {
+      return error.what();
+    }
+  }
+#else
+  (void)request;
+#endif
+  return std::nullopt;
 }
 
 InferenceBackend::InitialOutputState InferenceBackend::initial_output_state(
     const ChatRequest& request) const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
-  return state != nullptr
-             ? state->scheduler->runner().InitialOutputState(request)
-             : InitialOutputState::kAuto;
+  return state != nullptr ? OutputStateFor(state->scheduler->runner(), request)
+                          : InitialOutputState::kAuto;
 #else
   (void)request;
   return InitialOutputState::kAuto;
@@ -9008,6 +9163,7 @@ InferenceBackend::Result InferenceBackend::complete(
   }
   // Raw prompt, no chat template: the GGUF BOS the model asks for belongs
   // here, and usage.prompt_tokens counts it.
+  CheckLogitBias(state->scheduler->runner(), sampling_config);
   auto prompt_tokens = state->scheduler->runner().TokenizeRawPrompt(prompt);
   return impl_->GenerateScheduled(
       state, std::move(prompt_tokens), request_start, max_tokens,
@@ -9045,7 +9201,7 @@ InferenceBackend::Result InferenceBackend::chat(
     return {};
   }
   const auto initial =
-      state->scheduler->runner().InitialOutputState(effective_request);
+      OutputStateFor(state->scheduler->runner(), effective_request);
   auto text_prefix = WriteOpeningWords(
       state->scheduler->runner(), effective_request, initial, &prompt->tokens);
   auto opening = effective_sampling.constraint
@@ -9088,37 +9244,55 @@ InferenceBackend::start_complete(
     std::string_view client_id, const std::vector<std::string>& stop_sequences,
     bool return_progress, bool cache_prompt) {
 #if defined(ENGINE_ENABLE_HIP)
-  const auto request_start = Clock::now();
-  const auto state = impl_->Snapshot();
-  if (state == nullptr) {
-    return TextGenerationBackend::start_complete(
-        prompt, max_tokens, sampling_config, is_cancelled, stream_output,
-        ignore_eos, client_id, stop_sequences, return_progress, cache_prompt);
-  }
   // Raw prompt, no chat template: the GGUF BOS the model asks for belongs
   // here, and usage.prompt_tokens counts it.
-  auto prompt_tokens = state->scheduler->runner().TokenizeRawPrompt(prompt);
-  auto scheduled_request = state->scheduler->Submit(
-      std::move(prompt_tokens), max_tokens, sampling_config, is_cancelled,
-      stream_output,
-      TextRequestMetadata{
-          .client_id = client_id.empty() ? "anonymous" : std::string(client_id),
-          .deadline = std::nullopt,
-          .request_start = request_start,
-          .prompt_context = {},
-          .cache_prompt = cache_prompt,
-          .cache_prefix_tokens = 0,
-          .stop_at_eos = !ignore_eos,
-          .stop_sequences = stop_sequences,
-          .return_progress = return_progress,
-      });
-  return std::make_shared<Impl::ScheduledGenerationRequest>(
-      state, std::move(scheduled_request));
-#else
+  if (const auto state = impl_->Snapshot(); state != nullptr)
+    return start_tokens(state->scheduler->runner().TokenizeRawPrompt(prompt),
+                        max_tokens, sampling_config, is_cancelled,
+                        stream_output, ignore_eos, client_id, stop_sequences,
+                        return_progress, cache_prompt);
+#endif
   return TextGenerationBackend::start_complete(
       prompt, max_tokens, sampling_config, is_cancelled, stream_output,
       ignore_eos, client_id, stop_sequences, return_progress, cache_prompt);
+}
+
+std::shared_ptr<InferenceBackend::GenerationRequest>
+InferenceBackend::start_tokens(std::vector<std::uint32_t> prompt,
+                               std::size_t max_tokens,
+                               const sampling::SamplingConfig& sampling_config,
+                               const CancellationCheck& is_cancelled,
+                               bool stream_output, bool ignore_eos,
+                               std::string_view client_id,
+                               const std::vector<std::string>& stop_sequences,
+                               bool return_progress, bool cache_prompt) {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto request_start = Clock::now();
+  if (const auto state = impl_->Snapshot(); state != nullptr) {
+    CheckLogitBias(state->scheduler->runner(), sampling_config);
+    auto scheduled_request = state->scheduler->Submit(
+        std::move(prompt), max_tokens, sampling_config, is_cancelled,
+        stream_output,
+        TextRequestMetadata{
+            .client_id =
+                client_id.empty() ? "anonymous" : std::string(client_id),
+            .deadline = std::nullopt,
+            .request_start = request_start,
+            .prompt_context = {},
+            .cache_prompt = cache_prompt,
+            .cache_prefix_tokens = 0,
+            .stop_at_eos = !ignore_eos,
+            .stop_sequences = stop_sequences,
+            .return_progress = return_progress,
+        });
+    return std::make_shared<Impl::ScheduledGenerationRequest>(
+        state, std::move(scheduled_request));
+  }
 #endif
+  return TextGenerationBackend::start_tokens(
+      std::move(prompt), max_tokens, sampling_config, is_cancelled,
+      stream_output, ignore_eos, client_id, stop_sequences, return_progress,
+      cache_prompt);
 }
 
 void InferenceBackend::WarmReasoningCaches() {
@@ -9132,7 +9306,8 @@ void InferenceBackend::WarmReasoningCaches() {
 #endif
 }
 
-std::size_t InferenceBackend::warm_up(std::size_t max_tokens) {
+std::size_t InferenceBackend::warm_up(std::size_t max_tokens,
+                                      const CancellationCheck& is_cancelled) {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
   if (state == nullptr || state->scheduler == nullptr || max_tokens == 0) {
@@ -9150,7 +9325,7 @@ std::size_t InferenceBackend::warm_up(std::size_t max_tokens) {
   sampling::SamplingConfig greedy;
   greedy.temperature = 0.0F;
   auto scheduled_request = state->scheduler->Submit(
-      std::move(prompt_tokens), max_tokens, greedy, {}, false,
+      std::move(prompt_tokens), max_tokens, greedy, is_cancelled, false,
       TextRequestMetadata{
           .client_id = "warmup",
           .deadline = std::nullopt,
@@ -9168,64 +9343,77 @@ std::size_t InferenceBackend::warm_up(std::size_t max_tokens) {
   return generation.Wait({}, {}, {}).tokens.size();
 #else
   (void)max_tokens;
+  (void)is_cancelled;
   return 0;
 #endif
 }
 
-std::size_t InferenceBackend::warm_up_drafted(std::size_t prompt_tokens,
-                                              std::size_t max_tokens) {
+std::size_t InferenceBackend::warm_up_long(
+    std::vector<std::size_t> lengths, const CancellationCheck& is_cancelled) {
+  std::size_t read = 0;
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
-  if (state == nullptr || state->scheduler == nullptr || max_tokens == 0 ||
-      prompt_tokens == 0 || !state->long_prompt_warmup) {
+  if (state == nullptr || state->scheduler == nullptr) {
     return 0;
   }
-  // The drafter's context conditioning is prompt-length triggered, so the
-  // warm request must be long enough to reach its full-length path. The same
-  // prose as the short warm-up, repeated at the token level to exactly
-  // prompt_tokens: ordinary text conditions the drafter the way a long user
+  if (lengths.empty()) {
+    lengths = state->long_warmup;
+  }
+  // Wide prompt passes and a drafter's context conditioning use kernels that a
+  // short prompt never reaches, so the request must be long enough for them.
+  // The same prose as the short warm-up, repeated at the token level to exactly
+  // that length: ordinary text conditions the drafter the way a long user
   // prompt does, and the repeated ids keep the request deterministic.
-  auto paragraph = state->scheduler->runner().TokenizeRawPrompt(
+  const auto paragraph = state->scheduler->runner().TokenizeRawPrompt(
       "The following is a short note about the history of the bicycle.\n\n"
       "The bicycle");
   if (paragraph.empty()) {
     return 0;
   }
-  std::vector<TextRunnerToken> long_prompt;
-  long_prompt.reserve(prompt_tokens);
-  while (long_prompt.size() < prompt_tokens) {
-    const std::size_t take =
-        std::min(paragraph.size(), prompt_tokens - long_prompt.size());
-    long_prompt.insert(long_prompt.end(), paragraph.begin(),
-                       paragraph.begin() + take);
+  for (std::size_t length : lengths) {
+    if (state->max_context != 0) {
+      length = std::min<std::size_t>(length, state->max_context / 2);
+    }
+    std::vector<TextRunnerToken> prompt;
+    prompt.reserve(length);
+    while (prompt.size() < length) {
+      const std::size_t take =
+          std::min(paragraph.size(), length - prompt.size());
+      prompt.insert(prompt.end(), paragraph.begin(), paragraph.begin() + take);
+    }
+    if (prompt.empty()) {
+      continue;
+    }
+    sampling::SamplingConfig greedy;
+    greedy.temperature = 0.0F;
+    auto scheduled_request = state->scheduler->Submit(
+        std::move(prompt), 1, greedy, is_cancelled, false,
+        TextRequestMetadata{
+            .client_id = "warmup",
+            .deadline = std::nullopt,
+            .request_start = Clock::now(),
+            .prompt_context = {},
+            .cache_prompt = false,
+            .cache_prefix_tokens = 0,
+            .stop_at_eos = false,
+            .stop_sequences = {},
+            .return_progress = false,
+            .warmup = true,
+        });
+    // The completion path invalidates a warm-up's runner state (no checkpoint,
+    // no cache entries, no metrics), so the first real request starts exactly
+    // as it would on a process that already served one.
+    Impl::ScheduledGenerationRequest generation(state,
+                                                std::move(scheduled_request));
+    if (!generation.Wait({}, {}, {}).tokens.empty()) {
+      read += length;
+    }
   }
-  sampling::SamplingConfig greedy;
-  greedy.temperature = 0.0F;
-  auto scheduled_request = state->scheduler->Submit(
-      std::move(long_prompt), max_tokens, greedy, {}, false,
-      TextRequestMetadata{
-          .client_id = "warmup",
-          .deadline = std::nullopt,
-          .request_start = Clock::now(),
-          .prompt_context = {},
-          .cache_prompt = false,
-          .cache_prefix_tokens = 0,
-          .stop_at_eos = false,
-          .stop_sequences = {},
-          .return_progress = false,
-          .warmup = true,
-      });
-  // The completion path invalidates a warm-up's runner state (no checkpoint,
-  // no cache entries, no metrics), so the first real request starts exactly
-  // as it would on a process that already served one.
-  Impl::ScheduledGenerationRequest generation(state,
-                                              std::move(scheduled_request));
-  return generation.Wait({}, {}, {}).tokens.size();
 #else
-  (void)prompt_tokens;
-  (void)max_tokens;
-  return 0;
+  (void)lengths;
+  (void)is_cancelled;
 #endif
+  return read;
 }
 
 std::shared_ptr<InferenceBackend::GenerationRequest>
@@ -9253,7 +9441,7 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
   }
 
   const auto initial =
-      state->scheduler->runner().InitialOutputState(effective_request);
+      OutputStateFor(state->scheduler->runner(), effective_request);
   auto text_prefix = WriteOpeningWords(
       state->scheduler->runner(), effective_request, initial, &prompt->tokens);
   auto opening = effective_sampling.constraint
@@ -9280,6 +9468,11 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
   // The client reads the part of the reply that the prompt opened, too.
   if (reply_end && !text_prefix.empty())
     reply_end(text_prefix);
+  auto text_calls =
+      text_prefix.empty()
+          ? WatchForTextCalls(state->scheduler->runner(), effective_request,
+                              effective_sampling, initial)
+          : std::nullopt;
   auto scheduled_request = state->scheduler->Submit(
       std::move(prompt->tokens), max_tokens, effective_sampling, is_cancelled,
       stream_output,
@@ -9293,6 +9486,7 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
           .stop_sequences = request.stop_sequences,
           .reply_spans = spans,
           .reply_end = std::move(reply_end),
+          .text_calls = std::move(text_calls),
           .return_progress = request.return_progress,
           .token_times = ThoughtLog::Enabled(),
       });

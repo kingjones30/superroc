@@ -530,7 +530,7 @@ still applies.
 
 `--cache-disk` is on by default: `auto` picks a per-model directory under the
 user cache dir, 0700, and falls back to RAM only with a warning when the
-directory is unwritable, read-only or too small. `--cache-disk off` turns the
+directory is unwritable, read-only, a link, another user's or too small. `--cache-disk off` turns the
 tier off; an explicit `--cache-disk DIR` keeps the strict behaviour (the tier
 survives restarts). A checkpoint written before a restart restored a
 24,866-token prompt in 1.8 s against about 50 s for a cold prefill
@@ -556,12 +556,24 @@ event=cache_disk_sized bytes=N reason=conversations conversation_bytes=N convers
 DeepSeek cannot tell its checkpoint size in advance). `--cache-disk-bytes N`
 sets the budget by hand and always wins.
 
-Each model has its own directory and its own budget, and nothing removes the
-directory of a model you no longer serve. They are named after the model below
+Each model has its own directory and its own budget. The directories are named
+after the model (`--served-model-name` when it is given) below
 `~/.cache/superroc/kvcache/` (`$XDG_CACHE_HOME/superroc/kvcache/` when that is
 set): `du -sh ~/.cache/superroc/kvcache/*` shows what each one takes, and
 `rm -r ~/.cache/superroc/kvcache/NAME` removes one while no server runs that
 model.
+
+A server that starts empties the directories of *other* models that nobody used
+for 30 days, before it measures the free space for its own budget.
+`--cache-disk-expire-days N` sets another number of days, and 0 keeps everything.
+Used means that a server started or stopped there, or that
+a conversation was written or read. Its own directory is never touched, and
+neither is one that a running server holds, however long that server has been
+idle (from 0.27.1 on; a server older than that is only seen by the times of its
+files, except for Flash-Next). Only the cache's own files go: other files,
+links and the empty directories stay. `event=cache_disk_expired` says what was
+freed. The option has no effect with `--cache-disk off` or an explicit
+directory.
 
 A Flash-Next checkpoint is thousands of files: 157K tokens are 4.45 GB in
 18,672 files, mostly 256 KiB. Four helper threads hint the files ahead of the
@@ -598,6 +610,29 @@ never do. A write that waits in the queue holds in RAM the new rows only, and
 keeps the files it refers to from being evicted until it is published. Where
 `--cache-disk-bytes` cannot hold both checkpoints, the write keeps every row
 instead, may evict the older checkpoint, and writes a whole one.
+
+**The same for the other families: `SUPERROC_KVC_SHARED=1`, off by default.**
+Without it a checkpoint of another family is one file with the whole
+conversation, so a chat that grows by 2,048 tokens writes all its earlier rows
+again. With it a save cuts the rows that only grow (one range per
+full-attention layer for Gemma 4, per layer and head for Inkling 2, Qwen3.8
+27B and the models of its family) into blocks of 256 KiB and writes only the
+blocks that no stored checkpoint holds. A checkpoint is then a `.kvs` file with
+what belongs to it alone (recent windows, states, the last values and the open
+block of each range) and a list of blocks; the blocks lie in packs, `.kvp`, one
+per save. Blocks are shared because their bytes are equal, not because their
+tokens are, and every block is checked when it is read, so a restore gives the
+bytes that were saved or it is a miss. The budget counts each pack once and
+removes it with the last checkpoint that names it. Families that name no such
+rows (Muse Glimmer, for one) write whole files as before. Checkpoints of both
+kinds are read whatever the variable says. A release before 0.27.1 neither
+reads `.kvs` files nor removes them: `rm` the directory after going back. Do not
+delete single `.kvp` files; every checkpoint that names one is lost with it.
+`written_bytes` in the `event=disk_cache action=stored` line says what a save
+added to the disk, `file_bytes` the size of a whole copy.
+
+Two servers may use one directory. Rows that a chat of the other server still names stay on the disk, also while that
+server is saving. A save that would not fit even with all other chats gone is left out, and the chats stay.
 
 The trade-off is what a disk-only restore resumes from. After a restart, or
 once RAM evicted the conversation, a request restores the nearest stored entry
@@ -650,12 +685,12 @@ result can still populate the cache. `null` keeps the default, `true`.
 
 ## Earlier replies with thinking off
 
-With thinking off, several model families answer behind a thought that the server
-closes at the end of the prompt. Earlier turns are written with the same closed
-thought, so the next prompt continues exactly where the last reply ended and the
-reply is not read again. This holds for Flint, Inkling 2, Gemma 4 and, with tools,
-Muse Glimmer; the other families' own templates do it already.
-`SUPERROC_KEEP_CLOSED_THOUGHT=0` writes earlier turns as the model's template does.
+Earlier turns are written as the model's own template writes them. Where that differs
+from what stood behind the prompt when the reply was made, the next turn reads the last
+reply again and continues from the state before it: with thinking off this is Gemma 4,
+whose template opens an empty thought in front of a new reply and leaves it out later.
+Under `SUPERROC_FORCE_THINK_OFF=1` ([what it does](SERVER.md#reasoning-controls)) earlier
+turns carry the closed thought of the reply, so nothing is read again.
 
 ## The same reply for the same history
 
@@ -772,8 +807,47 @@ and on llama-family models. It does not cover:
   snapshots on the ROCm backend and, from this release, disk checkpoints; on
   the CPU backend it has no prompt snapshots and the server logs
   `event=canonical_cache_not_applied`.
-- Qwen4-35B-A3B and Inkling 2 Mini: not measured with the switch.
+- Qwen4-35B-A3B: measured on raw completions only (below).
+- Inkling 2 Mini: not measured with the switch.
 - Sampling above temperature 0 without a fixed `seed`.
+
+Raw completions show the effect of a cut most clearly. Twelve texts of 2,000 to
+6,000 tokens were each read cold, and again as a continuation of their first 35
+to 65 %, which the server had saved. The reply was 64 tokens at temperature 0;
+the files are the published 4-bit ones, on a Ryzen AI Max+ 395. A newer 4-bit
+file of each model gave the same counts.
+
+| Model | Continued = cold, default | Cold = cold |
+| --- | ---: | ---: |
+| Qwen4-35B-A3B | 1 of 12 | 12 of 12 |
+| Qwen3.8-Flash-Next, 8 routed experts | 2 of 12 | 12 of 12 |
+
+The saved state is the right one; the sums behind it are rounded in another
+order. The linear attention works in chunks of 16 tokens counted from where the
+pass starts, and passes under 128 tokens take other kernels. With cuts on
+multiples of 16 and no late save point (`SUPERROC_TAIL_CAPTURE=0`), six of six
+texts gave the same reply with the same digits on both models. In four of the
+Qwen4 texts the log probabilities of the tokens both replies share were up to
+0.25 apart. With `SUPERROC_CANONICAL_CACHE=1` the same four texts gave the same
+replies with the same digits; about 120 tokens more of each prompt were read
+again, because the switch restores on a multiple of 64.
+
+On Qwen4 the switch costs prompt speed: 3,376 instead of 4,100 tokens/s for cold
+prompts of 2,000 tokens and 3,374 instead of 4,022 for 6,000 tokens. A chat turn
+of about 1,000 new tokens took 414 instead of 337 ms to read (medians of 10 cold
+prompts and 18 turns, release candidate 0.27.1-rc4 on a Ryzen AI Max+ 395).
+
+On Inkling 2 Mini an odd number of restored tokens can change the digits, an even
+number did not. In 16 texts cut at an even place the continued reply had the
+same words and digits as the cold one; at an odd place that held for 11 of 16.
+The prompt attention of the tuned recipe adds the keys in pairs on the matrix
+units. The last token of an odd pass has no partner yet, while in the cold pass
+its partner is the token behind it, with weight 0. The weight is 0, but the last
+bit of the sum still depends on that token: up to 2.4e-07 in one row, which the
+later layers can turn into another word. Neither reply is the better one. With
+`SUPERROC_INK_ATTN_T=0` and `SUPERROC_INK_ATTN_FASTEDGE=0` the sum leaves such
+tokens out, and 8 of 8 texts cut at an odd place gave the same digits. The speed
+of that setting was not measured here.
 
 Up to release 0.22.6 Flint showed the pass-size effect without the switch.
 The first serving of a prompt longer than 2,048 tokens cut the prompt pass
@@ -847,9 +921,10 @@ MoE model.
 | `event=disk_cache action=skipped reason=staging_capacity` | a checkpoint exceeded `--cache-disk-staging-bytes` and was never written |
 | `event=disk_cache action=miss reason=slower_than_reading_the_prompt` | the disk held a longer prefix than memory, but reading it was given up after `given_up_after_ms`; without that field (debug log) it was not read at all |
 | `event=disk_cache action=skipped reason=min_step` | a checkpoint was less than 2048 tokens past a stored prefix; RAM still retains it |
-| `event=cache_disk_configured mode=<auto\|dir\|off>` | the startup resolution of `--cache-disk`: the mode, the directory, the byte budget and the reason (`ok`, `off`, `unwritable`, `read_only`, `low_space`). `bytes=from_model room_bytes=N` means that nobody gave a budget: it follows the load, up to N |
+| `event=cache_disk_configured mode=<auto\|dir\|off>` | the startup resolution of `--cache-disk`: the mode, the directory, the byte budget and the reason (`ok`, `off`, `unwritable`, `read_only`, `not_private`, `low_space`). `bytes=from_model room_bytes=N` means that nobody gave a budget: it follows the load, up to N |
 | `event=cache_disk_sized` | the budget the automatic disk tier took from the loaded model, and why; see [The disk tier](#the-disk-tier) |
-| `event=cache_disk_auto action=ram_only` | the automatic tier fell back to RAM with `reason=` `unwritable`, `read_only`, `low_space` (at startup), `no_disk_tier` (the family has no disk tier) or `owned_by_other_server` (another server owns the directory) |
+| `event=cache_disk_expired directories=N bytes=N idle_days=N` | `--cache-disk-expire-days` emptied that many directories of other models |
+| `event=cache_disk_auto action=ram_only` | the automatic tier fell back to RAM with `reason=` `unwritable`, `read_only`, `not_private` (the directory is a link or belongs to another user, for example after a start as root), `low_space` (at startup), `no_disk_tier` (the family has no disk tier) or `owned_by_other_server` (another server owns the directory). With `low_space`, `free_bytes` is what the disk has, `keep_free_bytes` what the cache always leaves, and `other_models_bytes` what the directories of other models hold: `--cache-disk-expire-days` can free that |
 
 Per-request outcomes appear in the completion log and in `usage.superroc`:
 `cache_hit`, `cache_miss_reason`, `cache_common_prefix_tokens`,

@@ -33,21 +33,6 @@ namespace superroc::server {
           .leading_only = true};
 }
 
-/// Whether the prompt leaves the thought to a model that opens it itself, or
-/// closes one for it (tokenization::kClosedThought). A budget of nothing is
-/// thinking off as well.
-[[nodiscard]] inline bool MayThink(const ChatRequest& request) {
-  return request.reasoning.enabled.value_or(true) &&
-         request.reasoning.budget_tokens != std::size_t{0};
-}
-
-/// Whether the request asks for a thought by name. Left to itself Flint opens
-/// one before nearly every other question, but skips the tag before many math
-/// problems and thinks in the answer, so its prompt opens the thought then.
-[[nodiscard]] inline bool AsksToThink(const ChatRequest& request) {
-  return request.reasoning.enabled.value_or(false) && MayThink(request);
-}
-
 /// NemoChonk: the model opens the block, always as the first thing of its
 /// turn.
 [[nodiscard]] inline TextModelRunner::ReasoningTags NemoChonkReasoningTags() {
@@ -71,15 +56,12 @@ namespace superroc::server {
           .close_message = "I have enough. My answer:"};
 }
 
-/// Gemma 4: the template does not think unless it is told to.
-inline constexpr bool kGemma4ThinksByDefault = false;
-
 /// Gemma 4: the prompt opens the thought only where the turn goes on behind a
 /// tool result. On every other turn that thinks, the model decides.
 [[nodiscard]] inline TextGenerationBackend::InitialOutputState
 Gemma4InitialOutputState(const ChatRequest& request) {
   using State = TextGenerationBackend::InitialOutputState;
-  if (!request.reasoning.enabled.value_or(kGemma4ThinksByDefault))
+  if (ApplyThinking(MakerProfileOf(MakerModel::kGemma4), request.reasoning).off)
     return State::kContent;
   return !request.messages.empty() &&
                  request.messages.back().role == tokenization::ChatRole::kTool

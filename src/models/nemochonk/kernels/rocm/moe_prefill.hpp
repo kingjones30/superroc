@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 #include "src/models/nemochonk/kernels/rocm/moe.hpp"
 
@@ -180,12 +181,15 @@ std::uint32_t MoePrefillSkipFrom(const char* text);
 /// and weights, because MoePrefillTopk decides from exact scores. `floor`
 /// zeroes a slot below that share of its token's routing weight; ids never
 /// change. Unset or 0 keeps every byte as today.
+// `between`, when given, queues other work between the experts' two products;
+// false from it stops the pass.
 bool MoePrefill(const float* sc, const std::uint16_t* gate_f16,
                 const float* bias, const float* z, const void* up_exps,
                 const void* down_exps, const float* routed_norm, float* out,
                 std::uint32_t tokens, float eps, void* work,
                 std::size_t work_bytes, hipStream_t stream, bool panel = false,
-                bool scored = false, float floor = 0.0f);
+                bool scored = false, float floor = 0.0f,
+                const std::function<bool()>& between = {});
 
 }  // namespace superroc::models::nemochonk::rocm
 

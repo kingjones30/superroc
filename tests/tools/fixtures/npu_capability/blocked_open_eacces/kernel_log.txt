@@ -1,0 +1,4 @@
+# synthetic fixture: the driver initialised and there are no SVA bind
+# failures; only the open permission is wrong.
+# format: journalctl -k | grep amdxdna
+[drm] Initialized amdxdna_accel_driver 0.7.0 for 0000:c6:00.1 on minor 0

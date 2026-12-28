@@ -27,6 +27,7 @@
 
 #include "gguf.hpp"
 #include "rocmfp4_encode.hpp"
+#include "steps2_encode.hpp"  // Steps2ScaleByte: the steps-2/3/4 scale grid
 
 namespace superroc::quant_tool {
 
@@ -45,8 +46,8 @@ inline float RocmFp4DecodeNibble(std::uint8_t q) {
 //   qs  : the 16 packed nibble bytes
 //   e0  : scale for elems 0..15
 //   e1  : scale for elems 16..31
-inline void DecodeBlockDual(const std::uint8_t* qs, std::uint8_t e0, std::uint8_t e1,
-                            float* out) {
+inline void DecodeBlockDual(const std::uint8_t* qs, std::uint8_t e0,
+                            std::uint8_t e1, float* out) {
   const float s0 = ScaleFromByte(e0);
   const float s1 = ScaleFromByte(e1);
   for (int j = 0; j < 16; ++j) {
@@ -58,7 +59,8 @@ inline void DecodeBlockDual(const std::uint8_t* qs, std::uint8_t e0, std::uint8_
 }
 
 // Decode a single 32-element block of type 101/121 (single scale).
-inline void DecodeBlockSingle(const std::uint8_t* qs, std::uint8_t e, float* out) {
+inline void DecodeBlockSingle(const std::uint8_t* qs, std::uint8_t e,
+                              float* out) {
   const float s = ScaleFromByte(e);
   for (int j = 0; j < 16; ++j) {
     const std::uint8_t qlo = qs[j] & 0x0F;
@@ -80,8 +82,16 @@ inline void EncodeRowG4Dual(const float* x, std::uint8_t* out, std::int64_t k) {
   for (std::int64_t ib = 0; ib < nb; ++ib) {
     const float* xb = x + ib * 32;
     float max_abs0 = 0, max_abs1 = 0;
-    for (int j = 0; j < 16; ++j) { float ax = xb[j] < 0 ? -xb[j] : xb[j]; if (ax > max_abs0) max_abs0 = ax; }
-    for (int j = 16; j < 32; ++j) { float ax = xb[j] < 0 ? -xb[j] : xb[j]; if (ax > max_abs1) max_abs1 = ax; }
+    for (int j = 0; j < 16; ++j) {
+      float ax = xb[j] < 0 ? -xb[j] : xb[j];
+      if (ax > max_abs0)
+        max_abs0 = ax;
+    }
+    for (int j = 16; j < 32; ++j) {
+      float ax = xb[j] < 0 ? -xb[j] : xb[j];
+      if (ax > max_abs1)
+        max_abs1 = ax;
+    }
     const std::uint8_t e0 = ChooseScale(xb, 16, max_abs0);
     const std::uint8_t e1 = ChooseScale(xb + 16, 16, max_abs1);
     const float inv0 = e0 ? 1.0f / ScaleFromByte(e0) : 0.0f;
@@ -107,7 +117,11 @@ inline void EncodeRowG4Fast(const float* x, std::uint8_t* out, std::int64_t k) {
   for (std::int64_t ib = 0; ib < nb; ++ib) {
     const float* xb = x + ib * 32;
     float max_abs = 0;
-    for (int j = 0; j < 32; ++j) { float ax = xb[j] < 0 ? -xb[j] : xb[j]; if (ax > max_abs) max_abs = ax; }
+    for (int j = 0; j < 32; ++j) {
+      float ax = xb[j] < 0 ? -xb[j] : xb[j];
+      if (ax > max_abs)
+        max_abs = ax;
+    }
     const std::uint8_t e = ChooseScale(xb, 32, max_abs);
     const float inv = e ? 1.0f / ScaleFromByte(e) : 0.0f;
     std::uint8_t qb[16];
@@ -123,13 +137,15 @@ inline void EncodeRowG4Fast(const float* x, std::uint8_t* out, std::int64_t k) {
 
 // Decode a full row of G4 type 120/121 back to f32.
 // `out` must hold k floats. `type` must be 120 or 121.
-inline void DecodeRowG4(const std::uint8_t* row, Type type, std::int64_t k, float* out) {
+inline void DecodeRowG4(const std::uint8_t* row, Type type, std::int64_t k,
+                        float* out) {
   const std::int64_t nb = k / kQkRocmFp4;
   const std::uint8_t* qs = row;
   if (type == (Type)120) {
     const std::uint8_t* scale = row + nb * 16;
     for (std::int64_t ib = 0; ib < nb; ++ib) {
-      DecodeBlockDual(qs + ib * 16, scale[ib * 2 + 0], scale[ib * 2 + 1], out + ib * 32);
+      DecodeBlockDual(qs + ib * 16, scale[ib * 2 + 0], scale[ib * 2 + 1],
+                      out + ib * 32);
     }
   } else if (type == (Type)121) {
     const std::uint8_t* scale = row + nb * 16;
@@ -141,22 +157,23 @@ inline void DecodeRowG4(const std::uint8_t* row, Type type, std::int64_t k, floa
   }
 }
 
-// Decode levels of step sets 2 and 3 (nibbles 0-7; bit 3 negates), scales a
-// quarter of set 1's. Types 130/131 and 132/133 share the 100/101 layouts
-// (dual 18 B, single 17 B).
+// Decode levels of step sets 2, 3 and 4 (nibbles 0-7; bit 3 negates), scales a
+// quarter of set 1's (set 4: a sixteenth). Types 130/131, 132/133 and 134/135
+// share the 100/101 layouts (dual 18 B, single 17 B).
 inline float Steps2DecodeNibble(std::uint8_t q, int set) {
-  static const float kLevels[2][8] = {
+  static const float kLevels[3][8] = {
       {1.0f, 3.0f, 5.0f, 7.0f, 10.0f, 12.0f, 16.0f, 20.0f},
-      {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 8.0f}};
+      {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 8.0f},
+      {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f}};
   const float mag = kLevels[set - 2][q & 7];
   return (q & 8) != 0 ? -mag : mag;
 }
 
-// Decode a single 32-element block of type 130 or 132 (dual scale).
+// Decode a single 32-element block of type 130, 132 or 134 (dual scale).
 inline void DecodeBlockDualSteps2(const std::uint8_t* qs, std::uint8_t e0,
-                                   std::uint8_t e1, float* out, int set = 2) {
-  const float s0 = ScaleFromByte(e0) * 0.25f;
-  const float s1 = ScaleFromByte(e1) * 0.25f;
+                                  std::uint8_t e1, float* out, int set = 2) {
+  const float s0 = Steps2ScaleByte(e0, set);
+  const float s1 = Steps2ScaleByte(e1, set);
   for (int j = 0; j < 16; ++j) {
     const std::uint8_t qlo = qs[j] & 0x0F;
     const std::uint8_t qhi = qs[j] >> 4;
@@ -165,10 +182,10 @@ inline void DecodeBlockDualSteps2(const std::uint8_t* qs, std::uint8_t e0,
   }
 }
 
-// Decode a single 32-element block of type 131 or 133 (single scale).
+// Decode a single 32-element block of type 131, 133 or 135 (single scale).
 inline void DecodeBlockSingleSteps2(const std::uint8_t* qs, std::uint8_t e,
-                                     float* out, int set = 2) {
-  const float s = ScaleFromByte(e) * 0.25f;
+                                    float* out, int set = 2) {
+  const float s = Steps2ScaleByte(e, set);
   for (int j = 0; j < 16; ++j) {
     const std::uint8_t qlo = qs[j] & 0x0F;
     const std::uint8_t qhi = qs[j] >> 4;
@@ -177,9 +194,10 @@ inline void DecodeBlockSingleSteps2(const std::uint8_t* qs, std::uint8_t e,
   }
 }
 
-// Decode a raw type-100/101 (or 130/131, 132/133) tensor row to f32 (for the
-// twin-differential test), each with the steps of its set.
-inline void DecodeRowRocmFp4(const std::uint8_t* row, Type type, std::int64_t k, float* out) {
+// Decode a raw type-100/101 (or 130/131, 132/133, 134/135) tensor row to f32
+// (for the twin-differential test), each with the steps of its set.
+inline void DecodeRowRocmFp4(const std::uint8_t* row, Type type, std::int64_t k,
+                             float* out) {
   const std::int64_t nb = k / kQkRocmFp4;
   if (type == (Type)100) {
     const block_rocmfp4* blk = (const block_rocmfp4*)row;
@@ -189,18 +207,21 @@ inline void DecodeRowRocmFp4(const std::uint8_t* row, Type type, std::int64_t k,
     const block_rocmfp4_fast* blk = (const block_rocmfp4_fast*)row;
     for (std::int64_t ib = 0; ib < nb; ++ib)
       DecodeBlockSingle(blk[ib].qs, blk[ib].e, out + ib * 32);
-  } else if (type == (Type)130 || type == (Type)132) {
+  } else if (type == (Type)130 || type == (Type)132 || type == (Type)134) {
     const block_rocmfp4* blk = (const block_rocmfp4*)row;
     for (std::int64_t ib = 0; ib < nb; ++ib)
-      DecodeBlockDualSteps2(blk[ib].qs, blk[ib].e[0], blk[ib].e[1],
-                             out + ib * 32, type == (Type)130 ? 2 : 3);
-  } else if (type == (Type)131 || type == (Type)133) {
+      DecodeBlockDualSteps2(
+          blk[ib].qs, blk[ib].e[0], blk[ib].e[1], out + ib * 32,
+          type == (Type)130 ? 2 : (type == (Type)132 ? 3 : 4));
+  } else if (type == (Type)131 || type == (Type)133 || type == (Type)135) {
     const block_rocmfp4_fast* blk = (const block_rocmfp4_fast*)row;
     for (std::int64_t ib = 0; ib < nb; ++ib)
-      DecodeBlockSingleSteps2(blk[ib].qs, blk[ib].e, out + ib * 32,
-                               type == (Type)131 ? 2 : 3);
+      DecodeBlockSingleSteps2(
+          blk[ib].qs, blk[ib].e, out + ib * 32,
+          type == (Type)131 ? 2 : (type == (Type)133 ? 3 : 4));
   } else {
-    throw std::runtime_error("DecodeRowRocmFp4: not a 100/101/130/131/132/133 type");
+    throw std::runtime_error(
+        "DecodeRowRocmFp4: not a 100/101/130/131/132/133/134/135 type");
   }
 }
 

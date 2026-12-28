@@ -1,6 +1,7 @@
 #include "src/models/north/north_chat.hpp"
 
 #include "src/core/json.hpp"
+#include "src/models/tool_call_index.hpp"
 
 namespace superroc::tokenization {
 namespace {
@@ -130,20 +131,14 @@ std::optional<std::string> NorthRender(
   // Regenerated tool_call_id values: the n-th assistant tool call in the
   // conversation is "n", and a tool result takes the number of the call
   // whose id it answers.
-  std::vector<std::pair<std::string, std::size_t>> regen_ids;
-  std::size_t next_id = 0;
+  models::ToolCallIndex calls;
   for (const ChatMessage& message : messages) {
-    for (const ChatMessage::ToolCall& call : message.tool_calls) {
-      regen_ids.emplace_back(call.id, next_id++);
-    }
+    for (const ChatMessage::ToolCall& call : message.tool_calls)
+      calls.Add(call.id);
   }
   const auto regen = [&](std::string_view id) {
-    for (const auto& [known, number] : regen_ids) {
-      if (known == id) {
-        return std::to_string(number);
-      }
-    }
-    return std::string{};
+    const auto number = calls.First(id);
+    return number ? std::to_string(*number) : std::string{};
   };
 
   for (std::size_t index = 0; index < messages.size(); ++index) {

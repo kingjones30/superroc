@@ -2,7 +2,8 @@
 // token, every sampled draw and every whole row read afterwards must be what
 // the whole head gives. Runs on any model file of this runtime.
 // usage: qwen_two_stage_head_model_test [gguf]  (or QWEN_TWO_STAGE_GGUF)
-// Exit 0 pass, 1 fail, 77 skipped (no file named, or no such head for it).
+// Exit 0 pass, 1 fail, 77 skipped (no file named, or the output type
+// is not one the split head supports).
 
 #include <algorithm>
 #include <cstdint>
@@ -334,8 +335,22 @@ int main(int argc, const char* const* argv) {
     auto executor = Executor::Create(shared, &error, 512, policy);
     Expect(executor != nullptr, error);
     if (!executor->HasTwoStageHead()) {
-      std::cout << "SKIP: this model keeps its head whole\n";
-      return 77;
+      // The split head's row code is built for these four formats.
+      const auto type = shared->GetWeights().output.type;
+      if (type != superroc::core::GgmlType::kQ8_0 &&
+          type != superroc::core::GgmlType::kQ6_K &&
+          type != superroc::core::GgmlType::kQ5_K &&
+          type != superroc::core::GgmlType::kQ4_K) {
+        std::cout << "SKIP: this output matrix type is not one the split "
+                     "head supports\n";
+        return 77;
+      }
+      // Create already wrote its reason to stderr when it had one.
+      std::cerr << "FAIL: the split head was asked for and was not made";
+      if (!error.empty())
+        std::cerr << ": " << error;
+      std::cerr << "\n";
+      return 1;
     }
     std::vector<Token> prompt(kPrompt);
     // A run of six tokens, four times: every model is sure how it goes on.

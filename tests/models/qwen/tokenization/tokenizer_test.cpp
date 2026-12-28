@@ -285,6 +285,32 @@ void TestStopTokensFollowVocabulary() {
          "GGUF padding is not a generation terminator");
 }
 
+// Muse Glimmer's files name their splitter "llama4" or "inkling2". Both must
+// stop at the end of a turn, which is not the eos of the file.
+void TestTurnEndStopsUnderBothSplitterNames() {
+  for (const char* pre : {"llama4", "inkling2", "qwen35"}) {
+    GgufTokenizerBuilder builder;
+    builder.AddMetadataStringArray("tokenizer.ggml.tokens",
+                                   {"a", "<|end_of_text|>", "<|eot|>"});
+    builder.AddMetadataStringArray("tokenizer.ggml.merges", {});
+    builder.AddMetadataString("tokenizer.ggml.pre", pre);
+    builder.AddMetadataUint32("tokenizer.ggml.eos_token_id", 1);
+    builder.AddMetadataUint32("tokenizer.ggml.eot_token_id", 2);
+    auto bytes = builder.Build();
+    std::string error;
+    auto reader = superroc::core::GgufReader::OpenMemory(bytes.data(),
+                                                         bytes.size(), &error);
+    Expect(reader != nullptr, error);
+    auto tokenizer =
+        superroc::tokenization::QwenTokenizer::CreateFromGguf(*reader, &error);
+    Expect(tokenizer != nullptr, error);
+    Expect(tokenizer->IsStopToken(1), std::string(pre) + ": eos stops");
+    Expect(tokenizer->IsStopToken(2) == (std::string_view(pre) != "qwen35"),
+           std::string(pre) + ": the end of a turn");
+    Expect(!tokenizer->IsStopToken(0), std::string(pre) + ": text goes on");
+  }
+}
+
 void TestUnicodeContractionBoundary() {
   GgufTokenizerBuilder builder;
   builder.AddMetadataString("tokenizer.ggml.model", "gpt2");
@@ -456,6 +482,7 @@ void TestRawPromptBosFollowsTheGgufFlag() {
 }  // namespace
 
 int main() {
+  TestTurnEndStopsUnderBothSplitterNames();
   std::cout << "Running QwenTokenizer unit tests...\n";
   TestDirectVocabularyTokenizer();
   TestGgufTokenizerLoading();

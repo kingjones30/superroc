@@ -151,8 +151,11 @@ inline void RecordRequestMetrics(const TextGenerationBackend::Result& result) {
                                                          : "stop";
 }
 
+/// `reasoning`: the thinking settings of a chat request, to say where its
+/// reply length made the server's limit shorter.
 inline std::string GenerationLogDetails(
-    const TextGenerationBackend::Result& result) {
+    const TextGenerationBackend::Result& result,
+    const ReasoningOptions& reasoning = {}) {
   std::ostringstream out;
   out << std::fixed << std::setprecision(1)
       << "prompt_tokens=" << result.prompt_tokens
@@ -211,6 +214,14 @@ inline std::string GenerationLogDetails(
         << " nearest_checkpoint_tokens=" << result.cache_checkpoint_tokens;
   out << " loop_guard_fired=" << (result.loop_guard_fired ? 1 : 0)
       << " answer_watch_fired=" << (result.answer_watch_fired ? 1 : 0);
+  if (reasoning.shortened_from && reasoning.budget_tokens)
+    out << " reasoning_budget=" << *reasoning.budget_tokens
+        << " reasoning_budget_shortened_from=" << *reasoning.shortened_from;
+  if (const auto& d = result.decider; d.mode != ReasoningDecider::kOff)
+    out << " decider=" << ReasoningDeciderName(d.mode)
+        << " choice_at=" << d.choice_at << " choice_closed=" << d.choice_closed
+        << " repeated_at=" << d.repeated_at << " stalled_at=" << d.stalled_at
+        << " stall_period=" << d.period;
   return out.str();
 }
 

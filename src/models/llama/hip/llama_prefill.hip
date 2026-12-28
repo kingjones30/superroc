@@ -14,6 +14,7 @@
 
 #include "src/models/glimmer/hip/glimmer_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"
+#include "src/models/llama/hip/llama_npu.hpp"
 #include "src/models/llama/hip/llama_rope.hpp"
 #include "src/models/qwen/hip/ops/attention.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
@@ -194,6 +195,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardLlamaPromptBatch(
   const bool prefill_wmma = LlamaWmmaEnabled() && k_f16 != nullptr;
   const std::uint32_t prefill_cast_from = std::min(
       arena_.GlimmerKvF16ValidRows(), static_cast<std::uint32_t>(end_pos));
+  llama_npu::Pass pass(glimmer_npu_, batch);
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {
     PrefillLayerCheckpoint(l);
     const auto& layer = weights_.layers[l];
@@ -291,23 +293,33 @@ tokenization::TokenId QwenGpuExecutor::ForwardLlamaPromptBatch(
                              static_cast<const float*>(layer.ffn_norm.data),
                              nullptr, act_f16, batch, H, eps, arena_.stream);
     LlamaCheckGpu("llama prefill ffn norm failed");
-    const bool paired = TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
-        layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
-        layer.ffn_up.data, act_f16, arena_.d_ffn_up, batch, I, H,
-        arena_.stream);
-    if (!paired) {
-      LaunchBatchedQuantGEMMFp16(layer.ffn_gate.type, layer.ffn_gate.data,
-                                 act_f16, arena_.d_ffn_gate, batch, I, H,
-                                 arena_.stream);
-      LaunchBatchedQuantGEMMSwiGLUFp16(layer.ffn_up.type, layer.ffn_up.data,
-                                       act_f16, arena_.d_ffn_gate,
-                                       arena_.d_ffn_up, batch, I, H,
-                                       arena_.stream);
+    if (auto* npu = pass.Get();
+        npu && npu->FeedForward(l, act_f16, arena_.d_ffn_gate,
+                                arena_.d_ffn_up, arena_.d_ffn_out, batch)) {
+      // The level path produces just down(SwiGLU(...)). Llama adds the
+      // residual here once, before any target-layer capture.
+      LlamaCheckGpu("llama prefill NPU FFN failed");
+      LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,
+                               arena_.d_hidden, batch, H, arena_.stream);
+    } else {
+      const bool paired = TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+          layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
+          layer.ffn_up.data, act_f16, arena_.d_ffn_up, batch, I, H,
+          arena_.stream);
+      if (!paired) {
+        LaunchBatchedQuantGEMMFp16(layer.ffn_gate.type, layer.ffn_gate.data,
+                                   act_f16, arena_.d_ffn_gate, batch, I, H,
+                                   arena_.stream);
+        LaunchBatchedQuantGEMMSwiGLUFp16(layer.ffn_up.type, layer.ffn_up.data,
+                                         act_f16, arena_.d_ffn_gate,
+                                         arena_.d_ffn_up, batch, I, H,
+                                         arena_.stream);
+      }
+      LlamaCheckGpu("llama prefill swiglu gemm failed");
+      LaunchBatchedQuantGEMMResidualFp16(layer.ffn_down.type, layer.ffn_down.data,
+                                         arena_.d_ffn_up, arena_.d_hidden, batch,
+                                         H, I, arena_.stream);
     }
-    LlamaCheckGpu("llama prefill swiglu gemm failed");
-    LaunchBatchedQuantGEMMResidualFp16(layer.ffn_down.type, layer.ffn_down.data,
-                                       arena_.d_ffn_up, arena_.d_hidden, batch,
-                                       H, I, arena_.stream);
     LlamaCheckGpu("llama prefill ffn residual failed");
     if (capture_prompt_hidden_) {
       if (const auto tap_index = arena_.GetTargetLayerCaptureIndex(l);
@@ -329,6 +341,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardLlamaPromptBatch(
       layer0_gemm_ms += layer0_out_ms + layer0_ffn_ms;
     }
   }
+  pass.Finish();
   if (prefill_wmma) {
     arena_.SetGlimmerKvF16ValidRows(static_cast<std::uint32_t>(end_pos));
   }

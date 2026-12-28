@@ -1,0 +1,6 @@
+# synthetic fixture: an NPU with the IOMMU enabled in passthrough mode.
+# format: /proc/modules
+amdxdna 167936 0
+amd_pmf 126976 1 amdxdna
+gpu_sched 69632 2 amdxdna,amdgpu
+amdgpu 21188608 3

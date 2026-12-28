@@ -133,6 +133,12 @@ void TestStopsBelongToTheAnswer() {
             "<|end_message|><|message_model|><|content_thinking|>e."
             "<|end_message|><|message_model|><|content_text|>f",
         ".");
+  // A possible tag can defer a complete stop. Preserve the preceding
+  // answer until the tag is confirmed or the next bytes disprove it.
+  Stops(Blocks(), {"x<"}, "ok x<plain", "ok ", "x<");
+  Stops(Blocks(), {"x<|en", "en"}, "ok x<|endless", "ok ", "x<|en");
+  Stops(Blocks(), {"x<"}, "ok x<|end_message|>", "ok x<|end_message|>", "");
+  Stops(Blocks(), {"ab<|", "b<"}, "aaab<|else", "aaa", "b<");
   // A block reply without any header, as under a JSON grammar.
   Stops(Blocks(), {"}"}, "{\"a\":1}", "{\"a\":1", "}");
   // A sequence cannot match across the framing between two messages.

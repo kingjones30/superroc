@@ -16,12 +16,16 @@
 #include "src/cli/device_gate.hpp"
 #include "src/cli/diagnose/diagnose.h"
 #include "src/cli/eval/eval.hpp"
+#include "src/cli/logits/logits.hpp"
 #include "src/cli/prompt/prompt.hpp"
 #include "src/cli/serve/recipe.hpp"
 #include "src/cli/serve/serve.hpp"
 #include "src/cli/transcribe/transcribe.hpp"
 #include "src/cli/video/video.hpp"
 #include "src/core/gpu_runtime_environment.hpp"
+#if defined(ENGINE_ENABLE_HIP)
+#include "src/core/stop_behind_pass.hpp"
+#endif
 
 #ifndef SUPERROC_RELEASE_VERSION
 #define SUPERROC_RELEASE_VERSION "development"
@@ -32,6 +36,10 @@
 
 constexpr std::string_view kSuperROCReleaseVersion = SUPERROC_RELEASE_VERSION;
 constexpr std::string_view kSuperROCRevision = SUPERROC_REVISION;
+
+namespace superroc::cli {
+int QualityCapture(std::span<const char* const>);
+}
 
 namespace {
 
@@ -48,6 +56,13 @@ void print_version() {
             << ") - engine lineage: upstream v0.19.0 (MIT)\n";
 }
 
+// Ctrl-C and SIGTERM end these commands behind the running pass of the GPU.
+void StopBehindGpuWork() {
+#if defined(ENGINE_ENABLE_HIP)
+  superroc::core::StopBehindRunningPass([] { (void)hipDeviceSynchronize(); });
+#endif
+}
+
 void print_help(std::string_view program_name) {
   std::cout
       << "Usage: " << program_name
@@ -60,6 +75,8 @@ void print_help(std::string_view program_name) {
       << "  serve          Start the OpenAI-compatible HTTP server\n"
       << "  prompt         Execute one prompt request and exit\n"
       << "  chat           Start an interactive terminal conversation\n"
+      << "  quality-capture  Capture Qwen4 probabilities for v2 scoring\n"
+      << "  logits         Write every logit row of every text\n"
       << "  bench          Benchmark prompt processing and token generation\n"
       << "  eval           Evaluate an OpenAI-compatible text server\n"
       << "  video          Generate MiniMax H3 text-to-video\n"
@@ -124,6 +141,10 @@ int run(std::span<const char* const> args) {
     if (sub == "bench") {
       return superroc::cli::RunBench(help_flag);
     }
+    if (sub == "logits") {
+      const std::array<const char*, 1> logits_help = {"--help"};
+      return superroc::cli::RunLogits(logits_help);
+    }
     if (sub == "eval") {
       return superroc::cli::RunEval(help_flag);
     }
@@ -178,7 +199,18 @@ int run(std::span<const char* const> args) {
     return superroc::cli::RunDiagnose(options);
   }
 
+  if (first_arg == "quality-capture") {
+    StopBehindGpuWork();
+    return superroc::cli::QualityCapture(options.subspan(1));
+  }
+
+  if (first_arg == "logits") {
+    StopBehindGpuWork();
+    return superroc::cli::RunLogits(options.subspan(1));
+  }
+
   if (first_arg == "bench") {
+    StopBehindGpuWork();
     return superroc::cli::RunBench(options.subspan(1));
   }
 
@@ -187,6 +219,7 @@ int run(std::span<const char* const> args) {
   }
 
   if (first_arg == "prompt") {
+    StopBehindGpuWork();
     return superroc::cli::RunPrompt(options.subspan(1));
   }
 
@@ -199,6 +232,7 @@ int run(std::span<const char* const> args) {
   }
 
   if (first_arg == "chat") {
+    StopBehindGpuWork();
     return superroc::cli::RunChat(options.subspan(1));
   }
 
@@ -237,7 +271,7 @@ void ApplyHipSpinFlag() {
 int main(int argc, char* argv[]) {
   const std::span<const char* const> args(argv, static_cast<std::size_t>(argc));
   // Before anything can start the GPU runtime: it reads these once.
-  if (!superroc::amd::kPreview)
+  if constexpr (superroc::amd::kIntegrated)
     superroc::core::ApplyGpuRuntimeDefaults();
   // Recipe pre-scan: apply the recipe's env/files before the first
   // SUPERROC_/LFN_ read. RunServe consults SUPERROC_HOST/PORT defaults and

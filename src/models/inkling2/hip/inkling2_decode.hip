@@ -19,11 +19,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "src/core/hip/direct_step.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
@@ -910,6 +913,7 @@ static void InkRowsQ8FoldCheck(const float* x, const std::int8_t* fqs,
   static float* t_ds = nullptr;
   static std::size_t t_cap = 0;
   if (t_cap < k) {
+    t_cap = 0;
     if (t_qs != nullptr) {
       HIP_CHECK(hipFree(t_qs));
       t_qs = nullptr;
@@ -1815,9 +1819,13 @@ static std::size_t g_ink_rows_temp_floats = 0;
 
 static void Inkling2RowsStageEnsure(std::size_t hidden, std::size_t temp_floats) {
   if (g_ink_rows_temp_floats < temp_floats) {
-    if (g_ink_rows_temp != nullptr) {
-      HIP_CHECK(hipFree(g_ink_rows_temp));
-    }
+    // The widest use from the first one on, eight rows of three times the
+    // hidden size (2304), so that no later request has to ask for more.
+    temp_floats = std::max<std::size_t>(temp_floats, 8 * 3 * 2304);
+    // No size while the buffer is missing: the request after one that found no
+    // memory must not take it for present.
+    g_ink_rows_temp_floats = 0;
+    HIP_CHECK(hipFree(std::exchange(g_ink_rows_temp, nullptr)));
     HIP_CHECK(hipMalloc(&g_ink_rows_temp, temp_floats * sizeof(float)));
     g_ink_rows_temp_floats = temp_floats;
   }
@@ -1827,10 +1835,9 @@ static void Inkling2RowsStageEnsure(std::size_t hidden, std::size_t temp_floats)
   if (g_ink_rows_stage[0] != nullptr && g_ink_rows_stage_hidden >= hidden) {
     return;
   }
+  g_ink_rows_stage_hidden = 0;
   for (int j = 0; j < 3; ++j) {
-    if (g_ink_rows_stage[j] != nullptr) {
-      HIP_CHECK(hipFree(g_ink_rows_stage[j]));
-    }
+    HIP_CHECK(hipFree(std::exchange(g_ink_rows_stage[j], nullptr)));
     HIP_CHECK(hipMalloc(&g_ink_rows_stage[j], 8 * hidden * sizeof(float)));
   }
   g_ink_rows_stage_hidden = hidden;
@@ -2121,6 +2128,7 @@ static void Inkling2RowsQ8Ensure(std::size_t hidden) {
   if (g_ink_rows_q8_hidden >= hidden && g_ink_rows_q8qs != nullptr) {
     return;
   }
+  g_ink_rows_q8_hidden = 0;
   if (g_ink_rows_q8qs != nullptr) {
     HIP_CHECK(hipFree(g_ink_rows_q8qs));
     g_ink_rows_q8qs = nullptr;
@@ -2154,6 +2162,7 @@ static void InkRowsQ8BufEnsure(InkRowsQ8Buf& b, std::size_t dim) {
   if (b.dim >= dim && b.qs != nullptr && b.ds != nullptr) {
     return;
   }
+  b.dim = 0;
   if (b.qs != nullptr) {
     HIP_CHECK(hipFree(b.qs));
     b.qs = nullptr;
@@ -5497,6 +5506,7 @@ void ExecuteInkling2DecodeStep(QwenGpuArena& arena,
   if (pos >= arena.GetMaxContext()) {
     throw std::runtime_error("inkling2 token position exceeds the GPU context");
   }
+  const DirectStep step(arena.stream);
 
   const std::size_t hidden = config.hidden_size;
   const std::uint32_t heads = config.num_attention_heads;
@@ -5685,9 +5695,8 @@ static float* Inkling2RowsScratchBase(const core::ModelConfig& config,
       8 * models::inkling2::ScratchElements(config, max_context);
   if (g_inkling_rows_scratch == nullptr ||
       g_inkling_rows_scratch_elements < need) {
-    if (g_inkling_rows_scratch != nullptr) {
-      HIP_CHECK(hipFree(g_inkling_rows_scratch));
-    }
+    g_inkling_rows_scratch_elements = 0;
+    HIP_CHECK(hipFree(std::exchange(g_inkling_rows_scratch, nullptr)));
     HIP_CHECK(hipMalloc(&g_inkling_rows_scratch, need * sizeof(float)));
     g_inkling_rows_scratch_elements = need;
   }
@@ -6156,8 +6165,9 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
     if (!ctx.multi_rows && models::inkling2::Inkling2VattnSharedEnabled()) {
       // Widest group tried per form (the launchers accept 2..8; the S2
       // kernels spill scalar registers past 4 rows, the V6 kernels do not
-      // spill until 8, so production groups them differently).
-      constexpr std::uint32_t kS2GroupMax = 4U;
+      // spill until 8, so production groups them differently). The one-pass
+      // window kernel takes all rows at once.
+      const std::uint32_t kS2GroupMax = Inkling2WindowAttentionOn() ? 8U : 4U;
       constexpr std::uint32_t kV6GroupMax = 8U;
       while (r_begin + 2U <= nrows) {
         const std::uint32_t rem = nrows - r_begin;
@@ -6232,7 +6242,25 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
     if (fold_s4) {
       InkRowsQ8BufEnsure(g_ink_rows_q8_attn, attn);
     }
-    LaunchInkling2DecodeAttentionV2Rows(
+    Inkling2WindowAttention one;
+    one.q = rows[0].s.q;
+    one.k = ctx.multi_rows ? host_k[0] : k_base;
+    one.v = ctx.multi_rows ? host_v[0] : v_base;
+    one.table = rows[0].s.table;
+    one.gate = fuse ? rows[0].s.gate : nullptr;
+    one.partials = rows[0].s.dattn_partials;
+    one.out = rows[0].s.attn;
+    one.codes = fold_s4 ? g_ink_rows_q8_attn.qs : nullptr;
+    one.deltas = fold_s4 ? g_ink_rows_q8_attn.ds : nullptr;
+    one.heads = heads;
+    one.kv_heads = kv_heads;
+    one.head_dim = head_dim;
+    one.plane_rows = plane_rows;
+    one.pos0 = pos_host != nullptr ? pos_host[0] : rows[0].pos;
+    one.extent = extent;
+    one.window = is_local ? window : plane_rows;
+    if (nrows != 1 || !LaunchInkling2DecodeAttentionWindow(one, stream)) {
+      LaunchInkling2DecodeAttentionV2Rows(
         rows[0].s.q, q_stride, k_base, v_base, rows[0].s.table, table_stride,
         rows[0].s.scores, max_context, scores_row_stride, rows[0].s.attn,
         attn_stride, rows[0].s.dattn_partials, partials_row_stride,
@@ -6244,6 +6272,7 @@ static void Inkling2RowsAttn(QwenGpuArena& arena,
         fold_s4 ? g_ink_rows_q8_attn.ds : nullptr,
         fold_s4 ? static_cast<std::uint32_t>(attn / 32) : 0, k_rows_dev,
         v_rows_dev, pos_dev, pos_host);
+    }
     // Debug (SUPERROC_INK_QFOLD_CHECK=1): verify the rows S4 bytes against a
     // standalone quant of the same rows.
     if (fold_s4) {
@@ -8450,9 +8479,8 @@ QwenGpuExecutor::ForwardInkling2VerificationRows(
         64 * tap_count * static_cast<std::size_t>(config.hidden_size);
     if (d_inkling_verify_taps_ == nullptr ||
         d_inkling_verify_taps_floats_ < need) {
-      if (d_inkling_verify_taps_ != nullptr) {
-        HIP_CHECK(hipFree(d_inkling_verify_taps_));
-      }
+      d_inkling_verify_taps_floats_ = 0;
+      HIP_CHECK(hipFree(std::exchange(d_inkling_verify_taps_, nullptr)));
       HIP_CHECK(hipMalloc(&d_inkling_verify_taps_, need * sizeof(float)));
       d_inkling_verify_taps_floats_ = need;
     }
@@ -8470,6 +8498,8 @@ QwenGpuExecutor::ForwardInkling2VerificationRows(
       throw std::runtime_error("inkling2 verify: tap fence wait failed");
     }
   }
+  std::optional<DirectStep> direct_step;
+  if (rows <= 16) direct_step.emplace(arena_.stream);
   if (n <= 8 && Inkling2UseDecodeRows()) {
     const bool two_stage = !capture_logits && WantsTwoStageHead();
     const float* head_rows = nullptr;
@@ -8516,6 +8546,7 @@ QwenGpuExecutor::ForwardInkling2VerificationRows(
   auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
   LaunchBatchedGPUArgmax(d_inkling_verify_logits_, d_out_tokens, rows, vocab,
                          scratch.ffn.out, arena_.stream);
+  direct_step.reset();
   std::vector<tokenization::TokenId> host_predictions(rows, 0);
   HIP_CHECK(hipMemcpyAsync(host_predictions.data(), d_out_tokens,
                            rows * sizeof(tokenization::TokenId),

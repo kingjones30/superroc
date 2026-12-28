@@ -65,7 +65,7 @@ std::unique_ptr<tok::QwenTokenizer> SmallVocabulary() {
 void CheckNextTurnKeepsThePrompt(const tok::QwenTokenizer& tokenizer,
                                  const std::string& vocabulary,
                                  bool as_generated) {
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", as_generated ? "1" : "0", 1);
+  setenv("SUPERROC_FORCE_THINK_OFF", as_generated ? "1" : "0", 1);
   using Choice = ChatRequest::ToolChoice;
   struct Tools {
     std::string name;
@@ -99,7 +99,8 @@ void CheckNextTurnKeepsThePrompt(const tok::QwenTokenizer& tokenizer,
                                     : tok::GlimmerRenderAndTokenize(
                                           tokenizer, messages, shown, options);
           return superroc::server::GlimmerPreparedPrompt(
-              tokenizer, request, tokens.value_or(std::vector<tok::TokenId>{}));
+              tokenizer, request, !thinking,
+              tokens.value_or(std::vector<tok::TokenId>{}));
         };
         const std::vector<ChatMessage> first{
             ChatMessage(ChatRole::kUser, "Weather in Paris?")};

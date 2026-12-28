@@ -98,6 +98,15 @@ function(superroc_gemma4_register_tests)
   set_tests_properties(gemma4_draft_draw_test PROPERTIES
     LABELS "cpu;gemma4")
 
+  # gemma4_draft_words_test checks which vocabulary rows the drafter's short
+  # head holds, and that a reply with a seed drops the words of other texts.
+  add_executable(gemma4_draft_words_test
+    ${PROJECT_SOURCE_DIR}/tests/models/gemma4/draft_words_test.cpp)
+  target_link_libraries(gemma4_draft_words_test PRIVATE superroc_gemma4)
+  add_test(NAME gemma4_draft_words_test COMMAND gemma4_draft_words_test)
+  set_tests_properties(gemma4_draft_words_test PROPERTIES
+    LABELS "cpu;gemma4")
+
   # gemma4_mtp_test runs the drafter's CPU reference over the target's CPU
   # reference (greedy continuation of the recorded prompts) and reports the
   # acceptance of its proposals per draft depth. It needs both artifacts and
@@ -225,11 +234,13 @@ if(ENGINE_ENABLE_HIP)
     hip/gemma4_attention.hip
     hip/gemma4_moe.hip
     hip/gemma4_mtp.hip
+    hip/gemma4_npu.cpp
     hip/gemma4_ops.hip
     hip/gemma4_router.hip
     hip/gemma4_engine.cpp)
   set_source_files_properties(hip/gemma4_attention.hip hip/gemma4_moe.hip
     hip/gemma4_mtp.hip hip/gemma4_ops.hip hip/gemma4_router.hip
+    hip/gemma4_npu.cpp
     PROPERTIES LANGUAGE HIP)
   target_include_directories(superroc_gemma4_gpu PUBLIC ${PROJECT_SOURCE_DIR})
   set_target_properties(superroc_gemma4_gpu PROPERTIES HIP_STANDARD 20
@@ -237,14 +248,16 @@ if(ENGINE_ENABLE_HIP)
   target_compile_options(superroc_gemma4_gpu PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>)
   target_link_libraries(superroc_gemma4_gpu PUBLIC superroc_gemma4
-    superroc_core hip::host PRIVATE superroc_qwen38_flash_next)
+    superroc_core hip::host PRIVATE superroc_qwen38_flash_next
+    superroc_npu_run superroc_npu_stage)
 
   # The engine against the CPU reference: load, per-block gate, teacher-forced
   # KL. Needs the artifact and a free GPU: built by name, label gemma4_model.
   add_executable(gemma4_gpu_test hip/gemma4_gpu_test.cpp)
   set_source_files_properties(hip/gemma4_gpu_test.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
-  target_link_libraries(gemma4_gpu_test PRIVATE superroc_gemma4_gpu)
+  target_link_libraries(gemma4_gpu_test PRIVATE superroc_gemma4_gpu
+    superroc_npu_run superroc_npu_stage)
 
   # The prompt-pass sums recorder for the record comparison a correctness
   # gate runs. Needs the artifact and a free GPU: built by name, no test.

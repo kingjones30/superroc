@@ -1,6 +1,7 @@
 #ifndef SUPERROC_CLI_SERVE_GLIMMER_PROMPT_HPP_
 #define SUPERROC_CLI_SERVE_GLIMMER_PROMPT_HPP_
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <utility>
@@ -12,18 +13,19 @@
 namespace superroc::server {
 
 /// The tokens of a Glimmer chat with the place of the snapshot that the next
-/// turn starts from.
+/// turn starts from. `closed`: the prompt closes the thought.
 [[nodiscard]] inline TextPreparedPrompt GlimmerPreparedPrompt(
     const tokenization::QwenTokenizer& tokenizer, const ChatRequest& request,
-    std::vector<TextRunnerToken> tokens,
+    bool closed, std::vector<TextRunnerToken> tokens,
     std::shared_ptr<const TextPromptContext> context = {}) {
+  const bool has_images = std::ranges::any_of(
+      request.messages,
+      [](const auto& message) { return !message.images.empty(); });
   const auto passing = tokenization::GlimmerPassingTokens(
-      tokenizer,
-      tokenization::ResolveQwenChatOptions(request.reasoning,
-                                           request.add_vision_id)
-          .enable_thinking,
+      tokenizer, !closed,
       !request.tools.empty() &&
-          request.tool_choice != ChatRequest::ToolChoice::kNone);
+          request.tool_choice != ChatRequest::ToolChoice::kNone,
+      has_images);
   const std::size_t kept = passing == 0 ? 0 : tokens.size() - passing;
   return {std::move(tokens), std::move(context), kept};
 }

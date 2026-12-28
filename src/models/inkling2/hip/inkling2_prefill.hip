@@ -2519,6 +2519,41 @@ bool InkFfnNormF16On() {
   return on;
 }
 
+bool InkRouterF16On() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_ROUTER_F16");
+    return e != nullptr && std::strcmp(e, "1") == 0;
+  }();
+  return on;
+}
+
+/// The gate weights of `layer` in half precision, or null when a layer holds
+/// them in another type. All layers are converted by the first call.
+const __half* InkRouterHalf(QwenGpuArena& arena,
+                            const models::QwenModelWeights& weights,
+                            const models::QwenLayerWeights* layer,
+                            hipStream_t stream) {
+  const std::size_t elems =
+      static_cast<std::size_t>(weights.config.expert_count) *
+      weights.config.hidden_size;
+  if (arena.d_flint_router_f16 == nullptr) {
+    for (const auto& one : weights.layers) {
+      if (one.ffn_gate_inp.data == nullptr ||
+          one.ffn_gate_inp.type != core::GgmlType::kF32)
+        return nullptr;
+    }
+    HIP_CHECK(hipMalloc(&arena.d_flint_router_f16,
+                        weights.layers.size() * elems * sizeof(__half)));
+    for (std::size_t l = 0; l < weights.layers.size(); ++l)
+      LaunchFloatToFp16(
+          static_cast<const float*>(weights.layers[l].ffn_gate_inp.data),
+          static_cast<__half*>(arena.d_flint_router_f16) + l * elems, elems,
+          stream);
+  }
+  return static_cast<const __half*>(arena.d_flint_router_f16) +
+         static_cast<std::size_t>(layer - weights.layers.data()) * elems;
+}
+
 __half* InkKeptHalf(std::size_t n) {
   static __half* buf = nullptr;
   static std::size_t cap = 0;
@@ -6956,8 +6991,8 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       // is always F32, which is the form that switch's gate required anyway.
       __half* ffn_x16 = nullptr;
       const bool ffn_pipe =
-          InkFfnNormF16On() && !f4_ffn_done && InkMoeF16On() &&
-          InkMoeF16DownOn() && InkMoeF16PipeOn() &&
+          InkFfnNormF16On() && (!f4_ffn_done || InkRouterF16On()) &&
+          InkMoeF16On() && InkMoeF16DownOn() && InkMoeF16PipeOn() &&
           (layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4 ||
            layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
       if (ffn_pipe) {
@@ -6987,6 +7022,12 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                                static_cast<const float*>(layer.ffn_norm.data),
                                d_ffn_in, nullptr, n, hidden, eps, stream);
         }
+      } else if (ffn_x16 != nullptr) {
+        // The fused mix wrote F32 rows only: narrow them here, for the router
+        // and the experts together.
+        ::superroc::models::qwen38_flash_next::rocm::NarrowActivations(
+            d_ffn_in, ffn_x16, false, static_cast<std::size_t>(n) * hidden,
+            stream);
       }
       Inkling2ProfileEnd(prof_ffnnorm, kInkling2ProfileNormsMix, stream);
       SnapOpStage(op_sink, op_armed, 22, d_ffn_in, hidden32, hidden32, stream);
@@ -7015,7 +7056,19 @@ void Inkling2PromptPass(QwenGpuArena& arena,
           }
           return kInkRouterDefaultOn;
         }();
-        if (use_ink_router) {
+        // The routed experts read an F16 copy of the normed rows already; with
+        // an F16 copy of the gate weights the matrix units take the scores
+        // (SUPERROC_INK_ROUTER_F16=1; sums stay F32, other last bits).
+        const __half* gate16 =
+            ffn_x16 != nullptr && InkRouterF16On()
+                ? InkRouterHalf(arena, weights, &layer, stream)
+                : nullptr;
+        if (gate16 != nullptr &&
+            ::superroc::models::qwen38_flash_next::rocm::UnquantizedF16Gemm(
+                gate16, ffn_x16, d_router_scores, n, n_expert, hidden,
+                stream)) {
+          HIP_CHECK(hipGetLastError());
+        } else if (use_ink_router) {
           LaunchInkRouterTiledF32(
               static_cast<const float*>(layer.ffn_gate_inp.data), d_ffn_in,
               d_router_scores, n, stream);

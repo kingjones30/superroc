@@ -2,9 +2,10 @@
 // drafter-off and drafter-on sessions must store the same row count
 // (the last emitted token is not stored), and the second turn's
 // top-1 logprobs must be bit-equal for every one of 64 tokens.
-// Needs a real model file and a GPU. Without both, prints why and
-// returns 77 (skip).
+// Needs a real model file and a GPU. A missing file prints why and
+// returns 77 (skip). A load that fails with both files present fails.
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -167,6 +168,13 @@ int main(int argc, char** argv) {
     return 77;
   }
   try {
+    // Skip only when a named file is absent. A load that fails with
+    // both files present is a real fault.
+    if (!std::filesystem::exists(argv[2]) ||
+        !std::filesystem::exists(argv[4])) {
+      std::cerr << "no model file, skipping\n";
+      return 77;
+    }
     std::string error;
     auto model = qfn::Model::Load(argv[2],
                                   {.max_context = 2048,
@@ -176,8 +184,8 @@ int main(int argc, char** argv) {
                                    .max_logit_rows = 8},
                                   &error);
     if (model == nullptr) {
-      std::cerr << "no model file, skipping: " << error << '\n';
-      return 77;
+      std::cerr << "model load failed: " << error << '\n';
+      return 1;
     }
     Require(model->HasMtp(), "model has no drafter");
     const auto prompt = model->Tokenize("Continue: red, blue, red, blue,");

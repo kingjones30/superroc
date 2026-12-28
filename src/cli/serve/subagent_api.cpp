@@ -1184,9 +1184,10 @@ HttpResponse HandleOrchestrations(const HttpRequest& request,
                         "invalid_cache_prompt");
     }
   }
-  if (!orchestration::ShareTokenBudget(total_cap,
-                                       DefaultTaskLimit(backend, options),
-                                       all_best_of, &all_limits)) {
+  const auto judge = orchestration::JudgeOf(backend.reasoning_defaults().maker);
+  if (!orchestration::ShareTokenBudget(
+          total_cap, DefaultTaskLimit(backend, options), all_best_of,
+          &all_limits, judge.max_tokens)) {
     return OverBudget(total_cap);
   }
   // Build the executor plan. Task body = shared messages + system handling
@@ -1198,6 +1199,7 @@ HttpResponse HandleOrchestrations(const HttpRequest& request,
   orch_plan.tasks.reserve(raw.size());
   orch_plan.max_concurrency = effective_concurrency;
   orch_plan.max_total_tokens = total_cap;
+  orch_plan.judge = judge;
   orch_plan.deadline = timeout;
   for (std::size_t t = 0; t < raw.size(); ++t) {
     const json::Value& item = raw[t].item;

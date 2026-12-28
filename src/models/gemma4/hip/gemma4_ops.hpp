@@ -5,6 +5,7 @@
 #ifndef SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_OPS_HPP_
 #define SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_OPS_HPP_
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -70,6 +71,16 @@ Gemma4Status Gemma4AttnTailRows(
     float* attn_post_norm_out, float* attn_out, float* m_out,
     float* router_in_out, float* moe_in_out, hipStream_t stream);
 
+/// The attention tail of `rows` rows with half-precision `o`, `m_out` and
+/// `moe_in_out`. Arithmetic matches Gemma4AttnTailRows; `attn_out` and
+/// `router_in_out` stay F32.
+Gemma4Status Gemma4AttnTailRowsHalf(
+    const __half* o, const float* x, const float* w_post_attn,
+    const float* w_ffn_norm, const float* w_router_scale, float router_s,
+    const float* w_pre_ffw2, float eps, std::size_t dim, std::uint32_t rows,
+    float* attn_out, __half* m_out, float* router_in_out, __half* moe_in_out,
+    hipStream_t stream);
+
 /// The feed-forward tail of one decode row in one launch: the norm of `moe`
 /// (weight `w_post_ffw2`) into `ffn_moe_out`, the residual
 /// `combined = m + normed_moe`, the norm of `combined` (weight `w_post_ffw`)
@@ -99,6 +110,20 @@ Gemma4Status Gemma4FfnTailRows(const float* moe, const float* m,
                                float* ffn_moe_out, float* combined_out,
                                float* post_norm_out, float* x_out,
                                hipStream_t stream);
+
+/// The feed-forward tail of `rows` rows. `dense` is half-precision and is
+/// RMS-normed with `w_post_ffw1` before the residual with the expert branch.
+Gemma4Status Gemma4FfnTailRowsHalf(
+    const float* moe, const __half* dense, const float* attn_out,
+    const float* w_post_ffw1, const float* w_post_ffw2, const float* w_post_ffw,
+    const float* layer_scale, float eps, std::size_t dim, std::uint32_t rows,
+    float* x_out, hipStream_t stream);
+
+/// RMS norm of `rows` F32 rows of width `dim`, stored as halves. The
+/// arithmetic is the first norm of the attention tail.
+Gemma4Status Gemma4NormRowsHalf(const float* x, const float* w, float eps,
+                                std::size_t dim, std::uint32_t rows,
+                                __half* out, hipStream_t stream);
 
 /// One matrix of a grouped verify GEMV. `w` is the FP4 weight, `row_bytes`
 /// is the stored stride of one output row, `rows` is the output length and

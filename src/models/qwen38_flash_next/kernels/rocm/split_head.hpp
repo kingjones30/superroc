@@ -31,10 +31,12 @@ using SplitHeadMemory = superroc::hip::split_head::Memory;
 /// `n` = 1..8 Q8 inputs (qfn_mmq_quantize_q8_1): keeps in `top` every token
 /// whose logit is at least the input's floor, with the value the full head
 /// (qfn_mmq_q6_K_dense_vec_preq) computes; `top->token` is not written.
-/// `slack` is one float on the device.
+/// `slack` is one float on the device. `draw_top`, if any, is an int there:
+/// RowsPass::device_top.
 [[nodiscard]] bool SplitHeadLogits(const void* head, const void* copy,
                                    const void* input, int rows, int n, int k,
-                                   const float* slack, void* scratch,
+                                   const float* slack,
+                                   const std::int32_t* draw_top, void* scratch,
                                    SplitHeadTop* top, hipStream_t stream);
 
 /// One input's estimates over the first `rows` rows.

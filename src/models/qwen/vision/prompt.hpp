@@ -62,6 +62,8 @@ struct Prompt {
 };
 
 [[nodiscard]] core::Image ResizeImage(const core::Image& image);
+/// The size of what ResizeImage returns, from the size of the picture alone.
+[[nodiscard]] core::ImageSize ResizedImageSize(core::ImageSize image);
 // Incremental admission counters for the CPU self-check.
 [[nodiscard]] std::uint64_t IncAdmitMismatchCount();
 [[nodiscard]] std::uint64_t IncAdmitHitCount();

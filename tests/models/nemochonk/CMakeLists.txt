@@ -53,6 +53,13 @@ add_test(NAME nemochonk_snapshot_size_test COMMAND nemochonk_snapshot_size_test)
 set_tests_properties(nemochonk_snapshot_size_test PROPERTIES
   LABELS "nemochonk;cpu;cache")
 
+# A build host can compile this test for a separate host with weights.
+add_executable(nemochonk_chat_test chat_test.cpp)
+target_link_libraries(nemochonk_chat_test PRIVATE superroc_nemochonk superroc_core)
+if (NOT EXISTS "${SUPERROC_NEMOCHONK_MODEL}")
+  set_target_properties(nemochonk_chat_test PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+
 # The model-file tests register only where the model file exists.
 if (EXISTS "${SUPERROC_NEMOCHONK_MODEL}")
   add_executable(nemochonk_tokenizer_test tokenizer_test.cpp)
@@ -70,8 +77,6 @@ if (EXISTS "${SUPERROC_NEMOCHONK_MODEL}")
   set_tests_properties(nemochonk_config_weights_test PROPERTIES
     LABELS "cpu" SKIP_RETURN_CODE 77)
 
-  add_executable(nemochonk_chat_test chat_test.cpp)
-  target_link_libraries(nemochonk_chat_test PRIVATE superroc_nemochonk superroc_core)
   add_test(NAME nemochonk_chat_test
     COMMAND nemochonk_chat_test "${SUPERROC_NEMOCHONK_MODEL}"
             "${CMAKE_CURRENT_SOURCE_DIR}/chat_golden.json")

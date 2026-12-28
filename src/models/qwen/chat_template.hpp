@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/maker_profile.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -175,14 +177,6 @@ struct QwenToolCallScan {
 /// argument coercion and OpenAI shaping stay with the API surface.
 [[nodiscard]] QwenToolCallScan ScanQwenToolCall(std::string_view text);
 
-enum class QwenReasoningEffort : std::uint8_t {
-  kDefault,
-  kLow,
-  kMedium,
-  kHigh,
-  kXHigh,
-};
-
 /// What a thought says that the prompt closes for a model that opens one itself
 /// (Flint, the small LFM2.5 models). Such a model decides in its thought
 /// whether to call a tool. Behind an empty one it leaves calls out or thinks in
@@ -193,13 +187,18 @@ inline constexpr std::string_view kClosedThought = "No thinking needed.";
 /// Formatting options for rendering a conversation into a text prompt.
 struct ChatTemplateOptions {
   bool add_generation_prompt{true};
+  /// The last message is an assistant's text that the model goes on with: its
+  /// turn stays open behind the text, and no new one is opened.
+  bool continue_final_message{false};
   bool enable_thinking{true};
   /// FLINT: the prompt opens the thought instead of leaving that to the model.
   bool open_thinking{false};
-  QwenReasoningEffort reasoning_effort{QwenReasoningEffort::kDefault};
-  /// Pinned Glimmer template's `reasoning_strength`. Empty uses the
-  /// effort map (xhigh -> "high", the template's own default).
+  /// The level, as a word of the maker's table (src/core/maker_profile.hpp).
+  /// Empty for the template's own default.
   std::string reasoning_strength;
+  /// False for a file whose own template has no levels: the prompt says
+  /// nothing about one.
+  bool names_level{true};
   /// GLIMMER: pinned template's `current_date`. Empty uses the system date;
   /// tests pin a fixed date for byte-identical renders.
   std::string current_date;
@@ -210,7 +209,14 @@ struct ChatTemplateOptions {
   bool add_vision_id{false};
   bool require_tool_call{false};
   std::size_t max_output_bytes{1024ULL * 1024ULL};  ///< 1 MiB upper bound
+  /// Tokens that the pictures of a prompt may take together. Counted from the
+  /// headers of the files, before the first one is decoded.
+  std::size_t max_image_tokens{std::numeric_limits<std::size_t>::max()};
 };
+
+/// Why a prompt with more picture tokens than its limit is refused.
+inline constexpr std::string_view kTooManyImageTokens =
+    "image tokens exceed model context";
 
 /// A byte span of the rendered prompt that came from a message. Content is
 /// tokenized as text, never as framing: a `<|im_end|>` a client sends is the
@@ -219,6 +225,13 @@ struct ContentSpan {
   std::size_t offset{0};
   std::size_t size{0};
 };
+
+/// Takes the end of the last turn off a rendered chat again
+/// (ChatTemplateOptions::continue_final_message).
+inline void LeaveTurnOpen(std::string* rendered, std::string_view turn_end) {
+  if (rendered->ends_with(turn_end))
+    rendered->resize(rendered->size() - turn_end.size());
+}
 
 /// Longest Qwen3.8 vocabulary entry in bytes (Flash-Next GGUF, 248,320
 /// tokens). A prompt of N tokens cannot render to more than N times this.
@@ -232,10 +245,10 @@ inline constexpr std::size_t kMaxRenderedBytesPerToken = 128;
 /// Suffix opened for a new assistant turn, outside the stable conversation.
 [[nodiscard]] std::string_view GenerationPrompt(bool enable_thinking);
 
-/// Resolve CLI/API controls against the official Qwen3.8 template defaults.
-/// Provider-neutral minimal/high/max map to native low/xhigh/xhigh.
-[[nodiscard]] ChatTemplateOptions ResolveQwenChatOptions(
-    const ReasoningOptions& reasoning, bool add_vision_id = false);
+/// The options for a model: what its maker's table makes of the settings.
+[[nodiscard]] ChatTemplateOptions ResolveChatOptions(
+    const MakerProfile& maker, const ReasoningOptions& reasoning,
+    bool add_vision_id = false);
 
 /// Put each run of tool results in the order of the calls they answer. Most
 /// templates write a result without its id, so the model matches results to
@@ -290,15 +303,8 @@ public:
   /// The formatter for a model file that this class renders.
   [[nodiscard]] static Profile ProfileFor(const core::GgufReader& reader);
 
-  /// The reasoning_effort levels this profile's template tells apart, weakest
-  /// first; the other levels a request may name are mapped onto these. Empty
-  /// for a template without an effort setting.
-  [[nodiscard]] static std::vector<std::string> ReasoningEffortLevels(
-      Profile profile);
-  /// The same for a model file that RenderAndTokenize serves; empty when the
-  /// file's own template has no effort setting.
-  [[nodiscard]] static std::vector<std::string> ReasoningEffortLevels(
-      const core::GgufReader& reader);
+  /// Agent Venus 35B carries the Qwen4 tokenizer and its own template.
+  [[nodiscard]] static bool IsAgentVenusTemplate(std::string_view text);
   [[nodiscard]] std::string_view GetTemplateId() const noexcept;
 
   [[nodiscard]] static constexpr std::string_view
@@ -425,10 +431,11 @@ private:
 [[nodiscard]] std::string_view GenerationPrompt(
     bool enable_thinking, QwenChatTemplate::Profile profile) noexcept;
 
-/// Resolve CLI/API controls for a specific template profile.
+/// The same for Qwen4 (`profile` kQwen4) or Qwen3.8.
 [[nodiscard]] ChatTemplateOptions ResolveQwenChatOptions(
-    const ReasoningOptions& reasoning, bool add_vision_id,
-    QwenChatTemplate::Profile profile);
+    const ReasoningOptions& reasoning, bool add_vision_id = false,
+    QwenChatTemplate::Profile profile =
+        QwenChatTemplate::Profile::kQwen38Reasoning);
 
 }  // namespace superroc::tokenization
 

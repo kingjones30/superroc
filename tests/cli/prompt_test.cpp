@@ -49,7 +49,7 @@ void TestExplicitFlags() {
   const auto zero = superroc::cli::ParsePromptOptions(neutral);
   assert(zero);
   const auto sampling = superroc::sampling::ResolveTextSampling(
-      superroc::sampling::TextModelPreset::kQwen38, false, zero->sampling,
+      superroc::MakerModel::kQwen38, false, zero->sampling,
       zero->sampling_supplied);
   assert(sampling.temperature == 0 && sampling.top_k == 0 &&
          sampling.presence_penalty == 0 && sampling.seed == 0);
@@ -199,7 +199,7 @@ void TestSamplingAndReasoningFlags() {
   assert(opt->sampling.presence_penalty > 0.49F &&
          opt->sampling.presence_penalty < 0.51F);
   const auto resolved = superroc::sampling::ResolveTextSampling(
-      superroc::sampling::TextModelPreset::kQwen38, false, opt->sampling,
+      superroc::MakerModel::kQwen38, false, opt->sampling,
       opt->sampling_supplied);
   assert(resolved.temperature == 0.7F);
   assert(resolved.top_p == opt->sampling.top_p &&
@@ -306,6 +306,31 @@ void TestQwen4FileGetsItsOwnTemplate() {
   assert(!says(render("qwen35", {}), "Reasoning effort is set to high."));
 }
 
+// A command that names no level starts Inkling 2 where the server does.
+void TestStartLevelOfThePromptCommand() {
+  using superroc::ReasoningEffort;
+  const auto file = MetadataGguf({{"general.architecture", "inkling2_loop"}});
+  std::string error;
+  const auto reader =
+      superroc::core::GgufReader::OpenMemory(file.data(), file.size(), &error);
+  assert(reader != nullptr);
+  const auto level = [&](const superroc::ReasoningOptions& reasoning) {
+    std::vector<superroc::tokenization::ContentSpan> spans;
+    const auto prompt = superroc::cli::RenderChatForModel(
+        *reader, nullptr,
+        {{superroc::tokenization::ChatRole::kUser, "Hi", "", ""}}, reasoning,
+        false, &spans);
+    assert(prompt.has_value());
+    const std::string_view before = "Thinking effort level: ";
+    const auto at = prompt->find(before);
+    assert(at != std::string::npos);
+    return prompt->substr(at + before.size(), 3);
+  };
+  assert(level({}) == "0.2");
+  assert(level({.enabled = false}) == "0.2");
+  assert(level({.effort = ReasoningEffort::kHigh}) == "0.9");
+}
+
 int main() {
   TestDefaultOptions();
   TestExplicitFlags();
@@ -316,6 +341,7 @@ int main() {
   TestImagesOff();
   TestChatTemplateFamily();
   TestQwen4FileGetsItsOwnTemplate();
+  TestStartLevelOfThePromptCommand();
   std::cout << "All prompt CLI tests passed.\n";
   return 0;
 }

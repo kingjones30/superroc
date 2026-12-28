@@ -458,9 +458,31 @@ int main(int argc, char** argv) {
       large.act_max < kF16Max * 256 / 4 && large.down_max < kF16Max * 256 / 4,
       "large case fits at shift 8");
 
+  // What a load takes is all that the passes need: with it no request has to ask
+  // for memory. A size that cannot fit is refused in words of its own.
+  Expect(!ReserveQwenMoeRoutedF16Scratch(1 << 20, kUsed, kExperts, 1 << 20,
+                                         kFf),
+         "more than the machine has is refused");
+  Expect(ReserveQwenMoeRoutedF16Scratch(kTokens, kUsed, kExperts, kHidden, kFf),
+         "the scratch of the route is taken before the first pass");
+  const std::size_t reserved = QwenMoeRoutedF16ScratchHeldBytes();
+  Expect(ReserveKatMoeGroupedScratch(4096, 1, 1, 2048, 512),
+         "and that of the shared expert beside it");
+  Expect(KatMoeGroupedScratchHeldBytes() ==
+             KatMoeGroupedScratchBytes(4096, 1, 1, 2048, 512, 512),
+         "the shared expert's part is the one a session is planned with");
+  Expect(std::string(QwenMoePassError("x failed", SUPERROC_FP4_ERR_MEMORY)
+                         .what()) == "x failed: out of memory",
+         "an error names missing memory");
+  Expect(std::string(QwenMoePassError("x failed", SUPERROC_FP4_ERR_HIP)
+                         .what()) == "x failed",
+         "and only that");
+
   int rc = -1;
   const std::vector<float> ys = RunRoute(small, &rc);
   Expect(rc == SUPERROC_FP4_OK, "small case taken");
+  Expect(QwenMoeRoutedF16ScratchHeldBytes() == reserved,
+         "a pass after that asks for nothing more");
   Expect(
       QwenMoeRoutedF16ScratchHeldBytes() ==
           QwenMoeRoutedF16ScratchBytes(kTokens, kUsed, kExperts, kHidden, kFf),

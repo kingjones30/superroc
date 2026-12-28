@@ -535,6 +535,8 @@ static void EncodeRow(Type t, const float* x, std::uint8_t* out, std::int64_t k,
     case (Type)131: gqt::QuantizeRowSteps2(x, out, k, qw, /*two_scales=*/false); break;
     case (Type)132: gqt::QuantizeRowSteps2(x, out, k, qw, /*two_scales=*/true, /*set=*/3); break;
     case (Type)133: gqt::QuantizeRowSteps2(x, out, k, qw, /*two_scales=*/false, /*set=*/3); break;
+    case (Type)134: gqt::QuantizeRowSteps2(x, out, k, qw, /*two_scales=*/true, /*set=*/4); break;
+    case (Type)135: gqt::QuantizeRowSteps2(x, out, k, qw, /*two_scales=*/false, /*set=*/4); break;
     case (Type)120: gqt::EncodeRowG4Dual(x, out, k); break;
     case (Type)121: gqt::EncodeRowG4Fast(x, out, k); break;
     case (Type)2: ::quantize_row_q4_0_ref(x, (::block_q4_0*)out, k); break;
@@ -1942,7 +1944,8 @@ int main(int argc, char** argv) {
   // (7.71 -> 8.60), while the imatrix weighting alone beats the fork. The flag
   // remains for the user who wants the weighted-MSE-optimal variant.
   bool post_pass = false;
-  // FP4 step set: 1 (types 100/101), 2 (130/131) or 3 (132/133). Default 1.
+  // FP4 step set: 1 (types 100/101), 2 (130/131), 3 (132/133) or 4 (134/135).
+  // Default 1.
   int steps = 1;
   bool steps_given = false;
   int nthread = 1;
@@ -2038,7 +2041,8 @@ int main(int argc, char** argv) {
       if (args[i] == "1") { steps = 1; steps_given = true; }
       else if (args[i] == "2") { steps = 2; steps_given = true; }
       else if (args[i] == "3") { steps = 3; steps_given = true; }
-      else { std::cerr << "bad --steps value: " << args[i] << " (want 1, 2 or 3)\n"; return 2; }
+      else if (args[i] == "4") { steps = 4; steps_given = true; }
+      else { std::cerr << "bad --steps value: " << args[i] << " (want 1, 2, 3 or 4)\n"; return 2; }
     }
     else if (a == "--input-sha256") {
       if (++i >= args.size()) { std::cerr << "missing --input-sha256 value\n"; return 2; }
@@ -2220,16 +2224,16 @@ int main(int argc, char** argv) {
     assign(gqt::Cat::kFfnUp, "ffn_up");
     assign(gqt::Cat::kFfnGate, "ffn_gate");
     assign(gqt::Cat::kOther, "other");
-    // Step set from the recipe file (top-level `steps = 1`, 2 or 3);
+    // Step set from the recipe file (top-level `steps = 1`, 2, 3 or 4);
     // an explicit --steps on the command line wins over the file.
     if (!steps_given) {
       auto sit = tbl.find("steps");
       if (sit != tbl.end()) {
         std::int64_t sv = -1;
         try { sv = std::stoll(sit->second); } catch (...) { sv = -1; }
-        if (sv < 1 || sv > 3) {
+        if (sv < 1 || sv > 4) {
           std::cerr << "recipe-file has a bad steps value: " << sit->second
-                    << " (want 1, 2 or 3)\n";
+                    << " (want 1, 2, 3 or 4)\n";
           return 2;
         }
         steps = (int)sv;
@@ -2265,11 +2269,14 @@ int main(int argc, char** argv) {
     std::cerr << "recipe-file OK: " << recipe_file << " matches built-in table\n";
   }
 
-  // The post-pass does not know the types of step sets 2 and 3: for them it
-  // is skipped, and an explicit --post-pass with --steps 2 or 3 says so here.
+  // The post-pass does not know the types of step sets 2, 3 and 4: for them
+  // it is skipped, and an explicit --post-pass with --steps 2, 3 or 4 says so
+  // here.
   if (steps != 1 && post_pass)
     std::cerr << "post-pass: skipped for steps-" << steps << " types ("
-              << (steps == 2 ? "130/131" : "132/133") << ")\n";
+              << (steps == 2 ? "130/131"
+                             : steps == 3 ? "132/133" : "134/135")
+              << ")\n";
 
   // v0.8 (F1): every failure below -- input errors, plan errors, pipeline
   // errors -- ends in `return 2` with one stderr line. No escaping exception
@@ -2687,8 +2694,9 @@ int main(int argc, char** argv) {
     out_sizes[i] = plans[i].out_size;
     total += out_sizes[i];
   }
-  // Step set 2 or 3, one pass over the final type list: every encoded tensor
-  // at 100 or 101 is written as 130 or 131 (set 3: 132 or 133). Kept payloads
+  // Step set 2, 3 or 4, one pass over the final type list: every encoded
+  // tensor at 100 or 101 is written as 130 or 131 (set 3: 132 or 133, set 4:
+  // 134 or 135). Kept payloads
   // (copied or reused bytes) stay as they are. A file holds one set only:
   // refuse when two sets would meet in one file.
   if (steps != 1) {
@@ -2699,25 +2707,28 @@ int main(int argc, char** argv) {
     }
   }
   {
-    bool has[3] = {false, false, false};
+    bool has[4] = {false, false, false, false};
     for (size_t i = 0; i < f.tensors.size(); ++i) {
       Type disk = plans[i].encode ? dst_types[i] : f.tensors[i].type;
       if (disk == (Type)100 || disk == (Type)101) has[0] = true;
       if (disk == (Type)130 || disk == (Type)131) has[1] = true;
       if (disk == (Type)132 || disk == (Type)133) has[2] = true;
+      if (disk == (Type)134 || disk == (Type)135) has[3] = true;
     }
-    if (has[0] + has[1] + has[2] > 1) {
+    if (has[0] + has[1] + has[2] + has[3] > 1) {
       std::cerr << "error: model mixes fp4 step sets"
                 << (has[0] ? " 1 (types 100/101)" : "")
                 << (has[1] ? " 2 (types 130/131)" : "")
                 << (has[2] ? " 3 (types 132/133)" : "")
+                << (has[3] ? " 4 (types 134/135)" : "")
                 << "; a file holds one set only\n";
       return 2;
     }
-    // Types taken from a reference file or a rule may name set 2 or 3
+    // Types taken from a reference file or a rule may name set 2, 3 or 4
     // directly: the file's own record says so too.
     if (has[1]) steps = 2;
     if (has[2]) steps = 3;
+    if (has[3]) steps = 4;
   }
   if (!unreadable.empty()) throw std::runtime_error(unreadable);
   const auto t_load_end = Clock::now();

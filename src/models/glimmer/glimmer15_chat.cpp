@@ -388,35 +388,6 @@ void AppendValidRecipients(std::string& out, std::span<const ChatTool> tools) {
   out.push_back('.');
 }
 
-// The reasoning_effort map: low 8, medium 32, high 256, xhigh 512 (the
-// template's default). An explicit reasoning_strength naming one of the four
-// keys wins, as glimmer_chat.cpp's strength override does.
-int ReasoningStrength(const ChatTemplateOptions& options) noexcept {
-  constexpr std::array<std::pair<std::string_view, int>, 4> kKeys{{
-      {"low", 8},
-      {"medium", 32},
-      {"high", 256},
-      {"xhigh", 512},
-  }};
-  for (const auto& [key, strength] : kKeys) {
-    if (options.reasoning_strength == key) {
-      return strength;
-    }
-  }
-  switch (options.reasoning_effort) {
-    case QwenReasoningEffort::kLow:
-      return 8;
-    case QwenReasoningEffort::kMedium:
-      return 32;
-    case QwenReasoningEffort::kHigh:
-      return 256;
-    case QwenReasoningEffort::kDefault:
-    case QwenReasoningEffort::kXHigh:
-      break;
-  }
-  return 512;
-}
-
 // The template's current_date: an option pins it (tests), otherwise today's
 // UTC date. Empty (clock failure) drops the line, as the template's falsy
 // current_date does.
@@ -494,10 +465,6 @@ bool HasGlimmer15Template(const core::GgufReader& reader) {
       reinterpret_cast<const std::uint8_t*>(template_str->data());
   return crypto::Sha256Hex({begin, template_str->size()}) ==
          kGlimmer15ChatTemplateSha256;
-}
-
-std::vector<std::string> GlimmerReasoningEffortLevels(bool template_15) {
-  return {"low", "medium", template_15 ? "xhigh" : "high"};
 }
 
 std::optional<std::string> Glimmer15Render(
@@ -592,22 +559,24 @@ std::optional<std::string> Glimmer15Render(
         "adhere to the following json schema: " +
         Esc(options.json_schema_json));
   }
-  // Thinking off is the generation prompt's business. The line is the
-  // template's own then, whatever level the request or the server names: at the
-  // low level the model calls tools for questions that need none, and its plain
-  // answers are longer, not better.
-  const int strength = ReasoningStrength(
-      options.enable_thinking ? options : ChatTemplateOptions{});
   if (!ContainsReasoningStrength(instructions)) {
-    append_part("Reasoning strength: " + std::to_string(strength) + ".");
+    // Forced off closes the thought behind this; the line is the default then.
+    const std::string_view strength =
+        MakerProfileOf(MakerModel::kGlimmer15)
+            .Written(options.enable_thinking ? options.reasoning_strength
+                                             : std::string_view());
+    append_part("Reasoning strength: " + std::string(strength) + ".");
   }
   std::string recipients;
   AppendValidRecipients(recipients, tools);
   append_part(recipients);
   out.append("<|eot|>");
 
+  // From the first picture on: the turns before it keep the text they had.
+  bool has_images = false;
   for (std::size_t i = rest_start; i < messages.size(); ++i) {
     const ChatMessage& message = messages[i];
+    has_images = has_images || !message.images.empty();
     if (out.size() > options.max_output_bytes) {
       if (error_msg != nullptr) {
         *error_msg = "Prompt exceeded max output bytes during rendering";
@@ -648,8 +617,8 @@ std::optional<std::string> Glimmer15Render(
     }
     // Assistant. Reasoning renders with esc (not render_content); the body
     // is built first because the empty-body decision gates the turn shape.
-    if (!tools.empty() && message.thought.empty() && !options.enable_thinking &&
-        superroc::models::KeepsClosedThought()) {
+    if ((!tools.empty() || has_images) && message.thought.empty() &&
+        !options.enable_thinking && superroc::models::KeepsClosedThought()) {
       out.append(kGlimmerClosedThought);
     }
     if (!message.thought.empty()) {
@@ -701,8 +670,8 @@ std::optional<std::string> Glimmer15Render(
     }
   }
   if (options.add_generation_prompt) {
-    out.append(
-        GlimmerGenerationPrompt(options.enable_thinking, !tools.empty()));
+    out.append(GlimmerGenerationPrompt(options.enable_thinking, !tools.empty(),
+                                       has_images));
   }
   return out;
 }

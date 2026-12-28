@@ -1,6 +1,6 @@
 // The prompt router on the matrix unit against sums in doubles of the same
 // rounded factors, for every shape and for rows that end inside a tile.
-//   prompt_router_test [--bench ROWS,ROWS,...]
+//   prompt_router_test [--bench ROWS,ROWS,... [PLACE OF THE FIRST ROW]]
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -57,14 +58,15 @@ std::vector<float> Values(std::size_t n, float width, unsigned seed) {
   return v;
 }
 
-bool Check(int experts, int columns, int rows, float width) {
+bool Check(int experts, int columns, int rows, float width,
+           long long position) {
   const auto x = Values(std::size_t(rows) * columns, width, 1);
   const auto gate = Values(std::size_t(experts) * columns, 0.03F, 2);
   constexpr float kGuard = -7.5F;
   std::vector<float> guarded(std::size_t(rows + 1) * experts, kGuard);
   const Buffer d_x(x), d_gate(gate), out(guarded);
   if (!superroc::hip::TryLaunchPromptRouter(d_x.p, d_gate.p, columns, experts,
-                                            rows, out.p, nullptr)) {
+                                            rows, out.p, nullptr, position)) {
     std::printf("FAIL: %d experts, %d columns, %d rows: not launched\n",
                 experts, columns, rows);
     return false;
@@ -97,11 +99,40 @@ bool Check(int experts, int columns, int rows, float width) {
                                 [&](float v) { return v == kGuard; });
   const bool good = worst < 2e-6 && kept;
   std::printf(
-      "%s: %d experts, %d columns, %d rows: error %.1e of the terms%s\n",
-      good ? "ok" : "FAIL", experts, columns, rows, worst,
+      "%s: %d experts, %d columns, %d rows at %lld: error %.1e of the terms%s\n",
+      good ? "ok" : "FAIL", experts, columns, rows, position, worst,
       kept ? "" : ", wrote past the last row");
   return good;
 }
+
+// The logits of a row are the same bits wherever the pass starts that reads it:
+// a prompt read on from a kept state must give what a whole one gives.
+// The first pass itself starts `kAt` rows into its text.
+bool CheckStart(int experts, int columns, int rows, int cut) {
+  constexpr int kAt = 777;
+  const Buffer x(Values(std::size_t(rows) * columns, 1.F, 3)),
+      gate(Values(std::size_t(experts) * columns, 0.03F, 4)),
+      whole(std::size_t(rows) * experts), rest(std::size_t(rows) * experts);
+  if (superroc_fp4_route_logits_gemm_launch(x.p, gate.p, columns, experts, rows,
+                                            whole.p, nullptr, kAt) != 0 ||
+      superroc_fp4_route_logits_gemm_launch(
+          x.p + std::size_t(cut) * columns, gate.p, columns, experts,
+          rows - cut, rest.p, nullptr, kAt + cut) != 0)
+    return false;
+  const std::vector<float> a = whole.Get(), b = rest.Get();
+  const std::size_t values = std::size_t(rows - cut) * experts;
+  std::size_t other = 0;
+  for (std::size_t i = 0; i < values; ++i)
+    other += std::memcmp(&a[std::size_t(cut) * experts + i], &b[i],
+                         sizeof(float)) != 0;
+  std::printf(
+      "%s: %d experts, %d columns, %d rows read from row %d: %zu of %zu values "
+      "are other bits\n",
+      other == 0 ? "ok" : "FAIL", experts, columns, rows, cut, other, values);
+  return other == 0;
+}
+
+long long bench_at = -1;  // the place of the first row, --bench ROWS PLACE
 
 void Bench(const std::string& list) {
   for (std::size_t at = 0; at < list.size();) {
@@ -109,7 +140,8 @@ void Bench(const std::string& list) {
     at = list.find(',', at);
     at = at == std::string::npos ? list.size() : at + 1;
     for (const auto [experts, columns] :
-         {std::pair{256, 2048}, std::pair{128, 2816}, std::pair{64, 2048}}) {
+         {std::pair{512, 2048}, std::pair{256, 2048}, std::pair{128, 2816},
+          std::pair{64, 2048}}) {
       const Buffer x(Values(std::size_t(rows) * columns, 1.F, 1)),
           gate(Values(std::size_t(experts) * columns, 0.03F, 2)),
           out(std::size_t(rows) * experts);
@@ -118,7 +150,8 @@ void Bench(const std::string& list) {
         const auto start = std::chrono::steady_clock::now();
         for (int k = 0; k < launches; ++k) {
           if (superroc_fp4_route_logits_gemm_launch(
-                  x.p, gate.p, columns, experts, rows, out.p, nullptr) != 0)
+                  x.p, gate.p, columns, experts, rows, out.p, nullptr,
+                  bench_at) != 0)
             std::exit(1);
         }
         CHECK_HIP(hipDeviceSynchronize());
@@ -197,6 +230,8 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc > 2 && std::string(argv[1]) == "--bench") {
+    if (argc > 3)
+      bench_at = std::atoll(argv[3]);
     Bench(argv[2]);
     return 0;
   }
@@ -204,13 +239,21 @@ int main(int argc, char** argv) {
   for (const auto [experts, columns] :
        {std::pair{256, 2048}, std::pair{512, 2560}, std::pair{128, 2816},
         std::pair{64, 2048}, std::pair{256, 128}}) {
-    for (const int rows : {32, 63, 257, 384, 700, 1025}) {
-      if (rows >= 384 || experts < 256)
-        good &= Check(experts, columns, rows, 1.F);
+    for (const int rows : {1, 32, 63, 257, 384, 700, 1025}) {
+      if (rows >= 384 || experts < 256) {
+        for (const long long position : {-1, 0, 200, 5000})
+          good &= Check(experts, columns, rows, 1.F, position);
+      }
     }
   }
+  for (const auto [experts, columns] :
+       {std::pair{512, 2560}, std::pair{256, 2048}, std::pair{128, 2816},
+        std::pair{64, 2048}}) {
+    for (const int cut : {1, 100, 256, 300, 600, experts < 256 ? 1095 : 700})
+      good &= CheckStart(experts, columns, 1100, cut);
+  }
   // Values past the range of a half stay finite.
-  good &= Check(256, 2048, 400, 60000.F);
+  good &= Check(256, 2048, 400, 60000.F, 300);
   std::printf("prompt router: %s\n", good ? "PASS" : "FAIL");
   return good ? 0 : 1;
 }

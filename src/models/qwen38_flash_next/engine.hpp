@@ -131,6 +131,9 @@ public:
   /// executor taps. Speculative sessions then require a bridge (CreateSession
   /// fails without one); unset keeps ordinary MTP-only runs unchanged.
   [[nodiscard]] bool HasDFlash() const noexcept;
+  /// Tokens that a loaded drafter may propose in one round at most. Copies
+  /// from the prompt can be longer.
+  [[nodiscard]] std::uint32_t LongestDraft() const noexcept;
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
   }
@@ -141,6 +144,9 @@ public:
   [[nodiscard]] const Config& config() const noexcept;
   [[nodiscard]] const tokenization::QwenTokenizer& tokenizer() const noexcept {
     return *tokenizer_;
+  }
+  [[nodiscard]] const core::GgufReader& reader() const noexcept {
+    return *reader_;
   }
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
   /// Worst-case private device state, including the configured rollback cap.
@@ -524,9 +530,8 @@ private:
   /// Ends the chain with the text the request's schema or tool grammar fixes
   /// after the drafts, up to `cap` rows. A greedy draft the grammar refuses is
   /// cut first; a sampled one stays, since its rejection shapes the next draw.
-  static void AppendGrammar(PendingDecode& pending,
-                            const sampling::SamplerState& sampler,
-                            std::size_t cap);
+  void AppendGrammar(PendingDecode& pending,
+                     const sampling::SamplerState& sampler, std::size_t cap);
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
   /// Starts a request's copy policy over: flushes a previous request's trace,

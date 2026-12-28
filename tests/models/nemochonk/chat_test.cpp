@@ -1,5 +1,5 @@
 // The native NemoChonk renderer against jinja2 goldens: byte-identical text
-// and identical token ids for eleven fixtures, plus the output parser.
+// and identical token ids for twelve fixtures, plus the output parser.
 // Reads the model file and the golden JSON named on the command line; skips
 // (77) without them.
 #include "src/models/nemochonk/chat.hpp"
@@ -21,7 +21,6 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
 #include "src/models/qwen/tokenizer.hpp"
-#include "tests/models/effort_levels_check.hpp"
 
 namespace {
 
@@ -36,12 +35,9 @@ using superroc::tokenization::NemoChonkControlTokenId;
 using superroc::tokenization::NemoChonkEmptyThinkPrefill;
 using superroc::tokenization::NemoChonkImageMarker;
 using superroc::tokenization::NemoChonkOutput;
-using superroc::tokenization::NemoChonkReasoningEffort;
 using superroc::tokenization::NemoChonkRender;
 using superroc::tokenization::NemoChonkRenderAndTokenize;
-using superroc::tokenization::NemoChonkThinkingDisabled;
 using superroc::tokenization::ParseNemoChonkOutput;
-using superroc::tokenization::QwenReasoningEffort;
 using superroc::tokenization::QwenTokenizer;
 using superroc::tokenization::ResolveNemoChonkChatOptions;
 using superroc::tokenization::TokenId;
@@ -284,8 +280,8 @@ int main(int argc, char** argv) {
         "golden names the pinned template");
 
   const Value* cases = golden.find("cases");
-  Check(cases != nullptr && cases->is_array() && cases->size() == 11,
-        "golden holds the eleven fixtures");
+  Check(cases != nullptr && cases->is_array() && cases->size() == 12,
+        "golden holds the twelve fixtures");
   if (cases == nullptr || !cases->is_array()) {
     return EXIT_FAILURE;
   }
@@ -320,11 +316,11 @@ int main(int argc, char** argv) {
     NemoChonkChatOptions options;
     const std::string effort = test_case.member_str("reasoning_effort", "high");
     if (effort == "low") {
-      options.chat.reasoning_effort = QwenReasoningEffort::kLow;
+      options.chat.reasoning_strength = "low";
     } else if (effort == "max") {
-      options.chat.reasoning_effort = QwenReasoningEffort::kXHigh;
+      options.chat.reasoning_strength = "max";
     } else {
-      options.chat.reasoning_effort = QwenReasoningEffort::kHigh;
+      options.chat.reasoning_strength = "high";
     }
     const Value* schema = test_case.find("json_schema");
     if (schema != nullptr && !schema->is_null()) {
@@ -393,67 +389,10 @@ int main(int argc, char** argv) {
   }
   Check(!NemoChonkControlTokenId("[NOPE]").has_value(),
         "unknown control string has no id");
+  // Which level a request gets is tests/models/maker_thinking_test.cpp. The
+  // controls of the thought have to be single vocabulary ids, which is what
+  // lets the serve path write and count them.
   {
-    superroc::ReasoningOptions off;
-    off.enabled = false;
-    Check(NemoChonkReasoningEffort(
-              ResolveNemoChonkChatOptions(off).chat.reasoning_effort) == "low",
-          "engine thinking disabled maps to low");
-    superroc::ReasoningOptions plain;
-    Check(
-        NemoChonkReasoningEffort(
-            ResolveNemoChonkChatOptions(plain).chat.reasoning_effort) == "high",
-        "engine default maps to high");
-    superroc::ReasoningOptions minimal;
-    minimal.effort = superroc::ReasoningEffort::kMinimal;
-    Check(NemoChonkReasoningEffort(
-              ResolveNemoChonkChatOptions(minimal).chat.reasoning_effort) ==
-              "low",
-          "engine minimal maps to low");
-    superroc::ReasoningOptions medium;
-    medium.effort = superroc::ReasoningEffort::kMedium;
-    Check(NemoChonkReasoningEffort(
-              ResolveNemoChonkChatOptions(medium).chat.reasoning_effort) ==
-              "high",
-          "engine medium maps to high");
-    superroc::ReasoningOptions max;
-    max.effort = superroc::ReasoningEffort::kMax;
-    Check(NemoChonkReasoningEffort(
-              ResolveNemoChonkChatOptions(max).chat.reasoning_effort) == "max",
-          "engine max maps to max");
-  }
-  Check(NemoChonkReasoningEffort(QwenReasoningEffort::kDefault) == "high" &&
-            NemoChonkReasoningEffort(QwenReasoningEffort::kMedium) == "high" &&
-            NemoChonkReasoningEffort(QwenReasoningEffort::kHigh) == "high" &&
-            NemoChonkReasoningEffort(QwenReasoningEffort::kLow) == "low" &&
-            NemoChonkReasoningEffort(QwenReasoningEffort::kXHigh) == "max",
-        "engine effort maps to low/high/max");
-  const std::string wrong_level = superroc::testing::CheckEffortLevels(
-      superroc::tokenization::NemoChonkReasoningEffortLevels(),
-      [](superroc::ReasoningEffort effort) {
-        return NemoChonkRender(
-            std::vector<ChatMessage>{{ChatRole::kUser, "Hello"}}, {},
-            ResolveNemoChonkChatOptions({.effort = effort}));
-      });
-  Check(wrong_level.empty(), "listed effort levels: " + wrong_level);
-
-  // Thinking off (step 22): the engine's disabled state renders the smallest
-  // effort and pre-fills the empty thought block as the first assistant
-  // tokens. The budget tags (step 23) have to be single vocabulary ids, which
-  // is what lets the serve path arm a token budget for this family.
-  {
-    superroc::ReasoningOptions off;
-    off.enabled = false;
-    superroc::ReasoningOptions on;
-    on.enabled = true;
-    superroc::ReasoningOptions plain;
-    Check(NemoChonkThinkingDisabled(off), "thinking disabled is recognised");
-    Check(!NemoChonkThinkingDisabled(on), "thinking enabled is not disabled");
-    Check(!NemoChonkThinkingDisabled(plain),
-          "an unset switch keeps the template default");
-    const auto options = ResolveNemoChonkChatOptions(off);
-    Check(options.chat.reasoning_effort == QwenReasoningEffort::kLow,
-          "thinking off renders the smallest effort");
     const auto prefill = NemoChonkEmptyThinkPrefill();
     Check(prefill.size() == 2 && prefill[0] == kNemoChonkThinkOpenId &&
               prefill[1] == kNemoChonkThinkCloseId,
@@ -462,13 +401,37 @@ int main(int argc, char** argv) {
           "the thought controls are ids 34 and 35");
   }
   {
+    // Both an inserted system message and a pre-existing one must receive
+    // exactly the same instruction bytes as explicitly supplied text.
+    for (const auto role : {ChatRole::kSystem, ChatRole::kDeveloper}) {
+      for (const std::string prefix : {"", "Keep it short."}) {
+        std::vector<ChatMessage> framed{{role, prefix},
+                                        {ChatRole::kUser, "Hi"}};
+        framed.front().framing_suffix =
+            (prefix.empty() ? "" : "\n\n") + std::string("Return JSON.");
+        auto plain = framed;
+        plain.front().content += plain.front().framing_suffix;
+        plain.front().framing_suffix.clear();
+        NemoChonkChatOptions options;
+        options.chat.reasoning_strength = "low";
+        std::string render_error;
+        const auto a = NemoChonkRenderAndTokenize(*tokenizer, framed, {},
+                                                  options, &render_error);
+        const auto b = NemoChonkRenderAndTokenize(*tokenizer, plain, {},
+                                                  options, &render_error);
+        Check(a && b && *a == *b,
+              "JSON instruction appears once inside system controls");
+      }
+    }
+  }
+  {
     // The template writes the thought block only when reasoning is present;
     // the scoring variant writes the empty block before the answer.
     std::vector<ChatMessage> messages;
     messages.emplace_back(ChatRole::kUser, "Hi");
     messages.emplace_back(ChatRole::kAssistant, "Hello.");
     NemoChonkChatOptions options;
-    options.chat.reasoning_effort = QwenReasoningEffort::kLow;
+    options.chat.reasoning_strength = "low";
     std::string render_error;
     const auto native = NemoChonkRender(messages, {}, options, &render_error);
     Check(native.has_value(), "native render succeeded (" + render_error + ")");

@@ -23,6 +23,7 @@
 #include "src/cli/serve/continuation_cache.hpp"
 #include "src/cli/serve/reply_spans.hpp"
 #include "src/cli/serve/snapshot_budget.hpp"
+#include "src/cli/serve/text_call_watch.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_publication_wait.hpp"
 #include "src/core/host_memory.hpp"
@@ -338,10 +339,13 @@ struct TextRunnerMeasuredResources {
 /// step's budget and the widest pass. A prompt a little longer than the widest
 /// pass must not end in a pass of fewer than `min_rows` rows (see
 /// prompt_min_pass_rows) that the same prompt does not have when it is read in
-/// smaller steps, so the wide pass then ends that much earlier.
+/// smaller steps, so the wide pass then ends that much earlier. `longest`, when
+/// larger than `widest`, is what a pass may take that ends the prompt.
 [[nodiscard]] constexpr std::size_t PromptPassRows(
     std::size_t remaining, std::size_t budget, std::size_t widest,
-    std::size_t min_rows) noexcept {
+    std::size_t min_rows, std::size_t longest = 0) noexcept {
+  if (remaining <= longest && remaining <= budget)
+    return remaining;
   const std::size_t rows = std::min({remaining, budget, widest});
   if (rows == widest && rows < remaining && remaining - rows < min_rows &&
       widest >= 2 * min_rows)
@@ -623,14 +627,31 @@ public:
                        std::span<const TextRunnerToken> prompt) const {
     return BuildReasoningBudget(tokens, prompt, ReasoningClose{});
   }
-  /// Whether the family's template thinks when nobody says a word about it.
-  [[nodiscard]] virtual bool ThinksByDefault() const { return true; }
-  /// The request turns thinking off, by itself or by the family's default. A
-  /// family with more ways to say so than the switch overrides this.
-  [[nodiscard]] virtual bool ThinkingTurnedOff(
-      const ChatRequest& request) const {
-    return !request.reasoning.enabled.value_or(ThinksByDefault());
+  /// The row of the makers' table (src/core/maker_profile.hpp) that says how
+  /// the model thinks.
+  [[nodiscard]] virtual MakerModel Maker() const {
+    return MakerModel::kUnspecified;
   }
+  /// What the thinking settings of a request come to for this model.
+  [[nodiscard]] AppliedThinking Thinking(const ChatRequest& request) const {
+    return ApplyThinking(MakerProfileOf(Maker()), request.reasoning);
+  }
+  /// The prompt says that the model does not think: the maker has a way to say
+  /// so, or SUPERROC_FORCE_THINK_OFF=1 closes the thought.
+  [[nodiscard]] bool ThinkingTurnedOff(const ChatRequest& request) const {
+    return Thinking(request).off;
+  }
+  /// Whether the grammar of a required format has a place for a thought in
+  /// front of it.
+  [[nodiscard]] virtual bool FormatHoldsThought() const { return true; }
+  /// A model that always thinks does so before a required format too.
+  [[nodiscard]] bool ThinksBeforeFormat() const {
+    return FormatHoldsThought() && !CanTurnOff(MakerProfileOf(Maker()));
+  }
+  /// A required format begins the reply, so it has no thought: for a model that
+  /// opens its thought itself and has an off, where nobody asked it to think.
+  /// With tools beside the format a model may think about the choice.
+  [[nodiscard]] bool FormatStartsReply(const ChatRequest& request) const;
   /// One rule for every family whose model opens its thought itself: the
   /// prompt can only ask it not to, so thinking off is a budget of nothing as
   /// well. The model may still write the opener, the thought is closed there,
@@ -669,6 +690,12 @@ public:
   [[nodiscard]] virtual std::string SettledOpening(
       const ChatRequest& /*request*/) const {
     return {};
+  }
+  /// The models whose prompt cannot end inside an assistant's text
+  /// (ChatRequest::continue_final_message), named for the refusal. Empty where
+  /// it can.
+  [[nodiscard]] virtual std::string_view ContinueRefusedOn() const {
+    return "models of this family";
   }
   /// A word ban for a request that may think, armed from
   /// `SUPERROC_REASONING_BAN`, or null when the variable is unset/empty, when
@@ -711,6 +738,23 @@ public:
   }
   [[nodiscard]] virtual std::optional<std::vector<TextRunnerToken>>
   RenderAndTokenize(const ChatRequest& request) const = 0;
+  /// The text that opens a call of the declared tool `name` in the model's own
+  /// form, up to its first argument. Empty for a family whose replies are not
+  /// steered into a call (see TextCallWatch).
+  [[nodiscard]] virtual std::string CallOpening(std::string_view name) const {
+    (void)name;
+    return {};
+  }
+  /// Takes the last `tokens` tokens of the reply back out of `state`, which
+  /// holds exactly the published ones. False when the family cannot, or not so
+  /// many: the state is then unchanged. A decode step may follow only after an
+  /// Advance, which writes the state's next logits.
+  [[nodiscard]] virtual bool TakeBack(TextRunnerState& state,
+                                      std::size_t tokens) const {
+    (void)state;
+    (void)tokens;
+    return false;
+  }
   [[nodiscard]] virtual std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const {
     for (const auto& message : request.messages) {
@@ -751,15 +795,6 @@ public:
   InitialOutputState(const ChatRequest&) const {
     return TextGenerationBackend::InitialOutputState::kAuto;
   }
-  /// The reasoning_effort levels the model's own template tells apart, weakest
-  /// first. Empty for a model that only switches thinking on and off.
-  [[nodiscard]] virtual std::vector<std::string> ReasoningEffortLevels() const {
-    return {};
-  }
-  /// Whether a request can turn the model's thinking on and off: the prompt
-  /// says something else for the two, or the engine keeps a thought from
-  /// opening.
-  [[nodiscard]] bool HasThinkingSwitch() const;
   /// Muse Glimmer channel parse (to=self / to=user / tool), not <think>.
   [[nodiscard]] virtual bool MuseChannelParse() const { return false; }
   /// Whether such a model also writes to `commentary`: words for the user in
@@ -1042,6 +1077,21 @@ public:
   virtual void StreamPersistentSnapshot(const TextRunnerSnapshot& snapshot,
                                         const SnapshotSink& sink) const;
 
+  /// Bytes of the persistent payload that stay as they are when the
+  /// conversation grows and only get longer at their end, like one layer's
+  /// rows in the order of their positions. The disk store writes such rows
+  /// once for all copies that hold them. It compares the bytes, so a range
+  /// that does change costs disk space and nothing else. In ascending order,
+  /// without overlap; none by default.
+  struct SnapshotRows {
+    std::size_t offset{0};
+    std::size_t bytes{0};
+  };
+  [[nodiscard]] virtual std::vector<SnapshotRows> PersistentSnapshotRows(
+      const TextRunnerSnapshot&) const {
+    return {};
+  }
+
   /// Restores a version-compatible serialized payload into an existing state.
   virtual void RestorePersistentSnapshot(
       TextRunnerState& state, std::span<const std::uint8_t> payload) const;
@@ -1117,6 +1167,15 @@ void ArmReasoningControls(const TextModelRunner& runner,
                           std::span<const TextRunnerToken> prompt,
                           sampling::SamplingConfig* sampling);
 
+/// Watches the reply to `request` for a tool call written as text, for a family
+/// that can open a real one instead. Empty when the request declares no tools,
+/// forbids or requires a call, or has a grammar, and unless SUPERROC_TEXT_CALLS
+/// is 1.
+[[nodiscard]] std::optional<TextCallWatch> WatchForTextCalls(
+    const TextModelRunner& runner, const ChatRequest& request,
+    const sampling::SamplingConfig& sampling,
+    TextGenerationBackend::InitialOutputState initial);
+
 /// Puts the operator's opening words (`--reasoning-open-message`) behind the
 /// thought that the end of `prompt` opened, and returns them as the reader of
 /// the reply has to see them: in front of it. They stand behind everything that
@@ -1128,6 +1187,16 @@ void ArmReasoningControls(const TextModelRunner& runner,
     const TextModelRunner& runner, const ChatRequest& request,
     TextGenerationBackend::InitialOutputState initial,
     std::vector<TextRunnerToken>* prompt);
+
+/// Where the reply to `request` begins. A continued message is an answer: its
+/// thought is closed or was never opened, whatever the request says of
+/// thinking.
+[[nodiscard]] inline TextGenerationBackend::InitialOutputState OutputStateFor(
+    const TextModelRunner& runner, const ChatRequest& request) {
+  return request.continue_final_message
+             ? TextGenerationBackend::InitialOutputState::kContent
+             : runner.InitialOutputState(request);
+}
 
 /// Puts `SettledOpening` behind everything that a cache keeps of the prompt and
 /// returns it for the reader of the reply. Not beside pictures. Call this
@@ -1192,6 +1261,7 @@ public:
     /// The answer watch ended the thought of this request; the tokens above
     /// count for it as well.
     [[nodiscard]] bool answer_watch_fired() const noexcept;
+    [[nodiscard]] sampling::DeciderReport decider() const noexcept;
     /// A spent reasoning budget ended the thought of this request.
     [[nodiscard]] bool reasoning_budget_fired() const noexcept;
     [[nodiscard]] std::optional<ComponentCacheMetrics> component_cache_metrics()
@@ -1233,6 +1303,16 @@ public:
     /// same pass. The step holds the tokens confirmed after the pending one.
     [[nodiscard]] TextDecodeStep AdvanceThroughGrammar(std::size_t max_tokens);
     [[nodiscard]] TextDecodeStep DecodeStep(std::size_t max_tokens);
+    /// Replaces the last `taken_back` tokens of the reply by the opening of a
+    /// call of the tool `name` in the model's own form, and returns its tokens.
+    /// Empty when the family cannot or the opening is longer than `max_tokens`:
+    /// nothing has changed then.
+    [[nodiscard]] std::vector<TextDecodeSelection> OpenCall(
+        std::size_t taken_back, std::string_view name, std::size_t max_tokens);
+    /// Takes the tokens behind the first `sent` of the reply back, so that a
+    /// reply that ends here is kept as the client got it. A state that cannot
+    /// give them back is not kept at all.
+    void TakeBackUnsent(std::size_t sent);
 
     /// Publishes a reusable continuation boundary.
     ///
@@ -1326,6 +1406,10 @@ private:
 
 /// Build output constraints and attach server-authored instructions as framing,
 /// preserving client message content and the model's native prompt layout.
+/// Throws `std::invalid_argument` when a logit bias names a token the model
+/// does not have.
+void CheckLogitBias(const TextModelRunner& runner,
+                    const sampling::SamplingConfig& sampling);
 [[nodiscard]] std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,

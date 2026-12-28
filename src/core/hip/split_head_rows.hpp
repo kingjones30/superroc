@@ -138,6 +138,75 @@ __launch_bounds__(256) __global__
     atomicOr(&state->open, 1);
 }
 
+/// The candidates whose logits a raised floor for the `top` best tokens is
+/// taken from: some more, as estimates do not order the rows exactly.
+__host__ __device__ constexpr int FloorRows(int top) {
+  return top + top / 2 + 2;
+}
+static_assert(FloorRows(kFloorTop) <= 64);
+
+/// One block per input, behind SetFloor: the floor rises to the `top`-th best
+/// logit of the rows with the largest estimates, one from each thread's share
+/// of the parts.
+template<int n, class Row>
+__launch_bounds__(256) __global__
+    void RaiseFloor(Row row, const unsigned long long* __restrict__ best,
+                    int parts, const std::int32_t* __restrict__ top_at,
+                    State* __restrict__ state, Top* __restrict__ top) {
+  __shared__ unsigned long long keys[256];
+  __shared__ int rows[64];
+  __shared__ float value[64];
+  const int want = *top_at;
+  if (want < 1 || want > kFloorTop)
+    return;
+  const int self = threadIdx.x;
+  const int t = blockIdx.x;
+  unsigned long long key = 0;
+  for (int p = self; p < parts; p += 256)
+    key = max(key, best[static_cast<std::size_t>(t) * parts + p]);
+  keys[self] = key;
+  if (self < 64) {
+    rows[self] = -1;
+    value[self] = -INFINITY;
+  }
+  __syncthreads();
+  // Keys hold their row, so no two are equal but the empty ones.
+  int rank = 0;
+  for (int i = 0; i < 256; ++i)
+    rank += keys[i] > key;
+  if (key != 0 && rank < FloorRows(want))
+    rows[rank] = KeyRow(key);
+  __syncthreads();
+  for (int i = self / 32; i < 64; i += 8) {
+    const int candidate = rows[i];
+    if (candidate < 0)
+      break;
+    float logit[n];
+    row.template Values<n>(candidate, logit);
+    if (self % 32 == 0) {
+      const float bent = row.Bend(logit[t]);
+      value[i] = isfinite(bent) ? bent : -INFINITY;
+    }
+  }
+  __syncthreads();
+  if (self >= 64)
+    return;
+  const float mine = value[self];
+  int better = 0;
+  for (int i = 0; i < 64; ++i)
+    better += value[i] > mine || (value[i] == mine && i < self);
+  // Exactly one thread has `want` - 1 values before its own.
+  if (better != want - 1 || !(mine > top->floor[t]))
+    return;
+  const double below = row.Below(mine);
+  if (!isfinite(below))
+    return;
+  const float lower = static_cast<float>(below);
+  top->floor[t] = mine;
+  state->below[t] =
+      static_cast<double>(lower) > below ? nextafterf(lower, -INFINITY) : lower;
+}
+
 /// Stage two: the listed rows, and the tokens at or above each floor.
 template<int n, class Row>
 __launch_bounds__(32, 1) __global__
@@ -214,6 +283,10 @@ template<class Row>
     detail::SetFloor<n, Row><<<n, 256, 0, pass.stream>>>(
         row, s.best, static_cast<int>(detail::Parts(pass.rows)), pass.slack,
         pass.device_slack, s.state, pass.top);
+    if (pass.device_top != nullptr)
+      detail::RaiseFloor<n, Row><<<n, 256, 0, pass.stream>>>(
+          row, s.best, static_cast<int>(detail::Parts(pass.rows)),
+          pass.device_top, s.state, pass.top);
     if (!LaunchList(pass.rows, n, pass.scratch, pass.stream))
       return false;
     detail::ComputeRows<n, Row><<<detail::kListWaves, 32, 0, pass.stream>>>(

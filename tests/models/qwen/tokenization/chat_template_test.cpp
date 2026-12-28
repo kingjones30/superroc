@@ -15,11 +15,11 @@
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/models/maker_model.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
 #include "tests/models/chat_template_golden_helpers.hpp"
-#include "tests/models/effort_levels_check.hpp"
 
 using superroc::tokenization::kEndOfText;
 using superroc::tokenization::kImagePad;
@@ -138,7 +138,7 @@ void TestThinkingFraming() {
   superroc::tokenization::ChatTemplateOptions opts;
   opts.add_generation_prompt = true;
   opts.enable_thinking = true;
-  opts.reasoning_effort = superroc::tokenization::QwenReasoningEffort::kMedium;
+  opts.reasoning_strength = "medium";
 
   auto rendered = tpl->Render(messages, opts);
   Expect(rendered.has_value(), "Render with thinking succeeds");
@@ -190,7 +190,7 @@ void TestReasoningEffortAndPreservation() {
 
   superroc::tokenization::ChatTemplateOptions options;
   options.enable_thinking = true;
-  options.reasoning_effort = superroc::tokenization::QwenReasoningEffort::kLow;
+  options.reasoning_strength = "low";
   options.preserve_thinking = false;
   const auto rendered =
       superroc::tokenization::QwenChatTemplate::Render(messages, options);
@@ -207,30 +207,11 @@ void TestReasoningEffortAndPreservation() {
          "Thinking generation starts inside the reasoning block");
 }
 
-void TestReasoningEffortLevels() {
-  using superroc::tokenization::ChatMessage;
-  using superroc::tokenization::ChatRole;
-  using superroc::tokenization::QwenChatTemplate;
-  using superroc::tokenization::ResolveQwenChatOptions;
-  using Profile = QwenChatTemplate::Profile;
-  const std::vector<ChatMessage> messages = {{ChatRole::kUser, "Hello"}};
-  const std::string wrong = superroc::testing::CheckEffortLevels(
-      QwenChatTemplate::ReasoningEffortLevels(Profile::kQwen38Reasoning),
-      [&](superroc::ReasoningEffort effort) {
-        return QwenChatTemplate::Render(
-            messages, ResolveQwenChatOptions({.effort = effort}));
-      });
-  Expect(wrong.empty(), "Qwen3.8 effort levels: " + wrong);
-  for (const auto profile :
-       {Profile::kLegacyChatMl, Profile::kLfm2, Profile::kMiniCpm5,
-        Profile::kFlint, Profile::kNorth}) {
-    Expect(QwenChatTemplate::ReasoningEffortLevels(profile).empty(),
-           "A template that only switches thinking lists no levels");
-  }
-
+void TestMakerOfAFile() {
+  using superroc::MakerModel;
   // A model file: what its own template says, not what its name says.
-  const auto levels = [](const std::string& name, const std::string& pre,
-                         const std::string& text) {
+  const auto maker = [](const std::string& name, const std::string& pre,
+                        const std::string& text) {
     GgufTemplateBuilder builder;
     builder.AddMetadataString("general.name", name);
     builder.AddMetadataString("tokenizer.ggml.pre", pre);
@@ -242,25 +223,34 @@ void TestReasoningEffortLevels() {
     const auto reader = superroc::core::GgufReader::OpenMemory(
         binary.data(), binary.size(), &err);
     Expect(reader != nullptr, "Effort level GGUF opens");
-    return QwenChatTemplate::ReasoningEffortLevels(*reader);
+    return superroc::models::IdentifyMakerModel(*reader);
   };
   std::string reference = ReadText(SUPERROC_QWEN38_CHAT_TEMPLATE_REFERENCE);
   if (reference.ends_with('\n')) {
     reference.pop_back();
   }
-  const std::vector<std::string> qwen38 = {"low", "medium", "xhigh"};
-  const std::vector<std::string> qwen4 = {"low", "high", "xhigh"};
-  Expect(levels("Qwen3.8-27B", "qwen35", reference) == qwen38,
-         "The pinned Qwen3.8 template has levels");
-  Expect(levels("Finetune", "qwen35", reference + " ") == qwen38,
-         "A reworded template that kept the setting has them too");
-  Expect(levels("Qwen4-35B-A3B", "qwen4", reference) == qwen4,
-         "The Qwen4 pre-tokenizer selects the Qwen4 levels");
-  Expect(levels("Qwen3.8-distill", "qwen35",
-                "{% if enable_thinking %}<think>{% endif %}")
-             .empty(),
-         "A template without the setting has no levels");
-  Expect(levels("Qwen3.5-9B", "qwen35", "").empty(), "No template, no levels");
+  Expect(maker("Qwen3.8-27B", "qwen35", reference) == MakerModel::kQwen38,
+         "The pinned Qwen3.8 template");
+  Expect(maker("Finetune", "qwen35", reference + " ") == MakerModel::kQwen38,
+         "A reworded template that kept the levels");
+  Expect(maker("Qwen4-35B-A3B", "qwen4", reference) == MakerModel::kQwen4,
+         "The Qwen4 pre-tokenizer selects Qwen4");
+  Expect(maker("Qwen3.8-distill", "qwen35",
+               "{% if enable_thinking %}<think>{% endif %}") ==
+             MakerModel::kUnspecified,
+         "A template without levels");
+  Expect(maker("Qwen3.5-9B", "qwen35", "") == MakerModel::kUnspecified,
+         "No template, no levels");
+  // Without levels the prompt says nothing about one.
+  using superroc::tokenization::ChatRole;
+  const std::vector<superroc::tokenization::ChatMessage> hello = {
+      {ChatRole::kUser, "Hello"}};
+  const auto text = superroc::tokenization::QwenChatTemplate::Render(
+      hello, superroc::tokenization::ResolveChatOptions(
+                 superroc::MakerProfileOf(MakerModel::kUnspecified),
+                 {.effort = superroc::ReasoningEffort::kLow}));
+  Expect(text && text->find("Reasoning effort") == std::string::npos,
+         "No sentence about an effort the model was never taught");
 }
 
 void TestBoundedOutputLimit() {
@@ -304,6 +294,47 @@ void TestRenderedPromptBoundFollowsContext() {
   options.max_output_bytes = RenderedPromptBoundBytes(262144);
   Expect(QwenChatTemplate::Render(messages, options).has_value(),
          "a context-sized bound admits a prompt the context can hold");
+}
+
+// Optional upstream templates, without redistributing a finetune's files.
+void TestAgentVenusTemplates(const char* dir) {
+  using Template = superroc::tokenization::QwenChatTemplate;
+  using Profile = Template::Profile;
+  for (const bool small : {true, false}) {
+    const auto raw =
+        ReadText(std::string(dir) + (small ? "/35.jinja" : "/125.jinja"));
+    Expect(!raw.empty(), "Venus template is readable");
+    const auto profile = small ? Profile::kQwen4 : Profile::kQwen38Reasoning;
+    const auto load = [&](const std::string& text) {
+      GgufTemplateBuilder b;
+      b.AddMetadataString("tokenizer.ggml.pre", small ? "qwen4" : "qwen35");
+      b.AddMetadataString("tokenizer.chat_template", text);
+      auto bytes = b.Build();
+      std::string error;
+      auto reader = superroc::core::GgufReader::OpenMemory(
+          bytes.data(), bytes.size(), &error);
+      Expect(reader != nullptr, error);
+      Expect(Template::ProfileFor(*reader) == profile, "Venus tokenizer");
+      return Template::CreateFromGguf(*reader, &error);
+    };
+    const auto unpinned = [small](const auto& tpl) {
+      if (small)
+        return !tpl;  // Qwen4 strict mode refuses unknown templates.
+      return tpl && tpl->GetProfile() == Profile::kLegacyChatMl;
+    };
+    ::setenv("SUPERROC_STRICT_TEMPLATE", "1", 1);
+    ::unsetenv("SUPERROC_AGENT_VENUS_TEMPLATE");
+    Expect(unpinned(load(raw)), "Venus opt-in defaults off");
+    ::setenv("SUPERROC_AGENT_VENUS_TEMPLATE", "1", 1);
+    const auto tpl = load(raw);
+    Expect(tpl && tpl->GetProfile() == profile &&
+               tpl->GetTemplateSha256() == Sha256(raw) &&
+               Template::CreateDefault(raw)->GetProfile() == profile,
+           "Exact Venus template keeps its digest and profile");
+    Expect(unpinned(load(raw + " ")), "Modified Venus template stays unpinned");
+    ::unsetenv("SUPERROC_AGENT_VENUS_TEMPLATE");
+    ::unsetenv("SUPERROC_STRICT_TEMPLATE");
+  }
 }
 
 void TestGgufTemplateExtraction() {
@@ -381,7 +412,6 @@ void TestHuggingFaceRenderedGoldens() {
   using superroc::tokenization::ChatRole;
   using superroc::tokenization::ChatTemplateOptions;
   using superroc::tokenization::QwenChatTemplate;
-  using superroc::tokenization::QwenReasoningEffort;
   using superroc::tokenization::ResolveQwenChatOptions;
 
   const std::vector<ChatMessage> base = {
@@ -392,7 +422,7 @@ void TestHuggingFaceRenderedGoldens() {
       {ChatRole::kAssistant, "Red", "", "I should answer with one color."},
       {ChatRole::kUser, "Name another.", "", ""},
   };
-  std::ifstream input(SUPERROC_CHAT_TEMPLATE_HF_GOLDENS);
+  std::ifstream input = superroc::testing::chat_goldens::OpenGoldens();
   Expect(input.good(), "Template fixture opens");
   const auto fixture = superroc::json::parse(std::string{
       std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()});
@@ -417,22 +447,21 @@ void TestHuggingFaceRenderedGoldens() {
   check(base, options, "chat");
 
   options.enable_thinking = true;
-  options.reasoning_effort = QwenReasoningEffort::kLow;
+  options.reasoning_strength = "low";
   check(base, options, "thinking_low");
-  options.reasoning_effort = QwenReasoningEffort::kMedium;
+  options.reasoning_strength = "medium";
   check(base, options, "thinking_medium");
-  options.reasoning_effort = QwenReasoningEffort::kXHigh;
+  options.reasoning_strength = "xhigh";
   check(base, options, "thinking_xhigh");
   for (const auto effort :
        {superroc::ReasoningEffort::kLow, superroc::ReasoningEffort::kMedium,
         superroc::ReasoningEffort::kXHigh}) {
     const auto resolved = ResolveQwenChatOptions({.effort = effort});
-    const auto expected = effort == superroc::ReasoningEffort::kLow
-                              ? QwenReasoningEffort::kLow
+    const auto expected = effort == superroc::ReasoningEffort::kLow ? "low"
                           : effort == superroc::ReasoningEffort::kMedium
-                              ? QwenReasoningEffort::kMedium
-                              : QwenReasoningEffort::kXHigh;
-    options.reasoning_effort = expected;
+                              ? "medium"
+                              : "xhigh";
+    options.reasoning_strength = expected;
     Expect(resolved.enable_thinking && resolved.preserve_thinking,
            "Effort selection retains official thinking/history defaults");
     Expect(QwenChatTemplate::Render(base, resolved) ==
@@ -444,7 +473,7 @@ void TestHuggingFaceRenderedGoldens() {
             {.enabled = false, .effort = superroc::ReasoningEffort::kLow}),
         "chat");
 
-  options.reasoning_effort = QwenReasoningEffort::kMedium;
+  options.reasoning_strength = "medium";
   options.preserve_thinking = false;
   check(history, options, "history_drop");
   options.enable_thinking = false;
@@ -486,7 +515,7 @@ void TestHuggingFaceRenderedGoldens() {
   call.tool_calls.push_back({.name = "get_weather",
                              .arguments = {{.name = "city", .value = "Rome"}}});
   options = {};
-  options.reasoning_effort = QwenReasoningEffort::kMedium;
+  options.reasoning_strength = "medium";
   options.preserve_thinking = false;
   check(
       {base[0], call, {ChatRole::kUser, "<tool_response>21 C</tool_response>"}},
@@ -1581,13 +1610,13 @@ void TestGoldenReasoningAndToolLoop() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   std::cout << "Running QwenChatTemplate unit tests...\n";
   TestBasicChatRendering();
   TestThinkingFraming();
   TestHistoricalThinkingDoesNotEnableNewThinking();
   TestReasoningEffortAndPreservation();
-  TestReasoningEffortLevels();
+  TestMakerOfAFile();
   TestBoundedOutputLimit();
   TestRenderedPromptBoundFollowsContext();
   TestGgufTemplateExtraction();
@@ -1607,6 +1636,9 @@ int main() {
   TestEmptyReasoningReplayChangesThinkingSuffixTokens();
   TestStableBoundaryPrecedesReplacedFinalUserTurn();
   TestLaterSystemMessagesKeepThePrefix();
+  if (argc == 3 && std::string(argv[1]) == "--venus-templates") {
+    TestAgentVenusTemplates(argv[2]);
+  }
   std::cout << "All QwenChatTemplate tests passed successfully!\n";
   return 0;
 }

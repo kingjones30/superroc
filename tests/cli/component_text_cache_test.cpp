@@ -1172,6 +1172,29 @@ void FailedCaptureKeepsPublishedBoundary() {
   auto& restored_state = dynamic_cast<State&>(restored->state());
   assert(runner->adapter->RecurrentHash(restored_state.slot) == hash);
 }
+// An omitted token span has the same meaning for all in-pass captures.
+void GridReservationUsesBoundaryPrefix() {
+  const std::vector<TextRunnerToken> prompt{10, 11, 12, 13};
+  const auto prefix = std::span(prompt).first(2);
+  for (const bool explicit_tokens : {true, false}) {
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 22, {});
+    auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+    auto& state = dynamic_cast<State&>(lease->state());
+    runner->adapter->Append(state.slot, prefix, prefix);
+    assert(lease->TryReserveGridSnapshot(
+        lease->CaptureBytes(), prefix.size(), SnapshotPurpose::kHistory,
+        explicit_tokens ? prefix : std::span<const TextRunnerToken>{}));
+    std::shared_ptr<const TextRunnerSnapshot> snapshot = lease->CaptureGrid();
+    assert(lease->PublishGridSnapshot({prefix.begin(), prefix.end()},
+                                      std::move(snapshot)));
+    lease->Invalidate();
+    auto restored = cache.Acquire(prompt, {}, {}, true, 0, true);
+    assert(restored->cached_tokens() == prefix.size());
+    restored->Invalidate();
+  }
+}
+
 // Dual in-pass capture slots: reserve/capture/
 // publish both, a refused second reservation leaves the stable slot alone,
 // and a P payload-byte mismatch skips only the P snapshot.
@@ -2328,6 +2351,7 @@ int main() {
   ReusedConversationOutlivesOneUseRequests();
   RestartAndCorruption();
   FailedCaptureKeepsPublishedBoundary();
+  GridReservationUsesBoundaryPrefix();
   DualInPassReservationAndPublish();
   BackingPressureKeepsSharedPrefix();
   BackingPressureKeepsSharedPrefix(true);

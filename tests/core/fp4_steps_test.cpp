@@ -37,9 +37,10 @@ int main() {
   constexpr int kMagnitudes[core::kFp4StepSetCount][8] = {
       {0, 1, 2, 3, 4, 6, 8, 10},
       {1, 3, 5, 7, 10, 12, 16, 20},
-      {0, 1, 2, 3, 4, 5, 6, 8}};
+      {0, 1, 2, 3, 4, 5, 6, 8},
+      {0, 1, 2, 3, 4, 6, 8, 12}};
   constexpr float kUnits[core::kFp4StepSetCount] = {
-      1.0F / 1024.0F, 1.0F / 4096.0F, 1.0F / 4096.0F};
+      1.0F / 1024.0F, 1.0F / 4096.0F, 1.0F / 4096.0F, 1.0F / 16384.0F};
   for (int set = 1; set <= core::kFp4StepSetCount; ++set) {
     const core::Fp4Steps& steps = core::kFp4StepSets[set - 1];
     const float unit = kUnits[set - 1];

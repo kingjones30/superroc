@@ -26,11 +26,13 @@ namespace superroc::models::gemma4::gpu {
 ///
 /// Null pointers, a zero extent, k not a multiple of 32, or an extent beyond
 /// the kernel's int arguments are refused with kBadArgument and nothing is
-/// queued.
+/// queued. `position` is the first row's place in its text, which keeps a row's
+/// logits the same bits in every pass (superroc::hip::TryLaunchPromptRouter).
 Gemma4Status Gemma4RouterLogitsRows(const float* x, const float* gate,
                                     std::uint32_t k, std::uint32_t n_expert,
                                     std::uint32_t n_rows, float* logits,
-                                    hipStream_t stream);
+                                    hipStream_t stream,
+                                    std::int64_t position = -1);
 
 }  // namespace superroc::models::gemma4::gpu
 

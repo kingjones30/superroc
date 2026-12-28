@@ -183,18 +183,18 @@ public:
   /// closing control; the reply is assistant bytes from the first token. A
   /// turn that thinks opens its thought block itself, so no reasoning phase is
   /// ever open in the prompt and the reply's own tags split it.
+  [[nodiscard]] std::string_view ContinueRefusedOn() const override {
+    return "NemoChonk models";
+  }
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override;
-  [[nodiscard]] std::vector<std::string> ReasoningEffortLevels()
-      const override {
-    return tokenization::NemoChonkReasoningEffortLevels();
+  [[nodiscard]] MakerModel Maker() const override {
+    return MakerModel::kNemoChonk;
   }
+  /// The JSON sampler holds the reply from its first token.
+  [[nodiscard]] bool FormatHoldsThought() const override { return false; }
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return NemoChonkReasoningTags();
-  }
-  [[nodiscard]] bool ThinkingTurnedOff(
-      const ChatRequest& request) const override {
-    return tokenization::NemoChonkThinkingDisabled(request.reasoning);
   }
   /// A request with pictures needs a loaded projector. Each picture becomes
   /// rows of image tokens with a break after every row and an end token, and

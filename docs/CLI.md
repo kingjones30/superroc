@@ -74,7 +74,10 @@ text program and its declared tokenizer, weights and execution preset.
   practice: prevents the filters from ever leaving just one choice, so the
   sampler keeps working as intended.
 - `seed` — fixed random seed. Same seed plus same prompt gives the same output,
-  which makes runs reproducible.
+  which makes runs reproducible, whatever a server answered before. Compare
+  only runs with the same drafter: a drafter draws more random numbers, so the
+  words of a sampled reply differ. `serve` takes the drafter of the model file
+  by itself, `prompt` and `chat` do not; `--speculative off` turns it off.
 - `repeatPenalty` — makes tokens that already appeared less likely. In
   practice: the anti-loop knob, stops "the the the the".
 - `repeatLastN` — how far back the repeat penalty looks. Larger windows catch
@@ -99,9 +102,10 @@ text program and its declared tokenizer, weights and execution preset.
   `thinking`, `thinking_mode`, `thinking_option`, `reasoning_effort`,
   `reasoning_strength`, `thinking_budget` and `preserve_thinking`.
   `reasoning_strength` is the template's own level: Inkling 2 Mini takes
-  `none`, `minimal`, `low`, `medium`, `high` (its default), `xhigh`, `max` or
-  a number from 0.0 to 0.99, and Muse Glimmer and Qwen4 read it too. `none`,
-  `off` and zero turn thinking off. `--think`, `--reasoning-effort`,
+  `minimal`, `low`, `medium`, `high` (its maker's default; the server starts at `low`), `xhigh`, `max` or a number
+  above 0, up to 0.99, and Muse Glimmer and Qwen4 read it too. `none`, `off`
+  and zero turn thinking off, which has no effect on a
+  [model that always thinks](SERVER.md#reasoning-controls). `--think`, `--reasoning-effort`,
   `--preserve-thinking` and `--reasoning-budget` win over a key that says
   something else. The log names such a key, a key that the server does not read
   and a wrong value, which is ignored.
@@ -209,6 +213,12 @@ seed. Speed depends on acceptance and verification cost.
   `superroc recipe MODEL.gguf` prints what applies to a file. See
   [Model recipes](recipes.md).
 
+**NPU**
+
+- `--npu off|auto|on` controls prompt processing. The default is off.
+  Auto tries supported paths. On also tries preview adapters. Both keep
+  the GPU fallback and firmware checks. See [NPU](NPU.md).
+
 **Speed settings (environment variables)**
 
 Read once when the model loads. The model cards give the values measured for
@@ -272,7 +282,10 @@ each model.
 - `SUPERROC_TAIL_CAPTURE=N` — also checkpoint the prompt N tokens before its
   end (rounded down to 64) when at least 512 new tokens precede that point,
   so a follow-up that changes only the closing lines restores from there.
-  On Flash-Next, N up to 192 is captured inside the same prefill pass. With
+  On Flash-Next, N up to 192 is captured inside the same prefill pass. For a raw
+  completion, whose prompt ends where the conversation is saved, that is not
+  always possible: the prompt is then read in two passes, and the last digits
+  can differ from one pass. With
   `SUPERROC_CANONICAL_CACHE=1` there is one restore point, and N moves it
   that many rows further from the prompt end; values up to 176 keep it
   inside the last pass on Flash-Next.
@@ -321,6 +334,10 @@ each model.
   path until the guard fires. A malformed value fails server startup. Each
   firing logs one server line, and the request's completed line carries
   `loop_guard_fired=0|1`.
+- `SUPERROC_REASONING_DECIDER=observe` records repeated reasoning and, for
+  lettered questions, when the choice appears stable. Unset, empty or `off`
+  disables it. Server startup rejects any other value. Only a request can
+  ask for intervention. See [Reasoning decider](SERVER.md#reasoning-decider).
 - `SUPERROC_REASONING_ANSWER_WATCH=<times>:<gap>` — opt-in stop for a thought
   that has its answer and goes on, for example `3:200`: the reasoning end is
   forced when the thought stated the same letter A to J or whole number `times`
@@ -328,6 +345,9 @@ each model.
   alone; greedy requests keep their fast path as with it. A malformed value fails
   server startup, and the completed line carries `answer_watch_fired=0|1`. See
   [Reasoning controls](SERVER.md#reasoning-controls).
+- `SUPERROC_TEXT_CALLS=1` — Gemma 4: a tool call that the model starts to write
+  as text becomes a call of the model's own form. See
+  [Function calling](SERVER.md#calls-written-as-text). Off by default.
 - `SUPERROC_REASONING_OPEN_MESSAGE=<text>` (or `--reasoning-open-message TEXT`,
   which wins) — words at the very beginning of every thought, at the end of the
   prompt, for models whose prompt opens the thought. Unset or empty writes none.
@@ -468,6 +488,7 @@ superroc chat
 superroc prompt
 superroc eval
 superroc bench
+superroc logits
 superroc video
 superroc transcribe
 superroc diagnose
@@ -490,6 +511,11 @@ ignored. `prompt`, `chat` and `bench` take no `--recipe`, `--context` or
 `--prompt-lookup`; they apply the same default as `serve` (the exact family
 switches, and the tuned ones for a model file that passed with them),
 or the mode set by `SUPERROC_RECIPE`.
+
+Ctrl-C, `SIGTERM` and `SIGHUP` end `prompt`, `chat` and `bench` when the GPU has
+finished the work it already has, at most 5 seconds later. A second signal ends them
+at once. The exit status names the signal, as without the wait. How the server ends
+stands in [SERVER.md](SERVER.md).
 
 ### Server mode
 
@@ -521,3 +547,33 @@ SuperROC can self detect if everything is correctly configured to be able to run
 ### Benchmarks and Evaluations
 
 Two utilities are shipped with superroc to quickly verify the speed of a model (`bench`) and the accuracy of it (`eval`).
+
+### Logits
+
+`superroc logits --model MODEL.gguf --ids TEXTS --out DIR` writes, for every
+text, one file `window-<w>.bin` of little-endian float32 logit rows and one
+file `window-<w>.ids.json` with the token ids of that text. A row is the
+vocabulary of the model. By default the last id of a text gives no row, so a
+text of N ids writes N-1 rows; `--all-rows` writes a row for every id.
+`--path prompt` (the default) reads each text with the prompt pass.
+`--path reply` reads the first token as a prompt and then one reply step per
+token. `--recipe tuned` (the default), `exact` or `off` chooses the family
+switches. `--context N` sets the context. `manifest.json` is written last;
+its presence means the run finished.
+
+`--ids` is a file, or `-` for standard input. The first character that is not
+a space chooses the form. JSON lines are objects with an `ids` array and an
+optional integer `w` (the name; otherwise the line index). Other fields are
+ignored. Plain lines are `N ID ID ... ID`, and the line index is the name.
+
+```sh
+superroc logits --model model.gguf --ids texts.jsonl --out logits-out
+```
+
+With a vocabulary of 248,320, one row is 248,320 x 4 bytes = 1 MB, and a text
+of 1,000 tokens is about 1 GB.
+
+It reads Qwen4, Qwen3.8 Flash-Next and 27B, Muse Glimmer, Flint, Inkling 2,
+Gemma 4, NemoChonk and LFM2 files. Drafting is off, so every row comes from the
+model itself. A tensor overlay is taken from `SUPERROC_TENSOR_OVERLAY`, as for
+every other command.

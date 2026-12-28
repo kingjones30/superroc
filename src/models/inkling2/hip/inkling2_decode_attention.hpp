@@ -21,6 +21,8 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include "src/models/inkling2/hip/inkling2_full_attention.hpp"
+
 namespace superroc::hip {
 
 // Partials elements for one launch:
@@ -224,6 +226,11 @@ bool LaunchInkling2DecodeAttentionV6SharedRows(
     std::uint32_t gate_stride = 0, const std::int8_t* k8 = nullptr,
     const std::int8_t* v8 = nullptr, const float* k8_scales = nullptr,
     const float* v8_scales = nullptr);
+
+/// Rows of up to 1,024 cells each through the one-pass window kernel. False,
+/// and nothing launched, when a row sees more or the kernel is off.
+bool LaunchInkling2DecodeAttentionWindow(const Inkling2WindowAttention& x,
+                                         hipStream_t stream);
 
 bool LaunchInkling2DecodeAttentionS2SharedRows(
     const float* q, std::uint32_t q_stride, const __half* k_base,

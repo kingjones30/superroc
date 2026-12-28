@@ -1080,15 +1080,27 @@ int main(int argc, const char* const* argv) {
     Expect(rendered_a.has_value() && rendered_b.has_value(),
            "concurrent chat prompt rendering");
     const auto direct_a =
-        GenerateDirect(*direct, model->GetTokenizer().Encode(*rendered_a), 8);
+        GenerateDirect(*direct, model->GetTokenizer().Encode(*rendered_a), 96);
     const auto direct_b =
-        GenerateDirect(*direct, model->GetTokenizer().Encode(*rendered_b), 8);
-    Expect(direct_a.size() == 8 && direct_b.size() == 8,
-           "concurrency fixtures must retain eight generated tokens");
+        GenerateDirect(*direct, model->GetTokenizer().Encode(*rendered_b), 96);
+    Expect(direct_a.size() == 96 && direct_b.size() == 96,
+           "concurrency fixtures must retain ninety-six generated tokens");
 
-    auto pending_a = backend.start_chat(concurrent_a, 8, 0.0F);
-    auto pending_b = backend.start_chat(concurrent_b, 8, 0.0F);
-    const auto concurrent_result_a = pending_a->Wait();
+    // Stream the first request so Wait can see its first token. Start the
+    // second request only after that token, so the two generations overlap
+    // even when each decode step is fast enough to finish eight tokens
+    // before a peer that was started in the same instant can join.
+    auto pending_a = backend.start_chat(concurrent_a, 96, 0.0F, {}, true);
+    std::shared_ptr<superroc::server::TextGenerationBackend::GenerationRequest>
+        pending_b;
+    const auto concurrent_result_a = pending_a->Wait([&](std::string_view) {
+      if (!pending_b) {
+        pending_b = backend.start_chat(concurrent_b, 96, 0.0F);
+      }
+      return true;
+    });
+    Expect(pending_b != nullptr,
+           "second concurrent Qwen request must start after the first token");
     const auto concurrent_result_b = pending_b->Wait();
     Expect(concurrent_result_a.tokens == direct_a,
            "concurrent Qwen request A differs from isolated execution");

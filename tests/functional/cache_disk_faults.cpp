@@ -1,10 +1,12 @@
-// Test-only gate: hold a private cache write before its durable publication.
+// Test-only gate: hold a private cache write before its durable publication, or
+// refuse writes to the cache directory as a full disk does.
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,7 +28,33 @@ bool MatchesManifest(int descriptor) {
   close(input);
   return count == 8 && std::memcmp(magic, "SROCMNF2", 8) == 0;
 }
+
+bool OnFullDisk(int descriptor) {
+  const char* gate = ::superroc::core::GetEnv("SUPERROC_TEST_DISK_GATE");
+  const char* directory =
+      ::superroc::core::GetEnv("SUPERROC_TEST_DISK_DIRECTORY");
+  if (gate == nullptr || directory == nullptr ||
+      access((std::string(gate) + "/full").c_str(), F_OK) != 0)
+    return false;
+  char path[64]{};
+  char filename[4096]{};
+  std::snprintf(path, sizeof(path), "/proc/self/fd/%d", descriptor);
+  const auto length = readlink(path, filename, sizeof(filename) - 1);
+  const std::string root = std::string(directory) + "/";
+  return length > 0 && std::strncmp(filename, root.c_str(), root.size()) == 0;
+}
 }  // namespace
+
+extern "C" ssize_t write(int descriptor, const void* bytes, size_t count) {
+  using Function = ssize_t (*)(int, const void*, size_t);
+  static const auto original =
+      reinterpret_cast<Function>(dlsym(RTLD_NEXT, "write"));
+  if (OnFullDisk(descriptor)) {
+    errno = ENOSPC;
+    return -1;
+  }
+  return original(descriptor, bytes, count);
+}
 
 extern "C" int fsync(int descriptor) {
   using Function = int (*)(int);

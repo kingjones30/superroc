@@ -234,8 +234,12 @@ def check_site(repo_root: Path) -> List[str]:
     """The project page is made from the README: a changed README needs a new page."""
     site = repo_root / "site"
     page = site / "index.html"
-    if not (site / "build.py").is_file() or not page.is_file():
+    if not site.is_dir():
         return []
+    missing = [f"site/{name} is missing" for name in ("build.py", "index.html")
+               if not (site / name).is_file()]
+    if missing:
+        return missing
     with tempfile.TemporaryDirectory() as folder:
         copy = Path(folder)
         # Contents only: a checkout can be read-only.

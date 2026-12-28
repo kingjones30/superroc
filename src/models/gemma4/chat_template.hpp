@@ -71,6 +71,9 @@ struct Message {
 
 struct RenderOptions {
   bool add_generation_prompt{true};
+  /// The last message is an assistant's text that the model goes on with: its
+  /// turn stays open behind the text, and no new one is opened.
+  bool continue_final_message{false};
   /// The template's `enable_thinking` (default false in the artifact).
   bool enable_thinking{false};
   /// The template's `preserve_thinking`.

@@ -602,6 +602,103 @@ void TestJudgeDoesNotThink() {
          "a stream gets the winner's thought, then its text");
 }
 
+// A model that always thinks gets room for its thought in front of the number,
+// at its weakest level; every other judge runs without a thought.
+void TestJudgeOfAModelThatAlwaysThinks() {
+  using superroc::MakerModel;
+  const auto of = [](MakerModel model) {
+    return orch::JudgeOf(&superroc::MakerProfileOf(model));
+  };
+  for (const MakerModel model :
+       {MakerModel::kQwen4, MakerModel::kGemma4, MakerModel::kNeverThinks,
+        MakerModel::kUnspecified})
+    Expect(of(model).max_tokens == orch::kJudgeMaxTokens &&
+               of(model).thought == 0 && of(model).effort.empty(),
+           "a judge without a thought");
+  Expect(orch::JudgeOf(nullptr).max_tokens == orch::kJudgeMaxTokens,
+         "so has a model without a row");
+  Expect(of(MakerModel::kGlimmer15).effort == "low" &&
+             of(MakerModel::kNemoChonk).effort == "low" &&
+             of(MakerModel::kInkling2).effort == "minimal" &&
+             of(MakerModel::kFlint).effort.empty(),
+         "the weakest level, where the model has levels");
+  for (const MakerModel model : {MakerModel::kGlimmer15, MakerModel::kFlint}) {
+    Plan plan;
+    plan.judge = of(model);
+    auto task = MakeTask("pick", "choose");
+    task.best_of = 2;
+    plan.tasks = {task};
+    Value judge;
+    ChatFn chat = [&](const Value& body, const orch::DeltaFn&,
+                      const std::function<bool()>&) {
+      if (body.member_size("max_tokens") != orch::kThinkingJudgeMaxTokens)
+        return ChatCompletion("one of two");
+      judge = body;
+      return ChatCompletion("2");
+    };
+    const auto result = orch::Run(plan, chat, nullptr, nullptr);
+    Expect(result.results[0].find("best_of")->find("judged")->as_bool(),
+           "the judge has its say");
+    Expect(judge.member_size("reasoning_budget_tokens") ==
+                   orch::kThinkingJudgeThought &&
+               judge.member_str("reasoning_effort") == plan.judge.effort,
+           "a limit for its thought, and never off");
+  }
+  std::vector<std::size_t> limits{400};
+  const std::vector<int> runs{2};
+  Expect(!orch::ShareTokenBudget(1000, 400, runs, &limits,
+                                 orch::kThinkingJudgeMaxTokens) &&
+             orch::ShareTokenBudget(1000, 400, runs, &limits),
+         "its tokens count");
+}
+
+// A backend can finish its last token after its last cancellation poll.
+void TestJudgeLateVerdict() {
+  for (const bool disconnect : {false, true}) {
+    Plan plan;
+    plan.max_concurrency = 1;
+    if (!disconnect)
+      plan.deadline = std::chrono::milliseconds(100);
+    auto task = MakeTask("pick", "choose");
+    task.best_of = 2;
+    plan.tasks = {task};
+    std::atomic<bool> gone{false};
+    ChatFn chat = [&](const Value& body, const orch::DeltaFn&,
+                      const std::function<bool()>& cancelled) {
+      if (body.member_size("max_tokens") != orch::kJudgeMaxTokens)
+        return ChatCompletion(body.member_size("seed") ? "second" : "first");
+      if (disconnect)
+        gone = true;
+      else
+        for (int i = 0; i < 2000 && !cancelled(); ++i)
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      return ChatCompletion("2");
+    };
+    std::string emitted;
+    const auto result = orch::Run(
+        plan, chat,
+        [&](const Event& event) {
+          if (event.kind == Event::kTaskDelta)
+            emitted += event.data.member_str("delta");
+        },
+        [&] { return gone.load(); });
+    const auto& reply = result.results[0];
+    if (disconnect) {
+      Expect(reply.member_str("status") == "cancelled" &&
+                 reply.find("error")->member_str("code") == "cancelled" &&
+                 !reply.contains("best_of") && emitted.empty(),
+             "A late verdict cannot publish content after disconnect");
+    } else {
+      Expect(reply.member_str("status") == "completed" &&
+                 ContentOf(reply) == "first" && emitted == "first" &&
+                 !reply.find("best_of")->find("judged")->as_bool(),
+             "A late verdict must leave the first candidate unjudged");
+      Expect(result.usage.member_size("completion_tokens") == 15,
+             "Usage includes all three completed calls");
+    }
+  }
+}
+
 void TestBestOfGarbageJudge() {
   Plan plan;
   plan.max_concurrency = 1;
@@ -2018,6 +2115,8 @@ int main() {
   TestBestOfChoosesSecond();
   TestJudgeDoesNotThink();
   TestBestOfGarbageJudge();
+  TestJudgeOfAModelThatAlwaysThinks();
+  TestJudgeLateVerdict();
   TestBudgetMath();
   TestHttpCycle();
   TestHttpUnknownDependency();

@@ -910,12 +910,26 @@ std::unique_ptr<Session> Model::CreateSession(core::SessionMode mode,
   if (!native) {
     return nullptr;
   }
+  if (mode == core::SessionMode::kSpeculative) {
+    // The rows that the longest draft of the loaded drafters can take back: no
+    // request has to ask for them when the memory is full. Longer copies from
+    // the prompt ask for theirs. A round ends at the rows there are.
+    executor_->ReserveRollback(*native, LongestDraft());
+  }
   auto session = std::unique_ptr<Session>(
       new Session(shared_from_this(), std::move(native)));
   if (!session->InitDFlash(error_msg)) {
     return nullptr;
   }
   return session;
+}
+
+std::uint32_t Model::LongestDraft() const noexcept {
+  // The block drafter fills a round whatever --draft-tokens says.
+  const auto drafts =
+      HasDFlash() ? std::max(options_.max_draft_tokens, kMaxMtpDraftTokens)
+                  : options_.max_draft_tokens;
+  return std::min(drafts, executor_->max_speculative() - 1);
 }
 
 std::vector<std::int32_t> Model::Tokenize(std::string_view text) const {
@@ -2475,8 +2489,10 @@ bool Session::EvaluateThroughGrammar(std::int32_t token, std::size_t max_tokens,
       {max_tokens, room,
        std::min(exec.max_speculative(), kMaxMtpDraftTokens + 1) - 1});
   std::vector<sampling::TokenId> ahead;
-  if (!MtpEnabled() && valid_ && limit != 0)
+  if (!MtpEnabled() && valid_ && limit != 0) {
     ahead = sampler.GrammarDraft({}, limit).tokens;
+    ahead.resize(exec.RowsWithRollback(*session_, ahead.size() + 1) - 1);
+  }
   if (ahead.empty())
     return Evaluate(token, error_msg, slack);
   if (continuation_hooks_)
@@ -2675,7 +2691,16 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   } else if (copy_verify_adapt_ && !pending.deferred) {
     room = std::min(room, static_cast<std::size_t>(copy_verify_rows_ - 1));
   }
-  const std::size_t available = std::min(room, source);
+  std::size_t available = std::min(room, source);
+  if (available < minimum)
+    return false;
+  // With the memory full, the rows there are can be fewer than the draft
+  // before this copy already has.
+  const std::size_t rows = model_->executor_->RowsWithRollback(
+      *session_, pending.chain.size() + available);
+  if (rows <= pending.chain.size())
+    return false;
+  available = rows - pending.chain.size();
   if (available < minimum)
     return false;
   std::size_t count = 0;
@@ -2718,8 +2743,7 @@ void Session::AppendGrammar(PendingDecode& pending,
                             const sampling::SamplerState& sampler,
                             std::size_t cap) {
   auto& chain = pending.chain;
-  if (!sampler.config().constraint || pending.lookup != 0 || pending.dflash ||
-      cap < 2)
+  if (!sampler.KnowsAhead() || pending.lookup != 0 || pending.dflash || cap < 2)
     return;
   const std::vector<sampling::TokenId> drafted(chain.begin(), chain.end());
   const auto proposal = sampler.GrammarDraft(drafted, cap - 1);
@@ -2737,6 +2761,8 @@ void Session::AppendGrammar(PendingDecode& pending,
     chain.resize(proposal.legal);
     pending.refused = true;
   }
+  cap = std::min(cap, model_->executor_->RowsWithRollback(
+                          *session_, chain.size() + proposal.tokens.size()));
   for (const auto token : proposal.tokens) {
     if (chain.size() >= cap)
       break;
@@ -2768,8 +2794,16 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   };
   rocm::Executor& exec = *model_->executor_;
   const std::size_t room = ContextSize() - tokens_.size();
-  const std::size_t cap =
+  std::size_t cap =
       std::min<std::size_t>({max_tokens, room, exec.max_speculative()});
+  if (MtpEnabled()) {
+    // Rows that the GPU memory had no room for shorten the rounds: a longer
+    // check would fail the request.
+    const auto longest = std::min<std::size_t>(cap, model_->LongestDraft() + 1);
+    const auto rows = exec.RowsWithRollback(*session_, longest);
+    if (rows < longest)
+      cap = rows;
+  }
   // Head eligibility is MtpDraftSubsetAllowed. A batch with a seeded request
   // is never jointly planned (DecodeBatchImpl), so that request decides the
   // same way alone and in any batch. Without a joint plan every request keeps
@@ -2787,7 +2821,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   const bool unmodified =
       !sampler.config().uses_random_sampling() &&
       (subset_penalties || !sampler.config().penalties_enabled()) &&
-      !sampler.config().constraint;
+      !sampler.config().shapes_rows();
   const bool allow_subset =
       MtpDraftSubsetAllowed(sampler.config().uses_random_sampling(), unmodified,
                             occupancy, batch_drafts.has_value());
@@ -2821,7 +2855,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->exact72 =
       exact72_enabled && occupancy == 1 && !defer_head && !batch_drafts &&
       !deferred && !sampler.logprobs_enabled() &&
-      !sampler.config().constraint && sampler.config().temperature == 0.F &&
+      !sampler.config().shapes_rows() && sampler.config().temperature == 0.F &&
       !sampler.config().uses_random_sampling() &&
       model_->config().hidden_size == 2048 &&
       model_->config().vocab_size == 248320;
@@ -2894,7 +2928,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // Beside a head, only enough text that the grammar fixes makes a round of its
   // own: the head may know better than a guess.
   const bool drafts_grammar =
-      sampler.config().constraint && !defer_head &&
+      sampler.KnowsAhead() && !defer_head &&
       MtpDraftsGrammar(sampler.config().uses_random_sampling(),
                        sampler.config().seed, model_->DecodeConcurrency());
   sampling::GrammarProposal expected;
@@ -2920,6 +2954,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
 
   const std::uint32_t base = static_cast<std::uint32_t>(tokens_.size());
   const bool sampled = sampler.config().uses_random_sampling();
+  // Only greedy rounds take blocks. A sampled reply goes on without the block
+  // drafter: keeping it in step would cost every round and win nothing.
+  if (sampled)
+    DFlashDesync("sampled");
   const bool gpu_greedy = sampler.config().temperature == 0.0F;
   const bool gpu_verification = gpu_greedy;
   const float pmin = LfnMtpPMin(model_->config().hidden_size);
@@ -2946,7 +2984,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   if (TimedEnabled() && cap > kMaxMtpDraftTokens && dflash_sync_ &&
       !dflash_slow_ && !defer_head && occupancy == 1 && gpu_greedy &&
       !sampled && !deferred && !sampler.logprobs_enabled() &&
-      !sampler.config().constraint && dflash_prompt_ < kDFlashShortPrompt &&
+      !sampler.config().shapes_rows() && dflash_prompt_ < kDFlashShortPrompt &&
       base < kDFlashShortPrompt && dflash_pos_ == base) {
     if (const auto want = timed_router_.NextRoute()) {
       pending->timed_route_set = true;
@@ -3001,6 +3039,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   }
   if (grammar_only) {
     // As with a pure copy, the drafter only follows the committed tokens.
+    expected.tokens.resize(model_->executor_->RowsWithRollback(
+                               *session_, expected.tokens.size() + 1) -
+                           1);
     for (const auto token : expected.tokens)
       pending->chain.push_back(static_cast<std::int32_t>(token));
     pending->grammar = static_cast<std::uint32_t>(expected.tokens.size());
@@ -3071,11 +3112,11 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     DFlashDesync("peer-limit");
   const bool multi_bridge = defer_head && batch_drafts && occupancy > 1 &&
                             occupancy <= model_->dflash_peers_ &&
-                            !sampler.config().constraint;
+                            !sampler.config().shapes_rows();
   if (dflash_ && dflash_sync_ && !dflash_slow_ &&
       ((!defer_head && occupancy == 1) || multi_bridge) && gpu_greedy &&
       !sampled && !deferred && !sampler.logprobs_enabled() &&
-      (!sampler.config().constraint || (allow_tool && !batch_drafts)) &&
+      (!sampler.config().shapes_rows() || (allow_tool && !batch_drafts)) &&
       dflash_prompt_ < kDFlashShortPrompt && base < kDFlashShortPrompt &&
       dflash_pos_ == base &&
       // A timed MTP trial (or an MTP decision) skips the bridge proposal and
@@ -3178,7 +3219,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       MtpLocalPrice::Mode(std::getenv("SUPERROC_FN_LOCAL_PRICE"));
   if (price_mode && gate && !dump && !defer_head && !batch_drafts &&
       occupancy == 1 && !deferred && !dflash_ && gpu_greedy && !sampled &&
-      !sampler.logprobs_enabled() && !sampler.config().constraint &&
+      !sampler.logprobs_enabled() && !sampler.config().shapes_rows() &&
       !sampler.config().penalties_enabled() &&
       model_->config().hidden_size == 2560 && base < 4096 &&
       MtpAdaptiveEnabled(std::getenv("SUPERROC_MTP_POLICY"))) {
@@ -3231,7 +3272,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   const unsigned mode64 =
       q4_mode && gate_only && allow_subset && model_->draft_subset_ &&
               !batch_drafts && !deferred && !dflash_ &&
-              !sampler.logprobs_enabled() && !sampler.config().constraint &&
+              !sampler.logprobs_enabled() && !sampler.config().shapes_rows() &&
               base < 4096 && model_->config().vocab_size == 248320 &&
               model_->config().hidden_size == 2048 &&
               device.draft_output().rows == kMtpDraftVocab &&
@@ -3350,7 +3391,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     if (chain_mode && pending->adaptive && gate_only && !batch_drafts &&
         !deferred && (!dflash_ || (restored_chain && !dflash_sync_)) &&
         !sampler.logprobs_enabled() &&
-        (!sampler.config().constraint ||
+        (!sampler.config().shapes_rows() ||
          (chain_tools && restored_chain && dflash_ && !dflash_sync_)) &&
         base < 4096 && model_->config().hidden_size == 2048 &&
         model_->config().vocab_size == 248320 &&
@@ -3665,7 +3706,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
   // DecodeBatchImpl drains those copies and rollback work once per cohort.
   const bool grouped_frontier =
       BatchOn(BatchSwitch::kFrontier, model_->config().hidden_size);
-  const bool reuse_frontier = grouped_frontier && !sampler.config().constraint;
+  const bool reuse_frontier =
+      grouped_frontier && !sampler.config().shapes_rows();
   const bool device_frontier = gpu_greedy && !armed && !pending.split_head &&
                                (!pending.deferred || reuse_frontier) &&
                                k <= rocm::kMaxCopyVerifyRows;
@@ -4159,8 +4201,17 @@ bool Session::DecodeStep(std::size_t max_tokens,
                              pending.chain.size() > rocm::kVecBatch
                          ? std::nullopt
                          : request.sampler->PartialLogitSlack();
+  // The raised floor is asked for only when the top-k switch is on. Asking
+  // for the top also reads the slack again, so leave that call out when the
+  // switch is off.
+  static const bool raise_top = [] {
+    const char* env = std::getenv("SUPERROC_FN_SPLIT_HEAD_TOPK");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  const std::size_t top =
+      slack && raise_top ? request.sampler->PartialLogitTop() : 0;
   pending.split_head =
-      slack && model_->executor_->RequestSplitHead(*session_, *slack);
+      slack && model_->executor_->RequestSplitHead(*session_, *slack, top);
   float* logits = pending.split_head         ? nullptr
                   : !pending.speculative     ? logits_.data()
                   : pending.gpu_verification ? nullptr
@@ -4581,8 +4632,9 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       const auto& r = requests[i];
       const auto cap = std::min<std::size_t>(
           r.max_tokens, r.session->ContextSize() - r.session->Position());
-      const std::size_t neural_rows =
-          std::size_t{r.session->model_->options_.max_draft_tokens} + 1;
+      const std::size_t neural_rows = exec.RowsWithRollback(
+          *r.session->session_,
+          std::size_t{r.session->model_->options_.max_draft_tokens} + 1);
       rows[i] = {&r.session->draft_length_,
                  static_cast<std::uint32_t>(std::min<std::size_t>(
                      {cap, exec.max_speculative(), neural_rows})) -
@@ -4725,24 +4777,24 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   // A full batch of single proposals already pays for two eight-row
   // tiles. Only relax the default gate when no extra tile is needed.
   // Never change the target sampler or override an explicit gate.
-  const bool full = (offer128 || penalty128) && batch_drafts == 1U &&
-                    requests.size() == 8 && model_config.hidden_size == 2048 &&
-                    model_config.num_layers == 40 &&
-                    batch_context < shared_context &&
-                    std::ranges::all_of(
-                        pending,
-                        [](const auto& p) {
-                          return !p.dflash && !p.lookup && !p.sampled &&
-                                 p.chain.size() == 1 && p.width <= 2;
-                        }) &&
-                    std::ranges::all_of(
-                        requests,
-                        [](const auto& r) {
-                          const auto& cfg = r.sampler->config();
-                          return r.max_tokens >= 2 && cfg.temperature == 0.f &&
-                                 !cfg.constraint && cfg.repeat_penalty == 1.f &&
-                                 cfg.frequency_penalty == 0.f;
-                        });
+  const bool full =
+      (offer128 || penalty128) && batch_drafts == 1U && requests.size() == 8 &&
+      model_config.hidden_size == 2048 && model_config.num_layers == 40 &&
+      batch_context < shared_context &&
+      std::ranges::all_of(
+          pending,
+          [](const auto& p) {
+            return !p.dflash && !p.lookup && !p.sampled &&
+                   p.chain.size() == 1 && p.width <= 2;
+          }) &&
+      std::ranges::all_of(
+          requests,
+          [](const auto& r) {
+            const auto& cfg = r.sampler->config();
+            return r.max_tokens >= 2 && cfg.temperature == 0.f &&
+                   !cfg.shapes_rows() && cfg.repeat_penalty == 1.f &&
+                   cfg.frequency_penalty == 0.f;
+          });
   const float floor =
       full && offer128 && pmin == 0.5f && !core::GetEnv("LFN_MTP_P_MIN") ? 0.20f
                                                                          : pmin;

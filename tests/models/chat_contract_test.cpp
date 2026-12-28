@@ -439,6 +439,115 @@ void CheckSavedPoint() {
 }
 }  // namespace
 
+// A continued message ends the prompt with its own text, the turn open behind
+// it: exactly the history that a client sends, without the end of its turn.
+void CheckContinuedMessage() {
+  using superroc::server::ChatRequest;
+  using Render = std::function<std::optional<std::string>(
+      const Messages&, const tok::ChatTemplateOptions&, std::size_t*)>;
+  const auto qwen = [](tok::QwenChatTemplate::Profile profile) -> Render {
+    return [profile](const auto& m, const auto& o, std::size_t* stable) {
+      return tok::QwenChatTemplate::RenderForProfile(profile, m, {}, o, nullptr,
+                                                     nullptr, stable);
+    };
+  };
+  std::vector<std::tuple<std::string, std::string, Render>> cases{
+      {"qwen3.8", "<|im_end|>\n",
+       qwen(tok::QwenChatTemplate::Profile::kQwen38Reasoning)},
+      {"qwen4", "<|im_end|>\n", qwen(tok::QwenChatTemplate::Profile::kQwen4)},
+      {"minicpm5", "<|im_end|>\n",
+       [](const auto& m, const auto& o, std::size_t*) {
+         return tok::MiniCpm5Render(m, {}, o);
+       }},
+      {"nanbeige", "<|im_end|>\n",
+       [](const auto& m, const auto& o, std::size_t*) {
+         std::string error;
+         return superroc::server::NanbeigeRender(m, {}, o, &error);
+       }},
+      {"gemma4", "<turn|>\n", [](const auto& m, const auto& o, std::size_t*) {
+         superroc::models::gemma4::chat::RenderOptions render;
+         render.add_generation_prompt = o.add_generation_prompt;
+         render.continue_final_message = o.continue_final_message;
+         render.enable_thinking = o.enable_thinking;
+         return superroc::models::gemma4::chat::RenderChat(
+             superroc::server::ToGemmaMessages(m), render);
+       }}};
+  for (const auto& variant : tok::kLfm2TemplateVariants)
+    cases.emplace_back("lfm2 " + std::to_string(cases.size()), "<|im_end|>\n",
+                       [&variant](const auto& m, const auto& o, std::size_t*) {
+                         return tok::Lfm2Render(m, {}, o, nullptr, nullptr,
+                                                variant);
+                       });
+  for (const auto& [name, end, render] : cases) {
+    for (const bool thinking : {true, false}) {
+      for (const char* thought : {"", "WHY1"}) {
+        const std::string what = name + (thinking ? ", thinking" : "") +
+                                 (*thought ? ", with a thought" : "");
+        auto begun = ChatMessage(ChatRole::kAssistant, "Hel");
+        begun.thought = thought;
+        const Messages chat{ChatMessage(ChatRole::kSystem, "SYS1"),
+                            ChatMessage(ChatRole::kUser, "USR1"), begun};
+        tok::ChatTemplateOptions options;
+        options.enable_thinking = thinking;
+        options.add_generation_prompt = false;
+        std::size_t whole = 0;
+        const auto closed = render(chat, options, &whole);
+        const auto before =
+            render(Messages(chat.begin(), chat.end() - 1), options, &whole);
+        options.continue_final_message = true;
+        // Gemma 4 opens a turn with a thought when thinking is on, and repeats
+        // itself in one that has none; with thinking off its template opens an
+        // empty one before a new reply. So the open turn holds an empty one.
+        if (name.starts_with("gemma") && *thought == 0) {
+          const auto open = render(chat, options, &whole);
+          Expect(open && before &&
+                     *open == *before +
+                                  "<|turn>model\n<|channel>thought\n"
+                                  "<channel|>Hel",
+                 what + ": the open turn has an empty thought: " +
+                     open.value_or("refused"));
+          continue;
+        }
+        for (const bool generation : {false, true}) {
+          options.add_generation_prompt = generation;
+          std::size_t stable = 0;
+          const auto open = render(chat, options, &stable);
+          Expect(open && closed && before, what + " renders");
+          if (!open || !closed || !before)
+            continue;
+          Expect(*open + end == *closed && open->ends_with("Hel"),
+                 what +
+                     ": the prompt is the history with its last turn open: " +
+                     *open);
+          Expect(Count(*open, "<think>") == Count(*open, "</think>") &&
+                     Count(*open, "<|channel>") == Count(*open, "<channel|>"),
+                 what + ": no thought is open");
+          if (name.starts_with("qwen"))
+            Expect(stable == before->size(),
+                   what + ": the saved point lies before the open turn, " +
+                       std::to_string(stable) + " of " +
+                       std::to_string(before->size()));
+          // What the client sends one turn later begins with this prompt.
+          options.continue_final_message = false;
+          auto next = chat;
+          next.back().content = "Hello";
+          const auto later = render(next, options, &whole);
+          Expect(later && later->starts_with(*open),
+                 what + ": the finished message begins with the prompt");
+          options.continue_final_message = true;
+        }
+      }
+    }
+  }
+  ChatRequest request({ChatMessage(ChatRole::kUser, "USR1"),
+                       ChatMessage(ChatRole::kAssistant, "Hel")});
+  request.continue_final_message = true;
+  const auto next = superroc::server::WithNextTurn(request, ChatRole::kUser);
+  Expect(!next.continue_final_message && next.messages.size() == 2 &&
+             next.messages[1].role == ChatRole::kUser,
+         "the next turn does not hold the open message");
+}
+
 int main() {
   namespace gemma = superroc::models::gemma4::chat;
   namespace ling = superroc::models::ling3::chat;
@@ -539,6 +648,7 @@ int main() {
                         },
                         true});
   }
+  CheckContinuedMessage();
   CheckSavedPoint();
   for (const auto& family : families) {
     CheckLateSystem(family);
@@ -622,8 +732,7 @@ int main() {
     for (const std::optional<bool> enabled :
          {std::optional<bool>{}, std::optional<bool>{true}}) {
       reasoning.enabled = enabled;
-      Expect(!tok::NemoChonkThinkingDisabled(reasoning) &&
-                 Count(render(reasoning), "[THINK][/THINK]") == 0,
+      Expect(Count(render(reasoning), "[THINK][/THINK]") == 0,
              "nemochonk thinks at the lowest effort");
     }
     reasoning = {};
@@ -643,9 +752,14 @@ int main() {
            "nemochonk leaves earlier thoughts out on request: " + text);
     reasoning.enabled = false;
     text = render(reasoning);
+    Expect(Count(text, "THOUGHT1") == 0 && Count(text, "[/INST]No.") == 1,
+           "nemochonk, thinking off: nothing of ours in their place: " + text);
+    setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
+    text = render(reasoning);
+    unsetenv("SUPERROC_FORCE_THINK_OFF");
     Expect(Count(text, "THOUGHT1") == 0 &&
                Count(text, "[/INST][THINK][/THINK]No.") == 1,
-           "nemochonk, thinking off: an empty block in their place: " + text);
+           "nemochonk, forced off: an empty block in their place: " + text);
   }
   // A history cut to start with a reply: without a user message every reply is
   // of the current cycle and keeps its reasoning, the first one too.

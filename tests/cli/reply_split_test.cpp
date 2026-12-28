@@ -1314,6 +1314,14 @@ std::vector<Case> TwoCallCases(
        "<|tool_call>call:search_web{query:<|\"|>boats<|\"|>}<tool_call|>",
        "Done.",
        "<tool_call|>"},
+      // Seen from Gemma 4 26B: no colon in front of a quoted string.
+      {"call tags without a colon",
+       {.gemma4 = true, .native_tools = true, .format = {}},
+       "<|tool_call>call:get_weather{city<|\"|>Rome<|\"|>,day<|\"|>now"
+       "<|\"|>}<tool_call|>"
+       "<|tool_call>call:search_web{query <|\"|>boats<|\"|>}<tool_call|>",
+       "Done.",
+       "<tool_call|>"},
       {"an action block",
        {.native_tools = true, .format = ToolFormat::kCohere2Moe},
        "<|START_ACTION|>["

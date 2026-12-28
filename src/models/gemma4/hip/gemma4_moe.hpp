@@ -48,14 +48,12 @@ Gemma4Status Gemma4ExpertGeluDecode(Gemma4WeightType type, const void* gate_up,
 /// The same for n_rows rows (3.3b): x [n][k], ids / weights [n][n_used],
 /// y [n][k]. n_rows <= 2048. `f16`: passes of 128 rows and more run the experts
 /// on half-precision rows (LaunchGeluMoeRoutedF16) where the shape allows it.
-Gemma4Status Gemma4ExpertGeluPrefill(Gemma4WeightType type, const void* gate_up,
-                                     const void* down, const float* x,
-                                     const std::int32_t* ids,
-                                     const float* weights, std::uint32_t n_rows,
-                                     std::uint32_t n_used,
-                                     std::uint32_t n_expert, std::uint32_t k,
-                                     std::uint32_t n_ff, float* y,
-                                     hipStream_t stream, bool f16 = false);
+Gemma4Status Gemma4ExpertGeluPrefill(
+    Gemma4WeightType type, const void* gate_up, const void* down,
+    const float* x, const std::int32_t* ids, const float* weights,
+    std::uint32_t n_rows, std::uint32_t n_used, std::uint32_t n_expert,
+    std::uint32_t k, std::uint32_t n_ff, float* y, hipStream_t stream,
+    bool f16 = false, const __half* x_half = nullptr);
 
 /// Routed experts of n_rows rows (1..16) reading each distinct expert once
 /// per chunk of up to 8 rows: x [n][k], ids / weights [n][n_used],
@@ -108,6 +106,29 @@ Gemma4Status Gemma4DenseGeluPrefill(
     std::size_t f16_row = 0, int kernel_mode = 0,
     std::uint32_t down_order =
         ::superroc::models::qwen38_flash_next::rocm::kTokGroupDefault);
+
+/// `y` [n][m] = `x` [n][k] through the 4-bit matrix `w`, both in halves. A row
+/// has the same bits in a pass of any length; a short pass takes the product in
+/// floats first, into `wide` [n][m].
+bool Gemma4HalfGemm(const void* w, const __half* x, __half* y, float* wide,
+                    std::uint32_t n_rows, std::uint32_t m, std::uint32_t k,
+                    bool fast, hipStream_t stream);
+
+/// Dense GELU feed-forward of `n_rows` rows on half-precision activations:
+/// `x` [n][k] halves, `h` [n][n_ff] halves, `y` [n][k] halves; `wide` as in
+/// Gemma4HalfGemm. A declined product returns kLaunchFailed.
+Gemma4Status Gemma4DenseGeluPrefillHalf(Gemma4WeightType type, const void* gate,
+                                        const void* up, const void* down,
+                                        const __half* x, std::uint32_t n_rows,
+                                        std::uint32_t k, std::uint32_t n_ff,
+                                        __half* h, __half* y, float* wide,
+                                        hipStream_t stream);
+
+/// Takes what Gemma4DenseGeluPrefill needs for `n_rows` rows now. False when
+/// it does not fit; the pass then asks for it. Weights of a type the pass does
+/// not take need nothing.
+bool Gemma4ReserveDensePrefill(Gemma4WeightType type, std::uint32_t n_rows,
+                               std::uint32_t k, std::uint32_t n_ff);
 
 }  // namespace superroc::models::gemma4::gpu
 

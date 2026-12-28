@@ -813,14 +813,16 @@ void LaunchInt4PackHalfRot(void* x, std::uint8_t* out, float* token_scale, const
 void LaunchInt4GemmPair(const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* x,
                         const float* gate_scale, const float* up_scale, const float* token_scale,
                         const Int4Shifts& shifts, void* y, std::size_t batch, std::size_t m, std::size_t k_out,
-                        hipStream_t stream) {
+                        hipStream_t stream, std::size_t columns) {
+  // A whole number of 128-column tiles, so no value past them is written.
+  const std::size_t tiles = ((columns != 0 ? columns : m) + 127) / 128;
   if (Int4GemmForm() != detail::kInt4GemmFormDefault) {
-    LaunchInt4GemmAnyForm<Int4Mode::kPair>(dim3((batch + 255) / 256, (m + 127) / 128), gate, up, x, y, gate_scale,
+    LaunchInt4GemmAnyForm<Int4Mode::kPair>(dim3((batch + 255) / 256, tiles), gate, up, x, y, gate_scale,
                                             up_scale, token_scale, shifts, batch, m, k_out, stream);
     SUPERROC_CHECK_LAUNCH("Int4GemmPair");
     return;
   }
-  Int4GemmKernel<Int4Mode::kPair, 8, 4, kInt4BlockSteps><<<dim3((batch + 255) / 256, (m + 127) / 128), 1024, 0, stream>>>(
+  Int4GemmKernel<Int4Mode::kPair, 8, 4, kInt4BlockSteps><<<dim3((batch + 255) / 256, tiles), 1024, 0, stream>>>(
       gate, up, x, y, gate_scale, up_scale, token_scale, shifts, static_cast<int>(batch), static_cast<int>(m),
       static_cast<int>(k_out));
   SUPERROC_CHECK_LAUNCH("Int4GemmPair");

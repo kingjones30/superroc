@@ -109,8 +109,11 @@ public:
       }
     }
     // <|eot|> ends a Muse Glimmer turn. <|eom|> is only a channel boundary.
-    // Qwen pre-tokenizers do not consult eot_token_id_.
-    return pre_tokenizer_ == PreTokenizer::kLlama4 && token == eot_token_id_;
+    // Its files name the same splitter "llama4" or "inkling2"; Inkling 2's own
+    // end of turn is its eos. Qwen pre-tokenizers do not consult eot_token_id_.
+    return (pre_tokenizer_ == PreTokenizer::kLlama4 ||
+            pre_tokenizer_ == PreTokenizer::kInkling2) &&
+           token == eot_token_id_;
   }
 
   [[nodiscard]] std::optional<TokenId> FindSpecialToken(

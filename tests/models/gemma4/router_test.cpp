@@ -45,11 +45,8 @@ namespace gpu = superroc::models::gemma4::gpu;
 constexpr std::uint32_t kExperts = 128;
 constexpr std::uint32_t kUsed = 8;
 constexpr std::size_t kWidth = 2816;  // one router row
-constexpr double kRelativeTolerance = 1e-5;
-// From 32 rows on the matrix unit scores them, with the factors at half
-// precision.
-constexpr double kHalfFactorTolerance = 1e-3;
-constexpr std::uint32_t kMatrixRows = 32;
+// The matrix unit scores the rows, with the factors at half precision.
+constexpr double kTolerance = 1e-3;
 constexpr double kNearTieTolerance = 1e-4;
 
 int g_failures = 0;
@@ -256,8 +253,7 @@ void TestRows(std::uint32_t rows) {
                            ? static_cast<double>(difference / magnitude)
                            : (difference == 0.0F ? 0.0 : 1e9);
     worst_rel = std::max(worst_rel, OrInf(rel));
-    const double tolerance =
-        rows >= kMatrixRows ? kHalfFactorTolerance : kRelativeTolerance;
+    const double tolerance = kTolerance;
     G4_CHECK(rel <= tolerance,
              "T=%u row %u relative error %.3e > %.0e (abs %.3e, max |logit| "
              "%.3e)",

@@ -1,0 +1,4 @@
+# synthetic fixture: the read-only open failed with EACCES.
+# format: xrt-smi --version
+XRT build version: 2.21.75
+[xrt-smi] ERROR: Open /dev/accel/accel0 failed (err=-13): Permission denied

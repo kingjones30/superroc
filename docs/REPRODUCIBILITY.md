@@ -38,6 +38,7 @@ residual (`SUPERROC_FN_PF_RES_BF16`) and the matrix form of the linear
 attention (`SUPERROC_FN_GDN_WMMA`), which are on by default there: these
 routes need at least 64 to 128 rows, so the short last pass of a resumed
 prompt would compute those rows another way than the cold pass does.
+On Flash-Next it turns off the 16-bit residual for the same reason.
 
 ## How to check it yourself
 

@@ -24,6 +24,7 @@ constexpr std::uint32_t kWaveRowTiles = 4;
 constexpr std::uint32_t kColumns = 64;  // of one stage
 constexpr std::uint32_t kSteps = kColumns / 16;
 constexpr std::uint32_t kRun = 8;
+constexpr std::uint32_t kNoTurn = ~0U;  // every group starts at column 0
 
 struct Run {
   float4 low, high;
@@ -41,7 +42,8 @@ __launch_bounds__(kWaves* kLanes) __global__
     void PromptRouterKernel(const float* __restrict__ x,
                             const float* __restrict__ gate,
                             std::uint32_t columns, std::uint32_t experts,
-                            std::uint32_t rows, float* __restrict__ logits) {
+                            std::uint32_t rows, std::uint32_t skip,
+                            std::uint32_t turn, float* __restrict__ logits) {
   constexpr std::uint32_t kThreads = kWaves * kLanes;
   constexpr std::uint32_t kWaveTiles =
       kTiles * kRowTiles / (kWaves * kWaveRowTiles);
@@ -56,7 +58,9 @@ __launch_bounds__(kWaves* kLanes) __global__
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t wave = tid / kLanes;
   const std::uint32_t lane = tid % kLanes;
-  const std::uint32_t first_row = blockIdx.x * kRows;
+  // The first group starts `skip` rows before the pass. Those rows wrap around
+  // and lie past the end, so nothing reads or writes them.
+  const std::uint32_t first_row = blockIdx.x * kRows - skip;
   const std::uint32_t first_expert = blockIdx.y * 16 * kTiles;
   const std::uint32_t row_tile = (wave % 4) * kWaveRowTiles;
   const std::uint32_t gate_tile = (wave / 4) * kWaveTiles;
@@ -108,12 +112,16 @@ __launch_bounds__(kWaves* kLanes) __global__
     for (std::uint32_t p = 0; p < kGateRuns; ++p)
       to->gate[p] = fetch(gate, p, first_expert, experts, stage);
   };
-  const bool busy = first_row + row_tile * 16 < rows;
+  const int wave_row = static_cast<int>(first_row + row_tile * 16);
+  const bool busy = wave_row < static_cast<int>(rows) &&
+                    wave_row + static_cast<int>(kWaveRowTiles * 16) > 0;
   const std::uint32_t stages = columns / kColumns;
   // The same columns of all rows lie a power of two apart, in one channel of
   // the memory. Every group starts at columns of its own, so that together
-  // they read from all channels.
-  const std::uint32_t first_stage = 2 * blockIdx.x % stages;
+  // they read from all channels. Groups are cut where the text says, not the
+  // pass: a prompt read on from a kept state gives a row the same sums.
+  const std::uint32_t first_stage =
+      turn == kNoTurn ? 0 : 2 * (turn + blockIdx.x) % stages;
   const auto column_of = [&](std::uint32_t stage) {
     const std::uint32_t at = first_stage + stage;
     return at < stages ? at : at - stages;
@@ -178,13 +186,14 @@ __launch_bounds__(kWaves* kLanes) __global__
 
 bool TryLaunchPromptRouter(const float* x, const float* gate, int columns,
                            int experts, int rows, float* logits,
-                           hipStream_t stream) {
+                           hipStream_t stream, std::int64_t position) {
   static const bool on = [] {
     const char* e = core::GetEnv("SUPERROC_ROUTE_MATRIX");
     return e == nullptr || e[0] != '0' || e[1] != '\0';
   }();
-  // One work group for all rows takes as long as the plain kernel.
-  const int fewest = experts >= 256 ? 384 : 32;
+  // With 256 experts and more, one work group for all rows takes a fifth longer
+  // than the plain kernel; with fewer it is the shorter one for a single row.
+  const int fewest = experts >= 256 ? 384 : 1;
   if (!on || x == nullptr || gate == nullptr || logits == nullptr ||
       columns <= 0 || columns % static_cast<int>(2 * kColumns) != 0 ||
       rows < fewest)
@@ -192,16 +201,22 @@ bool TryLaunchPromptRouter(const float* x, const float* gate, int columns,
   const auto c = static_cast<std::uint32_t>(columns);
   const auto e = static_cast<std::uint32_t>(experts);
   const auto n = static_cast<std::uint32_t>(rows);
-  const std::uint32_t groups = (n + kRows - 1) / kRows;
+  const auto skip =
+      static_cast<std::uint32_t>(position < 0 ? 0 : position % kRows);
+  const auto turn = position < 0 ? kNoTurn
+                                 : static_cast<std::uint32_t>(
+                                       position / kRows % (c / kColumns));
+  const std::uint32_t groups = (skip + n + kRows - 1) / kRows;
   if (experts > 0 && e % 256 == 0) {
     PromptRouterKernel<16, 32>
-        <<<dim3(groups, e / 256), 1024, 0, stream>>>(x, gate, c, e, n, logits);
+        <<<dim3(groups, e / 256), 1024, 0, stream>>>(x, gate, c, e, n, skip, turn,
+                                                     logits);
   } else if (e == 128) {
     PromptRouterKernel<8, 32>
-        <<<groups, 1024, 0, stream>>>(x, gate, c, e, n, logits);
+        <<<groups, 1024, 0, stream>>>(x, gate, c, e, n, skip, turn, logits);
   } else if (e == 64) {
     PromptRouterKernel<4, 16>
-        <<<groups, 512, 0, stream>>>(x, gate, c, e, n, logits);
+        <<<groups, 512, 0, stream>>>(x, gate, c, e, n, skip, turn, logits);
   } else {
     return false;
   }

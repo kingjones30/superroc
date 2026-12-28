@@ -14,10 +14,12 @@ namespace superroc::test {
 
 /// SUPERROC_TEST_STEPS2=1 runs a kernel test with the second set of 4-bit
 /// steps, which a model file of types 130 and 131 selects in the engine, and
-/// SUPERROC_TEST_STEPS3=1 with the third (types 132 and 133). False when a
+/// SUPERROC_TEST_STEPS3=1 with the third (types 132 and 133) and
+/// SUPERROC_TEST_STEPS4=1 with the fourth (types 134 and 135). False when a
 /// kernel did not take the set; the test must then stop.
 inline bool StepSetFromEnvironment() {
-  const int set = std::getenv("SUPERROC_TEST_STEPS3") != nullptr   ? 3
+  const int set = std::getenv("SUPERROC_TEST_STEPS4") != nullptr   ? 4
+                  : std::getenv("SUPERROC_TEST_STEPS3") != nullptr ? 3
                   : std::getenv("SUPERROC_TEST_STEPS2") != nullptr ? 2
                                                                    : 1;
   if (set == 1) {

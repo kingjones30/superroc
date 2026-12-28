@@ -1,0 +1,4 @@
+# synthetic fixture: the NPU PCI device is bound to vfio-pci instead of the
+# amdxdna driver, so nothing creates /dev/accel.
+# format: /proc/cmdline
+BOOT_IMAGE=/vmlinuz-7.0.0-34-generic root=/dev/mapper/root ro amd_iommu=on iommu=pt

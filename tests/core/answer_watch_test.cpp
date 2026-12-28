@@ -156,6 +156,130 @@ void TestTokenTexts() {
          "every token has its text, and one outside the vocabulary none");
 }
 
+void TestDecider() {
+  using superroc::sampling::DeciderChoices;
+  const auto options =
+      DeciderChoices("Which?\nA. red\nB. blue\nC. black\n\nAnswer: <letter>\n");
+  Expect(options == 3, "count the offered choices");
+  for (const auto text : {"A. one\nB. two", "Answer: <letter>",
+                          "A. one\nC. two\nAnswer: <letter>",
+                          "A. one\nB. two\nAnswer: <letter>\nExplain.",
+                          "A. one\nB. two\n```code```\nAnswer: <letter>"})
+    Expect(DeciderChoices(text) == 0, "skip free text and malformed choices");
+
+  for (const auto text :
+       {"A.   \nB. two\nAnswer: <letter>", "A. one\nB. \t\r\nAnswer: <letter>",
+        "A. one\nB. two\nC.\nAnswer: <letter>",
+        "A. one\nB. two\nC.\tthree\nAnswer: <letter>",
+        "A. one\nB. two\nC) three\nAnswer: <letter>",
+        "A. one\nB. two\nC: three\nAnswer: <letter>",
+        "A. one\nB. two\nC] three\nAnswer: <letter>",
+        "A. one\nB. two\n C. three\nAnswer: <letter>"})
+    Expect(DeciderChoices(text) == 0,
+           "do not force an answer with an empty or skipped choice");
+  Expect(DeciderChoices("A. one\r\nB.  two\r\nAnswer: <letter>\r\n") == 2,
+         "allow padding around actual choices");
+  Expect(DeciderChoices("Q: Pick one\nA. CA\nB. NY\nAnswer: <letter>") == 2,
+         "allow a question label outside the choices");
+  Expect(DeciderChoices("U.S. states?\nA. CA\nB. NY\nFinish.\n"
+                        "Answer: <letter>") == 2,
+         "keep the trailing instruction before the answer format");
+
+  const auto decides = [&](std::string_view text) {
+    AnswerScanner scan({.times = 2,
+                        .gap = 200,
+                        .kinds = ReasoningAnswerRule::kLetters,
+                        .decider = superroc::ReasoningDecider::kClose,
+                        .choices = options});
+    for (const char& c : text)
+      if (scan.Read(std::string_view(&c, 1)))
+        return true;
+    return false;
+  };
+  const auto gap = std::string(200, ' ');
+  const auto b = "Answer: B." + gap;
+  const auto d = "Answer: D." + gap;
+  for (const auto text : {"The evidence rules out A and also B.",
+                          "The file labels this a nonanswer: B."}) {
+    const auto phrase = text + gap;
+    Expect(!decides(phrase + phrase + phrase),
+           "a suffix inside a word does not endorse a choice");
+  }
+  for (const auto text :
+       {"Not option B.", "The wrong option B.", "I don't choose B.",
+        R"(For example, "Answer: B.")"}) {
+    const auto phrase = text + gap;
+    Expect(!decides(phrase + phrase + phrase) && !decides(b + b + phrase),
+           "modified cues and illustrative answers cannot close thinking");
+  }
+  const auto so = "So B." + gap;
+  Expect(decides(so + so + so), "a standalone cue still counts");
+  for (const auto text :
+       {"So B is not correct.", "Option **C** IS NOT valid."}) {
+    const auto reject = text + gap;
+    Expect(!decides(reject + reject + reject),
+           "repeated elimination is not confirmation");
+  }
+  Expect(!decides(so + so + "So B\n  is\t not correct." + gap + so),
+         "elimination breaks an earlier streak across whitespace");
+  for (const auto text :
+       {"So B isn't right.", "So B isn’t right.", "So B is wrong.",
+        "Option B is incorrect.", "So B can't work.", "So B is never right.",
+        "So B seems wrong.", "So B is notable.",
+        "So B is correct only if A is false.", "So B is correct?", "So B is?",
+        "So B is ？", "So B, however, is wrong.", "So B is rightfully",
+        "So B is the answer I would eliminate."}) {
+    const auto phrase = text + gap;
+    Expect(!decides(phrase + phrase + phrase) && !decides(b + b + phrase),
+           "only an unambiguous confirmation can close a thought");
+  }
+  for (const auto text : {"So B is correct.", "So A is correct.",
+                          "So B is the answer!", "Option **C** IS\tRIGHT.",
+                          "So B\n   is      correct.", "Answer: B。"}) {
+    const auto phrase = text + gap;
+    Expect(decides(phrase + phrase + phrase),
+           "complete confirmations survive byte splits");
+  }
+  Expect(!decides(b + b + "So B is correct"),
+         "the end of a piece is not the end of a statement");
+  Expect(!decides(b + b + "So B is wrong." + gap + b) &&
+             decides(b + b + "So B is wrong." + gap + b + b + b + b),
+         "a rejection interrupts the streak and a new streak can form");
+  for (const auto text : {"Should I choose B?", "Option (B)?!", "So **C**??",
+                          "So A   ?", "Answer: B \t?", "So B \uFF1F"}) {
+    const auto ask = text + gap;
+    Expect(!decides(ask + ask + ask), "a repeated question is not a decision");
+  }
+  const auto example = R"({"example": "Answer: B."})" + gap;
+  Expect(!decides(example + example + example),
+         "a quoted JSON example cannot confirm a choice");
+  Expect(!decides(example + example + b + b) &&
+             decides(example + example + b + b + b),
+         "an example supplies no evidence and scanning resumes after it");
+  const auto escaped =
+      R"({"id":1, "example" : "He said \"Answer: B.\" here."})" + gap;
+  Expect(!decides(b + b + escaped), "an escaped quote stays in the example");
+  for (const auto text :
+       {R"("Answer: B.")", R"({"answer": "Answer: B."})", "Answer: **B**."}) {
+    const auto phrase = text + gap;
+    Expect(decides(phrase + phrase + phrase), "formatted answers count");
+  }
+  Expect(States(example), "the operator watch retains its example behavior");
+  const auto ask = "Should I choose B?" + gap;
+  Expect(!decides(b + b + ask), "a question cannot trigger a decision");
+  Expect(!decides(ask + ask + b), "questions cannot supply a second statement");
+  Expect(decides(ask + ask + b + b), "two later statements can confirm B");
+  Expect(States("Should I choose B?"), "the legacy answer watch is unchanged");
+  Expect(!decides(b + b) && decides(b + b + b), "a stable choice");
+  Expect(!decides("Answer: A." + gap + b + b + b),
+         "a recent change lowers the score below threshold");
+  Expect(decides("Answer: A." + gap + b + b + b + b),
+         "further confirmation overcomes an earlier change");
+  Expect(!decides(d + d + d + d), "a choice outside the list is ignored");
+  Expect(!decides("Answer: B. Answer: B. Answer: B. Answer: B."),
+         "nearby repetitions do not count");
+}
+
 }  // namespace
 
 int main() {
@@ -164,5 +288,6 @@ int main() {
   TestParsing();
   TestLetteredChoices();
   TestTokenTexts();
+  TestDecider();
   std::cout << "answer_watch_test passed\n";
 }

@@ -66,18 +66,23 @@ superroc serve --host 127.0.0.1 --port 8080 llm \
 - Checked with this command on 0.22.5 (release checks, 2026-12-06): a follow-up turn reused 3,231 of 3,295 prompt tokens
   (98 %), tool calls (required and auto) and image input with a follow-up question passed with the drafter loaded.
 
-### DFlash2 and MTP drafting, 0.26.0
+### Recipe
 
-Release 0.26.0 drafts with two drafters on this model and picks one per request by prompt length: a DFlash2 drafter for
-shorter prompts and the MTP head for longer ones. The setup is the recipe file
-[`superroc-recipe.json`](superroc-recipe.json), also in the Hugging Face repository. Put these files in one folder:
+From release 0.27.1 on, the recipe file [`superroc-recipe.json`](superroc-recipe.json), also in the Hugging Face repository,
+drafts with the MTP head alone. The replies come faster without the second drafter than with it: over twelve texts at
+temperature 0, code 169.8 to 177.1 tok/s and prose 111.1 to 115.7 tok/s (2026-12-27, release candidate of 0.27.1). The
+prompt pass no longer packs its two 4-bit tables (`SUPERROC_Q4_PACK63=0`), which is faster with the kernels of 0.27.
+
+Releases 0.26.0 to 0.27.0 drafted with two drafters and picked one per request: a DFlash2 drafter for shorter prompts and
+the MTP head for longer ones. That setup stays available as [`superroc-recipe-0.27.0.json`](superroc-recipe-0.27.0.json)
+(`--recipe /path/to/superroc-recipe-0.27.0.json`). Put these files in one folder:
 
 | File | Repository |
 |---|---|
 | the ROCmFP4 model, the overlay, `mmproj-Qwen4-35B-A3B-BF16.gguf`, `superroc-recipe.json` | [kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) |
 | `mtp-Qwen4-35B-A3B-Q8_0-ROCmFP4-head-compact512.gguf`, the same MTP file plus a compact draft head (a rank-512 projection of the draft step's output head; 1,764,486,944 bytes), used by the recipe from release 0.26.3 | the same repository |
-| `mtp-Qwen4-35B-A3B-Q8_0-ROCmFP4-head.gguf`, the official Q8_0 MTP file with its output head stored in ROCmFP4 (1,736,634,016 bytes), used by `eight-sessions.json` and by the recipe of releases 0.26.0 to 0.26.2 | the same repository |
-| `Qwen4-35B-A3B-DFlash2-Agent-Q4_K_M.gguf`, the DFlash2 drafter (336,753,056 bytes, revision `d52abbfb`) | [agentionai/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF) |
+| `mtp-Qwen4-35B-A3B-Q8_0-ROCmFP4-head.gguf`, the official Q8_0 MTP file with its output head stored in ROCmFP4 (1,736,634,016 bytes), used by `eight-sessions.json` and by the recipes of releases 0.26.0 to 0.26.2 | the same repository |
+| `Qwen4-35B-A3B-DFlash2-Agent-Q4_K_M.gguf`, the DFlash2 drafter, only for `superroc-recipe-0.27.0.json` (336,753,056 bytes, revision `d52abbfb`) | [agentionai/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF) |
 
 ```sh
 superroc serve --host 127.0.0.1 --port 8080 llm --recipe auto \
@@ -98,8 +103,7 @@ superroc serve --host 127.0.0.1 --port 8080 -j 8 llm --recipe auto \
   --served-model-name qwen4-35b-a3b --context 65536
 ```
 
-The server then sets aside memory for eight sessions when it loads and drafts with the MTP head only; the DFlash2
-drafter works with one session. Each request runs slower than it would alone, all of them together faster (see the table
+The server then sets aside memory for eight sessions when it loads. Each request runs slower than it would alone, all of them together faster (see the table
 below). Releases 0.26.0 to 0.26.9 need [`eight-sessions.json`](eight-sessions.json) in place of the standard recipe for
 several users, with `--context 4096`; the file still works.
 

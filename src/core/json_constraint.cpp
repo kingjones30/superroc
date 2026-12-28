@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -16,6 +17,7 @@
 #include <tuple>
 
 #include "src/core/grammar_draft.hpp"
+#include "src/core/json_schema_regex.hpp"
 
 namespace superroc::sampling {
 namespace {
@@ -34,6 +36,9 @@ constexpr std::size_t kMaxDepth = 16;
 constexpr std::size_t kMaxStates = 8192;
 constexpr std::size_t kMaxStack = 16384;
 constexpr std::size_t kMaxWork = 2000000;
+// Stacks that the mask of one state may move. Other requests wait for a mask.
+// A choice of 900 words takes 270,000 of them.
+constexpr std::size_t kMaxMaskStacks = 2000000;
 
 // A choice of whitespace bytes and nothing else, such as the padding that may
 // come before a required native call. One given byte is ordinary text.
@@ -47,6 +52,55 @@ bool IsLayoutClass(const std::bitset<256>& bytes) {
 [[noreturn]] void Invalid(std::string_view message) {
   throw std::invalid_argument("JSON Schema: " + std::string(message));
 }
+
+// Grammars of earlier requests. A client that sends its tools again gets the
+// same grammar and with it the token masks that belong to it. When they weigh
+// more than `limit` together, the one unused for longest goes. A grammar is
+// built outside the lock, so that unrelated requests proceed.
+template<typename Key>
+class GrammarCache {
+public:
+  using Grammar = std::shared_ptr<const JsonConstraint>;
+  explicit GrammarCache(std::size_t limit) : limit_(limit) {}
+
+  Grammar Find(const Key& key) {
+    const std::lock_guard lock(mutex_);
+    const auto found = entries_.find(key);
+    if (found == entries_.end())
+      return {};
+    found->second.used = ++uses_;
+    return found->second.grammar;
+  }
+
+  // Returns the grammar that another thread has kept meanwhile, if any.
+  Grammar Keep(Key key, Grammar grammar, std::size_t weight = 1) {
+    const std::lock_guard lock(mutex_);
+    const auto [entry, added] =
+        entries_.try_emplace(std::move(key), std::move(grammar), weight);
+    entry->second.used = ++uses_;
+    if (added)
+      weight_ += weight;
+    while (weight_ > limit_ && entries_.size() > 1) {
+      const auto oldest = std::ranges::min_element(
+          entries_, {}, [](const auto& other) { return other.second.used; });
+      weight_ -= oldest->second.weight;
+      entries_.erase(oldest);
+    }
+    return entry->second.grammar;
+  }
+
+private:
+  struct Entry {
+    Grammar grammar;
+    std::size_t weight{0};
+    std::uint64_t used{0};
+  };
+  const std::size_t limit_;
+  std::mutex mutex_;
+  std::map<Key, Entry> entries_;
+  std::size_t weight_{0};
+  std::uint64_t uses_{0};
+};
 
 // Some unsupported applicators admit fields outside "properties". Ignoring
 // them must not turn a best-effort tool into a closed, empty object.
@@ -2109,20 +2163,13 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::Compile(
                    (open_objects ? "open:" : "") + schema.dump();
   if (key.size() > kMaxSchemaBytes)
     Invalid("maximum schema size is 2 MiB");
-  // Bounded cache; compile outside the lock so unrelated HTTP requests proceed.
-  static std::mutex mutex;
-  static std::map<std::string, std::shared_ptr<const JsonConstraint>> cache;
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-      return found->second;
-  }
+  static GrammarCache<std::string> cache(16);
+  if (auto found = cache.Find(key))
+    return found;
+  const JsonSchemaRegex::SharedWork patterns;
   auto grammar = JsonConstraintCompiler(schema, strict, false, open_objects)
                      .Compile(false);
-  const std::lock_guard lock(mutex);
-  if (cache.size() >= 16)
-    cache.erase(cache.begin());
-  return cache.emplace(key, std::move(grammar)).first->second;
+  return cache.Keep(key, std::move(grammar));
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::Lfm2RequiredCall(
@@ -2147,16 +2194,15 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
   // requirements/types and native framing without relaxing strict output
   // schemas or injecting a second protocol into the model's chat template.
   using Key = std::tuple<std::string, bool, ToolFormat>;
-  static std::mutex mutex;
-  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
+  // Every tool of a request has its own grammar, and an agent may send a
+  // hundred of them on every turn: the limit is their memory, not a number.
+  static GrammarCache<Key> cache(std::size_t{64} << 20);
   const Key key{schema.dump(), strict, format};
   if (std::get<0>(key).size() > kMaxSchemaBytes)
     Invalid("maximum schema size is 2 MiB");
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-      return found->second;
-  }
+  if (auto found = cache.Find(key))
+    return found;
+  const JsonSchemaRegex::SharedWork patterns;
   const auto* properties = schema.find("properties");
   const auto* additional = schema.find("additionalProperties");
   const bool untyped = !strict && (!properties || properties->empty()) &&
@@ -2236,10 +2282,12 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
       grammar = OpenToolParameters(format);
     }
   }
-  const std::lock_guard lock(mutex);
-  if (cache.size() >= 16)
-    cache.erase(cache.begin());
-  return cache.emplace(key, std::move(grammar)).first->second;
+  // About the bytes it takes: a rule 100, a lexeme with its tables 16 KiB.
+  const std::size_t weight =
+      std::max(std::size_t{64} << 10, std::get<0>(key).size() +
+                                          (grammar->rules_.size() * 100) +
+                                          (grammar->lexemes_.size() << 14));
+  return cache.Keep(key, std::move(grammar), weight);
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
@@ -2281,14 +2329,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
   // draft rejection and request restart. The key carries the end, so two
   // families that share a compiled schema keep their own thought ends.
   using Key = std::pair<std::shared_ptr<const JsonConstraint>, std::string>;
-  static std::mutex mutex;
-  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
+  static GrammarCache<Key> cache(16);
   const Key key{answer, std::string(end)};
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-      return found->second;
-  }
+  if (auto found = cache.Find(key))
+    return found;
   auto grammar = std::shared_ptr<JsonConstraint>(new JsonConstraint(*answer));
   grammar->admits_reasoning_ = true;
   if (!answer->reasoning_tool_prefix_.empty()) {
@@ -2309,10 +2353,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
     }
     grammar->root_ = grammar->rules_.size();
     grammar->rules_.push_back(std::move(roots));
-    const std::lock_guard lock(mutex);
-    if (cache.size() >= 16)
-      cache.erase(cache.begin());
-    return cache.emplace(std::move(key), std::move(grammar)).first->second;
+    return cache.Keep(key, std::move(grammar));
   }
   // The table below is sized for the longest end a runner names (the channel
   // markers are 10 bytes); a longer one is refused rather than truncated.
@@ -2349,12 +2390,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
     }
   }
   grammar->root_ = base;
-  const std::lock_guard lock(mutex);
-  if (const auto found = cache.find(key); found != cache.end())
-    return found->second;
-  if (cache.size() >= 16)
-    cache.erase(cache.begin());
-  return cache.emplace(std::move(key), std::move(grammar)).first->second;
+  return cache.Keep(key, std::move(grammar));
 }
 
 JsonConstraint::Thought JsonConstraint::ThoughtAt(const State& state) const {
@@ -2394,14 +2430,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithOptionalReasoning(
     return answer;
   if (opener.empty() || end.empty())
     Invalid("an optional thought grammar needs its tags");
-  static std::mutex mutex;
-  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
+  static GrammarCache<Key> cache(16);
   const Key key{answer, std::string(opener), std::string(end)};
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-      return found->second;
-  }
+  if (auto found = cache.Find(key))
+    return found;
   const bool calls = !answer->reasoning_tool_prefix_.empty();
   // A copy: the rules of `answer` keep their numbers in it.
   auto grammar = std::shared_ptr<JsonConstraint>(
@@ -2439,12 +2471,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithOptionalReasoning(
   }
   grammar->root_ = grammar->rules_.size();
   grammar->rules_.push_back(std::move(roots));
-  const std::lock_guard lock(mutex);
-  if (const auto found = cache.find(key); found != cache.end())
-    return found->second;
-  if (cache.size() >= 16)
-    cache.erase(cache.begin());
-  return cache.emplace(std::move(key), std::move(grammar)).first->second;
+  return cache.Keep(key, std::move(grammar));
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithChannels(
@@ -2459,14 +2486,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithChannels(
   // Shared like the other wrappers, so a schema keeps its token masks from one
   // request to the next.
   using Key = std::pair<std::shared_ptr<const JsonConstraint>, Channels>;
-  static std::mutex mutex;
-  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
+  static GrammarCache<Key> cache(16);
   Key key{answer, channels};
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-      return found->second;
-  }
+  if (auto found = cache.Find(key))
+    return found;
   auto grammar = std::shared_ptr<JsonConstraint>(
       answer ? new JsonConstraint(*answer) : new JsonConstraint());
   auto& rules = grammar->rules_;
@@ -2607,12 +2630,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithChannels(
       written.size() >= start.size()
           ? headers[written.size() - start.size()]
           : rule({{literal(start.substr(written.size())), next_message}});
-  const std::lock_guard lock(mutex);
-  if (const auto found = cache.find(key); found != cache.end())
-    return found->second;
-  if (cache.size() >= 16)
-    cache.erase(cache.begin());
-  return cache.emplace(std::move(key), std::move(grammar)).first->second;
+  return cache.Keep(key, std::move(grammar));
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
@@ -2623,14 +2641,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     return answer;
   using Key = std::tuple<std::shared_ptr<const JsonConstraint>,
                          std::vector<Tool>, bool, bool, ToolFormat>;
-  static std::mutex mutex;
-  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
+  static GrammarCache<Key> cache(16);
   const Key key{answer, tools, required, parallel, format};
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-      return found->second;
-  }
+  if (auto found = cache.Find(key))
+    return found;
   const bool plain_answer = !answer;
   auto grammar = std::shared_ptr<JsonConstraint>(
       new JsonConstraint(answer ? *answer : *Object()));
@@ -2909,20 +2923,18 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   check_capacity(1, 0, 0);
   grammar->root_ = grammar->rules_.size();
   grammar->rules_.push_back(std::move(alternatives));
-  const std::lock_guard lock(mutex);
-  if (const auto found = cache.find(key); found != cache.end())
-    return found->second;
-  if (cache.size() >= 16)
-    cache.erase(cache.begin());
-  return cache.emplace(key, std::move(grammar)).first->second;
+  return cache.Keep(key, std::move(grammar));
 }
 
-JsonConstraint::State JsonConstraint::Expand(State pending) const {
+JsonConstraint::State JsonConstraint::Expand(State pending,
+                                             std::size_t* total) const {
   State output;
   std::size_t work = 0;
   while (!pending.empty()) {
+    if (total != nullptr)
+      ++*total;
     if (++work > kMaxWork || pending.size() + output.size() > kMaxStates)
-      throw std::runtime_error("JSON grammar state limit exceeded");
+      throw ConstraintLimitError();
     auto stack = std::move(pending.back());
     pending.pop_back();
     if (stack.symbols.empty() || (stack.symbols.back() & kLeaf)) {
@@ -2936,7 +2948,7 @@ JsonConstraint::State JsonConstraint::Expand(State pending) const {
       if (stack.used_parameters.empty())
         stack.used_parameters.resize(arguments.required.size());
       if (stack.symbols.size() + 2 > kMaxStack)
-        throw std::runtime_error("JSON grammar stack limit exceeded");
+        throw ConstraintLimitError();
       bool complete = true;
       for (std::size_t word = 0; word < arguments.required.size(); ++word)
         complete &= (stack.used_parameters[word] & arguments.required[word]) ==
@@ -2946,7 +2958,7 @@ JsonConstraint::State JsonConstraint::Expand(State pending) const {
         if (stack.used_parameters[i / 64] & bit)
           continue;
         if (pending.size() + output.size() >= kMaxStates)
-          throw std::runtime_error("JSON grammar state limit exceeded");
+          throw ConstraintLimitError();
         auto next = stack;
         next.used_parameters[i / 64] |= bit;
         next.symbols.push_back(rule);
@@ -2961,7 +2973,7 @@ JsonConstraint::State JsonConstraint::Expand(State pending) const {
     }
     for (const auto& sequence : rules_.at(rule)) {
       if (stack.symbols.size() + sequence.size() > kMaxStack)
-        throw std::runtime_error("JSON grammar stack limit exceeded");
+        throw ConstraintLimitError();
       auto next = stack;
       next.symbols.insert(next.symbols.end(), sequence.rbegin(),
                           sequence.rend());
@@ -2979,6 +2991,14 @@ JsonConstraint::State JsonConstraint::Start() const {
 
 JsonConstraint::State JsonConstraint::Advance(const State& state,
                                               unsigned char byte) const {
+  return Advance(state, byte, nullptr);
+}
+
+JsonConstraint::State JsonConstraint::Advance(const State& state,
+                                              unsigned char byte,
+                                              std::size_t* work) const {
+  if (work != nullptr)
+    *work += state.size();
   State next;
   for (const auto& stack : state) {
     if (stack.symbols.empty())
@@ -3002,7 +3022,7 @@ JsonConstraint::State JsonConstraint::Advance(const State& state,
       next.back().symbols.pop_back();
     }
   }
-  return Expand(std::move(next));
+  return Expand(std::move(next), work);
 }
 
 bool JsonConstraint::Complete(const State& state) const {
@@ -3171,6 +3191,29 @@ ConstraintVocabulary::ConstraintVocabulary(std::uint32_t size,
     next_token_[token] = trie_[node].token;
     trie_[node].token = token;
   }
+  // Every mask walks most of the nodes. In the order of that walk they lie
+  // side by side; in the order of the tokens each step was a cache miss.
+  struct Link {
+    std::uint32_t node;
+    std::uint32_t from;
+    std::uint32_t Node::* place;
+  };
+  std::vector<Node> ordered;
+  ordered.reserve(trie_.size());
+  std::vector<Link> pending{{0, 0, nullptr}};
+  while (!pending.empty()) {
+    const auto [node, from, place] = pending.back();
+    pending.pop_back();
+    const auto index = static_cast<std::uint32_t>(ordered.size());
+    ordered.push_back(trie_[node]);
+    if (place != nullptr)
+      ordered[from].*place = index;
+    if (trie_[node].sibling != UINT32_MAX)
+      pending.push_back({trie_[node].sibling, index, &Node::sibling});
+    if (trie_[node].child != UINT32_MAX)
+      pending.push_back({trie_[node].child, index, &Node::child});
+  }
+  trie_ = std::move(ordered);
 }
 
 bool JsonConstraint::PlainThought(const State& state) const {
@@ -3211,45 +3254,58 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
   // pushdown state once per byte edge would otherwise dominate decode time.
   struct CachedState {
     JsonConstraint::State state;
+    bool numeric;
     std::array<std::uint32_t, 256> next;
-    explicit CachedState(JsonConstraint::State s) : state(std::move(s)) {
+    CachedState(JsonConstraint::State s, bool has_number)
+        : state(std::move(s)), numeric(has_number) {
       next.fill(UINT32_MAX);
     }
   };
+  const auto numeric = [&](const JsonConstraint::State& reached) {
+    return std::ranges::any_of(reached, [&](const auto& stack) {
+      return !stack.symbols.empty() && (stack.symbols.back() & kLexeme) &&
+             !grammar.lexemes_.at(stack.symbols.back() & ~kLexeme)
+                  ->CacheTransitions();
+    });
+  };
   std::deque<CachedState> states;
-  states.emplace_back(JsonConstraint::State{});
-  states.emplace_back(state);
+  states.emplace_back(JsonConstraint::State{}, false);
+  states.emplace_back(state, numeric(state));
   std::map<JsonConstraint::State, std::uint32_t> intern{{{}, 0}, {state, 1}};
   std::size_t work = 0;
+  std::size_t stacks = 0;
+  const auto advance = [&](const JsonConstraint::State& from,
+                           unsigned char byte) {
+    auto next = grammar.Advance(from, byte, &stacks);
+    if (stacks > kMaxMaskStacks)
+      throw ConstraintLimitError();
+    return next;
+  };
   // Numeric predicates retain their scalar text; strings use compact lexer/DFA
   // states. Walk numeric branches with depth-bounded scratch rather than
   // allocating a 256-way transition table for every vocabulary prefix.
   auto direct = [&](auto&& self, std::uint32_t node,
                     const JsonConstraint::State& current) -> void {
     if (++work > kMaxWork)
-      throw std::runtime_error("JSON token mask work limit exceeded");
+      throw ConstraintLimitError();
     for (auto token = trie_[node].token; token != UINT32_MAX;
          token = next_token_[token])
       mask[token] = 1;
     for (auto child = trie_[node].child; child != UINT32_MAX;
          child = trie_[child].sibling) {
-      auto next = grammar.Advance(current, trie_[child].byte);
+      auto next = advance(current, trie_[child].byte);
       if (!next.empty())
         self(self, child, next);
     }
   };
   auto walk = [&](auto&& self, std::uint32_t node,
                   std::uint32_t current) -> void {
-    if (std::ranges::any_of(states[current].state, [&](const auto& stack) {
-          return !stack.symbols.empty() && (stack.symbols.back() & kLexeme) &&
-                 !grammar.lexemes_.at(stack.symbols.back() & ~kLexeme)
-                      ->CacheTransitions();
-        })) {
+    if (states[current].numeric) {
       direct(direct, node, states[current].state);
       return;
     }
     if (++work > kMaxWork)
-      throw std::runtime_error("JSON token mask work limit exceeded");
+      throw ConstraintLimitError();
     for (auto token = trie_[node].token; token != UINT32_MAX;
          token = next_token_[token])
       mask[token] = 1;
@@ -3258,7 +3314,7 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
       const auto byte = trie_[child].byte;
       auto& transition = states[current].next[byte];
       if (transition == UINT32_MAX) {
-        auto next = grammar.Advance(states[current].state, byte);
+        auto next = advance(states[current].state, byte);
         if (states.size() >= 8192 && !intern.contains(next)) {
           // Cache capacity is an optimization limit, not a language limit.
           if (!next.empty())
@@ -3268,7 +3324,8 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
         auto [found, inserted] = intern.emplace(next, states.size());
         transition = found->second;
         if (inserted) {
-          states.emplace_back(std::move(next));
+          const bool has_number = numeric(next);
+          states.emplace_back(std::move(next), has_number);
         }
       }
       if (transition != 0)
@@ -3351,6 +3408,15 @@ bool ConstraintVocabulary::Allows(const JsonConstraint& grammar,
   return true;
 }
 
+std::size_t TokenConstraint::MaskLimit() {
+  static const std::size_t limit = [] {
+    const char* text = std::getenv("SUPERROC_GRAMMAR_MASKS");
+    const long count = text != nullptr ? std::strtol(text, nullptr, 10) : 0;
+    return static_cast<std::size_t>(std::clamp(count, 16L, 512L));
+  }();
+  return limit;
+}
+
 std::shared_ptr<const std::vector<std::uint8_t>> TokenConstraint::Allowed(
     const JsonConstraint::State& state) const {
   auto canonical =
@@ -3370,12 +3436,13 @@ std::shared_ptr<const std::vector<std::uint8_t>> TokenConstraint::Allowed(
   const std::lock_guard lock(mutex_);
   if (const auto found = masks_.find(canonical); found != masks_.end())
     return found->second.mask;
-  if (masks_.size() >= 16) {
+  // A limit of 0 keeps one mask: nothing can be erased from an empty store.
+  if (!masks_.empty() && masks_.size() >= mask_limit) {
     // The mask used longest ago goes: a long string value moves between a few
     // states, and those have to stay. Every request needs the initial mask,
-    // even when the model state is cached. Keep it within the same 16-entry
-    // budget instead of rebuilding the entire vocabulary mask after each
-    // completed native call.
+    // even when the model state is cached. Keep it within the same budget
+    // instead of rebuilding the entire vocabulary mask after each completed
+    // native call.
     masks_.erase(std::ranges::min_element(
         masks_, {}, [&](const auto& entry) -> std::uint64_t {
           return entry.first == initial_state_ ? UINT64_MAX : entry.second.used;

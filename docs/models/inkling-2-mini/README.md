@@ -27,13 +27,13 @@ figure on this page.
 
 ## Serve
 
-The measured setup of release 0.22.7: the tuned recipe and a drafter. For the DSpark drafter, replace the last line with
+The measured setup of release 0.22.7, which ran without a thought: the tuned recipe and a drafter. For the DSpark drafter, replace the last line with
 `--speculative dspark --dspark-model /path/to/dspark-Inkling-2-Mini-Q8_0_Old.gguf -d 7`.
 
 ```sh
 GPU_MAX_HW_QUEUES=2 superroc serve --host 127.0.0.1 --port 8080 llm --recipe tuned -m /path/to/Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf \
   --served-model-name inkling-2-mini --context 65536 \
-  -t 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 --chat-template-kwargs '{"reasoning_strength":"none"}' \
+  -t 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 \
   --speculative dflash2 --dflash-model /path/to/dflash2-inco-Q8_0.gguf -d 7 --min-draft-tokens 1 --draft-policy fixed
 ```
 
@@ -165,7 +165,7 @@ pauses while recent gains are low).
 
 ## Notes
 
-- The chat template is embedded. The reasoning strength is one of `none`, `minimal`, `low`, `medium`, `high` (the default), `xhigh` and `max`, or a number from 0.0 to 0.99; `--chat-template-kwargs '{"reasoning_strength":"none"}'` sets the server default. At `none` (also `0`, `"reasoning_effort": "none"` and `"enable_thinking": false`) the reply holds no thinking: the model would still think at this level, so the engine closes the thought it opens and lets no other open; tool calls keep working. Let such a request show its working when the question needs steps: on 25 school math questions (greedy, one run) it had 23 right when it could, and 6 right when only the final number was allowed, where thinking at the lowest level had 22 and 25. `reasoning_budget_tokens` limits thinking instead of removing it.
+- The chat template is embedded. The reasoning strength is one of `minimal`, `low`, `medium`, `high` (the maker's default; the server starts at `low`), `xhigh` and `max`, or a number above 0, up to 0.99; `--chat-template-kwargs '{"reasoning_strength":"low"}'` sets the server default. The model always thinks, also at 0, the lowest number of its template, so a request for thinking off (`none`, `0`, `"enable_thinking": false`) has no effect. `reasoning_budget_tokens` limits thinking. `SUPERROC_FORCE_THINK_OFF=1` lets a request close the thought all the same; let such a reply show its working when the question needs steps: on 25 school math questions (greedy, one run) it had 23 right when it could, and 6 right when only the final number was allowed, where thinking at the lowest level had 22 and 25.
 - Follow-up turns: `SUPERROC_INK_DSPARK_RESUME=1` (part of the tuned recipe) keeps the drafter running after a prompt-cache restore; on a two-turn chat the second turn's generation went from 44.9 to 51.7 tok/s with the same text.
 - Image input with the drafter loaded needs 0.21.2 or later. Earlier releases read images correctly only without `--speculative`.
 - The DSpark drafter of this model runs under `superroc serve` only: `superroc prompt --speculative dspark` stops with

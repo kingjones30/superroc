@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <span>
 #include <string>
@@ -8,8 +9,20 @@
 #include <vector>
 
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/env.hpp"
 #include "src/core/json.hpp"
 namespace superroc::testing::chat_goldens {
+
+/// The recorded templates and tokens. A program that runs away from the
+/// machine that built it finds them in the directory its driver names.
+inline std::ifstream OpenGoldens() {
+  const char* directory = ::superroc::core::GetEnv("SUPERROC_TEST_FIXTURES");
+  return std::ifstream(
+      directory != nullptr && directory[0] != '\0'
+          ? std::string(directory) + "/chat_template_hf_goldens.json"
+          : std::string(SUPERROC_CHAT_TEMPLATE_HF_GOLDENS),
+      std::ios::binary);
+}
 namespace json = superroc::json;
 inline void Expect(bool condition, std::string_view message) {
   if (!condition) {

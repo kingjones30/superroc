@@ -61,6 +61,29 @@ class DiskGateTest(unittest.TestCase):
                     process.kill()
                 process.communicate(timeout=5)
 
+    def test_full_disk_refuses_only_files_of_the_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache, gate = root / "cache", root / "gate"
+            cache.mkdir()
+            gate.mkdir()
+            environment = {**os.environ, "LD_PRELOAD": str(LIBRARY),
+                           "SUPERROC_TEST_DISK_GATE": str(gate),
+                           "SUPERROC_TEST_DISK_DIRECTORY": str(cache)}
+
+            def write(target):
+                return subprocess.run([sys.executable, "-c", SCRIPT, str(target), "rows"],
+                                      env=environment, capture_output=True, timeout=5)
+
+            self.assertEqual(write(cache / "before").returncode, 0)
+            (gate / "full").touch()
+            refused = write(cache / "during")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(b"No space left", refused.stderr)
+            self.assertEqual(write(root / "elsewhere").returncode, 0)
+            (gate / "full").unlink()
+            self.assertEqual(write(cache / "after").returncode, 0)
+
     def test_disarmed_gate_and_files_outside_private_cache_are_unaffected(self):
         self.run_gate(False, True)
         self.run_gate(True, False)

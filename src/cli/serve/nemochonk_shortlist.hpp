@@ -30,7 +30,7 @@ inline bool BestIsBanned(std::span<const float> row,
 inline bool ShortlistRowServes(std::span<const float> row,
                                const sampling::SamplerState& sampler) {
   const auto& cfg = sampler.config();
-  return SamplesNearTheBest(cfg) && !cfg.constraint &&
+  return SamplesNearTheBest(cfg) && !cfg.shapes_rows() &&
          !cfg.penalties_enabled() && !sampler.logprobs_enabled() &&
          !BestIsBanned(row, sampler);
 }

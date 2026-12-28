@@ -1,20 +1,14 @@
 #pragma once
 
-#include <string_view>
-
-#include "src/core/env.hpp"
+#include "src/core/maker_profile.hpp"
 
 namespace superroc::models {
 
-/// True: with thinking off, an earlier assistant turn without a thought is
-/// written the way the engine opened it, with the closed thought.
-/// SUPERROC_KEEP_CLOSED_THOUGHT=0 writes it as the model's own template does.
+/// Whether an earlier turn that carries no thought is written with the closed
+/// thought that the engine put in front of its answer. Only under
+/// SUPERROC_FORCE_THINK_OFF=1; the makers' templates write none.
 [[nodiscard]] inline bool KeepsClosedThought() {
-  const char* value = core::GetEnv("SUPERROC_KEEP_CLOSED_THOUGHT");
-  if (value == nullptr) {
-    return true;
-  }
-  return std::string_view(value) != "0";
+  return ForceThinkOff();
 }
 
 }  // namespace superroc::models

@@ -1,0 +1,4 @@
+# saved from amdaimax2 on 2026-10-27
+# format: ls -l /dev/accel/
+total 0
+crw-rw---- 1 root render 261, 0 Sep 30 04:53 accel0

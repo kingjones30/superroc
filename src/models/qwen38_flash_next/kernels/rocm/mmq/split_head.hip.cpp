@@ -31,7 +31,7 @@ template<int n>
 __device__ __forceinline__ void HeadRow(const block_q6_K* head,
                                         const block_q8_1* input, int stride,
                                         int nb, int row, float (&sum)[n]) {
-  const int lane = threadIdx.x;
+  const int lane = threadIdx.x & 31;
   const int half = lane / 16;
   const int part = (lane / 8) & 1;
   const block_q6_K* w = head + static_cast<std::size_t>(row) * nb;
@@ -224,7 +224,8 @@ bool SplitHeadMatchesFull(const void* head, int rows, int k,
 }
 
 bool SplitHeadLogits(const void* head, const void* copy, const void* input,
-                     int rows, int n, int k, const float* slack, void* scratch,
+                     int rows, int n, int k, const float* slack,
+                     const std::int32_t* draw_top, void* scratch,
                      SplitHeadTop* top, hipStream_t stream) {
   using namespace qfn_mmq;
   if (!head || !copy || !input || !slack || !scratch || !top ||
@@ -235,6 +236,7 @@ bool SplitHeadLogits(const void* head, const void* copy, const void* input,
   pass.n = n;
   pass.rows = rows;
   pass.device_slack = slack;
+  pass.device_top = draw_top;
   pass.scratch = scratch;
   pass.top = top;
   pass.best = false;

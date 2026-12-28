@@ -965,8 +965,10 @@ PrepareMseWeightsAvx512(
   }
 }
 
-#endif  // x86 vector code selection + weights
 }  // namespace x86
+#endif  // x86 vector code selection + weights (the brace above belongs to the
+        // x86-only `namespace x86` at :805: on another arch that namespace is
+        // not compiled, so the brace must not be either)
 
 // ---- Dispatch wrappers (exact; scalar fallback elsewhere) ----
 [[nodiscard]] inline std::uint8_t ChooseScaleExhaustiveFast(

@@ -196,10 +196,10 @@ int GoldenReasoningCases() {
          "<|system|>Be concise.<|system|>\n# Tools\n\nYou may call one"
          " or more functions to assist with the user query.\n\nYou are"
          " provided with function signatures within <tools></tools> XM"
-         "L tags:\n<tools>\n{\"name\": \"get_weather\", \"description"
+         "L tags:\n<tools>{\"name\": \"get_weather\", \"description"
          "\": \"Get weather\", \"parameters\": {\"type\": \"object\", "
          "\"properties\": {\"city\": {\"type\": \"string\"}}, \"requir"
-         "ed\": [\"city\"]}}\n</tools>\n\nFor each function call, outp"
+         "ed\": [\"city\"]}}</tools>\n\nFor each function call, outp"
          "ut the function name and arguments within the following XML "
          "format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg"
          "_key><arg_value>{arg-value-1}</arg_value>...</tool_call>\n<|"
@@ -224,7 +224,7 @@ int TestClosedThoughtHistory() {
       {ChatRole::kAssistant, "text"},
       {ChatRole::kUser, "B"},
   };
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+  setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
   ChatTemplateOptions off;
   off.add_generation_prompt = true;
   off.enable_thinking = false;
@@ -241,7 +241,7 @@ int TestClosedThoughtHistory() {
   } else {
     std::cout << "PASS flint closed history: P2 starts with P1+text\n";
   }
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
   const auto p2_off = superroc::tokenization::FlintRender(
       std::span<const ChatMessage>(p2_messages.data(), p2_messages.size()),
       std::span<const ChatTool>(tools.data(), tools.size()), off, &error);
@@ -257,11 +257,11 @@ int TestClosedThoughtHistory() {
   ChatTemplateOptions on;
   on.add_generation_prompt = true;
   on.enable_thinking = true;
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
   const auto on0 = superroc::tokenization::FlintRender(
       std::span<const ChatMessage>(p2_messages.data(), p2_messages.size()),
       std::span<const ChatTool>(tools.data(), tools.size()), on, &error);
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "1", 1);
+  setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
   const auto on1 = superroc::tokenization::FlintRender(
       std::span<const ChatMessage>(p2_messages.data(), p2_messages.size()),
       std::span<const ChatTool>(tools.data(), tools.size()), on, &error);
@@ -278,7 +278,7 @@ int TestClosedThoughtHistory() {
 
 int main() {
   // Fixtures stay as the maker's template: no closed thought in earlier turns.
-  setenv("SUPERROC_KEEP_CLOSED_THOUGHT", "0", 1);
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
 #ifndef FLINT_RENDER
   std::cout << "FAIL flint_chat_test: FLINT_RENDER is unset\n";
   return 1;

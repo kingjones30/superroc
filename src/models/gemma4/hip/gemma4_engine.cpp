@@ -24,6 +24,7 @@
 #include "src/core/cache_timeline.hpp"
 #include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/direct_step.hpp"
 #include "src/core/hip/pass_pacer.hpp"
 #include "src/core/hip/split_head_host.hpp"
 #include "src/core/hip/state_memory.hpp"
@@ -35,6 +36,7 @@
 #include "src/models/gemma4/hip/gemma4_kernels.hpp"
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
 #include "src/models/gemma4/hip/gemma4_mtp.hpp"
+#include "src/models/gemma4/hip/gemma4_npu.hpp"
 #include "src/models/gemma4/hip/gemma4_ops.hpp"
 #include "src/models/gemma4/hip/gemma4_router.hpp"
 #include "src/models/gemma4/weights.hpp"
@@ -46,6 +48,7 @@
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen/moe/qwen_moe_prefill.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/npu/npu_request.hpp"
 
 namespace superroc::models::gemma4::gpu {
 namespace {
@@ -133,6 +136,16 @@ std::uint32_t G4DownOrder() {
 bool G4PromptTails() {
   static const bool on = [] {
     const char* e = ::getenv("SUPERROC_G4_PROMPT_TAILS");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+  }();
+  return on;
+}
+
+/// SUPERROC_G4_HALF_ROWS, read once: by default a routed prompt block keeps
+/// 16-bit rows between its kernels; 0 = the F32 path.
+bool G4HalfRows() {
+  static const bool on = [] {
+    const char* e = ::getenv("SUPERROC_G4_HALF_ROWS");
     return e == nullptr || std::strcmp(e, "0") != 0;
   }();
   return on;
@@ -234,6 +247,9 @@ std::string Engine::PromptRouteIdentity() {
   std::string identity = "prompt=" + std::to_string(G4F16PromptMode());
   if (G4LeanAttention()) {
     identity += " attention=lean";
+  }
+  if (G4HalfRows()) {
+    identity += " rows=half";
   }
   switch (G4F16KernelMode()) {
     case 1:
@@ -643,6 +659,7 @@ struct Engine::Impl {
   /// Without `head` it ends with the head's input row `h`.
   bool StepCore(const std::uint32_t* d_token, std::uint32_t token,
                 std::string* error, bool head = true) {
+    const superroc::hip::DirectStep step(stream);
     RecIdx(0);
     chunk_rows = 0;
     const std::size_t H = config.hidden_size;
@@ -935,9 +952,10 @@ struct Engine::Impl {
       return true;
     }
     if (error != nullptr) {
-      *error = std::string(what) + (s == Gemma4Status::kNotImplemented
-                                        ? ": not implemented yet"
-                                        : ": launch failed");
+      *error = std::string(what) +
+               (s == Gemma4Status::kNotImplemented ? ": not implemented yet"
+                : s == Gemma4Status::kNoMemory     ? ": out of memory"
+                                                   : ": launch failed");
     }
     return false;
   }
@@ -1012,6 +1030,12 @@ struct Engine::Impl {
   // the dense FFN's largest cast width (gate/up take H rows in, down takes
   // feed_forward_length in) when that is wider.
   std::size_t pxh_cols{0};
+#if defined(ENGINE_ENABLE_HIP)
+  // The NPU's share of the dense FFN, off unless asked for.
+  std::unique_ptr<Gemma4Npu> npu_;
+  // NPU path's gate, up and GELU rows ([chunk][ff]).
+  float *pn_gate{nullptr}, *pn_up{nullptr}, *pn_h{nullptr};
+#endif
 
   // DFlash2 tap capture (EnableTapCapture): the shared-target drafter reads
   // the residual-stream outputs of these blocks, [row][tap][hidden] F32,
@@ -1179,6 +1203,13 @@ struct Engine::Impl {
         return false;
       }
     }
+    // The dense feed-forward's part for the longest pass, so that no request
+    // has to ask for it when the memory is full. What does not fit now is
+    // asked for by the first pass that needs it.
+    (void)Gemma4ReserveDensePrefill(
+        KernelType(layers.front().gate.type), std::min(n, options.max_context),
+        static_cast<std::uint32_t>(H),
+        static_cast<std::uint32_t>(config.feed_forward_length));
     // The half-precision route is an extra: what does not fit leaves its part
     // of the pass on the 8-bit route, whose buffers are the ones above.
     if (G4F16PromptMode() >= 1) {
@@ -1193,6 +1224,21 @@ struct Engine::Impl {
             static_cast<int>(n), static_cast<int>(config.expert_used_count),
             static_cast<int>(config.expert_count), static_cast<int>(H),
             static_cast<int>(config.expert_feed_forward_length));
+#if defined(ENGINE_ENABLE_HIP)
+    // The NPU path's gate/up/GELU rows; null leaves the pass on the GPU. Half a
+    // gigabyte for the 31B, so only where the NPU is open.
+    if (npu_) {
+      const std::size_t ff = config.feed_forward_length;
+      pn_gate = Alloc<float>(static_cast<std::size_t>(n) * ff, &sb);
+      pn_up = Alloc<float>(static_cast<std::size_t>(n) * ff, &sb);
+      pn_h = Alloc<float>(static_cast<std::size_t>(n) * ff, &sb);
+      if (pn_gate == nullptr || pn_up == nullptr || pn_h == nullptr) {
+        pn_gate = nullptr;
+        pn_up = nullptr;
+        pn_h = nullptr;
+      }
+    }
+#endif
     pf_rows = n;
     return true;
   }
@@ -1415,6 +1461,25 @@ struct Engine::Impl {
     const float eps = config.rms_eps;
     const auto nq32 = static_cast<std::uint32_t>(nq);
     const bool routed = config.expert_count != 0;
+    const bool tails = routed && G4PromptTails();
+    const auto fp4 = [](GgmlType t) {
+      return t == GgmlType::kQ4_0_ROCMFP4 || t == GgmlType::kQ4_0_ROCMFP4_FAST;
+    };
+    bool no_npu = true;
+#if defined(ENGINE_ENABLE_HIP)
+    no_npu = npu_ == nullptr;
+#endif
+    const bool full_keys = !l.full || (FullRope(il).factors == rope_factors &&
+                                       full_prefill_scratch != nullptr);
+    if (G4HalfRows() && routed && tails && G4LeanAttention() &&
+        G4F16PromptMode() >= 3 && experts_f16 && pxh != nullptr && no_npu &&
+        !trace && !CapturesPrompt() && fp4(l.q.type) && fp4(l.k.type) &&
+        fp4(l.o.type) && (l.full || fp4(l.v.type)) && fp4(l.gate.type) &&
+        fp4(l.up.type) && fp4(l.down.type) && (H % 256) == 0 &&
+        (config.feed_forward_length % 64) == 0 && full_keys &&
+        config.feed_forward_length <= pxh_cols) {
+      return BlockRowsHalf(il, pos0, n, error);
+    }
     superroc::hip::LaunchBatchedRMSNorm(px, l.attn_norm, ph, nullptr, n, H, eps,
                                         stream);
     EmitRows(il, "attn_norm", ph, H, n);
@@ -1466,7 +1531,6 @@ struct Engine::Impl {
     // On a routed model one launch each runs the steps after the attention and
     // after the experts, with the arithmetic of the launches they replace; the
     // rows cross memory about half as often. A dense model keeps the launches.
-    const bool tails = routed && G4PromptTails();
     if (tails) {
       if (!Check(Gemma4AttnTailRows(
                      po, px, l.post_attention_norm, l.ffn_norm,
@@ -1488,7 +1552,24 @@ struct Engine::Impl {
       superroc::hip::LaunchBatchedRMSNorm(pattn_out, l.ffn_norm, pm, nullptr, n,
                                           H, eps, stream);
     }
-    if (!Check(Gemma4DenseGeluPrefill(
+    bool npu_done = false;
+#if defined(ENGINE_ENABLE_HIP)
+    // The NPU holds the first channels of gate and up; the GPU the
+    // rest, then the same activation and the whole down. Down's
+    // share is a second step, not built here.
+    if (npu_ && pn_gate != nullptr && pn_up != nullptr && pn_h != nullptr &&
+        npu_->GateUp(il, pm, pn_gate, pn_up, n)) {
+      const std::size_t ff = config.feed_forward_length;
+      const std::size_t elems = static_cast<std::size_t>(n) * ff;
+      if (!Gemma4NpuGelu(pn_gate, pn_up, pn_h, elems, stream) ||
+          !Rows(l.down, pn_h, n, pdense, error)) {
+        return false;
+      }
+      npu_done = true;
+    }
+#endif
+    if (!npu_done &&
+        !Check(Gemma4DenseGeluPrefill(
                    KernelType(l.gate.type), l.gate.p, l.up.p, l.down.p, pm, n,
                    static_cast<std::uint32_t>(H),
                    static_cast<std::uint32_t>(config.feed_forward_length),
@@ -1511,10 +1592,11 @@ struct Engine::Impl {
         return false;
       }
       // One batched F32 router product for the chunk (was one GEMV per row).
-      if (!Check(Gemma4RouterLogitsRows(
-                     prouter_in, static_cast<const float*>(l.gate_inp.p),
-                     static_cast<std::uint32_t>(H),
-                     static_cast<std::uint32_t>(E), n, prouter_logits, stream),
+      if (!Check(Gemma4RouterLogitsRows(prouter_in,
+                                        static_cast<const float*>(l.gate_inp.p),
+                                        static_cast<std::uint32_t>(H),
+                                        static_cast<std::uint32_t>(E), n,
+                                        prouter_logits, stream, pos0),
                  "Gemma4RouterLogitsRows", error)) {
         return false;
       }
@@ -1570,6 +1652,139 @@ struct Engine::Impl {
       return false;
     }
     EmitRows(il, "l_out", px, H, n);
+    if (!tap_layers.empty()) {
+      const std::size_t tap = TapIndex(il);
+      if (tap < tap_layers.size()) {
+        CaptureTaps(px, tap, n, prompt_checks ? tap_verify : tap_prompt);
+        if (il == tap_layers.back()) {
+          (prompt_checks ? tap_verify_rows : tap_prompt_rows) = n;
+        }
+      }
+    }
+    if (hipGetLastError() != hipSuccess) {
+      if (error != nullptr) {
+        *error = HipError("prompt block launch");
+      }
+      return false;
+    }
+    CapturePromptBlock(il, pos0, n);
+    return true;
+  }
+
+  /// BlockRows of a routed block with 16-bit rows between the kernels, in the
+  /// buffers of the F32 path; `px`, the attention sum and the router input stay
+  /// F32.
+  bool BlockRowsHalf(std::uint32_t il, std::uint32_t pos0, std::uint32_t n,
+                     std::string* error) {
+    const DevLayer& l = layers[il];
+    const std::size_t H = config.hidden_size;
+    const std::size_t nq = config.num_heads;
+    const float eps = config.rms_eps;
+    const auto nq32 = static_cast<std::uint32_t>(nq);
+    if (!Check(Gemma4NormRowsHalf(px, l.attn_norm, eps, H, n, pxh, stream),
+               "Gemma4NormRowsHalf", error)) {
+      return false;
+    }
+    pxh_ready = true;
+    if (!Rows(l.q, px, n, pq, error, true) ||
+        !Rows(l.k, px, n, pk, error, true)) {
+      return false;
+    }
+    if (l.full) {
+      const Gemma4RopeParams rope = FullRope(il);
+      if (!Check(Gemma4QkNormRopeWriteFull(pq, pk, l.q_norm, eps, rope, pos0, n,
+                                           nq32, planes[il], stream),
+                 "Gemma4QkNormRopeWriteFull", error) ||
+          !Check(
+              Gemma4AttnFullPrefill(
+                  pq, planes[il], l.k_norm, rope, pos0, n, nq32, pattn,
+                  rope.factors == rope_factors ? full_prefill_scratch : nullptr,
+                  full_prefill_scratch_bytes, full_rot_pairs, stream,
+                  G4LeanAttention(), true),
+              "Gemma4AttnFullPrefill", error)) {
+        return false;
+      }
+    } else {
+      if (!Rows(l.v, px, n, pv, error, true)) {
+        return false;
+      }
+      const Gemma4RopeParams rope{config.rope_freq_base_swa, nullptr,
+                                  static_cast<std::uint32_t>(l.head_dim)};
+      if (!Check(Gemma4QkNormRopeWriteSliding(pq, pk, pv, l.q_norm, l.k_norm,
+                                              eps, rope, pos0, n, nq32,
+                                              rings[il], stream),
+                 "Gemma4QkNormRopeWriteSliding", error) ||
+          !Check(Gemma4AttnSlidingPrefill(pq, rings[il], pos0, n, nq32, pattn,
+                                          stream, G4LeanAttention(), true),
+                 "Gemma4AttnSlidingPrefill", error)) {
+        return false;
+      }
+    }
+    const std::size_t qw = nq * static_cast<std::size_t>(l.head_dim);
+    const bool fast_o = l.o.type == GgmlType::kQ4_0_ROCMFP4_FAST;
+    if (!Gemma4HalfGemm(l.o.p, reinterpret_cast<const __half*>(pattn),
+                        reinterpret_cast<__half*>(po), ph, n,
+                        static_cast<std::uint32_t>(H),
+                        static_cast<std::uint32_t>(qw), fast_o, stream)) {
+      if (error != nullptr) {
+        *error = "Gemma4HalfGemm: launch failed";
+      }
+      return false;
+    }
+    if (!Check(Gemma4AttnTailRowsHalf(
+                   reinterpret_cast<const __half*>(po), px,
+                   l.post_attention_norm, l.ffn_norm, l.gate_inp_scale,
+                   1.0F / std::sqrt(static_cast<float>(H)), l.pre_ffw_norm_2,
+                   eps, H, n, pattn_out, reinterpret_cast<__half*>(pm),
+                   prouter_in, reinterpret_cast<__half*>(pmoe_in), stream),
+               "Gemma4AttnTailRowsHalf", error)) {
+      return false;
+    }
+    if (!Check(Gemma4DenseGeluPrefillHalf(
+                   KernelType(l.gate.type), l.gate.p, l.up.p, l.down.p,
+                   reinterpret_cast<const __half*>(pm), n,
+                   static_cast<std::uint32_t>(H),
+                   static_cast<std::uint32_t>(config.feed_forward_length), pxh,
+                   reinterpret_cast<__half*>(pdense), ph, stream),
+               "Gemma4DenseGeluPrefillHalf", error)) {
+      return false;
+    }
+    pxh_ready = false;
+    const std::size_t E = config.expert_count;
+    const std::size_t K = config.expert_used_count;
+    if (!Check(Gemma4RouterLogitsRows(
+                   prouter_in, static_cast<const float*>(l.gate_inp.p),
+                   static_cast<std::uint32_t>(H), static_cast<std::uint32_t>(E),
+                   n, prouter_logits, stream, pos0),
+               "Gemma4RouterLogitsRows", error)) {
+      return false;
+    }
+    if (!Check(Gemma4RouteRows(prouter_logits, l.down_exps_scale, n,
+                               static_cast<std::uint32_t>(E),
+                               static_cast<std::uint32_t>(K), proute_ids,
+                               proute_w, stream),
+               "Gemma4RouteRows", error)) {
+      return false;
+    }
+    if (!Check(
+            Gemma4ExpertGeluPrefill(
+                KernelType(l.gate_up_exps.type), l.gate_up_exps.p,
+                l.down_exps.p, nullptr, proute_ids, proute_w, n,
+                static_cast<std::uint32_t>(K), static_cast<std::uint32_t>(E),
+                static_cast<std::uint32_t>(H),
+                static_cast<std::uint32_t>(config.expert_feed_forward_length),
+                pmoe, stream, experts_f16,
+                reinterpret_cast<const __half*>(pmoe_in)),
+            "Gemma4ExpertGeluPrefill", error)) {
+      return false;
+    }
+    if (!Check(Gemma4FfnTailRowsHalf(
+                   pmoe, reinterpret_cast<const __half*>(pdense), pattn_out,
+                   l.post_ffw_norm_1, l.post_ffw_norm_2, l.post_ffw_norm,
+                   l.layer_output_scale, eps, H, n, px, stream),
+               "Gemma4FfnTailRowsHalf", error)) {
+      return false;
+    }
     if (!tap_layers.empty()) {
       const std::size_t tap = TapIndex(il);
       if (tap < tap_layers.size()) {
@@ -2430,6 +2645,10 @@ StateCopy& StateCopy::operator=(StateCopy&& other) noexcept {
   return *this;
 }
 
+std::size_t StateCopy::SharedBytes() const noexcept {
+  return prefix != nullptr ? prefix->Bytes() : 0;
+}
+
 bool StateCopy::CopyTo(std::span<std::uint8_t> out, std::string* error) const {
   auto fail = [&](const char* why) {
     if (error != nullptr) {
@@ -2600,6 +2819,36 @@ bool Engine::SaveSnapshotBehind(std::uint32_t p, StateCopy& out,
     return false;
   }
   return e.SaveState(p, out, error_msg);
+}
+
+bool Engine::PromptRowLogits(std::uint32_t row, std::span<float> logits,
+                             std::string* error_msg) {
+  Impl& e = *impl_;
+  const Config& c = e.config;
+  if (row >= e.chunk_rows || logits.size() != c.vocab_size) {
+    if (error_msg != nullptr) {
+      *error_msg = "no prompt pass holds this row";
+    }
+    return false;
+  }
+  const std::size_t H = c.hidden_size;
+  superroc::hip::LaunchRMSNorm(e.px + static_cast<std::size_t>(row) * H,
+                               e.output_norm, e.h, H, c.rms_eps, e.stream);
+  e.Gemv(e.embd, e.h, e.logits);
+  if (!e.Check(Gemma4Softcap(e.logits, c.vocab_size, c.final_logit_softcapping,
+                             e.stream),
+               "Gemma4Softcap", error_msg)) {
+    return false;
+  }
+  if (hipMemcpyAsync(logits.data(), e.logits, logits.size_bytes(),
+                     hipMemcpyDeviceToHost, e.stream) != hipSuccess ||
+      hipStreamSynchronize(e.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = HipError("logits copy");
+    }
+    return false;
+  }
+  return true;
 }
 
 bool Engine::Impl::SaveState(std::uint32_t P, StateCopy& out,
@@ -3029,6 +3278,28 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
       return fail(error);
     }
   }
+#if defined(ENGINE_ENABLE_HIP)
+  // No gain measured on a real NPU yet, so no user is offered it.
+  if (::superroc::npu::UnofferedPathRequested("SUPERROC_GEMMA_NPU")) {
+    // The dense gate/up only.
+    std::vector<Gemma4NpuLayer> npu_layers;
+    npu_layers.reserve(e.layers.size());
+    for (const DevLayer& d : e.layers) {
+      Gemma4NpuLayer nl;
+      nl.gate = d.gate.p;
+      nl.up = d.up.p;
+      nl.gate_type = d.gate.type;
+      nl.up_type = d.up.type;
+      npu_layers.push_back(nl);
+    }
+    std::string why;
+    e.npu_ =
+        Gemma4Npu::Create(*config, npu_layers, kPromptChunk, e.stream, &why);
+    if (e.npu_ == nullptr && why != "off") {
+      std::fprintf(stderr, "superroc: npu prefill off: %s\n", why.c_str());
+    }
+  }
+#endif
   // The weights stay on the device; the mapping is no longer read. The
   // widest reduction of the uploaded projections sizes both warm-ups: the full
   // blocks' output projection or the dense feed-forward's second product.
@@ -3420,6 +3691,9 @@ bool Engine::Verify(const std::int32_t* tokens, std::uint32_t n,
       return false;
     }
   }
+  std::optional<superroc::hip::DirectStep> direct_step;
+  if (n <= Impl::kStepRows)
+    direct_step.emplace(e.stream);
   if (hipMemcpyAsync(e.verify_ids, ids, n * sizeof(std::uint32_t),
                      hipMemcpyHostToDevice, e.stream) != hipSuccess) {
     if (error_msg != nullptr) {
@@ -4162,11 +4436,17 @@ bool Engine::Prefill(const std::int32_t* tokens, std::size_t count,
     }
     return false;
   }
+#if defined(ENGINE_ENABLE_HIP)
+  if (e.npu_ != nullptr) {
+    e.npu_->SetStream(e.stream);
+  }
+#endif
   const std::size_t H = c.hidden_size;
   std::size_t done = 0;
   while (done < count) {
     const auto n = static_cast<std::uint32_t>(
         std::min<std::size_t>(count - done, kPromptChunk));
+    e.chunk_rows = 0;  // px takes this chunk's rows from here on
     if (G4PromptQueue()) {
       if (hipMemcpyAsync(e.pids, tokens + done, n * sizeof(std::int32_t),
                          hipMemcpyHostToDevice, e.stream) != hipSuccess) {
@@ -4192,6 +4472,11 @@ bool Engine::Prefill(const std::int32_t* tokens, std::size_t count,
       return false;
     }
     e.EmitRows(-1, "inp_scaled", e.px, H, n);
+#if defined(ENGINE_ENABLE_HIP)
+    if (e.npu_ != nullptr) {
+      e.npu_->ResetPass();
+    }
+#endif
     for (std::uint32_t il = 0; il < c.block_count; ++il) {
       const auto go = e.pacer.BeforeLayer(il, e.stream);
       if (go != superroc::hip::PassPacer::Go::kOn) {
@@ -4265,6 +4550,14 @@ bool Engine::Prefill(const std::int32_t* tokens, std::size_t count,
       }
       return false;
     }
+#if defined(ENGINE_ENABLE_HIP)
+    if (e.npu_ != nullptr && !e.npu_->EndPass(n)) {
+      if (error_msg != nullptr) {
+        *error_msg = "npu prefill failed";
+      }
+      return false;
+    }
+#endif
   }
   return true;
 }

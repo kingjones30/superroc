@@ -402,6 +402,12 @@ public:
                              std::vector<float>* out,
                              std::string* error_msg = nullptr) const;
 
+  /// The same for up to eight head rows at once ([count][hidden] in,
+  /// [count][vocab] out): the head's weights are read once for all of them.
+  [[nodiscard]] bool HeadRows(std::span<const float> rows,
+                              std::vector<float>* out,
+                              std::string* error_msg = nullptr) const;
+
   /// Tokens forwarded so far: the next position.
   [[nodiscard]] std::uint32_t Position() const noexcept { return position_; }
   /// Rows written to the trailing prediction block's own cache.

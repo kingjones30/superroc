@@ -6,6 +6,7 @@
 #include <string>
 
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
+#include "src/core/hip/direct_step.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"  // GLIMMER
@@ -23,6 +24,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   if (pos >= arena_.GetMaxContext()) {
     throw std::length_error("token position exceeds the GPU context length");
   }
+  const DirectStep step(arena_.stream);
 
   if (replaying_ssm_state_ && !compute_logits) {
     // LFM2 has no DeltaNet replay log: its committed rows are re-run
@@ -41,6 +43,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
 
   arena_.MarkSsmReplayPosition(pos);
   last_hidden_offset_ = 0;
+  // A step is not a prompt pass: a row of the one before is gone.
+  prompt_pass_rows_ = 0;
+  prompt_pass_first_ = 0;
   const auto& config = weights_.config;
   const std::size_t sequence_length = static_cast<std::size_t>(pos) + 1;
   const bool use_split_k_decode = detail::IsSplitKDecodeAttentionSupported(

@@ -60,6 +60,15 @@ Run again with `--speculative off` for AR. `--case ram` or `--case disk` selects
 only that lifecycle. Commands, startup times, request timings, responses and logs
 remain in the output directory. This check stays outside hosted model CI.
 
+`cache_expiry.py` checks `--cache-disk-expire-days` against a running server, with
+any model that saves conversations to the disk: a server that is idle for days
+keeps its directory, a stopped one loses it after the given days only.
+
+```sh
+python3 tests/functional/cache_expiry.py --output /tmp/cache-expiry -- \
+  /path/to/production/superroc serve llm --model /path/to/model.gguf --context 8192
+```
+
 The cluster workflow uses [impact.json](impact.json) to select suites from changed
 paths. Inspect a plan locally without running SuperROC:
 
@@ -515,6 +524,20 @@ nix develop -c python3 tests/functional/cache_lifecycle.py \
   --output /tmp/cache-lifecycle --fault-library build/cpu-test/libcache_disk_faults.so -- \
   /path/to/production/superroc serve llm --model /path/to/model.gguf \
   --context 32768 --sessions 1 --think off --speculative off
+```
+
+`cache_shared_rows.py` compares saved conversations that share their rows
+(`SUPERROC_KVC_SHARED=1`) with whole copies. One growing chat of 11 to 14 turns
+runs both ways through a restart, a second server on the same directory, a
+server killed while it writes and a full disk; every reply and every number of
+cached tokens has to be the same. It prints what each save wrote. The fault
+library is the same, and `--no-second-server` is for models that do not fit in
+memory twice. With `--damage-packs` the test has to fail:
+
+```sh
+nix develop -c python3 tests/functional/cache_shared_rows.py \
+  --output /tmp/cache-shared-rows --fault-library build/cpu-test/libcache_disk_faults.so -- \
+  /path/to/production/superroc serve llm --model /path/to/model.gguf --context 65536
 ```
 
 Repeat `--case restart|tiered|oversized|crash|side-traffic` to select cases. `restart` models

@@ -226,7 +226,8 @@ inline bool IsLeanOrStrixLean(Recipe r) {
   Type fb = t;
   switch (t) {
     case (Type)100: case (Type)101: case (Type)130: case (Type)131:
-    case (Type)132: case (Type)133: fb = (Type)2; break;   // Q4_0
+    case (Type)132: case (Type)133: case (Type)134: case (Type)135:
+      fb = (Type)2; break;                                    // Q4_0
     case (Type)120: case (Type)121: fb = (Type)2; break;   // G4 -> Q4_0 (behaves like 100/101)
     case (Type)13: fb = (Type)7; break;                     // Q5_1 (ggml type 7)
     case (Type)14: fb = (Type)8; break;                     // Q8_0

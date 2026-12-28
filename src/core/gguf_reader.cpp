@@ -251,6 +251,14 @@ std::unique_ptr<GgufReader> GgufReader::ResolveFp4Steps(
         tensor.type = GgmlType::kQ4_0_ROCMFP4_FAST;
         own = 3;
         break;
+      case GgmlType::kQ4_0_ROCMFP4_STEPS4:
+        tensor.type = GgmlType::kQ4_0_ROCMFP4;
+        own = 4;
+        break;
+      case GgmlType::kQ4_0_ROCMFP4_FAST_STEPS4:
+        tensor.type = GgmlType::kQ4_0_ROCMFP4_FAST;
+        own = 4;
+        break;
       default:
         continue;
     }
@@ -989,10 +997,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     std::string* error_msg, std::span<const std::filesystem::path> declared) {
   const auto split_count = first->GetMetadataUint32("split.count").value_or(1U);
   const auto split_no = first->GetMetadataUint32("split.no");
-  const auto total_tensor_count =
-      first->GetMetadataUint64("split.tensors.count");
-  if (!split_no.has_value() || *split_no >= split_count ||
-      !total_tensor_count.has_value()) {
+  if (!split_no.has_value() || *split_no >= split_count) {
     if (error_msg != nullptr) {
       *error_msg = "Invalid split GGUF metadata in " + path.string();
     }
@@ -1045,7 +1050,19 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
 
   const auto architecture =
       shards[0]->GetMetadataString("general.architecture");
+  // Validate every declared total, regardless of the entry shard.
+  std::optional<std::uint64_t> total_tensor_count;
   for (std::uint32_t i = 0; i < split_count; ++i) {
+    if (shards[i]->FindMetadata("split.tensors.count")) {
+      const auto total = shards[i]->GetMetadataUint64("split.tensors.count");
+      if (!total || (total_tensor_count && total != total_tensor_count)) {
+        if (error_msg)
+          *error_msg = "Invalid or inconsistent split.tensors.count in " +
+                       build_path(i).string();
+        return nullptr;
+      }
+      total_tensor_count = total;
+    }
     const auto shard_no = shards[i]->GetMetadataUint32("split.no");
     const auto shard_count = shards[i]->GetMetadataUint32("split.count");
     const auto shard_architecture =
@@ -1061,6 +1078,12 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
       }
       return nullptr;
     }
+  }
+
+  if (!total_tensor_count) {
+    if (error_msg)
+      *error_msg = "Missing split.tensors.count in GGUF shard set";
+    return nullptr;
   }
 
   auto combined = std::unique_ptr<GgufReader>(new GgufReader());

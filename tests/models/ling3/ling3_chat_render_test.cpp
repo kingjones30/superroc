@@ -68,7 +68,7 @@ int main() {
   };
 
   // (a) A request that sets no reasoning field: the template thinks.
-  Golden("golden-default", chat, {}, chat::kThinksByDefault,
+  Golden("golden-default", chat, {}, true,
          "<role>SYSTEM</role>Be concise.\ndetailed thinking on<|role_e"
          "nd|><role>HUMAN</role>What is 2+2?<|role_end|><role>ASSISTAN"
          "T</role>\n<think>");

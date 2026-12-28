@@ -31,9 +31,14 @@ public:
   /// Row-major out[n][m] = input[n][k] * weights[m][k]^T.
   /// Input rows are input_pitch elements apart (0: k). Only the shapes of
   /// TakesPitch accept padded rows.
+  /// `position` is the first row's place in its text. With it, Flash-Next's own
+  /// BF16 projections give a row the same bits in every pass that reads it:
+  /// those of a pass from the start of the text. Without it (-1) they are the
+  /// library's, which depend on the row's place in the pass.
   [[nodiscard]] bool Gemm(const void* weights, const void* input, float* out,
                           hipDataType type, int m, int n, int k,
-                          std::string* error_msg, int input_pitch = 0);
+                          std::string* error_msg, int input_pitch = 0,
+                          std::int64_t position = -1);
   [[nodiscard]] static bool TakesPitch(hipDataType type, int m, int k);
   /// Gemm through the library kernel even where DenseBf16Gemm reproduces it
   /// (tests compare the two).

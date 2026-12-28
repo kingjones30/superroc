@@ -1,0 +1,5 @@
+# saved from amdaimax2 on 2026-10-27 (kernel 7.0.0-34-generic)
+# format: /proc/modules
+amdgpu 21188608 0 - Live 0x0000000000000000
+amdxdna 167936 0 - Live 0x0000000000000000
+amd_pmf 126976 1 amdxdna, Live 0x0000000000000000

@@ -692,6 +692,7 @@ Memory Allocate(std::size_t rows, int width, std::size_t beside,
   memory.scratch = p + copy;
   memory.top = reinterpret_cast<Top*>(p + copy + scratch);
   memory.slack = reinterpret_cast<float*>(p + copy + scratch + top);
+  memory.draw_top = reinterpret_cast<std::int32_t*>(memory.slack + 1);
   memory.list = reinterpret_cast<std::int32_t*>(p + copy + scratch + top + 256);
   return memory;
 }

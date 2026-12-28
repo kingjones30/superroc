@@ -38,8 +38,8 @@ std::uint32_t PromptBatchCap(const core::ModelConfig& config,
   constexpr auto kWidest = QwenExecutionPolicy::kPromptBatch;
   if (config.inkling2)
     return std::max(kWidest, models::inkling2::Inkling2PrefillChunk());
-  return std::clamp(policy.prompt_batch, QwenExecutionPolicy::kMinPromptBatch,
-                    kWidest);
+  return QwenExecutionPolicy::LongestPass(std::clamp(
+      policy.prompt_batch, QwenExecutionPolicy::kMinPromptBatch, kWidest));
 }
 constexpr std::array<std::uint8_t, 8> kCompactSnapshotMagic = {
     'G', 'Q', 'K', 'V', 'S', 'N', 'P', '1'};
@@ -1066,6 +1066,33 @@ std::size_t QwenGpuSnapshot::CompactPayloadBytes() const {
       .total_bytes;
 }
 
+std::vector<std::pair<std::size_t, std::size_t>>
+QwenGpuSnapshot::CompactGrowingRows() const {
+  // Both layouts begin with the K plane and then the V plane, each with
+  // `valid_context_` positions per layer and head. Glimmer mixes its windows
+  // into them; layers with a window have none that grow, which costs nothing.
+  const std::size_t position_bytes =
+      is_inkling_ ? inkling_head_dim_ * sizeof(std::uint16_t)
+                  : kv_position_bytes_;
+  std::vector<std::pair<std::size_t, std::size_t>> out;
+  if (glimmer_ring_ || position_bytes == 0)
+    return out;
+  const std::size_t element_bytes =
+      is_inkling_ || kv_storage_ == QwenKvCacheStorage::kFp16
+          ? sizeof(std::uint16_t)
+      : kv_storage_ == QwenKvCacheStorage::kInt8 ? sizeof(std::int8_t)
+                                                 : sizeof(float);
+  const std::size_t rows =
+      CheckedMultiply(is_inkling_ ? inkling_full_slots_ : attention_layers_,
+                      CheckedMultiply(kv_width_, element_bytes)) /
+      position_bytes;
+  const std::size_t bytes = CheckedMultiply(valid_context_, position_bytes);
+  for (std::size_t row = 0; row < 2 * rows; ++row)
+    out.emplace_back(kCompactSnapshotHeaderBytes + CheckedMultiply(row, bytes),
+                     bytes);
+  return out;
+}
+
 std::size_t QwenGpuSnapshot::SerializeCompact(
     std::span<std::uint8_t> destination) const {
   if (is_inkling_) {
@@ -1755,6 +1782,12 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   return usage;
 }
 
+std::uint32_t QwenGpuArena::PromptRows(const core::ModelConfig& config,
+                                       std::uint32_t max_context,
+                                       const QwenExecutionPolicy& policy) {
+  return std::min(max_context, PromptBatchCap(config, policy));
+}
+
 std::size_t QwenGpuArena::EstimateLaterBytes(const core::ModelConfig& config,
                                              std::uint32_t max_context,
                                              QwenExecutionPolicy policy,
@@ -1803,7 +1836,8 @@ std::size_t QwenGpuArena::EstimateLaterBytes(const core::ModelConfig& config,
         {hidden, config.AttentionSize(), config.intermediate_size,
          config.expert_shared_feed_forward_length});
     AddAllocation(
-        CheckedMultiply(policy.prompt_batch, CheckedSum(widest, hidden)),
+        CheckedMultiply(QwenExecutionPolicy::LongestPass(policy.prompt_batch),
+                        CheckedSum(widest, hidden)),
         sizeof(std::uint16_t), &bytes);
   }
   if ((config.flint && FlintKv8DecodeEnabled()) ||
@@ -2556,6 +2590,73 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
       snapshot->payload_bytes_, timeline_alloc - timeline_start,
       core::CacheTimelineNowMs() - timeline_alloc);
   return snapshot;
+}
+
+// Rows and scales bytes one payload counts for a KV segment: the same
+// formulas the capture above uses for payload_bytes_. Chained segments tile
+// the snapshot's rows, so their bytes sum to the payload's KV part.
+void QwenGpuSnapshot::AppendKvSegments(
+    std::vector<std::pair<const void*, std::size_t>>& out) const {
+  if (glimmer_ring_) {
+    // A split-ring snapshot chains only the full-width layers' rows; the
+    // kept windows live in its own buffer, never in the map.
+    std::size_t full_layers = 0;
+    for (const auto rows : glimmer_rows_) {
+      if (rows == max_context_)
+        ++full_layers;
+    }
+    for (auto* segment = kv_.get(); segment != nullptr;
+         segment = segment->previous.get()) {
+      const std::size_t positions = segment->end - segment->begin;
+      out.emplace_back(
+          segment, CheckedMultiply(
+                       CheckedMultiply(CheckedMultiply(2, full_layers),
+                                       CheckedMultiply(positions, kv_width_)),
+                       sizeof(float)));
+    }
+    return;
+  }
+  if (compact_swa_ && !compact_chain_) {
+    // One window-compact segment, never chained: the compact payload whole.
+    if (kv_ != nullptr)
+      out.emplace_back(kv_.get(), CheckedMultiply(swa_plane_bytes_, 2));
+    return;
+  }
+  const std::size_t scale_bytes_per_position =
+      kv_storage_ == QwenKvCacheStorage::kInt8
+          ? CheckedMultiply(kv_width_ / kQwenQ8BlockSize, sizeof(std::uint16_t))
+          : 0;
+  for (auto* segment = kv_.get(); segment != nullptr;
+       segment = segment->previous.get()) {
+    const std::size_t positions = segment->end - segment->begin;
+    std::size_t bytes = CheckedMultiply(
+        2, CheckedMultiply(kv_plane_rows_,
+                           CheckedMultiply(positions, kv_position_bytes_)));
+    if (scale_bytes_per_position != 0) {
+      bytes = CheckedSum(
+          bytes,
+          CheckedMultiply(
+              2, CheckedMultiply(
+                     kv_plane_rows_,
+                     CheckedMultiply(positions, scale_bytes_per_position))));
+    }
+    out.emplace_back(segment, bytes);
+  }
+  if (kv_window_ != nullptr) {
+    // Incremental window-compact: the full layers' rows chain above, every
+    // sliding window is copied whole into this snapshot's own segment.
+    std::size_t kept = 0;
+    for (const auto window : swa_windows_) {
+      if (window == 0)
+        continue;
+      kept =
+          CheckedSum(kept, valid_context_ <= window ? valid_context_ : window);
+    }
+    out.emplace_back(
+        kv_window_.get(),
+        CheckedMultiply(CheckedMultiply(CheckedMultiply(2, kept), kv_width_),
+                        sizeof(float)));
+  }
 }
 
 void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
@@ -3431,7 +3532,7 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
                            QwenExecutionPolicy policy)
     : config_(config),
       max_context_(std::max(max_context, 1U)),
-      max_batch_(std::min(max_context_, PromptBatchCap(config, policy))),
+      max_batch_(PromptRows(config, max_context_, policy)),
       policy_(policy),
       incremental_snapshots_(CacheDeltaEnabled()),
       restore_skip_(CacheRestoreSkipEnabled()) {

@@ -33,6 +33,7 @@
 #include "src/cli/serve/longer_prefix_price.hpp"
 #include "src/cli/serve/reasoning_tags.hpp"
 #include "src/core/json.hpp"
+#include "src/core/reasoning_fields.hpp"
 #include "src/models/flint/flint_chat.hpp"
 #include "src/models/ling3/snapshot_size.hpp"
 #include "src/models/qwen/control_tokens.hpp"
@@ -441,37 +442,6 @@ void TestPromptCountingValidatesCapabilitiesBeforeInference() {
   Expect(stats->states_created == 0 && stats->prefill_spans.empty() &&
              stats->advanced_tokens.empty(),
          "counting never creates execution state or runs inference");
-}
-
-void TestThinkingSwitchIsReadFromThePrompt() {
-  class Runner final : public FakeRunner {
-  public:
-    explicit Runner(bool prompt, bool budget)
-        : FakeRunner(std::make_shared<FakeStats>()),
-          prompt_(prompt),
-          budget_(budget) {}
-    [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
-        const ChatRequest& request) const override {
-      auto tokens = FakeRunner::RenderAndTokenize(request);
-      if (prompt_ && request.reasoning.enabled == false)
-        tokens->push_back(1);
-      return tokens;
-    }
-    [[nodiscard]] bool ThinkingOffNeedsBudget(
-        const ChatRequest& request) const override {
-      return budget_ && request.reasoning.enabled == false;
-    }
-
-  private:
-    bool prompt_;
-    bool budget_;
-  };
-  Expect(!Runner(false, false).HasThinkingSwitch(),
-         "a template that says the same for both has no switch");
-  Expect(Runner(true, false).HasThinkingSwitch(),
-         "a template that closes the thought has a switch");
-  Expect(Runner(false, true).HasThinkingSwitch(),
-         "a thought the engine keeps closed is a switch");
 }
 
 void TestBoundedPrefillDecodeAndPrefixReuse() {
@@ -3838,6 +3808,9 @@ void TestPreparedConstraintVocabularyKeepsGrammarBehavior() {
   Expect(prepared.BindConstraint(other)->vocabulary == binding->vocabulary &&
              prepared.builds == 1,
          "constrained requests reuse the prepared vocabulary");
+  Expect(prepared.BindConstraint(other) != binding &&
+             prepared.BindConstraint(grammar) == binding,
+         "each grammar has a mask store of its own, and finds it again");
   const auto reference = lazy.BindConstraint(grammar);
   Expect(lazy.builds == 1, "without preparation the first binding builds it");
   // {"keyword":"ab","n":12} in mixed single- and multi-byte pieces.
@@ -4738,11 +4711,6 @@ void TestThinkingControlsHoldWithToolsAndJson() {
     Expect(early.Write("<think>a" + call) == "<think>a" + call,
            "a call ends the thought and nothing is forced into it");
   }
-  using superroc::server::MayThink;
-  Expect(MayThink(ShellRequest({}, {})) && MayThink(ShellRequest(true, 3)) &&
-             !MayThink(ShellRequest(false, {})) &&
-             !MayThink(ShellRequest(true, 0)),
-         "off and a budget of nothing close the thought in the prompt");
   // Nothing is written into the text of an answer or into the client's data.
   ThoughtReply prose(runner, ShellRequest(false, {}), "", Initial::kAuto);
   Expect(prose.Write("Use the tag") == "Use the tag" &&
@@ -4978,8 +4946,8 @@ void TestThinkingControlsOfAChannelHeader() {
     ChannelRunner()
         : ThoughtRunner(superroc::server::Gemma4ReasoningTags(),
                         Format::kQwen) {}
-    bool ThinksByDefault() const override {
-      return superroc::server::kGemma4ThinksByDefault;
+    superroc::MakerModel Maker() const override {
+      return superroc::MakerModel::kGemma4;
     }
   };
   const ChannelRunner runner;
@@ -5275,6 +5243,192 @@ void TestAnswerWatchOfAFamily() {
   constexpr std::string_view kAnswers =
       "<think>so B.</think>so B. thus B. so B.";
   Expect(write(kAnswers) == kAnswers, "only the thought is read");
+}
+
+// "Off" has no effect on a model whose maker has none: nothing in the sampler
+// closes its thought, unless the operator forces it. A limit above 0 is the
+// client's own and does.
+void TestOffLeavesTheThoughtAlone() {
+  class MakerRunner final : public ThoughtRunner {
+  public:
+    explicit MakerRunner(superroc::MakerModel maker)
+        : ThoughtRunner(superroc::server::FlintReasoningTags()),
+          maker_(maker) {}
+    superroc::MakerModel Maker() const override { return maker_; }
+
+  private:
+    superroc::MakerModel maker_;
+  };
+  using superroc::MakerModel;
+  const auto closes = [](MakerModel model, superroc::ReasoningOptions wish) {
+    superroc::ReasoningOptions server;
+    server.maker = &superroc::MakerProfileOf(model);
+    superroc::ApplyReasoningDefaults(server, &wish);
+    const MakerRunner runner(model);
+    ChatRequest request({{superroc::tokenization::ChatRole::kUser, "Hello"}});
+    request.reasoning = wish;
+    superroc::sampling::SamplingConfig config;
+    superroc::server::ArmReasoningControls(runner, request, Initial::kAuto, {},
+                                           &config);
+    return config.reasoning_budget != nullptr;
+  };
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
+  for (const auto model :
+       {MakerModel::kFlint, MakerModel::kInkling2, MakerModel::kNemoChonk,
+        MakerModel::kGlimmer1, MakerModel::kGlimmer15, MakerModel::kLfm25}) {
+    const std::string name(superroc::MakerProfileOf(model).name);
+    Expect(!closes(model, {.enabled = false}) &&
+               !closes(model, {.budget_tokens = 0}) && !closes(model, {}),
+           name + ": off closes nothing");
+    Expect(closes(model, {.budget_tokens = 50}) &&
+               closes(model, {.enabled = false, .budget_tokens = 50}),
+           name + ": a limit above 0 still ends the thought");
+    setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
+    Expect(closes(model, {.enabled = false}) &&
+               closes(model, {.budget_tokens = 0}) && !closes(model, {}),
+           name + ": forced off closes the thought");
+    setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
+  }
+  Expect(closes(MakerModel::kGemma4, {.enabled = false}),
+         "Gemma 4 has an off, and it holds");
+}
+
+// A model without an off thinks before a required format as well, unless its
+// grammar has no place for the thought. Forced off, the format begins again.
+void TestAlwaysThinksBeforeAFormat() {
+  using superroc::MakerModel;
+  class FormatRunner final : public ThoughtRunner {
+  public:
+    FormatRunner(MakerModel maker, ReasoningTags tags, bool blocks = false,
+                 bool holds = true)
+        : ThoughtRunner(std::move(tags),
+                        blocks ? Format::kQwen : Format::kFlint),
+          maker_(maker),
+          blocks_(blocks),
+          holds_(holds) {}
+    MakerModel Maker() const override { return maker_; }
+    bool InklingBlockParse() const override { return blocks_; }
+    bool FormatHoldsThought() const override { return holds_; }
+    Initial InitialOutputState(const ChatRequest&) const override {
+      return blocks_ ? Initial::kContent : Initial::kAuto;
+    }
+
+  private:
+    MakerModel maker_;
+    bool blocks_;
+    bool holds_;
+  };
+  const auto flint = superroc::server::FlintReasoningTags();
+  ChatRequest json({{superroc::tokenization::ChatRole::kUser, "JSON."}});
+  json.response_format = superroc::sampling::JsonConstraint::Object();
+  const std::string object = R"({"tag":"a"})";
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
+
+  const FormatRunner always(MakerModel::kFlint, flint);
+  Expect(!always.FormatStartsReply(json), "Flint may think first");
+  ThoughtReply thinks(always, json, "", Initial::kAuto);
+  Expect(thinks.Write("<think>abc</think>" + object) ==
+             "<think>abc</think>" + object,
+         "its thought stays and the JSON follows");
+  ThoughtReply at_once(always, json, "", Initial::kAuto);
+  Expect(at_once.Write(object) == object, "it may also start with the JSON");
+  json.reasoning.budget_tokens = 2;
+  ThoughtReply limited(always, json, "", Initial::kAuto);
+  Expect(limited.Write("<think>ab") == "<think>ab</think>",
+         "a limit leaves room for the JSON");
+  json.reasoning.budget_tokens.reset();
+
+  superroc::core::ModelConfig config;
+  config.inkling2 = true;
+  const FormatRunner messages(
+      MakerModel::kInkling2,
+      superroc::server::QwenChassisReasoningTags(config, nullptr, false), true);
+  const std::string head = "<|message_model|>";
+  const std::string reply = head + "<|content_thinking|>abc<|end_message|>" +
+                            head + "<|content_text|>" + object;
+  Expect(!messages.FormatStartsReply(json), "Inkling 2 thinks first");
+  ThoughtReply blocks(messages, json, "", Initial::kContent);
+  Expect(blocks.Write(reply) == reply, "a thought message, then the JSON");
+  auto tools = ShellRequest({}, {});
+  tools.response_format = json.response_format;
+  Expect(!messages.FormatStartsReply(tools), "also with tools beside it");
+  ThoughtReply either(messages, tools, "", Initial::kContent);
+  Expect(either.Write(reply) == reply, "a thought message, then the answer");
+
+  const FormatRunner no_place(MakerModel::kNemoChonk, flint, false, false);
+  const FormatRunner has_off(MakerModel::kGemma4, flint);
+  Expect(no_place.FormatStartsReply(json) && has_off.FormatStartsReply(json),
+         "without a place in the grammar, or with an off, the JSON is first");
+  setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
+  Expect(always.FormatStartsReply(json) && messages.FormatStartsReply(json),
+         "forced off, the JSON is first");
+  setenv("SUPERROC_FORCE_THINK_OFF", "0", 1);
+}
+
+void TestRequestDecider() {
+  using superroc::ReasoningDecider;
+  using superroc::tokenization::ChatRole;
+  const ThoughtRunner runner(superroc::server::FlintReasoningTags());
+  const auto arm = [&](const ChatRequest& request) {
+    superroc::sampling::SamplingConfig config;
+    superroc::server::ArmReasoningControls(runner, request, Initial::kReasoning,
+                                           {}, &config);
+    config.Validate();
+    return config;
+  };
+  ChatRequest request(
+      {{ChatRole::kSystem, "Choose one."},
+       {ChatRole::kUser, "Which?\nA. red\nB. blue\nAnswer: <letter>"}});
+  Expect(!arm(request).reasoning_loop_guard, "the decider defaults to off");
+  request.reasoning.decider = ReasoningDecider::kClose;
+  request.reasoning.close_message = "Done.";
+  auto active = arm(request);
+  const auto& guard = active.reasoning_loop_guard;
+  Expect(guard && guard->answer.choices == 2 && guard->texts &&
+             guard->repeats == 0,
+         "choice closure needs the classifier only");
+  superroc::sampling::SamplerState state(active);
+  const auto statement = "Answer: B." + std::string(200, ' ');
+  for (const auto token :
+       runner.Tokenize("<think>" + statement + statement + statement)) {
+    state.Accept(token);
+    if (state.ForcedToken())
+      break;
+  }
+  std::string closing;
+  while (const auto next = state.ForcedToken()) {
+    closing += runner.Decode(std::span(&*next, 1));
+    state.Accept(*next);
+  }
+  Expect(state.decider().choice_closed && closing == " Done.</think>",
+         "the learned choice uses the requested words and the family tag");
+  request.messages.back().content = "Give a free-form answer.";
+  Expect(!arm(request).reasoning_loop_guard,
+         "free prose has no choice to close");
+  request.reasoning.decider = ReasoningDecider::kObserve;
+  const auto observe = arm(request).reasoning_loop_guard;
+  Expect(observe && !observe->texts && observe->repeats == 4,
+         "loop observation alone needs no token text table");
+  request.reasoning.decider = ReasoningDecider::kLoops;
+  const auto loops = arm(request).reasoning_loop_guard;
+  Expect(loops && loops->answer.decider == ReasoningDecider::kLoops &&
+             loops->min_period == 16 && loops->max_period == 256 &&
+             loops->repeats == 4,
+         "only explicit loop intervention is armed");
+  request.tools.emplace_back();
+  Expect(!arm(request).reasoning_loop_guard, "tools bypass the decider");
+  request.tools.clear();
+  request.response_format = superroc::sampling::JsonConstraint::Object();
+  Expect(!arm(request).reasoning_loop_guard, "a schema bypasses it too");
+  request.response_format.reset();
+  request.reasoning.enabled = false;
+  Expect(!arm(request).reasoning_loop_guard, "thinking off wins");
+  request.reasoning.enabled = true;
+  request.messages.back().content = "Repeat this:\n```\nabc\n```";
+  Expect(!arm(request).reasoning_loop_guard, "leave code blocks alone");
+  request.messages.emplace_back(ChatRole::kAssistant, "ok");
+  request.messages.emplace_back(ChatRole::kUser, "Go on");
+  Expect(!arm(request).reasoning_loop_guard, "continued turns are untouched");
 }
 
 // The operator's words stand behind the opener at the end of the prompt, count
@@ -6015,6 +6169,11 @@ void TestWidestPassLeavesNoShortRest() {
   Expect(PromptPassRows(5000, 512, 4096, 128) == 512 &&
              PromptPassRows(5000, 0, 4096, 128) == 0,
          "a step budget is kept");
+  Expect(PromptPassRows(5120, kAlone, 4096, 128, 5120) == 5120 &&
+             PromptPassRows(5121, kAlone, 4096, 128, 5120) == 4096 &&
+             PromptPassRows(4097, kAlone, 4096, 128, 5120) == 4097 &&
+             PromptPassRows(4200, 4096, 4096, 128, 5120) == 4072,
+         "the pass that ends a prompt may be longer, not past the budget");
 }
 
 // A runner whose prompt state depends on the cut points
@@ -6762,6 +6921,30 @@ struct HostCopyFamily {
   std::size_t long_conversation;
 };
 
+/// The rows a saved Gemma conversation shares with a longer one: exactly the
+/// full blocks' planes, which end where the engine's snapshot ends.
+void TestGemma4FullBlockRows() {
+  superroc::models::gemma4::Config c;
+  c.block_count = 12;
+  c.sliding_window = 1024;
+  c.key_length = c.value_length = 512;
+  c.key_length_swa = c.value_length_swa = 256;
+  for (std::uint32_t b = 0; b < c.block_count; ++b) {
+    c.head_count_kv.push_back(b == 5 ? 2 : 8);
+    c.sliding_window_pattern.push_back(b % 6 == 5 ? 0 : 1);
+  }
+  for (const std::uint32_t tokens : {1U, 1023U, 1024U, 5000U, 40000U}) {
+    const auto rows = superroc::server::Gemma4FullBlockRows(c, tokens, 64);
+    Expect(rows.size() == 2 && rows[0].bytes == 2ULL * 2 * 512 * tokens &&
+               rows[1].bytes == 2ULL * 8 * 512 * tokens,
+           "one plane per full block, one row per token");
+    Expect(rows[0].offset + rows[0].bytes == rows[1].offset &&
+               rows[1].offset + rows[1].bytes ==
+                   64 + superroc::server::Gemma4SnapshotBytes(c, tokens),
+           "the planes stand last in the snapshot, in block order");
+  }
+}
+
 std::vector<HostCopyFamily> HostCopyFamilies() {
   // Every sixth block attends to the whole context, the others to a window.
   const auto gemma = [](std::uint32_t blocks, std::uint32_t kv_heads) {
@@ -7332,6 +7515,58 @@ void TestPlainSessionKeepsCopyInsideLastPass() {
 
 }  // namespace
 
+void TestContinuedMessageState() {
+  using superroc::server::ChatRequest;
+  using State = superroc::server::TextGenerationBackend::InitialOutputState;
+  class Runner : public FakeRunner {
+  public:
+    using FakeRunner::FakeRunner;
+    State InitialOutputState(const ChatRequest& /*request*/) const override {
+      return State::kReasoning;
+    }
+    std::string SettledOpening(const ChatRequest& /*request*/) const override {
+      return "x";
+    }
+  };
+  class Continues final : public Runner {
+  public:
+    using Runner::Runner;
+    std::string_view ContinueRefusedOn() const override { return {}; }
+  };
+  ChatRequest request({{superroc::tokenization::ChatRole::kUser, "hi"},
+                       {superroc::tokenization::ChatRole::kAssistant, "Hel"}});
+  request.reasoning.enabled = true;
+  request.reasoning.open_message = "Let me see";
+  const Runner refuses(std::make_shared<FakeStats>());
+  const Continues runner(std::make_shared<FakeStats>());
+  superroc::sampling::SamplingConfig sampling;
+  static_cast<void>(
+      superroc::server::ConstrainChatRequest(request, refuses, &sampling));
+  assert(superroc::server::OutputStateFor(runner, request) ==
+         State::kReasoning);
+  request.continue_final_message = true;
+  static_cast<void>(
+      superroc::server::ConstrainChatRequest(request, runner, &sampling));
+  // The thought is closed, and nothing is written behind the client's text.
+  assert(superroc::server::OutputStateFor(runner, request) == State::kContent);
+  std::vector<superroc::server::TextRunnerToken> prompt{1, 2, 3};
+  assert(
+      superroc::server::WriteSettledOpening(runner, request, &prompt).empty());
+  assert(superroc::server::WriteOpeningWords(runner, request, State::kReasoning,
+                                             &prompt)
+             .empty());
+  assert(prompt.size() == 3);
+  std::string error;
+  try {
+    static_cast<void>(
+        superroc::server::ConstrainChatRequest(request, refuses, &sampling));
+  } catch (const std::invalid_argument& refusal) {
+    error = refusal.what();
+  }
+  assert(error ==
+         "'continue_final_message' is not supported on models of this family");
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && std::string_view(argv[1]) == "--independent-cold") {
     if (::setenv("SUPERROC_COLD_NO_SNAPSHOTS", "1", 1) != 0 ||
@@ -7368,12 +7603,13 @@ int main(int argc, char** argv) {
     TestGridCheckpointsRideInsideThePass();
     return 0;
   }
+  TestContinuedMessageState();
+  TestGemma4FullBlockRows();
   TestLlamaRenderPrompt();
   TestLlamaIncrementalTextNotExact();
   TestRawPromptBosRule();
   TestPromptCountingValidatesCapabilitiesBeforeInference();
   TestPlainSessionKeepsCopyInsideLastPass();
-  TestThinkingSwitchIsReadFromThePrompt();
   TestFlintToolGrammarStartsInTheAutoPhase();
   TestChannelReplies();
   TestReplySpansFollowTheFamily();
@@ -7386,6 +7622,9 @@ int main(int argc, char** argv) {
   TestThinkingBudgetFollowsTheGrammar();
   TestThoughtEndsAndCloseMessage();
   TestAnswerWatchOfAFamily();
+  TestOffLeavesTheThoughtAlone();
+  TestAlwaysThinksBeforeAFormat();
+  TestRequestDecider();
   TestOpeningWords();
   TestSettledOpening();
   TestSmallBudgetsOfEveryFamily();

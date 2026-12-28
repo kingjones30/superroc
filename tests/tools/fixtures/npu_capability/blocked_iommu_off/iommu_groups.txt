@@ -1,0 +1,2 @@
+# saved from amdaimax2 on 2026-10-27
+# format: ls /sys/kernel/iommu_groups (empty: the IOMMU is off)

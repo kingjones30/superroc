@@ -2172,8 +2172,8 @@ __global__ void HcCombineMoeF16ResKernel(
   }
 }
 
-/// The BF16-residual combines of the 2048-wide profile's prompt pass, each for
-/// one token per block: a thread owns the same eight elements of all four
+/// The BF16-residual combines of the wide prompt pass, each for one token per
+/// block: a thread owns the same eight elements of all four
 /// streams, issues every row load before the first use, and keeps the new
 /// norm in registers for the next mixer's inject partials.
 /// kMoe: HcCombineMoeF16ResKernel<Bf16Bits, true, true, true> with eight slots;
@@ -2193,9 +2193,9 @@ __device__ __forceinline__ float4 LoadRow4(const void* rows, std::size_t at) {
                                             at);
 }
 
-template<bool kMoe, bool kHalf>
+template<bool kMoe, bool kHalf, unsigned kHidden = 2048, unsigned kSlots = 8>
 __launch_bounds__(kThreads) __global__
-    void HcCombine2048Kernel(Bf16Bits* res, const __half* expert_out,
+    void HcCombineBf16Kernel(Bf16Bits* res, const __half* expert_out,
                              const float* weights, const void* shared_out,
                              const float* gate, std::uint32_t gate_stride,
                              const void* block, float* block_w,
@@ -2204,12 +2204,12 @@ __launch_bounds__(kThreads) __global__
                              const float* inject_w, float* inject_out,
                              float* inv_rms) {
   constexpr unsigned kStreams = 4;
-  constexpr unsigned kHidden = 2048;
   constexpr unsigned kHc = kStreams * kHidden;
-  constexpr unsigned kChunks = 2;
-  constexpr unsigned kSlots = 8;
-  constexpr unsigned kParts = 2;  // inject partials per logit
-  static_assert(kChunks * kThreads * 4 == kHidden);
+  constexpr unsigned kChunks = (kHidden + kThreads * 4 - 1) / (kThreads * 4);
+  constexpr unsigned kParts = kChunks;  // inject partials per logit
+  // At 2560 the last chunk is live in the first four waves only.
+  constexpr bool kPartial = kHidden % (kThreads * 4) != 0;
+  const auto dead = [](unsigned i) { return kPartial && i >= kHidden; };
   __shared__ float shared[kStreams][kThreads / 32];
   const std::size_t t = blockIdx.x;
   const unsigned tid = threadIdx.x;
@@ -2225,6 +2225,8 @@ __launch_bounds__(kThreads) __global__
 #pragma unroll
   for (unsigned c = 0; c < kChunks; ++c) {
     const unsigned i = (c * kThreads + tid) * 4;
+    if (dead(i))
+      continue;
     if constexpr (kMoe) {
 #pragma unroll
       for (unsigned k = 0; k < kSlots; ++k)
@@ -2241,8 +2243,10 @@ __launch_bounds__(kThreads) __global__
 #pragma unroll
   for (unsigned s = 0; s < kStreams; ++s) {
     const float* const logit = inject + (t * kStreams + s) * kParts;
-    w[s] =
-        2.0F * SigmoidF((logit[0] + logit[1]) / static_cast<float>(kStreams));
+    float sum = logit[0] + logit[1];
+    if constexpr (kParts == 3)
+      sum += logit[2];
+    w[s] = 2.0F * SigmoidF(sum / static_cast<float>(kStreams));
   }
   float slot[kSlots];
   float prior[kStreams];
@@ -2264,6 +2268,12 @@ __launch_bounds__(kThreads) __global__
 #pragma unroll
   for (unsigned c = 0; c < kChunks; ++c) {
     const unsigned i = (c * kThreads + tid) * 4;
+    if (dead(i)) {
+#pragma unroll
+      for (unsigned s = 0; s < kStreams; ++s)
+        v[s][c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
+      continue;
+    }
     float4 b = update[c];
     if constexpr (kMoe) {
       b = float4{0.0F, 0.0F, 0.0F, 0.0F};
@@ -2331,7 +2341,12 @@ __launch_bounds__(kThreads) __global__
   for (unsigned s = 0; s < kStreams; ++s) {
 #pragma unroll
     for (unsigned c = 0; c < kChunks; ++c) {
-      const unsigned e = s * kHidden + (c * kThreads + tid) * 4;
+      const unsigned i = (c * kThreads + tid) * 4;
+      if (dead(i)) {
+        xh[c][s] = float4{0.0F, 0.0F, 0.0F, 0.0F};
+        continue;
+      }
+      const unsigned e = s * kHidden + i;
       const float4 gm = *reinterpret_cast<const float4*>(gamma + e);
       const float4 n{__fmul_rn(v[s][c].x, __fmul_rn(gm.x, scale[s])),
                      __fmul_rn(v[s][c].y, __fmul_rn(gm.y, scale[s])),
@@ -11449,8 +11464,17 @@ bool HcCombineF16Res(void* res, const float* block_out, const float* inject,
   // Two partials per logit, as HcInjectPart leaves them at this width.
   if (inject_w != nullptr && defer_w != nullptr && gamma != nullptr &&
       xn_q8 != nullptr && hidden == 2048 && inject_parts == 2) {
-    hipLaunchKernelGGL((half_rows ? HcCombine2048Kernel<false, true>
-                                  : HcCombine2048Kernel<false, false>),
+    hipLaunchKernelGGL((half_rows ? HcCombineBf16Kernel<false, true>
+                                  : HcCombineBf16Kernel<false, false>),
+                       dim3(n_tokens), dim3(kThreads), 0, stream, r, nullptr,
+                       nullptr, nullptr, nullptr, 0, block_out, defer_w, inject,
+                       gamma, xn, xn_q8, eps, inject_w, inject_out, inv_rms);
+    return true;
+  }
+  if (inject_w != nullptr && defer_w != nullptr && gamma != nullptr &&
+      xn_q8 != nullptr && hidden == 2560 && inject_parts == 3) {
+    hipLaunchKernelGGL((half_rows ? HcCombineBf16Kernel<false, true, 2560>
+                                  : HcCombineBf16Kernel<false, false, 2560>),
                        dim3(n_tokens), dim3(kThreads), 0, stream, r, nullptr,
                        nullptr, nullptr, nullptr, 0, block_out, defer_w, inject,
                        gamma, xn, xn_q8, eps, inject_w, inject_out, inv_rms);
@@ -11490,9 +11514,25 @@ bool HcCombineMoeF16Res(void* res, const __half* expert_out,
     return false;
   }
   if (inject_w != nullptr && hidden == 2048 && used == 8 && inject_parts == 2) {
-    hipLaunchKernelGGL((half_rows ? HcCombine2048Kernel<true, true>
-                                  : HcCombine2048Kernel<true, false>),
+    hipLaunchKernelGGL((half_rows ? HcCombineBf16Kernel<true, true>
+                                  : HcCombineBf16Kernel<true, false>),
                        dim3(n_tokens), dim3(kThreads), 0, stream,
+                       static_cast<Bf16Bits*>(res), expert_out, weights,
+                       shared_out, gate, gate_stride, prior_out,
+                       const_cast<float*>(prior_w), inject, gamma, xn, xn_q8,
+                       eps, inject_w, inject_out, inv_rms);
+    return true;
+  }
+  if (inject_w != nullptr && hidden == 2560 && inject_parts == 3 &&
+      (used == 7 || used == 8 || used == 10)) {
+    const auto pick = [used]<bool kHalf>() {
+      return used == 7   ? HcCombineBf16Kernel<true, kHalf, 2560, 7>
+             : used == 8 ? HcCombineBf16Kernel<true, kHalf, 2560, 8>
+                         : HcCombineBf16Kernel<true, kHalf, 2560, 10>;
+    };
+    const auto combine = half_rows ? pick.template operator()<true>()
+                                   : pick.template operator()<false>();
+    hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream,
                        static_cast<Bf16Bits*>(res), expert_out, weights,
                        shared_out, gate, gate_stride, prior_out,
                        const_cast<float*>(prior_w), inject, gamma, xn, xn_q8,
@@ -13599,7 +13639,11 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // (g % 4) * 4 blocks in and wraps. A block takes the four tiles of one
   // rotation class, one per token wave, so every dot product keeps the
   // library's order.
+  // The tiles are counted from the start of the text: `order` holds how many
+  // tokens the first one lies before the pass. Those have no input and are not
+  // stored, and a token's order stays its own in every pass that reads it.
   const int bf16_class = kLibraryTokens ? static_cast<int>(blockIdx.x % 4) : 0;
+  const int before = kLibraryTokens ? static_cast<int>(order) : 0;
   // kFixedOrder: every token starts its K loop at block 0, so a token's
   // result does not depend on its place in the batch.
   const int k_rotation = kLibraryTokens ? (bf16_class * 4) % num_kb : 0;
@@ -13607,7 +13651,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     if constexpr (kLibraryTokens) {
       static_assert(BN == 128 && WN == 4);
       return (static_cast<int>(blockIdx.x / 4) * 512) + (bf16_class * 32) +
-             ((local / 32) * 128) + (local % 32);
+             ((local / 32) * 128) + (local % 32) - before;
     } else {
       return t_block + local;
     }
@@ -13639,7 +13683,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   for (int p = 0; p < kBPer; ++p) {
     const int idx = (p * 256) + tid;
     const int t = token_of(idx / BK);
-    b_ptr[p] = idx < kBUnits && t < static_cast<int>(batch)
+    const bool read = !kLibraryTokens || t >= 0;
+    b_ptr[p] = idx < kBUnits && read && t < static_cast<int>(batch)
                    ? x + (static_cast<std::size_t>(t) * x_pitch)
                    : nullptr;
   }
@@ -13825,7 +13870,9 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
 #pragma unroll
         for (int j = 0; j < kWaveTokTiles; ++j) {
           if constexpr (partial) {
-            if (token_of(((wave_tok * kWaveTokTiles) + j) * 16) >= batch)
+            const int first = token_of(((wave_tok * kWaveTokTiles) + j) * 16);
+            if (first >= static_cast<int>(batch) ||
+                (kLibraryTokens && first + 16 <= 0))
               continue;
           }
           if constexpr (kStepwise) {
@@ -14470,7 +14517,7 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
 bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
                    std::size_t m, std::size_t k, hipStream_t stream,
                    bool fixed_order, std::size_t input_stride,
-                   std::uint32_t weight_stride) {
+                   std::uint32_t weight_stride, std::uint64_t position) {
   if (m == 0 || batch == 0 || k == 0 || k % 32 != 0 ||
       (weight_stride != 0 && (!fixed_order || weight_stride < k)))
     return false;
@@ -14498,11 +14545,15 @@ bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
   // The library's token map reads packed rows.
   if (input_stride != 0 && input_stride != k)
     return false;
-  // Four blocks, one per K rotation class, cover each 512 tokens.
+  // Four blocks, one per K rotation class, cover each 512 tokens. The classes
+  // repeat every 128 tokens of the text.
+  const auto before = static_cast<std::uint32_t>(position % 128);
   hipLaunchKernelGGL(
       (DenseF16GEMMKernel<64, 128, 2, 2, 4, false, false, false, false, true>),
-      dim3(((batch + 511) / 512) * 4, (m + 63) / 64), dim3(kThreads), 0, stream,
-      w, static_cast<const __half*>(x), out, batch, m, k);
+      dim3(((before + batch + 511) / 512) * 4, (m + 63) / 64), dim3(kThreads),
+      0, stream, w, static_cast<const __half*>(x), out, batch, m, k, nullptr,
+      nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{}, 0U, 0U,
+      before);
   return true;
 }
 
@@ -15725,19 +15776,18 @@ bool WmmaCausalAttention(const float* q, const float* gate,
   if (past_capacity && !long_union) {
     return false;
   }
-  // Qwen4's kernel that keeps each row in one wave (attention_rows.hip.cpp):
-  // same bits, slower below 64 rows. SUPERROC_FN_ATTN_ROWS=0 keeps the one of
-  // this file. Read once.
+  // The kernel that keeps each row in one wave (attention_rows.hip.cpp):
+  // slower below 64 rows, other last bits. SUPERROC_FN_ATTN_ROWS=0 keeps the
+  // one of this file. Read once.
   static const bool rows_on = [] {
     const char* e = std::getenv("SUPERROC_FN_ATTN_ROWS");
     return e == nullptr || e[0] != '0' || e[1] != '\0';
   }();
-  const std::uint32_t first_group = last_only ? (n_tokens - 1) / 4 : 0;
-  if (mask != nullptr && rows_on && n_tokens - first_group * 4 >= 64 &&
+  if (mask != nullptr && rows_on && !last_only && n_tokens >= 64 &&
       SparseRowsAttentionFits(heads, kv_heads, row_blocks) &&
       pass_blocks <= static_cast<std::uint64_t>(mask_words) * 32) {
     LaunchSparseRowsAttention(q, gate, k_cache, v_cache, mask, mask_words, out,
-                              n_tokens, start_pos, first_group, stream);
+                              n_tokens, start_pos, heads, stream);
     return true;
   }
   const auto launch = [&](auto gqa) {

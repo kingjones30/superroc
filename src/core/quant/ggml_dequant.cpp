@@ -177,11 +177,13 @@ std::size_t QuantizedRowBytes(core::GgmlType type,
     case core::GgmlType::kQ4_0_ROCMFP4:
     case core::GgmlType::kQ4_0_ROCMFP4_STEPS2:
     case core::GgmlType::kQ4_0_ROCMFP4_STEPS3:
+    case core::GgmlType::kQ4_0_ROCMFP4_STEPS4:
       block_bytes = 18;
       break;
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS2:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3:
+    case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS4:
       block_bytes = 17;
       break;
     case core::GgmlType::kQ4_1:

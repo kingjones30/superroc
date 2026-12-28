@@ -56,6 +56,14 @@ enum class GgmlType : std::uint16_t;
 // less the caller's slack. A row's own logit decides membership, so the kept
 // tokens of an input are all tokens at or above its floor.
 //
+// A draw from the k best tokens needs no token below the k-th best logit. A
+// caller that says so (`device_top`) gets a floor that rises to the k-th best
+// of some 1.5 k candidates, the rows with the largest estimates. Their logits
+// are the full head's, so k tokens lie at or above the floor whatever the
+// estimates were worth, and the k best are among the kept. In a row where many
+// tokens are nearly as good as the best one, the slack alone lets a large part
+// of the vocabulary through.
+//
 // A family that bends its logits at the end (a cap) hands over its bend with
 // its row code. Floor and kept values are bent values; the first stage works
 // below the bend and gets the floor's lowest preimage, so that two rows which
@@ -70,6 +78,7 @@ namespace superroc::hip::split_head {
 inline constexpr float kSigmas = 8.0F;
 inline constexpr int kInputs = 8;               ///< rows of logits per pass
 inline constexpr int kTop = 1024;               ///< tokens kept per input
+inline constexpr int kFloorTop = 40;            ///< largest k of a raised floor
 inline constexpr int kGroup = 16;               ///< weights of one step
 inline constexpr int kMaxWidth = 8192;          ///< columns
 inline constexpr int kMaxInputs = 2 * kInputs;  ///< a Head's largest pass
@@ -131,7 +140,8 @@ struct Memory {
   void* scratch{nullptr};
   Top* top{nullptr};  ///< `tops` of them
   float* slack{nullptr};
-  std::int32_t* list{nullptr};  ///< 128 ints for the family
+  std::int32_t* draw_top{nullptr};  ///< right behind the slack
+  std::int32_t* list{nullptr};      ///< 128 ints for the family
 };
 
 /// Allocates it, or returns null pointers and no pending device error when it
@@ -191,6 +201,9 @@ struct RowsPass {
   int rows{0};
   float slack{0.0F};
   const float* device_slack{nullptr};  ///< read instead, if any
+  /// The k of draws that are decided by the k best tokens of an input, up to
+  /// kFloorTop; 0 there, or no pointer, leaves the floor to the slack.
+  const std::int32_t* device_top{nullptr};
   void* scratch{nullptr};
   Top* top{nullptr};
   bool best{true};                ///< find the best tokens

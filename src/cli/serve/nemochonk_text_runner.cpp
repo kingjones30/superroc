@@ -22,6 +22,7 @@
 #include "src/cli/serve/nemochonk_snapshot_size.hpp"
 #include "src/core/canonical.hpp"
 #include "src/core/gguf_identity.hpp"
+#include "src/core/json_constraint.hpp"
 #include "src/models/nemochonk/vision/encoder.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -425,9 +426,18 @@ std::vector<TextRunnerToken> NemochonkTextRunner::Render(
   // reasoning effort and the assistant framing, and writes every control
   // string as its vocabulary id (the tokenizer's pre-split rule does not
   // register them, so text would split them). The template is applied to
-  // plain messages; serving-side structured output has no schema to render.
-  if (request.response_format) {
-    throw std::invalid_argument("nemochonk: response_format is not supported");
+  // plain messages. The shared sampler enforces JSON from token one, which
+  // works behind a closed thought only.
+  const bool format_first = FormatStartsReply(request);
+  if (request.response_format &&
+      (request.response_format != sampling::JsonConstraint::Object() ||
+       !format_first || !request.tools.empty() ||
+       std::ranges::any_of(request.messages, [](const auto& message) {
+         return !message.images.empty();
+       }))) {
+    throw std::invalid_argument(
+        "nemochonk: response_format requires json_object, no wish to think, "
+        "text only and no tools");
   }
   const auto options =
       tokenization::ResolveNemoChonkChatOptions(request.reasoning, true);
@@ -438,10 +448,9 @@ std::vector<TextRunnerToken> NemochonkTextRunner::Render(
     throw std::runtime_error("nemochonk: chat render failed: " + error);
   }
   std::vector<TextRunnerToken> tokens(ids->begin(), ids->end());
-  // Thinking off: the template has no off level, so the prompt carries the
-  // empty thought block as its first assistant tokens and the reply starts as
-  // the answer. The two controls are vocabulary ids, never their spelling.
-  if (tokenization::NemoChonkThinkingDisabled(request.reasoning)) {
+  // Behind an empty thought the reply starts as the answer. The two controls
+  // are vocabulary ids, never their spelling.
+  if (format_first || ThinkingTurnedOff(request)) {
     const auto prefill = tokenization::NemoChonkEmptyThinkPrefill();
     tokens.insert(tokens.end(), prefill.begin(), prefill.end());
   }
@@ -850,8 +859,8 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   // actual target draw pending for the next step, without consuming a
   // second random value. While a thought is being watched every token depends
   // on the ones before it; the answer behind it drafts like any other.
-  const bool stochastic =
-      cfg.uses_random_sampling() && !cfg.constraint && !cfg.penalties_enabled();
+  const bool stochastic = cfg.uses_random_sampling() && !cfg.shapes_rows() &&
+                          !cfg.penalties_enabled();
   const bool plain = (sampler.CanUseUnmodifiedArgmax() || stochastic) &&
                      !sampler.FollowsReasoning() &&
                      !sampler.ForcedToken().has_value() &&

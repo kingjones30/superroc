@@ -209,6 +209,15 @@ public:
   /// rows are copied when the next draft step runs.
   void NoteContext(std::span<const std::int32_t> tokens);
 
+  /// A new conversation begins, or another one from its saved state; its
+  /// tokens follow through NoteContext.
+  void BeginContext() noexcept;
+  /// Takes the words of earlier conversations off the list and empties the
+  /// window: the proposals are then the ones of a program that read this
+  /// conversation alone. A sampled reply draws again for every proposal, so a
+  /// request with a seed needs this before its first draft.
+  void KeepThisContext();
+
   /// List mode and an empty window. The caller uses this at request start
   /// and when it resets the engine.
   void ResetDraftMode() noexcept;

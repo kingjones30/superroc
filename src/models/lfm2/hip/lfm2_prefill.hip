@@ -18,6 +18,8 @@
 #include "src/models/glimmer/hip/glimmer_decode.hpp"  // LFM2 (fp32 KV + attention)
 #include "src/models/lfm2/hip/lfm2_attention.hpp"  // LFM2 (short-split decode attention)
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"
+#include "src/models/lfm2/hip/lfm2_npu.hpp"
+#include "src/models/llama/hip/llama_npu.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
@@ -111,11 +113,7 @@ bool Lfm2PromptAttentionEnabled() {
 // reuse the BF16 staging buffer. SUPERROC_LFM2_PF_F16DENSE=0 (read once) takes
 // 8-bit activations instead, and the grouped experts.
 bool Lfm2PfF16DenseEnabled() {
-  static const bool on = [] {
-    const char* e = std::getenv("SUPERROC_LFM2_PF_F16DENSE");
-    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
-  }();
-  return on;
+  return lfm2_npu::HalfDenseEnabled();
 }
 
 // Passes of fewer rows run the grouped experts: the F16 launcher declines them.
@@ -454,6 +452,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
   const bool experts_f16 = Lfm2ExpertsOnF16(weights_);
   const bool half_rows =
       Lfm2PfF16DenseEnabled() && arena_.d_scratch_bf16 != nullptr;
+  // Only the dense half-row FFN is split. Preserve the shared residual
+  // addition and DSpark taps below the dense and routed branches.
+  llama_npu::Pass npu_pass(glimmer_npu_, batch);
   bool took_short_split = false;
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {
     PrefillLayerCheckpoint(l);
@@ -762,6 +763,11 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
         Lfm2CheckGpu("lfm2moe prefill swiglu q8 failed");
         Lfm2ProjectQ8(arena_, layer.ffn_down, arena_.d_scratch_q8_act,
                       arena_.d_ffn_out, batch, H, I);
+      } else if (auto* npu = npu_pass.Get();
+                 half_ffn && npu &&
+                 npu->FeedForward(l, arena_.d_scratch_bf16, arena_.d_ffn_gate,
+                                  arena_.d_ffn_up, arena_.d_ffn_out, batch)) {
+        Lfm2CheckGpu("lfm2 prefill NPU FFN failed");
       } else if (half_ffn) {
         Lfm2ProjectHalfRows(arena_, layer.ffn_gate, arena_.d_ffn_gate, batch, I,
                             H);
@@ -985,7 +991,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
           if (f16_rc == 0) {
             expert_y_written = true;
           } else if (f16_rc != 1) {
-            throw std::runtime_error("lfm2moe F16 routed experts failed");
+            throw QwenMoePassError("lfm2moe F16 routed experts failed", f16_rc);
           }
         }
         if (!expert_y_written &&
@@ -1018,6 +1024,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardLfm2PromptBatch(
       }
     }
   }
+  lfm2_npu::Finish(npu_pass);
   if (took_short_split) {
     ++lfm2_short_split_passes_;
   }

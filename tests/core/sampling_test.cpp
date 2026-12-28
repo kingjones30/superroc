@@ -15,8 +15,10 @@
 
 namespace {
 
+using superroc::sampling::CapturedTokenLogprobs;
 using superroc::sampling::ConstraintVocabulary;
 using superroc::sampling::JsonConstraint;
+using superroc::sampling::LogitBias;
 using superroc::sampling::PartialLogits;
 using superroc::sampling::ReasoningBudget;
 using superroc::sampling::ReasoningLoopGuard;
@@ -857,6 +859,206 @@ void TestAnswerWatchEndsTheThought() {
          "a thought that ended is not watched any more");
 }
 
+void TestReasoningDecider() {
+  using superroc::ReasoningDecider;
+  using superroc::sampling::ReasoningAnswerRule;
+  // A complete choice in one piece and an ambiguous A split across pieces.
+  auto texts = std::make_shared<superroc::sampling::TokenTexts>();
+  texts->Add("Answer: B." + std::string(200, ' '));
+  texts->Add("The draft answer: A");
+  texts->Add("\n  ");
+  texts->Add("</think>");
+  texts->Add("Enough.");
+  texts->Add("small step may suffice. " + std::string(200, ' '));
+  texts->Add("We can check it. " + std::string(200, ' '));
+  texts->Add("is correct. " + std::string(200, ' '));
+  const auto config = [&](ReasoningDecider mode) {
+    auto guard = std::make_shared<ReasoningLoopGuard>(*Guard(0, 0, 0, {4, 3}));
+    guard->texts = texts;
+    guard->answer = {.times = 2,
+                     .gap = 200,
+                     .kinds = ReasoningAnswerRule::kLetters,
+                     .decider = mode,
+                     .choices = 3};
+    SamplingConfig result;
+    result.reasoning_loop_guard = guard;
+    result.Validate();
+    return result;
+  };
+  for (const auto mode :
+       {ReasoningDecider::kObserve, ReasoningDecider::kClose}) {
+    SamplerState articles(config(mode));
+    articles.Accept(std::vector<TokenId>{1, 2, 5, 1, 2, 5, 1, 2});
+    Expect(!articles.ForcedToken() && !articles.decider().choice_at,
+           "indentation after A must wait for the next word");
+    articles.Accept(5);
+    Expect(!articles.ForcedToken() && !articles.decider().choice_at,
+           "a wrapped indefinite article is not a repeated choice");
+    SamplerState ambiguous(config(mode));
+    ambiguous.Accept(std::vector<TokenId>{1, 2, 6, 1, 2, 6, 1, 2, 6});
+    Expect(!ambiguous.ForcedToken() && !ambiguous.decider().choice_at,
+           "an unrelated next sentence is not an endorsement");
+    SamplerState choices(config(mode));
+    choices.Accept(std::vector<TokenId>{1, 2, 7, 1, 2, 7, 1, 2, 7});
+    Expect(choices.decider().choice_at == 9 &&
+               choices.ForcedToken().has_value() ==
+                   (mode == ReasoningDecider::kClose),
+           "an actual choice A counts once the clause confirms it");
+  }
+  SamplerState observe(config(ReasoningDecider::kObserve));
+  SamplerState active(config(ReasoningDecider::kClose));
+  const std::vector<TokenId> three{0, 0, 0};
+  observe.Accept(three);
+  auto rejected = active;
+  rejected.Accept(three);
+  Expect(observe.decider().choice_at == 3 && !observe.ForcedToken() &&
+             !observe.decider().choice_closed && !observe.AnswerWatchFired(),
+         "observation reports a choice and leaves the draw alone");
+  Expect(rejected.ForcedToken() == 4 && rejected.decider().choice_closed &&
+             !rejected.AnswerWatchFired() && !rejected.LoopGuardFired() &&
+             !active.ForcedToken() && !active.decider().choice_at,
+         "a speculative copy never publishes a decision to the source");
+  active.Accept(three);
+  active.Accept(4);
+  Expect(active.ForcedToken() == 3, "choice forces the whole closing sequence");
+  active.Accept(3);
+  active.Accept(three);
+  Expect(!active.ForcedToken() && !active.FollowsReasoning(),
+         "the answer is not scanned");
+  active.ResetHistory(three);
+  Expect(!active.decider().choice_at && !active.decider().choice_closed,
+         "prompt tokens never enter the classifier");
+  auto limited = config(ReasoningDecider::kClose);
+  limited.reasoning_budget = Budget(2);
+  SamplerState budget(limited);
+  budget.Accept(std::vector<TokenId>{0, 0});
+  Expect(budget.ReasoningBudgetFired() && !budget.decider().choice_at,
+         "a shorter budget wins");
+}
+
+void TestDeciderLoops() {
+  using superroc::ReasoningDecider;
+  const auto block = TwentyBlock();
+  for (const auto mode : {ReasoningDecider::kOff, ReasoningDecider::kObserve,
+                          ReasoningDecider::kLoops}) {
+    SamplingConfig config;
+    if (mode != ReasoningDecider::kOff) {
+      auto guard = std::make_shared<ReasoningLoopGuard>(*Guard(16, 256, 4));
+      guard->answer.decider = mode;
+      config.reasoning_loop_guard = guard;
+    }
+    config.Validate();
+    SamplerState sampler(config);
+    for (int i = 0; i < 3; ++i)
+      sampler.Accept(block);
+    Expect(!sampler.ForcedToken() && !sampler.decider().stalled_at,
+           "a repeated span alone never closes the thought");
+    sampler.Accept(block);
+    const auto report = sampler.decider();
+    const bool enabled = mode != ReasoningDecider::kOff;
+    Expect(report.repeated_at == (enabled ? 40U : 0U) &&
+               report.stalled_at == (enabled ? 80U : 0U) &&
+               report.period == (enabled ? 20U : 0U),
+           "a pair and a stalled run have separate observations");
+    const bool fire = mode == ReasoningDecider::kLoops;
+    Expect(sampler.LoopGuardFired() == fire &&
+               (sampler.ForcedToken() == 3) == fire,
+           "only opt-in loop intervention closes a pathological thought");
+    sampler.Accept(3);
+    for (int i = 0; i < 5; ++i)
+      sampler.Accept(block);
+    Expect(!sampler.ForcedToken(), "legitimate repetition in a reply is free");
+  }
+}
+
+void TestGreedyBlockGuard() {
+  using superroc::ReasoningDecider;
+  SamplingConfig config;
+  Expect(!SamplerState(config).LoopGuardCanForce(), "unguarded greedy block");
+  auto guard = std::make_shared<ReasoningLoopGuard>(*Guard(16, 256, 4, {4, 3}));
+  guard->answer.decider = ReasoningDecider::kObserve;
+  config.reasoning_loop_guard = guard;
+  Expect(!SamplerState(config).LoopGuardCanForce(), "observe keeps drafting");
+
+  guard->answer.decider = ReasoningDecider::kLoops;
+  auto partial = std::make_shared<std::vector<bool>>(30, false);
+  (*partial)[29] = true;
+  guard->partial_utf8 = partial;
+  SamplerState sampler(config);
+  Expect(sampler.LoopGuardCanForce() && !sampler.ForcedToken(),
+         "an armed guard can force the next row of a greedy block");
+  for (int copy = 0; copy < 4; ++copy)
+    sampler.Accept(TwentyBlock());
+  Expect(sampler.decider().stalled_at == 80 && !sampler.ForcedToken() &&
+             sampler.LoopGuardCanForce(),
+         "a pending end waits for a complete character");
+  sampler.Accept(6);
+  Expect(sampler.LoopGuardCanForce() && sampler.ForcedToken() == 4 &&
+             !sampler.CanSelectArgmax(5),
+         "a draft cannot replace the forced end");
+  sampler.Accept(4);
+  Expect(sampler.LoopGuardCanForce() && sampler.ForcedToken() == 3,
+         "the rest of the forced end stays guarded");
+  sampler.Accept(3);
+  Expect(!sampler.LoopGuardCanForce(), "the answer can draft again");
+}
+
+void TestDeciderLongHistory() {
+  using superroc::ReasoningDecider;
+  for (unsigned period : {1U, 16U, 64U, 256U}) {
+    for (unsigned offset : {0U, 1U, 255U, 256U, 257U}) {
+      auto guard =
+          std::make_shared<ReasoningLoopGuard>(*Guard(period, period, 4));
+      guard->answer.decider = ReasoningDecider::kObserve;
+      SamplingConfig config;
+      config.reasoning_loop_guard = guard;
+      SamplerState sampler(config);
+      const auto length = 4096 + offset;
+      for (unsigned i = 0; i < length; ++i)
+        sampler.Accept(static_cast<TokenId>(10000 + i));
+      Expect(!sampler.decider().repeated_at, "unique prefix never repeats");
+      for (unsigned i = 0; i < 4 * period - 1; ++i)
+        sampler.Accept(static_cast<TokenId>(20 + i % period));
+      SamplerState fork(sampler);
+      fork.Accept(9000);
+      Expect(!fork.decider().stalled_at, "different tail breaks the loop");
+      sampler.Accept(static_cast<TokenId>(19 + period));
+      Expect(sampler.decider().repeated_at == length + 2 * period &&
+                 sampler.decider().stalled_at == length + 4 * period &&
+                 sampler.decider().period == period && !sampler.ForcedToken(),
+             "history compaction preserves exact pair and stall positions");
+    }
+  }
+}
+
+void TestDeciderSkipsJsonData() {
+  using superroc::ReasoningDecider;
+  const std::vector<std::string> pieces{R"({"data":[)", "0,", "0]}", "</think>",
+                                        ""};
+  auto binding = std::make_shared<TokenConstraint>();
+  binding->grammar = JsonConstraint::Object();
+  binding->vocabulary = std::make_shared<ConstraintVocabulary>(
+      pieces.size(), [&](std::uint32_t i) {
+        return ConstraintVocabulary::Piece{pieces[i], i == 4};
+      });
+  for (auto mode : {ReasoningDecider::kLoops, ReasoningDecider::kObserve}) {
+    auto guard = std::make_shared<ReasoningLoopGuard>(*Guard(16, 256, 4));
+    guard->answer.decider = mode;
+    SamplingConfig config;
+    config.reasoning_loop_guard = guard;
+    config.constraint = binding;
+    SamplerState sampler(config);
+    sampler.Accept(0);
+    sampler.Accept(std::vector<TokenId>(64, 1));
+    Expect(!sampler.ForcedToken() && !sampler.LoopGuardFired() &&
+               !sampler.decider().repeated_at && !sampler.decider().stalled_at,
+           "a repeated array is data even when a decider was requested");
+    Expect(sampler.Sample(Logits(2)) == 2, "the array can finish normally");
+    sampler.Accept(2);
+    Expect(sampler.Sample(Logits(4)) == 4, "the complete object may stop");
+  }
+}
+
 void TestAnswerWatchBesideTheOthers() {
   const std::vector<TokenId> say = {10, 11, 12, 13};
   // A character that is not complete is finished first.
@@ -1184,6 +1386,54 @@ void TestReasoningBudgetWithGrammar() {
 
 }  // namespace
 
+// A thinking limit beside a logit bias: the bias moves the words of the thought
+// and of the answer, and the end that the limit forces comes whatever the bias
+// says about its tokens.
+void TestThinkingLimitBesideALogitBias() {
+  // 0 is what the model would write everywhere, 3 its second choice, 1 the end
+  // of thinking and 4 a word in front of it.
+  const std::vector<float> logits{9.0F, 2.0F, 0.0F, 6.0F, 1.0F, 0.0F};
+  auto budget = std::make_shared<ReasoningBudget>();
+  budget->tokens = 3;
+  budget->forced = {4, 1};
+  budget->ends = {1};
+  const auto bias = std::make_shared<LogitBias>(
+      LogitBias{{{0, -100.0F}, {1, -100.0F}, {4, -100.0F}}});
+  for (const float temperature : {0.0F, 0.2F}) {
+    const auto reply = [&](bool limited, bool biased) {
+      SamplingConfig config;
+      config.temperature = temperature;
+      config.seed = 11;
+      if (limited)
+        config.reasoning_budget = budget;
+      if (biased)
+        config.logit_bias = bias;
+      SamplerState sampler(config);
+      std::vector<TokenId> out;
+      while (out.size() < 8) {
+        const TokenId token = sampler.Sample(logits);
+        if (temperature == 0.0F)
+          Expect(sampler.CanSelectArgmax(token) &&
+                     (token == 0 || !sampler.CanSelectArgmax(0)),
+                 "a drafted word is checked by the same rule");
+        const auto row = sampler.Distribution(logits);
+        Expect(row.probability(token) > 0.99 &&
+                   (token == 0 || row.probability(0) < 1e-6),
+               "a sampled draft is checked against the same row");
+        out.push_back(token);
+        sampler.Accept(token);
+      }
+      return out;
+    };
+    Expect(reply(true, true) == std::vector<TokenId>{3, 3, 3, 4, 1, 3, 3, 3},
+           "the bias acts in the thought and in the answer, and the end comes");
+    Expect(reply(true, false) == std::vector<TokenId>{0, 0, 0, 4, 1, 0, 0, 0},
+           "the same request without the bias");
+    Expect(reply(false, true) == std::vector<TokenId>(8, 3),
+           "without the limit the banned end never comes");
+  }
+}
+
 // A vocabulary of six pieces plus a logits row of twelve, as a padded model
 // (Inkling 2) hands them to the sampler: ids past the vocabulary are padding
 // and must be masked off, never sampled, and never a hard error.
@@ -1461,6 +1711,65 @@ void TestPartialLogitsMatchTheCompleteRow() {
       }
     }
     Expect(decided >= kRows * 3 / 4, "partial rows rarely decide");
+  }
+}
+
+// A floor at the last of PartialLogitTop's tokens decides the rows whose slack
+// lets thousands of tokens through, with a few of the best ones banned too.
+void TestTopDecidesAFlatRow() {
+  constexpr std::size_t kVocab = 4096;
+  auto ban = std::make_shared<ReasoningWordBan>();
+  ban->banned.resize(kVocab);
+  for (std::size_t i = 0; i < kVocab; i += 11)
+    ban->banned[i] = true;
+  ban->ends = {3};
+  std::uint64_t random = 23;
+  for (const bool banned : {false, true}) {
+    SamplingConfig config;
+    config.seed = 5;
+    config.temperature = 1.0F;
+    config.top_k = 20;
+    config.top_p = 0.95F;
+    if (banned)
+      config.reasoning_word_ban = ban;
+    int refused = 0;
+    for (int trial = 0; trial < 200; ++trial) {
+      std::vector<float> logits(kVocab);
+      for (auto& value : logits)
+        value = static_cast<float>(4.0 * superroc::sampling::Uniform(&random));
+      const SamplerState sampler(config);
+      const std::size_t top = sampler.PartialLogitTop();
+      Expect(top >= 20 && top <= 40, "the tokens of a top-k draw");
+      auto order = logits;
+      std::ranges::sort(order, std::greater<>());
+      const float floor = order[top - 1];
+      Expect(static_cast<std::size_t>(std::ranges::count_if(
+                 logits,
+                 [&](float v) {
+                   return v >= order[0] - *sampler.PartialLogitSlack();
+                 })) > 2048,
+             "the slack alone lets most of this row through");
+      for (std::size_t i = 0; i < kVocab; i += 11)
+        refused += banned && logits[i] >= order[19];
+      const PartialRow part(logits, floor);
+      const auto odds = sampler.Distribution(part.row);
+      Expect(odds && SameDistribution(*odds, sampler.Distribution(logits)),
+             "the best tokens decide a flat row");
+      auto a = sampler, b = sampler;
+      Expect(a.Sample(part.row) == b.Sample(logits) &&
+                 a.rng_state() == b.rng_state(),
+             "the draw of the complete row");
+    }
+    Expect(banned == (refused > 100), "the ban meets the best tokens");
+    config.presence_penalty = 0.5F;
+    Expect(SamplerState(config).PartialLogitTop() == 0,
+           "a penalty can lower any of them");
+    config.presence_penalty = 0.0F;
+    config.top_k = 0;
+    Expect(SamplerState(config).PartialLogitTop() == 0, "no top-k");
+    config.top_k = 20;
+    config.temperature = 0.0F;
+    Expect(SamplerState(config).PartialLogitTop() == 0, "greedy");
   }
 }
 
@@ -1771,9 +2080,208 @@ void TestEveryRequestKindHasOneRoute() {
   }
 }
 
+// A text to read: every kind of request returns its tokens, reports what the
+// model gave them, and is itself again behind the last one.
+void TestAGivenTextIsRead() {
+  const auto given = std::make_shared<const std::vector<TokenId>>(
+      std::vector<TokenId>{3, 0, 5});
+  std::vector<float> logits(8, 0.0F);
+  logits[1] = 4.0F;
+  logits[3] = 1.0F;
+  double sum = 0.0;
+  for (const float logit : logits)
+    sum += std::exp(logit);
+  for (const float temperature : {0.0F, 0.8F}) {
+    SamplingConfig config;
+    config.temperature = temperature;
+    config.top_k = temperature > 0.0F ? 1 : 0;
+    config.repeat_penalty = 1.5F;
+    config.seed = 9;
+    config.given = given;
+    SamplerState sampler(config, std::vector<TokenId>{1, 2});
+    Expect(config.shapes_rows() && !config.can_use_unmodified_argmax() &&
+               !sampler.CanUseUnmodifiedArgmax() &&
+               sampler.NeedsConstraintMask() && sampler.FollowsReasoning(),
+           "no device takes its own best token");
+    for (std::size_t i = 0; i < given->size(); ++i) {
+      const TokenId want = (*given)[i];
+      SamplerState copy = sampler;
+      Expect(copy.Reads() && copy.KnowsAhead() && copy.Sample(logits) == want &&
+                 copy.CanSelectArgmax(want) && !copy.CanSelectArgmax(1),
+             "the text's token is the reply");
+      const auto report = copy.CaptureLogprobs(logits, want, 2);
+      Expect(std::abs(report.logprob - (logits[want] - std::log(sum))) < 1e-5 &&
+                 report.top.size() == 2 && report.top[0].token == 1 &&
+                 std::abs(report.top[0].logprob - (4.0 - std::log(sum))) < 1e-5,
+             "with the model's own number for it");
+      const auto ahead = copy.GrammarDraft({}, 8);
+      Expect(std::ranges::equal(ahead.tokens, std::span(*given).subspan(i)),
+             "what follows is known");
+      sampler.Accept(want);
+    }
+    Expect(!sampler.Reads() && !sampler.ForcedToken() &&
+               sampler.Sample(logits) == 1,
+           "then the model goes on");
+    sampler.ResetHistory(std::vector<TokenId>{1});
+    Expect(sampler.ForcedToken() == 3, "a new start reads it again");
+    const std::vector<TokenId> right{3, 0};
+    const std::vector<TokenId> wrong{3, 7, 5};
+    Expect(sampler.GrammarDraft(right, 4).legal == 2 &&
+               sampler.GrammarDraft(right, 4).tokens ==
+                   std::vector<std::uint32_t>{5} &&
+               sampler.GrammarDraft(wrong, 1).legal == 1 &&
+               sampler.GrammarDraft(wrong, 1).tokens ==
+                   std::vector<std::uint32_t>{0},
+           "a draft counts as far as it follows the text");
+  }
+  // A drafter's shortlist without the next word of the text: the draft follows
+  // the shortlist, and the check of the draft refuses it.
+  SamplingConfig drafts;
+  drafts.temperature = 0.8F;
+  drafts.given = given;
+  const std::vector<float> scores{1.0F, 2.0F};
+  const std::vector<TokenId> shortlist{given->front() + 1, given->front() + 2};
+  Expect(
+      SamplerState(drafts).Distribution(scores, shortlist).entries().size() ==
+          2,
+      "a shortlist without the given word is drawn from as it is");
+  bool refused = false;
+  try {
+    SamplingConfig empty;
+    empty.given = std::make_shared<const std::vector<TokenId>>();
+    empty.Validate();
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  Expect(refused, "an empty text is no text");
+}
+
+// A logit bias changes the row and nothing else: every kind of request writes
+// what it would write from a row that holds the bias already.
+void TestLogitBiasIsPartOfTheRow() {
+  constexpr std::size_t kVocab = 96;
+  auto binding = std::make_shared<TokenConstraint>();
+  binding->grammar = JsonConstraint::Object();
+  binding->vocabulary =
+      std::make_shared<ConstraintVocabulary>(kVocab, [](std::uint32_t i) {
+        constexpr std::string_view kPieces[] = {"{", "\"a\"", ":", "\"", "}"};
+        return ConstraintVocabulary::Piece{
+            i < 5 ? std::string(kPieces[i])
+                  : std::string(1 + i % 3, static_cast<char>('a' + i % 26)),
+            i == 5};
+      });
+  const auto bias = std::make_shared<LogitBias>(LogitBias{
+      {{4, -100.0F}, {7, 3.0F}, {20, 1.5F}, {33, -2.0F}, {500, 9.0F}}});
+  struct Kind {
+    float temperature, top_p, frequency, repeat;
+    std::int32_t top_k;
+    bool grammar;
+  };
+  for (const Kind kind : {Kind{0.0F, 1.0F, 0.0F, 1.0F, 0, false},
+                          Kind{0.0F, 1.0F, 0.7F, 1.2F, 0, false},
+                          Kind{0.0F, 1.0F, 0.0F, 1.0F, 0, true},
+                          Kind{0.9F, 1.0F, 0.0F, 1.0F, 0, false},
+                          Kind{0.8F, 0.9F, 0.0F, 1.0F, 20, false},
+                          Kind{0.8F, 0.9F, 0.4F, 1.1F, 20, false},
+                          Kind{0.8F, 0.9F, 0.0F, 1.0F, 20, true}}) {
+    SamplingConfig config;
+    config.seed = 5;
+    config.temperature = kind.temperature;
+    config.top_p = kind.top_p;
+    config.top_k = kind.top_k;
+    config.frequency_penalty = kind.frequency;
+    config.repeat_penalty = kind.repeat;
+    if (kind.grammar)
+      config.constraint = binding;
+    SamplerState written(config);
+    config.logit_bias = bias;
+    SamplerState asked(config);
+    Expect(!config.can_use_unmodified_argmax() && config.shapes_rows() &&
+               !asked.CanUseUnmodifiedArgmax() && asked.NeedsConstraintMask() &&
+               !asked.PartialLogitSlack(),
+           "device samplers leave the request to the host");
+    Expect(!asked.WithoutConstraint().config().logit_bias,
+           "a draft needs no bias");
+    if (kind.grammar) {
+      for (const TokenId token : {0, 1, 2, 3}) {
+        written.Accept(token);
+        asked.Accept(token);
+      }
+    }
+    std::uint64_t random = 9;
+    int moved = 0;
+    for (int step = 0; step < 200; ++step) {
+      std::vector<float> logits(kVocab);
+      for (auto& value : logits)
+        value = static_cast<float>(
+            -2.0 * std::log(superroc::sampling::Uniform(&random) + 1e-9));
+      if (kind.grammar)
+        logits[3] = -200.0F;  // The string goes on.
+      auto moved_row = logits;
+      for (const auto& [token, value] : bias->entries)
+        if (token < kVocab)
+          moved_row[token] += value;
+      const auto best = static_cast<TokenId>(std::ranges::max_element(logits) -
+                                             logits.begin());
+      const auto greedy = written.Distribution(moved_row).best_token();
+      if (kind.temperature == 0.0F && !written.ForcedToken() &&
+          asked.CanSelectArgmax(best, true) && kind.frequency == 0.0F)
+        Expect(best == greedy, "a device argmax stands only where it is right");
+      const auto left = asked.CaptureLogprobs(logits, greedy, 4);
+      const auto right = written.CaptureLogprobs(moved_row, greedy, 4);
+      Expect(left.logprob == right.logprob &&
+                 std::ranges::equal(left.top, right.top, {},
+                                    &CapturedTokenLogprobs::Entry::token,
+                                    &CapturedTokenLogprobs::Entry::token),
+             "log probabilities are those of the moved row");
+      std::vector<TokenId> ids;
+      std::vector<float> few;
+      std::vector<float> few_moved;
+      for (TokenId id = 6; id < kVocab; id += 7) {
+        ids.push_back(id);
+        few.push_back(logits[id]);
+        few_moved.push_back(moved_row[id]);
+      }
+      const auto shortlist = asked.Distribution(few, ids);
+      const auto expected_shortlist = written.Distribution(few_moved, ids);
+      for (TokenId i = 0; i < ids.size(); ++i)
+        Expect(shortlist.probability(i) == expected_shortlist.probability(i),
+               "a shortlist is moved by its tokens");
+      const auto token = asked.Sample(logits);
+      Expect(token == written.Sample(moved_row) &&
+                 asked.rng_state() == written.rng_state(),
+             "the token of the moved row");
+      moved += token != best;
+      asked.Accept(token);
+      written.Accept(token);
+    }
+    Expect(moved > 10, "the bias decides some steps");
+  }
+
+  // Only words taken out: the best token of the row stays the best one.
+  SamplingConfig config;
+  config.logit_bias =
+      std::make_shared<LogitBias>(LogitBias{{{2, -100.0F}, {6, -1.0F}}});
+  const SamplerState bans(config);
+  Expect(bans.CanSelectArgmax(5) && !bans.CanSelectArgmax(2) &&
+             !bans.CanSelectArgmax(6),
+         "a ban costs nothing until its token leads");
+  config.logit_bias = std::make_shared<LogitBias>(LogitBias{{{2, 4.0F}}});
+  const SamplerState pushes(config);
+  Expect(pushes.CanSelectArgmax(2) && !pushes.CanSelectArgmax(5),
+         "a token that gains most stays the best");
+  config.reasoning_budget = Budget(0);
+  Expect(SamplerState(config).Sample(Logits(1)) == 3,
+         "a spent thought ends whatever the bias says");
+}
+
 int main() {
+  TestAGivenTextIsRead();
+  TestLogitBiasIsPartOfTheRow();
+  TestThinkingLimitBesideALogitBias();
   TestEveryRequestKindHasOneRoute();
   TestPartialLogitsMatchTheCompleteRow();
+  TestTopDecidesAFlatRow();
   TestPartialLogitsRefuseWhatTheyCannotDecide();
   TestPartialLogitsUnderAGrammar();
   TestWideNucleus();
@@ -1800,6 +2308,11 @@ int main() {
   TestLoopGuardWithBudget();
   TestLoopGuardPeriodParsing();
   TestAnswerWatchEndsTheThought();
+  TestReasoningDecider();
+  TestDeciderLoops();
+  TestGreedyBlockGuard();
+  TestDeciderLongHistory();
+  TestDeciderSkipsJsonData();
   TestAnswerWatchBesideTheOthers();
   TestReasoningCloseMessageWithBudget();
   TestReasoningCloseMessageWithGuard();

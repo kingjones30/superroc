@@ -1,15 +1,19 @@
 // Sparse prompt attention that keeps each row in one wave, against the older
-// kernel on the same caches and selections: every output must be the same bits.
+// kernel on the same caches and selections, and both against sums in double
+// precision: the row kernel may differ from the older one in the last bits, but
+// must not be further from the exact result.
 //
 // Without arguments it checks shapes that cut the block sizes. With arguments
 // it times both:
-//   attention_rows_test ROWS,... START,... REPS
+//   attention_rows_test ROWS,... START,... REPS [PREFIX]
 // The two take turns, and each line gives the median and the fastest call.
+// PREFIX reads the selections of a real prompt from PREFIX-START.mask (three
+// words: start, rows, words of a row; then the rows).
 //
 // SUPERROC_TEST_SOAK=ROUNDS adds a soak to the check: every round runs the row
-// kernel 32 times, eight launches of one shape behind each other, and compares
-// every output with one of the older kernel. A round takes about a third of a
-// second.
+// kernel 32 times, eight launches of one shape behind each other, and every
+// output must be the same bits as the first one. A round takes about a third of
+// a second.
 #include "src/models/qwen38_flash_next/kernels/rocm/attention_rows.hpp"
 
 #include <hip/hip_fp16.h>
@@ -22,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -36,7 +41,7 @@ namespace {
 
 namespace q = superroc::models::qwen38_flash_next::rocm;
 
-constexpr std::uint32_t kHeads = 16;
+constexpr std::uint32_t kHeadCounts[] = {16, 24};  // Qwen4, Flash-Next
 constexpr std::uint32_t kKvHeads = 2;
 constexpr std::uint32_t kDim = 256;
 constexpr std::uint32_t kRatio = 4;
@@ -115,24 +120,44 @@ std::vector<std::uint32_t> Mask(std::uint32_t start, std::uint32_t rows,
   return mask;
 }
 
+// Eight neighbouring queries that share no block: the longest list.
+std::vector<std::uint32_t> Disjoint(std::uint32_t start, std::uint32_t rows,
+                                    std::uint32_t words) {
+  std::vector<std::uint32_t> mask(std::size_t{rows} * words);
+  for (std::uint32_t t = 0; t < rows; ++t) {
+    const std::uint32_t complete = (start + t + 1) / kRatio;
+    for (std::uint32_t b = t % 8; b < std::min(complete, 8 * kSelected); b += 8)
+      mask[std::size_t{t} * words + b / 32] |= 1U << (b % 32);
+  }
+  return mask;
+}
+
 struct Planes {
   std::uint32_t heads;
   std::size_t width;
   float *q, *gate, *out;
   __half *k, *v;
   std::size_t out_count;
+  std::vector<float> host_q, host_gate;
+  std::vector<__half> host_k, host_v;
 
   // The caches hold values past the last position too: they must not matter.
   Planes(std::uint32_t heads_, std::uint32_t context, std::uint32_t batch)
       : heads(heads_), width(std::size_t{heads_} * kDim) {
     const std::size_t cache = std::size_t{context + 64} * kKvHeads * kDim;
     out_count = std::size_t{batch} * width;
-    q = Upload(Floats(out_count, 0x1234567U, 8.0F));
-    gate = Upload(Floats(out_count, 0x7654321U, 3.0F));
+    host_q = Floats(out_count, 0x1234567U, 8.0F);
+    host_gate = Floats(out_count, 0x7654321U, 3.0F);
+    host_k = Halves(cache, 0x2468aceU);
+    host_v = Halves(cache, 0x13579bdU);
+    q = Upload(host_q);
+    gate = Upload(host_gate);
     out = Upload(std::vector<float>(out_count));
-    k = Upload(Halves(cache, 0x2468aceU));
-    v = Upload(Halves(cache, 0x13579bdU));
+    k = Upload(host_k);
+    v = Upload(host_v);
   }
+  Planes(const Planes&) = delete;
+  Planes& operator=(const Planes&) = delete;
   ~Planes() {
     for (void* p : {static_cast<void*>(q), static_cast<void*>(gate),
                     static_cast<void*>(out), static_cast<void*>(k),
@@ -141,17 +166,17 @@ struct Planes {
   }
 
   void Run(const std::uint32_t* mask, std::uint32_t words, std::uint32_t rows,
-           std::uint32_t start, bool last, bool row_kernel) const {
+           std::uint32_t start, bool row_kernel) const {
     if (row_kernel) {
       if (!q::SparseRowsAttentionFits(heads, kKvHeads, kSelected))
         throw std::runtime_error("the row kernel refused the geometry");
       q::LaunchSparseRowsAttention(q, gate, k, v, mask, words, out, rows, start,
-                                   last ? (rows - 1) / 4 : 0, nullptr);
+                                   heads, nullptr);
       CheckHip(hipGetLastError(), "launch");
       return;
     }
     if (!q::WmmaCausalAttention(q, gate, k, v, mask, words, out, rows, start,
-                                heads, kKvHeads, kDim, kRatio, nullptr, last,
+                                heads, kKvHeads, kDim, kRatio, nullptr, false,
                                 kSelected))
       throw std::runtime_error("attention refused the geometry");
   }
@@ -164,6 +189,66 @@ struct Planes {
                        hipMemcpyDeviceToHost),
              "hipMemcpy");
     return host;
+  }
+};
+
+// One row under one head in double precision.
+std::vector<double> Exact(const Planes& p, const std::uint32_t* mask,
+                          std::uint32_t words, std::uint32_t start,
+                          std::uint32_t row, std::uint32_t head) {
+  const std::uint32_t pos = start + row;
+  const std::uint32_t kv = head / (p.heads / kKvHeads);
+  const std::size_t at = row * p.width + std::size_t{head} * kDim;
+  std::vector<double> score;
+  std::vector<std::uint32_t> keys;
+  double top = -std::numeric_limits<double>::infinity();
+  for (std::uint32_t key = 0; key <= pos; ++key) {
+    const std::uint32_t block = key / kRatio;
+    // The row's own incomplete block is always visible.
+    if (block < (pos + 1) / kRatio &&
+        (mask[std::size_t{row} * words + block / 32] >> (block % 32) & 1U) == 0)
+      continue;
+    const __half* const k =
+        &p.host_k[(std::size_t{key} * kKvHeads + kv) * kDim];
+    double sum = 0.0;
+    for (std::uint32_t d = 0; d < kDim; ++d)
+      sum += double{p.host_q[at + d]} * double{__half2float(k[d])};
+    keys.push_back(key);
+    score.push_back(sum / 16.0);
+    top = std::max(top, score.back());
+  }
+  std::vector<double> out(kDim);
+  double total = 0.0;
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    const double w = std::exp(score[i] - top);
+    total += w;
+    const __half* const v =
+        &p.host_v[(std::size_t{keys[i]} * kKvHeads + kv) * kDim];
+    for (std::uint32_t d = 0; d < kDim; ++d)
+      out[d] += w * double{__half2float(v[d])};
+  }
+  for (std::uint32_t d = 0; d < kDim; ++d)
+    out[d] = total > 0.0 ? out[d] / total /
+                               (1.0 + std::exp(-double{p.host_gate[at + d]}))
+                         : 0.0;
+  return out;
+}
+
+struct Error {
+  double squares{0.0}, worst{0.0}, size{0.0};
+  std::size_t count{0};
+  void Add(double exact, float got) {
+    const double e = std::abs(double{got} - exact);
+    squares += e * e;
+    size += exact * exact;
+    worst = std::max(worst, OrInf(e));
+    ++count;
+  }
+  [[nodiscard]] double Rms() const {
+    return count == 0 ? 0.0 : std::sqrt(squares / static_cast<double>(count));
+  }
+  [[nodiscard]] double Size() const {
+    return count == 0 ? 0.0 : std::sqrt(size / static_cast<double>(count));
   }
 };
 
@@ -189,44 +274,83 @@ std::size_t Differ(const std::vector<float>& want,
   return count;
 }
 
-int Check() {
+int Check(std::uint32_t heads) {
   int cases = 0, failed = 0;
-  constexpr std::uint32_t heads = kHeads;
   constexpr std::uint32_t kBatch = 256;
   const Planes planes(heads, 40000 + kBatch, kBatch);
-  for (const std::uint32_t start : {1U, 14U, 2048U, 4099U, 40000U}) {
-    for (const std::uint32_t rows : {1U, 3U, 4U, 5U, 17U, 64U, 130U, 256U}) {
-      for (const std::uint32_t selected : {kSelected, 9U}) {
-        for (const bool last : {false, true}) {
-          const std::uint32_t words =
-              ((start + rows + kRatio - 1) / kRatio + 31) / 32 + 3;
-          std::uint32_t* mask =
-              Upload(Mask(start, rows, words, selected, selected == 9U));
-          planes.Poison();
-          planes.Run(mask, words, rows, start, last, false);
-          const auto want = planes.Read();
-          planes.Poison();
-          planes.Run(mask, words, rows, start, last, true);
-          const auto got = planes.Read();
-          CheckHip(hipFree(mask), "hipFree");
-          char what[96];
-          std::snprintf(what, sizeof(what), "%u heads start %u rows %u%s",
-                        heads, start, rows, last ? " last" : "");
-          failed += Differ(want, got, planes.width, what) != 0;
-          failed += std::isnan(got[(rows - 1) * planes.width]);
-          ++cases;
+  Error all_old, all_new;
+  for (const std::uint32_t start :
+       {1U, 14U, 2048U, 4099U, 4101U, 4102U, 40000U}) {
+    for (const std::uint32_t rows :
+         {1U, 3U, 4U, 5U, 8U, 9U, 17U, 64U, 130U, 256U}) {
+      for (const std::uint32_t selected : {kSelected, 9U, 0U}) {
+        const std::uint32_t words =
+            ((start + rows + kRatio - 1) / kRatio + 31) / 32 + 3;
+        const auto bits =
+            selected == 0U ? Disjoint(start, rows, words)
+                           : Mask(start, rows, words, selected, selected == 9U);
+        std::uint32_t* mask = Upload(bits);
+        planes.Poison();
+        planes.Run(mask, words, rows, start, false);
+        const auto old_out = planes.Read();
+        planes.Poison();
+        planes.Run(mask, words, rows, start, true);
+        const auto got = planes.Read();
+        CheckHip(hipFree(mask), "hipFree");
+        char what[96];
+        std::snprintf(what, sizeof(what), "start %u rows %u selected %u", start,
+                      rows, selected);
+        // Every value near the older kernel's, and nothing written behind the
+        // last row.
+        const std::size_t live = rows * planes.width;
+        double far = 0.0;
+        for (std::size_t i = 0; i < live; ++i)
+          far = std::max(far, double{OrInf(std::abs(got[i] - old_out[i]))});
+        bool bad = !(far <= 4e-4);
+        for (std::size_t i = live; i < got.size(); ++i)
+          bad = bad || std::memcmp(&got[i], &old_out[i], sizeof(float)) != 0;
+        // A few rows against exact sums.
+        Error old_error, new_error;
+        for (const std::uint32_t row : {0U, rows / 2, rows - 1}) {
+          for (const std::uint32_t head : {0U, 7U, 8U, 13U, heads - 1}) {
+            const auto exact =
+                Exact(planes, bits.data(), words, start, row, head);
+            const std::size_t at = row * planes.width + head * kDim;
+            for (std::uint32_t d = 0; d < kDim; ++d) {
+              old_error.Add(exact[d], old_out[at + d]);
+              new_error.Add(exact[d], got[at + d]);
+              all_old.Add(exact[d], old_out[at + d]);
+              all_new.Add(exact[d], got[at + d]);
+            }
+          }
         }
+        bad = bad || !(new_error.Rms() <=
+                       2.5 * old_error.Rms() + 5e-5 * new_error.Size());
+        if (bad)
+          std::printf(
+              "  FAILED %s: %g from the older kernel at most; error %g (older "
+              "%g) of values of %g\n",
+              what, far, new_error.Rms(), old_error.Rms(), new_error.Size());
+        failed += bad;
+        ++cases;
       }
     }
   }
-  std::printf("%d cases, %d failed\n", cases, failed);
+  std::printf(
+      "%u heads: %d cases, %d failed; mean error %.3g, worst %.3g (older "
+      "kernel %.3g, "
+      "%.3g), values of %.3g\n",
+      heads, cases, failed, all_new.Rms(), all_new.worst, all_old.Rms(),
+      all_old.worst, all_new.Size());
+  // One row's error is chance, the mean of all is not.
+  failed += !(all_new.Rms() <= 1.15 * all_old.Rms());
   return failed == 0 ? 0 : 1;
 }
 
-int Soak(int rounds) {
+int Soak(int rounds, std::uint32_t heads) {
   constexpr int kLaunches = 8;  // behind each other, each to its own output
   constexpr std::uint32_t kBatch = 4096, kContext = 40000 + kBatch;
-  Planes planes(kHeads, kContext, kBatch);
+  Planes planes(heads, kContext, kBatch);
   struct Shape {
     std::uint32_t start, rows, words;
     std::uint32_t* mask;
@@ -238,7 +362,7 @@ int Soak(int rounds) {
       Shape s{start, rows, ((start + rows + kRatio - 1) / kRatio + 31) / 32,
               nullptr, std::vector<float>(rows * planes.width)};
       s.mask = Upload(Mask(start, rows, s.words, kSelected, false));
-      planes.Run(s.mask, s.words, rows, start, false, false);
+      planes.Run(s.mask, s.words, rows, start, true);
       CheckHip(hipMemcpy(s.want.data(), planes.out,
                          s.want.size() * sizeof(float), hipMemcpyDeviceToHost),
                "hipMemcpy");
@@ -267,7 +391,7 @@ int Soak(int rounds) {
                "hipMemsetD32");
       for (int n = 0; n < kLaunches; ++n) {
         planes.out = outs + n * planes.out_count;
-        planes.Run(s.mask, s.words, s.rows, s.start, false, true);
+        planes.Run(s.mask, s.words, s.rows, s.start, true);
       }
       for (int n = 0; n < kLaunches; ++n, ++launches) {
         CheckHip(
@@ -313,8 +437,24 @@ std::vector<int> List(const char* text) {
   return values;
 }
 
-int Time(char** argv) {
-  constexpr std::uint32_t heads = kHeads;
+std::vector<std::uint32_t> RealMask(const std::string& path,
+                                    std::uint32_t start, std::uint32_t rows,
+                                    std::uint32_t* words) {
+  std::FILE* const f = std::fopen(path.c_str(), "rb");
+  std::uint32_t head[3] = {};
+  if (f == nullptr || std::fread(head, sizeof(head), 1, f) != 1 ||
+      head[0] != start || head[1] < rows)
+    throw std::runtime_error("no selections for this pass in " + path);
+  *words = head[2];
+  std::vector<std::uint32_t> mask(std::size_t{rows} * *words);
+  const bool whole = std::fread(mask.data(), 4, mask.size(), f) == mask.size();
+  (void)std::fclose(f);
+  if (!whole)
+    throw std::runtime_error(path + " is too short");
+  return mask;
+}
+
+int Time(char** argv, std::uint32_t heads) {
   const auto batches = List(argv[1]);
   const auto starts = List(argv[2]);
   const int reps = std::atoi(argv[3]);
@@ -326,31 +466,28 @@ int Time(char** argv) {
   hipEvent_t begin, end;
   CheckHip(hipEventCreate(&begin), "hipEventCreate");
   CheckHip(hipEventCreate(&end), "hipEventCreate");
-  int differ = 0;
   for (const int start_ : starts) {
     for (const int rows_ : batches) {
       const auto start = static_cast<std::uint32_t>(start_);
       const auto rows = static_cast<std::uint32_t>(rows_);
-      const std::uint32_t words =
-          ((start + rows + kRatio - 1) / kRatio + 31) / 32;
-      std::uint32_t* mask = Upload(Mask(start, rows, words, kSelected, false));
-      std::vector<float> ms[2], want;
+      std::uint32_t words = ((start + rows + kRatio - 1) / kRatio + 31) / 32;
+      const char* const prefix = argv[4];
+      std::uint32_t* mask = Upload(
+          prefix != nullptr ? RealMask(std::string(prefix) + "-" +
+                                           std::to_string(start) + ".mask",
+                                       start, rows, &words)
+                            : Mask(start, rows, words, kSelected, false));
+      std::vector<float> ms[2];
       for (int rep = -1; rep < reps; ++rep) {
         for (const bool row_kernel : {false, true}) {
           CheckHip(hipEventRecord(begin, nullptr), "hipEventRecord");
-          planes.Run(mask, words, rows, start, false, row_kernel);
+          planes.Run(mask, words, rows, start, row_kernel);
           CheckHip(hipEventRecord(end, nullptr), "hipEventRecord");
           CheckHip(hipEventSynchronize(end), "hipEventSynchronize");
           float t = 0.0F;
           CheckHip(hipEventElapsedTime(&t, begin, end), "hipEventElapsedTime");
-          if (rep >= 0) {
+          if (rep >= 0)
             ms[row_kernel].push_back(t);
-          } else if (!row_kernel) {
-            want = planes.Read();
-          } else {
-            differ +=
-                Differ(want, planes.Read(), planes.width, "row kernel") != 0;
-          }
         }
       }
       CheckHip(hipFree(mask), "hipFree");
@@ -358,14 +495,12 @@ int Time(char** argv) {
         std::sort(ms[k].begin(), ms[k].end());
       std::printf(
           "%u heads start %6u rows %5u: old %8.3f ms (fastest %8.3f), new "
-          "%8.3f "
-          "ms (fastest %8.3f), %.2fx %s\n",
+          "%8.3f ms (fastest %8.3f), %.2fx\n",
           heads, start, rows, ms[0][reps / 2], ms[0][0], ms[1][reps / 2],
-          ms[1][0], ms[0][reps / 2] / ms[1][reps / 2],
-          differ == 0 ? "same bits" : "DIFFERS");
+          ms[1][0], ms[0][reps / 2] / ms[1][reps / 2]);
     }
   }
-  return differ == 0 ? 0 : 1;
+  return 0;
 }
 
 }  // namespace
@@ -374,12 +509,19 @@ int main(int argc, char** argv) try {
   if (argc == 1) {
     const char* soak = std::getenv("SUPERROC_TEST_SOAK");
     const int rounds = soak != nullptr ? std::atoi(soak) : 0;
-    const int failed = Check();
-    return failed != 0 || rounds <= 0 ? failed : Soak(rounds);
+    int failed = 0;
+    for (const std::uint32_t heads : kHeadCounts)
+      failed += Check(heads);
+    if (rounds > 0 && failed == 0)
+      for (const std::uint32_t heads : kHeadCounts)
+        failed += Soak(rounds, heads);
+    return failed == 0 ? 0 : 1;
   }
-  if (argc != 4 || std::atoi(argv[3]) < 1)
+  if (argc < 4 || argc > 5 || std::atoi(argv[3]) < 1)
     throw std::runtime_error("ROWS,... START,... REPS expected");
-  return Time(argv);
+  for (const std::uint32_t heads : kHeadCounts)
+    (void)Time(argv, heads);
+  return 0;
 } catch (const std::exception& error) {
   std::fprintf(stderr, "%s\n", error.what());
   return 1;

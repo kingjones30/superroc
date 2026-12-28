@@ -1,0 +1,2 @@
+# synthetic fixture: a machine that has no XDNA NPU at all.
+# format: find /lib/firmware/amdnpu -type f

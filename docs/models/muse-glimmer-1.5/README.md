@@ -87,7 +87,7 @@ superroc serve llm -m Muse-Glimmer-1.5-30B-Q4_0-ROCmFP4-FAST.gguf \
   --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --context 32768
 ```
 
-- Reasoning strength follows the model's template: `low`, `medium`, `high`, `xhigh` (the template's default), per
+- Reasoning strength follows the model's template: `low`, `medium`, `high`, `xhigh` (the template's default; the server starts at `low`), per
   request `reasoning_effort` or `--reasoning-effort` on the server. Thinking off: `"chat_template_kwargs":
   {"enable_thinking": false}`. Give `max_tokens` room for the reasoning as well as the answer.
 - `--draft-tokens 4` is the setup measured on this page.

@@ -36,7 +36,8 @@ test function or test program is written but nothing starts it, when a test has 
 labels `cpu`, `gpu`, `hip` and `bench`, or when no test sets a `SUPERROC_TEST_*` mode;
 `tools/ci/tests-allowed.txt` lists the exceptions with their reasons.
 `tools/ci/check-async-streams.py` fails when an asynchronous copy does not name its stream,
-`tools/ci/check-nan-blind.py` when a test keeps its largest error in a way that drops NaN.
+`tools/ci/check-nan-blind.py` when a test keeps its largest error in a way that drops NaN,
+`tools/ci/check-scratch-growth.py` when a GPU buffer that grows keeps its old size while it asks for more memory.
 Programs labelled `bench` print times and check nothing.
 
 Selection by preset: `gpu-fast` excludes `slow` and `external-model` tests,

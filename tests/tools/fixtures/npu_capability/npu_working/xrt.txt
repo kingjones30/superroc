@@ -1,0 +1,6 @@
+# synthetic fixture: an NPU with the IOMMU enabled in passthrough mode.
+# format: xrt-smi --version
+XRT build version: 2.21.75
+Build hash:
+Build date:
+# open /dev/accel/accel0: ok (read-only open taken with this snapshot)

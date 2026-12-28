@@ -220,6 +220,9 @@ std::string Show(const ReasoningOptions& options) {
     out += " message='" + *options.close_message + "'";
   if (options.open_message.has_value())
     out += " opening='" + *options.open_message + "'";
+  if (options.decider)
+    out += " decider=" +
+           std::string(superroc::ReasoningDeciderName(*options.decider));
   if (options.preserve_thinking.has_value())
     out += *options.preserve_thinking ? " preserve" : " drop";
   return out;
@@ -233,8 +236,7 @@ struct Accepted {
   std::string fields;
   // As Show() writes it.
   std::string_view expected;
-  // The request or --think on asked for thinking by name, which a model with
-  // no off level needs to know.
+  // The request itself asked for thinking.
   std::optional<bool> asked{};
 };
 
@@ -281,9 +283,9 @@ void RunAccepted(Server& server, const std::vector<Accepted>& cases) {
               where + ": got '" + Show(options) + "', expected '" +
                   std::string(test.expected) + "'");
         if (test.asked.has_value())
-          Check(options.request_think_or_effort == *test.asked,
-                where + ": asked for thinking by name: " +
-                    (options.request_think_or_effort ? "yes" : "no"));
+          Check((options.source == superroc::ReasoningSource::kRequest &&
+                 options.asked != "off") == *test.asked,
+                where + ": asked for thinking by name: " + options.asked);
       }
     }
   }
@@ -351,7 +353,7 @@ void TestRequests() {
            {.think = "on", .effort = "low"},
            "",
            "on effort=low",
-           true},
+           false},
           {"no wish, server limit", kAll, limited, "", "default budget=50"},
           {"adaptive keeps the server's off", kAll, off,
            R"("thinking":{"type":"adaptive"})", "off"},
@@ -459,16 +461,27 @@ void TestRequests() {
            R"("thinking":{"type":"enabled","budget_tokens":64})",
            "on budget=64"},
           {"thinking.budget_tokens 0", kOther, plain,
-           R"("thinking":{"type":"enabled","budget_tokens":0})", "on budget=0"},
+           R"("thinking":{"type":"enabled","budget_tokens":0})", "off"},
           {"thinking.budget_tokens -1", kOther, limited,
            R"("thinking":{"type":"enabled","budget_tokens":-1})",
            "on budget=50"},
           {"reasoning_budget_tokens", kAll, limited,
            R"("reasoning_budget_tokens":7)", "default budget=7"},
           {"reasoning_budget_tokens 0", kAll, limited,
-           R"("reasoning_budget_tokens":0)", "default budget=0"},
+           R"("reasoning_budget_tokens":0)", "off budget=50"},
           {"reasoning_budget_message", kAll, words,
            R"("reasoning_budget_message":"Done.")", "default message='Done.'"},
+          {"decider observation", kAll, plain,
+           R"("reasoning_decider":"observe")", "default decider=observe"},
+          {"decider close", kAll, plain, R"("reasoning_decider":"close")",
+           "default decider=close"},
+          {"decider loops", kAll, plain, R"("reasoning_decider":"loops")",
+           "default decider=loops"},
+          {"decider off overrides server",
+           kAll,
+           {.decider = "observe"},
+           R"("reasoning_decider":"off")",
+           "default decider=off"},
           {"an empty message is a wish for none", kAll, words,
            R"("reasoning_budget_message":"")", "default message=''"},
           {"the server's message", kAll, words,
@@ -484,7 +497,7 @@ void TestRequests() {
           {"reasoning.max_tokens is a wish to think", kAll, off,
            R"("reasoning":{"max_tokens":64})", "on budget=64", true},
           {"reasoning.max_tokens 0", kAll, off,
-           R"("reasoning":{"max_tokens":0})", "off budget=0"},
+           R"("reasoning":{"max_tokens":0})", "off"},
           {"a limit larger than max_tokens is passed on", kChat, plain,
            R"("max_tokens":8,"reasoning_budget_tokens":4096)",
            "default budget=4096"},
@@ -582,6 +595,10 @@ void TestRequests() {
                   kAll,
                   R"("reasoning_budget_message":7)",
                   {"reasoning_budget_message"}},
+                 {"invalid decider",
+                  kAll,
+                  R"("reasoning_decider":true)",
+                  {"reasoning_decider"}},
                  {"reasoning.enabled text",
                   kResponses | kMessagesBoth,
                   R"("reasoning":{"enabled":"yes"})",
@@ -644,28 +661,36 @@ void TestTasks() {
     std::string task;
     std::string_view expected;
   };
-  for (const auto& test : std::vector<Case>{
-           {"the request alone", R"("reasoning_effort":"low")", "",
-            "on effort=low"},
-           {"the task alone", "", R"("thinking":{"type":"disabled"})", "off"},
-           {"task on, request off", R"("reasoning_effort":"none")",
-            Kwargs(R"("enable_thinking":true)"), "on"},
-           {"task off, request effort", R"("reasoning_effort":"high")",
-            R"("thinking":{"type":"disabled"})", "off"},
-           {"task effort, request off", Kwargs(R"("enable_thinking":false)"),
-            R"("reasoning_effort":"high")", "on effort=high"},
-           {"task effort, request strength",
-            Kwargs(R"("reasoning_strength":"high")"),
-            R"("reasoning_effort":"low")", "on effort=low"},
-           {"another template argument keeps the request's off",
-            Kwargs(R"("enable_thinking":false)"),
-            Kwargs(R"("preserve_thinking":true)"), "off preserve"},
-           {"task limit", R"("reasoning_budget_tokens":64)",
-            R"("thinking":{"type":"enabled","budget_tokens":8})",
-            "on budget=8"},
-           {"request limit", R"("thinking_budget":64)",
-            R"("enable_thinking":true)", "on budget=64"},
-       }) {
+  for (
+      const auto& test : std::vector<Case>{
+          {"the request alone", R"("reasoning_effort":"low")", "",
+           "on effort=low"},
+          {"the task alone", "", R"("thinking":{"type":"disabled"})", "off"},
+          {"task on, request off", R"("reasoning_effort":"none")",
+           Kwargs(R"("enable_thinking":true)"), "on"},
+          {"task off, request effort", R"("reasoning_effort":"high")",
+           R"("thinking":{"type":"disabled"})", "off"},
+          {"task effort, request off", Kwargs(R"("enable_thinking":false)"),
+           R"("reasoning_effort":"high")", "on effort=high"},
+          {"task effort, request strength",
+           Kwargs(R"("reasoning_strength":"high")"),
+           R"("reasoning_effort":"low")", "on effort=low"},
+          {"another template argument keeps the request's off",
+           Kwargs(R"("enable_thinking":false)"),
+           Kwargs(R"("preserve_thinking":true)"), "off preserve"},
+          {"task limit", R"("reasoning_budget_tokens":64)",
+           R"("thinking":{"type":"enabled","budget_tokens":8})", "on budget=8"},
+          {"task resets parent limit", R"("thinking_budget":64)",
+           R"("enable_thinking":true,"reasoning_budget_tokens":-1)", "on"},
+          {"null inherits parent limit", R"("thinking_budget":64)",
+           R"("enable_thinking":true,"reasoning_budget_tokens":null)",
+           "on budget=64"},
+          {"first task limit wins", R"("thinking_budget":64)",
+           R"("enable_thinking":true,"reasoning_budget_tokens":0,"thinking_budget":-1)",
+           "off"},
+          {"request limit", R"("thinking_budget":64)",
+           R"("enable_thinking":true)", "on budget=64"},
+      }) {
     (void)server.backend->Take();
     const Reply reply =
         server.Post("/v1/orchestrations",
@@ -714,10 +739,11 @@ void TestFlags() {
           {{.think = "off"}, "off"},
           {{.effort = "low"}, "on effort=low"},
           {{.preserve = "off"}, "default drop"},
-          {{.budget = 0}, "default budget=0"},
+          {{.budget = 0}, "off"},
           {{.close_message = ""}, "default message=''"},
           {{.open_message = "In short:"}, "default opening='In short:'"},
           {{.open_message = ""}, "default"},
+          {{.decider = "observe"}, "default decider=observe"},
           {{.template_kwargs = R"({"enable_thinking":false})"}, "off"},
           {{.template_kwargs = R"({"enable_thinking":true})"}, "on"},
           {{.template_kwargs = R"({"thinking":false})"}, "off"},
@@ -777,6 +803,8 @@ void TestFlags() {
             "--reasoning-effort cannot be set while --think is off"},
            {{.preserve = "x"}, "--preserve-thinking must be"},
            {{.budget = -2}, "--reasoning-budget must be"},
+           {{.decider = "close"}, "SUPERROC_REASONING_DECIDER must be"},
+           {{.decider = "loops"}, "SUPERROC_REASONING_DECIDER must be"},
            {{.template_kwargs = "{"}, "--chat-template-kwargs: "},
            {{.template_kwargs = "[]"},
             "--chat-template-kwargs must be a JSON object"},
@@ -892,9 +920,40 @@ void TestUnread() {
 
 }  // namespace
 
+// A model that always thinks: "off" and a limit of 0 have no effect, in the
+// request and in the server's own flags; the server's limit still holds.
+void TestAlwaysThinks() {
+  ReasoningOptions defaults;
+  defaults.maker = &superroc::MakerProfileOf(superroc::MakerModel::kGlimmer15);
+  defaults.budget_tokens = 8000;
+  ReasoningOptions off;
+  off.enabled = false;
+  superroc::ApplyReasoningDefaults(defaults, &off);
+  Check(!off.enabled && off.reasoning_strength == "xhigh" &&
+            off.budget_tokens == 8000U && off.budget_from_server,
+        "off leaves the maker's default and the server's limit");
+  ReasoningOptions nothing;
+  nothing.budget_tokens = 0;
+  superroc::ApplyReasoningDefaults(defaults, &nothing);
+  Check(!nothing.enabled && nothing.reasoning_strength == "xhigh" &&
+            nothing.asked == "off",
+        "so does a limit of 0");
+  ReasoningOptions some;
+  some.enabled = true;
+  some.budget_tokens = 50;
+  superroc::ApplyReasoningDefaults(defaults, &some);
+  Check(some.enabled == true && some.budget_tokens == 50U,
+        "on and a limit of its own stay");
+  ReasoningOptions other;
+  other.enabled = false;
+  superroc::ApplyReasoningDefaults({}, &other);
+  Check(other.enabled == false, "other models still turn it off");
+}
+
 int main() {
   superroc::server::Logger::SetLevel(superroc::server::LogLevel::kError);
   TestFlags();
+  TestAlwaysThinks();
   TestNotes();
   TestUnread();
   TestRequests();

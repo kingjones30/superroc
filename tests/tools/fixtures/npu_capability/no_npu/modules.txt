@@ -1,0 +1,5 @@
+# synthetic fixture: a machine that has no XDNA NPU at all.
+# format: /proc/modules
+amdgpu 21188608 3
+drm_ttm_helper 20480 1 amdgpu
+ttm 131072 2 amdgpu,drm_ttm_helper

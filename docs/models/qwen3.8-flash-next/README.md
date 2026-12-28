@@ -102,6 +102,7 @@ Environment variables, each read once per process (at load or at its first use):
 | `SUPERROC_FN_PF_HCMIX_2048` | on | Qwen4 prompt passes: the hyper-connection mixer projections run on the fused half-precision kernels Flash-Next always uses. Values change slightly against the separate projections (quality-checked); `=0` turns it off. |
 | `LFN_VERIFY_ATTN_SHARED=1` | off | A verify batch of 2 to 8 rows reads each key/value tile once. Same values. |
 | `SUPERROC_FN_SPLIT_HEAD` | on | Decode and verify steps find the top tokens with a small copy of the head and compute only those with the real head. Same replies; `=0` computes the whole vocabulary on every step. See [Two-stage output head](#two-stage-output-head). |
+| `SUPERROC_FN_SPLIT_HEAD_TOPK=1` | off | Sampled requests with top-k up to 32: the two-stage head computes fewer tokens where many are nearly as good as the best one, and needs the full head less often there. Same replies. |
 | `SUPERROC_FN_DRAFT_COARSE_HEAD=1` | off | With the two-stage head, a drafter that reads the model's own head ranks its tokens by the two-bit copy and computes the best 64 exactly. No effect with the compact or the sidecar draft head. Drafts only. |
 | `SUPERROC_FN_KQ_EXPERTS`, `SUPERROC_FN_KQ_DENSE` | on | Stock K-quant files (such as UD-Q4_K_XL): prompt passes run Q4_K and Q6_K experts and dense projections through F16 matrix kernels. Values change slightly against the older route (quality-checked); `=0` turns each off. |
 | `SUPERROC_STOCK_EXPERTS_FORMS` | on | Stock files, IQ4_XS gate and up experts (and the shared expert path of Flint, LFM2.5, NemoChonk and Inkling files): the row lists hold only the routed rows, the kernel follows the rows per expert, and up reuses the lists of gate. Same values; `=0` pads every list to 64 rows on one kernel. |
@@ -251,6 +252,12 @@ temperature, top-k, top-p, min-p and presence penalty, so the kept tokens includ
 the same values bit for bit. A row they do not decide is computed again with the full head.
 `SUPERROC_FN_SPLIT_HEAD=0` turns it off.
 
+At temperature 1 the margin is wide (about 10 logits with top-k 20 and top-p 0.95). In a row where the model is unsure, a
+quarter of the vocabulary can lie inside it, and then the full head runs after all. With
+`SUPERROC_FN_SPLIT_HEAD_TOPK=1` the floor also rises to the last of the request's top-k tokens: the real logits of about
+1.5 k candidates give a value that at least k tokens reach, and top-k never draws a token below the k-th best. The draw,
+its odds and the random state stay the same. Penalties leave the floor where the margin puts it.
+
 The bound is a probability, not a certainty: the copy is rounded with a random offset per column, and a token that
 belongs above the floor is lost with a probability below 1.3e-14.
 
@@ -263,9 +270,10 @@ belongs above the floor is lost with a probability below 1.3e-14.
 | Temperature so high that the margin passes 12 logits (top-k 20 and top-p 0.95: above 1.2) | full |
 | Repeat or frequency penalty, a presence penalty below 0 | full |
 | A JSON schema or grammar that rules tokens out, and a tool call from its first token on | full |
+| `logit_bias` | full |
 | Steps that serve several sessions together, copies of more than 8 rows | full |
 
-`logit_bias` is refused by the server. The copy and a pass's scratch take 178 MB on Qwen4-35B-A3B and 220 MB on
+The copy and a pass's scratch take 178 MB on Qwen4-35B-A3B and 220 MB on
 Qwen3.8-Flash-Next, made in less than 0.1 s at load and counted with the model's weights when the server plans its
 sessions. A card with memory of its own gets the copy only when one session of the full context still fits beside it;
 otherwise, and when the memory is refused, the server says so and runs the full head. At load it also compares 1,024

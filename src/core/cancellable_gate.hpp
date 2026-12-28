@@ -56,12 +56,19 @@ public:
     queue_.push_back(ticket);
     while (true) {
       bool stop = false;
-      try {
-        stop = cancelled && cancelled();
-      } catch (...) {
-        std::erase(queue_, ticket);
-        ready_.notify_all();
-        throw;
+      if (cancelled) {
+        // Leave the ticket in FIFO order, but let active streams release
+        // their leases while the caller checks the connection.
+        lock.unlock();
+        try {
+          stop = cancelled();
+        } catch (...) {
+          lock.lock();
+          std::erase(queue_, ticket);
+          ready_.notify_all();
+          throw;
+        }
+        lock.lock();
       }
       if (stop) {
         std::erase(queue_, ticket);

@@ -18,6 +18,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/core/hip/hip_utils.hpp"
@@ -39,9 +40,8 @@ struct ScoreScratch {
   float* prob = nullptr;
   float* sel = nullptr;
   int* flag = nullptr;
-  bool ready = false;
   // Floats per table. Single-row use is kInkling2RouterMaxExperts; the rows
-  // launcher grows both tables to rows * n_expert (grow-only).
+  // launcher needs rows * n_expert (grow-only).
   std::size_t cap = 0;
 };
 
@@ -50,28 +50,28 @@ ScoreScratch& Scores() {
   return scratch;
 }
 
-// Grow-only: ensures both score tables hold at least `need` floats. The
-// single-row tables stay exactly as before (256 floats each); a rows call
-// reallocates to rows * n_expert when that exceeds the current capacity.
+// Grow-only: ensures both score tables hold at least `need` floats.
 void EnsureScoresRows(hipStream_t stream, std::size_t need) {
   ScoreScratch& scratch = Scores();
-  if (scratch.ready && scratch.cap >= need) {
+  if (scratch.cap >= need) {
     return;
   }
-  if (!scratch.ready) {
+  if (scratch.flag == nullptr) {
     HIP_CHECK(hipMalloc(&scratch.flag, sizeof(int)));
     HIP_CHECK(hipMemsetAsync(scratch.flag, 0, sizeof(int), stream));
   } else {
     HIP_CHECK(hipStreamSynchronize(stream));
-    HIP_CHECK(hipFree(scratch.prob));
-    HIP_CHECK(hipFree(scratch.sel));
-    scratch.prob = nullptr;
-    scratch.sel = nullptr;
   }
+  // No capacity while a table is missing: a request that finds no memory ends
+  // here, and the next one must not take the tables for present.
+  scratch.cap = 0;
+  HIP_CHECK(hipFree(std::exchange(scratch.prob, nullptr)));
+  HIP_CHECK(hipFree(std::exchange(scratch.sel, nullptr)));
+  // Room for the checks of eight sessions from the start.
+  need = std::max<std::size_t>(need, 64 * kInkling2RouterMaxExperts);
   HIP_CHECK(hipMalloc(&scratch.prob, need * sizeof(float)));
   HIP_CHECK(hipMalloc(&scratch.sel, need * sizeof(float)));
   scratch.cap = need;
-  scratch.ready = true;
 }
 
 void EnsureScores(hipStream_t stream) {

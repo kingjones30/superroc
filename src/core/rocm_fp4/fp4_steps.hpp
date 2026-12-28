@@ -5,7 +5,7 @@
 #include <string>
 
 /// The steps of the 4-bit types. A weight is step[nibble] times the scale its
-/// byte names. There are three sets:
+/// byte names. There are four sets:
 ///
 ///   set 1 (file types 100 and 101): 0 1 2 3 4 6 8 10 and their negatives,
 ///         scale bytes 1 to 7 stand for 1/1024 to 7/1024.
@@ -16,6 +16,11 @@
 ///         from -8 to 7 times the scale of their block (Q4_0): only 7 is
 ///         missing. One step is one such number, the fine scales come close to
 ///         the trained ones.
+///   set 4 (file types 134 and 135): 0 1 2 3 4 6 8 12 and their negatives,
+///         every scale a sixteenth of set 1's. For weights that were trained
+///         in the E2M1 format with a scale for 16 weights (NVFP4): the steps
+///         are exactly those, and the small scales of such files lie in the
+///         range where a scale byte has its three fraction bits.
 ///
 /// Set 2 has no zero twice and no zero at all: sixteen different values, and
 /// scales fine enough for the small weights of a mixture's experts. Bytes,
@@ -45,7 +50,7 @@ struct Fp4Steps {
 // would read as 12 in the kernels that use them and as 13 in the ones that use
 // code. Steps 0 2 4 6 8 10 13 16 would round trained weights better than set 3
 // does, but need another table lookup in the 16-bit kernels.
-inline constexpr int kFp4StepSetCount = 3;
+inline constexpr int kFp4StepSetCount = 4;
 inline constexpr Fp4Steps kFp4StepSets[kFp4StepSetCount] = {
     {{0x03020100U, 0x0A080604U, 0xFDFEFF00U, 0xF6F8FAFCU},
      {0x23222120U, 0x2A282624U, 0x1D1E1F20U, 0x16181A1CU},
@@ -73,13 +78,22 @@ inline constexpr Fp4Steps kFp4StepSets[kFp4StepSetCount] = {
      5,
      117,
      1.0F / 4096.0F,
-     0x1p117F}};
+     0x1p117F},
+    {{0x03020100U, 0x0C080604U, 0xFDFEFF00U, 0xF4F8FAFCU},
+     {0x23222120U, 0x2C282624U, 0x1D1E1F20U, 0x14181A1CU},
+     {0x42403C00U, 0x4A484644U},
+     {0x4E4C4800U, 0x56545250U},
+     {0x0A080400U, 0x0F0E0D0CU},
+     3,
+     115,
+     1.0F / 16384.0F,
+     0x1p115F}};
 
 /// The set in use: 1 unless a file of another set was opened.
 [[nodiscard]] const Fp4Steps& HostFp4Steps() noexcept;
 [[nodiscard]] int CurrentFp4Steps() noexcept;
 
-/// Makes `set` (1, 2 or 3) the one in use, on the host and in every kernel that
+/// Makes `set` (1 to 4) the one in use, on the host and in every kernel that
 /// was registered. False when a kernel's constant could not be written.
 bool SelectFp4Steps(int set) noexcept;
 

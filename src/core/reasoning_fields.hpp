@@ -57,6 +57,7 @@ enum class ReasoningFormat : std::uint8_t {
 /// leaves the server's limit.
 ///
 /// Words in front of a forced end: `reasoning_budget_message`; empty for none.
+/// Thought controls: `reasoning_decider` (off, observe, loops or close).
 ///
 /// Fields that contradict each other are no error, because gateways send
 /// several spellings at once. Off wins over everything; else the first field in
@@ -81,11 +82,20 @@ enum class ReasoningFormat : std::uint8_t {
 [[nodiscard]] std::vector<std::string> UnreadReasoningFields(
     const json::Value& body);
 
-/// Fills what the request left open from the server's defaults. A request
-/// that names a level keeps the server's reasoning_strength out, and thinking
-/// that is off carries no strength.
+/// Fills what the request left open from the server's defaults, and says in
+/// `asked` and `source` what was asked for and by whom. A request that names a
+/// level keeps the server's reasoning_strength out, thinking that is off
+/// carries no strength, and a limit of 0 is thinking off. Where `defaults`
+/// names the model (`maker`), the result says what that model is told
+/// (SettleThinking).
 void ApplyReasoningDefaults(const ReasoningOptions& defaults,
                             ReasoningOptions* request);
+
+/// Where the limit is the server's own: ends the thought early enough that a
+/// reply of `reply_tokens` has room for an answer too, a quarter of it but 256
+/// to 2048 tokens. Changes nothing with thinking off and for a reply below 512
+/// tokens; 0 stands for a reply without a length.
+void LeaveRoomForAnswer(std::size_t reply_tokens, ReasoningOptions* request);
 
 /// Sets the thinking settings of a chat body to what `request` asks for, with
 /// `task` winning where both speak, and keeps every other template argument of
@@ -109,6 +119,8 @@ struct ReasoningFlags {
   std::optional<std::string_view> close_message;
   /// --reasoning-open-message or its variable; an empty one writes nothing.
   std::optional<std::string_view> open_message;
+  /// SUPERROC_REASONING_DECIDER, off or observe only.
+  std::string_view decider;
   /// The JSON object of --chat-template-kwargs, or empty.
   std::string_view template_kwargs;
 };

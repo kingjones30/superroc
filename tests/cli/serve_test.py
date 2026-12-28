@@ -1,10 +1,12 @@
 """Exercise the installed CLI parser without loading model weights."""
 
 import os
+import pathlib
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def main():
@@ -226,6 +228,35 @@ def main():
             assert " bytes=1073741824 " in text, text
             assert " bytes=from_model room_bytes=" in check(
                 args, 1, "reason=ok")
+
+        # What another route left behind goes after 30 idle days, or as many as
+        # the option says; 0 keeps it.
+        old = pathlib.Path(cache, "superroc", "kvcache", "old-route")
+        old.mkdir(parents=True)
+        saved = old / "one.kvc"
+        def idle(days: int) -> None:
+            saved.write_bytes(b"x" * 1000)
+            # All of its files: a removal leaves its lock file behind, new.
+            for path in (*old.iterdir(), old):
+                os.utime(path, (time.time() - days * 86400,) * 2)
+
+        for age, days in ((5, None), (5, "0"), (5, "6"), (90, "0")):
+            idle(age)
+            check(args + (["--cache-disk-expire-days", days] if days else []),
+                  1, "event=cache_disk_configured mode=auto")
+            assert saved.exists(), (age, days)
+        idle(31)
+        check(args, 1,
+              "event=cache_disk_expired directories=1 bytes=1000 idle_days=30")
+        assert old.is_dir() and not saved.exists()
+        idle(5)
+        check(args + ["--cache-disk-expire-days", "3"], 1,
+              "event=cache_disk_expired directories=1 bytes=1000 idle_days=3")
+        assert old.is_dir() and not saved.exists()
+        check(args + ["--cache-disk-expire-days", "-1"], 2,
+              "--cache-disk-expire-days")
+        check(args + ["--cache-disk", "off", "--cache-disk-expire-days", "3"],
+              1, "event=option_ignored option=--cache-disk-expire-days")
         del env["XDG_CACHE_HOME"]
 
     # Dual Inkling serving is explicit. A valid parse reaches the missing

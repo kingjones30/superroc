@@ -136,6 +136,13 @@ struct QwenExecutionPolicy {
   // a small card trades it for context. Inkling 2 keeps its own pass. It does
   // not shape the saved state, so it is absent from Fingerprint() too.
   static constexpr std::uint32_t kPromptBatch = 4096;
+  /// The longest pass: the last one of a prompt takes up to a quarter more,
+  /// because a pass of a few hundred rows behind it costs several times what
+  /// its rows would cost here. The working buffers have this many rows.
+  [[nodiscard]] static constexpr std::uint32_t LongestPass(
+      std::uint32_t prompt_batch) noexcept {
+    return prompt_batch + prompt_batch / 4;
+  }
   static constexpr std::uint32_t kMinPromptBatch = 512;
   std::uint32_t prompt_batch{kPromptBatch};
   // What the first long prompt allocates for all sessions together. An optional

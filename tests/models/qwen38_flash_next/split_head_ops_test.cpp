@@ -122,6 +122,7 @@ struct Fixture {
   int rows, k;
   Buffer<std::uint8_t> head, copy, scratch, q8;
   Buffer<float> x, full, slack;
+  Buffer<std::int32_t> draw_top;
   Buffer<SplitHeadTop> top;
   Fixture(const std::vector<std::uint8_t>& weights, int rows_, int k_)
       : rows(rows_),
@@ -133,6 +134,7 @@ struct Fixture {
         x(static_cast<std::size_t>(kSplitHeadInputs) * k_),
         full(static_cast<std::size_t>(kSplitHeadInputs) * rows_),
         slack(1),
+        draw_top(1),
         top(1) {
     Require(SplitHeadBuild(head.data(), copy.data(), rows, k, nullptr),
             "copy build");
@@ -144,10 +146,13 @@ struct Fixture {
                                   nullptr) == 0,
             "input quantization");
   }
-  void Run(int n, float allowed) {
+  /// `best`: the k of a raised floor, or none.
+  void Run(int n, float allowed, std::int32_t best = 0) {
     slack.Write(&allowed, 1, 0);
+    draw_top.Write(&best, 1, 0);
     Require(SplitHeadLogits(head.data(), copy.data(), q8.data(), rows, n, k,
-                            slack.data(), scratch.data(), top.data(), nullptr),
+                            slack.data(), best != 0 ? draw_top.data() : nullptr,
+                            scratch.data(), top.data(), nullptr),
             "two-stage launch");
     Require(qfn_mmq_q6_K_dense_vec_preq(head.data(), q8.data(), full.data(),
                                         rows, n, k, nullptr) == 0,
@@ -228,6 +233,86 @@ void CheckKept(Fixture& f, int n, float slack, const std::string& what) {
               << " computed=" << top->computed << " kept=" << kept << '\n';
 }
 
+/// A top-k draw from the kept tokens has the odds of the whole row.
+void CheckDraw(const superroc::sampling::PartialLogitRow& kept,
+               std::span<const float> whole, int top_k,
+               const std::string& what) {
+  superroc::sampling::SamplingConfig config;
+  config.seed = 9;
+  config.temperature = 1.0F;
+  config.top_k = top_k;
+  config.top_p = 0.95F;
+  const superroc::sampling::SamplerState sampler(config);
+  const auto part = sampler.Distribution(kept.View());
+  Require(part.has_value(), what + ": the kept tokens leave a draw open");
+  const auto all = sampler.Distribution(whole);
+  bool same = part->entries().size() == all.entries().size();
+  for (std::size_t i = 0; same && i < all.entries().size(); ++i)
+    same = part->entries()[i].token == all.entries()[i].token &&
+           part->entries()[i].value == all.entries()[i].value;
+  Require(same, what + ": other odds than those of the whole row");
+}
+
+/// Rows that can tell a right pass from a wrong one.
+void RequireRealRow(std::span<const float> row, const std::string& what) {
+  std::size_t zero = 0;
+  for (const float value : row) {
+    Require(std::isfinite(value), what + ": a logit is not finite");
+    zero += value == 0.0F;
+  }
+  Require(zero * 100 <= row.size(), what + ": a row of zeros");
+}
+
+/// Flat rows, whose slack reaches most of the vocabulary: with the k of the
+/// draw the pass keeps the k best tokens and all others above its floor, and
+/// the floor stands close below the k-th best. A k out of range changes
+/// nothing.
+void CheckRaisedByTop(Fixture& f, int n, const std::string& what) {
+  constexpr float kSlack = 1e6F;
+  int closed = 0;
+  for (const int best : {1, 20, 28, split::kFloorTop, split::kFloorTop + 1}) {
+    f.Run(n, kSlack, best);
+    const auto top = std::make_unique<SplitHeadTop>(f.top.Read()[0]);
+    // One candidate from every 32 rows.
+    const bool raises = best <= std::min(split::kFloorTop, (f.rows + 31) / 32);
+    const bool all = f.rows <= split::RowLimit(f.rows);
+    if (!raises) {
+      Require((top->open != 0) == !all,
+              what + ": the slack alone should leave this pass open");
+      continue;
+    }
+    // Flat rows can reach the raised floor in more places than the second stage
+    // takes: then the whole head runs, which is exact as well.
+    if (top->open != 0) {
+      std::cout << what << " inputs=" << n << " best=" << best
+                << " past the row limit\n";
+      continue;
+    }
+    const auto full = f.full.Read();
+    for (int t = 0; t < n; ++t) {
+      const std::span<const float> whole(
+          full.data() + static_cast<std::size_t>(t) * f.rows, f.rows);
+      RequireRealRow(whole, what);
+      std::vector<float> order(whole.begin(), whole.end());
+      std::ranges::sort(order, std::greater<>());
+      superroc::sampling::PartialLogitRow kept;
+      split::ReadKept(*top, t, whole.size(), &kept);
+      Require(superroc::testing::KeptMatches(kept, whole),
+              what + ": the kept tokens against the raised floor");
+      CheckDraw(kept, whole, best, what);
+      Require(kept.floor <= order[best - 1],
+              what + ": the floor leaves out one of the best tokens");
+      Require(f.rows < 256 * 32 || kept.floor >= order[4 * best],
+              what + ": the floor lies too low to help");
+    }
+    ++closed;
+    std::cout << what << " inputs=" << n << " best=" << best
+              << " computed=" << top->computed << '\n';
+  }
+  Require(closed > 0 || n > 1 || f.rows < 32,
+          what + ": the raised floor closed no pass");
+}
+
 /// A floor that is 0.01 too high: its own rule holds, the whole row's does not.
 /// The slack ends exactly on a token of the row, the twentieth best.
 void CheckRaisedFloor(Fixture& f, const std::string& what) {
@@ -297,6 +382,96 @@ int NormalCode(Random& random) {
                     63);
 }
 
+/// Where a floor from candidates could go wrong: the two best tokens tie in
+/// different parts of the vocabulary, and the best token is no candidate since
+/// a neighbour has the larger estimate.
+void CheckTopCandidates(int k) {
+  constexpr int kRows = 12000, kTwin = 5000, kCrowd = 8192;
+  constexpr float kSlack = 1e6F;
+  Random random{static_cast<std::uint64_t>(k) + 31};
+  std::vector<int> base(k);
+  for (auto& code : base)
+    code = NormalCode(random);
+  // One part of 32 rows that all point one way.
+  auto head = MakeHead(kRows, k, random, [&](int row, int column) {
+    if (row / 32 != kCrowd / 32)
+      return NormalCode(random);
+    return std::clamp(
+        base[column] + static_cast<int>(std::lround(6 * random.Normal())), 0,
+        63);
+  });
+  const std::size_t row_bytes = (k / 256) * kBlockBytes;
+  std::memcpy(head.data() + kTwin * row_bytes, head.data() + 4 * row_bytes,
+              row_bytes);
+  Fixture f(head, kRows, k);
+  const std::string name = "candidates K=" + std::to_string(k);
+  superroc::sampling::PartialLogitRow kept;
+
+  f.Input(PeakedInput(head, kRows, 1, k, random));  // towards row 4
+  for (const int best : {1, 2, 20}) {
+    f.Run(1, kSlack, best);
+    const auto top = std::make_unique<SplitHeadTop>(f.top.Read()[0]);
+    const auto full = f.full.Read();
+    const std::span<const float> whole(full.data(), kRows);
+    RequireRealRow(whole, name);
+    Require(std::ranges::max_element(whole) - whole.begin() == 4 &&
+                whole[4] == whole[kTwin],
+            name + ": the twins should lead");
+    // Past the row limit the whole head runs: exact, and nothing is kept.
+    Require(best > 2 || top->open == 0, name + ": the twins' pass is open");
+    if (top->open != 0)
+      continue;
+    split::ReadKept(*top, 0, whole.size(), &kept);
+    Require(superroc::testing::KeptMatches(kept, whole) &&
+                std::ranges::binary_search(kept.ids, 4U) &&
+                std::ranges::binary_search(kept.ids,
+                                           static_cast<std::uint32_t>(kTwin)),
+            name + ": a twin is missing");
+    Require(best > 2 || kept.ids.size() == 2,
+            name + ": the twins alone are the best two");
+    CheckDraw(kept, whole, best, name + " twins");
+  }
+
+  int missed = 0, closed = 0;
+  Buffer<float> estimate(kRows);
+  for (int trial = 0; trial < 32; ++trial) {
+    const auto w = HeadRow(head, kCrowd + trial, k);
+    double norm = 0.0;
+    for (const float value : w)
+      norm += static_cast<double>(value) * value;
+    std::vector<float> x(k);
+    for (int c = 0; c < k; ++c)
+      x[c] = random.Normal() + static_cast<float>(8.0 / std::sqrt(norm)) * w[c];
+    f.Input(x);
+    std::vector<float> whole;
+    for (const int top_k : {20, 1}) {
+      f.Run(1, kSlack, top_k);
+      const auto top = std::make_unique<SplitHeadTop>(f.top.Read()[0]);
+      whole = f.full.Read();
+      whole.resize(kRows);
+      RequireRealRow(whole, name);
+      if (top->open != 0)
+        continue;
+      ++closed;
+      split::ReadKept(*top, 0, whole.size(), &kept);
+      Require(superroc::testing::KeptMatches(kept, whole),
+              name + ": a token of the crowd is missing");
+      CheckDraw(kept, whole, top_k, name + " crowd");
+    }
+    Require(SplitHeadEstimate(f.copy.data(), f.q8.data(), estimate.data(),
+                              kRows, k, f.scratch.data(), nullptr),
+            "estimate launch");
+    const auto guess = estimate.Read();
+    const auto best = std::ranges::max_element(whole) - whole.begin();
+    const auto part = guess.begin() + best / 32 * 32;
+    missed += std::max_element(part, part + 32) - guess.begin() != best;
+  }
+  std::cout << name << ": the best token was no candidate in " << missed
+            << " of 32 rows; " << closed << " of 64 passes closed\n";
+  Require(closed >= 32, name + ": too few passes closed to test the floor");
+  Require(missed > 0, name + ": no row whose best token is no candidate");
+}
+
 void CheckRandomHeads() {
   Random random{17};
   for (const int k : {2048, 2560}) {
@@ -315,6 +490,15 @@ void CheckRandomHeads() {
           CheckKept(f, n, slack,
                     "random K=" + std::to_string(k) +
                         " rows=" + std::to_string(rows));
+      }
+      for (const int n : {1, 3, kSplitHeadInputs}) {
+        std::vector<float> flat(static_cast<std::size_t>(n) * k);
+        for (auto& value : flat)
+          value = random.Normal();
+        f.Input(flat);
+        CheckRaisedByTop(
+            f, n,
+            "flat K=" + std::to_string(k) + " rows=" + std::to_string(rows));
       }
       if (rows == 1025)
         CheckRaisedFloor(f, "random K=" + std::to_string(k));
@@ -792,7 +976,7 @@ void ReportTimes(int k) {
     });
     const double split = time([&] {
       return SplitHeadLogits(f.head.data(), f.copy.data(), f.q8.data(), kVocab,
-                             n, k, f.slack.data(), f.scratch.data(),
+                             n, k, f.slack.data(), nullptr, f.scratch.data(),
                              f.top.data(), nullptr);
     });
     std::cout << "K=" << k << " inputs=" << n << " full " << full
@@ -829,6 +1013,7 @@ int main(int argc, char** argv) {
     for (const int k : {2048, 2560}) {
       CheckErrorModel(k, false);
       CheckErrorModel(k, true);
+      CheckTopCandidates(k);
       CheckRescore(k);
       CheckNothingClips(k);
       CheckInputAgainstTheCopy(k);

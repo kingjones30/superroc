@@ -1,0 +1,4 @@
+# synthetic fixture: NPU present and bound, IOMMU on, but the device node is
+# not readable by the invoking user.
+# format: /proc/cmdline
+BOOT_IMAGE=/vmlinuz-7.0.0-34-generic root=/dev/mapper/root ro amd_iommu=on iommu=pt

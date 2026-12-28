@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -1615,6 +1616,115 @@ void TestNativeTools() {
   }
 }
 
+/// One call passes more states than 16 masks hold. A second call with the same
+/// tools finds all of its masks where the limit leaves room for them.
+void TestMasksOutliveACall() {
+  const auto schema = superroc::json::parse(
+      R"({"type":"object","properties":{"path":{"type":"string"},)"
+      R"("content":{"type":"string"},"mode":{"type":"string"}},)"
+      R"("required":["path","content","mode"]})");
+  std::vector<JsonConstraint::Tool> tools;
+  for (const char* name : {"write", "read", "remove"})
+    tools.emplace_back(name,
+                       JsonConstraint::ToolParameters(
+                           schema, false, JsonConstraint::ToolFormat::kQwen));
+  const auto grammar = JsonConstraint::WithTools(
+      nullptr, tools, false, true, JsonConstraint::ToolFormat::kQwen);
+  const auto vocabulary =
+      std::make_shared<const ConstraintVocabulary>(257, [](std::uint32_t id) {
+        return id == 256 ? ConstraintVocabulary::Piece{"", true}
+                         : ConstraintVocabulary::Piece{
+                               std::string(1, static_cast<char>(id)), false};
+      });
+  const std::string call =
+      "<tool_call>\n<function=write>\n<parameter=path>\na\n</parameter>\n"
+      "<parameter=content>\nb\n</parameter>\n<parameter=mode>\nc\n"
+      "</parameter>\n</function>\n</tool_call>";
+  for (const std::size_t limit : {std::size_t{16}, std::size_t{512}}) {
+    TokenConstraint binding;
+    binding.grammar = grammar;
+    binding.vocabulary = vocabulary;
+    binding.mask_limit = limit;
+    std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> first;
+    int rebuilt = 0;
+    for (int round = 0; round < 2; ++round) {
+      auto state = grammar->Start();
+      for (std::size_t i = 0; i < call.size(); ++i) {
+        const auto mask = binding.Allowed(state);
+        assert(mask->at(static_cast<unsigned char>(call[i])));
+        if (round == 0) {
+          first.push_back(mask);
+        } else {
+          assert(*mask == *first[i]);
+          rebuilt += mask != first[i];
+        }
+        state = grammar->Advance(state, static_cast<unsigned char>(call[i]));
+      }
+      assert(binding.kept_masks() <= limit);
+    }
+    assert((rebuilt == 0) == (limit == 512));
+  }
+}
+
+/// Bindings of one server and one vocabulary: calls with different tools take
+/// turns. Each grammar has its own masks, also where the states are equal and
+/// one store for both would answer the second from the first.
+void TestGrammarsDoNotShareMasks() {
+  const auto vocabulary =
+      std::make_shared<const ConstraintVocabulary>(257, [](std::uint32_t id) {
+        return id == 256 ? ConstraintVocabulary::Piece{"", true}
+                         : ConstraintVocabulary::Piece{
+                               std::string(1, static_cast<char>(id)), false};
+      });
+  struct Side {
+    std::string name, parameter;
+    TokenConstraint binding;
+    JsonConstraint::State state;
+    std::string call;
+  };
+  Side sides[2];
+  sides[0].name = "write", sides[0].parameter = "path";
+  sides[1].name = "shell", sides[1].parameter = "text";
+  for (auto& side : sides) {
+    const auto schema = superroc::json::parse(
+        R"({"type":"object","properties":{")" + side.parameter +
+        R"(":{"type":"string"}},"required":[")" + side.parameter + R"("]})");
+    std::vector<JsonConstraint::Tool> tools;
+    tools.emplace_back(side.name,
+                       JsonConstraint::ToolParameters(
+                           schema, false, JsonConstraint::ToolFormat::kQwen));
+    side.binding.grammar = JsonConstraint::WithTools(
+        nullptr, tools, false, true, JsonConstraint::ToolFormat::kQwen);
+    side.binding.vocabulary = vocabulary;
+    side.binding.mask_limit = 512;
+    side.state = side.binding.grammar->Start();
+    side.call = "<tool_call>\n<function=" + side.name +
+                ">\n<parameter=" + side.parameter +
+                ">\na\n</parameter>\n</function>\n</tool_call>";
+  }
+  assert(sides[0].binding.grammar != sides[1].binding.grammar &&
+         sides[0].call.size() == sides[1].call.size());
+  std::set<const void*> masks[2];
+  int equal_states = 0;
+  for (std::size_t i = 0; i < sides[0].call.size(); ++i) {
+    for (int s = 0; s < 2; ++s) {
+      auto& side = sides[s];
+      const auto mask = side.binding.Allowed(side.state);
+      assert(*mask == vocabulary->Allowed(*side.binding.grammar, side.state));
+      masks[s].insert(mask.get());
+    }
+    equal_states += sides[0].state == sides[1].state;
+    for (auto& side : sides) {
+      side.state = side.binding.grammar->Advance(
+          side.state, static_cast<unsigned char>(side.call[i]));
+      assert(!side.state.empty());
+    }
+  }
+  for (const void* mask : masks[0])
+    assert(!masks[1].contains(mask));
+  assert(equal_states > 0);
+}
+
 void TestFlintTools() {
   // Flint (RecursiveSI/flint): "<tool_call>NAME<arg_key>KEY</arg_key>"
   // "<arg_value>VALUE</arg_value>...</tool_call>", no newlines; string values
@@ -3125,6 +3235,115 @@ void TestMessageCalls() {
   }
 }
 
+// An agent sends its whole tool list on every turn. The grammars of a long one
+// stay as well, because the token masks of the last turn belong to them.
+void TestLongToolListsKeepTheirGrammars() {
+  using Format = JsonConstraint::ToolFormat;
+  const auto turn = [](Format format) {
+    std::vector<JsonConstraint::Tool> tools;
+    for (int i = 0; i < 150; ++i) {
+      const auto name = "argument_" + std::to_string(i);
+      tools.emplace_back(
+          "tool_" + std::to_string(i),
+          JsonConstraint::ToolParameters(
+              parse(R"({"type":"object","properties":{")" + name +
+                    R"(":{"type":"string"},"limit":)" +
+                    R"({"type":"integer"}},"required":[")" + name + R"("]})"),
+              false, format));
+    }
+    return JsonConstraint::WithOptionalReasoning(JsonConstraint::WithTools(
+        nullptr, std::move(tools), false, true, format));
+  };
+  for (const auto format : {Format::kJson, Format::kQwen, Format::kDeepSeek,
+                            Format::kFlint, Format::kMiniCpm5}) {
+    const auto first = turn(format);
+    // Another client with other tools comes in between.
+    for (int i = 0; i < 20; ++i)
+      (void)JsonConstraint::ToolParameters(
+          parse(R"({"type":"object","properties":{"other_)" +
+                std::to_string(i) + R"(":{"type":"string"}}})"),
+          false, format);
+    assert(turn(format) == first);
+  }
+}
+
+// All other requests wait while the tokens that may come next are found. A
+// schema with many alternatives that stay open is refused, not a wrong answer
+// and not a wait of a minute; a large ordinary one passes.
+void TestWorkOfOneMask() {
+  std::mt19937 random(3);
+  std::vector<std::string> words;
+  for (int byte = 0; byte < 256; ++byte)
+    words.emplace_back(1, static_cast<char>(byte));
+  while (words.size() < 60000) {
+    std::string word = random() % 2 == 0 ? " " : "";
+    for (unsigned size = 2 + (random() % 9); size > 0; --size)
+      word += static_cast<char>('a' + (random() % 26));
+    words.push_back(std::move(word));
+  }
+  const ConstraintVocabulary vocabulary(
+      static_cast<std::uint32_t>(words.size()),
+      [&](std::uint32_t id) -> ConstraintVocabulary::Piece {
+        return {words[id], false};
+      });
+  const auto after = [&](const std::string& value) {
+    const auto grammar = JsonConstraint::Compile(
+        parse(R"({"type":"object","properties":{"a":)" + value +
+              R"(},"required":["a"],"additionalProperties":false})"),
+        true);
+    auto state = grammar->Start();
+    for (const unsigned char byte : std::string_view(R"({"a":")"))
+      state = grammar->Advance(state, byte);
+    return vocabulary.Allowed(*grammar, state);
+  };
+  std::string choices;
+  for (int i = 0; i < 900; ++i)
+    choices += (i == 0 ? "\"" : ",\"") + std::string("word ") +
+               std::to_string(i) + "\"";
+  assert(after(R"({"type":"string","enum":[)" + choices + "]}")['w'] == 1);
+
+  std::string open;
+  for (int i = 0; i < 100; ++i)
+    open += std::string(i == 0 ? "" : ",") +
+            R"({"type":"string","maxLength":)" + std::to_string(100 + i) +
+            R"(,"pattern":"(a|b|c|d| )*)" +
+            static_cast<char>('a' + (i * 7 % 26)) +
+            static_cast<char>('a' + (i * 11 % 25)) + R"("})";
+  const auto start = std::chrono::steady_clock::now();
+  bool refused = false;
+  try {
+    (void)after(R"({"anyOf":[)" + open + "]}");
+  } catch (const ConstraintLimitError&) {
+    refused = true;
+  }
+  assert(refused);
+  assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(20));
+}
+
+// Nested repetitions make a pattern of a few characters expensive. All those
+// of a request share a limit; behind it they are dropped like other patterns
+// that are not supported, and the next request has the whole of it again.
+void TestWorkOfPatterns() {
+  using Format = JsonConstraint::ToolFormat;
+  std::string members;
+  for (int i = 0; i < 60; ++i)
+    members += (i == 0 ? "\"p" : ",\"p") + std::to_string(i) +
+               R"(":{"type":"string","pattern":"^(a{1,100}){1,)" +
+               std::to_string(100 + i) + R"(}$"})";
+  const auto schema =
+      parse(R"({"type":"object","properties":{)" + members + "}}");
+  const auto start = std::chrono::steady_clock::now();
+  assert(Accepts(*JsonConstraint::ToolParameters(schema, false, Format::kJson),
+                 R"({"p59":"b"})"));
+  assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(60));
+  const auto date = JsonConstraint::ToolParameters(
+      parse(R"({"type":"object","properties":{"day":{"type":"string",)"
+            R"("pattern":"^\\d{4}-\\d{2}-\\d{2}$"}}})"),
+      false, Format::kJson);
+  assert(Accepts(*date, R"({"day":"2026-12-27"})"));
+  assert(!Accepts(*date, R"({"day":"tomorrow"})"));
+}
+
 int main(int argc, char** argv) {
   // Batch probes for the independent Python JSON Schema validator. This
   // exercises the production byte matcher without requiring model weights.
@@ -3177,6 +3396,8 @@ int main(int argc, char** argv) {
   TestAutomaticTools();
   TestWideNativeArgumentOrder();
   TestNativeTools();
+  TestMasksOutliveACall();
+  TestGrammarsDoNotShareMasks();
   TestFlintTools();
   TestOpenNativeTools();
   TestNonStrictAgentTools();
@@ -3190,6 +3411,9 @@ int main(int argc, char** argv) {
   TestQwenCallEndsWhereTheParserEndsIt();
   TestChannelReplies();
   TestMessageCalls();
+  TestLongToolListsKeepTheirGrammars();
+  TestWorkOfOneMask();
+  TestWorkOfPatterns();
   std::cout << "JSON constraints: language, schema, Unicode and sampler checks "
                "passed\n";
 }

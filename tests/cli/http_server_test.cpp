@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -13,6 +14,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -31,6 +33,7 @@
 #include "src/cli/serve/environment.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/recipe.hpp"
+#include "src/cli/serve/shutdown_signals.hpp"
 #include "src/cli/serve/trace.hpp"
 
 namespace {
@@ -161,10 +164,16 @@ public:
   superroc::ReasoningOptions reasoning_defaults() const override {
     return reasoning;
   }
-  std::vector<std::string> reasoning_effort_levels() const override {
-    return effort_levels;
+  bool format_starts_reply(
+      const superroc::server::ChatRequest& request) const override {
+    return format_first && request.response_format;
   }
-  std::vector<std::string> effort_levels;
+  bool format_first{false};
+  std::optional<std::string> response_format_refusal(
+      const superroc::server::ChatRequest& /*request*/) const override {
+    return format_refusal;
+  }
+  std::optional<std::string> format_refusal;
   InitialOutputState initial_output_state(
       const superroc::server::ChatRequest& request) const override {
     return initial_output_state_override.value_or(
@@ -177,11 +186,13 @@ public:
       const superroc::server::ChatRequest& request) const override {
     counted_messages = request.messages.size();
     counted_tools = request.tools.size();
+    last_format = request.response_format;
     return chat_token_count;
   }
   std::optional<std::size_t> chat_token_count;
   mutable std::size_t counted_messages{0};
   mutable std::size_t counted_tools{0};
+  mutable std::shared_ptr<const superroc::sampling::JsonConstraint> last_format;
   Result complete(std::string_view prompt, std::size_t limit,
                   const superroc::sampling::SamplingConfig& sampling,
                   const CancellationCheck& cancel, const TokenCallback& token,
@@ -194,6 +205,10 @@ public:
       throw std::length_error("context exceeded");
     if (failure == 2)
       throw std::invalid_argument("invalid prompt");
+    if (failure == 10)
+      throw superroc::server::TextGenerationError(
+          superroc::server::TextGenerationErrorCode::kSchemaTooComplex,
+          "too many alternatives");
     // A failed probe: the scheduler reports device loss from then on.
     if (failure == 3) {
       lost = true;
@@ -611,6 +626,31 @@ void TestCorsAndInternalErrors() {
   }
 }
 
+// Clients of the /api/* dialect ask with these whether a server is there.
+void TestServerIsThere() {
+  RunningServer server({.api_key = "secret"});
+  const auto root = server.Send("GET / HTTP/1.1\r\n\r\n");
+  ExpectStatus(root, 200);
+  assert(root.find("Content-Type: text/plain") != std::string::npos);
+  assert(root.ends_with("\r\n\r\nSuper Roc is running"));
+  const auto head = server.Send("HEAD / HTTP/1.1\r\n\r\n");
+  ExpectStatus(head, 200);
+  assert(head.find("Content-Length: 20\r\n") != std::string::npos);
+  assert(head.ends_with("\r\n\r\n"));
+  ExpectStatus(server.Send("HEAD /api/tags HTTP/1.1\r\n\r\n"), 401);
+  for (const std::string path : {"/api/tags", "/api/version"}) {
+    const auto reply = server.Send(
+        "HEAD " + path + " HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n");
+    ExpectStatus(reply, 200);
+    assert(reply.ends_with("\r\n\r\n"));
+    assert(reply.find("Content-Length: 0") == std::string::npos);
+  }
+  const auto missing = server.Send(
+      "HEAD /nothing HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n");
+  ExpectStatus(missing, 404);
+  assert(missing.ends_with("\r\n\r\n"));
+}
+
 struct CapturedLogs {
   std::string text;
   std::string request_id;
@@ -649,6 +689,119 @@ CapturedLogs CaptureTraffic(LogLevel level) {
   Logger::SetLevel(previous);
   captured.text = output.str();
   return captured;
+}
+
+// A server's own thinking limit above the reply length never acts, and the
+// thought takes the whole reply: 5 of 8 replies of Flint 1.1 were empty with
+// --reasoning-budget 8000 and "max_tokens": 6000.
+void TestServerThinkingLimitLeavesRoom() {
+  std::ostringstream output;
+  std::streambuf* const previous_sink = std::clog.rdbuf(output.rdbuf());
+  const LogLevel previous = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  {
+    RunningServer server;
+    server.backend->reasoning.budget_tokens = 8000;
+    struct Route {
+      std::string_view path;
+      std::string_view body;
+      std::string_view length;
+    };
+    constexpr Route kRoutes[] = {
+        {"/v1/chat/completions",
+         R"({"model":"test","messages":[{"role":"user","content":"hi"}]})",
+         "max_tokens"},
+        {"/v1/chat/completions",
+         R"({"model":"test","messages":[{"role":"user","content":"hi"}]})",
+         "max_completion_tokens"},
+        {"/v1/responses", R"({"input":"hi"})", "max_output_tokens"},
+        {"/v1/messages", R"({"messages":[{"role":"user","content":"hi"}]})",
+         "max_tokens"},
+        {"/api/chat",
+         R"({"model":"test","messages":[{"role":"user","content":"hi"}]})",
+         "num_predict"}};
+    const auto limit = [&](const Route& route, std::size_t length,
+                           std::string_view field = {},
+                           std::string_view value = {}) {
+      auto body = superroc::json::parse(std::string(route.body));
+      if (route.length == "num_predict") {
+        body["stream"] = false;
+        body["options"] = superroc::json::Value::object();
+        body["options"]["num_predict"] = length;
+      } else {
+        body[std::string(route.length)] = length;
+      }
+      if (!field.empty())
+        body[std::string(field)] = superroc::json::parse(std::string(value));
+      ExpectStatus(server.Post(std::string(route.path), body.dump()), 200);
+      const auto call = server.backend->LastCall();
+      assert(call.max_tokens == length);
+      return call.chat.reasoning.budget_tokens;
+    };
+    for (const Route& route : kRoutes) {
+      // A quarter of the reply, 256 to 2048 tokens, stays for the answer.
+      assert(limit(route, 6000) == std::size_t{4500});
+      assert(limit(route, 512) == std::size_t{256});
+      assert(limit(route, 1000) == std::size_t{744});
+      assert(limit(route, 9000) == std::size_t{6952});
+      // The limit acts in time as it is, or no share of the reply is enough.
+      assert(limit(route, 10048) == std::size_t{8000});
+      assert(limit(route, 32000) == std::size_t{8000});
+      assert(limit(route, 511) == std::size_t{8000});
+      // What the client asks for is not touched; -1 asks for the server's.
+      const std::string_view own =
+          route.path == "/v1/messages" ? "thinking" : "reasoning_budget_tokens";
+      const auto wish = [&](std::string_view tokens) {
+        return own == "thinking" ? R"({"type":"enabled","budget_tokens":)" +
+                                       std::string(tokens) + "}"
+                                 : std::string(tokens);
+      };
+      assert(limit(route, 6000, own, wish("7000")) == std::size_t{7000});
+      assert(limit(route, 6000, own, wish("100")) == std::size_t{100});
+      if (own != "thinking")
+        assert(limit(route, 6000, own, "-1") == std::size_t{4500});
+    }
+    // The server's own reply length counts where the request names none.
+    const auto open = [&](const Route& route) {
+      auto body = superroc::json::parse(std::string(route.body));
+      body["stream"] = false;
+      ExpectStatus(server.Post(std::string(route.path), body.dump()), 200);
+      return server.backend->LastCall().chat.reasoning.budget_tokens;
+    };
+    for (const Route& route : kRoutes)
+      assert(open(route) == std::size_t{8000});
+    server.backend->defaults.max_tokens = 6000;
+    for (const Route& route : kRoutes) {
+      assert(open(route) == std::size_t{4500});
+      assert(limit(route, 2000) == std::size_t{1500});
+      assert(limit(route, 32000) == std::size_t{8000});
+    }
+    server.backend->defaults.max_tokens = 0;
+    // With thinking off and without a limit of the server everything stays as
+    // it was.
+    assert(limit(kRoutes[0], 6000, "enable_thinking", "false") ==
+           std::size_t{8000});
+    // A limit of nothing is thinking off, not a limit.
+    server.backend->reasoning.budget_tokens = 0;
+    assert(!limit(kRoutes[0], 6000));
+    assert(server.backend->LastCall().chat.reasoning.enabled == false);
+    server.backend->reasoning.budget_tokens.reset();
+    assert(!limit(kRoutes[0], 6000));
+  }
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous);
+  // The completed line of a reply says it, and only where it happened.
+  const std::string log = output.str();
+  const auto count = [&](std::string_view text) {
+    std::size_t found = 0;
+    for (auto at = log.find(text); at != std::string::npos;
+         at = log.find(text, at + 1))
+      ++found;
+    return found;
+  };
+  assert(count("reasoning_budget=4500 reasoning_budget_shortened_from=8000") ==
+         9 + 5);
+  assert(count("shortened_from=") == 9 + 5 + 4 * 5);
 }
 
 void TestRequestLogging() {
@@ -1117,7 +1270,8 @@ void TestLlamaProps() {
   server.backend->sessions.resize(2);
   server.backend->image_support = true;
   server.backend->defaults.max_tokens = 512;
-  server.backend->effort_levels = {"low", "high", "max"};
+  server.backend->reasoning.maker =
+      &superroc::MakerProfileOf(superroc::MakerModel::kNemoChonk);
   const auto full = props("/props");
   assert(full.member_str("model_path") == "model-00001-of-00002.gguf");
   assert(full.member_str("model_path").find('/') == std::string::npos);
@@ -1133,6 +1287,56 @@ void TestLlamaProps() {
   assert(levels->items()[0].str() == "low");
   assert(levels->items()[1].str() == "high");
   assert(levels->items()[2].str() == "max");
+  assert(!bare.contains("reasoning"));
+
+  // How the model thinks, for every kind of model.
+  using superroc::MakerModel;
+  const auto caps = [&](MakerModel model) {
+    server.backend->reasoning.maker = &superroc::MakerProfileOf(model);
+    const auto reply = props("/props");
+    const auto* found = reply.find("reasoning");
+    return found != nullptr ? found->dump() : std::string();
+  };
+  Expect(
+      caps(MakerModel::kNemoChonk) ==
+          R"({"levels":["low","high","max"],"default":"high","can_turn_off":false})",
+      "levels without an off: " + caps(MakerModel::kNemoChonk));
+  Expect(
+      caps(MakerModel::kGlimmer15) ==
+          R"({"levels":["low","medium","high","xhigh"],"default":"xhigh","can_turn_off":false})",
+      "every level is listed: " + caps(MakerModel::kGlimmer15));
+  Expect(
+      caps(MakerModel::kQwen4) ==
+          R"({"levels":["low","high","xhigh"],"default":"high","can_turn_off":true})",
+      "levels and an off: " + caps(MakerModel::kQwen4));
+  Expect(caps(MakerModel::kGemma4) ==
+             R"({"levels":[],"default":"off","can_turn_off":true})",
+         "a switch that is off: " + caps(MakerModel::kGemma4));
+  Expect(caps(MakerModel::kFlint) ==
+             R"({"levels":[],"default":"model","can_turn_off":false})",
+         "neither: " + caps(MakerModel::kFlint));
+  Expect(caps(MakerModel::kNeverThinks).empty(), "a model without thoughts");
+  // The default is what a request without a setting gets from this server.
+  server.backend->reasoning.enabled = false;
+  Expect(caps(MakerModel::kGlimmer15).find(R"("default":"xhigh")") !=
+                 std::string::npos &&
+             caps(MakerModel::kQwen4).find(R"("default":"off")") !=
+                 std::string::npos,
+         "the operator's flags count in the default, but not an off that the "
+         "maker does not have");
+  Expect(
+      caps(MakerModel::kInkling2) ==
+          R"({"levels":["minimal","low","medium","high","xhigh","max"],"default":"high","can_turn_off":false})",
+      "no word for off among the levels: " + caps(MakerModel::kInkling2));
+  setenv("SUPERROC_FORCE_THINK_OFF", "1", 1);
+  Expect(caps(MakerModel::kGlimmer15)
+                 .find(R"("default":"off","can_turn_off":true)") !=
+             std::string::npos,
+         "forced off can be turned off");
+  unsetenv("SUPERROC_FORCE_THINK_OFF");
+  server.backend->reasoning.enabled.reset();
+  server.backend->reasoning.maker =
+      &superroc::MakerProfileOf(MakerModel::kNemoChonk);
 
   // ?model= is accepted and not required, as outside llama-server router mode.
   const auto named = props("/props?model=alias");
@@ -1236,6 +1440,51 @@ void TestCompletionsLogprobsValidation() {
   ExpectStatus(post(R"({"prompt":"hi","logprobs":null})"), 200);
   ExpectStatus(post(R"({"prompt":"hi","logprobs":0})"), 200);
   ExpectStatus(post(R"({"prompt":"hi","logprobs":5})"), 200);
+}
+
+// Several prompts, several replies and an echoed prompt in one request; what
+// cannot be done is refused before anything runs.
+void TestCompletionSets() {
+  RunningServer server;
+  server.backend->SetOutput("hello");
+  const auto body_of = [](const std::string& response) {
+    ExpectStatus(response, 200);
+    return superroc::json::parse(
+        response.substr(response.find("\r\n\r\n") + 4));
+  };
+  const auto post = [&](const std::string& body) {
+    return server.Post("/v1/completions", body);
+  };
+  const auto four =
+      body_of(post(R"({"prompt":["a","b"],"n":2,"max_tokens":8,"seed":3})"));
+  const auto& choices = four.find("choices")->items();
+  assert(choices.size() == 4);
+  for (std::size_t i = 0; i < choices.size(); ++i) {
+    assert(choices[i].find("index")->as_double() == static_cast<double>(i));
+    assert(choices[i].member_str("text") == "hello");
+  }
+  assert(four.find("usage")->find("total_tokens") != nullptr);
+  auto calls = server.backend->calls.load();
+  assert(calls == 4);
+  const auto echoed =
+      body_of(post(R"({"prompt":"say ","echo":true,"max_tokens":8})"));
+  assert(echoed.find("choices")->items()[0].member_str("text") == "say hello");
+  const auto only =
+      body_of(post(R"({"prompt":"say ","echo":true,"max_tokens":0})"));
+  assert(only.find("choices")->items()[0].member_str("text") == "say ");
+  assert(server.backend->calls == ++calls);
+  for (const char* refused :
+       {R"({"prompt":["a","b"],"stream":true})",
+        R"({"prompt":"a","n":2,"stream":true})",
+        R"({"prompt":"a","echo":true,"stream":true})",
+        R"({"prompt":"a","n":2,"return_progress":true})",
+        R"({"prompt":"a","n":9})", R"({"prompt":"a","n":0})",
+        R"({"prompt":"a","n":2,"best_of":3})", R"({"prompt":"a","best_of":2})",
+        R"({"prompt":"a","max_tokens":0})", R"({"prompt":["a",""]})",
+        R"({"prompt":[]})", R"({"prompt":[1,2]})",
+        R"({"prompt":"a","echo":"yes"})"})
+    ExpectStatus(post(refused), 400);
+  assert(server.backend->calls == calls);
 }
 
 void TestCompletionsLogprobsShape() {
@@ -1405,7 +1654,8 @@ void TestCompletionsSupportListIsAccepted() {
     "cache_prompt": true, "stop": ["STOP"], "logprobs": 5,
     "temperature": 0.7, "top_k": 40, "top_p": 0.9, "min_p": 0.05,
     "min_keep": 1, "seed": 7, "repeat_penalty": 1.1, "repeat_last_n": 64,
-    "frequency_penalty": 0.1, "presence_penalty": 0.1
+    "frequency_penalty": 0.1, "presence_penalty": 0.1,
+    "logit_bias": {"5": 1}
   })");
   body["stream_options"] = parse(R"({"include_usage": false})");
   body["stream"] = true;
@@ -1520,6 +1770,42 @@ void TestLlamaSlotsAndMetrics() {
   }
   assert(metrics.find("# TYPE llamacpp:kv_cache_usage_ratio gauge\n") !=
          std::string::npos);
+}
+
+// A text file in a message or in what a function returned reaches the model
+// as text, on both APIs.
+void TestTextFileParts() {
+  RunningServer server;
+  server.backend->SetOutput("ok");
+  const std::string want =
+      "<document>\n<title>t.csv</title>\na,b\n</document>\n";
+  const std::string file =
+      R"("filename":"t.csv","file_data":"data:text/csv;base64,YSxiCg==")";
+  for (
+      const auto& [path, body] :
+      std::initializer_list<std::pair<std::string, std::string>>{
+          {"/v1/chat/completions",
+           R"({"messages":[{"role":"user","content":[{"type":"file","file":{)" +
+               file + R"(}},{"type":"text","text":"Sum?"}]}]})"},
+          {"/v1/responses",
+           R"({"input":[{"role":"user","content":[{"type":"input_file",)" +
+               file + R"(},{"type":"input_text","text":"Sum?"}]}]})"}}) {
+    ExpectStatus(server.Post(path, body), 200);
+    assert(server.backend->LastCall().chat.messages.back().content ==
+           want + "Sum?");
+  }
+  ExpectStatus(server.Post("/v1/responses",
+                           R"({"input":[{"type":"function_call","call_id":"c",
+      "name":"read","arguments":"{}"},{"type":"function_call_output",
+      "call_id":"c","output":[{"type":"input_file",)" +
+                               file + "}]}]}"),
+               200);
+  assert(server.backend->LastCall().chat.messages.back().content == want);
+  const auto refused = server.Post(
+      "/v1/responses",
+      R"({"input":[{"role":"user","content":[{"type":"input_file","file_url":"https://a/b"}]}]})");
+  ExpectStatus(refused, 400);
+  assert(refused.find("'file_url' is not supported") != std::string::npos);
 }
 
 void TestResponsesToolImages() {
@@ -1656,8 +1942,7 @@ void TestCompatibilityRequests() {
              ids[1].as_double() == 8.0 && ids[2].as_double() == 9.0);
     }
     assert(server.backend->LastCall().max_tokens == 0);
-    server.backend->defaults.model =
-        superroc::sampling::TextModelPreset::kQwen38;
+    server.backend->defaults.model = superroc::MakerModel::kQwen38;
     server.backend->defaults.supplied = {};
     server.backend->reasoning.enabled = false;
     response_body(server.Post(endpoint.path, body.dump()));
@@ -1749,7 +2034,10 @@ void TestCompatibilityRequests() {
            path == "/v1/messages") &&
           name == "stream")
         continue;
-      if (path == "/v1/completions" && name == "ignore_eos")
+      if (path == "/v1/completions" && (name == "ignore_eos" || name == "echo"))
+        continue;
+      // True is the default of the Responses API (TestResponsesOwnDefaults).
+      if (path == "/v1/responses" && name == "store")
         continue;
       auto invalid = body;
       invalid[field] = true;
@@ -1781,21 +2069,66 @@ void TestCompatibilityRequests() {
       response_body(buffered);
     }
     // Clients that serialize unset options send null; it means absent.
-    for (const auto field :
-         {"stream", "echo", "store", "background", "n", "best_of"}) {
+    for (const auto field : {"stream",
+                             "echo",
+                             "store",
+                             "background",
+                             "n",
+                             "best_of",
+                             "stream_options",
+                             "stop",
+                             "stop_sequences",
+                             "ignore_eos",
+                             "logprobs",
+                             "top_logprobs",
+                             "suffix",
+                             "tools",
+                             "tool_choice",
+                             "parallel_tool_calls",
+                             "response_format",
+                             "output_config",
+                             "text",
+                             "previous_response_id",
+                             "conversation",
+                             "include",
+                             "truncation",
+                             "modalities",
+                             "audio",
+                             "reasoning_effort",
+                             "max_tokens",
+                             "max_completion_tokens",
+                             "max_output_tokens",
+                             "temperature",
+                             "top_p",
+                             "seed",
+                             "metadata",
+                             "user",
+                             "service_tier",
+                             "prompt_cache_key",
+                             "safety_identifier",
+                             "instructions",
+                             "system",
+                             "logit_bias"}) {
+      if (body.find(field) != nullptr && body.find(field)->is_number())
+        continue;
+      std::clog << endpoint.path << ' ' << field << ": null\n";
       auto unset = body;
       unset[field] = superroc::json::Value();
       response_body(server.Post(endpoint.path, unset.dump()));
     }
     auto echoed = body;
     echoed["echo"] = true;
-    const auto refused = server.Post(endpoint.path, echoed.dump());
-    ExpectStatus(refused, 400);
-    assert(refused.find("'echo' must be false") != std::string::npos);
+    const auto answer = server.Post(endpoint.path, echoed.dump());
+    // Only Completions repeats a prompt (TestCompletionSets).
+    if (std::string_view(endpoint.path) == "/v1/completions") {
+      response_body(answer);
+      continue;
+    }
+    ExpectStatus(answer, 400);
+    assert(answer.find("'echo' must be false") != std::string::npos);
   }
   const int calls = server.backend->calls;
-  ExpectStatus(server.Post("/v1/completions", R"({"prompt":["one","two"]})"),
-               400);
+  ExpectStatus(server.Post("/v1/completions", R"({"prompt":["one",2]})"), 400);
   ExpectStatus(server.Post("/v1/responses",
                            R"({"input":[{"role":"assistant","content":[
                            {"type":"input_text","text":"describe"},
@@ -2217,12 +2550,11 @@ void TestCompatibilityRequests() {
   assert(server.backend->LastCall().chat.reasoning.budget_tokens ==
          std::size_t{50});
   // llama.cpp's thinking_budget_tokens sets it on Chat and Responses; -1
-  // keeps the server default and 0 ends reasoning at once.
+  // keeps the server default and 0 is thinking off.
   response_body(
       server.Post("/v1/chat/completions", R"({"model":"test","messages":[
       {"role":"user","content":"hi"}],"thinking_budget_tokens":0})"));
-  assert(server.backend->LastCall().chat.reasoning.budget_tokens ==
-         std::size_t{0});
+  assert(server.backend->LastCall().chat.reasoning.enabled == false);
   response_body(
       server.Post("/v1/chat/completions", R"({"model":"test","messages":[
       {"role":"user","content":"hi"}],"thinking_budget_tokens":-1})"));
@@ -2251,8 +2583,11 @@ void TestCompatibilityRequests() {
         auto body = input;
         body[field] = superroc::json::parse(value);
         response_body(server.Post(path, body.dump()));
+        // 0 is thinking off, and the server's limit stands beside it.
+        assert((server.backend->LastCall().chat.reasoning.enabled == false) ==
+               (std::string_view(value) == "0"));
         const auto expected =
-            std::string_view(value) == "-1"
+            std::string_view(value) == "-1" || std::string_view(value) == "0"
                 ? std::size_t{50}
                 : static_cast<std::size_t>(body[field].as_double());
         assert(server.backend->LastCall().chat.reasoning.budget_tokens ==
@@ -2611,7 +2946,7 @@ void TestCompatibilityRequests() {
         {R"({"messages":[{"role":"assistant","content":[{"type":"image",
               "source":{"type":"base64","media_type":"image/png",
               "data":"AQID"}}]}]})",
-         "'messages' must contain"}}) {
+         "'image' block is not supported in this turn"}}) {
     const auto rejected = server.Post("/v1/messages", body);
     ExpectStatus(rejected, 400);
     const auto error = parse(rejected.substr(rejected.find("\r\n\r\n") + 4));
@@ -2932,6 +3267,32 @@ void TestRawCompletionStreaming() {
 
 // A generic failure keeps its cause in the server log, not only in the
 // client's response, whether it happens before or after streaming starts.
+void TestTooComplexSchemaIsBadRequest() {
+  RunningServer server;
+  server.backend->failure = 10;
+  for (const std::string stream : {"false", "true"})
+    for (
+        const auto& [path, body] : {
+            std::pair{"/v1/completions", R"("prompt":"hello")"},
+            std::pair{
+                "/v1/chat/completions",
+                R"("model":"test","messages":[{"role":"user","content":"hello"}])"},
+            std::pair{"/v1/responses", R"("input":"hello")"},
+            std::pair{
+                "/v1/messages",
+                R"("max_tokens":4,"messages":[{"role":"user","content":"hello"}])"},
+        }) {
+      const auto refused =
+          server.Post(path, R"({"stream":)" + stream + "," + body + "}");
+      ExpectStatus(refused, 400);
+      assert(refused.find("400 Bad Request") != std::string::npos);
+      assert(refused.find("too many alternatives") != std::string::npos);
+      assert(refused.find("invalid_request_error") != std::string::npos);
+      assert(refused.find("schema_too_complex") != std::string::npos);
+      assert(refused.find("Retry-After") == std::string::npos);
+    }
+}
+
 void TestGenerationFailureLogsCause() {
   std::ostringstream output;
   auto* previous_sink = std::clog.rdbuf(output.rdbuf());
@@ -3501,7 +3862,7 @@ void TestCompatibilityStopSequences() {
     }
   }
   const auto before = server.backend->calls.load();
-  for (const auto* stop : {"null", "\"END\"", "[null]", "[\"\"]", "true"}) {
+  for (const auto* stop : {"\"END\"", "[null]", "[\"\"]", "true"}) {
     auto body = superroc::json::parse(
         R"({"messages":[{"role":"user","content":"hello"}],"max_tokens":32})");
     body["stop_sequences"] = superroc::json::parse(stop);
@@ -3557,11 +3918,591 @@ void TestCompatibilityThinkingDefaults() {
   }
 }
 
+// What the Responses API sends when a client leaves its defaults in: each of
+// these is accepted when it changes nothing here, and refused by name when the
+// server would do something else.
+void TestResponsesOwnDefaults() {
+  RunningServer server;
+  const auto post = [&](std::string_view fields) {
+    return server.Post("/v1/responses",
+                       R"({"input":"hi",)" + std::string(fields) + "}");
+  };
+  const auto body = [](const std::string& reply) {
+    ExpectStatus(reply, 200);
+    return superroc::json::parse(reply.substr(reply.find("\r\n\r\n") + 4));
+  };
+  for (const auto* fields :
+       {R"("store":true)", R"("store":false)", R"("truncation":"disabled")",
+        R"("stream_options":{"include_obfuscation":false})",
+        R"("stream_options":{})",
+        R"("stream_options":{"include_obfuscation":null})",
+        R"("top_logprobs":0)", R"("include":["reasoning.encrypted_content"])",
+        R"("store":true,"truncation":"disabled","background":false,
+           "top_logprobs":0,"include":[],"previous_response_id":null)"}) {
+    std::clog << fields << '\n';
+    const auto reply = body(post(fields));
+    // Nothing is kept and nothing is cut, and the reply says so.
+    assert(reply.find("store")->is_bool() && !reply.find("store")->as_bool());
+    assert(reply.member_str("truncation") == "disabled");
+    assert(!server.backend->LastCall().sampling.logprobs);
+  }
+  const auto streamed = post(
+      R"("stream":true,"store":true,
+         "stream_options":{"include_obfuscation":false})");
+  ExpectStatus(streamed, 200);
+  assert(streamed.find("response.completed") != std::string::npos);
+  assert(streamed.find("obfuscation") == std::string::npos);
+
+  const int calls = server.backend->calls;
+  for (const auto& [fields, reason] :
+       {std::pair{R"("store":"yes")", "'store' must be a boolean"},
+        std::pair{R"("truncation":"auto")", "does not drop older items"},
+        std::pair{R"("truncation":true)", "'truncation' must be"},
+        std::pair{R"("stream_options":true)", "must be an object"},
+        std::pair{R"("stream_options":{"include_obfuscation":true})",
+                  "adds no padding"},
+        std::pair{R"("stream_options":{"include_usage":true})",
+                  "unsupported stream_options member: include_usage"},
+        std::pair{R"("previous_response_id":"resp_1")", "keeps no responses"},
+        std::pair{R"("conversation":"conv_1")", "'conversation'"},
+        std::pair{R"("background":true)", "'background' must be false"},
+        std::pair{R"("top_logprobs":21)", "between 0 and 20"},
+        std::pair{R"("top_logprobs":true)", "between 0 and 20"}}) {
+    std::clog << fields << '\n';
+    const auto refused = post(fields);
+    ExpectStatus(refused, 400);
+    assert(refused.find(reason) != std::string::npos);
+  }
+  assert(server.backend->calls == calls);
+}
+
+// The log probabilities of the answer: in the text part of a buffered reply,
+// in every text delta of a stream, and never for the reasoning.
+void TestResponsesLogprobs() {
+  RunningServer server;
+  server.backend->SetOutput("<think>plan</think>Hello world");
+  server.backend->stream_pieces = {"<think>", "plan", "</think>", "Hello",
+                                   " world"};
+  const auto post = [&](std::string_view fields) {
+    return server.Post("/v1/responses",
+                       R"({"input":"hi",)" + std::string(fields) + "}");
+  };
+  const auto body = [](const std::string& reply) {
+    ExpectStatus(reply, 200);
+    return superroc::json::parse(reply.substr(reply.find("\r\n\r\n") + 4));
+  };
+  const auto tokens = [](const superroc::json::Value& logprobs) {
+    std::string text;
+    for (const auto& entry : logprobs.items()) {
+      assert(entry.find("logprob")->is_number());
+      assert(entry.find("bytes")->is_array());
+      assert(entry.find("top_logprobs")->is_array());
+      text += entry.member_str("token") + "|";
+    }
+    return text;
+  };
+  // Either field asks for them.
+  for (const auto& [fields, alternatives] :
+       {std::pair{R"("top_logprobs":2)", 2U},
+        std::pair{R"("include":["message.output_text.logprobs"])", 0U},
+        std::pair{R"("include":["message.output_text.logprobs"],
+                     "top_logprobs":3)",
+                  3U}}) {
+    std::clog << fields << '\n';
+    const auto reply = body(post(fields));
+    const auto sampling = server.backend->LastCall().sampling;
+    assert(sampling.logprobs && sampling.logprobs_top_n == alternatives);
+    const auto& output = reply.find("output")->items();
+    assert(output.size() == 2 && output[0].member_str("type") == "reasoning");
+    assert(output[0].find("summary")->items()[0].find("logprobs") == nullptr);
+    const auto& part = output[1].find("content")->items()[0];
+    assert(part.member_str("text") == "Hello world");
+    assert(tokens(*part.find("logprobs")) == "Hello| world|");
+  }
+  // Without the wish the arrays stay empty, as before.
+  const auto plain = body(post(R"("store":false)"));
+  assert(plain.find("output")
+             ->items()[1]
+             .find("content")
+             ->items()[0]
+             .find("logprobs")
+             ->empty());
+
+  const auto stream = post(R"("stream":true,"top_logprobs":1)");
+  ExpectStatus(stream, 200);
+  std::string deltas;
+  std::string done;
+  std::istringstream lines(stream);
+  for (std::string line; std::getline(lines, line);) {
+    if (!line.starts_with("data: "))
+      continue;
+    const auto event = superroc::json::parse(line.substr(6));
+    if (event.member_str("type") == "response.output_text.delta")
+      deltas +=
+          event.member_str("delta") + "=" + tokens(*event.find("logprobs"));
+    if (event.member_str("type") == "response.output_text.done")
+      done = tokens(*event.find("logprobs"));
+  }
+  assert(deltas == "Hello=Hello| world= world|");
+  assert(done == "Hello| world|");
+
+  // A generation that fails half-way is an error, not an empty reply.
+  server.backend->failure = 9;
+  ExpectStatus(post(R"("top_logprobs":2)"), 500);
+}
+
+// Messages takes a JSON schema for its reply, like Chat Completions and
+// Responses, and count_tokens counts what the schema adds to the prompt.
+void TestContinueFinalMessage() {
+  RunningServer server;
+  // The reply is what comes behind the text, its first space included.
+  server.backend->SetOutput(" Anna!\n");
+  server.backend->initial_output_state_override =
+      superroc::server::TextGenerationBackend::InitialOutputState::kContent;
+  const auto post = [&](const std::string& messages,
+                        const std::string& fields) {
+    return server.Post("/v1/chat/completions",
+                       R"({"messages":[)" + messages + "]," + fields + "}");
+  };
+  const std::string user = R"({"role":"user","content":"Greet Anna."})";
+  const std::string open = user + R"(,{"role":"assistant","content":"Hello,"})";
+  const std::string on = R"("continue_final_message":true)";
+  for (const auto& fields :
+       {on, on + R"(,"add_generation_prompt":true)",
+        on + R"(,"add_generation_prompt":false)",
+        on + R"(,"response_format":{"type":"text"},"tool_choice":"none")"}) {
+    std::clog << fields << '\n';
+    const auto reply = post(open, fields);
+    ExpectStatus(reply, 200);
+    const auto chat = server.backend->LastCall().chat;
+    assert(chat.continue_final_message);
+    assert(chat.messages.size() == 2 && chat.messages[1].content == "Hello,");
+    const auto body =
+        superroc::json::parse(reply.substr(reply.find("\r\n\r\n") + 4));
+    assert(body.find("choices")->items()[0].find("message")->member_str(
+               "content") == " Anna!\n");
+  }
+  const auto streamed = post(open, on + R"(,"stream":true)");
+  ExpectStatus(streamed, 200);
+  assert(streamed.find(R"("content":" Anna!)") != std::string::npos);
+  // Off is the request without the field.
+  for (const std::string fields :
+       {R"("continue_final_message":false)", R"("continue_final_message":null)",
+        R"("add_generation_prompt":true)"}) {
+    ExpectStatus(post(open, fields), 200);
+    assert(!server.backend->LastCall().chat.continue_final_message);
+  }
+  const std::string tools = R"("tools":[{"type":"function","function":{
+      "name":"look","parameters":{"type":"object","properties":{}}}}])";
+  const std::string call = R"({"role":"assistant","content":"Hello,",
+      "tool_calls":[{"id":"c1","type":"function","function":{"name":"look",
+      "arguments":"{}"}}]})";
+  const int calls = server.backend->calls;
+  for (const auto& [messages, fields, reason] :
+       {std::tuple{open, std::string(R"("continue_final_message":"yes")"),
+                   "must be a boolean"},
+        std::tuple{user, on, "needs an assistant message"},
+        std::tuple{user + R"(,{"role":"assistant","content":" \n"})", on,
+                   "needs text in the last assistant message"},
+        std::tuple{user + "," + call, on + "," + tools, "has tool calls"},
+        std::tuple{open, on + R"(,"response_format":{"type":"json_object"})",
+                   "cannot be used with 'response_format'"},
+        std::tuple{open, on + R"(,"tool_choice":"required",)" + tools,
+                   "cannot be used with a required tool call"}}) {
+    std::clog << reason << '\n';
+    const auto refused = post(messages, fields);
+    ExpectStatus(refused, 400);
+    assert(refused.find(reason) != std::string::npos);
+  }
+  assert(server.backend->calls == calls);
+}
+
+void TestMessagesOutputFormat() {
+  RunningServer server;
+  server.backend->SetOutput(R"({"name":"John"})");
+  server.backend->chat_token_count = 12;
+  const std::string schema = R"({"type":"object","properties":{
+      "name":{"type":"string"},"age":{"type":"integer"}},
+      "required":["name"],"additionalProperties":false})";
+  const auto post = [&](const std::string& fields, bool count = false) {
+    return server.Post(
+        count ? "/v1/messages/count_tokens" : "/v1/messages",
+        R"({"messages":[{"role":"user","content":"hi"}],)" + fields + "}");
+  };
+  const std::string format =
+      R"({"type":"json_schema","schema":)" + schema + "}";
+  // The same schema on Chat Completions: one grammar for both endpoints.
+  ExpectStatus(server.Post("/v1/chat/completions",
+                           R"({"messages":[{"role":"user","content":"hi"}],
+          "response_format":{"type":"json_schema","json_schema":{"name":"r",
+          "schema":)" + schema +
+                               "}}}"),
+               200);
+  const auto chat_format = server.backend->LastCall().chat.response_format;
+  assert(chat_format != nullptr);
+  for (const auto& fields :
+       {R"("output_config":{"format":)" + format + "}",
+        R"("output_config":{"effort":"low","format":)" + format + "}",
+        R"("output_config":{"format":)" + format + R"(},"output_format":null)",
+        // The beta name of the field, alone and beside the new one, which wins.
+        R"("output_format":)" + format,
+        R"("output_format":{"type":"json_schema","schema":{"type":"string"}},
+           "output_config":{"format":)" +
+            format + "}"}) {
+    std::clog << fields << '\n';
+    server.backend->last_format.reset();
+    const auto reply = post(fields);
+    ExpectStatus(reply, 200);
+    assert(server.backend->LastCall().chat.response_format == chat_format);
+    const auto body =
+        superroc::json::parse(reply.substr(reply.find("\r\n\r\n") + 4));
+    const auto& block = body.find("content")->items()[0];
+    assert(block.member_str("type") == "text" &&
+           block.member_str("text") == R"({"name":"John"})");
+    ExpectStatus(post(fields, true), 200);
+    assert(server.backend->last_format == chat_format);
+  }
+  const auto streamed =
+      post(R"("stream":true,"output_config":{"format":)" + format + "}");
+  ExpectStatus(streamed, 200);
+  assert(streamed.find("text_delta") != std::string::npos);
+
+  // No format, no grammar. The beta name had no effect here for a long time: a
+  // client that sends one that cannot be honoured keeps its reply.
+  for (const auto& fields :
+       {R"("output_config":{"format":null})", R"("output_config":{})",
+        R"("output_format":"json")",
+        R"("output_format":{"type":"json_schema","schema":{"type":"date"}})"}) {
+    ExpectStatus(post(fields), 200);
+    assert(server.backend->LastCall().chat.response_format == nullptr);
+  }
+  server.backend->format_refusal = "this model has no grammar";
+  ExpectStatus(post(R"("output_format":)" + format), 200);
+  assert(server.backend->LastCall().chat.response_format == nullptr);
+  ExpectStatus(post(R"("output_config":{"format":)" + format + "}"), 200);
+  assert(server.backend->LastCall().chat.response_format == chat_format);
+  server.backend->format_refusal.reset();
+  const int calls = server.backend->calls;
+  for (const auto& [fields, reason] :
+       {std::pair{std::string(R"("output_config":{"format":"json"})"),
+                  "'output_config.format.type' must be json_schema"},
+        std::pair{std::string(R"("output_config":{"format":{
+                      "type":"json_object"}})"),
+                  "'output_config.format.type' must be json_schema"},
+        std::pair{std::string(R"("output_config":{"format":{
+                      "type":"json_schema"}})"),
+                  "'output_config.format.schema' is required"},
+        std::pair{std::string(R"("output_config":{"format":{
+                      "type":"json_schema","schema":{"type":"date"}}})"),
+                  "'output_config.format.schema': "},
+        std::pair{std::string(R"("output_config":{"format":{
+                      "type":"json_schema","schema":{},"grammar":"x"}})"),
+                  "unsupported output_config.format member: grammar"},
+        std::pair{std::string(R"("output_config":{"task_budget":{}})"),
+                  "unsupported output_config member: task_budget"}}) {
+    std::clog << fields << '\n';
+    const auto refused = post(fields);
+    ExpectStatus(refused, 400);
+    assert(refused.find(reason) != std::string::npos);
+    assert(refused.find(R"("type":"error")") != std::string::npos);
+  }
+  assert(server.backend->calls == calls);
+}
+
+// Documents and search results are text with a title: they go into the prompt
+// where they stand. A thought that only its own service can read is left out.
+void TestMessagesDocuments() {
+  RunningServer server;
+  server.backend->image_support = true;
+  server.backend->chat_token_count = 12;
+  const auto post = [&](const std::string& messages, bool count = false) {
+    return server.Post(count ? "/v1/messages/count_tokens" : "/v1/messages",
+                       R"({"messages":)" + messages + "}");
+  };
+  const auto turns = [&](const std::string& messages) {
+    std::clog << messages << '\n';
+    ExpectStatus(post(messages), 200);
+    ExpectStatus(post(messages, true), 200);
+    return server.backend->LastCall().chat.messages;
+  };
+  const auto user = [](const std::string& blocks) {
+    return R"([{"role":"user","content":[)" + blocks + "]}]";
+  };
+  const std::string question = R"({"type":"text","text":"Which colour?"})";
+
+  // The block of the API's own example, between two pieces of text.
+  auto read = turns(user(R"({"type":"text","text":"Read this:"},
+      {"type":"document","source":{"type":"text","media_type":"text/plain",
+       "data":"The grass is green."},"title":"My Document",
+       "context":"A trustworthy document.","citations":{"enabled":false},
+       "cache_control":{"type":"ephemeral"}},)" +
+                         question));
+  assert(read.size() == 1 &&
+         read[0].content ==
+             "Read this:\n<document>\n<title>My Document</title>\n"
+             "<context>A trustworthy document.</context>\n"
+             "The grass is green.\n</document>\nWhich colour?");
+  // No title, no line for it. The text keeps its own last line break.
+  read = turns(user(R"({"type":"document","title":null,"context":null,
+      "citations":null,"source":{"type":"text","data":"a\nb\n"}})"));
+  assert(read[0].content == "<document>\na\nb\n</document>\n");
+  read = turns(user(R"({"type":"document","source":{"type":"content",
+      "content":"one string"}})"));
+  assert(read[0].content == "<document>\none string\n</document>\n");
+  // Blocks of a content source stay apart, and a picture keeps its place.
+  read = turns(user(R"({"type":"document","source":{"type":"content",
+      "content":[{"type":"text","text":"First"},{"type":"text","text":"Second"},
+      {"type":"image","source":{"type":"base64","media_type":"image/png",
+       "data":"AQID"}}]}},)" +
+                    question));
+  assert(read[0].content ==
+         "<document>\nFirst\nSecond\n</document>\nWhich colour?");
+  assert(read[0].images.size() == 1 &&
+         read[0].images[0].offset ==
+             std::string_view("<document>\nFirst\nSecond").size());
+
+  const std::string result = R"({"type":"search_result",
+      "source":"https://example.com/a","title":"Colours",
+      "content":[{"type":"text","text":"Grass is green."},
+                 {"type":"text","text":"Sky is blue."}]})";
+  const std::string result_text =
+      "<search_result>\n<title>Colours</title>\n"
+      "<source>https://example.com/a</source>\nGrass is green.\n"
+      "Sky is blue.\n</search_result>\n";
+  read = turns(user(result + "," + question));
+  assert(read[0].content == result_text + "Which colour?");
+
+  // The same blocks in a tool result, and a later turn over that history. The
+  // redacted thoughts are gone, the readable one stays.
+  const std::string history = R"([{"role":"user","content":"hi"},
+      {"role":"assistant","content":[
+        {"type":"redacted_thinking","data":"EmwKAhgB"},
+        {"type":"thinking","thinking":"look it up","signature":""},
+        {"type":"tool_use","id":"c1","name":"search","input":{"q":"x"}}]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1",
+        "content":[)" + result +
+                              R"(,{"type":"document","title":"D",
+          "source":{"type":"text","data":"text"}}]},)" +
+                              question + R"(]},
+      {"role":"assistant","content":[
+        {"type":"redacted_thinking","data":"EmwKAhgB"},
+        {"type":"text","text":"Green."}]},
+      {"role":"user","content":"And the sky?"}])";
+  read = turns(history);
+  assert(read.size() == 6);
+  assert(read[1].thought == "look it up" && read[1].tool_calls.size() == 1 &&
+         read[1].content.empty());
+  assert(read[2].tool_call_id == "c1" &&
+         read[2].content ==
+             result_text + "<document>\n<title>D</title>\ntext\n</document>\n");
+  assert(read[3].content == "Which colour?");
+  assert(read[4].content == "Green." && read[4].thought.empty());
+
+  const int calls = server.backend->calls;
+  const auto document = [&](const std::string& rest) {
+    return user(R"({"type":"document",)" + rest + "}");
+  };
+  for (const auto& [messages, reason] :
+       {std::pair{document(R"("source":{"type":"base64",
+                      "media_type":"application/pdf","data":"JVBERi0="})"),
+                  "send the text of the document"},
+        std::pair{document(R"("source":{"type":"url",
+                      "url":"https://example.com/a.pdf"})"),
+                  "'url' source"},
+        std::pair{document(R"("source":{"type":"file","file_id":"f"})"),
+                  "'file' source"},
+        std::pair{document(R"("title":"t")"), "require a source"},
+        std::pair{document(R"("source":{"type":"text"})"), "string data"},
+        std::pair{document(R"("source":{"type":"content","content":[
+                      {"type":"document"}]})"),
+                  "text and image blocks"},
+        std::pair{document(R"("title":7,"source":{"type":"text",
+                      "data":"x"})"),
+                  "'title' must be a string"},
+        std::pair{document(R"("citations":{"enabled":true},
+                      "source":{"type":"text","data":"x"})"),
+                  "returns no citations"},
+        std::pair{user(R"({"type":"search_result","source":"s","content":[]})"),
+                  "require a string 'title'"},
+        std::pair{user(R"({"type":"search_result","source":"s","title":"t",
+                      "content":[{"type":"image"}]})"),
+                  "search_result content must be text blocks"},
+        std::pair{user(R"({"type":"redacted_thinking","data":"x"})"),
+                  "'redacted_thinking' block is not supported in this turn"},
+        std::pair{R"([{"role":"assistant","content":[)" + result + "]}]",
+                  "'search_result' block is not supported in this turn"},
+        std::pair{std::string(R"([{"role":"user","content":[
+                      {"type":"tool_result","tool_use_id":"c1","content":[
+                        {"type":"document","source":{"type":"base64",
+                         "media_type":"application/pdf","data":"JVBERi0="}}
+                      ]}]}])"),
+                  "send the text of the document"}}) {
+    std::clog << messages << '\n';
+    const auto refused = post(messages);
+    ExpectStatus(refused, 400);
+    assert(refused.find(reason) != std::string::npos);
+  }
+  assert(server.backend->calls == calls);
+}
+
+// Every endpoint that generates says with which thinking it did, before the
+// first byte of a stream. What it says is what the prompt was made with.
+void TestReasoningHeader() {
+  using superroc::MakerModel;
+  RunningServer server;
+  const auto header = [](const std::string& response) {
+    const std::string name = "X-SuperRoc-Reasoning: ";
+    const auto end = response.find("\r\n\r\n");
+    const auto at = response.find(name);
+    if (at == std::string::npos || at > end)
+      return std::string("no header");
+    const auto from = at + name.size();
+    return response.substr(from, response.find("\r\n", from) - from);
+  };
+  struct Endpoint {
+    std::string path;
+    std::string body;  // without its end
+    std::string off;   // how this dialect turns thinking off
+  };
+  const std::string messages =
+      R"("model":"test","messages":[{"role":"user","content":"Hi"}])";
+  const std::vector<Endpoint> endpoints{
+      {"/v1/chat/completions", "{" + messages, R"("reasoning_effort":"none")"},
+      {"/v1/chat/completions", R"({"n":2,)" + messages,
+       R"("reasoning_effort":"none")"},
+      {"/v1/responses", R"({"input":"Hi")", R"("reasoning":{"effort":"none"})"},
+      {"/v1/messages", R"({"max_tokens":8,)" + messages,
+       R"("thinking":{"type":"disabled"})"},
+      {"/api/chat", "{" + messages, R"("think":false)"},
+      {"/api/generate", R"({"model":"test","prompt":"Hi")", R"("think":false)"},
+  };
+  for (const auto& endpoint : endpoints) {
+    for (const std::string stream : {"false", "true"}) {
+      const auto ask = [&](MakerModel model, const std::string& field) {
+        server.backend->reasoning.maker = &superroc::MakerProfileOf(model);
+        const auto response =
+            server.Post(endpoint.path, endpoint.body + R"(,"stream":)" +
+                                           stream + "," + field + "}");
+        ExpectStatus(response, 200);
+        const auto said = header(response);
+        const auto call = server.backend->LastCall();
+        const auto applied = superroc::ApplyThinking(
+            superroc::MakerProfileOf(model), call.chat.reasoning);
+        Expect(said.starts_with("applied=" + applied.word + ";"),
+               endpoint.path + ": the header says what the model was told, " +
+                   said + " and not " + applied.word);
+        return said;
+      };
+      const auto expect = [&](MakerModel model, const std::string& field,
+                              const std::string& want) {
+        const auto got = ask(model, field);
+        Expect(got == want, endpoint.path + ", stream " + stream + ", " +
+                                field + ": " + got);
+      };
+      expect(MakerModel::kGlimmer15, R"("cache_prompt":true)",
+             "applied=xhigh; asked=-; source=maker");
+      expect(MakerModel::kGlimmer15, endpoint.off,
+             "applied=xhigh; asked=off; source=maker");
+      expect(MakerModel::kInkling2, endpoint.off,
+             "applied=high; asked=off; source=maker");
+      expect(MakerModel::kNemoChonk, endpoint.off,
+             "applied=high; asked=off; source=maker");
+      expect(MakerModel::kFlint, endpoint.off,
+             "applied=model; asked=off; source=maker");
+      expect(MakerModel::kQwen4, endpoint.off,
+             "applied=off; asked=off; source=request");
+      expect(MakerModel::kGlimmer15, R"("reasoning_effort":"high")",
+             "applied=high; asked=high; source=request");
+      expect(MakerModel::kQwen4, R"("reasoning_effort":"medium")",
+             "applied=high; asked=medium; source=request");
+      server.backend->reasoning.effort = superroc::ReasoningEffort::kLow;
+      server.backend->reasoning.enabled = true;
+      expect(MakerModel::kQwen4, R"("cache_prompt":true)",
+             "applied=low; asked=low; source=server");
+      server.backend->reasoning.effort.reset();
+      server.backend->reasoning.enabled.reset();
+    }
+  }
+  // A reply that generated nothing has no thinking to speak of.
+  Expect(header(server.Post("/v1/chat/completions", "{}")) == "no header",
+         "a refused request");
+
+  // The Responses object names the level where its schema has a word for it.
+  const auto effort = [&](MakerModel model, const std::string& field) {
+    server.backend->reasoning.maker = &superroc::MakerProfileOf(model);
+    const auto response =
+        server.Post("/v1/responses", R"({"input":"Hi",)" + field + "}");
+    const auto body =
+        superroc::json::parse(response.substr(response.find("\r\n\r\n") + 4));
+    return body.find("reasoning")->find("effort")->dump();
+  };
+  const std::string none = R"("reasoning":{"effort":"none"})";
+  Expect(effort(MakerModel::kQwen4, none) == R"("none")", "off is none");
+  Expect(effort(MakerModel::kGlimmer15, none) == R"("xhigh")",
+         "off has no effect where there is no off");
+  Expect(effort(MakerModel::kGlimmer15, R"("store":false)") == R"("xhigh")",
+         "the default has a name");
+  Expect(effort(MakerModel::kFlint, none) == "null" &&
+             effort(MakerModel::kNemoChonk,
+                    R"("reasoning":{"effort":"xhigh"})") == "null",
+         "no word for a model that decides itself, nor for max");
+
+  // Where a model that always thinks does so before a required format, half of
+  // a reply with a length stays for the format, on every endpoint.
+  const auto limit = [&](const std::string& path, const std::string& body) {
+    ExpectStatus(server.Post(path, body), 200);
+    return server.backend->LastCall().chat.reasoning.budget_tokens;
+  };
+  const std::string chat_format =
+      "{" + messages + R"(,"response_format":{"type":"json_object"})";
+  server.backend->reasoning.maker =
+      &superroc::MakerProfileOf(MakerModel::kInkling2);
+  Expect(limit("/v1/chat/completions", chat_format + R"(,"max_tokens":300})") ==
+                 150U &&
+             limit("/v1/responses",
+                   R"({"input":"Hi","max_output_tokens":300,"text":{"format":)"
+                   R"({"type":"json_schema","name":"r","schema":{"type":)"
+                   R"("object"}}}})") == 150U &&
+             limit("/v1/messages",
+                   R"({"max_tokens":300,)" + messages +
+                       R"(,"output_config":{"format":{"type":"json_schema",)"
+                       R"("schema":{"type":"object"}}}})") == 150U,
+         "half of the reply");
+  Expect(!limit("/v1/chat/completions", chat_format + "}") &&
+             !limit("/v1/chat/completions",
+                    "{" + messages + R"(,"max_tokens":300})"),
+         "no limit without a length, nor without a format");
+  Expect(
+      limit("/v1/chat/completions",
+            chat_format +
+                R"(,"max_tokens":300,"reasoning_budget_tokens":200})") == 200U,
+      "the request's own limit counts");
+  server.backend->reasoning.budget_tokens = 8000;
+  Expect(limit("/v1/chat/completions", chat_format + R"(,"max_tokens":300})") ==
+             150U,
+         "the server's larger one is shortened");
+  server.backend->reasoning.budget_tokens.reset();
+  server.backend->reasoning.maker =
+      &superroc::MakerProfileOf(MakerModel::kQwen4);
+  Expect(!limit("/v1/chat/completions", chat_format + R"(,"max_tokens":300})"),
+         "a model with an off keeps its reply");
+
+  // A required format that starts the reply leaves no room for a thought.
+  server.backend->format_first = true;
+  server.backend->reasoning.maker =
+      &superroc::MakerProfileOf(MakerModel::kInkling2);
+  Expect(
+      header(server.Post(
+          "/v1/chat/completions",
+          "{" + messages + R"(,"response_format":{"type":"json_object"}})")) ==
+          "applied=off; asked=-; source=maker",
+      "a format that starts the reply");
+}
+
 void TestResponseSamplingDefaults() {
   RunningServer server;
-  using superroc::sampling::TextModelPreset;
-  for (const auto model :
-       {TextModelPreset::kQwen38, TextModelPreset::kDeepSeekV4Flash}) {
+  using superroc::MakerModel;
+  for (const auto model : {MakerModel::kQwen38, MakerModel::kDeepSeekV4Flash}) {
     server.backend->defaults.model = model;
     for (const bool server_thinking : {false, true}) {
       server.backend->reasoning.enabled = server_thinking;
@@ -3574,7 +4515,7 @@ void TestResponseSamplingDefaults() {
         const bool thinking = std::string_view(effort) == "null"
                                   ? server_thinking
                                   : std::string_view(effort) != "\"none\"";
-        const bool qwen_off = model == TextModelPreset::kQwen38 && !thinking;
+        const bool qwen_off = model == MakerModel::kQwen38 && !thinking;
         server.backend->defaults.supplied = {};
         ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
         auto call = server.backend->LastCall();
@@ -3583,8 +4524,7 @@ void TestResponseSamplingDefaults() {
         assert(call.sampling.temperature == (qwen_off ? 0.7F : 1.0F));
         assert(call.sampling.top_p == (qwen_off ? 0.8F : 0.95F));
         assert(call.sampling.presence_penalty == (qwen_off ? 1.5F : 0.0F));
-        assert(call.sampling.top_k ==
-               (model == TextModelPreset::kQwen38 ? 20 : 0));
+        assert(call.sampling.top_k == (model == MakerModel::kQwen38 ? 20 : 0));
         // Explicit CLI values survive reasoning changes and SDK nulls.
         server.backend->defaults.sampling.temperature = 0.25F;
         server.backend->defaults.sampling.top_k = 0;
@@ -3869,8 +4809,9 @@ void TestSignalShutdown() {
       if (child == 0) {
         ::alarm(5);
         {
+          const superroc::server::ShutdownSignals signals;
           RunningServer server({}, true);
-          // Accepting a request proves run() installed its handlers.
+          // Accepting a request proves that run() watches for a signal.
           ExpectStatus(server.Post("/echo", "ready"), 200);
           int fd = -1;
           if (active) {
@@ -3898,6 +4839,51 @@ void TestSignalShutdown() {
       assert(::waitpid(child, &status, 0) == child);
       assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
+  }
+}
+
+// What the server does when nobody waits for its step any more: it is ending
+// and writes conversations to the disk. A further signal ends it at once and
+// leaves a line in the log.
+void TestSignalBehindTheServer() {
+  using superroc::server::ShutdownSignals;
+  for (const int signal : {SIGINT, SIGTERM}) {
+    int log[2];
+    assert(::pipe(log) == 0);
+    const pid_t child = ::fork();
+    assert(child >= 0);
+    if (child == 0) {
+      ::alarm(5);
+      assert(::dup2(log[1], STDERR_FILENO) == STDERR_FILENO);
+      ::close(log[0]);
+      ::close(log[1]);
+      const ShutdownSignals signals;
+      {
+        RunningServer server({}, true);
+        ExpectStatus(server.Post("/echo", "ready"), 200);
+        assert(::raise(signal) == 0);
+        assert(server.run_finished.try_acquire_for(std::chrono::seconds(2)));
+      }
+      assert(ShutdownSignals::Requested() == signal);
+      {
+        // While somebody waits for a step, a further one changes nothing.
+        const ShutdownSignals::Watch watch;
+        assert(::raise(signal) == 0 && ::raise(signal) == 0);
+      }
+      (void)::raise(signal);
+      ::_exit(0);
+    }
+    ::close(log[1]);
+    std::string text;
+    char part[256];
+    for (ssize_t count; (count = ::read(log[0], part, sizeof(part))) > 0;)
+      text.append(part, static_cast<std::size_t>(count));
+    ::close(log[0]);
+    int status = 0;
+    assert(::waitpid(child, &status, 0) == child);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == signal);
+    assert(text.ends_with("[WARN] [server] event=shutdown_at_once signal=" +
+                          std::to_string(signal) + "\n"));
   }
 }
 
@@ -4321,14 +5307,181 @@ void TestAuditBodyRate() {
   }
 }
 
+// Bytes that arrive within `wait`, up to the end of the connection.
+std::string ReadFor(int fd, std::chrono::milliseconds wait) {
+  std::string reply;
+  const auto deadline = std::chrono::steady_clock::now() + wait;
+  for (;;) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    pollfd descriptor{fd, POLLIN, 0};
+    if (left.count() <= 0 ||
+        ::poll(&descriptor, 1, static_cast<int>(left.count())) <= 0)
+      return reply;
+    char buffer[4096];
+    const ssize_t count = ::read(fd, buffer, sizeof(buffer));
+    if (count <= 0)
+      return reply;
+    reply.append(buffer, static_cast<std::size_t>(count));
+  }
+}
+
+void SendText(int fd, std::string_view text) {
+  assert(::send(fd, text.data(), text.size(), MSG_NOSIGNAL) ==
+         static_cast<ssize_t>(text.size()));
+}
+
+// A body has to keep its lowest rate all the time: a client that announces a
+// large one and sends nothing does not hold its connection for the time that
+// the whole body may take.
+void TestSilentBodyEndsEarly() {
+  superroc::server::HttpServerOptions options;
+  options.header_deadline = std::chrono::seconds(1);
+  options.body_min_bytes_per_second = 1024;
+  RunningServer server(options);
+  const std::string head =
+      "POST /echo HTTP/1.1\r\nContent-Length: 8192\r\n\r\n";
+  const int silent = server.Connect();
+  SendText(silent, head);
+  ExpectStatus(ReadFor(silent, std::chrono::seconds(4)), 400);
+  ::close(silent);
+  // 8 KiB in 1.6 s, with a break shorter than the grace time.
+  const int steady = server.Connect();
+  SendText(steady, head);
+  for (int part = 0; part < 8; ++part) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    SendText(steady, std::string(1024, 'y'));
+  }
+  ExpectStatus(ReadFor(steady, std::chrono::seconds(4)), 200);
+  ::close(steady);
+}
+
+// Without the key nobody makes the server wait for a body or keep one.
+void TestKeyComesBeforeTheBody() {
+  RunningServer server({.api_key = "secret"});
+  const auto reply = [&](const std::string& headers) {
+    const int fd = server.Connect();
+    SendText(fd, "POST /echo HTTP/1.1\r\nContent-Length: 4000000\r\n" +
+                     headers + "\r\n");
+    const std::string answer = ReadFor(fd, std::chrono::seconds(2));
+    ::close(fd);
+    return answer;
+  };
+  ExpectStatus(reply(""), 401);
+  ExpectStatus(reply("Expect: 100-continue\r\n"), 401);
+  ExpectStatus(reply("Authorization: Bearer wrong\r\n"), 401);
+  assert(reply("Authorization: Bearer secret\r\nExpect: 100-continue\r\n")
+             .starts_with("HTTP/1.1 100 "));
+}
+
+// Clients that stay silent after they were refused do not hold up the next.
+void TestRefusedConnectionsDoNotHoldTheOthers() {
+  superroc::server::HttpServerOptions options;
+  options.max_connections = 1;
+  RunningServer server(options);
+  std::vector<int> silent;
+  for (int i = 0; i < 12; ++i)
+    silent.push_back(server.Connect());
+  const int next = server.Connect();
+  SendText(next, "GET /health HTTP/1.1\r\n\r\n");
+  const std::string reply = ReadFor(next, std::chrono::seconds(2));
+  ExpectStatus(reply, 503);
+  assert(reply.find("connection limit reached") != std::string::npos);
+  ::close(next);
+  for (const int fd : silent)
+    ::close(fd);
+  // With all of them gone the server answers again.
+  for (int attempt = 0;; ++attempt) {
+    if (server.Send("GET /health HTTP/1.1\r\n\r\n")
+            .starts_with("HTTP/1.1 200 "))
+      break;
+    assert(attempt < 40);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+}
+
+// A process that has no descriptor left waits for one instead of asking again
+// and again.
+void TestNoDescriptorLeft() {
+  RunningServer server;
+  ExpectStatus(server.Send("GET /health HTTP/1.1\r\n\r\n"), 200);
+  const int client = ::socket(AF_INET, SOCK_STREAM, 0);
+  assert(client >= 0);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(server.server.port());
+  assert(::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
+  rlimit usual{};
+  assert(::getrlimit(RLIMIT_NOFILE, &usual) == 0);
+  rlimit none = usual;
+  none.rlim_cur = 1;  // Open descriptors stay, new ones are refused.
+  assert(::setrlimit(RLIMIT_NOFILE, &none) == 0);
+  const auto processor_ms = [] {
+    timespec spent{};
+    assert(::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &spent) == 0);
+    return spent.tv_sec * 1000 + spent.tv_nsec / 1000000;
+  };
+  const auto before = processor_ms();
+  assert(::connect(client, reinterpret_cast<const sockaddr*>(&address),
+                   sizeof(address)) == 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  const auto spent = processor_ms() - before;
+  assert(::setrlimit(RLIMIT_NOFILE, &usual) == 0);
+  SendText(client, "GET /health HTTP/1.1\r\n\r\n");
+  ExpectStatus(ReadFor(client, std::chrono::seconds(3)), 200);
+  ::close(client);
+  Expect(spent < 100, "the server waits for a descriptor, it took " +
+                          std::to_string(spent) + " ms of the processor");
+}
+
+// Without memory for another thread a client is turned away; the server and
+// the connections that it has go on.
+void TestNoThreadLeft() {
+#ifndef __SANITIZE_ADDRESS__  // It takes terabytes of address space.
+  superroc::server::HttpServerOptions options;
+  options.max_connections = 256;
+  RunningServer server(options);
+  ExpectStatus(server.Send("GET /health HTTP/1.1\r\n\r\n"), 200);
+  std::ifstream status("/proc/self/statm");
+  rlim_t pages = 0;
+  status >> pages;
+  rlimit usual{};
+  assert(::getrlimit(RLIMIT_AS, &usual) == 0);
+  rlimit tight = usual;
+  tight.rlim_cur = (pages + 1024) * static_cast<rlim_t>(::getpagesize());
+  assert(::setrlimit(RLIMIT_AS, &tight) == 0);
+  std::vector<int> clients;
+  for (int i = 0; i < 24; ++i)
+    clients.push_back(server.Connect());
+  const std::string last = ReadFor(clients.back(), std::chrono::seconds(2));
+  assert(::setrlimit(RLIMIT_AS, &usual) == 0);
+  assert(last.empty());  // Closed, no thread was there to answer.
+  ExpectStatus(server.Send("GET /health HTTP/1.1\r\n\r\n"), 200);
+  for (const int fd : clients)
+    ::close(fd);
+#endif
+}
+
 }  // namespace
 
 int main() {
+  for (const char* mode : {"off", "auto", "on"}) {
+    ::setenv("SUPERROC_NPU", mode, 1);
+    RunningServer server;
+    const auto reply = server.Send("GET /v1/models HTTP/1.1\r\n\r\n");
+    ExpectStatus(reply, 200);
+    const bool enabled = std::string_view(mode) != "off";
+    assert((reply.find("npu_prefill") != std::string::npos) == enabled);
+    assert((reply.find("gpu_only") != std::string::npos) == enabled);
+    assert(reply.find("device_observed") == std::string::npos);
+  }
+  ::unsetenv("SUPERROC_NPU");
   // The log assertions below match "[LEVEL] [component]" text written to a
   // redirected stderr sink, so the real stderr's TTY state must not add ANSI
   // tint around the level tag.
   ::setenv("NO_COLOR", "1", 1);
   TestRequestLogging();
+  TestServerThinkingLimitLeavesRoom();
   TestContentTrace();
   TestQuietTiersSuppressLifecycle();
   TestLogLevelFilter();
@@ -4341,12 +5494,14 @@ int main() {
   TestAuthorization();
   TestApiKeyHeaderAndProbes();
   TestCorsAndInternalErrors();
+  TestServerIsThere();
   TestFramingAndMetrics();
   TestExpectContinue();
   TestFallbackBackendMetrics();
   TestLlamaProps();
   TestKfdCwsrParser();
   TestCompletionsLogprobsValidation();
+  TestCompletionSets();
   TestCompletionsLogprobsShape();
   TestCompletionsLogprobsStreamingShape();
   TestCompletionsLogprobsFollowSplitCharacters();
@@ -4355,10 +5510,12 @@ int main() {
   TestLlamaSlotsAndMetrics();
   TestCompatibilityRequests();
   TestTextOnlyBackendRefusesImagesBeforeReading();
+  TestTextFileParts();
   TestResponsesToolImages();
   TestTeamPromptCount();
   TestModelInputModalities();
   TestRawCompletionStreaming();
+  TestTooComplexSchemaIsBadRequest();
   TestGenerationFailureLogsCause();
   TestStreamErrorEventHidesBackendDetail();
   TestDeviceLoss();
@@ -4368,7 +5525,13 @@ int main() {
   TestRawCompletionCachePrompt();
   TestCompatibilityStopSequences();
   TestCompatibilityThinkingDefaults();
+  TestReasoningHeader();
   TestResponseSamplingDefaults();
+  TestResponsesOwnDefaults();
+  TestResponsesLogprobs();
+  TestMessagesOutputFormat();
+  TestContinueFinalMessage();
+  TestMessagesDocuments();
   TestCompatibilityUtf8();
   TestPeerDisconnect();
   TestHalfClosedBufferedReplyGetsCancelledError();
@@ -4379,11 +5542,17 @@ int main() {
   TestDeferredStreamHeaders();
   TestAdmittedStreamHeaders();
   TestSignalShutdown();
+  TestSignalBehindTheServer();
   TestSubagentsRoute();
   TestAuditHeaderDeadline();
   TestAuditLargeHeaders();
   TestAuditHeaderCount();
   TestAuditAuthConstantTime();
   TestAuditBodyRate();
+  TestSilentBodyEndsEarly();
+  TestKeyComesBeforeTheBody();
+  TestRefusedConnectionsDoNotHoldTheOthers();
+  TestNoDescriptorLeft();
+  TestNoThreadLeft();
   std::cout << "HTTP transport checks passed.\n";
 }

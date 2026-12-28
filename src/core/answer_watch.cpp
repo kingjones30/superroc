@@ -1,5 +1,6 @@
 #include "src/core/answer_watch.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace superroc::sampling {
@@ -11,6 +12,19 @@ constexpr char kSpace = ' ';
 // Any white space but a single space.
 constexpr char kBlank = '\n';
 constexpr std::uint32_t kFirstLetter = 1U << 24;
+
+bool PredictStableChoice(std::uint32_t times, bool changed, bool direct,
+                         std::uint64_t at, std::uint64_t span) noexcept {
+  // Logistic regression fitted on 389 prefix events from 19 questions.
+  // Predict agreement with the eventual answer, not correctness. Log odds
+  // scaled by 1000 avoid a sigmoid. 2945 is approximately log(19) * 1000.
+  const int repeats = static_cast<int>(std::min(times - 1, 3U));
+  const int late = at >= 1000;
+  const int sustained = span >= 1000;
+  return 445 + 1267 * repeats - 842 * changed + 482 * direct + 249 * late +
+             245 * sustained >=
+         2945;
+}
 
 bool IsDigit(char32_t c) noexcept {
   return c >= U'0' && c <= U'9';
@@ -44,6 +58,13 @@ bool IsWord(char32_t c) noexcept {
            (c >= 0xFF1A && c <= 0xFF20) || (c >= 0xFF3B && c <= 0xFF40) ||
            (c >= 0xFF5B && c <= 0xFF65) || (c >= 0x1F000 && c <= 0x1FAFF) ||
            c == 0xFFFD || IsBlank(c));
+}
+
+// The decider needs a word boundary before a cue. Otherwise "also B"
+// matches "so B". Preserve the operator watch's original suffix matching.
+bool CueStartsWord(ReasoningDecider mode, char before) noexcept {
+  return mode == ReasoningDecider::kOff ||
+         !IsWord(static_cast<unsigned char>(before));
 }
 
 bool IsStop(char32_t c) noexcept {
@@ -107,6 +128,39 @@ bool OffersLetteredChoices(std::string_view question) noexcept {
   return false;
 }
 
+std::uint8_t DeciderChoices(std::string_view question) noexcept {
+  // Require a single-letter reply contract and a contiguous list of choices.
+  const auto tail = question.find_last_not_of(" \t\r\n");
+  if (tail == std::string_view::npos ||
+      !question.substr(0, tail + 1).ends_with("\nAnswer: <letter>") ||
+      question.find('`') != std::string_view::npos ||
+      question.find("~~~") != std::string_view::npos)
+    return 0;
+  std::uint8_t count = 0;
+  while (!question.empty()) {
+    const auto end = question.find('\n');
+    const auto line = question.substr(0, end);
+    // A partial list could let the decider close on the wrong option.
+    const std::string_view marks = count == 0 ? "." : ".):]";
+    const auto first = line.find_first_not_of(" \t");
+    if (first != std::string_view::npos && line.size() - first >= 2 &&
+        line[first] >= 'A' && line[first] <= 'Z' &&
+        marks.find(line[first + 1]) != std::string_view::npos &&
+        (line.size() == first + 2 || line[first + 2] == ' ' ||
+         line[first + 2] == '\t' || line[first + 2] == '\r')) {
+      if (first != 0 || line[0] != 'A' + count || count >= 10 ||
+          line.substr(1, 2) != ". " ||
+          line.find_first_not_of(" \t\r", 3) == std::string_view::npos)
+        return 0;
+      ++count;
+    }
+    if (end == std::string_view::npos)
+      break;
+    question.remove_prefix(end + 1);
+  }
+  return count >= 2 ? count : 0;
+}
+
 bool AnswerScanner::Read(std::string_view piece) noexcept {
   if (met_ || rule_.times == 0)
     return met_;
@@ -133,7 +187,47 @@ void AnswerScanner::Append(char c) noexcept {
   tail_[tail_size_++ % tail_.size()] = c;
 }
 
+// Recognize an explicitly introduced example in prose or an object.
+// A quoted answer or an ordinary answer field can be a real choice.
+bool AnswerScanner::StartsQuotedExample() const noexcept {
+  std::size_t back = 0;
+  SkipBlank(&back);
+  if (Tail(back) == ',' || Tail(back) == ':') {
+    auto at = back + 1;
+    SkipBlank(&at);
+    if (Match("xample", &at) && (Tail(at) == 'e' || Tail(at) == 'E') &&
+        !IsWord(static_cast<unsigned char>(Tail(at + 1))))
+      return true;
+  }
+  if (!Match(":", &back))
+    return false;
+  SkipBlank(&back);
+  if (!Match("\"example\"", &back))
+    return false;
+  SkipBlank(&back);
+  return Tail(back) == '{' || Tail(back) == ',';
+}
+
 void AnswerScanner::ReadCharacter(char32_t c) noexcept {
+  if (example_ != Example::kOutside) {
+    // Raw control characters end malformed strings. Backslash escapes and
+    // the string itself may span token boundaries.
+    if (c < 0x20 || (c == U'"' && example_ != Example::kEscape))
+      example_ = Example::kOutside;
+    else if (c == U'\\' && example_ != Example::kEscape)
+      example_ = Example::kEscape;
+    else
+      example_ = Example::kString;
+    ++read_;
+    return;
+  }
+  if (c == U'"' && rule_.decider != ReasoningDecider::kOff &&
+      StartsQuotedExample()) {
+    example_ = Example::kString;
+    Append(kOther);
+    ++read_;
+    return;
+  }
   if (open_ != Open::kNone) {
     Settle(c);
     if (met_)
@@ -174,6 +268,7 @@ void AnswerScanner::ReadCharacter(char32_t c) noexcept {
 
 // `c` stands behind a possible answer.
 void AnswerScanner::Settle(char32_t c) noexcept {
+  const bool question = c == U'?' || c == 0xFF1F || c == 0x061F;
   switch (open_) {
     case Open::kNone:
       return;
@@ -182,19 +277,71 @@ void AnswerScanner::Settle(char32_t c) noexcept {
         ++marks_;
         closed_ = c == U')';
         end_ = read_ + 1;
-      } else if (!IsStop(c)) {
-        open_ = Open::kNone;
-      } else if (value_ == kFirstLetter && marks_ == 0 && IsBlank(c)) {
-        open_ = Open::kArticle;
-      } else {
-        State();
+        return;
       }
+      if (rule_.decider != ReasoningDecider::kOff) {
+        // The end of a token is not a sentence boundary. A longer word
+        // beginning with a choice letter is not a proposal at all.
+        if (IsWord(c) && !question) {
+          open_ = Open::kNone;
+          return;
+        }
+        confirmation_size_ = 0;
+        open_ = Open::kConfirmation;
+      } else {
+        if (!IsStop(c))
+          open_ = Open::kNone;
+        else if (value_ == kFirstLetter && marks_ == 0 && IsBlank(c))
+          open_ = Open::kArticle;
+        else
+          State(question);
+        return;
+      }
+      [[fallthrough]];
+    case Open::kConfirmation: {
+      // Confirm only complete clauses. Treat ambiguous or rejected choices
+      // as a break in the streak, even when split across several tokens.
+      constexpr std::string_view allowed[] = {"is correct", "is right",
+                                              "is the answer"};
+      const std::string_view text(confirmation_.data(), confirmation_size_);
+      if (question || c == U'.' || c == U'!' || c == 0x3002 || c == 0xFF01 ||
+          c == 0xFF0E) {
+        bool complete = text.empty();
+        for (const auto phrase : allowed)
+          complete |= phrase == text;
+        if (complete) {
+          State(question);
+          return;
+        }
+      } else if (IsBlank(c)) {
+        if (text.empty() || text.back() == ' ')
+          return;
+        c = U' ';
+      } else if (c >= U'A' && c <= U'Z') {
+        c += U'a' - U'A';
+      }
+      if (confirmation_size_ < confirmation_.size()) {
+        for (const auto phrase : allowed) {
+          if (phrase.size() > text.size() && phrase.starts_with(text) &&
+              c == static_cast<char32_t>(phrase[text.size()])) {
+            confirmation_[confirmation_size_++] = static_cast<char>(c);
+            return;
+          }
+        }
+      }
+      open_ = Open::kNone;
+      current_ = UINT32_MAX;
+      changed_ |= times_ != 0;
+      times_ = 0;
+      statements_ = 0;
       return;
+    }
     case Open::kArticle:
+      // The legacy operator watch uses bounded lookahead for the article.
       if (IsSmall(c))
         open_ = Open::kNone;
       else if (!IsBlank(c) || ++marks_ == 2)
-        State();
+        State(question);
       return;
     case Open::kDigits:
       if (IsDigit(c)) {
@@ -223,15 +370,33 @@ void AnswerScanner::Settle(char32_t c) noexcept {
 }
 
 // The answer `value_` was stated and ends at `end_`.
-void AnswerScanner::State() noexcept {
+void AnswerScanner::State(bool question) noexcept {
   open_ = Open::kNone;
   if (value_ != current_) {
+    changed_ |= times_ != 0;
+    first_at_ = end_;
     current_ = value_;
+    statements_ = 0;
     times_ = 1;
     counted_at_ = end_;
   } else if (end_ - counted_at_ >= rule_.gap) {
     ++times_;
     counted_at_ = end_;
+  } else
+    return;
+  if (rule_.decider != ReasoningDecider::kOff) {
+    // Preserve the fitted cue history. A question cannot trigger a decision
+    // or satisfy the minimum number of spaced statements for this choice.
+    if (question)
+      return;
+    ++statements_;
+    // Never act on a first mention, an unlisted option or the pronoun I.
+    met_ = times_ >= rule_.times && statements_ >= rule_.times &&
+           value_ - kFirstLetter < rule_.choices &&
+           (value_ != kFirstLetter + 8 || explicit_answer_) &&
+           PredictStableChoice(times_, changed_, explicit_answer_, end_,
+                               end_ - first_at_);
+    return;
   }
   met_ = times_ >= rule_.times;
 }
@@ -252,7 +417,8 @@ void AnswerScanner::SkipBlank(std::size_t* back) const noexcept {
 
 bool AnswerScanner::AnswerWord(std::size_t back, bool number) const noexcept {
   const auto answer = [&](std::size_t at) {
-    return Match("nswer", &at) && (Tail(at) == 'a' || Tail(at) == 'A');
+    return Match("nswer", &at) && (Tail(at) == 'a' || Tail(at) == 'A') &&
+           CueStartsWord(rule_.decider, Tail(at + 1));
   };
   if (answer(back))
     return true;
@@ -275,7 +441,8 @@ bool AnswerScanner::AnswerWord(std::size_t back, bool number) const noexcept {
   return false;
 }
 
-bool AnswerScanner::LetterMayFollow() const noexcept {
+bool AnswerScanner::LetterMayFollow() noexcept {
+  explicit_answer_ = false;
   std::size_t back = 0;
   while (back < 3 && Tail(back) == '*')
     ++back;
@@ -289,16 +456,33 @@ bool AnswerScanner::LetterMayFollow() const noexcept {
     ++back;
     SkipBlank(&back);
   }
-  if (Tail(back) == kArrow || AnswerWord(back, false))
+  explicit_answer_ = AnswerWord(back, false);
+  if (Tail(back) == kArrow || explicit_answer_)
     return true;
   if (auto at = back; Match("=>", &at))
     return true;
   for (const std::string_view word : {"so", "choose", "pick", "choice",
                                       "option", "thus", "hence", "therefore"}) {
     auto at = back;
-    if (Match(word.substr(1), &at) &&
-        (Tail(at) == word[0] || Tail(at) == word[0] - 'a' + 'A'))
+    if (!Match(word.substr(1), &at) ||
+        (Tail(at) != word[0] && Tail(at) != word[0] - 'a' + 'A'))
+      continue;
+    if (rule_.decider == ReasoningDecider::kOff)
       return true;
+    // "I choose B" is a cue. "I don't choose B" and "wrong option B"
+    // are not. Accept a bare cue or a first-person subject.
+    ++at;
+    if (!CueStartsWord(rule_.decider, Tail(at)))
+      return false;
+    SkipBlank(&at);
+    if (!IsWord(static_cast<unsigned char>(Tail(at))))
+      return true;
+    for (const auto subject : {"I", "we", "We"}) {
+      auto before = at;
+      if (Match(subject, &before) && CueStartsWord(rule_.decider, Tail(before)))
+        return true;
+    }
+    return false;
   }
   return false;
 }

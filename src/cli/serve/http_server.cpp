@@ -39,6 +39,8 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+
+#include "src/npu/serve_status.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 #endif
@@ -48,6 +50,7 @@
 #include "src/cli/serve/audio_tts_api.hpp"
 #include "src/cli/serve/audio_websocket.hpp"
 #include "src/cli/serve/chat_duplicates.hpp"
+#include "src/cli/serve/completion_set.hpp"
 #include "src/cli/serve/environment.hpp"
 #include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/local_api.hpp"
@@ -56,6 +59,7 @@
 #include "src/cli/serve/openai_chat.hpp"
 #include "src/cli/serve/recipe.hpp"
 #include "src/cli/serve/sampling_request.hpp"
+#include "src/cli/serve/shutdown_signals.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/subagent_api.hpp"
 #include "src/cli/serve/team.hpp"
@@ -181,58 +185,37 @@ const ServerEnvironment& CachedServerEnvironment() {
 /// it). The /props support list and the parser-acceptance test share it.
 std::vector<std::string_view> CompletionsAcceptedFields() {
   // Note: stream_options is only accepted together with stream:true; the
-  // parser-acceptance test probes them jointly. echo, store and background
-  // are accepted only as false or null, n and best_of only as 1 or null.
-  return {"model",           "prompt",         "max_tokens",
-          "stream",          "stream_options", "echo",
-          "store",           "background",     "n",
-          "best_of",         "ignore_eos",     "return_progress",
-          "cache_prompt",    "stop",           "logprobs",
-          "temperature",     "top_k",          "top_p",
-          "min_p",           "min_keep",       "seed",
-          "repeat_penalty",  "repeat_last_n",  "frequency_penalty",
-          "presence_penalty"};
+  // parser-acceptance test probes them jointly. store and background are
+  // accepted only as false or null, best_of only as 1, `n` or null.
+  return {"model",
+          "prompt",
+          "max_tokens",
+          "stream",
+          "stream_options",
+          "echo",
+          "store",
+          "background",
+          "n",
+          "best_of",
+          "ignore_eos",
+          "return_progress",
+          "cache_prompt",
+          "stop",
+          "logprobs",
+          "temperature",
+          "top_k",
+          "top_p",
+          "min_p",
+          "min_keep",
+          "seed",
+          "repeat_penalty",
+          "repeat_last_n",
+          "frequency_penalty",
+          "presence_penalty",
+          "logit_bias"};
 }
 
 namespace {
-
-std::atomic<int> shutdown_signal{0};
-static_assert(std::atomic<int>::is_always_lock_free);
-
-void RequestShutdown(int signal) noexcept {
-  // A signal may arrive on any model/HTTP worker. Only a lock-free atomic
-  // operation belongs here; socket shutdown and joins run in the accept loop.
-  shutdown_signal.store(signal, std::memory_order_relaxed);
-}
-
-class ShutdownSignals {
-public:
-  ShutdownSignals() {
-    shutdown_signal.store(0, std::memory_order_relaxed);
-    struct sigaction action{};
-    action.sa_handler = RequestShutdown;
-    ::sigemptyset(&action.sa_mask);
-    if (::sigaction(SIGINT, &action, &previous_interrupt_) != 0)
-      throw std::system_error(errno, std::generic_category(),
-                              "install SIGINT handler");
-    if (::sigaction(SIGTERM, &action, &previous_terminate_) != 0) {
-      const int error = errno;
-      (void)::sigaction(SIGINT, &previous_interrupt_, nullptr);
-      throw std::system_error(error, std::generic_category(),
-                              "install SIGTERM handler");
-    }
-  }
-  ~ShutdownSignals() {
-    (void)::sigaction(SIGTERM, &previous_terminate_, nullptr);
-    (void)::sigaction(SIGINT, &previous_interrupt_, nullptr);
-  }
-  ShutdownSignals(const ShutdownSignals&) = delete;
-  ShutdownSignals& operator=(const ShutdownSignals&) = delete;
-
-private:
-  struct sigaction previous_interrupt_{};
-  struct sigaction previous_terminate_{};
-};
 
 // ---------------------------------------------------------------------------
 // Socket I/O helpers
@@ -275,13 +258,20 @@ bool ReadUntil(std::string& out, int fd, std::string_view delim,
   return true;
 }
 
-// Body reads are bounded by an absolute deadline.
-bool ReadN(std::string& out, int fd, std::size_t n,
-           std::chrono::steady_clock::time_point deadline) {
-  out.reserve(n);
-  std::size_t got = 0;
+// Reads the rest of a body of `size` bytes behind what `body` holds already.
+// The client has until `grace_ends` plus the time that the bytes received so
+// far may take at the lowest rate: one that sends nothing gets no more time
+// for having announced a large body.
+bool ReadBody(std::string& body, int fd, std::size_t size,
+              std::chrono::steady_clock::time_point grace_ends,
+              std::size_t min_bytes_per_second) {
+  body.reserve(size);
   char buf[4096];
-  while (got < n) {
+  while (body.size() < size) {
+    const auto deadline =
+        grace_ends + std::chrono::milliseconds(
+                         body.size() * 1000 /
+                         std::max<std::size_t>(1, min_bytes_per_second));
     const auto remaining_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now())
@@ -303,12 +293,11 @@ bool ReadN(std::string& out, int fd, std::size_t n,
       }
       break;
     }
-    const std::size_t want = std::min(sizeof(buf), n - got);
+    const std::size_t want = std::min(sizeof(buf), size - body.size());
     const ssize_t r = ::read(fd, buf, want);
     if (r <= 0)
       return false;
-    out.append(buf, static_cast<std::size_t>(r));
-    got += static_cast<std::size_t>(r);
+    body.append(buf, static_cast<std::size_t>(r));
   }
   return true;
 }
@@ -367,12 +356,6 @@ void DrainRequestBytes(int fd, std::chrono::milliseconds longest) {
       break;
     }
   }
-}
-
-// For the thread that accepts connections: the next client waits meanwhile.
-void CloseAfterReply(int fd) {
-  DrainRequestBytes(fd, std::chrono::milliseconds(500));
-  ::close(fd);
 }
 
 bool SendChunk(int fd, std::string_view data, std::string_view prefix = {}) {
@@ -551,6 +534,25 @@ bool ExpectsContinue(const HttpRequest& request) {
 std::string CredentialHash(std::string_view value) {
   return crypto::Sha256Hex(std::span(
       reinterpret_cast<const std::uint8_t*>(value.data()), value.size()));
+}
+
+bool IsHealthRoute(const HttpRequest& request) {
+  return request.method == "GET" &&
+         (request.path == "/health" || request.path == "/v1/health" ||
+          request.path == "/healthz");
+}
+
+bool IsReadyRoute(const HttpRequest& request) {
+  return request.method == "GET" &&
+         (request.path == "/ready" || request.path == "/v1/ready" ||
+          request.path == "/readyz");
+}
+
+/// The requests that handle_request answers before it asks for the key.
+bool AnswersWithoutKey(const HttpRequest& request) {
+  return request.method == "OPTIONS" || IsHealthRoute(request) ||
+         IsReadyRoute(request) ||
+         (request.method == "GET" && request.path == "/");
 }
 
 bool IsAuthorized(const HttpRequest& request, const std::string& key_hash) {
@@ -855,6 +857,10 @@ bool ReadTextContent(const json::Value* content, std::string* out,
         *thought += thinking->str();
         continue;
       }
+      // A thought that only its own service can read is left out.
+      if (thought != nullptr && part.is_object() &&
+          part.member_str("type") == "redacted_thinking")
+        continue;
       // Messages images ride along with the text of a user turn; `out` is
       // that message's content, so the image lands at its current end.
       if (image_message != nullptr && part.is_object() &&
@@ -865,10 +871,21 @@ bool ReadTextContent(const json::Value* content, std::string* out,
           return false;
         continue;
       }
+      if (image_message != nullptr && part.is_object() &&
+          (part.member_str("type") == "document" ||
+           part.member_str("type") == "search_result")) {
+        std::string ignored;
+        if (!ParseAnthropicSource(part, image_message, *image_budget,
+                                  error != nullptr ? error : &ignored))
+          return false;
+        continue;
+      }
       const auto* text = part.find("text");
       const auto type = part.member_str("type");
       if (!part.is_object() || text == nullptr || !text->is_string() ||
           (type != "text" && type != "input_text" && type != "output_text")) {
+        if (error != nullptr && !type.empty() && type != "text")
+          *error = "a '" + type + "' block is not supported in this turn";
         return false;
       }
       *out += text->str();
@@ -1041,6 +1058,8 @@ struct CompatibilityAllowances {
   bool tools{false};
   /// Integer `logprobs` (the Completions dialect); chat parses its own.
   bool logprobs{false};
+  /// `echo`, `n` and `best_of`, and with `echo` a token limit of 0.
+  bool sets{false};
 };
 
 // Validate the text subset before dispatch so a client never gets an answer
@@ -1070,16 +1089,37 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
         return InvalidCompatibilityRequest("'stream' must be a boolean");
       continue;
     }
+    if (field == "echo" && allowances.sets) {
+      if (!value->is_bool())
+        return InvalidCompatibilityRequest("'echo' must be a boolean");
+      continue;
+    }
+    if (field == "store" && allowances.response_controls) {
+      // True is that API's own default. No response is kept here, and the
+      // reply says so with "store": false.
+      if (!value->is_bool())
+        return InvalidCompatibilityRequest("'store' must be a boolean");
+      continue;
+    }
     if (!value->is_bool() || value->as_bool())
       return InvalidCompatibilityRequest("'" + field + "' must be false");
   }
   for (const std::string field : {"n", "best_of"}) {
     if (const auto* value = body.find(field);
-        value != nullptr && !value->is_null() &&
+        value != nullptr && !value->is_null() && !allowances.sets &&
         (!value->is_number() || value->as_double() != 1.0)) {
       return InvalidCompatibilityRequest("only '" + field + "=1' is supported");
     }
   }
+  // Clients that serialize unset options send null; it means absent.
+  const auto given = [&](const std::string& field) {
+    const auto* value = body.find(field);
+    return value != nullptr && !value->is_null();
+  };
+  if (allowances.response_controls && given("previous_response_id"))
+    return InvalidCompatibilityRequest(
+        "'previous_response_id' is not supported: this server keeps no "
+        "responses. Send the earlier items in 'input'");
   for (const std::string field :
        {"stream_options", "ignore_eos", "stop", "stop_sequences", "logprobs",
         "top_logprobs", "suffix", "tools", "tool_choice", "parallel_tool_calls",
@@ -1091,13 +1131,15 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
         !(field == "output_config" && allowances.output_config) &&
         !(field == "logprobs" && allowances.logprobs) &&
         !((field == "tools" || field == "tool_choice") && allowances.tools) &&
-        body.contains(field) &&
+        given(field) &&
         !(allowances.response_controls &&
           (field == "text" || field == "tools" || field == "tool_choice" ||
-           field == "parallel_tool_calls" ||
+           field == "parallel_tool_calls" || field == "truncation" ||
+           field == "stream_options" || field == "top_logprobs" ||
            // include is a standard Responses field (for example encrypted
            // reasoning); superroc keeps no server-side conversation, so its
-           // value is accepted and ignored.
+           // values are accepted and ignored, but for the one that asks for
+           // logprobs (ParseOpenAiResponseLogprobs).
            field == "include"))) {
       return InvalidCompatibilityRequest("request field '" + field +
                                          "' is not supported on this endpoint");
@@ -1125,15 +1167,17 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
   }
   for (const std::string field : {"max_tokens", "max_completion_tokens",
                                   "max_output_tokens", "n_predict"}) {
-    if (field != token_field && body.contains(field)) {
+    if (field != token_field && given(field)) {
       return InvalidCompatibilityRequest("use '" + std::string(token_field) +
                                          "' on this endpoint");
     }
   }
   const auto defaults = backend.sampling_defaults();
   *max_tokens = defaults.max_tokens;
+  const auto* echo = allowances.sets ? body.find("echo") : nullptr;
+  const bool echoes = echo != nullptr && echo->is_bool() && echo->as_bool();
   if (const auto error = detail::ReadSamplingInteger(
-          body, token_field, std::size_t{1},
+          body, token_field, std::size_t{echoes ? 0U : 1U},
           std::size_t{std::numeric_limits<std::uint32_t>::max()}, max_tokens)) {
     return InvalidCompatibilityRequest(error->message);
   }
@@ -1159,6 +1203,15 @@ HttpResponse ListModels(TextGenerationBackend* backend,
   if (backend != nullptr) {
     json::Value model = json::Value::object();
     model["id"] = backend->model_id();
+    if (::superroc::npu::Requested()) {
+      const auto& s = ::superroc::npu::ProcessStatus();
+      json::Value info = json::Value::object();
+      info["scope"] = "server_process";
+      info["state"] = s.State();
+      info["reason"] = s.Reason();
+      info["completed_device_waits"] = s.completed_waits.load();
+      model["npu_prefill"] = std::move(info);
+    }
     model["object"] = "model";
     model["created"] = Now();
     model["owned_by"] = "superroc";  // Super Roc
@@ -1249,6 +1302,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                                                 .stream_options = true,
                                                 .ignore_eos = true,
                                                 .logprobs = true,
+                                                .sets = true,
                                             })) {
     return std::move(*error);
   }
@@ -1273,7 +1327,8 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   const auto* stream_field = body.find("stream");
   const bool stream = stream_field != nullptr && stream_field->as_bool();
   bool include_usage = false;
-  if (const auto* options = body.find("stream_options")) {
+  if (const auto* options = body.find("stream_options");
+      options != nullptr && !options->is_null()) {
     if (!stream || !options->is_object())
       return InvalidCompatibilityRequest(
           "'stream_options' requires streaming and must be an object");
@@ -1285,7 +1340,8 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
     }
   }
   bool ignore_eos = false;
-  if (const auto* value = body.find("ignore_eos")) {
+  if (const auto* value = body.find("ignore_eos");
+      value != nullptr && !value->is_null()) {
     if (!value->is_bool())
       return InvalidCompatibilityRequest("'ignore_eos' must be a boolean");
     ignore_eos = value->as_bool();
@@ -1309,22 +1365,85 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
           body.find("stop"), StopSequenceFormat::kOpenAi, &stop_sequences))
     return InvalidCompatibilityRequest(*error);
 
-  const auto* input = body.find("prompt");
-  if (input == nullptr || !input->is_string()) {
-    return InvalidCompatibilityRequest("'prompt' must be a single string");
+  std::vector<RawPrompt> prompts;
+  if (const auto error = ReadRawPrompts(body.find("prompt"), &prompts))
+    return InvalidCompatibilityRequest(*error);
+  for (const auto& prompt : prompts) {
+    if (!prompt.ids && prompt.text.empty())
+      return Err(400, "Bad Request", "'prompt' is required",
+                 "invalid_request_error", "missing_prompt");
+    if (prompt.ids && !b.detokenize(prompt.tokens))
+      return InvalidCompatibilityRequest(
+          "'prompt' holds a token id this model does not have");
   }
-  const std::string prompt = input->str();
-  if (prompt.empty()) {
-    return Err(400, "Bad Request", "'prompt' is required",
-               "invalid_request_error", "missing_prompt");
+  std::size_t copies = 1;
+  // Null is an option that was not set, as for the other fields.
+  if (const auto* n = body.find("n"); n != nullptr && !n->is_null()) {
+    if (const auto error = detail::ReadSamplingInteger(
+            body, "n", std::size_t{1}, std::size_t{8}, &copies))
+      return InvalidCompatibilityRequest(error->message);
   }
+  if (const auto* best_of = body.find("best_of");
+      best_of != nullptr && !best_of->is_null() &&
+      (!best_of->is_number() ||
+       (best_of->as_double() != 1.0 &&
+        best_of->as_double() != static_cast<double>(copies))))
+    return InvalidCompatibilityRequest(
+        "'best_of' must be 1 or the same as 'n': every reply is returned");
+  const auto* echo_field = body.find("echo");
+  const bool echo =
+      echo_field != nullptr && echo_field->is_bool() && echo_field->as_bool();
+  const bool set = echo || copies > 1 || prompts.size() > 1;
+  if (set && (stream || return_progress))
+    return InvalidCompatibilityRequest(
+        "'stream' and 'return_progress' need one prompt, 'n' 1 and no 'echo'");
 
-  auto generation = b.start_complete(
-      prompt, max_tokens, sampling_config, req.is_cancelled, stream, ignore_eos,
-      req.client_id, stop_sequences, return_progress, cache_prompt);
   const std::string id = "cmpl-" + RandomId();
   const long long created = Now();
   const std::string model = b.model_id();
+  if (set) {
+    const auto* limit = body.find("max_tokens");
+    const auto reply = RunCompletionSet(
+        b,
+        {.prompts = std::move(prompts),
+         .copies = copies,
+         .echo = echo,
+         .generate = limit == nullptr || limit->is_null() || max_tokens > 0,
+         .max_tokens = max_tokens,
+         .sampling = sampling_config,
+         .ignore_eos = ignore_eos,
+         .cache_prompt = cache_prompt,
+         .client_id = req.client_id,
+         .stop_sequences = stop_sequences,
+         .is_cancelled = req.is_cancelled},
+        [](const TextGenerationBackend::Result& run) {
+          RecordServerMetrics(run);
+        });
+    if (reply.total.cancelled)
+      return Err(499, "Client Closed Request", "request cancelled",
+                 "server_error", "request_cancelled");
+    json::Value resp = json::Value::object();
+    resp["id"] = id;
+    resp["object"] = "text_completion";
+    resp["created"] = created;
+    resp["model"] = model;
+    resp["choices"] = reply.choices;
+    resp["usage"] = UsageJson(reply.total);
+    resp["timings"] = GenerationTimings(reply.total);
+    auto response = Ok(resp);
+    response.log_details = GenerationLogDetails(reply.total);
+    return response;
+  }
+  const auto& prompt = prompts.front();
+  auto generation =
+      prompt.ids
+          ? b.start_tokens(prompt.tokens, max_tokens, sampling_config,
+                           req.is_cancelled, stream, ignore_eos, req.client_id,
+                           stop_sequences, return_progress, cache_prompt)
+          : b.start_complete(prompt.text, max_tokens, sampling_config,
+                             req.is_cancelled, stream, ignore_eos,
+                             req.client_id, stop_sequences, return_progress,
+                             cache_prompt);
   if (stream) {
     auto stream_log = std::make_shared<HttpResponse::StreamLog>();
     // An empty-text chunk is this dialect's no-op data chunk: it parses as a
@@ -1596,9 +1715,15 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
           {.stream = true, .response_controls = true, .reasoning = true})) {
     return std::move(*error);
   }
+  LeaveRoomForAnswer(max_tokens, &chat.reasoning);
+  LeaveRoomForFormat(b, max_tokens, &chat);
+  if (auto error =
+          ParseOpenAiResponseLogprobs(body, team_request, &sampling_config))
+    return std::move(*error);
 
   std::vector<tokenization::ChatMessage> messages;
-  if (const auto* instructions = body.find("instructions")) {
+  if (const auto* instructions = body.find("instructions");
+      instructions != nullptr && !instructions->is_null()) {
     if (!instructions->is_string()) {
       return InvalidCompatibilityRequest("'instructions' must be a string");
     }
@@ -1648,11 +1773,16 @@ std::optional<HttpResponse> ReadAnthropicChat(
                                     .tools = true})) {
     return error;
   }
+  LeaveRoomForAnswer(*max_tokens, &chat->reasoning);
   if (auto error = ParseAnthropicToolControls(body, chat))
     return error;
+  if (auto error = ParseAnthropicOutputFormat(body, b, chat))
+    return error;
+  LeaveRoomForFormat(b, *max_tokens, chat);
 
   std::vector<tokenization::ChatMessage> messages;
-  if (const auto* system = body.find("system")) {
+  if (const auto* system = body.find("system");
+      system != nullptr && !system->is_null()) {
     std::string text;
     if (!ReadTextContent(system, &text)) {
       return InvalidCompatibilityRequest("'system' must contain only text");
@@ -1661,8 +1791,8 @@ std::optional<HttpResponse> ReadAnthropicChat(
         {tokenization::ChatRole::kSystem, std::move(text), "", ""});
   }
   std::string messages_error =
-      "'messages' must contain text, image, thinking, tool_use or tool_result "
-      "blocks";
+      "'messages' must contain text, image, document, search_result, thinking, "
+      "tool_use or tool_result blocks";
   if (!ReadTextMessages(body.find("messages"), &messages, b.supports_images(),
                         false, &messages_error)) {
     return InvalidCompatibilityRequest(messages_error);
@@ -1916,14 +2046,13 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
   modalities["audio"] = false;
   resp["modalities"] = std::move(modalities);
   // Only for a model with levels: a client offers a choice when it sees them.
-  if (const auto levels = b.reasoning_effort_levels(); !levels.empty()) {
-    json::Value names = json::Value::array();
-    for (const std::string& level : levels) {
-      names.push_back(level);
+  if (auto reasoning = ReasoningCaps(b); reasoning.is_object()) {
+    if (const auto& levels = reasoning["levels"]; levels.size() != 0) {
+      json::Value caps = json::Value::object();
+      caps["reasoning_effort_levels"] = levels;
+      resp["chat_template_caps"] = std::move(caps);
     }
-    json::Value caps = json::Value::object();
-    caps["reasoning_effort_levels"] = std::move(names);
-    resp["chat_template_caps"] = std::move(caps);
+    resp["reasoning"] = std::move(reasoning);
   }
   // The applied recipe: the recipe file's part, when one is loaded, and the
   // built-in family switches under "family" (--recipe off reports {}).
@@ -2350,6 +2479,7 @@ std::string HttpRequest::query_param(const std::string& key) const {
 
 struct HttpServer::ConnectionWorker {
   int fd{-1};  // Protected by workers_mutex_, including shutdown and close.
+  bool refused{false};  // Only tells its client that the server is full.
   std::atomic<bool> done{false};
   std::jthread thread;
 };
@@ -2549,10 +2679,9 @@ bool HttpServer::start(std::string* error) {
 }
 
 void HttpServer::run(bool handle_signals) {
-  std::optional<ShutdownSignals> signals;
-  if (handle_signals) {
-    signals.emplace();
-  }
+  std::optional<ShutdownSignals::Watch> watch;
+  if (handle_signals)
+    watch.emplace();
   // Poll even without signal handling so device loss is observed while a
   // request worker is blocked writing to a slow client. Nonblocking accept
   // also keeps a vanished connection from wedging this observation loop.
@@ -2571,7 +2700,7 @@ void HttpServer::run(bool handle_signals) {
   while (!stopped_.load(std::memory_order_acquire)) {
     (void)device_lost();
     if (handle_signals) {
-      const int signal = shutdown_signal.load(std::memory_order_relaxed);
+      const int signal = ShutdownSignals::Requested();
       if (signal != 0) {
         Logger::Info("server", "event=shutdown_requested signal=" +
                                    std::to_string(signal));
@@ -2588,8 +2717,15 @@ void HttpServer::run(bool handle_signals) {
       continue;
     const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
     if (client_fd < 0) {
+      const int error = errno;
       if (stopped_.load(std::memory_order_acquire)) {
         break;
+      }
+      // The client stays in the queue, so poll would return at once again:
+      // wait until a descriptor or some memory is free.
+      if (error == EMFILE || error == ENFILE || error == ENOBUFS ||
+          error == ENOMEM) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
       }
       continue;
     }
@@ -2601,37 +2737,53 @@ void HttpServer::run(bool handle_signals) {
     reap_workers();
     auto worker = std::make_unique<ConnectionWorker>();
     ConnectionWorker* const worker_ptr = worker.get();
-    bool overloaded = false;
-    {
-      const std::lock_guard<std::mutex> lock(workers_mutex_);
-      overloaded = stopped_.load(std::memory_order_acquire) ||
-                   workers_.size() >= options_.max_connections;
-      if (!overloaded) {
-        worker_ptr->fd = client_fd;
-        worker_ptr->thread = std::jthread([this, worker_ptr, client_fd] {
+    const std::lock_guard<std::mutex> lock(workers_mutex_);
+    const auto refusals = static_cast<std::size_t>(std::ranges::count_if(
+        workers_, [](const auto& other) { return other->refused; }));
+    worker->refused = stopped_.load(std::memory_order_acquire) ||
+                      workers_.size() - refusals >= options_.max_connections;
+    // A full server still tells the next clients so, on threads of their own:
+    // one that does not read its answer must not hold up the others.
+    constexpr std::size_t kMostRefusals = 32;
+    if (worker->refused && refusals >= kMostRefusals) {
+      ::close(client_fd);
+      continue;
+    }
+    worker->fd = client_fd;
+    try {
+      worker->thread = std::jthread([this, worker_ptr, client_fd] {
+        if (worker_ptr->refused)
+          refuse_connection(client_fd);
+        else
           handle_connection(client_fd);
-          {
-            const std::lock_guard<std::mutex> lock(workers_mutex_);
-            ::close(worker_ptr->fd);
-            worker_ptr->fd = -1;
-          }
-          worker_ptr->done.store(true, std::memory_order_release);
-        });
-        workers_.push_back(std::move(worker));
-      }
+        {
+          const std::lock_guard<std::mutex> lock(workers_mutex_);
+          ::close(worker_ptr->fd);
+          worker_ptr->fd = -1;
+        }
+        worker_ptr->done.store(true, std::memory_order_release);
+      });
+    } catch (const std::system_error& error) {
+      // No thread left for this client: the server goes on with the others.
+      Logger::Warn("server", std::string("event=connection_dropped reason=") +
+                                 error.what());
+      ::close(client_fd);
+      continue;
     }
-    if (overloaded) {
-      HttpResponse response =
-          Err(503, "Service Unavailable", "connection limit reached",
-              "server_error", "overloaded");
-      response.headers.emplace_back("Retry-After", "1");
-      (void)SendAll(client_fd, BuildResponse(response, options_.cors_origin));
-      // The request line and whatever followed are still unread: a bare
-      // close would reset the connection and take the 503 with it.
-      CloseAfterReply(client_fd);
-    }
+    workers_.push_back(std::move(worker));
   }
   reap_workers();
+}
+
+void HttpServer::refuse_connection(int client_fd) {
+  HttpResponse response =
+      Err(503, "Service Unavailable", "connection limit reached",
+          "server_error", "overloaded");
+  response.headers.emplace_back("Retry-After", "1");
+  (void)SendAll(client_fd, BuildResponse(response, options_.cors_origin));
+  // The request line and whatever followed are still unread: a bare close
+  // would reset the connection and take the 503 with it.
+  DrainRequestBytes(client_fd, std::chrono::milliseconds(500));
 }
 
 void HttpServer::stop() {
@@ -2674,9 +2826,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
   // `/health` and `/ready` are the native spelling and match llama-server's
   // `/health`. `/healthz` and `/readyz` are aliases so Kubernetes-style probe
   // configuration works unmodified. They answer without an API key.
-  if (req.method == "GET" &&
-      (req.path == "/health" || req.path == "/v1/health" ||
-       req.path == "/healthz")) {
+  if (IsHealthRoute(req)) {
     if (options_.loom_handler)
       return options_.loom_handler(req);
     if (device_lost())
@@ -2692,8 +2842,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     }
     return Ok(body);
   }
-  if (req.method == "GET" && (req.path == "/ready" || req.path == "/v1/ready" ||
-                              req.path == "/readyz")) {
+  if (IsReadyRoute(req)) {
     if (options_.loom_handler)
       return options_.loom_handler(req);
     if (device_lost())
@@ -2720,6 +2869,13 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       body["model"] = "minimax-h3";
     }
     return Ok(body);
+  }
+  // Clients of the /api/* dialect ask here whether a server is there at all.
+  if (req.method == "GET" && req.path == "/") {
+    return {.status = 200,
+            .reason = "OK",
+            .body = "Super Roc is running",
+            .headers = {{"Content-Type", "text/plain; charset=utf-8"}}};
   }
   if (!IsAuthorized(req, api_key_hash_)) {
     auto response = Err(401, "Unauthorized", "missing or invalid API key",
@@ -2953,18 +3109,19 @@ void HttpServer::handle_connection(int client_fd) {
           ok = false;
         } else if (content_length > options_.max_request_body_bytes) {
           payload_too_large = true;
+        } else if (remaining > 0 && !AnswersWithoutKey(req) &&
+                   !IsAuthorized(req, api_key_hash_)) {
+          // The answer will be 401: do not wait for the body or keep it.
+          ok = true;
+          unread_request_bytes = true;
+          body.clear();
         } else if (content_length > 0) {
           if (remaining > 0) {
-            // body deadline
-            const auto body_deadline =
-                start_time + options_.header_deadline +
-                std::chrono::seconds(
-                    content_length /
-                    std::max<std::size_t>(1,
-                                          options_.body_min_bytes_per_second));
             ok = (!http11 || !ExpectsContinue(req) ||
                   SendAll(client_fd, "HTTP/1.1 100 Continue\r\n\r\n")) &&
-                 ReadN(body, client_fd, remaining, body_deadline);
+                 ReadBody(body, client_fd, content_length,
+                          start_time + options_.header_deadline,
+                          options_.body_min_bytes_per_second);
           } else {
             ok = true;
           }
@@ -3025,7 +3182,15 @@ void HttpServer::handle_connection(int client_fd) {
       if (traced) {
         TraceRequest(req);
       }
+      // HEAD asks for the head of what GET would answer.
+      const bool head = req.method == "HEAD" &&
+                        (req.path == "/" || req.path == "/api/version" ||
+                         req.path == "/api/tags");
+      if (head)
+        req.method = "GET";
       resp = handle_request(req);
+      if (head)
+        req.method = "HEAD";
     }
 
     resp.headers.emplace_back("X-Request-ID", req.request_id);
@@ -3127,7 +3292,10 @@ void HttpServer::handle_connection(int client_fd) {
           connected = SendAll(client_fd, "0\r\n\r\n");
       }
     } else {
-      const auto payload = BuildResponse(resp, options_.cors_origin);
+      const auto payload =
+          req.method == "HEAD"
+              ? BuildResponseHead(resp, resp.body.size(), options_.cors_origin)
+              : BuildResponse(resp, options_.cors_origin);
       response_started = true;
       connected = SendAll(client_fd, payload);
       if (unread_request_bytes)
@@ -3169,9 +3337,14 @@ void HttpServer::handle_connection(int client_fd) {
       reason = "Request Timeout";
     } else if (exception.http_status() == 429) {
       reason = "Too Many Requests";
+    } else if (exception.http_status() == 400) {
+      reason = "Bad Request";
     }
-    HttpResponse resp = Err(exception.http_status(), reason, exception.what(),
-                            "server_error", exception.stable_code());
+    HttpResponse resp =
+        Err(exception.http_status(), reason, exception.what(),
+            exception.http_status() == 400 ? "invalid_request_error"
+                                           : "server_error",
+            exception.stable_code());
     // Generation failures on the Messages routes must keep the
     // Anthropic {"type":"error",...} shape, not the OpenAI one above.
     if (IsAnthropicApiPath(req.path))
