@@ -35,8 +35,8 @@ struct Gemma4NpuLayer {
 
 // GELU (tanh form) over rows of gate/up, for the NPU path. Same bits as
 // the dense prefill's split kernel; today's path is untouched.
-bool Gemma4NpuGelu(const float* gate, const float* up, float* h, std::size_t n,
-                   hipStream_t stream);
+bool Gemma4GeluRows(const float* gate, const float* up, float* h, std::size_t n,
+                    hipStream_t stream);
 
 class Gemma4Npu {
 public:

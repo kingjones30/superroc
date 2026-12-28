@@ -28,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -42,6 +43,10 @@
 namespace superroc::core {
 
 namespace {
+
+// Every part of a set stays open while the model is in use.
+constexpr std::uint32_t kMaxSplitParts = 4096;
+constexpr std::size_t kMaxOverlayFiles = 256;
 
 constexpr std::array<char, 4> kGgufMagic = {'G', 'G', 'U', 'F'};
 
@@ -178,7 +183,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenFile(
   const auto split_count = first->GetMetadataUint32("split.count").value_or(1U);
   if (first->FindMetadata("split.count") &&
       (!first->GetMetadataUint32("split.count") || split_count == 0 ||
-       split_count > 65535)) {
+       split_count > kMaxSplitParts)) {
     if (error_msg)
       *error_msg = "Invalid GGUF split count";
     return nullptr;
@@ -219,8 +224,10 @@ std::unique_ptr<GgufReader> GgufReader::OpenFile(
   if (role == FileRole::kModelStored) {
     return model;
   }
-  return RepackRocmFpx(RepackQwenMoeExperts(std::move(model), error_msg),
-                       error_msg);
+  return RepackRocmFpx(
+      WidenRouters(RepackQwenMoeExperts(std::move(model), error_msg),
+                   error_msg),
+      error_msg);
 }
 
 std::unique_ptr<GgufReader> GgufReader::ResolveFp4Steps(
@@ -587,13 +594,96 @@ void DequantizeQwenMoeExpertRow(GgmlType type, const void* src, float* dst,
   }
 }
 
+// The experts of one layer, one name per tensor of the group.
+template<std::size_t N>
+std::vector<std::array<const GgufTensorInfo*, N>> ExpertGroups(
+    const GgufReader& reader, const std::array<std::string_view, N>& names) {
+  std::vector<std::array<const GgufTensorInfo*, N>> groups;
+  for (const auto& tensor : reader.GetTensors()) {
+    const std::string_view name = tensor.name;
+    if (!name.starts_with("blk.") || !name.ends_with(names[0])) {
+      continue;
+    }
+    const std::string block(name.substr(0, name.size() - names[0].size()));
+    std::array<const GgufTensorInfo*, N> group{&tensor};
+    for (std::size_t i = 1; i < N; ++i) {
+      group[i] = reader.FindTensor(block + std::string(names[i]));
+    }
+    if (std::find(group.begin(), group.end(), nullptr) == group.end()) {
+      groups.push_back(group);
+    }
+  }
+  return groups;
+}
+
+// Flint's expert kernels take a layer whose three matrices are one ROCmFP4 type
+// or all {Q4_K, Q5_K, Q6_K, Q8_0} with one type for gate and up (the audit in
+// src/models/qwen/weights.cpp). What a file holds beside that goes to Q8_0.
+void PlanFlintExperts(const GgufReader& reader,
+                      std::vector<GgufReader::QwenMoeExpertReencode>* plan) {
+  for (const auto& group :
+       ExpertGroups<3>(reader, {".ffn_gate_exps.weight", ".ffn_up_exps.weight",
+                                ".ffn_down_exps.weight"})) {
+    const GgmlType gate = group[0]->type;
+    const GgmlType up = group[1]->type;
+    const GgmlType down = group[2]->type;
+    if (QwenMoeFp4Type(gate) && gate == up && up == down) {
+      continue;
+    }
+    std::array<bool, 3> reencode{!QwenMoeKQuantType(gate),
+                                 !QwenMoeKQuantType(up),
+                                 !QwenMoeKQuantType(down)};
+    if (reencode[0] || reencode[1] || gate != up) {
+      reencode[0] = gate != GgmlType::kQ8_0;
+      reencode[1] = up != GgmlType::kQ8_0;
+    }
+    for (std::size_t i = 0; i < 3; ++i) {
+      if (reencode[i] && QwenMoeExpertReencodeReadable(group[i]->type)) {
+        plan->push_back({group[i]->name, group[i]->type});
+      }
+    }
+  }
+}
+
+// Gemma 4 joins gate and up in one tensor; its kernels take both tensors of a
+// layer in one ROCmFP4 type or in 8 bits.
+void PlanGemma4Experts(const GgufReader& reader,
+                       std::vector<GgufReader::QwenMoeExpertReencode>* plan) {
+  for (const auto& group : ExpertGroups<2>(
+           reader, {".ffn_gate_up_exps.weight", ".ffn_down_exps.weight"})) {
+    const GgmlType type = group[0]->type;
+    if (type == group[1]->type &&
+        (QwenMoeFp4Type(type) || type == GgmlType::kQ8_0 ||
+         type == GgmlType::kQ8_0_ROCMFPX)) {
+      continue;
+    }
+    for (const GgufTensorInfo* tensor : group) {
+      if (tensor->type != GgmlType::kQ8_0 &&
+          QwenMoeExpertReencodeReadable(tensor->type)) {
+        plan->push_back({tensor->name, tensor->type});
+      }
+    }
+  }
+}
+
 }  // namespace
 
 std::vector<GgufReader::QwenMoeExpertReencode>
 GgufReader::QwenMoeExpertReencodePlan(const GgufReader& reader) {
   std::vector<QwenMoeExpertReencode> plan;
   const auto arch = reader.GetMetadataString("general.architecture");
-  if (!arch.has_value() || !IsModelFamily(*arch, ModelFamilyId::kQwen35Moe)) {
+  if (!arch.has_value()) {
+    return plan;
+  }
+  if (IsModelFamily(*arch, ModelFamilyId::kFlint)) {
+    PlanFlintExperts(reader, &plan);
+    return plan;
+  }
+  if (IsModelFamily(*arch, ModelFamilyId::kGemma4)) {
+    PlanGemma4Experts(reader, &plan);
+    return plan;
+  }
+  if (!IsModelFamily(*arch, ModelFamilyId::kQwen35Moe)) {
     return plan;
   }
   // The six expert tensors of one block: [routed gate, up, down | shared
@@ -834,8 +924,10 @@ std::unique_ptr<GgufReader> GgufReader::RepackQwenMoeExperts(
     const auto role = QwenMoeExpertName(name);
     const std::size_t dot = name.find('.', 4);
     const std::string block(name.substr(4, dot - 4));
-    const std::string key = block + (role->shared ? " shared" : " routed");
-    groups[key][static_cast<std::size_t>(role->slot)] =
+    const bool shared = role.has_value() && role->shared;
+    const std::string key = block + (shared ? " shared" : " routed");
+    // Gemma 4's joined gate and up matrix has no slot of its own.
+    groups[key][role.has_value() ? static_cast<std::size_t>(role->slot) : 0] =
         std::string(ToString(base->tensors_[target.index].type));
   }
   repacked->anon_addr_ = buffer;
@@ -855,12 +947,71 @@ std::unique_ptr<GgufReader> GgufReader::RepackQwenMoeExperts(
       }
       line += kSlotNames[slot] + slots[slot];
     }
-    std::fprintf(stderr,
-                 "qwen35moe: blk.%s %s experts re-encoded to Q8_0 (%s)\n",
+    std::fprintf(stderr, "%s: blk.%s %s experts re-encoded to Q8_0 (%s)\n",
+                 std::string(repacked->GetMetadataString("general.architecture")
+                                 .value_or("model"))
+                     .c_str(),
                  key.substr(0, space).c_str(), key.substr(space + 1).c_str(),
                  line.c_str());
   }
   return repacked;
+}
+
+std::unique_ptr<GgufReader> GgufReader::WidenRouters(
+    std::unique_ptr<GgufReader> base, std::string* error_msg) {
+  if (base == nullptr) {
+    return nullptr;
+  }
+  std::vector<std::size_t> routers;
+  std::size_t total = 0;
+  for (std::size_t i = 0; i < base->tensors_.size(); ++i) {
+    const auto& tensor = base->tensors_[i];
+    if (tensor.name.ends_with(".ffn_gate_inp.weight") &&
+        (tensor.type == GgmlType::kBF16 || tensor.type == GgmlType::kF16) &&
+        tensor.data != nullptr && !tensor.dimensions.empty()) {
+      routers.push_back(i);
+      total += static_cast<std::size_t>(tensor.ElementCount()) * sizeof(float);
+    }
+  }
+  if (routers.empty()) {
+    return base;
+  }
+  void* const buffer = mmap(nullptr, total, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (buffer == MAP_FAILED) {
+    if (error_msg != nullptr) {
+      *error_msg = "Failed to allocate the router buffer";
+    }
+    return nullptr;
+  }
+  auto widened = std::unique_ptr<GgufReader>(new GgufReader());
+  widened->version_ = base->version_;
+  widened->alignment_ = base->alignment_;
+  widened->metadata_ = base->metadata_;
+  widened->tensors_ = base->tensors_;
+  widened->tensor_index_ = base->tensor_index_;
+  widened->mapped_regions_ = base->mapped_regions_;
+  widened->mapped_regions_.push_back({buffer, total, -1, /*anonymous=*/true});
+  widened->identity_regions_ = base->identity_regions_.empty()
+                                   ? base->mapped_regions_
+                                   : base->identity_regions_;
+  std::size_t offset = 0;
+  for (const std::size_t i : routers) {
+    auto& tensor = widened->tensors_[i];
+    const auto elements = static_cast<std::size_t>(tensor.ElementCount());
+    auto* const out = static_cast<std::uint8_t*>(buffer) + offset;
+    DequantizeQwenMoeExpertRow(tensor.type, tensor.data,
+                               reinterpret_cast<float*>(out), elements);
+    tensor.data = out;
+    tensor.type = GgmlType::kF32;
+    tensor.size_bytes = elements * sizeof(float);
+    tensor.offset = static_cast<std::uint64_t>(offset);
+    offset += elements * sizeof(float);
+  }
+  widened->anon_addr_ = buffer;
+  widened->anon_size_ = total;
+  widened->shards_.push_back(std::move(base));
+  return widened;
 }
 
 std::unique_ptr<GgufReader> GgufReader::ApplyTensorOverlay(
@@ -887,9 +1038,19 @@ std::unique_ptr<GgufReader> GgufReader::ApplyTensorOverlay(
     }
     begin = end + 1;
   }
+  // Each fitting file keeps a mapping and a file descriptor.
+  if (pieces.size() > kMaxOverlayFiles) {
+    if (error_msg != nullptr) {
+      *error_msg =
+          "Too many tensor overlay files: " + std::to_string(pieces.size()) +
+          ", at most " + std::to_string(kMaxOverlayFiles);
+    }
+    return nullptr;
+  }
   if (pieces.empty()) {
     return base;
   }
+  bool combined = false;
   auto current = std::move(base);
   for (const std::string& piece : pieces) {
     auto overlay = OpenSingleFile(piece, error_msg);
@@ -917,24 +1078,33 @@ std::unique_ptr<GgufReader> GgufReader::ApplyTensorOverlay(
                    piece.c_str());
       continue;
     }
-    auto combined = std::unique_ptr<GgufReader>(new GgufReader());
-    combined->version_ = current->version_;
-    combined->alignment_ = current->alignment_;
-    combined->metadata_ = current->metadata_;
-    combined->tensors_ = current->tensors_;
-    combined->tensor_index_ = current->tensor_index_;
-    combined->size_ = current->size_ + overlay->size_;
-    combined->mapped_regions_ = current->mapped_regions_;
-    combined->mapped_regions_.push_back(
+    // Build one view on the first hit. The original readers own the mappings
+    // behind all string views and tensor pointers, including split models.
+    if (!combined) {
+      auto view = std::unique_ptr<GgufReader>(new GgufReader());
+      view->version_ = current->version_;
+      view->alignment_ = current->alignment_;
+      view->metadata_ = std::move(current->metadata_);
+      view->tensors_ = std::move(current->tensors_);
+      view->tensor_index_ = std::move(current->tensor_index_);
+      view->size_ = current->size_;
+      view->mapped_regions_ = std::move(current->mapped_regions_);
+      view->mapped_regions_.reserve(view->mapped_regions_.size() +
+                                    pieces.size());
+      view->shards_.reserve(1 + pieces.size());
+      view->shards_.push_back(std::move(current));
+      current = std::move(view);
+      combined = true;
+    }
+    current->size_ += overlay->size_;
+    current->mapped_regions_.push_back(
         {overlay->data_, overlay->size_, overlay->fd_});
     for (const auto& [index, tensor] : swaps) {
-      combined->tensors_[index] = *tensor;
+      current->tensors_[index] = *tensor;
     }
     std::fprintf(stderr, "tensor overlay: %zu tensors from %s\n", swaps.size(),
                  piece.c_str());
-    combined->shards_.push_back(std::move(current));
-    combined->shards_.push_back(std::move(overlay));
-    current = std::move(combined);
+    current->shards_.push_back(std::move(overlay));
   }
   return current;
 }
@@ -1719,6 +1889,23 @@ std::vector<std::uint64_t> GgufReader::GetMetadataUintArray(
   return {};
 }
 
+std::vector<std::uint64_t> GgufReader::SlidingWindowPattern(
+    std::string_view key, std::uint32_t layers) const {
+  // Check the model limit before expanding a scalar period to block_count.
+  if (layers > std::tuple_size_v<decltype(ModelConfig::use_rope)>) {
+    return {};
+  }
+  std::vector<std::uint64_t> pattern = GetMetadataUintArray(key);
+  const auto period = GetMetadataUint32(key);
+  if (pattern.empty() && period.has_value() && *period > 0U) {
+    pattern.reserve(layers);
+    for (std::uint32_t i = 0; i < layers; ++i) {
+      pattern.push_back(i % *period < *period - 1U ? 1U : 0U);
+    }
+  }
+  return pattern;
+}
+
 const GgufTensorInfo* GgufReader::FindTensor(
     std::string_view name) const noexcept {
   auto it = tensor_index_.find(name);
@@ -1959,8 +2146,8 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
     }
     config.final_softcap = *softcap;
 
-    const auto pattern =
-        GetMetadataUintArray(prefix + "attention.sliding_window_pattern");
+    const auto pattern = SlidingWindowPattern(
+        prefix + "attention.sliding_window_pattern", config.num_layers);
     if (pattern.size() != config.num_layers ||
         config.num_layers > config.use_rope.size()) {
       if (error_msg != nullptr) {
@@ -2155,8 +2342,8 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
       config.vocab_size = *vocab;
     }
 
-    const auto pattern =
-        GetMetadataUintArray(prefix + "attention.sliding_window_pattern");
+    const auto pattern = SlidingWindowPattern(
+        prefix + "attention.sliding_window_pattern", config.num_layers);
     if (pattern.size() != config.num_layers ||
         config.num_layers > config.use_rope.size()) {
       if (error_msg != nullptr) {

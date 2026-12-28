@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "src/core/rocm_fp4/fp4_steps.hpp"
+#include "src/core/rocm_fp4/fp5_block.hpp"
 
 namespace superroc::quant {
 
@@ -185,6 +186,9 @@ std::size_t QuantizedRowBytes(core::GgmlType type,
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS4:
       block_bytes = 17;
+      break;
+    case core::GgmlType::kQ5_0_ROCMFP5:
+      block_bytes = core::kFp5BlockBytes;
       break;
     case core::GgmlType::kQ4_1:
       block_bytes = 20;
@@ -1186,6 +1190,16 @@ void DequantizeROCMFP4_Fast(const void* src, float* dst, std::size_t k) {
     float* y = dst + b * 32;
     for (int j = 0; j < 32; ++j) {
       y[j] = RocmFp4Element(true, blk, j);
+    }
+  }
+}
+
+void DequantizeROCMFP5(const void* src, float* dst, std::size_t k) {
+  const auto* block = static_cast<const std::uint8_t*>(src);
+  for (std::size_t b = 0; b < k / 32; ++b, block += core::kFp5BlockBytes) {
+    const float scale = core::Fp5ScaleOf(block[20]);
+    for (int j = 0; j < 32; ++j) {
+      dst[b * 32 + j] = static_cast<float>(core::Fp5CodeAt(block, j)) * scale;
     }
   }
 }

@@ -184,6 +184,9 @@ public:
   // State entry points (CONTRACT section 3).
   void Reset() noexcept;
   [[nodiscard]] std::uint32_t Position() const noexcept;
+  /// Rows of one pass of Prefill: 4096 on a routed model, 2048 on a dense one
+  /// (SUPERROC_G4_PASS_ROWS).
+  [[nodiscard]] std::uint32_t PassRows() const noexcept;
   /// Asked between the layers of a prompt pass: once it is true, Prefill
   /// returns false. The rows of that pass are lost and the position is the one
   /// before it, so the caller resets or restores the engine.
@@ -364,7 +367,7 @@ public:
   void SetPositionForBench(std::uint32_t position) noexcept;
 
   /// The prompt pass (PHASE2-SPEC 3.5): `count` tokens from Position() in
-  /// chunks of up to 2048 rows (int8 WMMA GEMMs, the prompt attention and
+  /// chunks of up to PassRows() rows (int8 WMMA GEMMs, the prompt attention and
   /// feed-forward kernels); writes the last row's softcapped logits to
   /// `logits` (host) when non-null and commits the positions. The position
   /// does not move on failure of the first chunk; a later chunk's failure

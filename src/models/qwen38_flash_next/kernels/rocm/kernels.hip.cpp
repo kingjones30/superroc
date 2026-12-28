@@ -17,6 +17,7 @@
 #include "src/core/amd/wmma.hpp"
 #include "src/core/canonical.hpp"
 #include "src/core/rocm_fp4/fp4_steps.hpp"
+#include "src/core/rocm_fp4/fp5_block.hpp"
 #include "src/core/rocm_fp4/grid_tile.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/attention_rows.hpp"
@@ -9430,13 +9431,14 @@ constexpr std::size_t kQ5KBlockBytes = 176;
 template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
   // FP4 blocks are 32 elements in 17 (type 101) or 18 (type 100) bytes.
+  // Type 141 packs the same 32 weights in 21 bytes.
   return kType == WeightType::kQ4_K           ? (k / 256) * sizeof(Q4KBlock)
          : kType == WeightType::kQ5_K         ? (k / 256) * kQ5KBlockBytes
          : kType == WeightType::kQ5_1         ? (k / 32) * sizeof(Q5_1Block)
          : kType == WeightType::kQ4_0_ROCMFP4 ? (k / 32) * 18
-         : kType == WeightType::kQ4_0_ROCMFP4_FAST
-             ? (k / 32) * 17
-             : (k / 32) * sizeof(Q8_0Block);
+         : kType == WeightType::kQ4_0_ROCMFP4_FAST ? (k / 32) * 17
+         : kType == WeightType::kQ5_0_ROCMFP5      ? (k / 32) * 21
+                                              : (k / 32) * sizeof(Q8_0Block);
 }
 
 /// Bit `s` of each of the four bytes of `w`, packed into bits 0-3.
@@ -9479,8 +9481,11 @@ template<WeightType kType, int BM, int BN, int BK, bool kPair = false,
 __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
 #if defined(__gfx1151__)
                   // Keep the single-slot Qwen4 down pipeline inside its
-                  // original VGPR budget when the group offset is live.
-                  kPipe89 == 1 && !kPair ? 16 :
+                  // original VGPR budget when the group offset is live. The
+                  // 5-bit blocks carry one more word a row.
+                  kPipe89 == 1 && !kPair
+                      ? (kType == WeightType::kQ5_0_ROCMFP5 ? 12 : 16)
+                  :
 #endif
                   kPairLdsF16 ? 2
                               : 1) __global__
@@ -9496,16 +9501,18 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
         float situ_lb, std::size_t w_expert_rows, std::size_t x_pitch = 0) {
   static_assert(BM == 128 || BM == 256, "eight waves, 16-row tiles");
   static_assert(!kPair || BM == 128 || kType == WeightType::kQ4_0_ROCMFP4 ||
-                kType == WeightType::kQ4_0_ROCMFP4_FAST);
+                kType == WeightType::kQ4_0_ROCMFP4_FAST ||
+                kType == WeightType::kQ5_0_ROCMFP5);
   static_assert(
       kEpilogue == RoutedF16Epilogue::SwiGLU || kPair || kSituRemap,
       "the InkSitu epilogue needs the paired gate/up path or the SITU remap");
   static_assert(!kSituRemap || (!kPair && BM == 128 && !kBlockMap),
                 "the SITU remap needs the non-paired BM128 path");
-  static_assert(
-      BN % 16 == 0 &&
-      (BN / 16 <= 8 || (BN == 256 && BM == 128 && kPair && kBlockMap &&
-                        BK == 2 && kType == WeightType::kQ4_0_ROCMFP4_FAST)));
+  static_assert(BN % 16 == 0 &&
+                (BN / 16 <= 8 ||
+                 (BN == 256 && BM == 128 && kPair && kBlockMap && BK == 2 &&
+                  (kType == WeightType::kQ4_0_ROCMFP4_FAST ||
+                   kType == WeightType::kQ5_0_ROCMFP5))));
   static_assert(BK == 2 || BK == 4,
                 "one stage is two (BK 2) or four (BK 4) "
                 "32-element K blocks");
@@ -9515,18 +9522,23 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
   constexpr bool kQ8 = kType == WeightType::kQ8_0;
   constexpr bool kKQuant = kType == WeightType::kQ4_K || kQ5K;
+  constexpr bool kFP5 = kType == WeightType::kQ5_0_ROCMFP5;
   // ROCmFP4 pair (GGUF types 100/101). One stage is two 32-element
   // blocks -- two code chunks plus their scale bytes -- so BK stays 2 and
   // the LDS plan below is unchanged (kChunks = BK, no high bytes).
+  // Type 141 shares that 32-weight block, the stage layout and the fetch.
   constexpr bool kFP4 = kType == WeightType::kQ4_0_ROCMFP4 ||
-                        kType == WeightType::kQ4_0_ROCMFP4_FAST;
-  constexpr bool kFP4Fast = kType == WeightType::kQ4_0_ROCMFP4_FAST;
+                        kType == WeightType::kQ4_0_ROCMFP4_FAST || kFP5;
+  constexpr bool kFP4Fast = kType == WeightType::kQ4_0_ROCMFP4_FAST || kFP5;
   static_assert(BK == 2 || (kFP4 && !kPair),
                 "BK 4 is only for the FP4 non-pair path");
   // Weights stay in registers: each wave half fetches its own K block of the
   // rows its lanes multiply, and no weight data passes through LDS.
   static_assert(!kRegDown || (kFP4 && !kPair));
   constexpr bool kRegWeights = kPair || kRegDown;
+  static_assert(!kFP5 || kRegWeights,
+                "type 141 uses the register weight paths only");
+  static_assert(!kFP5 || BK == 2, "type 141 stages two K blocks");
   // Packed FP4 weights (RoutedF16PackFp4): per expert, a scale plane of
   // num_kb * m F16 half2 bit pairs followed by a code plane of num_kb * m
   // 16-byte code chunks, both indexed ((kb / 2) * m + row) * 2 + kb % 2.
@@ -9535,6 +9547,7 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
   static_assert(!kPacked || (kFP4 && kRegWeights && BK == 2 && !kBlockMap &&
                              !kSituRemap && !kDecodeF16),
                 "packed FP4 weights feed the register path only");
+  static_assert(!kFP5 || !kPacked, "type 141 is not packed");
   // 16-byte code chunks per row and stage: Q4_K's nibble pair and Q5_1's
   // two nibble blocks are two, Q8_0's two byte blocks are four.
   constexpr int kChunks = kQ8 ? 2 * BK : BK;
@@ -9561,6 +9574,7 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
   constexpr bool kUseF16 = kDecodeF16 && kFP4 && !kRegWeights;
   static_assert(!kUseF16 || BK == 2,
                 "the F16 LDS plane holds the two blocks of one stage");
+  static_assert(!kFP5 || !kUseF16, "type 141 does not stage F16 weights");
   // Paired gate/up at a wide token tile: the decoded F16 weights are staged
   // once in LDS (one plane per projection) instead of living in the paired
   // wave's registers, which frees the accumulator pressure the wider tile
@@ -9570,6 +9584,7 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
                             !kPacked && !kBlockMap && !kSituRemap;
   static_assert(!kPairLdsF16 || kPairF16,
                 "the LDS F16 pair path needs the FP4 pair kernel at BK 2");
+  static_assert(!kFP5 || !kPairF16, "type 141 keeps pair weights in registers");
   // BM is 2x the projection rows on the pair path, so the same BM * BK * 32
   // halves hold both planes.
   constexpr int kF16Bytes = (kUseF16 || kPairF16) ? BM * BK * 32 * 2 : 0;
@@ -9585,6 +9600,7 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
                 (kBlockMap && kFP4Fast && BK == 2 && BM == 128 && !kPacked &&
                  !kPairLdsF16 &&
                  ((kPair && BN == 128) || (kRegDown && !kPair && BN == 64))));
+  static_assert(!kFP5 || !kRoute74, "type 141 does not use the packed view");
   static_assert(!kCompactPair || (kPair && kBlockMap && BM == 128 &&
                                   BN == 128 && BK == 2 && kFP4Fast));
   static_assert(!kPipe89 ||
@@ -9622,7 +9638,9 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
   constexpr int kEpilogueBytes =
       kPair        ? BN * (BM / 2 + (kCompactPair ? 0 : 2)) * 2
       : kSituRemap ? kRemapBytes
-                   : 8 * 1024;
+      // The F32 epilogue's transpose tile; type 141 stages no weights here.
+      : kFP5 ? 16 * (BM + 2) * 4
+             : 8 * 1024;
   // Two wave groups share one activation plane, then reuse it as
   // disjoint output transpose buffers. Down needs 16 x 130 half2s.
   constexpr int kOut97 =
@@ -9773,7 +9791,7 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
       f_ptr[u] = weights +
                  static_cast<std::size_t>(f_row & -row_group) * row_bytes +
                  static_cast<std::size_t>(f_row & (row_group - 1)) *
-                     (kFP4Fast ? 17 : 18);
+                     (kFP5 ? 21 : (kFP4Fast ? 17 : 18));
     }
     f_header[u] = make_uint4(0u, 0u, 0u, 0u);
   }
@@ -9905,6 +9923,13 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
                                    static_cast<std::size_t>(kb & 1);
           f_codes[u] = p_ptr[u][poff];
           f_pscl[u] = p_sclp[u][poff];
+        } else if constexpr (kFP5) {
+          // Type 141: 16 code bytes, four fifth-bit bytes, one scale byte.
+          constexpr int kStride = 21;
+          const std::uint8_t* blk = f_ptr[u] + (kb * kStride * row_group);
+          __builtin_memcpy(&f_codes[u], blk, 16);
+          __builtin_memcpy(&f_high[u], blk + 16, 4);
+          f_scl[u] = blk[20];
         } else {
           // FP4: K block kb is one 17/18-byte block, 16 code bytes plus the
           // scale byte(s). Rows are byte-packed (type 101 rows are unaligned),
@@ -10047,7 +10072,7 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
           row4[((f_c * 4) + i) ^ sw] = src4[i];
       } else if constexpr (kRegWeights) {
         own_codes[u] = f_codes[u];
-        if constexpr (kQ5K)
+        if constexpr (kQ5K || kFP5)
           own_high[u] = f_high[u];
       } else if constexpr (kQ8) {
         s_codes[swizzle(row, 2 * f_c)] = f_codes[u];
@@ -10068,7 +10093,16 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
         // s_scale store (s_scale overlaps s_act in this mode).
       } else if constexpr (kQ8) {
       } else if constexpr (kFP4) {
-        if constexpr (kPacked) {
+        if constexpr (kFP5) {
+          // (2u-31)*s = u*(2s) + (-31s). Both products are exact in F16.
+          if (!f_live[u]) {
+            scale_bias = 0;
+          } else {
+            const float s = superroc::core::Fp5ScaleOf(f_scl[u]);
+            scale_bias = __builtin_bit_cast(
+                std::uint32_t, __floats2half2_rn(2.0F * s, -31.0F * s));
+          }
+        } else if constexpr (kPacked) {
           // The packer stored the finished (scale0, scale1) half2 bits; a
           // dead row zeroes out here like on the row-major path.
           scale_bias = f_live[u] ? f_pscl[u] : 0U;
@@ -10181,20 +10215,36 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
         const __half2 bias2 = __high2half2(sb);
         const uint4 codes = own_codes[u];
         const std::uint32_t words[4] = {codes.x, codes.y, codes.z, codes.w};
+        if constexpr (kFP5) {
+          const __half2 magic1024 = __floats2half2_rn(-1024.0F, -1024.0F);
+          const std::uint32_t high = own_high[u];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          std::uint32_t c0 = 0;
-          std::uint32_t c1 = 0;
-          fp4_f16::Fp4NibblesToCodes(words[i], c0, c1);
-          own_h[u][2 * i] =
-              __hfma2(__builtin_bit_cast(__half2, c0), scale2, zero2);
-          own_h[u][2 * i + 1] =
-              __hfma2(__builtin_bit_cast(__half2, c1), scale2, zero2);
-          fp4_f16::Fp4NibblesToCodes(words[i] >> 4U, c0, c1);
-          own_h[u][8 + 2 * i] =
-              __hfma2(__builtin_bit_cast(__half2, c0), bias2, zero2);
-          own_h[u][8 + 2 * i + 1] =
-              __hfma2(__builtin_bit_cast(__half2, c1), bias2, zero2);
+          for (int i = 0; i < 4; ++i) {
+            const std::uint32_t lo_lv =
+                superroc::core::Fp5Levels(words[i], high >> (4 * i));
+            CodesToHalves(lo_lv, magic1024, scale2, bias2, own_h[u][2 * i],
+                          own_h[u][2 * i + 1]);
+            const std::uint32_t hi_lv =
+                superroc::core::Fp5Levels(words[i] >> 4, high >> (16 + 4 * i));
+            CodesToHalves(hi_lv, magic1024, scale2, bias2, own_h[u][8 + 2 * i],
+                          own_h[u][8 + 2 * i + 1]);
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            std::uint32_t c0 = 0;
+            std::uint32_t c1 = 0;
+            fp4_f16::Fp4NibblesToCodes(words[i], c0, c1);
+            own_h[u][2 * i] =
+                __hfma2(__builtin_bit_cast(__half2, c0), scale2, zero2);
+            own_h[u][2 * i + 1] =
+                __hfma2(__builtin_bit_cast(__half2, c1), scale2, zero2);
+            fp4_f16::Fp4NibblesToCodes(words[i] >> 4U, c0, c1);
+            own_h[u][8 + 2 * i] =
+                __hfma2(__builtin_bit_cast(__half2, c0), bias2, zero2);
+            own_h[u][8 + 2 * i + 1] =
+                __hfma2(__builtin_bit_cast(__half2, c1), bias2, zero2);
+          }
         }
       }
     }
@@ -12114,7 +12164,8 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
   const dim3 grid(static_cast<unsigned int>((m + kBM - 1) / kBM), n_tiles);
   if constexpr (kBM != 128) {
     if (type != WeightType::kQ4_0_ROCMFP4 &&
-        type != WeightType::kQ4_0_ROCMFP4_FAST) {
+        type != WeightType::kQ4_0_ROCMFP4_FAST &&
+        type != WeightType::kQ5_0_ROCMFP5) {
       return false;
     }
   }
@@ -12198,6 +12249,13 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
           rows_out, swiglu_gate, out, out_half, m, k, nullptr, row_group, 0.0f,
           0.0f, 0);
       return true;
+    case WeightType::kQ5_0_ROCMFP5:
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ5_0_ROCMFP5, kBM,
+                                              BN, kBK, false, false, true>),
+                         grid, dim3(kThreads), 0, stream, w, x, tiles,
+                         pad_bounds, rows_in, rows_out, swiglu_gate, out,
+                         out_half, m, k, nullptr, row_group, 0.0f, 0.0f, 0);
+      return true;
     default:
       return false;
   }
@@ -12223,13 +12281,20 @@ bool LaunchRoutedF16RegDown(const void* w, WeightType type, const __half* x,
                          out_half, m, k, nullptr, row_group, 0.0f, 0.0f, 0);
       return true;
     case WeightType::kQ4_0_ROCMFP4_FAST:
-      hipLaunchKernelGGL(
-          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, kBM, BN, kBK,
-                               false, false, true>),
-          grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
-          rows_out, swiglu_gate, out, out_half, m, k, nullptr, row_group, 0.0f,
-          0.0f, 0);
+    case WeightType::kQ5_0_ROCMFP5: {
+      const auto launch = [&]<WeightType kType>() {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<kType, kBM, BN, kBK, false, false, true>),
+            grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+            rows_out, swiglu_gate, out, out_half, m, k, nullptr, row_group,
+            0.0f, 0.0f, 0);
+      };
+      if (type == WeightType::kQ5_0_ROCMFP5)
+        launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+      else
+        launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
       return true;
+    }
     default:
       return false;
   }
@@ -12264,6 +12329,13 @@ bool LaunchRoutedF16BK4(const void* w, WeightType type, const __half* x,
           grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
           rows_out, swiglu_gate, out, out_half, m, k, nullptr, row_group, 0.0f,
           0.0f, 0);
+      return true;
+    case WeightType::kQ5_0_ROCMFP5:
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ5_0_ROCMFP5, kBM,
+                                              BN, 2, false, false, true>),
+                         grid, dim3(kThreads), 0, stream, w, x, tiles,
+                         pad_bounds, rows_in, rows_out, swiglu_gate, out,
+                         out_half, m, k, nullptr, row_group, 0.0f, 0.0f, 0);
       return true;
     default:
       return false;
@@ -12306,7 +12378,8 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
   if (bm != 128 && bm != 256)
     return false;
   const bool fp4 = (type == WeightType::kQ4_0_ROCMFP4 ||
-                    type == WeightType::kQ4_0_ROCMFP4_FAST);
+                    type == WeightType::kQ4_0_ROCMFP4_FAST ||
+                    type == WeightType::kQ5_0_ROCMFP5);
   if (bm == 256 && !fp4)
     return false;
   if (reg_weights && (!fp4 || (tile_rows != 64 && tile_rows != 128))) {
@@ -12317,10 +12390,16 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
   const bool want_bk4 = fp4 && !reg_weights && bm == 128 && RoutedBk4On() &&
                         !RoutedF16DecodeCommitOn() && k % 128 == 0;
   if (short_tiles) {
-    if (type != WeightType::kQ4_0_ROCMFP4_FAST || row_group != 2 ||
-        tile_rows != 16 || bm != 128 || reg_weights ||
+    if ((type != WeightType::kQ4_0_ROCMFP4_FAST &&
+         type != WeightType::kQ5_0_ROCMFP5) ||
+        row_group != 2 || tile_rows != 16 || bm != 128 || reg_weights ||
         RoutedF16DecodeCommitOn())
       return false;
+    if (type == WeightType::kQ5_0_ROCMFP5) {
+      return LaunchRoutedF16RegDown<16, 128>(
+          w, type, x, tiles, n_tiles, pad_bounds, rows_in, rows_out,
+          swiglu_gate, out, out_half, m, k, stream, row_group);
+    }
     const auto launch =
         want_bk4 ? LaunchShortRoute124<4> : LaunchShortRoute124<2>;
     launch(w, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, swiglu_gate,
@@ -12370,6 +12449,8 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
             swiglu_gate, out, out_half, m, k, stream, row_group);
       }
       if (bm == 256) {
+        if (type == WeightType::kQ5_0_ROCMFP5)
+          return false;
         return LaunchRoutedF16<64, 256>(w, type, x, tiles, n_tiles, pad_bounds,
                                         rows_in, rows_out, swiglu_gate, out,
                                         out_half, m, k, stream, row_group);
@@ -12379,14 +12460,20 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                                  rows_in, rows_out, swiglu_gate, out, out_half,
                                  m, k, stream, row_group))
         return true;
-      if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
+      if (type == WeightType::kQ4_0_ROCMFP4_FAST ||
+          type == WeightType::kQ5_0_ROCMFP5) {
         const dim3 grid(static_cast<unsigned int>((m + 127) / 128), n_tiles);
-        hipLaunchKernelGGL(
-            (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 64, 2,
-                                 false, false, true>),
-            grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
-            rows_out, swiglu_gate, out, out_half, m, k, nullptr, row_group,
-            0.0f, 0.0f, 0);
+        const auto launch = [&]<WeightType kType>() {
+          hipLaunchKernelGGL(
+              (RoutedF16GEMMKernel<kType, 128, 64, 2, false, false, true>),
+              grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+              rows_out, swiglu_gate, out, out_half, m, k, nullptr, row_group,
+              0.0f, 0.0f, 0);
+        };
+        if (type == WeightType::kQ5_0_ROCMFP5)
+          launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+        else
+          launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
         return true;
       }
       return LaunchRoutedF16<64>(w, type, x, tiles, n_tiles, pad_bounds,
@@ -12470,16 +12557,18 @@ bool Q4Pipe89(const void* w, const void* up, const __half* x,
               const std::int32_t* blocks, std::uint32_t count,
               const std::int32_t* bounds, const std::int32_t* rows_in,
               const std::int32_t* rows_out, __half* out, hipStream_t stream,
-              unsigned mode) {
+              unsigned mode, WeightType type) {
   if (!w || !x || !blocks || !count || !bounds || !rows_in || !rows_out ||
       !out || !mode || mode > 4)
     return false;
-  const auto launch = [&]<unsigned Mode, bool Pair>() {
-    constexpr auto type = WeightType::kQ4_0_ROCMFP4_FAST;
+  if (type != WeightType::kQ4_0_ROCMFP4_FAST &&
+      type != WeightType::kQ5_0_ROCMFP5)
+    return false;
+  const auto launch = [&]<unsigned Mode, bool Pair, WeightType kType>() {
     hipLaunchKernelGGL(
-        (RoutedF16GEMMKernel < type, 128, Pair ? 128 : 64, 2, Pair, true, !Pair,
-         RoutedF16Epilogue::SwiGLU, false, false, false, 0, false, false, !Pair,
-         false, false, false, Mode >),
+        (RoutedF16GEMMKernel < kType, 128, Pair ? 128 : 64, 2, Pair, true,
+         !Pair, RoutedF16Epilogue::SwiGLU, false, false, false, 0, false, false,
+         !Pair, false, false, false, Mode >),
         dim3(count), dim3(kThreads), 0, stream, w, x, blocks, bounds, rows_in,
         rows_out, nullptr, nullptr, out, Pair ? 512u : 2048u,
         Pair ? 2048u : 512u, up, 2, 0.f, 0.f, 0);
@@ -12491,10 +12580,16 @@ bool Q4Pipe89(const void* w, const void* up, const __half* x,
     (void)logged;
   };
   const auto select = [&]<unsigned Mode>() {
-    if (up)
-      launch.template operator()<Mode, true>();
+    const auto go = [&]<WeightType kType>() {
+      if (up)
+        launch.template operator()<Mode, true, kType>();
+      else
+        launch.template operator()<Mode, false, kType>();
+    };
+    if (type == WeightType::kQ5_0_ROCMFP5)
+      go.template operator()<WeightType::kQ5_0_ROCMFP5>();
     else
-      launch.template operator()<Mode, false>();
+      go.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
   };
   switch (mode) {
     case 1:
@@ -12519,14 +12614,16 @@ bool Q4PF97(const void* w, const void* up, const __half* x,
             const std::int32_t* blocks, std::uint32_t count,
             const std::int32_t* bounds, const std::int32_t* rows_in,
             const std::int32_t* rows_out, __half* out, hipStream_t stream,
-            unsigned mode, std::size_t x_pitch) {
+            unsigned mode, std::size_t x_pitch, WeightType type) {
   if (!w || !x || !blocks || !count || !bounds || !rows_in || !rows_out ||
       !out || count % (up ? 8 : 16) || !mode || mode > 4)
     return false;
-  const auto launch = [&]<unsigned Mode, bool Pair>() {
-    constexpr auto type = WeightType::kQ4_0_ROCMFP4_FAST;
+  if (type != WeightType::kQ4_0_ROCMFP4_FAST &&
+      type != WeightType::kQ5_0_ROCMFP5)
+    return false;
+  const auto launch = [&]<unsigned Mode, bool Pair, WeightType kType>() {
     hipLaunchKernelGGL(
-        (RoutedF16GEMMKernel < type, Mode == 2 ? 256 : 128, Pair ? 128 : 64, 2,
+        (RoutedF16GEMMKernel < kType, Mode == 2 ? 256 : 128, Pair ? 128 : 64, 2,
          Pair, true, !Pair, RoutedF16Epilogue::SwiGLU, false, false, false, 0,
          false, false, !Pair, false, false, false, 0, Mode >),
         dim3(Mode == 3 ? count : count / 2),
@@ -12541,10 +12638,16 @@ bool Q4PF97(const void* w, const void* up, const __half* x,
     (void)logged;
   };
   const auto select = [&]<unsigned Mode>() {
-    if (up)
-      launch.template operator()<Mode, true>();
+    const auto go = [&]<WeightType kType>() {
+      if (up)
+        launch.template operator()<Mode, true, kType>();
+      else
+        launch.template operator()<Mode, false, kType>();
+    };
+    if (type == WeightType::kQ5_0_ROCMFP5)
+      go.template operator()<WeightType::kQ5_0_ROCMFP5>();
     else
-      launch.template operator()<Mode, false>();
+      go.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
   };
   switch (mode) {
     case 1:
@@ -12569,26 +12672,29 @@ bool Q4PP98(const void* w, const void* up, const __half* x,
             const std::int32_t* blocks, std::uint32_t count,
             const std::int32_t* bounds, const std::int32_t* rows_in,
             const std::int32_t* rows_out, __half* out, hipStream_t stream,
-            unsigned mode, unsigned small, std::size_t x_pitch) {
+            unsigned mode, unsigned small, std::size_t x_pitch,
+            WeightType type) {
   const unsigned groups = up ? 8 : 16;
   if (!w || !x || !blocks || !count || !bounds || !rows_in || !rows_out ||
       !out || count % groups || small > count || small % groups || mode < 1 ||
       mode > 3)
     return false;
+  if (type != WeightType::kQ4_0_ROCMFP4_FAST &&
+      type != WeightType::kQ5_0_ROCMFP5)
+    return false;
   const unsigned main = count - small;
   if (main && !Q4PF97(w, up, x, blocks, main, bounds, rows_in, rows_out, out,
-                      stream, up ? 2 : 1, x_pitch))
+                      stream, up ? 2 : 1, x_pitch, type))
     return false;
   if (!small)
     return true;
-  const auto launch = [&]<bool Pair, unsigned Mode>() {
+  const auto launch = [&]<bool Pair, unsigned Mode, WeightType kType>() {
     // 2 = two channel tiles per wave, 1 = two groups of waves.
     // Share 3 on DOWN98=2 leaves each block one channel group.
     constexpr int share = Mode == 3 ? 1 : (!Pair && Mode == 2 ? 3 : 2);
     constexpr int bn = Pair && Mode != 2 ? 64 : 32;
-    constexpr auto type = WeightType::kQ4_0_ROCMFP4_FAST;
     hipLaunchKernelGGL(
-        (RoutedF16GEMMKernel < type, share == 2 ? 256 : 128, bn, 2, Pair, true,
+        (RoutedF16GEMMKernel < kType, share == 2 ? 256 : 128, bn, 2, Pair, true,
          !Pair, RoutedF16Epilogue::SwiGLU, false, false, false, 0, false, false,
          !Pair, false, false, false, 0, share, true >),
         dim3(share == 3 ? small : small / 2), dim3(share == 1 ? 512 : 256), 0,
@@ -12603,10 +12709,16 @@ bool Q4PP98(const void* w, const void* up, const __half* x,
     (void)logged;
   };
   const auto select = [&]<unsigned Mode>() {
-    if (up)
-      launch.template operator()<true, Mode>();
+    const auto go = [&]<WeightType kType>() {
+      if (up)
+        launch.template operator()<true, Mode, kType>();
+      else
+        launch.template operator()<false, Mode, kType>();
+    };
+    if (type == WeightType::kQ5_0_ROCMFP5)
+      go.template operator()<WeightType::kQ5_0_ROCMFP5>();
     else
-      launch.template operator()<false, Mode>();
+      go.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
   };
   if (mode == 1)
     select.template operator()<1>();
@@ -12622,17 +12734,25 @@ bool Q4Mapped81(const void* w, const void* up, const __half* x,
                 std::uint32_t wide, const std::int32_t* bounds,
                 const std::int32_t* rows_in, const std::int32_t* rows_out,
                 __half* out, hipStream_t stream, int row_group,
-                std::size_t x_pitch) {
+                std::size_t x_pitch, WeightType type) {
   if (!w || !x || !blocks || !bounds || !rows_in || !rows_out || !out ||
       !wide || wide > n_blocks || (row_group != 1 && row_group != 2))
     return false;
-  constexpr auto type = WeightType::kQ4_0_ROCMFP4_FAST;
+  if (type != WeightType::kQ4_0_ROCMFP4_FAST &&
+      type != WeightType::kQ5_0_ROCMFP5)
+    return false;
   if (up) {
     // One gate/up weight decode now serves up to 16 live WMMA fragments.
-    hipLaunchKernelGGL((RoutedF16GEMMKernel<type, 128, 256, 2, true, true>),
-                       dim3(wide), dim3(kThreads), 0, stream, w, x, blocks,
-                       bounds, rows_in, rows_out, nullptr, nullptr, out, 512u,
-                       2048u, up, row_group, 0.0f, 0.0f, 0, x_pitch);
+    const auto launch = [&]<WeightType kType>() {
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<kType, 128, 256, 2, true, true>),
+                         dim3(wide), dim3(kThreads), 0, stream, w, x, blocks,
+                         bounds, rows_in, rows_out, nullptr, nullptr, out, 512u,
+                         2048u, up, row_group, 0.0f, 0.0f, 0, x_pitch);
+    };
+    if (type == WeightType::kQ5_0_ROCMFP5)
+      launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+    else
+      launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
     static const bool marker = [] {
       std::fprintf(stderr, "Q4_GATE81 active width=256\n");
       return true;
@@ -12644,12 +12764,19 @@ bool Q4Mapped81(const void* w, const void* up, const __half* x,
                                     out, 512, 2048, stream, row_group, 0, 128,
                                     RoutedF16Epilogue::SwiGLU, 0, x_pitch);
   }
-  hipLaunchKernelGGL((RoutedF16GEMMKernel<type, 128, 128, 2, false, true, true,
-                                          RoutedF16Epilogue::SwiGLU, false,
-                                          false, false, 0, false, false, true>),
-                     dim3(wide), dim3(kThreads), 0, stream, w, x, blocks,
-                     bounds, rows_in, rows_out, nullptr, nullptr, out, 2048u,
-                     512u, nullptr, row_group, 0.0f, 0.0f, 0, x_pitch);
+  const auto launch = [&]<WeightType kType>() {
+    hipLaunchKernelGGL(
+        (RoutedF16GEMMKernel<kType, 128, 128, 2, false, true, true,
+                             RoutedF16Epilogue::SwiGLU, false, false, false, 0,
+                             false, false, true>),
+        dim3(wide), dim3(kThreads), 0, stream, w, x, blocks, bounds, rows_in,
+        rows_out, nullptr, nullptr, out, 2048u, 512u, nullptr, row_group, 0.0f,
+        0.0f, 0, x_pitch);
+  };
+  if (type == WeightType::kQ5_0_ROCMFP5)
+    launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+  else
+    launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
   static const bool marker = [] {
     std::fprintf(stderr, "Q4_DOWN81 active width=128\n");
     return true;
@@ -12712,16 +12839,23 @@ bool RoutedMappedF16Gemm(const void* w, WeightType type, const __half* x,
     return false;
   }
   if (striped) {
-    if (type != WeightType::kQ4_0_ROCMFP4_FAST || m != 2048 || k != 512 ||
-        out_half == nullptr)
+    if ((type != WeightType::kQ4_0_ROCMFP4_FAST &&
+         type != WeightType::kQ5_0_ROCMFP5) ||
+        m != 2048 || k != 512 || out_half == nullptr)
       return false;
-    hipLaunchKernelGGL(
-        (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 64, 2, false,
-                             true, true, RoutedF16Epilogue::SwiGLU, false,
-                             false, false, 0, false, false, true, false, true>),
-        dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks, pad_bounds,
-        rows_in, rows_out, nullptr, nullptr, out_half, m, k, nullptr, row_group,
-        0.0f, 0.0f, 0);
+    const auto launch = [&]<WeightType kType>() {
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<kType, 128, 64, 2, false, true, true,
+                               RoutedF16Epilogue::SwiGLU, false, false, false,
+                               0, false, false, true, false, true>),
+          dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks, pad_bounds,
+          rows_in, rows_out, nullptr, nullptr, out_half, m, k, nullptr,
+          row_group, 0.0f, 0.0f, 0);
+    };
+    if (type == WeightType::kQ5_0_ROCMFP5)
+      launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+    else
+      launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
     static const bool once = [] {
       std::fprintf(stderr, "Q4_STRIPE down width=128\n");
       return true;
@@ -12729,7 +12863,9 @@ bool RoutedMappedF16Gemm(const void* w, WeightType type, const __half* x,
     (void)once;
     return true;
   }
-  if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
+  if (type == WeightType::kQ4_0_ROCMFP4_FAST ||
+      type == WeightType::kQ5_0_ROCMFP5) {
+    const bool fp5 = type == WeightType::kQ5_0_ROCMFP5;
     // Qwen4 down: keep the mixed block map and ascending K order, but
     // stage four K32 blocks at once. Use LDS for weights here because
     // the register path only retains the first two blocks of a stage.
@@ -12738,6 +12874,15 @@ bool RoutedMappedF16Gemm(const void* w, WeightType type, const __half* x,
       return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();
     if (mapped_bk4 && m == 2048 && k == 512) {
+      if (fp5) {
+        hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ5_0_ROCMFP5, 128,
+                                                64, 2, false, true, true>),
+                           dim3(n_blocks), dim3(kThreads), 0, stream, w, x,
+                           blocks, pad_bounds, rows_in, rows_out, nullptr,
+                           nullptr, out_half, m, k, nullptr, row_group, 0.0f,
+                           0.0f, 0);
+        return true;
+      }
       hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST,
                                               128, 64, 4, false, true, false>),
                          dim3(n_blocks), dim3(kThreads), 0, stream, w, x,
@@ -12765,14 +12910,20 @@ bool RoutedMappedF16Gemm(const void* w, WeightType type, const __half* x,
       }();
       if (pipe89 && m == 2048 && k == 512 && row_group == 2)
         return Q4Pipe89(w, nullptr, x, blocks, n_blocks, pad_bounds, rows_in,
-                        rows_out, out_half, stream, pipe89);
-      hipLaunchKernelGGL(
-          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 64, 2,
-                               false, true, true, RoutedF16Epilogue::SwiGLU,
-                               false, false, false, 0, false, false, true>),
-          dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks, pad_bounds,
-          rows_in, rows_out, nullptr, nullptr, out_half, m, k, nullptr,
-          row_group, 0.0f, 0.0f, 0);
+                        rows_out, out_half, stream, pipe89, type);
+      const auto launch = [&]<WeightType kType>() {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<kType, 128, 64, 2, false, true, true,
+                                 RoutedF16Epilogue::SwiGLU, false, false, false,
+                                 0, false, false, true>),
+            dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks, pad_bounds,
+            rows_in, rows_out, nullptr, nullptr, out_half, m, k, nullptr,
+            row_group, 0.0f, 0.0f, 0);
+      };
+      if (fp5)
+        launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+      else
+        launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
       static const bool logged = [m, k] {
         std::fprintf(stderr,
                      "SUPERROC_FN_PF_DOWN_HALF2 1 (mapped FAST down "
@@ -12788,13 +12939,19 @@ bool RoutedMappedF16Gemm(const void* w, WeightType type, const __half* x,
       return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();
     if (live_down && ((m == 2048 && k == 512) || (m == 2560 && k == 640))) {
-      hipLaunchKernelGGL(
-          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 64, 2,
-                               false, true, true, RoutedF16Epilogue::SwiGLU,
-                               false, false, false, 0, false, true>),
-          dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks, pad_bounds,
-          rows_in, rows_out, nullptr, nullptr, out_half, m, k, nullptr,
-          row_group, 0.0f, 0.0f, 0);
+      const auto launch = [&]<WeightType kType>() {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<kType, 128, 64, 2, false, true, true,
+                                 RoutedF16Epilogue::SwiGLU, false, false, false,
+                                 0, false, true>),
+            dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks, pad_bounds,
+            rows_in, rows_out, nullptr, nullptr, out_half, m, k, nullptr,
+            row_group, 0.0f, 0.0f, 0);
+      };
+      if (fp5)
+        launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+      else
+        launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
       static const bool logged = [m, k] {
         std::fprintf(stderr,
                      "SUPERROC_FN_PF_LIVE_DOWN 1 (mapped FAST down "
@@ -12805,11 +12962,17 @@ bool RoutedMappedF16Gemm(const void* w, WeightType type, const __half* x,
       (void)logged;
       return true;
     }
-    hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128,
-                                            64, 2, false, true, true>),
-                       dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks,
-                       pad_bounds, rows_in, rows_out, nullptr, nullptr,
-                       out_half, m, k, nullptr, row_group, 0.0f, 0.0f, 0);
+    const auto launch = [&]<WeightType kType>() {
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<kType, 128, 64, 2, false, true, true>),
+          dim3(n_blocks), dim3(kThreads), 0, stream, w, x, blocks, pad_bounds,
+          rows_in, rows_out, nullptr, nullptr, out_half, m, k, nullptr,
+          row_group, 0.0f, 0.0f, 0);
+    };
+    if (fp5)
+      launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+    else
+      launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
     return true;
   }
   if (type == WeightType::kQ4_0_ROCMFP4) {
@@ -12884,23 +13047,35 @@ bool RoutedMappedGatedF16Gemm(
           pair_shift, gate, up, x, blocks, n_blocks, pad_bounds, rows_in,
           rows_out, out, m, k, stream, row_group, w_expert_rows);
     }
+    if (type == WeightType::kQ5_0_ROCMFP5) {
+      return LaunchMappedGeluAt<WeightType::kQ5_0_ROCMFP5>(
+          pair_shift, gate, up, x, blocks, n_blocks, pad_bounds, rows_in,
+          rows_out, out, m, k, stream, row_group, w_expert_rows);
+    }
     return false;
   }
   if (act != RoutedF16Epilogue::SwiGLU || w_expert_rows != 0) {
     return false;
   }
   if (type != WeightType::kQ4_0_ROCMFP4_FAST &&
-      type != WeightType::kQ4_0_ROCMFP4) {
+      type != WeightType::kQ4_0_ROCMFP4 && type != WeightType::kQ5_0_ROCMFP5) {
     return false;
   }
   if (pair_rows == 64 && pair_shift == 0 &&
-      type == WeightType::kQ4_0_ROCMFP4_FAST &&
+      (type == WeightType::kQ4_0_ROCMFP4_FAST ||
+       type == WeightType::kQ5_0_ROCMFP5) &&
       ((m == 512 && k == 2048) || (m == 640 && k == 2560))) {
-    hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128,
-                                            64, 2, true, true>),
-                       dim3(n_blocks), dim3(kThreads), 0, stream, gate, x,
-                       blocks, pad_bounds, rows_in, rows_out, nullptr, nullptr,
-                       out, m, k, up, row_group, 0.0f, 0.0f, 0, x_pitch);
+    const auto launch = [&]<WeightType kType>() {
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<kType, 128, 64, 2, true, true>),
+                         dim3(n_blocks), dim3(kThreads), 0, stream, gate, x,
+                         blocks, pad_bounds, rows_in, rows_out, nullptr,
+                         nullptr, out, m, k, up, row_group, 0.0f, 0.0f, 0,
+                         x_pitch);
+    };
+    if (type == WeightType::kQ5_0_ROCMFP5)
+      launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+    else
+      launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
     static const bool logged = [m, k] {
       std::fprintf(stderr, "SUPERROC_FN_PF_PAIR64 1 (mapped %zux%zu)\n", m, k);
       return true;
@@ -12911,7 +13086,8 @@ bool RoutedMappedGatedF16Gemm(
   if (pair_rows != 128)
     return false;
   if (pair_shift == 0) {
-    if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
+    if (type == WeightType::kQ4_0_ROCMFP4_FAST ||
+        type == WeightType::kQ5_0_ROCMFP5) {
       static const unsigned pipe89 = [] {
         const char* v = std::getenv("SUPERROC_Q4_GATE89");
         return v && *v >= '1' && *v <= '4' && !v[1] ? unsigned(*v - '0') : 0u;
@@ -12919,20 +13095,25 @@ bool RoutedMappedGatedF16Gemm(
       if (pipe89 && up && m == 512 && k == 2048 && row_group == 2 &&
           (x_pitch == 0 || x_pitch == k))
         return Q4Pipe89(gate, up, x, blocks, n_blocks, pad_bounds, rows_in,
-                        rows_out, out, stream, pipe89);
+                        rows_out, out, stream, pipe89, type);
       static const bool compact = [] {
         const char* v = std::getenv("SUPERROC_Q4_PF_COMPACT_PAIR");
         return v && v[0] == '1' && !v[1];
       }();
       if (compact && m == 512 && k == 2048) {
-        hipLaunchKernelGGL(
-            (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2,
-                                 true, true, false, RoutedF16Epilogue::SwiGLU,
-                                 false, false, false, 0, false, false, false,
-                                 true>),
-            dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
-            pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
-            row_group, 0.0f, 0.0f, 0, x_pitch);
+        const auto launch = [&]<WeightType kType>() {
+          hipLaunchKernelGGL(
+              (RoutedF16GEMMKernel<kType, 128, 128, 2, true, true, false,
+                                   RoutedF16Epilogue::SwiGLU, false, false,
+                                   false, 0, false, false, false, true>),
+              dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
+              pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
+              row_group, 0.0f, 0.0f, 0, x_pitch);
+        };
+        if (type == WeightType::kQ5_0_ROCMFP5)
+          launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+        else
+          launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
         static const bool logged = [] {
           std::fprintf(stderr,
                        "SUPERROC_Q4_PF_COMPACT_PAIR 1 (512x2048, 16 KiB)\n");
@@ -12941,12 +13122,17 @@ bool RoutedMappedGatedF16Gemm(
         (void)logged;
         return true;
       }
-      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST,
-                                              128, 128, 2, true, true>),
-                         dim3(n_blocks), dim3(kThreads), 0, stream, gate, x,
-                         blocks, pad_bounds, rows_in, rows_out, nullptr,
-                         nullptr, out, m, k, up, row_group, 0.0f, 0.0f, 0,
-                         x_pitch);
+      const auto launch = [&]<WeightType kType>() {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<kType, 128, 128, 2, true, true>),
+            dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
+            pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
+            row_group, 0.0f, 0.0f, 0, x_pitch);
+      };
+      if (type == WeightType::kQ5_0_ROCMFP5)
+        launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+      else
+        launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
       return true;
     }
     hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4, 128, 128,
@@ -12957,14 +13143,21 @@ bool RoutedMappedGatedF16Gemm(
     return true;
   }
   if (pair_shift == 4) {
-    if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
-      hipLaunchKernelGGL(
-          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2,
-                               true, true, false, RoutedF16Epilogue::SwiGLU,
-                               false, false, false, 4>),
-          dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
-          pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
-          row_group, 0.0f, 0.0f, 0, x_pitch);
+    if (type == WeightType::kQ4_0_ROCMFP4_FAST ||
+        type == WeightType::kQ5_0_ROCMFP5) {
+      const auto launch = [&]<WeightType kType>() {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<kType, 128, 128, 2, true, true, false,
+                                 RoutedF16Epilogue::SwiGLU, false, false, false,
+                                 4>),
+            dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
+            pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
+            row_group, 0.0f, 0.0f, 0, x_pitch);
+      };
+      if (type == WeightType::kQ5_0_ROCMFP5)
+        launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+      else
+        launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
       return true;
     }
     hipLaunchKernelGGL(
@@ -12977,14 +13170,21 @@ bool RoutedMappedGatedF16Gemm(
     return true;
   }
   if (pair_shift == 6) {
-    if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
-      hipLaunchKernelGGL(
-          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2,
-                               true, true, false, RoutedF16Epilogue::SwiGLU,
-                               false, false, false, 6>),
-          dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
-          pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
-          row_group, 0.0f, 0.0f, 0, x_pitch);
+    if (type == WeightType::kQ4_0_ROCMFP4_FAST ||
+        type == WeightType::kQ5_0_ROCMFP5) {
+      const auto launch = [&]<WeightType kType>() {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<kType, 128, 128, 2, true, true, false,
+                                 RoutedF16Epilogue::SwiGLU, false, false, false,
+                                 6>),
+            dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
+            pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
+            row_group, 0.0f, 0.0f, 0, x_pitch);
+      };
+      if (type == WeightType::kQ5_0_ROCMFP5)
+        launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+      else
+        launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
       return true;
     }
     hipLaunchKernelGGL(
@@ -12997,14 +13197,21 @@ bool RoutedMappedGatedF16Gemm(
     return true;
   }
   if (pair_shift == 8) {
-    if (type == WeightType::kQ4_0_ROCMFP4_FAST) {
-      hipLaunchKernelGGL(
-          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 128, 128, 2,
-                               true, true, false, RoutedF16Epilogue::SwiGLU,
-                               false, false, false, 8>),
-          dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
-          pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
-          row_group, 0.0f, 0.0f, 0, x_pitch);
+    if (type == WeightType::kQ4_0_ROCMFP4_FAST ||
+        type == WeightType::kQ5_0_ROCMFP5) {
+      const auto launch = [&]<WeightType kType>() {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<kType, 128, 128, 2, true, true, false,
+                                 RoutedF16Epilogue::SwiGLU, false, false, false,
+                                 8>),
+            dim3(n_blocks), dim3(kThreads), 0, stream, gate, x, blocks,
+            pad_bounds, rows_in, rows_out, nullptr, nullptr, out, m, k, up,
+            row_group, 0.0f, 0.0f, 0, x_pitch);
+      };
+      if (type == WeightType::kQ5_0_ROCMFP5)
+        launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+      else
+        launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
       return true;
     }
     hipLaunchKernelGGL(
@@ -13093,6 +13300,14 @@ bool LaunchRoutedGatedF16(const void* gate, const void* up, WeightType type,
           rows_out, nullptr, nullptr, out, m, k, up, row_group, situ_beta,
           situ_lb, w_expert_rows, x_pitch);
       return true;
+    case WeightType::kQ5_0_ROCMFP5:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ5_0_ROCMFP5, 128, BN, kBK, true,
+                               false, false, kEpilogue>),
+          grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
+          rows_out, nullptr, nullptr, out, m, k, up, row_group, situ_beta,
+          situ_lb, w_expert_rows, x_pitch);
+      return true;
     default:
       return false;
   }
@@ -13107,7 +13322,8 @@ bool RoutedLimitedGatedF16Gemm(const void* gate, const void* up,
                                std::size_t m, std::size_t k, float limit,
                                hipStream_t stream) {
   if ((type != WeightType::kQ4_0_ROCMFP4 &&
-       type != WeightType::kQ4_0_ROCMFP4_FAST) ||
+       type != WeightType::kQ4_0_ROCMFP4_FAST &&
+       type != WeightType::kQ5_0_ROCMFP5) ||
       m == 0 || m % 64 != 0 || k == 0 || k % 256 != 0 || n_tiles == 0 ||
       out == nullptr || !(limit > 0.0f)) {
     return false;
@@ -13139,13 +13355,21 @@ bool LaunchRoutedGatedF16InkSitu256(
           situ_lb, w_expert_rows);
       return true;
     case WeightType::kQ4_0_ROCMFP4_FAST:
-      hipLaunchKernelGGL(
-          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, 256, BN, kBK,
-                               true, false, false, RoutedF16Epilogue::InkSitu>),
-          grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
-          rows_out, nullptr, nullptr, out, m, k, up, row_group, situ_beta,
-          situ_lb, w_expert_rows);
+    case WeightType::kQ5_0_ROCMFP5: {
+      const auto launch = [&]<WeightType kType>() {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<kType, 256, BN, kBK, true, false, false,
+                                 RoutedF16Epilogue::InkSitu>),
+            grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds,
+            rows_in, rows_out, nullptr, nullptr, out, m, k, up, row_group,
+            situ_beta, situ_lb, w_expert_rows);
+      };
+      if (type == WeightType::kQ5_0_ROCMFP5)
+        launch.template operator()<WeightType::kQ5_0_ROCMFP5>();
+      else
+        launch.template operator()<WeightType::kQ4_0_ROCMFP4_FAST>();
       return true;
+    }
     default:
       return false;
   }
@@ -13183,7 +13407,8 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
   }
   // The Inkling SITU epilogue runs at the caller's tile width; FP4 only.
   if (type != WeightType::kQ4_0_ROCMFP4 &&
-      type != WeightType::kQ4_0_ROCMFP4_FAST) {
+      type != WeightType::kQ4_0_ROCMFP4_FAST &&
+      type != WeightType::kQ5_0_ROCMFP5) {
     return false;
   }
   // 256-row blocks only at 128-wide tiles over whole 128-row groups of
@@ -13253,6 +13478,15 @@ bool LaunchRoutedF16SituRemap(const void* w, WeightType type, const __half* x,
           rows_out, nullptr, nullptr, out_half, m, k, nullptr, row_group,
           situ_beta, situ_lb, w_expert_rows);
       return true;
+    case WeightType::kQ5_0_ROCMFP5: {
+      const dim3 reg_grid(static_cast<unsigned int>((m + 127) / 128), n_tiles);
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ5_0_ROCMFP5, kBM,
+                                              BN, kBK, false, false, true>),
+                         reg_grid, dim3(kThreads), 0, stream, w, x, tiles,
+                         pad_bounds, rows_in, rows_out, nullptr, nullptr,
+                         out_half, m, k, nullptr, row_group, 0.0f, 0.0f, 0);
+      return true;
+    }
     default:
       return false;
   }
@@ -13360,6 +13594,13 @@ bool LaunchRoutedF16Packed(const void* packed, WeightType type, const __half* x,
           rows_in, rows_out, swiglu_gate, out, out_half, m, k, nullptr, 1, 0.0f,
           0.0f, 0);
       return true;
+    case WeightType::kQ5_0_ROCMFP5:
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ5_0_ROCMFP5, kBM,
+                                              BN, 2, false, false, true>),
+                         grid, dim3(kThreads), 0, stream, packed, x, tiles,
+                         pad_bounds, rows_in, rows_out, swiglu_gate, out,
+                         out_half, m, k, nullptr, 1, 0.0f, 0.0f, 0);
+      return true;
     default:
       return false;
   }
@@ -13426,6 +13667,14 @@ bool LaunchRoutedGatedF16Packed(
           rows_in, rows_out, nullptr, nullptr, out, m, k, packed_up, 1,
           situ_beta, situ_lb, m);
       return true;
+    case WeightType::kQ5_0_ROCMFP5:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ5_0_ROCMFP5, kBM, BN, 2, true,
+                               false, false, kEpilogue>),
+          grid, dim3(kThreads), 0, stream, packed_gate, x, tiles, pad_bounds,
+          rows_in, rows_out, nullptr, nullptr, out, m, k, packed_up, 1,
+          situ_beta, situ_lb, m);
+      return true;
     default:
       return false;
   }
@@ -13447,7 +13696,8 @@ bool RoutedGatedF16GemmPacked(const void* packed_gate, const void* packed_up,
     return false;
   }
   if (type != WeightType::kQ4_0_ROCMFP4 &&
-      type != WeightType::kQ4_0_ROCMFP4_FAST) {
+      type != WeightType::kQ4_0_ROCMFP4_FAST &&
+      type != WeightType::kQ5_0_ROCMFP5) {
     return false;
   }
 #define SUPERROC_ROUTED_PACKED_PAIR(BN_, EPILOGUE_, BM_)                    \

@@ -487,6 +487,11 @@ int superroc_fp4_q4_batch_panel129(const void* gate, const void* up,
                                    int rows, float* hidden, float* scratch,
                                    float* partial, hipStream_t stream);
 
+/* Nonzero when superroc_fp4_expert_ffn_grouped takes ROCmFP5 experts (file
+   type 141) of this shape: each routed expert read once per round. */
+int superroc_fp5_once_supported(int n_tokens, int n_used, int n_expert, int k,
+                                int n_ff, int group);
+
 int superroc_fp4_expert_ffn_grouped(int qtype, const void* gate, const void* up,
                                     const void* down, const float* x,
                                     const int* ids_d, const float* weights_d,

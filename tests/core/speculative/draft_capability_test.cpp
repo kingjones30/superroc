@@ -27,6 +27,7 @@ struct Case {
 constexpr Case kCases[] = {
     {"inkling2_loop", R::kDFlash2DSpark, 2048, R::kDFlash2, R::kDSpark, false},
     {"qwen35", R::kDFlash2Mtp, 0, R::kDFlash2Mtp, R::kDFlash2Mtp, true},
+    {"nemochonk", R::kMtp, 0, R::kMtp, R::kMtp, false},
     {"qwen4exp", R::kMtp, 0, R::kMtp, R::kMtp, false},
     {"flint", R::kDFlash2, 0, R::kDFlash2, R::kDFlash2, true},
     {"deepseek4", R::kDSpark, 0, R::kDSpark, R::kDSpark, false},
@@ -72,6 +73,11 @@ int main() {
         "individual support does not grant a pair");
   check(!ValidateDraftRoute(R::kDFlash2DSpark, qwen, 1).empty(),
         "Qwen pair cannot substitute for a different pair");
+  const auto nemo = DraftCapabilitiesFor(Family::kNemoChonk);
+  check(nemo.mtp && !nemo.lookup && !nemo.dflash2 && !nemo.dspark &&
+            !nemo.dflash2_dspark && !nemo.dflash2_mtp &&
+            CopiesBesideDrafter("nemochonk") && !CopiesAlone("nemochonk"),
+        "NemoChonk uses embedded MTP, with internal copying only");
   const auto ink = DraftCapabilitiesFor("inkling2_loop");
   check(!ValidateDraftRoute(R::kLookup, ink, 0).empty(),
         "experimental copy is not a normal capability");

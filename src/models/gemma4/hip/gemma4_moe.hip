@@ -256,7 +256,7 @@ Gemma4Status Gemma4RouterVerifyRows(const float* w, const float* x,
 
 namespace {
 
-constexpr std::uint32_t kMaxPromptRows = 2048;
+constexpr std::uint32_t kMaxPromptRows = 16384;
 constexpr std::uint32_t kMaxDenseFf = 65536;
 constexpr int kDenseTokTile = 64;   // the dense GEMM's tokens per block
 constexpr int kActTileBytes = 576;  // one 16-token Q8_1 tile of 32 values
@@ -602,11 +602,23 @@ Gemma4Status Gemma4ExpertGeluPrefill(
   if (x == nullptr) {
     return Gemma4Status::kBadArgument;
   }
-  return FromFp4(superroc_fp4_moe_prefill_gelu(
-      static_cast<int>(type), gate_up, down, x, ids, weights,
-      static_cast<int>(n_rows), static_cast<int>(n_used),
-      static_cast<int>(n_expert), static_cast<int>(k), static_cast<int>(n_ff),
-      y, stream));
+  // This route takes at most kFp4MoePrefillMaxTokens rows a call; a wide pass
+  // goes through it in parts.
+  constexpr auto kMost = static_cast<std::uint32_t>(kFp4MoePrefillMaxTokens);
+  int rc = SUPERROC_FP4_OK;
+  for (std::uint32_t at = 0; at < n_rows && rc == SUPERROC_FP4_OK;
+       at += kMost) {
+    const std::uint32_t rows =
+        std::min(static_cast<std::uint32_t>(n_rows) - at, kMost);
+    const std::size_t slot = static_cast<std::size_t>(at) * n_used;
+    const std::size_t cell = static_cast<std::size_t>(at) * k;
+    rc = superroc_fp4_moe_prefill_gelu(
+        static_cast<int>(type), gate_up, down, x + cell, ids + slot,
+        weights + slot, static_cast<int>(rows), static_cast<int>(n_used),
+        static_cast<int>(n_expert), static_cast<int>(k), static_cast<int>(n_ff),
+        y + cell, stream);
+  }
+  return FromFp4(rc);
 }
 
 Gemma4Status Gemma4DenseGeluDecode(Gemma4WeightType type, const void* gate,

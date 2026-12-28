@@ -134,11 +134,11 @@ bool CopyFormat(const json::Value& body, json::Value* chat,
 // `think`: true, false, or an effort word. The other names of a thinking
 // setting work too, so a client keeps the one it knows from the chat endpoint.
 bool CopyThinking(const json::Value& body, json::Value* chat,
-                  std::string* error) {
+                  const ReasoningOptions& defaults, std::string* error) {
   std::vector<std::string> notes;
-  const bool read =
-      WriteMergedReasoningFields(body, json::Value::object(), chat, &notes,
-                                 error, ReasoningFormat::kLocal);
+  const bool read = WriteMergedReasoningFields(
+      body, json::Value::object(), chat, &notes, error, ReasoningFormat::kLocal,
+      defaults.maker, defaults.think_when_stuck.has_value());
   LogReasoningNotes(notes);
   WarnUnreadReasoningFields(body);
   return read;
@@ -503,7 +503,8 @@ HttpResponse Run(const HttpRequest& request, TextGenerationBackend& backend,
       });
     };
     std::erase_if(reply.headers, [](const auto& header) {
-      return header.first != kReasoningHeader;
+      return header.first != kReasoningHeader &&
+             header.first != kReasoningWarning;
     });
     reply.headers.emplace_back("Content-Type", kNdjson);
     reply.sse_heartbeat_payload.clear();
@@ -615,12 +616,12 @@ bool Begin(const HttpRequest& request, TextGenerationBackend& backend,
     CopyOptions(*options, chat);
   }
   std::string error;
-  if (!CopyFormat(*body, chat, &error) || !CopyThinking(*body, chat, &error) ||
+  if (!CopyFormat(*body, chat, &error) ||
+      !CopyThinking(*body, chat, backend.reasoning_defaults(), &error) ||
       !CopyLogprobs(*body, chat, &error)) {
     *refusal = Fail(400, "Bad Request", error);
     return false;
   }
-  (void)backend;
   return true;
 }
 

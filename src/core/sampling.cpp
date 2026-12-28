@@ -1076,8 +1076,8 @@ void SamplerState::FireLoopGuard(TokenId token, Thought place) noexcept {
 // The guard fires when the watched answers met their rule, or when, for some
 // period P in [min_period, max_period], the last P*repeats reasoning tokens are
 // `repeats` identical copies of one P-token block. Periods scan smallest-first
-// from the most recent tokens, so a genuine loop is found after a few compares;
-// a per-token compare budget of max_period * repeats bounds adversarial inputs.
+// from the most recent tokens. The maximum period times the repeat count
+// bounds the history needed to check a suffix.
 void SamplerState::AdvanceLoopGuard(TokenId token, Thought place) {
   const auto& guard = *config_.reasoning_loop_guard;
   // The token budget won the race: reasoning already forced its end or closed.
@@ -1127,6 +1127,10 @@ void SamplerState::AdvanceLoopGuard(TokenId token, Thought place) {
         !guard.opening.tokens.empty() && !guard.opening.leading_only;
     loop_guard_armed_ = loop_guard_waiting_;
     loop_guard_window_.clear();
+    // Save this thought before clearing its scanner. An early exit reads the
+    // running scanner directly through decider().
+    if (decider_.mode == ReasoningDecider::kObserve)
+      decider_ = decider();
     answer_scanner_ = AnswerScanner(guard.answer);
     if (!loop_guard_fired_)
       answer_met_ = false;
@@ -1163,51 +1167,44 @@ void SamplerState::AdvanceLoopGuard(TokenId token, Thought place) {
   if (cap == 0 || decider_.stalled_at != 0)
     return;
   const std::size_t n = loop_guard_window_.size();
-  // Every period in [min, max] is checked on every token. A period whose last
-  // token differs from the token one period back is rejected with one compare,
-  // so non-repeating text costs about one compare per period; the worst case
-  // is (repeats - 1) * P compares for period P.
-  for (std::uint32_t period = guard.min_period; period <= guard.max_period;
-       ++period) {
-    const std::size_t step = period;
-    const std::size_t need = step * guard.repeats;
-    // In decider mode record the first identical pair as an observation.
-    // A stall requires the entire run of identical blocks.
-    const bool record_pair =
-        decider_.mode != ReasoningDecider::kOff && !decider_.repeated_at;
-    if ((record_pair ? 2 * step : need) > n)
+  // Search only offsets whose last token matches. Until the first observed
+  // pair, two copies suffice for telemetry. Forcing always needs all copies.
+  const bool watch = decider_.mode != ReasoningDecider::kOff;
+  const std::size_t copies = watch && !decider_.repeated_at ? 2 : guard.repeats;
+  const auto last = std::min<std::size_t>(guard.max_period, n / copies);
+  if (last < guard.min_period)
+    return;
+  const auto recent = loop_guard_window_.rbegin();
+  const auto limit = recent + last + 1;
+  const auto end = loop_guard_window_.end();
+  for (auto at = recent + guard.min_period; at != limit; ++at) {
+    at = std::find(at, limit, token);
+    if (at == limit)
       break;
-    if (loop_guard_window_[n - 1] != loop_guard_window_[n - 1 - step])
+    const std::size_t step = at - recent;
+    if (!std::equal(end - step, end, end - 2 * step))
       continue;
-    bool match = true;
-    for (std::size_t copy = 1; copy < guard.repeats && match; ++copy) {
-      if ((copy + 1) * step > n) {
-        match = false;
-        break;
-      }
-      for (std::size_t i = 0; i < step; ++i) {
-        if (loop_guard_window_[n - (copy + 1) * step + i] !=
-            loop_guard_window_[n - step + i]) {
-          match = false;
-          break;
-        }
-      }
-      if (record_pair && match && copy == 1)
-        decider_.repeated_at = loop_guard_seen_;
+    if (watch && !decider_.repeated_at)
+      decider_.repeated_at = loop_guard_seen_;
+    const std::size_t need = step * guard.repeats;
+    if (need > n)
+      break;  // No larger period can fit either.
+    // The adjacent pairs overlap. One offset comparison covers the rest.
+    if (guard.repeats > 2 &&
+        !std::equal(end - need, end - 2 * step, end - need + step))
+      continue;
+    const auto period = static_cast<std::uint32_t>(step);
+    if (watch) {
+      decider_.stalled_at = loop_guard_seen_;
+      decider_.period = period;
+      if (decider_.mode == ReasoningDecider::kObserve)
+        return;
     }
-    if (match) {
-      if (decider_.mode != ReasoningDecider::kOff) {
-        decider_.stalled_at = loop_guard_seen_;
-        decider_.period = period;
-        if (decider_.mode == ReasoningDecider::kObserve)
-          return;
-      }
-      loop_guard_period_ = period;
-      loop_guard_repeats_ = guard.repeats;
-      loop_guard_reasoning_tokens_ = loop_guard_seen_;
-      FireLoopGuard(token, place);
-      return;
-    }
+    loop_guard_period_ = period;
+    loop_guard_repeats_ = guard.repeats;
+    loop_guard_reasoning_tokens_ = loop_guard_seen_;
+    FireLoopGuard(token, place);
+    return;
   }
 }
 

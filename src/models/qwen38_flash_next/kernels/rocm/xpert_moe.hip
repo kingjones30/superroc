@@ -16,7 +16,23 @@
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/core/rocm_fp4/fp4_steps.hpp"
 
-namespace {
+// xpert_moe_fp5.hip compiles this file a second time for 5.25-bit blocks. Most
+// kernels here learn the block format when they run: a decoder that also knows
+// the 5.25-bit form takes more registers, and fewer waves of the 4-bit kernels
+// would fit on a compute unit.
+#ifndef SUPERROC_XPERT_FP5
+#define SUPERROC_XPERT_FP5 0
+#define SUPERROC_XPERT_SPACE  // unnamed
+extern "C" int superroc_xpert_moe_ffn48_fp5(
+    int qtype, const void* gate, const void* up, const void* down,
+    const int8_t* xq, const float* xd, const int* ids_d, const float* weights_d,
+    int n_tokens, int n_used, int n_expert, int k, int n_ff, float limit,
+    float* y, int8_t* hq, float* hd, int* rc, int group, int gu_rows,
+    hipStream_t stream, const void* gu48);
+extern "C" unsigned superroc_xpert_narrow93_rows_fp5(void);
+#endif
+
+namespace SUPERROC_XPERT_SPACE {
 
 // ---- Copies of the FP4 device helpers the separate kernels use. Kept
 // identical so the arithmetic is the same instruction for instruction.
@@ -34,6 +50,20 @@ __device__ __forceinline__ xp_blk32 xp_load_blk32(int qtype,
 #pragma clang fp contract(off)
 #endif
   xp_blk32 c;
+#if SUPERROC_XPERT_FP5
+  if (qtype == SUPERROC_FP4_Q5_0_ROCMFP5) {
+    const uint32_t high = (uint32_t)xp_ld32(blk + 16);
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int2 v =
+          xp_fp5_codes((uint32_t)xp_ld32(blk + 4 * l), high, l);
+      c.vx[l] = v.x;
+      c.vy[l] = v.y;
+    }
+    c.slo = c.shi = ::superroc::core::Fp5ScaleOf(blk[20]);
+    return c;
+  }
+#endif
 #pragma unroll
   for (int l = 0; l < 4; ++l) {
     const int2 v = xp_fp4_codebook16(xp_ld32(blk + 4 * l));
@@ -1515,7 +1545,7 @@ __global__ void xp_k_moe_slots34(
 
 // Qwen4 native verification, 64 blocks per gate/up row. Each half-wave
 // owns one row of a group and folds the first cross-row add locally.
-template<int Waves>
+template<int Waves, int Type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST>
 __global__ void __launch_bounds__(32 * Waves)
     xp_gu93(const uint8_t* __restrict__ gate,
                     const uint8_t* __restrict__ up,
@@ -1526,8 +1556,13 @@ __global__ void __launch_bounds__(32 * Waves)
 #pragma clang fp contract(off)
 #endif
   static_assert(Waves == 2 || Waves == 4 || Waves == 8 || Waves == 16);
-  constexpr int type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
-  constexpr int ff = 512, nb = 64, tsz = 17, stride = tsz * 2;
+  static_assert(Type == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ||
+                Type == SUPERROC_FP4_Q5_0_ROCMFP5);
+  constexpr int ff = 512, nb = 64;
+  constexpr int tsz = Type == SUPERROC_FP4_Q5_0_ROCMFP5
+                          ? ::superroc::core::kFp5BlockBytes
+                          : 17;
+  constexpr int stride = tsz * 2;
   const int t = (int)blockIdx.x, s = t * 8 + (int)blockIdx.y;
   const int tile = (int)blockIdx.z * 32;
   const int id = ids[s];
@@ -1546,10 +1581,10 @@ __global__ void __launch_bounds__(32 * Waves)
     const size_t base[1] = {ok ? off + r * tsz : 0};
     float g0[1]={}, u0[1]={}, g1[1]={}, u1[1]={};
     float g2[1]={}, u2[1]={}, g3[1]={}, u3[1]={};
-    xp_gu_step<1>(type,gate,up,base,xqt,xdt,stride,l,    g0,u0);
-    xp_gu_step<1>(type,gate,up,base,xqt,xdt,stride,l+16, g1,u1);
-    xp_gu_step<1>(type,gate,up,base,xqt,xdt,stride,l+32, g2,u2);
-    xp_gu_step<1>(type,gate,up,base,xqt,xdt,stride,l+48, g3,u3);
+    xp_gu_step<1>(Type,gate,up,base,xqt,xdt,stride,l,    g0,u0);
+    xp_gu_step<1>(Type,gate,up,base,xqt,xdt,stride,l+16, g1,u1);
+    xp_gu_step<1>(Type,gate,up,base,xqt,xdt,stride,l+32, g2,u2);
+    xp_gu_step<1>(Type,gate,up,base,xqt,xdt,stride,l+48, g3,u3);
     const float g = (0.f + xp_row16_sum(g0[0]+g1[0])) + xp_row16_sum(g2[0]+g3[0]);
     const float u = (0.f + xp_row16_sum(u0[0]+u1[0])) + xp_row16_sum(u2[0]+u3[0]);
     if (!l) vals[2*p+r] = superroc_fp4_swiglu_elem(g,u,limit);
@@ -1575,12 +1610,17 @@ __global__ void __launch_bounds__(32 * Waves)
 
 // A workgroup owns one token and two output channels. Each half-wave
 // reduces exactly one slot. Preserve the ordered weight update in lane 0.
-template<int Waves>
+template<int Waves, int Type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST>
 __global__ void __launch_bounds__(32 * Waves)
 xp_down93(const uint8_t* __restrict__ d, const int* __restrict__ ids,
           const float* __restrict__ weights, const int8_t* __restrict__ hq,
           const float* __restrict__ hd, float* __restrict__ y, int* rc) {
   static_assert(Waves == 1 || Waves == 4);
+  static_assert(Type == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ||
+                Type == SUPERROC_FP4_Q5_0_ROCMFP5);
+  constexpr int tsz = Type == SUPERROC_FP4_Q5_0_ROCMFP5
+                          ? ::superroc::core::kFp5BlockBytes
+                          : 17;
   const int t = blockIdx.y, j = blockIdx.x * 2;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int hl = lane & 15;
@@ -1594,11 +1634,12 @@ xp_down93(const uint8_t* __restrict__ d, const int* __restrict__ ids,
     const bool none = id == SUPERROC_FP4_NO_EXPERT;
     const bool ok = (unsigned)id < 256;
     if (!ok && !none && !hl) *rc = SUPERROC_FP4_ERR_ARG;
-    const size_t b = ok ? xp_grouped_row(id,2048,j,272,17,2) : 0;
+    const size_t b =
+        ok ? xp_grouped_row(id, 2048, j, 16 * tsz, tsz, 2) : 0;
     float x = 0.f, u = 0.f;
     if (!none)
-      xp_dot2(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, d+b, d+b+(ok ? 17 : 0), true,
-            hq+s*512,hd+s*16,34,hl,&x,&u);
+      xp_dot2(Type, d + b, d + b + (ok ? tsz : 0), true, hq + s * 512,
+              hd + s * 16, 2 * tsz, hl, &x, &u);
     const float f0 = 0.f + xp_row16_sum(x);
     const float f1 = 0.f + xp_row16_sum(u);
     if constexpr (Waves == 1) {
@@ -1633,11 +1674,20 @@ xp_down93(const uint8_t* __restrict__ d, const int* __restrict__ ids,
 // Row counts this thread launched the narrow kernels for, one bit each.
 thread_local unsigned xp_seen93 = 0;
 
-}  // namespace
+}  // namespace SUPERROC_XPERT_SPACE
+#if SUPERROC_XPERT_FP5
+using namespace SUPERROC_XPERT_SPACE;
+#endif
 
 // Test only: bit m is set once this thread launched the narrow kernels
 // (SUPERROC_Q4_NARROW93) for m rows.
-extern "C" unsigned superroc_xpert_narrow93_rows(void) { return xp_seen93; }
+extern "C" unsigned superroc_xpert_narrow93_rows(void) {
+#if SUPERROC_XPERT_FP5
+  return xp_seen93;
+#else
+  return xp_seen93 | superroc_xpert_narrow93_rows_fp5();
+#endif
+}
 
 // Test-only launch of the same two kernels and grids as PACK32 + GU4.
 // Allows alternating a captured native graph and the opt-in graph.
@@ -1658,7 +1708,8 @@ extern "C" int superroc_xpert_moe_supported(int qtype, int n_tokens,
                                             int n_used, int k, int n_ff,
                                             int group) {
   if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 &&
-      qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) {
+      qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
+      qtype != SUPERROC_FP4_Q5_0_ROCMFP5) {
     return 0;
   }
   if (n_tokens < 1 || n_tokens > 8 || n_used < 1 || n_used > 64) {
@@ -1714,6 +1765,13 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
       y == nullptr || hq == nullptr || hd == nullptr || rc == nullptr) {
     return 1;
   }
+#if !SUPERROC_XPERT_FP5
+  if (qtype == SUPERROC_FP4_Q5_0_ROCMFP5) {
+    return superroc_xpert_moe_ffn48_fp5(
+        qtype, gate, up, down, xq, xd, ids_d, weights_d, n_tokens, n_used,
+        n_expert, k, n_ff, limit, y, hq, hd, rc, group, gu_rows, stream, gu48);
+  }
+#endif
   const size_t rb_k = superroc_fp4_row_bytes(qtype, k);
   const size_t rb_ff = superroc_fp4_row_bytes(qtype, n_ff);
   const int n_slots = n_tokens * n_used;
@@ -1760,27 +1818,33 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
     const char* e = std::getenv("SUPERROC_FN_XPERT_PAIR");
     return e && e[0] == '1' && !e[1];
   }();
-  const bool pair_gu = pair && thin_gu && group == 2 && n_tokens >= 2;
+  const bool pair_gu = pair &&
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && thin_gu && group == 2 &&
+      n_tokens >= 2;
   static const bool short27 = [] {
     const char* e = std::getenv("SUPERROC_FN_SHORT27");
     return e && e[0] == '1' && !e[1];
   }();
-  const bool short_gu = short27 && thin_gu && thin == 1 && group == 2 && !pair;
+  const bool short_gu = short27 &&
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && thin_gu && thin == 1 &&
+      group == 2 && !pair;
   // Preserve the fused slot walk and its output layout. 1 tests both
   // scheduling changes, 2 only gate/up and 3 only down.
   static const int routed31 = [] {
     const char* e = std::getenv("SUPERROC_FN_ROUTED31");
     return e && e[0] >= '1' && e[0] <= '3' && !e[1] ? e[0] - '0' : 0;
   }();
-  const bool rank31 = routed31 && thin_gu && thin == 1 && group == 2 &&
-                      !pair && !short27 && n_tokens >= 2 && n_tokens <= 3;
+  const bool rank31 = routed31 &&
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && thin_gu && thin == 1 &&
+      group == 2 && !pair && !short27 && n_tokens >= 2 && n_tokens <= 3;
   const bool gu31 = rank31 && routed31 != 3;
   const bool down31 = rank31 && routed31 != 2;
   static const bool enable34 = [] {
     const char* e = std::getenv("SUPERROC_FN_NARROW34");
     return e && e[0] == '1' && !e[1];
   }();
-  const bool narrow34 = enable34 && gu31 && down31;
+  const bool narrow34 = enable34 &&
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && gu31 && down31;
   static const int gate35 = [] {
     const char* e = std::getenv("SUPERROC_FN_GATE35");
     return e && (e[0] == '4' || e[0] == '8') && !e[1] ? e[0] - '0' : 0;
@@ -1789,8 +1853,9 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
     const char* e = std::getenv("SUPERROC_FN_INT35");
     return e && (e[0] == '1' || e[0] == '3') && !e[1];
   }();
-  const bool use_gate35 = gate35 && !enable34 && routed31 == 1 && thin_gu &&
-                          thin == 1 && group == 2 && !pair && !short27;
+  const bool use_gate35 = gate35 && !enable34 && routed31 == 1 &&
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && thin_gu && thin == 1 &&
+      group == 2 && !pair && !short27;
   static const int half37 = [] {
     const char* e = std::getenv("SUPERROC_FN_HALF37");
     return e && e[0] >= '1' && e[0] <= '4' && !e[1] ? e[0]-'0' : 0;
@@ -1821,10 +1886,16 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
     const char* v = std::getenv("SUPERROC_Q4_NARROW93");
     return v && *v >= '1' && *v <= '8' && !v[1] ? *v-'0' : 0;
   }();
+  const int tsz93 = superroc_fp4_type_size(qtype);
   const int mode93 = request93 && n_tokens >= 1 && n_tokens <= 3 &&
-      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && k == 2048 && n_ff == 512 &&
-      n_expert == 256 && n_used == 8 && group == 2 && gu_rows == 4 &&
-      rb_k == 1088 && rb_ff == 272 && pack && !wave && !gu48 ? request93 : 0;
+      (qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ||
+       qtype == SUPERROC_FP4_Q5_0_ROCMFP5) &&
+      k == 2048 && n_ff == 512 && n_expert == 256 && n_used == 8 &&
+      group == 2 && gu_rows == 4 &&
+      rb_k == (size_t)64 * (size_t)tsz93 &&
+      rb_ff == (size_t)16 * (size_t)tsz93 && pack && !wave && !gu48
+      ? request93
+      : 0;
   // 1/2 gate only, 3/4 down only, 5..8 cross both schedules.
   const int gu93 = mode93 == 3 || mode93 == 4 ? 0 : mode93;
   const int down93 = mode93 == 3 || mode93 == 5 || mode93 == 6 ? 4 :
@@ -1849,10 +1920,21 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
           g, u, xq, xd, ids_d, hq, hd, limit, n_expert, rc);
   } else if (gu93) {
     const dim3 rank((unsigned)n_tokens, 8, 16);
-    if (gu93 & 1)
+#if SUPERROC_XPERT_FP5
+    if (qtype == SUPERROC_FP4_Q5_0_ROCMFP5) {
+      if (gu93 & 1)
+        xp_gu93<4, SUPERROC_FP4_Q5_0_ROCMFP5><<<rank, 128, 0, stream>>>(
+            g, u, xq, xd, ids_d, hq, hd, limit, n_expert, rc);
+      else
+        xp_gu93<8, SUPERROC_FP4_Q5_0_ROCMFP5><<<rank, 256, 0, stream>>>(
+            g, u, xq, xd, ids_d, hq, hd, limit, n_expert, rc);
+    } else
+#endif
+    if (gu93 & 1) {
       xp_gu93<4><<<rank,128,0,stream>>>(g,u,xq,xd,ids_d,hq,hd,limit,n_expert,rc);
-    else
+    } else {
       xp_gu93<8><<<rank,256,0,stream>>>(g,u,xq,xd,ids_d,hq,hd,limit,n_expert,rc);
+    }
   } else if (pair_gu) {
     static const bool logged = [] {
       std::fprintf(stderr, "SUPERROC_FN_XPERT_PAIR group=2\n");
@@ -1879,8 +1961,9 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
       std::fprintf(stderr, "SUPERROC_FN_NARROW34 rows=%d fanout=3\n", n_tokens);
       logged |= 1u << n_tokens;
     }
-  } else if (int35 && thin_gu && thin == 1 && group == 2 && !pair &&
-             !short27 && routed31 == 1 && n_tokens >= 1 && n_tokens <= 3) {
+  } else if (int35 && qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && thin_gu &&
+             thin == 1 && group == 2 && !pair && !short27 && routed31 == 1 &&
+             n_tokens >= 1 && n_tokens <= 3) {
     const dim3 by_rank((unsigned)n_tokens, 7, 20);
     if (use_gate35 && gate35 == 8)
       xp_k_moe_gate35<8, true><<<by_rank, 256, 0, stream>>>(
@@ -1902,8 +1985,9 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
                    n_tokens, use_gate35 ? gate35 : 0);
       seen |= 1u << n_tokens;
     }
-  } else if (half37 && !gate35 && !enable34 && !int35 && thin_gu &&
-             thin == 1 && group == 2 && !pair && !short27 && routed31 == 1) {
+  } else if (half37 && !gate35 && !enable34 && !int35 &&
+             qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST && thin_gu && thin == 1 &&
+             group == 2 && !pair && !short27 && routed31 == 1) {
     const dim3 by_rank((unsigned)n_tokens, 7, 20);
     static const int reuse40 = [] {
       const char* e = std::getenv("SUPERROC_FN_REUSE40");
@@ -2081,10 +2165,21 @@ extern "C" int superroc_xpert_moe_ffn48(int qtype, const void* gate,
     }
   } else if (down93) {
     const dim3 rows(1024, (unsigned)n_tokens);
-    if (down93 == 4)
+#if SUPERROC_XPERT_FP5
+    if (qtype == SUPERROC_FP4_Q5_0_ROCMFP5) {
+      if (down93 == 4)
+        xp_down93<4, SUPERROC_FP4_Q5_0_ROCMFP5><<<rows, 128, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, rc);
+      else
+        xp_down93<1, SUPERROC_FP4_Q5_0_ROCMFP5><<<rows, 32, 0, stream>>>(
+            d, ids_d, weights_d, hq, hd, y, rc);
+    } else
+#endif
+    if (down93 == 4) {
       xp_down93<4><<<rows,128,0,stream>>>(d,ids_d,weights_d,hq,hd,y,rc);
-    else
+    } else {
       xp_down93<1><<<rows,32,0,stream>>>(d,ids_d,weights_d,hq,hd,y,rc);
+    }
   } else if (slots34 && thin_gu && thin == 1 && group == 2 && !pair && !short27 &&
       routed31 == 1 && n_tokens >= 1 && n_tokens <= 3) {
     const unsigned threads = 32u * slots34;

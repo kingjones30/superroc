@@ -2253,7 +2253,11 @@ __global__ void __launch_bounds__(512, 8)
 /// e^4 = 54.6 times kLeanPScale fits a half.
 constexpr float kLeanReach = 4.0F;
 constexpr float kLeanPScale = 1024.0F;
-constexpr std::uint32_t kLeanRows = 64;
+/// Rows of heads a block takes. A full block leaves the matrix units idle at
+/// its two barriers a tile unless more waves share them: 768 threads are six
+/// waves per SIMD, as many as its registers allow.
+template<bool kFull>
+constexpr std::uint32_t kLeanRows = kFull ? 96 : 64;
 
 /// b = above - below, both without a negative half, a zero included.
 __device__ __forceinline__ void SignParts(const v16h& b, v16h& above,
@@ -2281,7 +2285,7 @@ __device__ __forceinline__ void SignParts(const v16h& b, v16h& above,
 /// of kLeanQueryRows, wherever the pass starts.
 template<bool kFull>
 constexpr std::uint32_t kLeanQueryRows =
-    kLeanRows / (kFull ? 8 : kSlidingGroup);
+    kLeanRows<kFull> / (kFull ? 8 : kSlidingGroup);
 
 template<bool kFull>
 std::uint32_t LeanBlocks(std::uint32_t pos0, std::uint32_t n_rows) {
@@ -2289,18 +2293,25 @@ std::uint32_t LeanBlocks(std::uint32_t pos0, std::uint32_t n_rows) {
   return (pos0 % kRows + n_rows + kRows - 1) / kRows;
 }
 
+/// Four waves share the k-steps of sixteen rows in a full block, two in a
+/// sliding one.
 template<bool kFull>
-__global__ void __launch_bounds__(kFull ? 512 : 256, 6)
+constexpr std::uint32_t kLeanThreads =
+    kLeanRows<kFull> / 16 * ((kFull ? kFullDim : kSlidingDim) / 128) * kWave;
+
+template<bool kFull>
+__global__ void __launch_bounds__(kLeanThreads<kFull>, 6)
     LeanPromptKernel(const WmmaPrefillArgs a) {
   constexpr std::uint32_t kDim = kFull ? kFullDim : kSlidingDim;
   constexpr std::uint32_t kGroup = kFull ? 8 : kSlidingGroup;
   constexpr std::uint32_t kSteps = kDim / 16;
   constexpr std::uint32_t kWaveSteps = 8;  // k-steps, and dim tiles, per wave
   constexpr std::uint32_t kChunks = kSteps / kWaveSteps;  // waves per 16 rows
-  constexpr std::uint32_t kRows = kLeanRows;
+  constexpr std::uint32_t kRows = kLeanRows<kFull>;
   constexpr std::uint32_t kQueryRows = kLeanQueryRows<kFull>;
   constexpr std::uint32_t kPStride = kWmmaKeys + 8;
   constexpr std::uint32_t kThreads = kRows / 16 * kChunks * kWave;
+  static_assert(kThreads == kLeanThreads<kFull>);
   // Rows whose softmax one thread takes part in.
   constexpr std::uint32_t kRowsPerThread = kRows * kWmmaKeys / kThreads;
 
@@ -2311,7 +2322,12 @@ __global__ void __launch_bounds__(kFull ? 512 : 256, 6)
   __shared__ float row_scale[kRows];
   __shared__ std::uint32_t row_moved[kRows];  // tile of the last move, plus 1
   __shared__ std::uint32_t tile_moved[kRows / 16];  // the same for 16 rows
-  __shared__ float row_mass[kRows];
+
+  // The sums of the weights at the end. A full block has no room left: there
+  // they lie where the last scores were, which nobody reads behind the last
+  // tile's second barrier.
+  __shared__ float own_mass[kFull ? 1 : kRows];
+  float* const row_mass = kFull ? &spart[0][0][0] : own_mass;
 
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t sub = tid % 16;
@@ -2388,6 +2404,21 @@ __global__ void __launch_bounds__(kFull ? 512 : 256, 6)
   };
   const std::uint32_t own = abs_start / kWmmaKeys * kWmmaKeys;
   const std::uint32_t first = reach_of(abs_start) / kWmmaKeys * kWmmaKeys;
+  const std::uint32_t last = (t_end - 1) / kWmmaKeys * kWmmaKeys;
+  // Up to the window start of the block's last row.
+  const std::uint32_t edge =
+      kFull ? 0U : min(own, reach_of(abs_start + kQueryRows - 1));
+  // The sliding blocks of a pass read windows that start 32 keys apart. Each
+  // from its own start, they would keep all of them in flight at once, far more
+  // than the cache holds. So a block begins at the multiple of the window
+  // length inside its range and takes the keys before it afterwards: all blocks
+  // that run together then read the same two or three tiles.
+  const std::uint32_t round = max(a.window / kWmmaKeys, 1U) * kWmmaKeys;
+  const std::uint32_t turn = (first + round - 1) / round * round;
+  const std::uint32_t begin = kFull || turn > last ? first : turn;
+  const auto after = [&](std::uint32_t tb) {
+    return !kFull && tb == last ? first : tb + kWmmaKeys;
+  };
 
   // Plain vectors: one compiler keeps a uint4 that a lambda captures in stack
   // memory.
@@ -2400,6 +2431,8 @@ __global__ void __launch_bounds__(kFull ? 512 : 256, 6)
   const std::uint32_t v_step = v_run / 2;
   const std::uint32_t r_run = tid / 16;
   const std::uint32_t r_step = r_run / 2;  // steps 0 .. 3 and 16 .. 19
+  // A tile has one thread for each of its dims; the other waves move nothing.
+  const bool moves = kThreads == kDim || wave < kDim / kWave;
   v4u v_now[2];
   v4u v_next[2];
   v4u k_next[2];
@@ -2428,6 +2461,8 @@ __global__ void __launch_bounds__(kFull ? 512 : 256, 6)
   // The keys of the tile at `tb`. The keys of a full block are its values, so
   // both come at once; a sliding block takes the values one tile later.
   const auto fetch = [&](std::uint32_t tb) {
+    if (!moves)
+      return;
     if constexpr (kFull) {
       load(a.vplane, tb, v_next);
       if (r_run < 16) {
@@ -2439,16 +2474,18 @@ __global__ void __launch_bounds__(kFull ? 512 : 256, 6)
     }
   };
   // The values of the tile before the one that is fetched next.
-  const auto advance = [&](std::uint32_t tb, bool edge) {
+  const auto advance = [&](std::uint32_t tb) {
     if constexpr (kFull) {
       v_now[0] = v_next[0];
       v_now[1] = v_next[1];
     } else {
       load(a.vplane, tb, v_now);
+      if (tb < seen) {
 #pragma unroll
-      for (std::uint32_t n = 0; n < 2; ++n) {
-        if (edge && tb + v_key + n < seen)
-          v_now[n] = v4u{};
+        for (std::uint32_t n = 0; n < 2; ++n) {
+          if (tb + v_key + n < seen)
+            v_now[n] = v4u{};
+        }
       }
     }
   };
@@ -2463,6 +2500,8 @@ __global__ void __launch_bounds__(kFull ? 512 : 256, 6)
       kt + (r_step < kRotSteps ? r_step : 16 + r_step - kRotSteps) * kTile +
       r_run % 2 * kTileHalf + sub * 8;
   const auto stage_v = [&] {
+    if (!moves)
+      return;
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
       *reinterpret_cast<std::uint32_t*>(v_to + e * 16) =
@@ -2472,6 +2511,8 @@ __global__ void __launch_bounds__(kFull ? 512 : 256, 6)
     }
   };
   const auto stage_k = [&] {
+    if (!moves)
+      return;
     if constexpr (kFull) {
       // The keys of the pairs that do not rotate are the stored values.
       if (v_step % 16 >= kRotSteps) {
@@ -2507,10 +2548,10 @@ __global__ void __launch_bounds__(kFull ? 512 : 256, 6)
       part_to[2 * i * 17] = c[i];
   };
 
-  fetch(first);
+  fetch(begin);
   stage_k();
-  advance(first, true);
-  fetch(first + kWmmaKeys);
+  advance(begin);
+  fetch(after(begin));
   LdsBarrier();
   score();
 
@@ -2567,8 +2608,9 @@ __global__ void __launch_bounds__(kFull ? 512 : 256, 6)
     if constexpr (kMore) {
       stage_k();
       KeepOrder();
-      advance(tb + kWmmaKeys, kEdge);
-      fetch(tb + 2 * kWmmaKeys);
+      const std::uint32_t next = after(tb);
+      advance(next);
+      fetch(after(next));
     }
     LdsBarrier();
 
@@ -2608,18 +2650,30 @@ __global__ void __launch_bounds__(kFull ? 512 : 256, 6)
     if constexpr (kMore)
       score();
   };
-  std::uint32_t tb = first;
-  if constexpr (!kFull) {
-    // Up to the window start of the block's last row.
-    const std::uint32_t edge = min(own, reach_of(abs_start + kQueryRows - 1));
+  using Yes = std::true_type;
+  using No = std::false_type;
+  std::uint32_t tb = begin;
+  if constexpr (kFull) {
+    for (; tb < own; tb += kWmmaKeys)
+      step(tb, No{}, No{}, Yes{});
+    for (; tb < last; tb += kWmmaKeys)
+      step(tb, Yes{}, Yes{}, Yes{});
+    step(tb, Yes{}, Yes{}, No{});
+  } else {
+    // The scores that follow the last tile here are read by nobody.
     for (; tb < edge; tb += kWmmaKeys)
-      step(tb, std::true_type{}, std::false_type{}, std::true_type{});
+      step(tb, Yes{}, No{}, Yes{});
+    for (; tb < own; tb += kWmmaKeys)
+      step(tb, No{}, No{}, Yes{});
+    for (; tb <= last; tb += kWmmaKeys)
+      step(tb, Yes{}, Yes{}, Yes{});
+    if (begin != first) {
+      for (tb = first; tb < min(edge, begin); tb += kWmmaKeys)
+        step(tb, Yes{}, No{}, Yes{});
+      for (; tb < begin; tb += kWmmaKeys)
+        step(tb, No{}, No{}, Yes{});
+    }
   }
-  for (; tb < own; tb += kWmmaKeys)
-    step(tb, std::false_type{}, std::false_type{}, std::true_type{});
-  for (; tb + kWmmaKeys < t_end; tb += kWmmaKeys)
-    step(tb, std::true_type{}, std::true_type{}, std::true_type{});
-  step(tb, std::true_type{}, std::true_type{}, std::false_type{});
 
 #pragma unroll
   for (std::uint32_t r = 0; r < kRowsPerThread; ++r) {
@@ -3721,7 +3775,7 @@ Gemma4Status Gemma4AttnFullPrefill(
   if (lean) {
     hipLaunchKernelGGL(LeanPromptKernel<true>,
                        dim3(LeanBlocks<true>(pos0, n_rows), plane.kv_heads),
-                       dim3(512), 0, stream, a);
+                       dim3(kLeanThreads<true>), 0, stream, a);
   } else {
     hipLaunchKernelGGL(FullPromptKernel, grid, dim3(512), 0, stream, a);
   }

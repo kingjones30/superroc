@@ -446,7 +446,12 @@ HttpResponse HandleChatDuplicates(const HttpRequest& request,
         format != nullptr && format->is_object() &&
         format->member_str("type") != "text")
       one.response_format = sampling::JsonConstraint::Object();
-    ReportReasoning(backend, one, &reply);
+    if (reply.status == 200) {
+      const auto limit = max_tokens && !max_tokens->is_null()
+                             ? max_tokens->as_size()
+                             : backend.sampling_defaults().max_tokens;
+      ReportReasoning(backend, one, limit, &reply);
+    }
   }
 
   if (reply.streaming_body) {

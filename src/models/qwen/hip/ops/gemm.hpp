@@ -98,6 +98,12 @@ void LaunchGEMV(
     std::size_t M, std::size_t K, hipStream_t stream = nullptr,
     models::qwen::QwenGemmMode mode = models::qwen::QwenGemmMode::kHipDecode);
 
+/// Each packed F32 row has the same reduction tree as a separate LaunchGEMV.
+/// False means no work was submitted. Valid widths are two through eight.
+bool TryLaunchExactF32Rows(const void* A, const float* x, float* y,
+                           std::size_t rows, std::size_t M, std::size_t K,
+                           hipStream_t stream);
+
 /// y[r] = A * x[r] for `rows` packed rows with the kernels of a verify pass,
 /// which read A once for several rows where its type has such a kernel. For
 /// the packed FP4 types every row equals LaunchGEMV of that row bit for bit;

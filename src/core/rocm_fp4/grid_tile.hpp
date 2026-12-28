@@ -11,9 +11,12 @@ namespace superroc::models::qwen38_flash_next::rocm {
 ///   n                        groups of n token tiles, odd groups walking the
 ///                            row tiles backwards;
 ///   n | kTokGroupUpward      the same, every group walking them forwards;
+///   | kRowTilePairs          two row tiles in one group of 512 threads, where
+///                            the kernel has that form (Fp4RegWF16Gemm);
 ///   kTokGroupDefault         a launcher's own measured order.
 /// Every order gives the same bits.
 inline constexpr unsigned kTokGroupUpward = 0x100;
+inline constexpr unsigned kRowTilePairs = 0x200;
 inline constexpr unsigned kTokGroupDefault = 0xFFFFFFFFu;
 
 #if defined(__HIPCC__) || defined(__HIP__)

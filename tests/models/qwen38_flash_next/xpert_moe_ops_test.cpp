@@ -55,7 +55,8 @@ float UnitRandom(std::uint32_t* state) noexcept {
   return static_cast<float>(NextRandom(state) >> 8) * (1.0f / 16777216.0f);
 }
 
-/// Random FP4 blocks; scale bytes in a range real files use.
+/// Random FP4 blocks; scale bytes in a range real files use. FP5 uses
+/// random low nibbles, random fifth bits and scale bytes 60 to 90.
 std::vector<std::uint8_t> MakeWeights(int qtype, std::size_t rows, int cols,
                                       std::uint32_t seed) {
   const int tsz = superroc_fp4_type_size(qtype);
@@ -67,9 +68,15 @@ std::vector<std::uint8_t> MakeWeights(int qtype, std::size_t rows, int cols,
       const std::uint32_t r = NextRandom(&seed);
       std::memcpy(p + i, &r, 4);
     }
-    p[16] = static_cast<std::uint8_t>(0x28 + NextRandom(&seed) % 0x20);
-    if (tsz == 18) {
-      p[17] = static_cast<std::uint8_t>(0x28 + NextRandom(&seed) % 0x20);
+    if (qtype == SUPERROC_FP4_Q5_0_ROCMFP5) {
+      const std::uint32_t r = NextRandom(&seed);
+      std::memcpy(p + 16, &r, 4);
+      p[20] = static_cast<std::uint8_t>(60 + NextRandom(&seed) % 31);
+    } else {
+      p[16] = static_cast<std::uint8_t>(0x28 + NextRandom(&seed) % 0x20);
+      if (tsz == 18) {
+        p[17] = static_cast<std::uint8_t>(0x28 + NextRandom(&seed) % 0x20);
+      }
     }
   }
   return w;
@@ -1162,6 +1169,264 @@ int CheckLeftOut(hipStream_t stream) {
   return failures;
 }
 
+static size_t Fp5RowOff(int id, int n_rows, int j, size_t rb, int tsz,
+                        int group) {
+  return ((size_t)id * (size_t)n_rows + (size_t)(j & -group)) * rb +
+         (size_t)(j & (group - 1)) * (size_t)tsz;
+}
+
+static float Fp5DotRow(const uint8_t* w, int id, int row, int n_rows, size_t rb,
+                       int tsz, int group, const int8_t* xq, const float* xd,
+                       int nblk) {
+  constexpr int type = SUPERROC_FP4_Q5_0_ROCMFP5;
+  float acc = 0.f;
+  const size_t base = Fp5RowOff(id, n_rows, row, rb, tsz, group);
+  const int stride = tsz * group;
+  for (int qb = 0; qb < nblk; ++qb) {
+    const uint8_t* blk = w + base + (size_t)qb * (size_t)stride;
+    const float scale = ::superroc::core::Fp5ScaleOf(blk[20]);
+    int s0 = 0, s1 = 0;
+    for (int i = 0; i < 32; ++i) {
+      const int code = superroc_fp4_term_block(type, blk, i).c0;
+      const int qv = (int)xq[qb * 32 + i];
+      if (i < 16)
+        s0 += code * qv;
+      else
+        s1 += code * qv;
+    }
+    const float s = scale * (float)s0 + scale * (float)s1;
+    acc += xd[qb] * s;
+  }
+  return acc;
+}
+
+// FP5 Qwen4: 2048 -> 512 -> 2048, 256 experts, top-8, groups 1/2/4,
+// rows 1/2/3 (all groups) and 8 (group 2). Host loop over term_block
+// is the reference; GPU generic (gu 2) and narrow (gu 4, group 2,
+// rows 1..3 with SUPERROC_Q4_NARROW93 and PACK32) must match it and
+// each other byte for byte.
+int CheckFp5Q5(hipStream_t stream) {
+  constexpr int type = SUPERROC_FP4_Q5_0_ROCMFP5;
+  constexpr int k = 2048, ff = 512, experts = 256, used = 8;
+  constexpr int tsz = 21;
+  const size_t rb_k = superroc_fp4_row_bytes(type, k);
+  const size_t rb_ff = superroc_fp4_row_bytes(type, ff);
+  if (rb_k != 1344 || rb_ff != 336) {
+    std::printf("FAIL fp5 row bytes %zu %zu\n", rb_k, rb_ff);
+    return 1;
+  }
+  if (!superroc_xpert_moe_supported(type, 1, used, k, ff, 2)) {
+    std::printf("FAIL fp5 not supported\n");
+    return 1;
+  }
+  const char* flag = std::getenv("SUPERROC_Q4_NARROW93");
+  const int req =
+      flag && flag[0] >= '1' && flag[0] <= '8' && !flag[1] ? flag[0] - '0' : 0;
+  const char* pe = std::getenv("SUPERROC_FN_PACK32");
+  const bool pack = pe && pe[0] == '1' && !pe[1];
+  int failures = 0;
+  const int groups[] = {1, 2, 4};
+  const int ms[] = {1, 2, 3, 4, 6, 8};
+  for (int group : groups) {
+    for (int m : ms) {
+      if (m > 3 && group != 2)
+        continue;
+      std::uint32_t seed = 0x5f3759dfu ^ (uint32_t)(group * 131 + m * 17);
+      const size_t gu_rows = (size_t)experts * (size_t)ff;
+      const size_t d_rows = (size_t)experts * (size_t)k;
+      std::vector<uint8_t> gate_h = MakeWeights(type, gu_rows, k, seed + 1);
+      std::vector<uint8_t> up_h = MakeWeights(type, gu_rows, k, seed + 2);
+      std::vector<uint8_t> down_h = MakeWeights(type, d_rows, ff, seed + 3);
+      std::vector<float> x_h((size_t)m * (size_t)k);
+      for (float& v : x_h)
+        v = (UnitRandom(&seed) - 0.5f) * 4.f;
+      std::vector<int> ids((size_t)m * (size_t)used);
+      std::vector<float> wts(ids.size());
+      for (int t = 0; t < m; ++t) {
+        std::vector<int> chosen;
+        if (t > 0) {
+          for (int i = 0; i < used / 2; ++i)
+            chosen.push_back(ids[(size_t)(t - 1) * used + i]);
+        }
+        while ((int)chosen.size() < used) {
+          int e = (int)(NextRandom(&seed) % (uint32_t)experts);
+          if (std::find(chosen.begin(), chosen.end(), e) == chosen.end())
+            chosen.push_back(e);
+        }
+        for (int i = 0; i < used; ++i) {
+          ids[(size_t)t * used + i] = chosen[i];
+          wts[(size_t)t * used + i] = 0.02f + UnitRandom(&seed) * 0.3f;
+        }
+      }
+      uint8_t* gate = Upload(gate_h);
+      uint8_t* up = Upload(up_h);
+      uint8_t* down = Upload(down_h);
+      float* x_d = Upload(x_h);
+      int* ids_d = Upload(ids);
+      float* w_d = Upload(wts);
+      int8_t* xq = nullptr;
+      float* xd = nullptr;
+      int8_t* hq = nullptr;
+      float* hd = nullptr;
+      float* y_d = nullptr;
+      int* rc = nullptr;
+      CheckHip(hipMalloc((void**)&xq, x_h.size()), "fp5 xq");
+      CheckHip(hipMalloc((void**)&xd, x_h.size() / 32 * 4), "fp5 xd");
+      const size_t hn = (size_t)m * (size_t)used * (size_t)ff;
+      CheckHip(hipMalloc((void**)&hq, hn), "fp5 hq");
+      CheckHip(hipMalloc((void**)&hd, hn / 32 * 4), "fp5 hd");
+      CheckHip(hipMalloc((void**)&y_d, x_h.size() * 4), "fp5 y");
+      CheckHip(hipHostMalloc((void**)&rc, sizeof(int)), "fp5 rc");
+      *rc = 0;
+      if (superroc_fp4_quant_to(x_d, m, k, xq, xd, stream) != 0)
+        throw std::runtime_error("fp5 quant");
+      std::vector<int8_t> xq_h(x_h.size());
+      std::vector<float> xd_h(x_h.size() / 32);
+      CheckHip(hipMemcpy(xq_h.data(), xq, xq_h.size(), hipMemcpyDeviceToHost),
+               "fp5 xq down");
+      CheckHip(
+          hipMemcpy(xd_h.data(), xd, xd_h.size() * 4, hipMemcpyDeviceToHost),
+          "fp5 xd down");
+      CheckHip(hipStreamSynchronize(stream), "fp5 quant sync");
+      std::vector<float> ref((size_t)m * (size_t)k, 0.f);
+      for (int t = 0; t < m; ++t) {
+        const int8_t* xq_t = xq_h.data() + (size_t)t * (size_t)k;
+        const float* xd_t = xd_h.data() + (size_t)t * (size_t)(k / 32);
+        for (int s = 0; s < used; ++s) {
+          const int id = ids[(size_t)t * used + s];
+          const float w = wts[(size_t)t * used + s];
+          std::vector<float> h(ff);
+          for (int j = 0; j < ff; ++j) {
+            const float g = Fp5DotRow(gate_h.data(), id, j, ff, rb_k, tsz,
+                                      group, xq_t, xd_t, k / 32);
+            const float u = Fp5DotRow(up_h.data(), id, j, ff, rb_k, tsz, group,
+                                      xq_t, xd_t, k / 32);
+            h[j] = superroc_fp4_swiglu_elem(g, u, 0.f);
+            if (!std::isfinite(h[j]))
+              throw std::runtime_error("fp5 host nonfinite");
+          }
+          std::vector<int8_t> hq_s(ff);
+          std::vector<float> hd_s(ff / 32);
+          for (int jb = 0; jb < ff; jb += 32) {
+            float amax = 0.f, peak = 0.f;
+            for (int j = 0; j < 32; ++j) {
+              const float v = h[jb + j], a = fabsf(v);
+              if (a > amax) {
+                amax = a;
+                peak = v;
+              }
+            }
+            const float d = peak / 127.f;
+            const float inv = d != 0.f ? 1.f / d : 0.f;
+            hd_s[jb / 32] = d;
+            for (int j = 0; j < 32; ++j)
+              hq_s[jb + j] = (int8_t)roundf(h[jb + j] * inv);
+          }
+          for (int j = 0; j < k; ++j) {
+            const float p = Fp5DotRow(down_h.data(), id, j, k, rb_ff, tsz,
+                                      group, hq_s.data(), hd_s.data(), ff / 32);
+            ref[(size_t)t * k + j] += w * p;
+          }
+        }
+      }
+      for (float v : ref) {
+        if (!std::isfinite(v))
+          throw std::runtime_error("fp5 host ref nonfinite");
+      }
+      std::vector<float> got2((size_t)m * (size_t)k);
+      std::vector<float> got4((size_t)m * (size_t)k);
+      // The error against the host. It adds the blocks in another order. A
+      // middle value next to a rounding edge may then take the neighbouring
+      // whole number, which moves an expert's whole output by up to 1/127 of
+      // its peak: the error is held against the size of the row.
+      const auto check = [&](const std::vector<float>& got, const char* what) {
+        double sum = 0.0;
+        double miss = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+          const double d = (double)got[i] - (double)ref[i];
+          sum += (double)ref[i] * (double)ref[i];
+          miss += d * d;
+        }
+        const double rms = std::sqrt(sum / (double)got.size());
+        size_t bad = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+          bad += !std::isfinite(got[i]) ||
+                 std::fabs((double)got[i] - (double)ref[i]) > 0.03 * rms;
+        }
+        const bool ok = bad == 0 && miss <= 2.5e-5 * sum;
+        std::printf("%s fp5 qwen4 group=%d m=%d %s: error %.2e, %zu far\n",
+                    ok ? "PASS" : "FAIL", group, m, what, std::sqrt(miss / sum),
+                    bad);
+        failures += !ok;
+      };
+      // From four rows on: every routed expert read once (needs
+      // SUPERROC_Q4_WIDE65).
+      if (superroc_fp5_once_supported(m, used, experts, k, ff, group) != 0) {
+        CheckHip(hipMemsetAsync(y_d, 0xff, x_h.size() * 4, stream),
+                 "fp5 once memset");
+        if (superroc_fp4_expert_ffn_grouped(
+                type, gate, up, down, x_d, ids_d, w_d, m, used, experts, k, ff,
+                0.f, y_d, xq, xd, group, stream) != SUPERROC_FP4_OK)
+          throw std::runtime_error("fp5 once launch");
+        CheckHip(hipStreamSynchronize(stream), "fp5 once sync");
+        CheckHip(
+            hipMemcpy(got2.data(), y_d, got2.size() * 4, hipMemcpyDeviceToHost),
+            "fp5 once download");
+        check(got2, "once");
+      }
+      for (int gu : {2, 4}) {
+        CheckHip(hipMemsetAsync(y_d, 0xff, x_h.size() * 4, stream),
+                 "fp5 memset");
+        *rc = 0;
+        if (superroc_xpert_moe_ffn48(type, gate, up, down, xq, xd, ids_d, w_d,
+                                     m, used, experts, k, ff, 0.f, y_d, hq, hd,
+                                     rc, group, gu, stream, nullptr) != 0)
+          throw std::runtime_error("fp5 launch");
+        CheckHip(hipStreamSynchronize(stream), "fp5 sync");
+        if (*rc != 0)
+          throw std::runtime_error("fp5 status");
+        std::vector<float>& got = gu == 2 ? got2 : got4;
+        CheckHip(
+            hipMemcpy(got.data(), y_d, got.size() * 4, hipMemcpyDeviceToHost),
+            "fp5 download");
+        check(got, gu == 2 ? "gu=2" : "gu=4");
+        if (gu == 4 && group == 2 && m <= 3 && req && pack) {
+          if (!(superroc_xpert_narrow93_rows() & (1u << m))) {
+            std::printf("FAIL fp5 narrow93 did not run m=%d\n", m);
+            ++failures;
+          } else {
+            std::printf("PASS fp5 narrow93 ran m=%d\n", m);
+          }
+        }
+      }
+      if (std::memcmp(got2.data(), got4.data(), got2.size() * 4) != 0) {
+        size_t i = 0;
+        while (i < got2.size() && !std::memcmp(&got2[i], &got4[i], 4))
+          ++i;
+        std::printf(
+            "FAIL fp5 gu2 vs gu4 group=%d m=%d first %zu "
+            "%.9g vs %.9g\n",
+            group, m, i, got2[i], got4[i]);
+        ++failures;
+      } else {
+        std::printf("PASS fp5 gu2 vs gu4 group=%d m=%d bytes equal\n", group,
+                    m);
+      }
+      for (void* p : {static_cast<void*>(gate), static_cast<void*>(up),
+                      static_cast<void*>(down), static_cast<void*>(x_d),
+                      static_cast<void*>(ids_d), static_cast<void*>(w_d),
+                      static_cast<void*>(xq), static_cast<void*>(xd),
+                      static_cast<void*>(hq), static_cast<void*>(hd),
+                      static_cast<void*>(y_d)}) {
+        (void)hipFree(p);
+      }
+      (void)hipHostFree(rc);
+    }
+  }
+  std::printf("FP5 Qwen4: %d failure(s)\n", failures);
+  return failures;
+}
+
 }  // namespace
 
 int main() {
@@ -1178,8 +1443,9 @@ int main() {
     }
     if (std::getenv("SUPERROC_TEST_NARROW93")) {
       CheckNarrow93(stream);
+      const int fp5fail = CheckFp5Q5(stream);
       CheckHip(hipStreamDestroy(stream), "destroy narrow93 stream");
-      return 0;
+      return fp5fail == 0 ? 0 : 1;
     }
     if (const char* v = std::getenv("SUPERROC_TEST_Q4WIDE65");
         v && std::strcmp(v, "1") == 0) {
@@ -1227,6 +1493,7 @@ int main() {
         }
       }
     }
+    failures += CheckFp5Q5(stream);
     (void)hipStreamDestroy(stream);
     std::printf("%s: %d failure(s)\n", failures == 0 ? "OK" : "FAILED",
                 failures);

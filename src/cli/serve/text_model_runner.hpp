@@ -1012,8 +1012,8 @@ public:
   virtual void PrepareBackgroundCopy(TextRunnerState&) const {}
   /// Called on the thread that runs the model while no request is there, after
   /// a turn: gets ready what the next one would wait for, such as memory for
-  /// its saved states. Without `room` it gives such memory back. Ends early
-  /// when `stop` says that a request came.
+  /// its saved states. Without `room` it gives such memory back. Does not wait
+  /// for the driver, and gets nothing when `stop` says that a request came.
   virtual void PrepareNextTurn(bool /*room*/,
                                const std::function<bool()>& /*stop*/) const {}
   enum class DeviceProbeStatus { kUsable, kPending, kLost };

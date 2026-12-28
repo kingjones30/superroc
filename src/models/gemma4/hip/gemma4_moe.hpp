@@ -46,8 +46,9 @@ Gemma4Status Gemma4ExpertGeluDecode(Gemma4WeightType type, const void* gate_up,
                                     hipStream_t stream);
 
 /// The same for n_rows rows (3.3b): x [n][k], ids / weights [n][n_used],
-/// y [n][k]. n_rows <= 2048. `f16`: passes of 128 rows and more run the experts
-/// on half-precision rows (LaunchGeluMoeRoutedF16) where the shape allows it.
+/// y [n][k]. n_rows <= 16384. `f16`: passes of 128 rows and more run the
+/// experts on half-precision rows (LaunchGeluMoeRoutedF16) where the shape
+/// allows it.
 Gemma4Status Gemma4ExpertGeluPrefill(
     Gemma4WeightType type, const void* gate_up, const void* down,
     const float* x, const std::int32_t* ids, const float* weights,
@@ -85,7 +86,7 @@ Gemma4Status Gemma4DenseGeluDecode(Gemma4WeightType type, const void* gate,
                                    std::uint32_t n_ff, float* y,
                                    hipStream_t stream);
 
-/// The same for n_rows rows (3.3c): x [n][k], y [n][k], n_rows <= 2048.
+/// The same for n_rows rows (3.3c): x [n][k], y [n][k], n_rows <= 16384.
 /// f16 opts into the F16-activation route (SUPERROC_G4_F16_PROMPT=2): the
 /// input and the GELU output are cast F32 -> F16 into f16 (f16_row halves
 /// per row, >= max(k, n_ff); the two casts reuse it in stream order) and

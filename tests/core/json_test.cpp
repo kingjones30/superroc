@@ -273,11 +273,33 @@ void TestDuplicateKeys() {
 
 }  // namespace
 
+// A list of numbers in a request body becomes one value for each of them.
+void TestSizeOfAValue() {
+  using superroc::json::Value;
+  static_assert(sizeof(Value) <= 48);
+  // Each kind takes the place of the one before it.
+  Value value = superroc::json::parse(R"({"a":[1,2.5,"x"]})");
+  assert(value.is_object() && value.size() == 1 && value.items().empty());
+  value.push_back(7);
+  assert(value.is_array() && value.size() == 1 && value.members().empty());
+  value["b"] = std::string("y");
+  assert(value.dump() == R"({"b":"y"})" && value.str().empty());
+  value = 3;
+  assert(value.is_number() && value.type() == Value::Type::kNumber &&
+         value.size() == 0 && value.find("b") == nullptr);
+  value = superroc::json::parse("9007199254740993");
+  assert(value.is_number() && value.type() == Value::Type::kNumber &&
+         value.dump() == "9007199254740993" && value.as_double() > 9e15);
+  value = nullptr;
+  assert(value.is_null() && value.dump() == "null" && !value.as_bool(false));
+}
+
 int main() {
   TestNumbers();
   TestNumberText();
   TestStructures();
   TestDuplicateKeys();
   TestTimeOfLargeObjects();
+  TestSizeOfAValue();
   std::cout << "Shared JSON checks passed.\n";
 }

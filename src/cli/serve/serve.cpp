@@ -43,6 +43,8 @@
 #include "src/cli/serve/recipe.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/serve/shutdown_signals.hpp"
+#include "src/cli/serve/stream_output.hpp"
+#include "src/cli/serve/think_when_stuck.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
 #include "src/core/diagnostics/linux_sysfs.h"
 #include "src/core/json.hpp"
@@ -60,6 +62,7 @@
 #include "src/cli/serve/video_jobs.hpp"
 #include "src/cli/video/video.hpp"
 #include "src/core/env.hpp"
+#include "src/core/gpu_runtime_environment.hpp"
 #include "src/models/qwen3_tts/audio.hpp"
 
 namespace superroc::cli {
@@ -212,6 +215,7 @@ void AddServerOptions(superroc::cli::ArgParser& parser, std::string* host,
                       std::size_t* max_connections,
                       std::size_t* max_request_body_bytes, std::string* api_key,
                       std::string* api_key_file, std::string* cors_origin,
+                      std::vector<std::string>* allowed_hosts,
                       ServerLogOptions* log) {
   parser.AddOption("-i", "--host", "IP", "Bind address", "Server", host);
   parser.AddOption("-p", "--port", "N", "Port to listen on", "Server", port);
@@ -233,6 +237,22 @@ void AddServerOptions(superroc::cli::ArgParser& parser, std::string* host,
                    "Send CORS headers that allow ORIGIN ('*' for any "
                    "origin); default: none",
                    "Server", cors_origin);
+  parser.AddCustomOption(
+      "", "--allowed-hosts", "NAMES",
+      "Further host names, separated by commas, under which a server on "
+      "localhost without a key answers ('*' for any); default: none",
+      "Server",
+      [allowed_hosts](std::string_view flag, std::string_view value,
+                      std::string* error) {
+        auto names = server::ParseAllowedHosts(value);
+        if (!names) {
+          *error = std::string(flag) +
+                   " must be host names separated by commas, without spaces";
+          return false;
+        }
+        *allowed_hosts = *std::move(names);
+        return true;
+      });
   parser.AddCustomOption(
       "", "--log-level", "LEVEL", kLogLevelHelp, "Logging",
       [log](std::string_view flag, std::string_view value, std::string* error) {
@@ -259,6 +279,7 @@ struct ServerOptionHelpTargets {
   std::string api_key;
   std::string api_key_file;
   std::string cors_origin;
+  std::vector<std::string> allowed_hosts;
   ServerLogOptions log;
 };
 
@@ -269,7 +290,8 @@ void AddServerOptionsForHelp(superroc::cli::ArgParser& parser,
                    include_sessions ? &targets->session_count : nullptr,
                    &targets->max_connections, &targets->max_request_body_bytes,
                    &targets->api_key, &targets->api_key_file,
-                   &targets->cors_origin, &targets->log);
+                   &targets->cors_origin, &targets->allowed_hosts,
+                   &targets->log);
 }
 
 // Split a `NAME=VALUE` CLI spec. Returns false when either side is empty.
@@ -613,6 +635,7 @@ void PrintServeHelp(std::string_view program_name,
     sampling::SamplingConfig sampling_config;
     std::string reasoning_mode = "auto";
     std::string reasoning_effort = "auto";
+    std::string think_when_stuck;
     std::string preserve_thinking = "auto";
     std::string chat_template_kwargs;
     std::int64_t reasoning_budget = -1;
@@ -648,6 +671,7 @@ void PrintServeHelp(std::string_view program_name,
     std::uint32_t cache_disk_expire_days = server::kCacheDiskExpireDays;
     bool log_progress = false;
     bool accept_any_model_name = false;
+    std::string stream_interval = "token";
     bool no_warmup = false;
     std::string trace_path;
 
@@ -708,6 +732,10 @@ void PrintServeHelp(std::string_view program_name,
         "", "--reasoning-effort", "LEVEL",
         "Default effort: auto, minimal, low, medium, high, xhigh, or max",
         "Reasoning Defaults", &reasoning_effort);
+    parser.AddOption(
+        "", "--think-when-stuck", "[=LEVEL]",
+        "Think after two failed commands (default off, bare flag uses low)",
+        "Reasoning Defaults", &think_when_stuck);
     parser.AddOption("", "--preserve-thinking", "MODE",
                      "Replay prior reasoning: on, off, or auto",
                      "Reasoning Defaults", &preserve_thinking);
@@ -771,6 +799,10 @@ void PrintServeHelp(std::string_view program_name,
     parser.AddOption("", "--min-draft-tokens", "N",
                      "Adaptive draft floor (default: 1)", "Speculative",
                      &min_draft_tokens);
+    parser.AddOption("", "--stream-interval", "VALUE",
+                     "How many tokens a streamed message carries: token, step, "
+                     "end or N (default: token)",
+                     "Scheduling", &stream_interval);
     parser.AddOption(
         "", "--draft-max-context", "N",
         "Stop drafting at this committed context; 0 = unlimited (default: 0)",
@@ -918,6 +950,11 @@ void PrintServeHelp(std::string_view program_name,
       << "      --cors-origin <ORIGIN>\n"
       << "                         Send CORS headers that allow ORIGIN ('*' "
          "for any origin); default: none\n"
+      << "      --allowed-hosts <NAMES>\n"
+      << "                         Further host names, separated by commas, "
+         "under which a server on\n"
+      << "                         localhost without a key answers ('*' for "
+         "any); default: none\n"
       << "\nLogging:\n"
       << "      --log-level <LEVEL>\n"
       << "                         " << kLogLevelHelp << "\n"
@@ -977,6 +1014,7 @@ int RunServe(std::span<const char* const> args) {
   std::string api_key;
   std::string api_key_file;
   std::string cors_origin;
+  std::vector<std::string> allowed_hosts;
   ServerLogOptions log_options;
 
   // Identify the modality only after leading server options. The selected
@@ -988,7 +1026,7 @@ int RunServe(std::span<const char* const> args) {
     AddServerOptions(parser, &host, &port,
                      include_sessions ? &session_count : nullptr,
                      &max_connections, &max_request_body_bytes, &api_key,
-                     &api_key_file, &cors_origin, &log_options);
+                     &api_key_file, &cors_origin, &allowed_hosts, &log_options);
   };
   add_server_options(server_parser);
   std::string subcommand = "llm";
@@ -1108,24 +1146,29 @@ int RunServe(std::span<const char* const> args) {
     if (plan.may_exceed_budget) {
       server::Logger::Warn("gpu", diagnostics::DescribeQueuePressure(plan));
     }
-    // Each compute queue's save area is pinned while the model loads (see
-    // PinRuntimeMemory); a soft limit below the need is raised now, up to the
-    // hard limit, which needs no privilege.
-    // One queue more than planned: a vision projector or a drafter can open
-    // a fourth (measured on Qwen4 with its projector and MTP head).
-    const std::uint32_t queues =
-        (plan.expected_queues != 0 ? plan.expected_queues
-                                   : diagnostics::kRuntimeDefaultCap + 1) +
-        1;
-    const auto memlock =
-        diagnostics::RaiseMemlockSoftLimit(diagnostics::MemlockNeedBytes(
-            queues, diagnostics::QueueSaveAreaBytes()));
-    if (memlock.failed || (memlock.capped && memlock.after < memlock.needed)) {
-      server::Logger::Warn("gpu",
-                           diagnostics::DescribeMemlockRaise(memlock, queues));
+    if (::superroc::core::QueueSaveAreasComeFromDriver()) {
+      server::Logger::Info("gpu", "event=queue_save_areas source=driver");
     } else {
-      server::Logger::Info("gpu",
-                           diagnostics::DescribeMemlockRaise(memlock, queues));
+      // Each compute queue's save area is pinned while the model loads (see
+      // PinRuntimeMemory); a soft limit below the need is raised now, up to the
+      // hard limit, which needs no privilege.
+      // One queue more than planned: a vision projector or a drafter can open
+      // a fourth (measured on Qwen4 with its projector and MTP head).
+      const std::uint32_t queues =
+          (plan.expected_queues != 0 ? plan.expected_queues
+                                     : diagnostics::kRuntimeDefaultCap + 1) +
+          1;
+      const auto memlock =
+          diagnostics::RaiseMemlockSoftLimit(diagnostics::MemlockNeedBytes(
+              queues, diagnostics::QueueSaveAreaBytes()));
+      if (memlock.failed ||
+          (memlock.capped && memlock.after < memlock.needed)) {
+        server::Logger::Warn(
+            "gpu", diagnostics::DescribeMemlockRaise(memlock, queues));
+      } else {
+        server::Logger::Info(
+            "gpu", diagnostics::DescribeMemlockRaise(memlock, queues));
+      }
     }
     // Deliberately emitted before the model opens: a load that fails or hangs
     // never reaches the INFO `event=listening` banner in HttpServer::run, so
@@ -1377,6 +1420,7 @@ int RunServe(std::span<const char* const> args) {
     sampling::SamplingConfig sampling_config;
     std::string reasoning_mode = "auto";
     std::string reasoning_effort = "auto";
+    std::string think_when_stuck;
     std::string preserve_thinking = "auto";
     std::string chat_template_kwargs;
     std::int64_t reasoning_budget = -1;
@@ -1415,6 +1459,7 @@ int RunServe(std::span<const char* const> args) {
     std::uint32_t cache_disk_expire_days = server::kCacheDiskExpireDays;
     bool log_progress = false;
     bool accept_any_model_name = false;
+    std::string stream_interval = "token";
     bool no_warmup = false;
     bool strict_warmup = false;
     bool prompt_lookup = false;
@@ -1472,6 +1517,10 @@ int RunServe(std::span<const char* const> args) {
         "", "--reasoning-effort", "LEVEL",
         "Default effort: auto, minimal, low, medium, high, xhigh, or max",
         "Reasoning Defaults", &reasoning_effort);
+    llm_parser.AddOption(
+        "", "--think-when-stuck", "[=LEVEL]",
+        "Think after two failed commands (default off, bare flag uses low)",
+        "Reasoning Defaults", &think_when_stuck);
     llm_parser.AddOption("", "--preserve-thinking", "MODE",
                          "Replay prior reasoning: on, off, or auto",
                          "Reasoning Defaults", &preserve_thinking);
@@ -1541,6 +1590,11 @@ int RunServe(std::span<const char* const> args) {
     llm_parser.AddOption("", "--min-draft-tokens", "N",
                          "Adaptive draft floor (default: 1)", "Speculative",
                          &min_draft_tokens);
+    llm_parser.AddOption(
+        "", "--stream-interval", "VALUE",
+        "How many tokens a streamed message carries: token, step, "
+        "end or N (default: token)",
+        "Scheduling", &stream_interval);
     llm_parser.AddOption(
         "", "--draft-max-context", "N",
         "Stop drafting at this committed context; 0 = unlimited (default: 0)",
@@ -1681,10 +1735,11 @@ int RunServe(std::span<const char* const> args) {
       for (const char* a : sub_args) {
         raw.emplace_back(a == nullptr ? "" : a);
       }
-      const RecipeChoice recipe_choice =
-          ParseRecipeChoice(RecipeSetting(ScanRawOption(raw, {"--recipe"})));
       const std::optional<std::string> raw_model =
           ScanRawOption(raw, {"-m", "--model"});
+      const RecipeChoice recipe_choice = SettleAutoRecipe(
+          ParseRecipeChoice(RecipeSetting(ScanRawOption(raw, {"--recipe"}))),
+          raw_model);
       AppliedRecipe applied;
       if (recipe_choice.kind == RecipeKind::kFile) {
         std::string recipe_path = recipe_choice.file;
@@ -1876,6 +1931,7 @@ int RunServe(std::span<const char* const> args) {
         }
       }
     }
+    server::stuck::NormalizeArgs(llm_parser, recipe_argv);
     if (!llm_parser.Parse(recipe_argv, &parse_err)) {
       std::cerr << "Error: " << parse_err << "\n";
       PrintServeHelp("superroc", "llm");
@@ -1889,6 +1945,13 @@ int RunServe(std::span<const char* const> args) {
       max_pending_requests_per_client = max_pending_requests;
     }
     server::SetAcceptAnyModelName(accept_any_model_name);
+    const auto stream_tokens = server::ParseStreamInterval(stream_interval);
+    if (!stream_tokens) {
+      std::cerr << "Error: --stream-interval must be token, step, end or a "
+                   "whole number of at least 1\n";
+      return 2;
+    }
+    server::DefaultStreamInterval() = *stream_tokens;
     // Read when the model loads. Without --npu, SUPERROC_NPU keeps its value.
     if (llm_parser.WasSupplied("--npu")) {
       if (npu_mode != "off" && npu_mode != "auto" && npu_mode != "on") {
@@ -1991,7 +2054,7 @@ int RunServe(std::span<const char* const> args) {
     std::vector<std::string> reasoning_notes;
     const auto* decider =
         ::superroc::core::GetEnv("SUPERROC_REASONING_DECIDER");
-    const auto reasoning_defaults =
+    auto reasoning_defaults =
         ResolveReasoningFlags({.think = reasoning_mode,
                                .effort = reasoning_effort,
                                .preserve = preserve_thinking,
@@ -2001,7 +2064,13 @@ int RunServe(std::span<const char* const> args) {
                                .decider = decider ? decider : "",
                                .template_kwargs = chat_template_kwargs},
                               &reasoning_notes, &parse_err);
-    if (!reasoning_defaults.has_value()) {
+    if (!llm_parser.WasSupplied("--think-when-stuck")) {
+      const auto* level = ::superroc::core::GetEnv("SUPERROC_THINK_WHEN_STUCK");
+      think_when_stuck = level ? level : "off";
+    }
+    if (!reasoning_defaults.has_value() ||
+        !server::stuck::Configure(think_when_stuck, &*reasoning_defaults,
+                                  &parse_err)) {
       std::cerr << "Error: " << parse_err << "\n";
       return 2;
     }
@@ -2314,6 +2383,10 @@ int RunServe(std::span<const char* const> args) {
         max_tokens < 0 ? 0 : static_cast<std::size_t>(max_tokens),
         sampling_config, SamplingOptionsSupplied(llm_parser));
     backend->set_reasoning_defaults(*reasoning_defaults);
+    if (!server::stuck::Validate(backend->reasoning_defaults(), &parse_err)) {
+      std::cerr << "Error: " << parse_err << "\n";
+      return 2;
+    }
     server::ChatRequest default_request;
     ApplyReasoningDefaults(backend->reasoning_defaults(),
                            &default_request.reasoning);
@@ -2502,6 +2575,7 @@ int RunServe(std::span<const char* const> args) {
           .max_connections = max_connections,
           .api_key = std::move(api_key),
           .cors_origin = std::move(cors_origin),
+          .allowed_hosts = std::move(allowed_hosts),
           .on_device_lost =
               [&device_lost] {
                 device_lost.store(true);

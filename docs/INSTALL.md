@@ -8,8 +8,8 @@ that depend on the distribution you run.
 
 ## Check an install before you start a server
 
-Every release carries `install.sh` at the repository root, and the archive
-runs it against its own `bin`:
+Every release carries `install.sh` at the repository root, and you can
+run it against the unpacked archive’s `bin`:
 
 ```bash
 ./install.sh /path/to/archive/bin
@@ -26,7 +26,7 @@ installs, configures or downloads anything.
 
 The release archive carries the libraries a distribution may name differently
 in its own `lib/`, next to `bin/`: ICU 74, libjpeg 8, libpng 16, libwebp and
-libcrypto 3, as the Ubuntu 24.04 sonames. `bin/superroc` finds them through an
+libsharpyuv, as the Ubuntu 24.04 sonames. `bin/superroc` finds them through an
 old-style run path relative to itself, so the archive runs where it is
 unpacked and a system-wide install copies the three directories together:
 
@@ -40,11 +40,12 @@ What is still the distribution's job:
   repository (the commands are in `INSTALL.md` inside the archive); Fedora and
   Arch have no distribution package for it, so the container below is the
   supported way to run there.
-- `libcurl.so.4`, `libgomp.so.1` and `libz.so.1`. Every desktop install has
-  them; a minimal container or a server image may not
-  (`sudo apt install libcurl4t64 libgomp1 zlib1g`,
-  `sudo dnf install libcurl libgomp zlib`,
-  `sudo pacman -S --needed curl zlib`).
+- `libcurl.so.4`, `libcrypto.so.3`, `libgomp.so.1` and `libz.so.1`. The
+  system OpenSSL 3 libraries need to match the system libcurl. On a minimal
+  installation, install the dependencies for your distribution
+  (`sudo apt install libcurl4t64 libssl3t64 libgomp1 zlib1g`,
+  `sudo dnf install libcurl openssl-libs libgomp zlib`,
+  `sudo pacman -S --needed curl openssl zlib`).
 
 `install.sh` above is the fastest way to see which of the two it is on your
 system: it names the exact missing library rather than the usual

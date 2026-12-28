@@ -1163,13 +1163,17 @@ __launch_bounds__(256) __global__ void Fp4SplitF16GemmKernel(
 /// are bit-identical to the LDS-staged kernel. kPartial leaves out the columns
 /// of 16 tokens that lie behind the last one; whole tiles are faster without
 /// the question.
-template<bool kFast, bool kSwiGLU = false, bool kPartial = false>
-__launch_bounds__(256) __global__ void Fp4RegWF16GemmKernel(
+/// kBlocks = 2 puts two row tiles in one group of 512 threads: they fetch the
+/// activation tile once instead of twice, and every output bit stays the same.
+template<bool kFast, bool kSwiGLU = false, bool kPartial = false,
+         int kBlocks = 1>
+__launch_bounds__(256 * kBlocks) __global__ void Fp4RegWF16GemmKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
     std::uint32_t order = 0, const float* __restrict__ gate_in = nullptr,
     __half* __restrict__ y16 = nullptr, std::size_t row_k = 0) {
-  constexpr int BM = 256;
+  static_assert(kBlocks == 1 || kBlocks == 2);
+  constexpr int BM = 256 * kBlocks;
   constexpr int BN = 128;
   constexpr int BK = 2;
   constexpr int kWaveRowTiles = 2;
@@ -1177,7 +1181,8 @@ __launch_bounds__(256) __global__ void Fp4RegWF16GemmKernel(
   constexpr int kBUnits = BN * BK;
   constexpr int kBPer = (kBUnits + 255) / 256;
   constexpr int kLdsChunks = BK * BN * 4;
-  constexpr int kTransposeChunks = 8 * 16 * 36 * sizeof(float) / sizeof(uint4);
+  constexpr int kTransposeChunks =
+      kBlocks * 8 * 16 * 36 * sizeof(float) / sizeof(uint4);
   constexpr int kLdsStorage =
       kLdsChunks < kTransposeChunks ? kTransposeChunks : kLdsChunks;
   __shared__ __attribute__((aligned(16))) uint4 s_lds[kLdsStorage];
@@ -1212,7 +1217,11 @@ __launch_bounds__(256) __global__ void Fp4RegWF16GemmKernel(
                              ((row_k == 0 ? k : row_k) / 32) * kBlockBytes;
   }
   static_assert(kBPer == 1, "register tile stages one activation unit");
-  const int b_tok = t_block + (tid / BK);
+  // The threads of a group share the fetch of the activation tile: 64 bytes
+  // each, or 32 bytes each where the group holds two row tiles.
+  const int b_unit = tid / kBlocks;
+  const int b_part = tid % kBlocks;
+  const int b_tok = t_block + (b_unit / BK);
   const __half* b_ptr = b_tok < static_cast<int>(batch)
                             ? x + (static_cast<std::size_t>(b_tok) * k)
                             : nullptr;
@@ -1242,13 +1251,18 @@ __launch_bounds__(256) __global__ void Fp4RegWF16GemmKernel(
       a_s1[p] = live ? (kFast ? blk[16] : blk[17]) : 0;
     }
     {
-      const int kb = kb0 + (tid % BK);
+      const int kb = kb0 + (b_unit % BK);
       if (b_ptr != nullptr && kb < num_kb) {
         const auto* src = reinterpret_cast<const uint4*>(b_ptr + (kb * 32));
-        b_data0 = src[0];
-        b_data1 = src[1];
-        b_data2 = src[2];
-        b_data3 = src[3];
+        if constexpr (kBlocks == 1) {
+          b_data0 = src[0];
+          b_data1 = src[1];
+          b_data2 = src[2];
+          b_data3 = src[3];
+        } else {
+          b_data0 = src[2 * b_part];
+          b_data1 = src[2 * b_part + 1];
+        }
       } else {
         b_data0 = make_uint4(0u, 0u, 0u, 0u);
         b_data1 = make_uint4(0u, 0u, 0u, 0u);
@@ -1267,12 +1281,17 @@ __launch_bounds__(256) __global__ void Fp4RegWF16GemmKernel(
       __builtin_memcpy(&owned_hi[p], &h[8], 32);
     }
     {
-      const int t = tid / BK;
-      const int kk = tid % BK;
-      s_b[kk][t][swizzle(t, 0)] = b_data0;
-      s_b[kk][t][swizzle(t, 1)] = b_data1;
-      s_b[kk][t][swizzle(t, 2)] = b_data2;
-      s_b[kk][t][swizzle(t, 3)] = b_data3;
+      const int t = b_unit / BK;
+      const int kk = b_unit % BK;
+      if constexpr (kBlocks == 1) {
+        s_b[kk][t][swizzle(t, 0)] = b_data0;
+        s_b[kk][t][swizzle(t, 1)] = b_data1;
+        s_b[kk][t][swizzle(t, 2)] = b_data2;
+        s_b[kk][t][swizzle(t, 3)] = b_data3;
+      } else {
+        s_b[kk][t][swizzle(t, 2 * b_part)] = b_data0;
+        s_b[kk][t][swizzle(t, 2 * b_part + 1)] = b_data1;
+      }
     }
   };
 
@@ -2795,6 +2814,18 @@ int DecideDenseTile(const void* w, const __half* x, float* out,
   }
 }
 
+// Off unless the switch is set to "1": the down product of a prompt puts two
+// row tiles in one group. Which form is faster depends on the machine: the
+// power limit, and how much each fetch from the memory costs. `superroc tune`
+// measures it. Read once.
+bool DownPairsOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_FP4_DOWN_PAIRS");
+    return e != nullptr && std::strcmp(e, "1") == 0;
+  }();
+  return on;
+}
+
 // Measured launch orders for the dense 6656-hidden shapes on the
 // register tile (every order returns the same bits); 1 elsewhere. They
 // were timed as whole sets inside real prompt passes of 2048 and 4096
@@ -2807,8 +2838,35 @@ std::uint32_t RegWOrder(std::size_t batch, std::size_t m, std::size_t k,
   }
   if (m == 4096 && k == 6656) return 8u;
   if (m == 19968 && k == 6656) return batch >= 2048 ? 6u : 8u;
-  if (m == 6656 && k == 19968) return 6u;
+  if (m == 6656 && k == 19968) return DownPairsOn() ? 6u | kRowTilePairs : 6u;
   return 1u;
+}
+
+/// Starts the register-weight kernel in the form `order` names: one row tile
+/// a group, or two of them that share the fetch of the activations (not with
+/// the SwiGLU epilogue).
+template<bool kSwiGLU, bool kPartial>
+void LaunchRegW(bool fast, std::uint32_t order, const void* w, const __half* x,
+                float* y, std::size_t batch, std::size_t m, std::size_t k,
+                hipStream_t stream, const float* gate, __half* y16,
+                std::size_t row_k) {
+  const bool pairs = !kSwiGLU && (order & kRowTilePairs) != 0;
+  const unsigned rows = pairs ? 512 : 256;
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>((m + rows - 1) / rows));
+  const auto launch = [&](auto kernel_fn) {
+    hipLaunchKernelGGL(kernel_fn, grid, dim3(rows), 0, stream, w, x, y, batch,
+                       m, k, order, gate, y16, row_k);
+  };
+  if constexpr (!kSwiGLU) {
+    if (pairs) {
+      fast ? launch((Fp4RegWF16GemmKernel<true, false, kPartial, 2>))
+           : launch((Fp4RegWF16GemmKernel<false, false, kPartial, 2>));
+      return;
+    }
+  }
+  fast ? launch((Fp4RegWF16GemmKernel<true, kSwiGLU, kPartial>))
+       : launch((Fp4RegWF16GemmKernel<false, kSwiGLU, kPartial>));
 }
 }  // namespace
 
@@ -2842,6 +2900,11 @@ std::vector<ShortRowsRule> Fp4ShortRowsRules() {
   return rules;
 }
 
+std::uint32_t Fp4RegWLaunchOrder(std::size_t batch, std::size_t m,
+                                 std::size_t k) {
+  return RegWOrder(batch, m, k, kTokGroupDefault);
+}
+
 bool Fp4DenseLaneGemmTakes(std::size_t batch, std::size_t m, std::size_t k) {
   return batch > Fp4DenseShortTokens() && LaneGemmTakes(batch, m, k);
 }
@@ -2851,7 +2914,7 @@ bool Fp4DenseLaneGemmTakes(std::size_t batch, std::size_t m, std::size_t k) {
 // GPU, products of 17,408 columns lose by that (24 instead of 17 ms, 31 with
 // pages of 4 KiB) and keep the large tile; products of up to 6,144 columns win
 // everywhere. SUPERROC_QWEN_FP4_LANE=0 turns the route off, 1 gives it every
-// width.
+// width, a larger number (6144) is the widest product it takes.
 std::size_t QwenFp4LaneMostColumns() {
   static const std::size_t most = []() -> std::size_t {
     constexpr std::size_t kAll = std::numeric_limits<std::size_t>::max();
@@ -2860,6 +2923,9 @@ std::size_t QwenFp4LaneMostColumns() {
       return 0;
     if (v != nullptr && std::strcmp(v, "1") == 0)
       return kAll;
+    if (const auto columns = v == nullptr ? 0 : std::strtoull(v, nullptr, 10);
+        columns > 1)
+      return columns;
     int device = 0;
     char bus[32] = {};
     const bool direct =
@@ -2999,19 +3065,12 @@ bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
   if (TryShortRows(Entry::kRegister, w, x, out, batch, m, k, fast, stream, k))
     return true;
   const std::uint32_t tg = RegWOrder(batch, m, k, order);
-  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
-                  static_cast<unsigned int>((m + 255) / 256));
-  const auto launch = [&](auto kernel_fn) {
-    hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w, x, out,
-                       batch, m, k, tg, static_cast<const float*>(nullptr),
-                       static_cast<__half*>(nullptr), std::size_t{0});
-  };
   if (PartialTokenTile(batch)) {
-    fast ? launch((Fp4RegWF16GemmKernel<true, false, true>))
-         : launch((Fp4RegWF16GemmKernel<false, false, true>));
+    LaunchRegW<false, true>(fast, tg, w, x, out, batch, m, k, stream, nullptr,
+                            nullptr, 0);
   } else {
-    fast ? launch((Fp4RegWF16GemmKernel<true>))
-         : launch((Fp4RegWF16GemmKernel<false>));
+    LaunchRegW<false, false>(fast, tg, w, x, out, batch, m, k, stream, nullptr,
+                             nullptr, 0);
   }
   return true;
 }
@@ -3026,17 +3085,8 @@ bool Fp4RegWF16GemmPart(const void* w, std::size_t row_k, const __half* x,
   }
   // The order of the whole matrix is the best one for its parts too.
   const std::uint32_t tg = RegWOrder(batch, m, row_k, order);
-  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
-                  static_cast<unsigned int>((m + 255) / 256));
-  if (fast) {
-    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<true>), grid, dim3(kThreads), 0,
-                       stream, w, x, out, batch, m, k, tg, nullptr, nullptr,
-                       row_k);
-  } else {
-    hipLaunchKernelGGL((Fp4RegWF16GemmKernel<false>), grid, dim3(kThreads), 0,
-                       stream, w, x, out, batch, m, k, tg, nullptr, nullptr,
-                       row_k);
-  }
+  LaunchRegW<false, false>(fast, tg, w, x, out, batch, m, k, stream, nullptr,
+                           nullptr, row_k);
   return true;
 }
 
@@ -3053,19 +3103,12 @@ bool Fp4RegWUpSwiGLUGemm(const void* w, const __half* x, const float* gate,
     return true;
   }
   const std::uint32_t tg = RegWOrder(batch, m, k, order);
-  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
-                  static_cast<unsigned int>((m + 255) / 256));
-  const auto launch = [&](auto kernel_fn) {
-    hipLaunchKernelGGL(kernel_fn, grid, dim3(kThreads), 0, stream, w, x,
-                       nullptr, batch, m, k, tg, gate, out,
-                       std::size_t{0});
-  };
   if (PartialTokenTile(batch)) {
-    fast ? launch((Fp4RegWF16GemmKernel<true, true, true>))
-         : launch((Fp4RegWF16GemmKernel<false, true, true>));
+    LaunchRegW<true, true>(fast, tg, w, x, nullptr, batch, m, k, stream, gate,
+                           out, 0);
   } else {
-    fast ? launch((Fp4RegWF16GemmKernel<true, true>))
-         : launch((Fp4RegWF16GemmKernel<false, true>));
+    LaunchRegW<true, false>(fast, tg, w, x, nullptr, batch, m, k, stream, gate,
+                            out, 0);
   }
   return true;
 }

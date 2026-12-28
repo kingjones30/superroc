@@ -874,6 +874,36 @@ void FilesOfOtherServers() {
   Expect(!keeps(2), "a damaged file names no pack: it goes");
 }
 
+/// A stored file never changes, so what another server's file names is read
+/// from the disk once and not again for every chat that is evicted.
+void FilesOfOtherServersAreReadOnce() {
+  const TemporaryDirectory directory;
+  const ChatRunner runner;
+  ContinuationDiskStore store(Options(directory.path(), true, 20 * kMiB));
+  Expect(Save(store, runner, Turn(80, 0)), "a chat is saved");
+  std::ifstream stored(Files(directory.path(), ".kvs").front(),
+                       std::ios::binary);
+  std::string bytes((std::istreambuf_iterator<char>(stored)), {});
+  const auto write = [&](const char* name, std::uint32_t version) {
+    std::memcpy(bytes.data() + 8, &version, sizeof(version));
+    std::ofstream(directory.path() / name, std::ios::binary) << bytes;
+  };
+  const auto evict_all = [&](std::uint64_t first) {
+    const auto packs = Files(directory.path(), ".kvp");
+    for (std::uint64_t chat = first; chat < first + 12; ++chat)
+      (void)Save(store, runner, Apart(chat));
+    return std::ranges::none_of(
+        packs, [](const auto& pack) { return std::filesystem::exists(pack); });
+  };
+  write("of-another-server.kvs", 2);
+  Expect(evict_all(800), "the packs go with their chats");
+  // A later format under the same name would stop that if it were read.
+  write("of-another-server.kvs", 4);
+  Expect(evict_all(900), "the file is not read a second time");
+  write("of-a-third-server.kvs", 4);
+  Expect(!evict_all(1000), "a new file is");
+}
+
 /// A copy over the staging budget is not restored and nothing else is lost.
 void StagingRefusesLargeCopy() {
   const TemporaryDirectory directory;
@@ -921,6 +951,7 @@ int main() {
   BudgetKeepsOldEntry();
   BusyDirectoryKeepsEntries();
   FilesOfOtherServers();
+  FilesOfOtherServersAreReadOnce();
   StagingRefusesLargeCopy();
   std::cout << "continuation disk store shared tests passed\n";
   return 0;

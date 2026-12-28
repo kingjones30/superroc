@@ -859,6 +859,26 @@ void TestAnswerWatchEndsTheThought() {
          "a thought that ended is not watched any more");
 }
 
+void TestWholeNumberWatchAcrossTokens() {
+  auto guard = std::make_shared<ReasoningLoopGuard>(*AnswerGuard(2, 0));
+  auto texts = std::make_shared<superroc::sampling::TokenTexts>();
+  for (const auto text :
+       {"", "", "", "", "", "answer is 12", ":", "45. ", "50. ", " minutes."})
+    texts->Add(text);
+  guard->texts = texts;
+  SamplingConfig config;
+  config.reasoning_loop_guard = guard;
+  config.Validate();
+  SamplerState sampler(config);
+  sampler.Accept(std::vector<TokenId>{5, 6, 7, 5, 6});
+  Expect(!sampler.ForcedToken(), "wait for the rest of the time");
+  sampler.Accept(8);
+  Expect(!sampler.AnswerWatchFired(), "12:45 and 12:50 disagree");
+  sampler.Accept(std::vector<TokenId>{5, 9, 5, 9});
+  Expect(sampler.AnswerWatchFired() && sampler.ForcedToken() == TokenId{4},
+         "two later whole numbers still end the thought");
+}
+
 void TestReasoningDecider() {
   using superroc::ReasoningDecider;
   using superroc::sampling::ReasoningAnswerRule;
@@ -872,6 +892,14 @@ void TestReasoningDecider() {
   texts->Add("small step may suffice. " + std::string(200, ' '));
   texts->Add("We can check it. " + std::string(200, ' '));
   texts->Add("is correct. " + std::string(200, ' '));
+  texts->Add("Incor");
+  texts->Add("rect an");
+  texts->Add("swer: B");
+  texts->Add("." + std::string(200, ' '));
+  const auto alternate = static_cast<TokenId>(texts->size());
+  texts->Add("Answer: C." + std::string(200, ' '));
+  const auto question = static_cast<TokenId>(texts->size());
+  texts->Add("Answer: B?");
   const auto config = [&](ReasoningDecider mode) {
     auto guard = std::make_shared<ReasoningLoopGuard>(*Guard(0, 0, 0, {4, 3}));
     guard->texts = texts;
@@ -887,6 +915,17 @@ void TestReasoningDecider() {
   };
   for (const auto mode :
        {ReasoningDecider::kObserve, ReasoningDecider::kClose}) {
+    SamplerState prefix(config(mode));
+    prefix.Accept(std::vector<TokenId>{0, 0});
+    auto fork = prefix;
+    fork.Accept(std::vector<TokenId>{8, 9, 10, 11, 0});
+    Expect(!fork.decider().choice_at && !fork.ForcedToken(),
+           "a split rejection cannot end the speculative thought");
+    prefix.Accept(0);
+    Expect(prefix.decider().choice_at == 3 &&
+               prefix.ForcedToken().has_value() ==
+                   (mode == ReasoningDecider::kClose),
+           "a speculative rejection leaves the original choice intact");
     SamplerState articles(config(mode));
     articles.Accept(std::vector<TokenId>{1, 2, 5, 1, 2, 5, 1, 2});
     Expect(!articles.ForcedToken() && !articles.decider().choice_at,
@@ -911,10 +950,14 @@ void TestReasoningDecider() {
   observe.Accept(three);
   auto rejected = active;
   rejected.Accept(three);
-  Expect(observe.decider().choice_at == 3 && !observe.ForcedToken() &&
+  Expect(observe.decider().choice_peak == 3 &&
+             !observe.decider().choice_changed &&
+             observe.decider().choice_at == 3 && !observe.ForcedToken() &&
              !observe.decider().choice_closed && !observe.AnswerWatchFired(),
          "observation reports a choice and leaves the draw alone");
-  Expect(rejected.ForcedToken() == 4 && rejected.decider().choice_closed &&
+  Expect(!rejected.decider().choice_peak &&
+             !rejected.decider().choice_changed &&
+             rejected.ForcedToken() == 4 && rejected.decider().choice_closed &&
              !rejected.AnswerWatchFired() && !rejected.LoopGuardFired() &&
              !active.ForcedToken() && !active.decider().choice_at,
          "a speculative copy never publishes a decision to the source");
@@ -928,12 +971,38 @@ void TestReasoningDecider() {
   active.ResetHistory(three);
   Expect(!active.decider().choice_at && !active.decider().choice_closed,
          "prompt tokens never enter the classifier");
+  observe.Accept(std::vector<TokenId>{alternate, 3, alternate});
+  Expect(
+      observe.decider().choice_peak == 3 && !observe.decider().choice_changed,
+      "observation stops at the first signal");
+  observe.ResetHistory(three);
+  observe.Accept(question);
+  Expect(!observe.decider().choice_peak && !observe.decider().choice_changed,
+         "reset clears the summary and questions are not statements");
+  observe.ResetHistory({});
+  observe.Accept(std::vector<TokenId>{0, 0});
+  auto fork = observe;
+  fork.Accept(std::vector<TokenId>{alternate, 3, 0, 0, 0});
+  Expect(fork.decider().choice_peak == 2 && fork.decider().choice_changed &&
+             !fork.decider().choice_at && !fork.ForcedToken() &&
+             !observe.decider().choice_changed,
+         "a switch preserves the peak across a natural end only in the copy");
+  fork.ResetHistory({});
+  Expect(!fork.decider().choice_peak && !fork.decider().choice_changed,
+         "a new request inherits neither observation");
   auto limited = config(ReasoningDecider::kClose);
   limited.reasoning_budget = Budget(2);
   SamplerState budget(limited);
   budget.Accept(std::vector<TokenId>{0, 0});
   Expect(budget.ReasoningBudgetFired() && !budget.decider().choice_at,
          "a shorter budget wins");
+  limited = config(ReasoningDecider::kObserve);
+  limited.reasoning_budget = Budget(2);
+  SamplerState cut(limited);
+  cut.Accept(std::vector<TokenId>{0, alternate, 3});
+  Expect(cut.ReasoningBudgetFired() && cut.decider().choice_peak == 1 &&
+             !cut.decider().choice_changed && !cut.decider().choice_at,
+         "only cues read before the budget took over are reported");
 }
 
 void TestDeciderLoops() {
@@ -956,7 +1025,8 @@ void TestDeciderLoops() {
     sampler.Accept(block);
     const auto report = sampler.decider();
     const bool enabled = mode != ReasoningDecider::kOff;
-    Expect(report.repeated_at == (enabled ? 40U : 0U) &&
+    Expect(!report.choice_peak && !report.choice_changed &&
+               report.repeated_at == (enabled ? 40U : 0U) &&
                report.stalled_at == (enabled ? 80U : 0U) &&
                report.period == (enabled ? 20U : 0U),
            "a pair and a stalled run have separate observations");
@@ -1001,6 +1071,47 @@ void TestGreedyBlockGuard() {
          "the rest of the forced end stays guarded");
   sampler.Accept(3);
   Expect(!sampler.LoopGuardCanForce(), "the answer can draft again");
+}
+
+// A matching last token is only a candidate. A shorter false period must
+// not hide the full one, including after an earlier abandoned pair.
+void TestDeciderPeriodSearch() {
+  using superroc::ReasoningDecider;
+  for (const auto mode :
+       {ReasoningDecider::kObserve, ReasoningDecider::kLoops}) {
+    auto guard = std::make_shared<ReasoningLoopGuard>(*Guard(2, 5, 4));
+    guard->answer.decider = mode;
+    SamplingConfig config;
+    config.reasoning_loop_guard = guard;
+    SamplerState state(config);
+    state.Accept(std::vector<TokenId>{9, 8, 9, 8, 100});
+    Expect(state.decider().repeated_at == 4 && !state.ForcedToken(),
+           "an early pair is observed without forcing");
+    const std::vector<TokenId> block{10, 11, 12, 13, 12};
+    for (int i = 0; i < 3; ++i)
+      state.Accept(block);
+    state.Accept(std::span(block).first(4));
+    auto other = state;
+    other.Accept(14);
+    Expect(!other.decider().stalled_at && !other.ForcedToken(),
+           "a speculative mismatch is not a full run");
+    state.Accept(12);
+    const auto report = state.decider();
+    Expect(report.repeated_at == 4 && report.stalled_at == 25 &&
+               report.period == 5 &&
+               state.ForcedToken().has_value() ==
+                   (mode == ReasoningDecider::kLoops),
+           "a false period two cannot mask a period five run");
+
+    auto pair = std::make_shared<ReasoningLoopGuard>(*Guard(1, 4, 2));
+    pair->answer.decider = mode;
+    config.reasoning_loop_guard = pair;
+    SamplerState twice(config);
+    twice.Accept(std::vector<TokenId>{21, 22, 23, 24, 21, 22, 23, 24});
+    Expect(twice.decider().repeated_at == 8 &&
+               twice.decider().stalled_at == 8 && twice.decider().period == 4,
+           "two repeats can produce both events on the same token");
+  }
 }
 
 void TestDeciderLongHistory() {
@@ -2308,9 +2419,11 @@ int main() {
   TestLoopGuardWithBudget();
   TestLoopGuardPeriodParsing();
   TestAnswerWatchEndsTheThought();
+  TestWholeNumberWatchAcrossTokens();
   TestReasoningDecider();
   TestDeciderLoops();
   TestGreedyBlockGuard();
+  TestDeciderPeriodSearch();
   TestDeciderLongHistory();
   TestDeciderSkipsJsonData();
   TestAnswerWatchBesideTheOthers();

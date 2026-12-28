@@ -78,6 +78,11 @@ int main() {
           : e < 8
               ? static_cast<float>(e) * unit
               : std::ldexp(static_cast<float>(8 + (e & 7)), e / 8 - 1) * unit;
+      const float selected =
+          core::Fp4ScaleSelect(steps, static_cast<std::uint8_t>(e));
+      Check(std::bit_cast<std::uint32_t>(selected) ==
+                std::bit_cast<std::uint32_t>(scale),
+            "scale selection", set, e);
       std::vector<std::uint8_t> block(18);
       for (int i = 0; i < 16; ++i) {
         block[static_cast<std::size_t>(i)] =
@@ -112,10 +117,39 @@ int main() {
         "no such set", core::kFp4StepSetCount + 1, 0);
   Check(core::SelectFp4Steps(1), "select back", 1, 0);
   std::string error;
-  Check(core::ClaimFp4Steps(2, &error), "claim", 2, 0);
+  // Fail an update at one code object and its rollback at another.
+  // A retry for the old set must repair the stale object before succeeding.
+  static bool fail = false;
+  static int writes = 0;
+  static const core::Fp4Steps* installed = nullptr;
+  static core::Fp4StepsSite first([](const core::Fp4Steps& steps) {
+    return !fail || &steps != &core::kFp4StepSets[0];
+  });
+  static core::Fp4StepsSite second([](const core::Fp4Steps& steps) {
+    ++writes;
+    if (fail && &steps == &core::kFp4StepSets[1])
+      return false;
+    installed = &steps;
+    return true;
+  });
+  Check(!core::ClaimFp4Steps(0, &error) && !error.empty(), "zero claim", 0, 0);
+  Check(core::SelectFp4Steps(2), "prime sites", 2, 0);
+  fail = true;
+  Check(!core::SelectFp4Steps(1) && core::CurrentFp4Steps() == 2 &&
+            installed == &core::kFp4StepSets[0],
+        "partial rollback", 2, 0);
+  Check(!core::ClaimFp4Steps(2, &error), "stale constant refused", 2, 0);
+  fail = false;
+  Check(core::ClaimFp4Steps(2, &error) && installed == &core::kFp4StepSets[1],
+        "repair on retry", 2, 0);
+  const int repaired = writes;
+  Check(core::SelectFp4Steps(2) && writes == repaired, "clean fast path", 2, 0);
   Check(core::ClaimFp4Steps(2, &error), "claim again", 2, 0);
   Check(!core::ClaimFp4Steps(1, &error) && !error.empty(), "refuse", 1, 0);
   Check(!core::ClaimFp4Steps(3, &error), "refuse", 3, 0);
+  Check(!core::SelectFp4Steps(3) && core::CurrentFp4Steps() == 2 &&
+            writes == repaired,
+        "direct selection respects claim", 3, 0);
   std::printf(failures == 0 ? "fp4_steps_test: all equal\n"
                             : "fp4_steps_test: %d failures\n",
               failures);

@@ -8,7 +8,7 @@
 #   1  the GPU is an AMD gfx1151 part and the kernel driver is up
 #   2  the ROCm runtime is 7.2 and its libraries resolve
 #   3  every library bin/superroc needs is found (the package carries its own
-#      ICU/libjpeg/libpng/libwebp/libcrypto in lib/, so only the ROCm and base
+#      ICU/libjpeg/libpng/libwebp/libsharpyuv in lib/, so only the ROCm and base
 #      system libraries can be missing)
 #   4  total memory
 #
@@ -37,7 +37,8 @@ say_fix() {  # say_fix SONAME... - one fix block per missing library
       libicuuc.so.74|libicui18n.so.74|libicudata.so.74) deb=libicu74; arch=icu ;;
       libjpeg.so.8)        deb=libjpeg-turbo8; arch=libjpeg-turbo ;;
       libpng16.so.16)      deb=libpng16-16t64; arch=libpng ;;
-      libwebp.so.7|libsharpyuv.so.0) deb=libwebp7; arch=libwebp ;;
+      libwebp.so.7)        deb=libwebp7; arch=libwebp ;;
+      libsharpyuv.so.0)    deb=libsharpyuv0; arch=libwebp ;;
       libcrypto.so.3)      deb=libssl3t64; arch=openssl ;;
       libcurl.so.4)        deb=libcurl4t64; arch=curl ;;
       libgomp.so.1)        deb=libgomp1; arch=gcc-libs ;;
@@ -95,11 +96,12 @@ if [ ! -x "$bin" ]; then
   exit 1
 fi
 unset LD_LIBRARY_PATH
-version=$("$bin" --version 2>&1 | head -1)
-case $version in
-  "Super Roc "*) ;;
-  *) version="cannot start it: $version" ;;
-esac
+started=no
+if output=$("$bin" --version 2>&1); then
+  case $output in "Super Roc "*) started=yes ;; esac
+fi
+version=$(printf '%s\n' "$output" | head -1)
+[ "$started" = yes ] || version="cannot start it: $version"
 echo "binary: $bin ($version)"
 echo
 
@@ -131,11 +133,21 @@ fi
 # 2 ROCm runtime
 rocm_ver=unknown
 [ -r /opt/rocm/.info/version ] && rocm_ver=$(cat /opt/rocm/.info/version)
-rocm_lib=$(ldd "$bin" 2>/dev/null | grep -w libamdhip64.so.7 | awk '{print $3}')
+# Use a single loader snapshot for both checks and retain its exit status.
+loader_ok=no
+if deps=$(LC_ALL=C ldd "$bin" 2>&1); then loader_ok=yes; fi
+rocm_lib=$(printf '%s\n' "$deps" | awk '$1 == "libamdhip64.so.7" && $2 == "=>" && $3 ~ /^\// {print $3; exit}')
+case $rocm_ver in
+  7.2|7.2.*|7.2-*) supported=yes ;;
+  *) supported=no ;;
+esac
 if [ "$rocm_ver" = unknown ]; then
   fail=$((fail + 1)); report 2 FAIL "ROCm runtime (no /opt/rocm/.info/version)"; fix_rocm
-elif [ "${rocm_ver#7.2}" = "$rocm_ver" ]; then
+elif [ "$supported" = no ]; then
   fail=$((fail + 1)); report 2 FAIL "ROCm runtime 7.2 (found $rocm_ver)"; fix_rocm
+elif [ "$loader_ok" = no ]; then
+  fail=$((fail + 1)); report 2 FAIL "ROCm runtime $rocm_ver (ldd failed)"
+  echo "  check: ldd \"$bin\""
 elif [ -z "$rocm_lib" ]; then
   fail=$((fail + 1)); report 2 FAIL "ROCm runtime $rocm_ver (libamdhip64.so.7 not found)"; fix_rocm
 else
@@ -143,11 +155,17 @@ else
 fi
 
 # 3 libraries
-missing=$(ldd "$bin" 2>/dev/null | awk '/not found/ {print $1}')
-total=$(ldd "$bin" 2>/dev/null | grep -c '=>')
+missing=$(printf '%s\n' "$deps" | awk '$2 == "=>" && $3 == "not" && $4 == "found" {print $1}')
+total=$(printf '%s\n' "$deps" | awk '$2 == "=>" && $3 ~ /^\// {n++} END {print n+0}')
 if [ -n "$missing" ]; then
   fail=$((fail + 1)); report 3 FAIL "binary libraries ($total resolved, missing: $(echo $missing))"
   say_fix $missing
+elif [ "$loader_ok" = no ] || [ "$total" -eq 0 ]; then
+  fail=$((fail + 1)); report 3 FAIL "binary libraries (could not verify dependencies)"
+  echo "  check: ldd \"$bin\""
+elif [ "$started" != yes ]; then
+  fail=$((fail + 1)); report 3 FAIL "binary libraries ($total resolved, startup failed)"
+  echo "  check: \"$bin\" --version"
 else
   pass=$((pass + 1)); report 3 PASS "binary libraries ($total resolved, 0 missing)"
 fi

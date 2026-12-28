@@ -132,6 +132,27 @@ constexpr
 #endif
 }
 
+/// The scale that byte `e` names. For unrolled loops: selects between the two
+/// bit patterns so a different scale in each lane need not split the wave.
+#if defined(__HIP_DEVICE_COMPILE__)
+__attribute__((host)) __attribute__((device)) __inline__
+    __attribute__((always_inline))
+#else
+inline
+#endif
+    float Fp4ScaleSelect(const Fp4Steps& steps, std::uint8_t e) noexcept {
+  const std::uint32_t byte = e <= 0x7EU ? e : 0U;
+  const std::uint32_t bits = byte << 20U;
+  // For exponent zero, add the implicit leading one at exponent one,
+  // then subtract that power of two exactly. Other bytes subtract zero.
+  constexpr std::uint32_t unit = 1U << 23U;
+  const std::uint32_t bias = steps.float_exponent << 23U;
+  const std::uint32_t encoded = bits + bias + (bits < unit ? unit : 0U);
+  const std::uint32_t correction = bits < unit ? bias + unit : 0U;
+  return __builtin_bit_cast(float, encoded) -
+         __builtin_bit_cast(float, correction);
+}
+
 }  // namespace superroc::core
 
 #if defined(__HIP__) || defined(__HIPCC__)

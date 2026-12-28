@@ -6,6 +6,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -47,6 +48,13 @@ public:
   std::size_t sessions{1};
   bool client_left{false};
   bool loses_a_token{false};
+  bool report_origins{false};
+  bool add_bos{true};
+  bool missing_first_time{false};
+  using Scores = superroc::server::ScoredTexts;
+  std::shared_ptr<Scores> scores = std::make_shared<Scores>();
+  std::shared_ptr<Scores> scored_texts() const override { return scores; }
+  double adjustment{0.0};
 
   static double Number(std::uint32_t before, std::uint32_t token) {
     return -(0.001 * before + 0.1 * token);
@@ -59,12 +67,12 @@ public:
     return std::vector<SessionState>(sessions);
   }
   std::size_t count_tokens(std::string_view text) const override {
-    return text.size() + 1;
+    return text.size() + (add_bos ? 1 : 0);
   }
   std::optional<Ids> tokenize(std::string_view text,
                               bool add_special) const override {
     Ids ids;
-    if (add_special)
+    if (add_special && add_bos)
       ids.push_back(1);
     for (const char c : text)
       ids.push_back(static_cast<unsigned char>(c));
@@ -139,6 +147,21 @@ public:
     if (loses_a_token)
       result.tokens.pop_back();
     result.completion_tokens = result.tokens.size();
+    result.prefill_tokens = result.prompt_tokens;
+    result.prefill_ms = 3.0;
+    result.decode_ms = sampling.given ? 11.0 : 5.0;
+    if (missing_first_time && calls.size() == 1)
+      result.prefill_ms = result.decode_ms = 0.0;
+    if (report_origins) {
+      result.draft_rounds = 1;
+      if (sampling.given) {
+        result.draft_tokens = result.grammar_tokens = 2;
+        result.draft_accepted_tokens = result.grammar_accepted_tokens = 2;
+      } else {
+        result.draft_tokens = result.lookup_tokens = 3;
+        result.draft_accepted_tokens = result.lookup_accepted_tokens = 1;
+      }
+    }
     auto before = prompt.back();
     for (const auto token : result.tokens) {
       // A control token has no text in a reply.
@@ -149,7 +172,7 @@ public:
         auto& report = result.token_logprobs.emplace_back();
         report.token = token;
         report.text = text;
-        report.logprob = Number(before, token);
+        report.logprob = Number(before, token) + adjustment;
         for (std::uint32_t i = 0; i < sampling.logprobs_top_n; ++i)
           report.top.push_back({token + i, report.logprob - i,
                                 std::string(1, static_cast<char>(token + i))});
@@ -175,6 +198,30 @@ CompletionSet Scoring(std::vector<RawPrompt> prompts, std::uint32_t top_n) {
   set.sampling.temperature = 0.7F;
   set.sampling.repeat_penalty = 1.3F;
   return set;
+}
+
+void TestDraftOrigins() {
+  FakeBackend backend;
+  backend.report_origins = true;
+  auto set = Scoring({{.text = "abc"}}, 1);
+  const auto scores = RunCompletionSet(backend, set);
+  Expect(scores.total.completion_tokens == 0 &&
+             scores.total.draft_rounds == 1 && scores.total.draft_tokens == 2 &&
+             scores.total.grammar_tokens == 2 &&
+             scores.total.grammar_accepted_tokens == 2 &&
+             scores.total.lookup_tokens == 0,
+         "known prompt tokens retain their grammar counters");
+  set.generate = true;
+  set.max_tokens = 4;
+  set.copies = 2;
+  set.cache_prompt = false;
+  const auto reply = RunCompletionSet(backend, set);
+  const auto& total = reply.total;
+  Expect(total.completion_tokens == 8 && total.draft_rounds == 3 &&
+             total.draft_tokens == 8 && total.draft_accepted_tokens == 4 &&
+             total.grammar_tokens == 2 && total.grammar_accepted_tokens == 2 &&
+             total.lookup_tokens == 6 && total.lookup_accepted_tokens == 2,
+         "scoring counts once, lookup counts once per reply");
 }
 
 void TestPromptForms() {
@@ -327,6 +374,187 @@ void TestOrderAndCopies() {
          "without logprobs the prompt is only repeated");
 }
 
+void TestEchoCopies() {
+  FakeBackend backend;
+  backend.sessions = 3;
+  auto set = Scoring({{.text = "abc"}, {.text = "abX"}}, 2);
+  set.copies = 8;
+  set.max_tokens = 2;
+  set.generate = true;
+  const auto reply = RunCompletionSet(backend, set);
+  Expect(reply.choices.size() == 16 && backend.calls.size() == 18,
+         "score each prompt once, then generate each copy");
+  for (std::size_t i = 0; i < reply.choices.size(); ++i) {
+    const auto& choice = reply.choices.items()[i];
+    const auto& log = *choice.find("logprobs");
+    const auto& offsets = log.find("text_offset")->items();
+    Expect(choice.find("text")->str() == set.prompts[i / 8].text + "zz" &&
+               log.find("tokens")->size() == 5 && offsets.size() == 5 &&
+               offsets[3].as_double() == 3 && offsets[4].as_double() == 4,
+           "scores stay with the right prompt across queued replies");
+  }
+}
+
+void TestSharedPromptScores() {
+  FakeBackend backend;
+  backend.sessions = 3;
+  auto set = Scoring({{.text = "abc"}, {.text = "wx"}}, 2);
+  set.generate = true;
+  set.max_tokens = 2;
+  set.copies = 4;
+  const auto first = RunCompletionSet(backend, set);
+  Expect(first.choices.items().size() == 8 && backend.most_open == 3 &&
+             backend.calls.size() == 10,
+         "score each prompt once while copies overlap");
+  for (std::size_t i = 0; i < 8; ++i) {
+    const auto& row = first.choices.items()[i];
+    const std::string expected = i < 4 ? "abczz" : "wxzz";
+    const auto* logs = row.find("logprobs");
+    const auto& words = logs->find("tokens")->items();
+    const auto& offsets = logs->find("text_offset")->items();
+    Expect(row.find("text")->str() == expected &&
+               words.size() == expected.size() &&
+               offsets.size() == words.size(),
+           "prompt and suffix appear once in each answer");
+    for (std::size_t j = 0; j < words.size(); ++j)
+      Expect(words[j].str() == expected.substr(j, 1) &&
+                 offsets[j].as_double() == j,
+             "offsets continue through the generated suffix");
+  }
+  const auto cached = RunCompletionSet(backend, set);
+  Expect(cached.choices.dump() == first.choices.dump() &&
+             backend.calls.size() == 18,
+         "warm prompt scores preserve all choices");
+  set.cache_prompt = false;
+  const auto fresh = RunCompletionSet(backend, set);
+  Expect(fresh.choices.dump() == first.choices.dump() &&
+             backend.calls.size() == 28,
+         "explicit cache opt-out still reads each prompt");
+}
+
+void TestModelChange() {
+  FakeBackend backend;
+  auto set = Scoring({{.text = "abc"}}, 2);
+  const auto first = RunCompletionSet(backend, set).choices.dump();
+  // The served name and token ids are the same after a quant swap.
+  backend.scores = std::make_shared<FakeBackend::Scores>();
+  backend.adjustment = -1.0;
+  const auto next = RunCompletionSet(backend, set).choices.dump();
+  Expect(backend.calls.size() == 2 && first != next,
+         "a replacement model must score the same text again");
+  Expect(RunCompletionSet(backend, set).choices.dump() == next &&
+             backend.calls.size() == 2,
+         "the replacement still reuses its own scores");
+
+  for (bool cache : {true, false}) {
+    set.cache_prompt = cache;
+    set.prompts = {{.text = "more"}};
+    bool retriable = false;
+    try {
+      (void)RunCompletionSet(backend, set, [&](const Backend::Result&) {
+        backend.scores = std::make_shared<FakeBackend::Scores>();
+        backend.adjustment -= 1.0;
+      });
+    } catch (const superroc::server::TextGenerationError& error) {
+      retriable = error.http_status() == 503;
+    }
+    Expect(retriable, "a reload during scoring requires a fresh request");
+    const auto calls = backend.calls.size();
+    set.cache_prompt = true;
+    (void)RunCompletionSet(backend, set);
+    Expect(backend.calls.size() == calls + 1,
+           "late scores cannot populate a replacement model's cache");
+  }
+}
+
+void TestEmptyEcho() {
+  FakeBackend backend;
+  for (bool bos : {false, true}) {
+    backend.add_bos = bos;
+    const auto empty = RunCompletionSet(backend, Scoring({{.text = ""}}, 1));
+    const auto& choice = empty.choices.items().at(0);
+    Expect(backend.calls.empty() && choice.find("text")->str().empty() &&
+               empty.total.prompt_tokens == (bos ? 1U : 0U) &&
+               choice.find("logprobs")->find("tokens")->items().empty(),
+           "empty echo has no visible scores with or without a BOS");
+  }
+}
+
+void TestSetTimings() {
+  FakeBackend backend;
+  CompletionSet set;
+  set.prompts = {{.text = "abc"}};
+  set.copies = 3;
+  set.max_tokens = 1;
+  const auto singles = RunCompletionSet(backend, set).total;
+  Expect(singles.completion_tokens == 3 && singles.decode_ms == 0.0,
+         "three independent single tokens have no decode interval");
+  set.max_tokens = 2;
+  const auto timed = RunCompletionSet(backend, set).total;
+  Expect(timed.prompt_tokens == 4 && timed.prefill_tokens == 12 &&
+             timed.prefill_ms == 9.0 && timed.completion_tokens == 6 &&
+             timed.decode_ms == 15.0,
+         "measure all generated copies, charge prompt usage once");
+  set.echo = true;
+  set.sampling.logprobs = true;
+  const auto echoed = RunCompletionSet(backend, set).total;
+  Expect(echoed.completion_tokens == 6 && echoed.decode_ms == 15.0 &&
+             echoed.prefill_ms == 12.0 && echoed.prefill_tokens == 13,
+         "scoring a prompt adds no generated tokens or decode time");
+  FakeBackend missing;
+  missing.missing_first_time = true;
+  set.echo = false;
+  const auto partial = RunCompletionSet(missing, set).total;
+  Expect(partial.completion_tokens == 6 && partial.decode_ms == 0.0 &&
+             partial.prefill_tokens == 12 && partial.prefill_ms == 0.0,
+         "later copies cannot restore missing timings");
+}
+
+void TestScoreLifetime() {
+  using Cache = superroc::server::ScoredTexts;
+  using Reports = std::vector<Cache::Report>;
+  Cache cache;
+  const Ids ids{1, 2, 3};
+  Reports reports(3);
+  reports[1].top.resize(3);
+  reports[1].text = "original";
+  auto original = std::make_shared<const Reports>(reports);
+  cache.Keep(ids, original, 3);
+  Reports prefix;
+  auto active = cache.Find(ids, 3, prefix);
+  Expect(active && active == original && prefix.empty(),
+         "complete hit borrows the same scores");
+  original.reset();
+  Expect(!cache.Find(ids, 1, prefix) && prefix.size() == 3 &&
+             prefix[1].top.size() == 1 && (*active)[1].top.size() == 3,
+         "asking for fewer alternatives leaves live readers unchanged");
+  Expect(!cache.Find(Ids{1, 2}, 3, prefix) && prefix.size() == 2,
+         "a shorter query never exposes a cached suffix");
+  Expect(!cache.Find(Ids{1, 2, 7}, 3, prefix) && prefix.size() == 2,
+         "a different ending gets only the common prefix");
+  Expect(!cache.Find(ids, 4, prefix) && prefix.empty(),
+         "too few alternatives clears the scratch prefix");
+  reports[1].text = "replacement";
+  const auto newer = std::make_shared<const Reports>(reports);
+  std::thread writer([&] {
+    for (int i = 0; i < 200; ++i)
+      cache.Keep(ids, newer, 3);
+  });
+  for (int i = 0; i < 200; ++i) {
+    auto current = cache.Find(ids, 3, prefix);
+    Expect(current == active || current == newer,
+           "the cache returns one complete snapshot");
+  }
+  writer.join();
+  Expect(cache.Find(ids, 3, prefix) == newer && (*active)[1].text == "original",
+         "new readers see replacement while old readers retain their scores");
+  const Ids full(Cache::kMaxTokens, 9);
+  cache.Keep(full, std::make_shared<const Reports>(full.size()), 0);
+  Expect(!cache.Find(ids, 3, prefix) && prefix.empty() &&
+             (*active)[1].top.size() == 3,
+         "eviction cannot invalidate a reader");
+}
+
 void TestWhatGoesWrong() {
   FakeBackend backend;
   backend.client_left = true;
@@ -356,11 +584,18 @@ void TestWhatGoesWrong() {
 }  // namespace
 
 int main() {
+  TestDraftOrigins();
   TestPromptForms();
   TestScoresAGivenText();
   TestTokenIdsAsTheyAre();
   TestSharedStartIsReadOnce();
   TestOrderAndCopies();
+  TestEchoCopies();
+  TestSharedPromptScores();
+  TestScoreLifetime();
+  TestModelChange();
+  TestEmptyEcho();
+  TestSetTimings();
   TestWhatGoesWrong();
   std::cout << "completion_set_test: ok\n";
   return 0;

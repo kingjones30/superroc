@@ -109,6 +109,16 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(qwen_vision_serving_test PROPERTIES
     LABELS "qwen27b;qwen38-flash-next;hip;gpu;vision;external-model"
     SKIP_RETURN_CODE 77)
+  # Qwen3.8-Flash-Next runs on the same engine with other sizes and weights: the
+  # snapshots of a prompt with pictures and the cuts through one, by bits.
+  add_test(NAME qwen_vision_flash_next_cuts_test
+    COMMAND qwen_vision_serving_test
+    "$SUPERROC_FLASH_NEXT_GGUF" "$SUPERROC_FLASH_NEXT_MTP_GGUF"
+    ${PROJECT_SOURCE_DIR}/tests/fixtures/vision --append-only
+    --pictures "$SUPERROC_FLASH_NEXT_MMPROJ")
+  set_tests_properties(qwen_vision_flash_next_cuts_test PROPERTIES
+    LABELS "qwen27b;qwen38-flash-next;hip;gpu;vision;external-model"
+    SKIP_RETURN_CODE 77 TIMEOUT 600)
   add_qwen27b_test(qwen_vision_prepare_test ../qwen/vision_prepare_test.cpp
     "qwen38-flash-next;gpu;hip;vision;external-model"
     "$SUPERROC_TEST_QWEN_MMPROJ")

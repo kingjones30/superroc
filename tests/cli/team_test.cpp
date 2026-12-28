@@ -6,9 +6,11 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -92,7 +94,17 @@ public:
     result.completion_tokens = pieces.size() * 2;
     result.reasoning_tokens = pieces.size();
     result.finish_reason = FinishReason::kStop;
+    // A scripted final stop piece counts towards usage but is never sent.
+    const auto& stops = request.stop_sequences;
+    if (!pieces.empty() &&
+        std::ranges::find(stops, pieces.back()) != stops.end()) {
+      result.finish_reason = FinishReason::kStopSequence;
+      result.stop_sequence = pieces.back();
+      pieces.pop_back();
+    }
     result.ttft_ms = 3.0;
+    if (measure)
+      measure(request, result);
     for (const std::string& piece : pieces) {
       if ((is_cancelled && is_cancelled()) || (on_token && !on_token(piece))) {
         saw_cancel.store(true);
@@ -124,6 +136,7 @@ public:
   }
 
   std::function<std::vector<std::string>(const ChatRequest&)> script;
+  std::function<void(const ChatRequest&, Result&)> measure;
   std::size_t prompt_tokens{7};
   std::size_t cached_tokens{5};
   std::atomic<int> chat_calls{0};
@@ -734,6 +747,150 @@ void TestOneDelegation() {
   Expect(backend.lead_calls.load() == 2, "lead ran twice");
 }
 
+void TestTeamWorkTotals() {
+  using Result = TextGenerationBackend::Result;
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.script = [](const ChatRequest& chat) {
+      const auto& last = chat.messages.back();
+      if (chat.subagent) {
+        if (last.content.find("fail") != std::string::npos)
+          throw std::invalid_argument("worker rejected");
+        if (last.content.find("short") != std::string::npos)
+          return std::vector<std::string>{"A", "B"};
+        return std::vector<std::string>{"C", "D", "E"};
+      }
+      if (last.role == superroc::tokenization::ChatRole::kTool)
+        return std::vector<std::string>{"the", " final", " answer", "."};
+      return std::vector<std::string>{DelegateCallPieces(
+          R"([{"id":"a","prompt":"short"},{"id":"b","prompt":"long"},
+              {"id":"c","prompt":"fail"},
+              {"id":"d","prompt":"skip","depends_on":["c"]}])")};
+    };
+    bool missing = false;
+    double invalid = 0.0;
+    backend.measure = [&](const ChatRequest& chat, Result& r) {
+      const auto pieces = r.completion_tokens / 2;
+      r.ttft_ms = 2.0 + pieces;
+      r.prefill_tokens = pieces + 1;
+      r.prompt_tokens = r.cached_prompt_tokens + r.prefill_tokens;
+      r.prefill_chunks = 1;
+      r.prefill_ms = 2.0 * r.prefill_tokens;
+      r.decode_ms = 4.0 * r.completion_tokens;
+      r.draft_rounds = pieces;
+      r.draft_tokens = 2 * pieces;
+      r.draft_accepted_tokens = pieces;
+      if (missing && chat.subagent && pieces == 2) {
+        r.prefill_ms = invalid;
+        r.decode_ms = invalid;
+      }
+    };
+    const auto run = [&] {
+      auto response = superroc::server::HandleOpenAiChat(
+          ChatHttp(ChatBody("test-model:team", "split", stream), "c-work"),
+          backend);
+      if (!stream)
+        return ParseBody(response);
+      const auto chunks = CollectChunks(response);
+      Expect(chunks.size() >= 2 && chunks.back().find("timings") &&
+                 chunks[chunks.size() - 2].find("timings") &&
+                 chunks.back().find("timings")->dump() ==
+                     chunks[chunks.size() - 2].find("timings")->dump(),
+             "terminal and usage chunks carry the same timings");
+      return chunks.back();
+    };
+    const auto body = run();
+    Expect(backend.chat_calls == 5 && backend.worker_calls == 2,
+           "two leads, two workers, one rejected and one skipped worker");
+    const auto* timings = body.find("timings");
+    const auto* usage = body.find("usage");
+    const auto* metrics = usage ? usage->find("superroc") : nullptr;
+    Expect(timings && metrics && usage->member_size("prompt_tokens") == 7 &&
+               usage->member_size("cached_tokens") == 5 &&
+               metrics->member_double("ttft_ms") == 3.0,
+           "the first lead determines prompt usage and first token latency");
+    Expect(timings->member_size("predicted_n") == 20 &&
+               timings->member_double("predicted_ms") == 80.0 &&
+               timings->member_double("predicted_per_second") == 250.0 &&
+               metrics->member_double("decode_ms") == 80.0 &&
+               usage->member_double("completion_tokens_per_second") == 250.0,
+           "decode time covers every lead and worker token");
+    Expect(timings->member_size("prompt_n") == 14 &&
+               timings->member_double("prompt_ms") == 28.0 &&
+               metrics->member_size("prefill_chunks") == 4 &&
+               usage->member_double("prompt_tokens_per_second") == 500.0,
+           "prefill time and executed tokens include hidden turns");
+    Expect(timings->member_size("draft_rounds") == 10 &&
+               timings->member_size("draft_n") == 20 &&
+               timings->member_size("draft_n_accepted") == 10 &&
+               metrics->member_size("draft_rounds") == 10 &&
+               usage->member_size("draft_tokens") == 20 &&
+               usage->member_size("draft_tokens_accepted") == 10,
+           "draft counters cover the same work as completion tokens");
+    missing = true;
+    for (double ms : {0.0, -5.0, std::numeric_limits<double>::infinity(),
+                      std::numeric_limits<double>::quiet_NaN()}) {
+      invalid = ms;
+      const auto untimed = run();
+      const auto* counts = untimed.find("timings");
+      const auto* rates = untimed.find("usage");
+      Expect(
+          counts && rates && counts->member_size("predicted_n") == 20 &&
+              counts->member_double("predicted_ms", -1) == 0.0 &&
+              counts->member_size("prompt_n") == 14 &&
+              counts->member_double("prompt_ms", -1) == 0.0 &&
+              rates->member_double("completion_tokens_per_second", -1) == 0.0 &&
+              rates->member_double("prompt_tokens_per_second", -1) == 0.0,
+          "an untimed worker keeps its tokens without inflating the rate");
+    }
+  }
+}
+
+void TestMessagesStopAfterDelegation() {
+  using superroc::tokenization::ChatRole;
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.script = [](const ChatRequest& chat) {
+      if (chat.subagent)
+        return std::vector<std::string>{"worker reply"};
+      if (chat.messages.back().role == ChatRole::kTool)
+        return std::vector<std::string>{"answer", "<END>"};
+      return std::vector<std::string>{
+          DelegateCallPieces(R"([{"id":"w1","prompt":"check"}])")};
+    };
+    HttpRequest request;
+    request.client_id = stream ? "c-stop-stream" : "c-stop";
+    ChatRequest chat;
+    chat.client_id = request.client_id;
+    chat.team = true;
+    chat.messages.push_back({ChatRole::kUser, "delegate then answer"});
+    chat.stop_sequences = {"unused", "<END>"};
+    auto response = superroc::server::CreateAnthropicMessage(
+        request, backend, chat, 64, {}, stream);
+    Value terminal;
+    if (stream) {
+      for (const auto& event : CollectEvents(response))
+        if (event.member_str("type") == "message_delta")
+          terminal = event;
+    } else {
+      terminal = ParseBody(response);
+    }
+    Expect(backend.lead_calls == 2 && backend.worker_calls == 1,
+           "the lead answers after one hidden delegation");
+    const auto* stop = stream ? terminal.find("delta") : &terminal;
+    Expect(stop && stop->member_str("stop_reason") == "stop_sequence",
+           "Messages reports the final lead's stop reason");
+    Expect(stop->member_str("stop_sequence") == "<END>",
+           "Messages preserves the final lead's matched stop sequence");
+    const auto* usage = terminal.find("usage");
+    const auto* details =
+        usage ? usage->find("output_tokens_details") : nullptr;
+    Expect(details && usage->member_size("output_tokens") == 8 &&
+               details->member_size("thinking_tokens") == 4,
+           "Messages counts both lead turns and the worker");
+  }
+}
+
 // The conversation belongs to the user: a worker that waits for another one
 // reads it as it was written.
 void TestConversationKeepsItsBraces() {
@@ -1216,6 +1373,8 @@ int RunTeamTests() {
   TestNoDelegationEqual();
   TestTeamAnswerRoom();
   TestOneDelegation();
+  TestTeamWorkTotals();
+  TestMessagesStopAfterDelegation();
   TestConversationKeepsItsBraces();
   TestStreamTextBeforeWorkers();
   TestClientOnly();

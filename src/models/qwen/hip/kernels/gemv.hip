@@ -67,11 +67,10 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
   }
 }
 
-__global__ void FastGEMVBlockKernel(const void* __restrict__ A,
-                                    core::GgmlType a_type,
-                                    const float* __restrict__ x,
-                                    float* __restrict__ y, std::size_t M,
-                                    std::size_t K) {
+__device__ __forceinline__ void DenseGemvBlock(
+    const void* __restrict__ A, core::GgmlType a_type,
+    const float* __restrict__ x, float* __restrict__ y,
+    std::size_t M, std::size_t K) {
   const std::size_t m = blockIdx.x;
   if (m >= M)
     return;
@@ -147,7 +146,28 @@ __global__ void FastGEMVBlockKernel(const void* __restrict__ A,
   }
 }
 
+__global__ void FastGEMVBlockKernel(const void* __restrict__ A,
+                                    core::GgmlType a_type,
+                                    const float* __restrict__ x,
+                                    float* __restrict__ y, std::size_t M,
+                                    std::size_t K) {
+  DenseGemvBlock(A, a_type, x, y, M, K);
+}
+
 namespace {
+
+__global__ void ExactF32RowsKernel(const void* A, const float* x, float* y,
+                                   std::size_t M, std::size_t K) {
+  const std::size_t r = blockIdx.y;
+  DenseGemvBlock(A, core::GgmlType::kF32, x + r * K, y + r * M, M, K);
+}
+
+std::size_t DenseBlockSize(models::qwen::QwenGemmRoute route) {
+  return route == models::qwen::QwenGemmRoute::kHipF32Baseline512 ||
+                 route == models::qwen::QwenGemmRoute::kHipBf16Baseline512
+             ? 512
+             : 256;
+}
 
 void ExecuteDenseGemv(models::qwen::QwenGemmRoute route, const void* A,
                       core::GgmlType a_type, const float* x, float* y,
@@ -167,16 +187,30 @@ void ExecuteDenseGemv(models::qwen::QwenGemmRoute route, const void* A,
 
   detail::EmitGemvDispatch(M, K, a_type == core::GgmlType::kBF16,
                            models::qwen::QwenGemmRouteName(route));
-  const std::size_t block_size =
-      route == models::qwen::QwenGemmRoute::kHipF32Baseline512 ||
-              route == models::qwen::QwenGemmRoute::kHipBf16Baseline512
-          ? 512
-          : 256;
+  const std::size_t block_size = DenseBlockSize(route);
   FastGEMVBlockKernel<<<M, block_size, 0, stream>>>(A, a_type, x, y, M, K);
   SUPERROC_CHECK_LAUNCH("FastGEMVBlockKernel");
 }
 
 }  // namespace
+
+bool TryLaunchExactF32Rows(const void* A, const float* x, float* y,
+                           std::size_t rows, std::size_t M, std::size_t K,
+                           hipStream_t stream) {
+  if (!A || !x || !y || rows < 2 || rows > 8 || M == 0 || M > 65535 ||
+      K == 0 || K % 4 != 0)
+    return false;
+  const auto route = models::qwen::ResolveQwenGemmRoute(
+      {.type = core::GgmlType::kF32, .batch_size = 1, .m = M, .k = K,
+       .mode = models::qwen::QwenGemmMode::kHipDecode}).route;
+  if (route != models::qwen::QwenGemmRoute::kHipF32Baseline256 &&
+      route != models::qwen::QwenGemmRoute::kHipF32Baseline512)
+    return false;
+  const dim3 grid(static_cast<unsigned>(M), static_cast<unsigned>(rows));
+  ExactF32RowsKernel<<<grid, DenseBlockSize(route), 0, stream>>>(A, x, y, M, K);
+  SUPERROC_CHECK_LAUNCH("ExactF32RowsKernel");
+  return true;
+}
 
 void LaunchGEMV(const void* A, core::GgmlType a_type, const float* x, float* y,
                 std::size_t M, std::size_t K, hipStream_t stream,

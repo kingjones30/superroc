@@ -65,5 +65,65 @@ int main() {
       "not where the best token may not be written");
   Expect(!BestIsBanned(plain, sampler) && ShortlistRowServes(plain, sampler),
          "a banned token far below the best one changes nothing");
+  using superroc::server::BeginWatchedPair;
+  using superroc::server::CanCheckWatchedPair;
+  const auto next = [](const SamplerState& state, unsigned first,
+                       std::span<const float> row) {
+    auto preview = BeginWatchedPair(state, first);
+    return preview ? superroc::server::WatchedPairNext(*preview, row)
+                   : std::nullopt;
+  };
+  greedy.reasoning_budget = budget;
+  SamplerState owner(greedy);
+  owner.Accept(1);
+  Expect(CanCheckWatchedPair(owner), "greedy thought permits a pair");
+  Expect(!next(owner, 5, plain),
+         "a stop after the first token cannot report a later budget event");
+  Expect(!owner.ReasoningBudgetFired(), "early termination reports no cut");
+  auto longer = std::make_shared<ReasoningBudget>(*budget);
+  longer->tokens = 3;
+  auto longer_config = greedy;
+  longer_config.reasoning_budget = longer;
+  SamplerState ordinary(longer_config);
+  ordinary.Accept(1);
+  Expect(next(ordinary, 5, plain) == 7, "ordinary full row");
+  auto guard = std::make_shared<superroc::sampling::ReasoningLoopGuard>();
+  guard->min_period = guard->max_period = 1;
+  guard->repeats = 2;
+  guard->forced = {3};
+  guard->ends = {3};
+  longer_config.reasoning_loop_guard = guard;
+  Expect(!CanCheckWatchedPair(SamplerState(longer_config)),
+         "leave loop and decider events on individual steps");
+  owner.Accept(5);
+  Expect(!next(owner, 5, plain), "end before forced closure");
+  Expect(!BeginWatchedPair(owner, 5), "skip a known forced closer");
+  Expect(BeginWatchedPair(owner, 3).has_value(),
+         "a natural end can still pair on the last budget token");
+  Expect(!owner.ForcedToken(), "preview leaves the real budget untouched");
+  owner.Accept(5);
+  Expect(owner.ForcedToken() == 3 && !CanCheckWatchedPair(owner),
+         "real step now forces the closing token");
+  owner.Accept(3);
+  Expect(!CanCheckWatchedPair(owner) && owner.Sample(thought) == 7,
+         "resumed answer honors the banned opener");
+  SamplerState natural(greedy);
+  natural.Accept(1);
+  Expect(next(natural, 3, thought) == 1,
+         "ordinary natural closure allows another thought");
+  auto leading = std::make_shared<ReasoningBudget>(*budget);
+  leading->opening.leading_only = true;
+  auto leading_config = greedy;
+  leading_config.reasoning_budget = leading;
+  SamplerState single(leading_config);
+  single.Accept(1);
+  Expect(next(single, 3, thought) == 7,
+         "leading-only closure masks the next opener on the copy");
+  natural.DeferSample(2);
+  Expect(!CanCheckWatchedPair(natural) && natural.Sample(plain) == 2,
+         "deferred selection survives fallback");
+  Expect(!CanCheckWatchedPair(SamplerState(config)), "sampling stays ordinary");
+  greedy.presence_penalty = 0.5F;
+  Expect(!CanCheckWatchedPair(SamplerState(greedy)), "penalties stay ordinary");
   return g_fails == 0 ? 0 : 1;
 }

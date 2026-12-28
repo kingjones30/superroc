@@ -260,6 +260,45 @@ int main() {
     return 1;
   }
   std::cout << "PASS stock accepted\n";
+  // Other people's files: one number for the layer pattern, BF16 routers.
+  std::vector<Kv> period = kv;
+  for (auto& item : period) {
+    if (item.key == "flint.attention.sliding_window_pattern") {
+      item.kind = 0;
+      item.u = 4;
+    }
+  }
+  std::vector<Tensor> half = ts;
+  for (auto& tensor : half) {
+    if (tensor.name.ends_with(".ffn_gate_inp.weight")) {
+      tensor.type = 30;  // BF16
+      tensor.raw.assign(tensor.raw.size() / 2, 0);
+      tensor.raw[0] = 0x80;  // 1.0 = 0x3f80
+      tensor.raw[1] = 0x3f;
+    }
+  }
+  const char* const other = "/tmp/flint-stock-other.gguf";
+  const std::string loaded = BindBytes(WriteGguf(period, half), other);
+  if (!loaded.empty()) {
+    std::cerr << "FAIL period and BF16 router: " << loaded << "\n";
+    return 1;
+  }
+  {
+    std::string error;
+    const auto reader = superroc::core::GgufReader::OpenFile(other, &error);
+    const auto* router = reader->FindTensor("blk.1.ffn_gate_inp.weight");
+    const auto* values = static_cast<const float*>(router->data);
+    if (router->type != superroc::core::GgmlType::kF32 || values[0] != 1.0F ||
+        values[1] != 0.0F ||
+        reader->SlidingWindowPattern("flint.attention.sliding_window_pattern",
+                                     5) !=
+            std::vector<std::uint64_t>{1, 1, 1, 0, 1}) {
+      std::cerr << "FAIL router values or layer pattern\n";
+      return 1;
+    }
+  }
+  std::remove(other);
+  std::cout << "PASS period and BF16 router\n";
   std::vector<Tensor> bad_ts;
   AddTensors(bad_ts, true);
   const std::string err =

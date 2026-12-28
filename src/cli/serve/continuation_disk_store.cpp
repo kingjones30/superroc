@@ -42,6 +42,7 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/diagnostics/build_info.hpp"
 #include "src/core/env.hpp"
+#include "src/core/run_on_threads.hpp"
 
 namespace superroc::server {
 namespace {
@@ -839,19 +840,8 @@ ParseFailure VerifyChunkTable(std::span<const std::uint8_t> payload,
       }
     }
   };
-  const std::size_t workers = std::clamp<std::size_t>(threads, 1, count);
-  if (workers <= 1) {
-    worker();
-  } else {
-    std::vector<std::thread> pool;
-    pool.reserve(workers);
-    for (std::size_t index = 0; index < workers; ++index) {
-      pool.emplace_back(worker);
-    }
-    for (std::thread& thread : pool) {
-      thread.join();
-    }
-  }
+  ::superroc::core::RunOnThreads(std::clamp<std::size_t>(threads, 1, count),
+                                 worker);
   if (!ok.load(std::memory_order_relaxed))
     return ParseFailure::kChecksum;
   return late.load(std::memory_order_relaxed) ? ParseFailure::kLate
@@ -2757,13 +2747,8 @@ struct ContinuationDiskStore::Impl {
           return give_up(&piece, read_failed, why);
       }
     };
-    std::vector<std::thread> pool;
-    const std::size_t workers = std::min(VerifyThreads(), image.pieces.size());
-    for (std::size_t index = 1; index < workers; ++index)
-      pool.emplace_back(worker);
-    worker();
-    for (std::thread& thread : pool)
-      thread.join();
+    const std::size_t workers = ::superroc::core::RunOnThreads(
+        std::min(VerifyThreads(), image.pieces.size()), worker);
     stats->chunks_ms = MillisSince(chunks_started);
     stats->chunk_count = image.pieces.size();
     stats->threads = workers;

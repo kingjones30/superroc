@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/stream_output.hpp"
 #include "src/core/json.hpp"
 #include "src/core/json_constraint.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
@@ -69,10 +70,12 @@ public:
   ProgressRequest(std::shared_ptr<GenerationRequest> inner,
                   std::vector<Backend::PromptProgress> progress,
                   std::optional<superroc::sampling::JsonConstraint::ToolFormat>
-                      tool_format = {})
+                      tool_format = {},
+                  std::size_t step_tokens = 0)
       : inner_(std::move(inner)),
         progress_(std::move(progress)),
-        tool_format_(tool_format) {}
+        tool_format_(tool_format),
+        step_tokens_(step_tokens) {}
 
   Backend::Result Wait(const Backend::TokenCallback& on_token,
                        const Backend::ProgressCallback& on_progress,
@@ -103,9 +106,23 @@ public:
         }
       }
       ++index;
-      return !on_token || on_token(piece);
+      // Mirror the scheduler: the drained callback runs behind each step.
+      return !on_token || (on_token(piece) &&
+                           (!drained_callback_ || index % step_tokens_ != 0 ||
+                            drained_callback_()));
     };
-    return inner_->Wait(wrapped, on_progress, on_start);
+    auto result = inner_->Wait(wrapped, on_progress, on_start);
+    if (drained_callback_ && !result.cancelled && index % step_tokens_ != 0 &&
+        !drained_callback_())
+      result.cancelled = true;
+    return result;
+  }
+  void SetDrainedCallback(const Backend::DrainedCallback& callback) override {
+    if (step_tokens_ > 0)
+      drained_callback_ = callback;
+  }
+  [[nodiscard]] bool reports_drained() const override {
+    return step_tokens_ > 0;
   }
   void SetTokenMetaCallback(
       const Backend::TokenMetaCallback& callback) override {
@@ -123,6 +140,8 @@ private:
   const std::optional<superroc::sampling::JsonConstraint::ToolFormat>
       tool_format_;
   Backend::TokenMetaCallback meta_callback_;
+  Backend::DrainedCallback drained_callback_;
+  const std::size_t step_tokens_;
 };
 
 class FakeBackend final : public superroc::server::TextGenerationBackend {
@@ -212,6 +231,8 @@ public:
         condition.wait(lock, [&] { return released; });
       }
     }
+    if (throw_behind_pieces)
+      throw std::runtime_error("the model broke off");
     result.completion_tokens = result.tokens.size();
     result.finish_reason = finish_reason;
     result.stop_sequence = stop_sequence;
@@ -244,7 +265,7 @@ public:
     return std::make_shared<ProgressRequest>(
         TextGenerationBackend::start_chat(request, max_tokens, sampling,
                                           is_cancelled, stream_output),
-        progress, tool_format);
+        progress, tool_format, step_tokens);
   }
 
   [[nodiscard]] std::size_t count_tokens(std::string_view text) const override {
@@ -280,6 +301,8 @@ public:
 
   bool gemma4_channels{false};
   std::vector<std::string> pieces;
+  std::size_t step_tokens{0};  // Tokens of one step; 0 knows no steps.
+  bool throw_behind_pieces{false};
   std::vector<PromptProgress> progress;
   std::optional<superroc::sampling::JsonConstraint::ToolFormat> tool_format;
   std::string cache_miss_reason;
@@ -360,6 +383,373 @@ void AppendToolDeltas(std::vector<superroc::json::Value>& calls,
         call["function"][key] =
             call["function"].member_str(key) + function->member_str(key);
   }
+}
+
+// How often a stream sends (`stream_interval`): the same reply in every mode,
+// and the messages of one step in one write.
+struct IntervalReply {
+  std::string content;
+  std::string reasoning;
+  std::vector<std::string> arguments;
+  std::string finish;
+  std::string usage;
+  std::string error;
+  // Messages that carry text or a part of a call, and writes in all.
+  std::size_t messages{0};
+  std::size_t calls_grew{0};
+  std::size_t writes{0};
+  // The kinds of the messages in their order: r, c, t.
+  std::string order;
+  bool same(const IntervalReply& other) const {
+    return content == other.content && reasoning == other.reasoning &&
+           arguments == other.arguments && finish == other.finish &&
+           usage == other.usage && error == other.error;
+  }
+};
+
+IntervalReply ReadIntervalReply(superroc::server::HttpResponse& response) {
+  Expect(response.status == 200 && static_cast<bool>(response.streaming_body),
+         "a request with an interval streams");
+  IntervalReply reply;
+  std::string wire;
+  response.streaming_body([&](std::string_view part) {
+    if (!part.empty()) {
+      ++reply.writes;
+      Expect(part.ends_with("\n\n"), "a write ends with a whole message");
+    }
+    wire.append(part);
+    return true;
+  });
+  const auto note = [&](char kind) {
+    ++reply.messages;
+    if (!reply.order.ends_with(kind))
+      reply.order.push_back(kind);
+  };
+  std::size_t cursor = 0;
+  while ((cursor = wire.find("data: ", cursor)) != std::string::npos) {
+    const auto begin = cursor + 6;
+    cursor = wire.find('\n', begin);
+    const auto payload = wire.substr(begin, cursor - begin);
+    if (payload == "[DONE]")
+      continue;
+    const auto event = superroc::json::parse(payload);
+    if (const auto* error = event.find("error");
+        error != nullptr && error->is_object())
+      reply.error = error->member_str("message");
+    if (const auto* usage = event.find("usage"); usage != nullptr)
+      reply.usage = usage->dump();
+    const auto type = event.member_str("type");
+    // Responses
+    if (type == "response.output_text.delta") {
+      note('c');
+      reply.content += event.member_str("delta");
+    } else if (type == "response.reasoning_summary_text.delta") {
+      note('r');
+      reply.reasoning += event.member_str("delta");
+    } else if (type == "response.function_call_arguments.delta") {
+      note('t');
+      ++reply.calls_grew;
+    } else if (type == "response.function_call_arguments.done") {
+      reply.arguments.push_back(event.member_str("arguments"));
+    } else if (type.starts_with("response.") && event.find("response")) {
+      reply.finish = event.find("response")->member_str("status");
+      reply.usage = event.find("response")->find("usage")->dump();
+    }
+    // Messages
+    if (type == "content_block_start" &&
+        event.find("content_block")->member_str("type") == "tool_use")
+      reply.arguments.emplace_back();
+    if (type == "content_block_delta") {
+      const auto& delta = *event.find("delta");
+      const auto kind = delta.member_str("type");
+      note(kind == "text_delta" ? 'c' : kind == "thinking_delta" ? 'r' : 't');
+      reply.content += delta.member_str("text");
+      reply.reasoning += delta.member_str("thinking");
+      if (kind == "input_json_delta") {
+        ++reply.calls_grew;
+        reply.arguments.back() += delta.member_str("partial_json");
+      }
+    }
+    if (type == "message_delta")
+      reply.finish = event.find("delta")->member_str("stop_reason");
+    // Chat
+    const auto* choices = event.find("choices");
+    if (choices == nullptr || choices->empty())
+      continue;
+    const auto& choice = choices->items()[0];
+    if (const auto finish = choice.member_str("finish_reason"); !finish.empty())
+      reply.finish = finish;
+    const auto& delta = *choice.find("delta");
+    if (const auto text = delta.member_str("content"); !text.empty()) {
+      note('c');
+      reply.content += text;
+    }
+    if (const auto text = delta.member_str("reasoning_content");
+        !text.empty()) {
+      note('r');
+      reply.reasoning += text;
+    }
+    if (const auto* calls = delta.find("tool_calls")) {
+      note('t');
+      ++reply.calls_grew;
+      for (const auto& call : calls->items()) {
+        const auto index = call.member_size("index");
+        if (reply.arguments.size() <= index)
+          reply.arguments.resize(index + 1);
+        reply.arguments[index] +=
+            call.find("function")->member_str("arguments");
+      }
+    }
+  }
+  return reply;
+}
+
+superroc::json::Value IntervalBody(const superroc::json::Value& interval) {
+  auto body = superroc::json::parse(R"({"model":"test-model",
+    "messages":[{"role":"user","content":"hi"}],"stream":true,
+    "stream_options":{"include_usage":true},
+    "tools":[{"type":"function","function":{"name":"write","parameters":{
+      "type":"object","properties":{"path":{"type":"string"},
+      "text":{"type":"string"}}}}}]})");
+  if (!interval.is_null())
+    body["stream_interval"] = interval;
+  return body;
+}
+
+void TestStreamIntervalKeepsTheReply() {
+  using superroc::json::Value;
+  using superroc::server::kStreamAtEnd;
+  using superroc::server::kStreamPerStep;
+  using superroc::server::kStreamPerToken;
+  // Text alone: what goes out, and in how many writes.
+  const auto text = [](FakeBackend& backend, const Value& interval) {
+    backend.pieces = {"a", "b", "c", "d", "e", "f", "g", "h"};
+    auto response = superroc::server::HandleOpenAiChat(
+        Request(IntervalBody(interval).dump()), backend);
+    return ReadIntervalReply(response);
+  };
+  for (const auto& [interval, messages, writes] :
+       std::vector<std::tuple<Value, std::size_t, std::size_t>>{
+           {Value(), 8, 4},
+           {Value("token"), 8, 4},
+           {Value(1), 8, 4},
+           {Value("step"), 2, 4},
+           {Value(3), 3, 4},
+           {Value("3"), 3, 4},
+           {Value(100), 1, 2},
+           {Value("end"), 1, 2}}) {
+    FakeBackend backend;
+    backend.step_tokens = 4;
+    const auto reply = text(backend, interval);
+    Expect(reply.content == "abcdefgh" && reply.finish == "stop",
+           "every interval sends the whole text: " + interval.dump());
+    Expect(reply.messages == messages, interval.dump() + " sends " +
+                                           std::to_string(reply.messages) +
+                                           " messages");
+    // The role, each step that has something to send, and the end.
+    Expect(
+        reply.writes == writes,
+        interval.dump() + " takes " + std::to_string(reply.writes) + " writes");
+    // A backend without steps sends behind every token, `step` as well.
+    FakeBackend plain;
+    const auto live = text(plain, interval);
+    Expect(live.same(reply) &&
+               live.messages == (interval.str() == "step" ? 8 : messages),
+           interval.dump() + " works without steps");
+  }
+
+  // Reasoning, an answer and a call, in each dialect and each spelling of a
+  // call. Gemma 4 and NemoChonk open one with a token of their own.
+  const std::vector<std::string> generic = {"I ",          "th",
+                                            "ink",         " so.",
+                                            "</think>",    "\n\n",
+                                            "I ",          "wri",
+                                            "te it.",      "<tool_call>",
+                                            "\n",          "<function=",
+                                            "write>\n",    "<parameter=path>",
+                                            "\n",          "a.txt",
+                                            "\n",          "</parameter>",
+                                            "\n",          "<parameter=text>\n",
+                                            "one ",        "two ",
+                                            "three ",      "four ",
+                                            "five",        "\n</parameter>\n",
+                                            "</function>", "\n",
+                                            "</tool_call>"};
+  const std::vector<std::string> gemma = {
+      "I ",     "wri",    "te ",         "it.",    "<|tool_call>", "call:",
+      "write",  "{path:", "<|\"|>",      "a.txt",  "<|\"|>",       ",text:",
+      "<|\"|>", "one ",   "two ",        "three ", "four ",        "five",
+      "<|\"|>", "}",      "<tool_call|>"};
+  const std::vector<std::string> nemochonk = {
+      "[THINK]", "I ",          "think",     " so.",         "[/THINK]",
+      "I ",      "wri",         "te it.",    "[TOOL_CALLS]", "write",
+      "[ARGS]",  "{\"path\": ", "\"a.txt\"", ", ",           "\"text\": ",
+      "\"one ",  "two ",        "three ",    "four ",        "five",
+      "\"}"};
+  enum class Dialect { kChat, kResponses, kMessages };
+  for (const auto* pieces : {&generic, &gemma, &nemochonk}) {
+    for (const auto dialect :
+         {Dialect::kChat, Dialect::kResponses, Dialect::kMessages}) {
+      const auto run = [&](std::size_t interval, bool fail = false) {
+        FakeBackend backend;
+        backend.step_tokens = 4;
+        backend.throw_behind_pieces = fail;
+        backend.gemma4_channels = pieces == &gemma;
+        backend.nemochonk = pieces == &nemochonk;
+        backend.initial_output_state_override =
+            pieces == &generic ? FakeBackend::InitialOutputState::kReasoning
+                               : FakeBackend::InitialOutputState::kContent;
+        backend.pieces = *pieces;
+        const Value value = interval == kStreamAtEnd     ? Value("end")
+                            : interval == kStreamPerStep ? Value("step")
+                                                         : Value(interval);
+        const auto body = IntervalBody(value);
+        superroc::server::HttpResponse response;
+        if (dialect == Dialect::kChat) {
+          response =
+              superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+        } else {
+          // The routes parse the field; the chat request carries it on.
+          FakeBackend parsed;
+          (void)superroc::server::HandleOpenAiChat(Request(body.dump()), parsed)
+              .streaming_body([](std::string_view) { return true; });
+          superroc::server::ChatRequest chat = parsed.last_request;
+          Expect(chat.stream_interval == interval,
+                 "the chat request carries the interval");
+          response =
+              dialect == Dialect::kResponses
+                  ? superroc::server::CreateOpenAiResponse(
+                        Request(body.dump()), backend, chat, 64, {}, true)
+                  : superroc::server::CreateAnthropicMessage(
+                        Request(body.dump()), backend, chat, 64, {}, true);
+        }
+        auto reply = ReadIntervalReply(response);
+        if (fail)
+          Expect(response.stream_log->error_event_sent &&
+                     response.stream_log->error_code == "generation_failed",
+                 "a reply that breaks off reports its error");
+        return reply;
+      };
+      const auto token = run(kStreamPerToken);
+      Expect(token.arguments.size() == 1 &&
+                 (pieces == &generic || token.calls_grew > 3) &&
+                 token.arguments[0].find("one two three four five") !=
+                     std::string::npos &&
+                 token.content.find("I write it.") != std::string::npos,
+             "the fixture streams its call: " + token.content + "|" +
+                 token.reasoning + "|" + token.order + "|" + token.error + "|" +
+                 std::to_string(token.calls_grew) + "|" +
+                 (token.arguments.empty() ? "" : token.arguments[0]));
+      for (const std::size_t interval :
+           {kStreamPerStep, std::size_t{3}, kStreamAtEnd}) {
+        const auto joined = run(interval);
+        Expect(joined.same(token) && joined.order == token.order,
+               "a joined stream carries the same reply in the same order: " +
+                   joined.content + "|" + joined.reasoning + "|" +
+                   joined.order + "|" + token.order);
+        Expect(joined.messages < token.messages, "and fewer messages");
+        Expect(joined.writes <= token.writes, "and no more writes");
+        if (interval == kStreamPerStep && pieces != &generic)
+          Expect(joined.calls_grew > 1,
+                 "a call still arrives while the model writes it");
+        if (interval == kStreamAtEnd)
+          Expect(joined.messages == token.order.size(),
+                 "one message for each part of the reply");
+        // What was held goes out before the error.
+        const auto broken = run(interval, true);
+        const auto whole = run(kStreamPerToken, true);
+        Expect(broken.content == whole.content &&
+                   broken.reasoning == whole.reasoning &&
+                   broken.order == whole.order && !whole.content.empty(),
+               "an error does not swallow what was held back");
+      }
+    }
+  }
+
+  // Log probabilities belong to one token each, so those stay apart.
+  {
+    FakeBackend backend;
+    backend.step_tokens = 4;
+    backend.pieces = {"a", "b", "c", "d", "e"};
+    auto body = IntervalBody("end");
+    body["logprobs"] = true;
+    auto response =
+        superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+    const auto reply = ReadIntervalReply(response);
+    Expect(reply.content == "abcde" && reply.messages == 5,
+           "log probabilities keep one message per token");
+  }
+
+  // A client that leaves: the failed write ends the generation, and an error
+  // that never left is not reported as sent.
+  for (const char* interval : {"token", "step", "2", "end"}) {
+    FakeBackend backend;
+    backend.step_tokens = 2;
+    backend.pieces.assign(40, "word ");
+    auto response = superroc::server::HandleOpenAiChat(
+        Request(IntervalBody(interval).dump()), backend);
+    std::size_t writes = 0;
+    response.streaming_body([&](std::string_view) { return ++writes < 3; });
+    Expect(writes <= 3, "nothing is written behind a failed write");
+    Expect(std::string_view(interval) == "end" || !backend.completed,
+           "a client that left ends the generation");
+    FakeBackend failing;
+    failing.step_tokens = 2;
+    failing.pieces = {"a", "b", "c"};
+    failing.throw_behind_pieces = true;
+    response = superroc::server::HandleOpenAiChat(
+        Request(IntervalBody(interval).dump()), failing);
+    response.streaming_body([&](std::string_view part) {
+      return part.find("generation failed") == std::string_view::npos;
+    });
+    Expect(response.stream_log->error_code == "generation_failed" &&
+               !response.stream_log->error_event_sent,
+           "an error that did not reach the client is not reported as sent");
+  }
+
+  // The server's own default, and one request that differs.
+  {
+    superroc::server::DefaultStreamInterval() = kStreamAtEnd;
+    FakeBackend backend;
+    backend.step_tokens = 4;
+    Expect(text(backend, Value()).messages == 1 &&
+               text(backend, Value("token")).messages == 8,
+           "a request wins over the server option");
+    superroc::server::DefaultStreamInterval() = kStreamPerToken;
+  }
+
+  for (const char* bad :
+       {R"("nope")", R"("")", R"("0")", R"("-1")", R"("1.5")", "0", "-1", "1.5",
+        "1e300", "true", "[]", "{}", R"("99999999999999999999999999")"}) {
+    FakeBackend backend;
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(IntervalBody(superroc::json::parse(bad)).dump()), backend);
+    Expect(
+        response.status == 400 && backend.chat_calls == 0 &&
+            response.body.find("invalid_stream_interval") != std::string::npos,
+        std::string("a bad interval is refused: ") + bad);
+  }
+}
+
+// A reader that never catches up still sends, and holds little.
+void TestStreamBatchStaysSmall() {
+  std::size_t writes = 0;
+  std::size_t largest = 0;
+  superroc::server::StreamBatch batch(
+      [&](std::string_view part) {
+        ++writes;
+        largest = std::max(largest, part.size());
+        return writes < 5;
+      },
+      true);
+  const std::string message(1000, 'x');
+  std::size_t taken = 0;
+  while (taken < 1000 && batch.Write(message))
+    ++taken;
+  Expect(writes == 5 && taken < 100 && largest < std::size_t{18} * 1024,
+         "gathered messages leave at a fixed size");
+  Expect(!batch.Flush() && !batch.Write(message) && writes == 5,
+         "a connection that failed stays closed");
 }
 
 void TestStreamingIsLive() {
@@ -737,6 +1127,7 @@ void TestChatSupportListIsAccepted() {
     "tool_choice": "auto", "parallel_tool_calls": false,
     "response_format": {"type": "json_object"},
     "tool_repeat_guard": ["get_weather"], "reasoning_decider": "off",
+    "tool_cycle_guard": ["get_weather"],
     "thinking": {"type": "disabled"}, "reasoning_effort": "none",
     "reasoning_budget_tokens": -1, "thinking_budget_tokens": -1,
     "reasoning_budget_message": "Done.",
@@ -745,7 +1136,8 @@ void TestChatSupportListIsAccepted() {
     "chat_template_kwargs": {"enable_thinking": false},
     "modalities": ["text"],
     "cache_prompt": true, "return_progress": false,
-    "logprobs": true, "top_logprobs": 5, "logit_bias": {"42": -100}
+    "logprobs": true, "top_logprobs": 5, "logit_bias": {"42": -100},
+    "stream_interval": "token"
   })");
   // Every field the support list advertises must survive the parser.
   for (const std::string_view field : superroc::server::ChatAcceptedFields()) {
@@ -1026,6 +1418,29 @@ void TestResponseTimingsAreLlamaCompatible() {
              single_timings->member_double("predicted_per_token_ms") == 0.0 &&
              single_timings->member_double("predicted_per_second") == 0.0,
          "predicted_n <= 1 reports the zero llama.cpp pair");
+  Expect(single_body.find("usage") &&
+             single_body.find("usage")->member_double(
+                 "completion_tokens_per_second", -1) == 0.0,
+         "a one-token reply has no completion rate in usage either");
+  Expect(
+      body.find("usage") &&
+          body.find("usage")->member_double("completion_tokens_per_second") ==
+              timings->member_double("predicted_per_second"),
+      "longer replies agree across usage and timings");
+
+  // Keep the last measured rate when a later request has no interval.
+  superroc::server::TextGenerationBackend::Result r{};
+  r.completion_tokens = 20;
+  r.decode_ms = 4.0;
+  superroc::server::RecordRequestMetrics(r);
+  r.completion_tokens = 1;
+  r.decode_ms = 0.01;
+  superroc::server::RecordRequestMetrics(r);
+  Expect(superroc::server::detail::LastGenSpeed().load() == 5000.0,
+         "one token cannot replace the measured rate");
+  Expect(superroc::server::GenerationLogDetails(r).find(" decode_tps=0.0 ") !=
+             std::string::npos,
+         "no one-token rate in the log");
 }
 
 void TestToolCallsAreStructured() {
@@ -3113,6 +3528,127 @@ void TestToolRepeatGuard() {
                response.body.find("invalid_tool_repeat_guard") !=
                    std::string::npos,
            "validate tool repeat guard names before generation");
+  }
+}
+
+void TestToolCycleGuard() {
+  using superroc::json::parse;
+  using superroc::server::ChatRequest;
+  using superroc::server::HandleOpenAiChat;
+  auto history = [](int period, int count, std::string_view mode, int at) {
+    auto body = parse(R"({
+      "messages":[{"role":"user","content":"fix the error"}],
+      "tools":[
+        {"type":"function","function":{"name":"edit","parameters":{"type":"object"}}},
+        {"type":"function","function":{"name":"run","parameters":{"type":"object"}}},
+        {"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]
+    })");
+    if (mode != "off")
+      body["tool_cycle_guard"] = parse(R"(["edit","run","read"])");
+    if (mode == "missing")
+      body["tool_cycle_guard"] = parse(R"(["edit"])");
+    if (mode == "old")
+      body["tool_repeat_guard"] = parse(R"(["edit","run","read"])");
+    if (mode == "parallel")
+      body["parallel_tool_calls"] = true;
+    if (mode == "required")
+      body["tool_choice"] = "required";
+    if (mode == "schema")
+      body["response_format"] = parse(R"({"type":"json_object"})");
+    if (mode == "null")
+      body["tool_cycle_guard"] = parse("null");
+    if (mode == "empty")
+      body["tool_cycle_guard"] = parse("[]");
+    for (int i = 0; i < count; ++i) {
+      const int phase = i % period;
+      auto a = parse(R"({"role":"assistant","content":null})");
+      auto call = parse(R"({"type":"function","function":{}})");
+      auto result = parse(R"({"role":"tool"})");
+      const auto id =
+          std::to_string(i == at && mode == "duplicate" ? (i == 0 ? 1 : 0) : i);
+      call["id"] = id;
+      call["function"]["name"] = phase == 0   ? "edit"
+                                 : phase == 1 ? "run"
+                                              : "read";
+      call["function"]["arguments"] = R"({"x":1.0000000000000001})";
+      if (i == at && mode == "arguments")
+        call["function"]["arguments"] = R"({"x":1.0000000000000002})";
+      if (i == at && mode == "formatted")
+        call["function"]["arguments"] = R"({ "x" : 1.0000000000000001 })";
+      if (i == at && mode == "text")
+        a["content"] = "new evidence";
+      a["tool_calls"].push_back(call);
+      if (i == at && mode == "multiple")
+        a["tool_calls"].push_back(call);
+      result["tool_call_id"] = i == at && mode == "id" ? "other" : id;
+      result["content"] = phase == 0   ? "saved"
+                          : phase == 1 ? "AssertionError"
+                                       : "line 14";
+      if (i == at && mode == "result")
+        result["content"] = "different error";
+      if (i == at && mode == "blank")
+        result["content"] = "\u2009";
+      if (i == at && mode == "parts")
+        result["content"] = parse(
+            R"([{"type":"text","text":"sa"},{"type":"text","text":"ved"}])");
+      body["messages"].push_back(a);
+      body["messages"].push_back(result);
+      if (i == at && mode == "user")
+        body["messages"].push_back(parse(R"({"role":"user","content":"go"})"));
+    }
+    return body;
+  };
+  for (bool stream : {false, true}) {
+    const auto check = [&](int period, int n, std::string_view mode, int at,
+                           bool expect) {
+      auto body = history(period, n, mode, at);
+      body["stream"] = stream;
+      FakeBackend backend;
+      backend.pieces = {
+          mode == "required"
+              ? "<tool_call><function=read></function></tool_call>"
+          : mode == "schema" ? "{}"
+                             : "Try another approach."};
+      const auto response = HandleOpenAiChat(Request(body.dump()), backend);
+      if (response.streaming_body)
+        response.streaming_body([](std::string_view) { return true; });
+      const auto& chat = backend.last_request;
+      Expect(response.status == 200 && chat.tool_cycle_reminder == expect &&
+                 chat.tools.size() == 3 &&
+                 chat.messages.size() == body["messages"].size() &&
+                 (chat.tool_choice == ChatRequest::ToolChoice::kAuto ||
+                  mode == "required"),
+             "cycle policy " + std::string(mode) + " at " + std::to_string(at) +
+                 " in " + std::to_string(n));
+    };
+    check(1, 9, "single", 0, false);
+    for (const int period : {2, 3}) {
+      const int n = 3 * period;
+      check(period, n - 1, "short", 0, false);
+      check(period, n, "exact", 0, true);
+      check(period, n + 1, "rotated", 0, true);
+      check(period, n, "old", 0, true);
+      check(period, n, "parts", 0, false);
+      for (const auto* mode : {"off", "missing", "parallel", "required",
+                               "schema", "empty", "null"})
+        check(period, n, mode, 0, false);
+      for (int i = 0; i < n; ++i) {
+        check(period, n, "formatted", i, true);
+        for (const auto* mode : {"result", "arguments", "duplicate", "id",
+                                 "multiple", "blank", "user", "text"})
+          check(period, n, mode, i, false);
+      }
+    }
+  }
+  for (const auto* invalid : {"true", "[1]", R"([""])"}) {
+    auto body = history(2, 6, "old", 0);
+    body["tool_cycle_guard"] = parse(invalid);
+    FakeBackend backend;
+    const auto response = HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(
+        response.status == 400 &&
+            response.body.find("invalid_tool_cycle_guard") != std::string::npos,
+        "validate cycle options before generation");
   }
 }
 
@@ -10347,9 +10883,12 @@ int main() {
   TestResponsesLiveAndCancellation();
   TestCancelledBufferedReplyIsAnError();
   TestCachePromptOption();
+  TestToolCycleGuard();
   TestToolChoiceEnforcement();
   TestToolRepeatGuard();
   TestStreamingIsLive();
+  TestStreamIntervalKeepsTheReply();
+  TestStreamBatchStaysSmall();
   TestChatLogprobsValidation();
   TestChatLogprobsNonStreamingShape();
   TestChatLogprobsStreamingShape();

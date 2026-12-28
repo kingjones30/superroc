@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <utility>
@@ -21,39 +22,50 @@ class ScoredTexts {
 public:
   using Report = sampling::CapturedTokenLogprobs;
 
-  /// Reports of the longest start of `tokens` that was read with at least
-  /// `top_n` alternatives. Empty when none was.
-  [[nodiscard]] std::vector<Report> Find(
-      std::span<const sampling::TokenId> tokens, std::uint32_t top_n) {
-    const std::lock_guard lock(mutex_);
+  using Scores = std::shared_ptr<const std::vector<Report>>;
+
+  /// Reuse a complete hit. Copy only a partial or narrower hit into prefix
+  /// so a caller can safely append new scores, even after cache eviction.
+  [[nodiscard]] Scores Find(std::span<const sampling::TokenId> tokens,
+                            std::uint32_t top_n, std::vector<Report>& prefix) {
+    prefix.clear();
     std::size_t longest = 0;
-    const Text* best = nullptr;
-    for (const auto& text : texts_) {
-      if (text.top_n < top_n)
-        continue;
-      const auto shared = Shared(text.tokens, tokens);
-      if (shared > longest) {
-        longest = shared;
-        best = &text;
+    Scores best;
+    {
+      const std::lock_guard lock(mutex_);
+      for (const auto& text : texts_) {
+        if (text.top_n < top_n)
+          continue;
+        const auto shared = Shared(text.tokens, tokens);
+        if (shared > longest) {
+          longest = shared;
+          best = text.reports;
+          if (longest == tokens.size())
+            break;
+        }
       }
     }
-    if (best == nullptr)
+    if (!best)
       return {};
-    std::vector<Report> reports(
-        best->reports.begin(),
-        best->reports.begin() + static_cast<std::ptrdiff_t>(longest));
-    for (auto& report : reports)
+    if (longest == tokens.size() && longest == best->size() &&
+        std::ranges::none_of(
+            *best, [top_n](const Report& r) { return r.top.size() > top_n; }))
+      return best;
+    prefix.assign(best->begin(),
+                  best->begin() + static_cast<std::ptrdiff_t>(longest));
+    for (auto& report : prefix)
       if (report.top.size() > top_n)
         report.top.resize(top_n);
-    return reports;
+    return {};
   }
 
   /// Keeps one report per token. The oldest texts go when there are too many.
-  void Keep(std::span<const sampling::TokenId> tokens,
-            const std::vector<Report>& reports, std::uint32_t top_n) {
-    if (tokens.empty() || tokens.size() != reports.size() ||
+  void Keep(std::span<const sampling::TokenId> tokens, Scores reports,
+            std::uint32_t top_n) {
+    if (tokens.empty() || !reports || tokens.size() != reports->size() ||
         tokens.size() > kMaxTokens)
       return;
+    Text entry{{tokens.begin(), tokens.end()}, std::move(reports), top_n};
     const std::lock_guard lock(mutex_);
     // What the new text says as well is not kept twice.
     std::erase_if(texts_, [&](const Text& text) {
@@ -63,8 +75,8 @@ public:
         held_ -= text.tokens.size();
       return covered;
     });
+    texts_.push_front(std::move(entry));
     held_ += tokens.size();
-    texts_.push_front({{tokens.begin(), tokens.end()}, reports, top_n});
     while (held_ > kMaxTokens) {
       held_ -= texts_.back().tokens.size();
       texts_.pop_back();
@@ -77,7 +89,7 @@ public:
 private:
   struct Text {
     std::vector<sampling::TokenId> tokens;
-    std::vector<Report> reports;
+    Scores reports;
     std::uint32_t top_n{0};
   };
 

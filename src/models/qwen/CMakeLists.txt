@@ -157,6 +157,8 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_wmma.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp4_f16_prefill.hip
+    ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp5_dense_rows.hip
+    ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp5_dense_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_moe_group.hip
     ${PROJECT_SOURCE_DIR}/src/core/hip/prompt_router.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_route.hip  # KAT:
@@ -166,6 +168,7 @@ if (ENGINE_ENABLE_HIP)
   set_source_files_properties(
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemv_q8.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemm.hip
+    ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp5_dense_rows.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_moe_group.hip
     ${PROJECT_SOURCE_DIR}/src/core/hip/prompt_router.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/moe/qwen_moe_route.hip  # KAT:
@@ -193,6 +196,7 @@ if (ENGINE_ENABLE_HIP)
   # HcScaledSilu dep whose only uses here are dead template branches).
   set_source_files_properties(
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp4_f16_prefill.hip
+    ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp5_dense_gemm.hip
     TARGET_DIRECTORY superroc_core
     PROPERTIES LANGUAGE HIP COMPILE_OPTIONS
     "-ffast-math;-fno-finite-math-only;-Wno-sign-compare;-Wno-unneeded-internal-declaration")

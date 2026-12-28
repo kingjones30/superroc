@@ -1032,20 +1032,20 @@ void TestPrefill(int qtype, const std::vector<int>& row_counts) {
     G4_CHECK(worst_d <= 1.0, "dense prefill type %d rows %d (%.3f)", qtype, n,
              worst_d);
   }
-  // 2049 rows are refused before any launch (the buffers are never read).
+  // 16,385 rows are refused before any launch (the buffers are never read).
   Dev<float> r_x(kHidden);
   Dev<std::int32_t> r_ids(kTop);
   Dev<float> r_w(kTop);
   Dev<float> r_y(kHidden);
   G4_CHECK(g4::Gemma4ExpertGeluPrefill(WType(qtype), d_gu.p, d_dn.p, r_x.p,
-                                       r_ids.p, r_w.p, 2049, kTop, kExperts,
+                                       r_ids.p, r_w.p, 16385, kTop, kExperts,
                                        kHidden, kExpertFf, r_y.p, stream) ==
                g4::Gemma4Status::kBadArgument,
-           "2049 rows refused");
+           "16,385 rows refused");
   G4_CHECK(g4::Gemma4DenseGeluPrefill(WType(qtype), d_g.p, d_u.p, d_d.p, r_x.p,
-                                      2049, kHidden, kDenseFf, r_y.p,
+                                      16385, kHidden, kDenseFf, r_y.p,
                                       stream) == g4::Gemma4Status::kBadArgument,
-           "dense 2049 rows refused");
+           "dense 16,385 rows refused");
   G4_HIP(hipStreamDestroy(stream));
 }
 
@@ -1636,8 +1636,8 @@ int main() {
                     SUPERROC_FP4_Q8_0}) {
     TestDecode(qtype);
   }
-  TestPrefill(SUPERROC_FP4_Q4_0_ROCMFP4, {1, 7, 64, 513, 2048});
-  TestPrefill(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, {64, 2048});
+  TestPrefill(SUPERROC_FP4_Q4_0_ROCMFP4, {1, 7, 64, 513, 2048, 4096});
+  TestPrefill(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, {64, 2048, 4096});
   TestPrefill(SUPERROC_FP4_Q8_0, {7, 2048});
   TestExpertPrefillF16(SUPERROC_FP4_Q4_0_ROCMFP4, 256);
   TestExpertPrefillF16(SUPERROC_FP4_Q4_0_ROCMFP4, 2048);

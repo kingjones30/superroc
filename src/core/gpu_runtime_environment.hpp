@@ -22,6 +22,10 @@
 // MiB) no copy reaches makes it copy large buffers through its staging
 // buffer and register nothing.
 //
+// HSA_USE_SVM=0 does the same for the save areas of the compute queues; the
+// engine sets it only for a model that needs no managed memory
+// (driver_memory.hpp says when).
+//
 // The engine calls ApplyGpuRuntimeDefaults first in main. Test and tool
 // programs get the same values before their main, from
 // gpu_runtime_defaults_object.cpp (cmake/GpuRuntimeDefaults.cmake), so they
@@ -30,6 +34,7 @@
 #define SUPERROC_CORE_GPU_RUNTIME_ENVIRONMENT_HPP_
 
 #include <cstdlib>
+#include <cstring>
 
 namespace superroc::core {
 
@@ -39,6 +44,9 @@ inline constexpr const char* kRuntimeHostBuffersFromDriver = "0";
 inline constexpr const char* kRuntimePinnedCopyKey = "GPU_PINNED_MIN_XFER_SIZE";
 // 1 TiB, in MiB.
 inline constexpr const char* kRuntimePinnedCopyNever = "1048576";
+
+inline constexpr const char* kRuntimeSharedMemoryKey = "HSA_USE_SVM";
+inline constexpr const char* kRuntimeSharedMemoryOff = "0";
 
 // A program that applies the defaults has this section;
 // tests/tools/gpu_runtime_defaults_check.py looks for it.
@@ -57,6 +65,17 @@ inline void ApplyGpuRuntimeDefaults() {
 #endif
   (void)::setenv(kRuntimeHostBuffersKey, kRuntimeHostBuffersFromDriver, 0);
   (void)::setenv(kRuntimePinnedCopyKey, kRuntimePinnedCopyNever, 0);
+}
+
+// Call before the first GPU runtime call, only when no managed memory will be
+// asked for. A value already in the environment is kept.
+inline void TakeQueueSaveAreasFromDriver() {
+  (void)::setenv(kRuntimeSharedMemoryKey, kRuntimeSharedMemoryOff, 0);
+}
+
+[[nodiscard]] inline bool QueueSaveAreasComeFromDriver() {
+  const char* const value = std::getenv(kRuntimeSharedMemoryKey);
+  return value != nullptr && std::strcmp(value, kRuntimeSharedMemoryOff) == 0;
 }
 
 }  // namespace superroc::core

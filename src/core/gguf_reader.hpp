@@ -67,6 +67,9 @@ enum class GgmlType : std::uint16_t {
   /// The same with step set 4.
   kQ4_0_ROCMFP4_STEPS4 = 134,
   kQ4_0_ROCMFP4_FAST_STEPS4 = 135,
+  /// ROCmFP5: 32 even steps and one scale for 32 weights
+  /// (rocm_fp4/fp5_block.hpp). 21 bytes per 32 elements (5.25 BPW).
+  kQ5_0_ROCMFP5 = 141,
 };
 
 [[nodiscard]] constexpr std::string_view ToString(GgmlType type) noexcept {
@@ -135,6 +138,8 @@ enum class GgmlType : std::uint16_t {
       return "Q4_0_ROCMFP4_STEPS4";
     case GgmlType::kQ4_0_ROCMFP4_FAST_STEPS4:
       return "Q4_0_ROCMFP4_FAST_STEPS4";
+    case GgmlType::kQ5_0_ROCMFP5:
+      return "Q5_0_ROCMFP5";
   }
   return "UNKNOWN";
 }
@@ -262,10 +267,10 @@ public:
     GgmlType from = GgmlType::kF32;
   };
 
-  /// The expert tensors of a qwen35moe model file whose type the expert
-  /// kernels do not take but the host dequantizers (quant/ggml_dequant.*)
-  /// read, so a load re-encodes them to Q8_0. Empty for every other
-  /// architecture, and for a qwen35moe file whose expert types are already
+  /// The expert tensors of a qwen35moe, Flint or Gemma 4 model file whose type
+  /// the expert kernels do not take but the host dequantizers
+  /// (quant/ggml_dequant.*) read, so a load re-encodes them to Q8_0. Empty for
+  /// every other architecture, and for a file whose expert types are already
   /// supported: those files take exactly the old load path.
   [[nodiscard]] static std::vector<QwenMoeExpertReencode>
   QwenMoeExpertReencodePlan(const GgufReader& reader);
@@ -275,6 +280,12 @@ public:
   /// the MTP draft's Q8_0 expert GEMV execute them. Returns `base` unchanged
   /// when the plan is empty.
   [[nodiscard]] static std::unique_ptr<GgufReader> RepackQwenMoeExperts(
+      std::unique_ptr<GgufReader> base, std::string* error_msg = nullptr);
+
+  /// Expert routers (`blk.N.ffn_gate_inp.weight`) stored in BF16 or F16 are
+  /// widened to F32, which the router kernels read; exact, a few MB. Returns
+  /// `base` unchanged when every router is F32 already.
+  [[nodiscard]] static std::unique_ptr<GgufReader> WidenRouters(
       std::unique_ptr<GgufReader> base, std::string* error_msg = nullptr);
 
   [[nodiscard]] std::uint32_t GetVersion() const noexcept { return version_; }
@@ -320,6 +331,10 @@ public:
       std::string_view key) const noexcept;
   [[nodiscard]] std::vector<std::string_view> GetMetadataStringArray(
       std::string_view key) const;
+  /// Which of `layers` layers look at a sliding window: a list with one entry
+  /// per layer, or one number N for "every Nth layer sees everything".
+  [[nodiscard]] std::vector<std::uint64_t> SlidingWindowPattern(
+      std::string_view key, std::uint32_t layers) const;
   /// GLIMMER: bool/uint arrays are stored as uint64. Int arrays are accepted
   /// when every value is non-negative. A negative element returns empty.
   [[nodiscard]] std::vector<std::uint64_t> GetMetadataUintArray(

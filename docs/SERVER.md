@@ -264,6 +264,11 @@ DFlash2 drafter and acts on greedy text requests without a schema or log probabi
 `SUPERROC_INK_KV8_FULL=1`, which `--recipe tuned` sets, it acts while a conversation is shorter
 than 1,024 tokens; behind that its requests run one after another as before.
 
+A DFlash2 drafter fills blocks of the length it was trained on, 8 or 16 tokens. With
+`SUPERROC_DFLASH2_BLOCK=16` a drafter for blocks of 8 fills blocks of 16 with the same weights;
+together with `--draft-tokens 15` it may draft further where the text is easy to guess. The replies
+stay the same. On our Qwen3.8 27B it changed the reply speed by about 1 %, so it is off by default.
+
 Qwen4-35B-A3B (`qwen4exp`) runs on the Flash-Next engine and drafts with its
 MTP sidecar (`--speculative mtp --mtp-model <file>`) or the paired DFlash2 and
 MTP drafters (`--speculative dflash2+mtp --dflash-model <file> --mtp-model
@@ -624,15 +629,23 @@ The server keeps that memory out of the kernel's reach in three ways:
 - It starts the runtime with `GPU_PINNED_MIN_XFER_SIZE=1048576` (MiB), so a
   copy from ordinary memory goes through the runtime's staging buffer instead
   of registering the source in 32 MiB windows.
-- While a model loads and until the warm-up is done it pins what the runtime
-  registers by itself: one save area per GPU compute queue (the queue's wave
+- The runtime keeps one save area per GPU compute queue (the queue's wave
   context and debugger area, about 18.3 MiB each; a text model opens three
-  queues) (`event=runtime_memory_pinned` in the log). The prompt-cache
-  backing comes from driver buffers, which need no pin (docs/KV-CACHE.md).
+  queues). The server pins the areas while the model loads and until the
+  warm-up is done (`event=runtime_memory_pinned`). The prompt-cache backing
+  comes from driver buffers, which need no pin (docs/KV-CACHE.md).
+- `SUPERROC_QUEUE_SAVE_AREAS=driver` (off by default) starts the runtime with
+  `HSA_USE_SVM=0` where the model's files and 40 GiB more fit into the memory
+  the driver may hand out (`ttm.pages_limit`, half of the RAM by default): the
+  save areas then come from the driver too, and no locked-memory limit matters
+  (`event=queue_save_areas source=driver` in the log). Where the IOMMU is on,
+  this costs reply speed with a DFlash2 drafter: Flint 1.1 100.6 to 96.0 tok/s
+  over two starts each, the same text; without the IOMMU nothing.
 
-A value of either variable that is already in the environment is kept, which
-is also how to get the runtime's defaults back (`HSA_USERPTR_FOR_PAGED_MEM=1`,
-`GPU_PINNED_MIN_XFER_SIZE=128`). Pins need io_uring and a locked-memory limit
+A value of any of these variables that is already in the environment is kept,
+which is also how to get the runtime's defaults back
+(`HSA_USERPTR_FOR_PAGED_MEM=1`, `GPU_PINNED_MIN_XFER_SIZE=128`,
+`HSA_USE_SVM=1`). Pins need io_uring and a locked-memory limit
 that covers them (`ulimit -l`, `LimitMEMLOCK`): the number of queues times
 18.3 MiB, so 64 MiB covers a text model's three queues **(measured: 57,679,872
 bytes pinned and no queue pauses over two seven-request sessions)**. A model
@@ -805,7 +818,7 @@ each pair.
 
 | Contradiction | What counts |
 | --- | --- |
-| Off against on, a level or a limit | off, whichever field says it |
+| Off against on, a level or a limit | Off wins where supported. Models that always think keep a positive token limit. |
 | Two levels | the endpoint's own field (`reasoning_effort` on Chat, `reasoning.effort` on Responses, `output_config.effort` on Messages, `think` on `/api`), then `reasoning_effort`, `reasoning.effort`, `think`, `chat_template_kwargs.reasoning_effort` |
 | A level and a `reasoning_strength` | the strength, on a model whose template has one |
 | Two limits | the endpoint's own field (`reasoning.max_tokens` on Responses, `thinking.budget_tokens` on Messages), then the order of the table above |
@@ -911,8 +924,61 @@ and removes all offered tools for that one response,
 so avoid this option for polling or workflows that need a different tool
 immediately. Forced tool use, explicit parallel requests, schemas and team
 requests bypass the guard. Omit the field to keep the default behavior.
+
+For Qwen4 and Flint, `"tool_cycle_guard":["edit","run"]` separately opts
+into a one-turn reminder after the same sequence of two or three calls
+and results repeats three times. Each tool in that sequence must be both
+declared and listed. All six or nine call IDs must be distinct and paired
+with their corresponding results. The same text, argument and request
+checks apply as above. A changed result or argument breaks the match.
+A sequence of identical single calls is handled only by
+`tool_repeat_guard` when enabled.
+
+The reminder asks for a different approach or a report of the blocker.
+It preserves the conversation history and all offered tools. The model
+can still call any of them. This option cannot stop a tool already in
+progress. Leave polling and other expected repetitions off the list.
+Omit the field, send `null`, or send an empty list to disable it.
+Other templates do not render this reminder.
 It cannot stop repetition inside one reply. For one JSON action per reply
 use a matching `response_format` with a single object schema.
+
+Recovery is off by default. Use `--think-when-stuck` to request low
+effort when recovery triggers. For the previous high-effort behavior,
+use `--think-when-stuck=high` or `--think-when-stuck high`.
+The flag overrides `SUPERROC_THINK_WHEN_STUCK`. The explicit value `1`
+still means high effort. Use `--think-when-stuck=off` to disable recovery.
+The loaded model must support both thinking and a native off mode.
+
+For Chat Completions, Responses and Messages the server checks the tool
+history on each request. Two consecutive failed shell commands can override
+an off or omitted thinking preference for this reply. A successful command,
+an unknown exit status or a new user turn resets the count. File operations
+are neutral. Each result needs a matching, nonempty call ID. If one result
+in a parallel group is missing or mismatched, the group cannot trigger
+recovery. The server uses its configured effort and normal answer
+reserve. Positive client limits and explicit thinking levels still apply.
+The `X-SuperRoc-Reasoning` response header reports `source=stuck` when the
+policy intervenes. The prompt can change from the first line on models
+such as Qwen4. Allow room for both cache entries and measure time to a
+correct answer before enabling the option.
+
+A request can restrict command recovery through the top-level
+`superroc_recovery` field. Omit it, pass `null` or send `"default"` to use the
+server policy. Use `"consecutive"` to require consecutive command failures,
+or `"off"` to disable recovery on this request. The field cannot activate
+a disabled server policy or increase its effort. Explicit client reasoning
+settings still apply. Other values return HTTP 400.
+
+For short replies the server can add
+`X-SuperRoc-Reasoning-Warning: no-answer-reserve`. A known thinking model
+can spend the entire output limit on reasoning when that limit is below
+512 tokens and there is no smaller reasoning budget. This warning describes
+the available budget before generation, including for streams. The model
+may still answer. If you need a short visible reply, set a smaller
+`reasoning_budget_tokens` or turn thinking off where supported. The warning
+does not change the output, limits or sampling. It is omitted for team
+requests and when the required format starts the answer directly.
 
 The experimental `reasoning_decider` request field acts only on newly generated
 thought tokens. Start with `observe`. Compare correct final answers and time to
@@ -965,7 +1031,11 @@ On eligible requests the completion log includes `decider`, `choice_at`
 (first exact pair), `stalled_at` (four exact copies), and `stall_period`
 (block length). Positions count generated reasoning tokens from one. Zero
 means no signal or that the mode did not check for it. `loop_guard_fired=1`
-reports an actual loop intervention. These fields contain no thought text.
+reports an actual loop intervention. Only `observe` adds `choice_peak`, the
+longest run of spaced statements for one choice (4 means four or more), and
+`choice_changed`, whether a different choice or an ambiguous continuation
+broke a run. Both summarize the scan through its first signal or the end
+of reasoning. These fields contain no thought text or answer letters.
 
 On LFM2 and LFM2.5 a required tool call (`tool_choice` `required` or a named
 tool) begins with the call. Such a reply has no reasoning, whatever the request
@@ -1597,6 +1667,29 @@ same examples, only reads what is new; `cache_prompt: false` reads all of it
 again. `best_of` may be 1 or the same as `n`. `stream` and `return_progress`
 work with one prompt, `n` 1 and no `echo`; any other combination is refused.
 
+### How often a stream sends
+
+A stream carries one message per token. One step of the model often gives
+several tokens at once, above all with a drafter; their messages leave in one
+network write. `stream_interval` on Chat Completions, Completions, Responses
+and Messages, or `--stream-interval` for the whole server, joins the text of
+several tokens into one message:
+
+- `"token"` (default): one message per token;
+- `"step"`: one message for all tokens of a step;
+- a whole number N: one message for every N tokens, and one for the rest;
+- `"end"`: one message for the whole reply. The stream stays a normal event
+  stream, with keepalives while the model works.
+
+Text, reasoning and tool calls stay messages of their own, in the order the
+model wrote them, and the reply is the same in every mode. A request with log
+probabilities always gets one message per token. A bad value is refused with
+400 `invalid_stream_interval`.
+
+Use `"step"` when many small messages cost a gateway or a client time. A tool
+that counts messages as tokens reports too low a speed with anything but
+`"token"`; read `usage` or `timings` instead.
+
 ### Prompt progress
 
 Streaming `/v1/chat/completions`, `/v1/completions` and `/v1/responses` requests accept
@@ -1957,6 +2050,20 @@ never executes tools, shell commands, URLs, or generated code.
 No CORS headers are sent unless `--cors-origin ORIGIN` is given; then
 responses allow that one origin (or any origin with `--cors-origin '*'`).
 Inference and metrics share the same listener and API key.
+
+If a reverse proxy, a tunnel or a web page under a name of its own stands in front of a
+server that listens on `127.0.0.1` or `::1` without a key, start the server with
+`--allowed-hosts NAME` (several names separated by commas, for example
+`--allowed-hosts chat.example.com`); otherwise it answers 403 with the name to add. Without
+that flag such a server refuses every request, health and metrics included, that carries
+the `Origin` of an `http://` or `https://` page of another site or a `Host` that is a
+foreign name, because any page open in a browser on this machine can send requests to
+localhost. Let in without the flag are requests without an `Origin` (programs, SDKs,
+`curl`), desktop programs (`Origin: null` or a scheme of their own), pages from
+`localhost`, `*.localhost`, `127.*` and `[::1]` on any port, the page named by
+`--cors-origin`, and a `Host` that is an IP address. The check is off with an API key, at
+any other listen address (a container that is started with `-i 0.0.0.0`, too), with
+`--cors-origin '*'` and with `--allowed-hosts '*'`. The log says at the start when it is on.
 
 Internal failures reach the client as fixed messages ("internal server
 error", "generation failed"); the cause is written to the server log only.

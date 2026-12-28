@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/tune/tune.hpp"
 #include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/models/qwen/qwen_fp4_f16_gate.hpp"
@@ -1466,6 +1467,75 @@ void TestFamilyApply() {
   fs::remove_all(dir);
 }
 
+// A stored `superroc tune` result reaches the environment with --recipe auto
+// only, also for a model that has no recipe file beside it.
+void TestTunePrescan() {
+  constexpr const char* kSwitch = "SUPERROC_FP4_DOWN_PAIRS";
+  const fs::path dir = MakeDir("tune");
+  const fs::path model = dir / "g.gguf";
+  WriteTinyGguf(model, "muse-glimmer");
+  const std::string m = model.string();
+  const char* cache = ::superroc::core::GetEnv("XDG_CACHE_HOME");
+  const std::string kept = cache == nullptr ? "" : cache;
+  ::setenv("XDG_CACHE_HOME", dir.string().c_str(), 1);
+  ::unsetenv(kSwitch);
+  const char* automatic[] = {"superroc", "serve",    "llm", "-m",
+                             m.c_str(),  "--recipe", "auto"};
+  Check(superroc::cli::PrescanRecipeEnv({automatic, 7}, "1.0") == 2,
+        "--recipe auto needs a recipe file when nothing was tuned");
+  const auto facts = superroc::cli::ReadModelHeaderFacts(m);
+  Check(facts.has_value(), "the header is read");
+  const superroc::cli::TuneMachine machine = superroc::cli::ReadTuneMachine();
+  superroc::cli::TuneResult result;
+  result.key = {machine.gpu, machine.driver, machine.iommu, "1.0",
+                superroc::cli::TuneModelId(*facts, fs::file_size(model))};
+  result.env = {{kSwitch, "1"}};
+  result.measured = {{"n", kSwitch, {{"", {1, 1}}, {"1", {2, 2}}}, 1}};
+  std::string error;
+  Check(superroc::cli::WriteTune(
+            superroc::cli::TunePath(superroc::cli::TuneDirectory(),
+                                    result.key.model),
+            result, &error),
+        "tune result stored " + error);
+  const auto lines = [&] {
+    const auto taken = superroc::cli::TakeFamilyPrescan(m);
+    std::string text;
+    for (const std::string& line :
+         taken.has_value() ? taken->log : std::vector<std::string>()) {
+      text += line + "\n";
+    }
+    return text;
+  };
+  Check(!superroc::cli::PrescanRecipeEnv({automatic, 7}, "1.0").has_value() &&
+            EnvOr(kSwitch, "") == "1" &&
+            lines().find("SUPERROC_FP4_DOWN_PAIRS=1") != std::string::npos,
+        "--recipe auto sets what won, without a recipe file");
+  ::unsetenv(kSwitch);
+  Check(!superroc::cli::PrescanRecipeEnv({automatic, 7}, "1.1").has_value() &&
+            ::superroc::core::GetEnv(kSwitch) == nullptr &&
+            lines().find("engine 1.0 -> 1.1") != std::string::npos,
+        "another engine version sets nothing and says so");
+  const char* plain[] = {"superroc", "serve", "llm", "-m", m.c_str()};
+  Check(!superroc::cli::PrescanRecipeEnv({plain, 5}, "1.0").has_value() &&
+            ::superroc::core::GetEnv(kSwitch) == nullptr &&
+            lines().find("[tune]") == std::string::npos,
+        "without --recipe auto nothing is set");
+  Write(
+      dir / "superroc-recipe.json",
+      R"({"schema": "superroc-recipe/1", "model": "g.gguf", "env": {"SUPERROC_FP4_DOWN_PAIRS": "0"}})");
+  Check(!superroc::cli::PrescanRecipeEnv({automatic, 7}, "1.0").has_value() &&
+            EnvOr(kSwitch, "") == "0",
+        "a recipe file's own value wins");
+  ::unsetenv(kSwitch);
+  (void)lines();
+  if (kept.empty()) {
+    ::unsetenv("XDG_CACHE_HOME");
+  } else {
+    ::setenv("XDG_CACHE_HOME", kept.c_str(), 1);
+  }
+  fs::remove_all(dir);
+}
+
 void TestFamilyPrescan() {
   UnsetFamilyKeys();
   const fs::path dir = MakeDir("famscan");
@@ -2304,6 +2374,7 @@ int main(int argc, char** argv) {
   TestFamilyApply();
   TestRaon1FamilyRecipe();
   TestFamilyPrescan();
+  TestTunePrescan();
   TestCheckedLayouts();
   TestRecipeSettingAndOtherCommands();
   if (argc > 1) {

@@ -9,6 +9,7 @@
 #include <iostream>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "src/cli/banner.hpp"
@@ -21,7 +22,9 @@
 #include "src/cli/serve/recipe.hpp"
 #include "src/cli/serve/serve.hpp"
 #include "src/cli/transcribe/transcribe.hpp"
+#include "src/cli/tune/tune.hpp"
 #include "src/cli/video/video.hpp"
+#include "src/core/driver_memory.hpp"
 #include "src/core/gpu_runtime_environment.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/core/stop_behind_pass.hpp"
@@ -47,6 +50,12 @@ namespace {
 std::string_view Basename(std::string_view path) {
   const std::string_view::size_type slash = path.find_last_of('/');
   return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
+// The program a stored tune result belongs to.
+std::string EngineVersion() {
+  return std::string(kSuperROCReleaseVersion) + " (" +
+         std::string(kSuperROCRevision) + ")";
 }
 
 void print_version() {
@@ -83,6 +92,7 @@ void print_help(std::string_view program_name) {
       << "  transcribe     Transcribe WAV audio with Qwen3-ASR-1.7B\n"
       << "  diagnose       Inspect system hardware, memory, and drivers\n"
       << "  recipe         Print a model's family and built-in switches\n"
+      << "  tune           Find the fastest prompt kernels for this machine\n"
       << "  help           Print help for a specific command\n\n"
       << "Run '" << program_name << " help <COMMAND>' or '" << program_name
       << " <COMMAND> --help' for details on a command\n\n"
@@ -166,6 +176,9 @@ int run(std::span<const char* const> args) {
     if (sub == "recipe") {
       return superroc::cli::RunRecipe(help_flag);
     }
+    if (sub == "tune") {
+      return superroc::cli::RunTune(help_flag, EngineVersion());
+    }
     std::cerr << "Error: unknown help topic '" << sub << "'\n";
     print_help(program_name);
     return 2;
@@ -211,7 +224,8 @@ int run(std::span<const char* const> args) {
 
   if (first_arg == "bench") {
     StopBehindGpuWork();
-    return superroc::cli::RunBench(options.subspan(1));
+    return superroc::cli::RunBench(options.subspan(1),
+                                   superroc::cli::LoadServedBenchModel);
   }
 
   if (first_arg == "eval") {
@@ -242,6 +256,10 @@ int run(std::span<const char* const> args) {
 
   if (first_arg == "recipe") {
     return superroc::cli::RunRecipe(options.subspan(1));
+  }
+
+  if (first_arg == "tune") {
+    return superroc::cli::RunTune(options.subspan(1), EngineVersion());
   }
 
   std::cerr << "Error: unknown command '" << first_arg << "'\n";
@@ -278,8 +296,19 @@ int main(int argc, char* argv[]) {
   // several engine readers cache env in function-local statics on first call,
   // all before the llm options are parsed; the serve path re-validates, logs,
   // and merges the flags afterwards.
-  if (const std::optional<int> early = superroc::cli::PrescanRecipeEnv(args)) {
+  if (const std::optional<int> early =
+          superroc::cli::PrescanRecipeEnv(args, EngineVersion())) {
     return *early;
+  }
+  // Only on request: where the IOMMU is on, models with a DFlash2 drafter write
+  // 5 to 7 percent slower with it. The recipe can name an overlay, so this
+  // comes after it.
+  if constexpr (superroc::amd::kIntegrated) {
+    const char* const areas = std::getenv("SUPERROC_QUEUE_SAVE_AREAS");
+    if (areas != nullptr && std::string_view(areas) == "driver" &&
+        superroc::core::FitsDriverMemory(superroc::core::ModelFileBytes(args),
+                                         superroc::core::DriverMemoryLimit()))
+      superroc::core::TakeQueueSaveAreasFromDriver();
   }
   // After the runtime defaults and the recipe env: hipSetDeviceFlags starts the
   // HIP runtime.

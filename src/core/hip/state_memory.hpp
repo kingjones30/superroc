@@ -3,9 +3,12 @@
 
 #include <hip/hip_runtime.h>
 
+#include <condition_variable>
 #include <cstddef>
 #include <functional>
 #include <mutex>
+#include <stop_token>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -56,6 +59,18 @@ public:
   /// Ends early when `stop` says so.
   void Refill(bool room, const std::function<bool()>& stop = {}) noexcept;
 
+  /// Refill() on a thread of its own: the caller does not wait for the driver.
+  /// `stop` is asked once, before this returns, and keeps spares from being
+  /// fetched. What waits to be freed and what is being fetched counts as
+  /// spare, so the bound holds at every moment. A Take that fits the piece
+  /// being fetched waits for it instead of asking for a second one.
+  void RefillLater(bool room, const std::function<bool()>& stop = {}) noexcept;
+
+  /// Ends that thread once the driver call it is in and all frees are done.
+  /// To be called before the runtime goes; the next RefillLater starts it
+  /// again.
+  void Settle() noexcept;
+
   [[nodiscard]] std::size_t spare_bytes() const;
 
 private:
@@ -69,10 +84,19 @@ private:
   /// The size to ask the driver for: turns differ by a few rows, and the next
   /// one should fit the same piece.
   [[nodiscard]] static std::size_t Rounded(std::size_t bytes) noexcept;
+  /// Large enough without wasting more than half of `bytes`.
+  [[nodiscard]] static bool Fits(const Piece& piece, std::size_t bytes,
+                                 int device);
   /// The smallest spare for `bytes` that does not waste more than half of it.
   [[nodiscard]] std::size_t Fitting(const std::vector<Piece>& spares,
                                     std::size_t bytes, int device) const;
   void DropSpares();
+  /// Spares and all that is on its way from or to the driver.
+  [[nodiscard]] std::size_t HeldLocked() const;
+  void Plan(bool room);
+  void Work(std::unique_lock<std::mutex>& lock,
+            const std::function<bool()>& stop) noexcept;
+  void WakeWorker(std::unique_lock<std::mutex>& lock) noexcept;
 
   const std::size_t most_bytes_;
   const Malloc malloc_;
@@ -83,6 +107,17 @@ private:
   std::unordered_map<void*, Piece> taken_;
   std::vector<Piece> spares_;
   std::vector<std::size_t> wanted_;
+  // Orders for the driver: pieces to free, then sizes to fetch.
+  std::vector<Piece> dropped_;
+  std::vector<std::size_t> missing_;
+  int missing_device_{0};
+  // The call that is running without the lock.
+  bool working_{false};
+  std::size_t freeing_{0};
+  Piece fetching_;
+  bool fetching_wanted_{true};
+  std::condition_variable_any changed_;
+  std::jthread worker_;
 };
 
 }  // namespace superroc::core::hip

@@ -1176,6 +1176,10 @@ private:
   /// back to Fp4DensePrefill where the F16 route cannot run or loses.
   bool Fp4DenseF16Prefill(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t n_tokens, std::string* error_msg) const;
+  /// Dense projection in ROCmFP5 blocks: the vector kernel for replies, the
+  /// matrix kernel on halves for prompts.
+  bool Fp5Dense(const DeviceTensor& w, const float* x, float* out,
+                std::uint32_t n_tokens, std::string* error_msg) const;
   /// Wide-batch FP4 routed experts: device grouping + grouped GEMM + the
   /// deterministic slot gather, then the usual MoE epilogue.
   bool Fp4MoePrefill(const DeviceLayer& l, const float* x, float* out,

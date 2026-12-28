@@ -211,6 +211,8 @@ void QwenDFlashGpuExecutor::InjectContextBatchImpl(
     commit.pending = {};
     return;
   }
+  for (const auto& request : requests)
+    request.executor->skipped_history_.Forget();
   const auto stream = coordinator.stream_;
   const auto hidden_size = config.hidden_size;
   const auto kv_size =

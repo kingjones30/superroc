@@ -400,6 +400,12 @@ See the card for memory requirements, the different test method and the output-f
 
 Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
 
+- **Harder to upset** (0.27.2): a server on localhost no longer answers web pages of other sites (`--allowed-hosts` lets
+  your own in), refuses broken or oversized model files with a clear message, and goes on when the system has no thread
+  or memory left. Long prompts work again on files with 8-bit experts.
+- **5.25-bit weights** (0.27.2, file type 141) for the experts and dense matrices of Qwen4 and Flash-Next.
+- **Help for a stuck model** (0.27.2, off by default): `--think-when-stuck` gives a model one round of thinking after two
+  shell commands in a row failed.
 - **Every model thinks the way its maker recommends** (0.27.1), and a request can change it. Muse Glimmer, NemoChonk,
   Inkling 2, Flint and LFM2.5 have no off: an app that asks for it gets the model as its maker made it, and the header
   `X-SuperRoc-Reasoning` of every answer says what was applied.
@@ -454,8 +460,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.27.1-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.27.1 release](https://github.com/kingjones30/superroc/releases/tag/v0.27.1) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.27.2-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.27.2 release](https://github.com/kingjones30/superroc/releases/tag/v0.27.2) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 

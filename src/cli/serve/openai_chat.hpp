@@ -76,6 +76,8 @@ void LogReasoningNotes(const std::vector<std::string>& notes);
 void WarnUnreadReasoningFields(const json::Value& body);
 /// Says with which thinking the reply was made (superroc::ThinkingHeader).
 inline constexpr std::string_view kReasoningHeader = "X-SuperRoc-Reasoning";
+inline constexpr std::string_view kReasoningWarning =
+    "X-SuperRoc-Reasoning-Warning";
 /// How the loaded model thinks: its levels, weakest first, what a request
 /// without a thinking setting gets, and whether thinking can be turned off.
 /// Null for a model that does not think.
@@ -83,7 +85,8 @@ inline constexpr std::string_view kReasoningHeader = "X-SuperRoc-Reasoning";
 /// Adds that header to a reply that generated something. Where it differs from
 /// what was asked for, the log says so once.
 void ReportReasoning(const TextGenerationBackend& backend,
-                     const ChatRequest& chat, HttpResponse* reply);
+                     const ChatRequest& chat, std::size_t max_tokens,
+                     HttpResponse* reply);
 /// Reads every thinking setting of `body`, and the other template arguments,
 /// into `chat` and completes them with the server's `defaults`. Chat,
 /// Messages and Responses all come through here, and call LeaveRoomForAnswer

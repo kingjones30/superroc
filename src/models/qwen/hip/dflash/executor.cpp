@@ -1380,6 +1380,7 @@ std::unique_ptr<QwenDFlashGpuSnapshot> QwenDFlashGpuExecutor::SaveSnapshot()
 
 void QwenDFlashGpuExecutor::RestoreSnapshot(
     const QwenDFlashGpuSnapshot& snapshot) {
+  skipped_history_.Forget();
   const std::size_t kv_width =
       static_cast<std::size_t>(model_->GetConfig().num_key_value_heads) *
       model_->GetConfig().head_dim;
@@ -1425,6 +1426,7 @@ void QwenDFlashGpuExecutor::RestoreSnapshot(
 
 void QwenDFlashGpuExecutor::RestorePersistentSnapshot(
     std::span<const std::uint8_t> payload) {
+  skipped_history_.Forget();
   if (payload.size() < kDFlashGpuPersistentHeaderBytes ||
       !std::equal(kDFlashGpuPersistentMagic.begin(),
                   kDFlashGpuPersistentMagic.end(), payload.begin()) ||
@@ -1503,6 +1505,7 @@ void QwenDFlashGpuExecutor::RestorePersistentSnapshot(
 }
 
 void QwenDFlashGpuExecutor::Reset() noexcept {
+  skipped_history_.Forget();
   // Attention only reads the valid prefix; new rows overwrite stale KV.
   injected_context_len_ = 0;
   staged_rows_ = 0;
@@ -1564,20 +1567,18 @@ bool QwenDFlashGpuExecutor::SkipTargetContext(std::uint32_t position,
   const std::size_t kv_dim =
       static_cast<std::size_t>(model_->GetConfig().num_key_value_heads) *
       model_->GetConfig().head_dim;
-  for (std::size_t layer = 0; layer < d_injected_k_.size(); ++layer) {
-    for (std::uint32_t offset = 0; offset < num_tokens;) {
-      const auto slot = (position + offset) % history_capacity_;
-      const auto count =
-          std::min(num_tokens - offset, history_capacity_ - slot);
-      const std::size_t bytes =
-          static_cast<std::size_t>(count) * kv_dim * sizeof(float);
-      HIP_CHECK(hipMemsetAsync(d_injected_k_[layer] + slot * kv_dim, 0, bytes,
-                               stream_));
-      HIP_CHECK(hipMemsetAsync(d_injected_v_[layer] + slot * kv_dim, 0, bytes,
-                               stream_));
-      offset += count;
-    }
-  }
+  skipped_history_.Advance(
+      position, num_tokens, history_capacity_,
+      [&](std::uint32_t slot, std::uint32_t count) {
+        const std::size_t bytes =
+            static_cast<std::size_t>(count) * kv_dim * sizeof(float);
+        for (std::size_t layer = 0; layer < d_injected_k_.size(); ++layer) {
+          HIP_CHECK(hipMemsetAsync(d_injected_k_[layer] + slot * kv_dim, 0,
+                                   bytes, stream_));
+          HIP_CHECK(hipMemsetAsync(d_injected_v_[layer] + slot * kv_dim, 0,
+                                   bytes, stream_));
+        }
+      });
   injected_context_len_ = position + num_tokens;
   return true;
 }
@@ -1673,6 +1674,7 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
     std::span<const float> target_features, std::uint32_t position,
     std::uint32_t num_tokens, const DFlashTrace& trace,
     const float* device_features) {
+  skipped_history_.Forget();
   const auto& weights = model_->GetWeights();
   const auto& cfg = model_->GetConfig();
   const std::size_t hidden_size = cfg.hidden_size;

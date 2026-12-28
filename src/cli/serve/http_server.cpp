@@ -61,6 +61,7 @@
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/serve/shutdown_signals.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
+#include "src/cli/serve/stream_output.hpp"
 #include "src/cli/serve/subagent_api.hpp"
 #include "src/cli/serve/team.hpp"
 #include "src/cli/serve/text_tools_api.hpp"
@@ -191,6 +192,7 @@ std::vector<std::string_view> CompletionsAcceptedFields() {
           "prompt",
           "max_tokens",
           "stream",
+          "stream_interval",
           "stream_options",
           "echo",
           "store",
@@ -731,15 +733,10 @@ json::Value UsageJson(const TextGenerationBackend::Result& result) {
   usage["prompt_tokens_details"] = std::move(prompt_details);
 
   const double prompt_per_second = PrefillTokensPerSecond(result);
-  const double predicted_per_second =
-      (result.decode_ms > 0.0 && result.completion_tokens > 0)
-          ? (static_cast<double>(result.completion_tokens) /
-             (result.decode_ms / 1000.0))
-          : 0.0;
 
   usage["cached_tokens"] = result.cached_prompt_tokens;
   usage["prompt_tokens_per_second"] = prompt_per_second;
-  usage["completion_tokens_per_second"] = predicted_per_second;
+  usage["completion_tokens_per_second"] = DecodeTokensPerSecond(result);
   usage["draft_tokens"] = result.draft_tokens;
   usage["draft_tokens_accepted"] = result.draft_accepted_tokens;
   return usage;
@@ -1326,6 +1323,10 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   }
   const auto* stream_field = body.find("stream");
   const bool stream = stream_field != nullptr && stream_field->as_bool();
+  std::optional<std::size_t> stream_interval;
+  if (!ReadStreamInterval(body, &stream_interval))
+    return Err(400, "Bad Request", kStreamIntervalError,
+               "invalid_request_error", "invalid_stream_interval");
   bool include_usage = false;
   if (const auto* options = body.find("stream_options");
       options != nullptr && !options->is_null()) {
@@ -1403,7 +1404,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   const std::string model = b.model_id();
   if (set) {
     const auto* limit = body.find("max_tokens");
-    const auto reply = RunCompletionSet(
+    auto reply = RunCompletionSet(
         b,
         {.prompts = std::move(prompts),
          .copies = copies,
@@ -1427,7 +1428,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
     resp["object"] = "text_completion";
     resp["created"] = created;
     resp["model"] = model;
-    resp["choices"] = reply.choices;
+    resp["choices"] = std::move(reply.choices);
     resp["usage"] = UsageJson(reply.total);
     resp["timings"] = GenerationTimings(reply.total);
     auto response = Ok(resp);
@@ -1472,8 +1473,10 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                     {"X-Accel-Buffering", "no"}},
         .streaming_body =
             [generation = std::move(generation), id, created, model,
-             include_usage, return_progress, sampling_config,
+             include_usage, return_progress, sampling_config, stream_interval,
              stream_log](const HttpResponse::BodyWriter& writer) {
+              const bool drains = generation->reports_drained();
+              StreamBatch batch(writer, drains);
               bool started = return_progress;
               const auto write_chunk =
                   [&](std::string_view piece, std::string_view finish_reason,
@@ -1510,7 +1513,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                     if (progress != nullptr)
                       chunk["prompt_progress"] = *progress;
                     started = true;
-                    return writer("data: " + chunk.dump() + "\n\n");
+                    return batch.Write("data: " + chunk.dump() + "\n\n");
                   };
               core::Utf8Decoder decoder;
               bool connected = true;
@@ -1520,7 +1523,8 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                     [&](const TextGenerationBackend::PromptProgress& value) {
                       const auto progress = PromptProgressJson(value);
                       connected =
-                          write_chunk({}, {}, nullptr, nullptr, &progress);
+                          write_chunk({}, {}, nullptr, nullptr, &progress) &&
+                          batch.Flush();
                       return connected;
                     };
               }
@@ -1546,6 +1550,24 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                 held_reports.clear();
                 return logged;
               };
+              // Log probabilities belong to one token each.
+              StreamJoin join(
+                  sampling_config.logprobs
+                      ? kStreamPerToken
+                      : stream_interval.value_or(DefaultStreamInterval()),
+                  [&](std::string_view text, bool) {
+                    return write_chunk(text, {});
+                  });
+              const auto end_step = [&] {
+                connected = join.EndStep() && batch.Flush();
+                return connected;
+              };
+              const auto end_token = [&] {
+                connected =
+                    connected && join.EndToken() && (drains || end_step());
+                return connected;
+              };
+              generation->SetDrainedCallback(end_step);
               try {
                 const auto result = generation->Wait(
                     [&](std::string_view piece) {
@@ -1553,13 +1575,13 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                       auto meta = std::move(pending_meta);
                       pending_meta.reset();
                       if (!sampling_config.logprobs) {
-                        connected = write_chunk(text, {});
-                        return connected;
+                        connected = join.Text(text, false);
+                        return end_token();
                       }
                       if (meta.has_value())
                         held_reports.push_back(std::move(meta->logprobs));
                       if (text.empty())
-                        return connected;
+                        return end_token();
                       if (held_reports.empty()) {
                         connected = write_chunk(text, {});
                         logprobs_offset += text.size();
@@ -1568,7 +1590,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                         connected = write_chunk(text, {}, nullptr, nullptr,
                                                 nullptr, &logged);
                       }
-                      return connected;
+                      return end_token();
                     },
                     on_progress,
                     [&] {
@@ -1579,8 +1601,10 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                     });
                 stream_log->details = GenerationLogDetails(result);
                 RecordServerMetrics(result);
-                if (!connected || result.cancelled)
+                if (!join.Send() || !connected || result.cancelled) {
+                  (void)batch.Flush();
                   return;
+                }
                 const auto trailing = decoder.Push({}, true);
                 const auto timings = GenerationTimings(result);
                 // Reports still waiting belong to the end of the text, unless
@@ -1602,7 +1626,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                   if (!write_chunk({}, {}, &usage))
                     return;
                 }
-                (void)writer("data: [DONE]\n\n");
+                (void)(batch.Write("data: [DONE]\n\n") && batch.Flush());
               } catch (const TextGenerationError& error) {
                 if (!started)
                   throw;
@@ -1613,9 +1637,10 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                 detail["code"] = error.stable_code();
                 json::Value event = json::Value::object();
                 event["error"] = std::move(detail);
-                stream_log->error_event_sent =
-                    writer("data: " + event.dump() + "\n\n");
-                (void)writer("data: [DONE]\n\n");
+                (void)(join.Send() &&
+                       batch.Write("data: " + event.dump() + "\n\n") &&
+                       batch.Write("data: [DONE]\n\n"));
+                stream_log->error_event_sent = batch.Flush();
               } catch (const std::exception& error) {
                 if (!started)
                   throw;
@@ -1628,9 +1653,10 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                 detail["code"] = "generation_failed";
                 json::Value event = json::Value::object();
                 event["error"] = std::move(detail);
-                stream_log->error_event_sent =
-                    writer("data: " + event.dump() + "\n\n");
-                (void)writer("data: [DONE]\n\n");
+                (void)(join.Send() &&
+                       batch.Write("data: " + event.dump() + "\n\n") &&
+                       batch.Write("data: [DONE]\n\n"));
+                stream_log->error_event_sent = batch.Flush();
               }
             },
         .stream_log = std::move(stream_log),
@@ -1683,6 +1709,33 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
              "invalid_prompt");
 }
 
+static std::optional<HttpResponse> ReadResponseHistory(const json::Value& body,
+                                                       TextGenerationBackend& b,
+                                                       ChatRequest& chat) {
+  std::vector<tokenization::ChatMessage> messages;
+  if (const auto* instructions = body.find("instructions");
+      instructions != nullptr && !instructions->is_null()) {
+    if (!instructions->is_string()) {
+      return InvalidCompatibilityRequest("'instructions' must be a string");
+    }
+    messages.push_back(
+        {tokenization::ChatRole::kSystem, instructions->str(), "", ""});
+  }
+  const auto* input = body.find("input");
+  std::string input_error =
+      "'input' must contain text, message items with text/images, reasoning "
+      "items, function calls or function outputs";
+  if (input != nullptr && input->is_string() && !input->str().empty()) {
+    messages.push_back({tokenization::ChatRole::kUser, input->str(), "", ""});
+  } else if (!ReadTextMessages(input, &messages, b.supports_images(), true,
+                               &input_error)) {
+    return InvalidCompatibilityRequest(input_error);
+  }
+
+  chat.messages = std::move(messages);
+  return std::nullopt;
+}
+
 HttpResponse OpenAiResponses(const HttpRequest& req,
                              TextGenerationBackend& b) try {
   json::Value body;
@@ -1705,6 +1758,11 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
 
   ChatRequest chat;
   chat.reasoning = b.reasoning_defaults();
+  const bool needs_history = chat.reasoning.think_when_stuck.has_value();
+  if (needs_history) {
+    if (auto error = ReadResponseHistory(body, b, chat))
+      return std::move(*error);
+  }
   if (auto error = ParseOpenAiResponseControls(body, &chat))
     return std::move(*error);
   std::size_t max_tokens = 0;
@@ -1720,30 +1778,15 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
   if (auto error =
           ParseOpenAiResponseLogprobs(body, team_request, &sampling_config))
     return std::move(*error);
-
-  std::vector<tokenization::ChatMessage> messages;
-  if (const auto* instructions = body.find("instructions");
-      instructions != nullptr && !instructions->is_null()) {
-    if (!instructions->is_string()) {
-      return InvalidCompatibilityRequest("'instructions' must be a string");
-    }
-    messages.push_back(
-        {tokenization::ChatRole::kSystem, instructions->str(), "", ""});
+  if (!needs_history) {
+    if (auto error = ReadResponseHistory(body, b, chat))
+      return std::move(*error);
   }
-  const auto* input = body.find("input");
-  std::string input_error =
-      "'input' must contain text, message items with text/images, reasoning "
-      "items, function calls or function outputs";
-  if (input != nullptr && input->is_string() && !input->str().empty()) {
-    messages.push_back({tokenization::ChatRole::kUser, input->str(), "", ""});
-  } else if (!ReadTextMessages(input, &messages, b.supports_images(), true,
-                               &input_error)) {
-    return InvalidCompatibilityRequest(input_error);
-  }
-
-  chat.messages = std::move(messages);
   chat.client_id = req.client_id;
   chat.team = team_request;
+  if (!ReadStreamInterval(body, &chat.stream_interval))
+    return Err(400, "Bad Request", kStreamIntervalError,
+               "invalid_request_error", "invalid_stream_interval");
   return CreateOpenAiResponse(
       req, b, chat, max_tokens, sampling_config,
       body.find("stream") != nullptr && body.find("stream")->as_bool());
@@ -1755,31 +1798,9 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
              "invalid_prompt");
 }
 
-// The request fields Messages and count_tokens share: sampling and reasoning
-// controls, tools, system text and the turns.
-std::optional<HttpResponse> ReadAnthropicChat(
-    const json::Value& body, TextGenerationBackend& b, ChatRequest* chat,
-    std::size_t* max_tokens, sampling::SamplingConfig* sampling_config) {
-  if (auto error = ParseReasoningControls(body, ReasoningFormat::kMessages,
-                                          b.reasoning_defaults(), chat))
-    return error;
-  if (auto error =
-          ReadCompatibilityOptions(body, b, "max_tokens", max_tokens,
-                                   sampling_config, chat->reasoning.enabled,
-                                   {.stop_field = "stop_sequences",
-                                    .stream = true,
-                                    .reasoning = true,
-                                    .output_config = true,
-                                    .tools = true})) {
-    return error;
-  }
-  LeaveRoomForAnswer(*max_tokens, &chat->reasoning);
-  if (auto error = ParseAnthropicToolControls(body, chat))
-    return error;
-  if (auto error = ParseAnthropicOutputFormat(body, b, chat))
-    return error;
-  LeaveRoomForFormat(b, *max_tokens, chat);
-
+static std::optional<HttpResponse> ReadMessagesHistory(const json::Value& body,
+                                                       TextGenerationBackend& b,
+                                                       ChatRequest& chat) {
   std::vector<tokenization::ChatMessage> messages;
   if (const auto* system = body.find("system");
       system != nullptr && !system->is_null()) {
@@ -1798,7 +1819,44 @@ std::optional<HttpResponse> ReadAnthropicChat(
     return InvalidCompatibilityRequest(messages_error);
   }
 
-  chat->messages = std::move(messages);
+  chat.messages = std::move(messages);
+  return std::nullopt;
+}
+
+// The request fields Messages and count_tokens share: sampling and reasoning
+// controls, tools, system text and the turns.
+std::optional<HttpResponse> ReadAnthropicChat(
+    const json::Value& body, TextGenerationBackend& b, ChatRequest* chat,
+    std::size_t* max_tokens, sampling::SamplingConfig* sampling_config) {
+  const auto defaults = b.reasoning_defaults();
+  const bool needs_history = defaults.think_when_stuck.has_value();
+  if (needs_history) {
+    if (auto error = ReadMessagesHistory(body, b, *chat))
+      return error;
+  }
+  if (auto error = ParseReasoningControls(body, ReasoningFormat::kMessages,
+                                          defaults, chat))
+    return error;
+  if (auto error =
+          ReadCompatibilityOptions(body, b, "max_tokens", max_tokens,
+                                   sampling_config, chat->reasoning.enabled,
+                                   {.stop_field = "stop_sequences",
+                                    .stream = true,
+                                    .reasoning = true,
+                                    .output_config = true,
+                                    .tools = true})) {
+    return error;
+  }
+  LeaveRoomForAnswer(*max_tokens, &chat->reasoning);
+  if (auto error = ParseAnthropicToolControls(body, chat))
+    return error;
+  if (auto error = ParseAnthropicOutputFormat(body, b, chat))
+    return error;
+  LeaveRoomForFormat(b, *max_tokens, chat);
+  if (!needs_history) {
+    if (auto error = ReadMessagesHistory(body, b, *chat))
+      return error;
+  }
   if (const auto error = ParseStopSequences(body.find("stop_sequences"),
                                             StopSequenceFormat::kAnthropic,
                                             &chat->stop_sequences))
@@ -1835,6 +1893,10 @@ HttpResponse AnthropicMessages(const HttpRequest& req,
     return ToAnthropicError(std::move(*error));
   chat.client_id = req.client_id;
   chat.team = team_request;
+  if (!ReadStreamInterval(body, &chat.stream_interval))
+    return ToAnthropicError(Err(400, "Bad Request", kStreamIntervalError,
+                                "invalid_request_error",
+                                "invalid_stream_interval"));
   return CreateAnthropicMessage(
       req, b, chat, max_tokens, sampling_config,
       body.find("stream") != nullptr && body.find("stream")->as_bool());
@@ -2498,7 +2560,9 @@ HttpServer::HttpServer(std::string host, int port,
       tts_(std::move(tts)),
       asr_(std::move(asr)),
       images_(std::move(images)),
-      options_(std::move(options)) {
+      options_(std::move(options)),
+      host_check_(host_, !options_.api_key.empty(), options_.cors_origin,
+                  options_.allowed_hosts) {
   if (options_.max_request_body_bytes == 0 || options_.max_connections == 0) {
     throw std::invalid_argument("HTTP server limits must be positive");
   }
@@ -2697,6 +2761,11 @@ void HttpServer::run(bool handle_signals) {
           " auth=" + (options_.api_key.empty() ? "off" : "bearer") +
           " max_connections=" + std::to_string(options_.max_connections) +
           " max_body_bytes=" + std::to_string(options_.max_request_body_bytes));
+  if (host_check_.on())
+    Logger::Info("server",
+                 "event=host_check web pages of other sites and other host "
+                 "names than localhost are refused; --allowed-hosts lets "
+                 "further names in");
   while (!stopped_.load(std::memory_order_acquire)) {
     (void)device_lost();
     if (handle_signals) {
@@ -2709,12 +2778,21 @@ void HttpServer::run(bool handle_signals) {
       }
     }
     pollfd descriptor{.fd = listen_fd_, .events = POLLIN, .revents = 0};
-    const int ready = ::poll(&descriptor, 1, 100);
+    // With no request there is little to watch: a client or a signal ends the
+    // wait at once, so only a signal that comes just before it has to wait.
+    bool idle = false;
+    {
+      const std::lock_guard<std::mutex> lock(workers_mutex_);
+      idle = workers_.empty();
+    }
+    const int ready = ::poll(&descriptor, 1, idle ? 1000 : 100);
     if (ready < 0 && errno != EINTR)
       throw std::system_error(errno, std::generic_category(),
                               "poll HTTP listener");
-    if (ready <= 0)
+    if (ready <= 0) {
+      reap_workers();
       continue;
+    }
     const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
     if (client_fd < 0) {
       const int error = errno;
@@ -2983,8 +3061,17 @@ bool HttpServer::device_lost() {
 
 void HttpServer::handle_connection(int client_fd) {
   const struct timeval tv{120, 0};
-  ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  // Some systems pass O_NONBLOCK from the listener to accepted sockets.
+  // Workers use bounded blocking writes, including after a short send.
+  const int flags = ::fcntl(client_fd, F_GETFL, 0);
+  if (flags < 0 ||
+      ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+      ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0 ||
+      ((flags & O_NONBLOCK) != 0 &&
+       ::fcntl(client_fd, F_SETFL, flags & ~O_NONBLOCK) != 0)) {
+    Logger::Warn("server", "event=connection_dropped reason=socket_setup");
+    return;
+  }
 
   const auto start_time = std::chrono::steady_clock::now();
   HttpRequest req;
@@ -3021,6 +3108,7 @@ void HttpServer::handle_connection(int client_fd) {
   try {
     bool ok = false;
     bool payload_too_large = false;
+    std::optional<std::string> refusal;
     {
       std::string buffer;
       // Headers must arrive within header_deadline.
@@ -3109,9 +3197,10 @@ void HttpServer::handle_connection(int client_fd) {
           ok = false;
         } else if (content_length > options_.max_request_body_bytes) {
           payload_too_large = true;
-        } else if (remaining > 0 && !AnswersWithoutKey(req) &&
-                   !IsAuthorized(req, api_key_hash_)) {
-          // The answer will be 401: do not wait for the body or keep it.
+        } else if ((refusal = host_check_.Refusal(req.headers)) ||
+                   (remaining > 0 && !AnswersWithoutKey(req) &&
+                    !IsAuthorized(req, api_key_hash_))) {
+          // The answer will be 403 or 401: do not wait for the body or keep it.
           ok = true;
           unread_request_bytes = true;
           body.clear();
@@ -3173,6 +3262,11 @@ void HttpServer::handle_connection(int client_fd) {
       unread_request_bytes = true;
       resp = Err(400, "Bad Request", "malformed request",
                  "invalid_request_error", "bad_request");
+    } else if (refusal) {
+      resp = Err(403, "Forbidden", refusal->c_str(), "invalid_request_error",
+                 "host_not_allowed");
+      if (IsAnthropicApiPath(req.path))
+        resp = ToAnthropicError(std::move(resp));
     } else if (req.method == "OPTIONS") {
       resp = {.status = 204, .reason = "No Content"};
     } else {

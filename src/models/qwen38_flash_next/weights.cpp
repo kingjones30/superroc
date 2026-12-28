@@ -54,6 +54,8 @@ struct Format {
       return {32, 18};
     case GgmlType::kQ4_0_ROCMFP4_FAST:
       return {32, 17};
+    case GgmlType::kQ5_0_ROCMFP5:
+      return {32, 21};
     default:
       return {0, 0};
   }
@@ -225,11 +227,17 @@ struct Binder {
         GgmlType::kQ8_0, GgmlType::kBF16,         GgmlType::kF16,
         GgmlType::kF32,  GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST,
         GgmlType::kQ4_K, GgmlType::kQ5_K,         GgmlType::kQ6_K};
-    const auto experts = {
-        GgmlType::kQ4_K,         GgmlType::kQ5_K,
-        GgmlType::kQ6_K,         GgmlType::kQ5_1,
-        GgmlType::kQ8_0,         GgmlType::kIQ4_XS,
-        GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
+    const auto attention = {
+        GgmlType::kQ8_0,         GgmlType::kBF16,
+        GgmlType::kF16,          GgmlType::kF32,
+        GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST,
+        GgmlType::kQ5_0_ROCMFP5, GgmlType::kQ4_K,
+        GgmlType::kQ5_K,         GgmlType::kQ6_K};
+    const auto experts = {GgmlType::kQ4_K,         GgmlType::kQ5_K,
+                          GgmlType::kQ6_K,         GgmlType::kQ5_1,
+                          GgmlType::kQ8_0,         GgmlType::kIQ4_XS,
+                          GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST,
+                          GgmlType::kQ5_0_ROCMFP5};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -237,7 +245,7 @@ struct Binder {
     if (linear) {
       Pair(p + "attn_qkv_gate.weight", p + "attn_qkv.weight",
            p + "attn_gate.weight", hidden, c.SsmConvChannels(), c.SsmValueDim(),
-           dense, dense, &l.ssm_qkv, &l.ssm_gate);
+           attention, attention, &l.ssm_qkv, &l.ssm_gate);
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
       const auto gates = {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0,
@@ -255,9 +263,11 @@ struct Binder {
       l.ssm_out = Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, dense);
     } else {
       l.attn_q =
-          Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1, dense);
-      l.attn_k = Get(p + "attn_k.weight", hidden, c.AttentionKvDim(), 1, dense);
-      l.attn_v = Get(p + "attn_v.weight", hidden, c.AttentionKvDim(), 1, dense);
+          Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1, attention);
+      l.attn_k =
+          Get(p + "attn_k.weight", hidden, c.AttentionKvDim(), 1, attention);
+      l.attn_v =
+          Get(p + "attn_v.weight", hidden, c.AttentionKvDim(), 1, attention);
       l.attn_out =
           Get(p + "attn_output.weight", c.AttentionQDim(), hidden, 1, dense);
       l.attn_q_norm =

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <iomanip>
 #include <sstream>
@@ -91,6 +92,51 @@ inline double PrefillTokensPerSecond(
                                  : 0.0;
 }
 
+/// One emitted token has no first-to-last interval. Keep this rule common
+/// to API usage, timings, logs and the last measured generation rate.
+inline double DecodeTokensPerSecond(
+    const TextGenerationBackend::Result& result) {
+  return result.completion_tokens > 1 && result.decode_ms > 0.0
+             ? static_cast<double>(result.completion_tokens) * 1000.0 /
+                   result.decode_ms
+             : 0.0;
+}
+
+/// Shared by completion sets and teams. Sum executed work, even if it
+/// overlapped. Each caller decides which prompt, cache hit and TTFT to bill.
+/// Missing time for counted work makes the aggregate rate unknown.
+inline void AddGenerationWork(const TextGenerationBackend::Result& run,
+                              TextGenerationBackend::Result* total) {
+  const auto elapsed = [](std::size_t tokens, double ms, std::size_t more,
+                          double extra_ms) {
+    if ((tokens && !(ms > 0.0)) || (more && !(extra_ms > 0.0)))
+      return 0.0;
+    const double sum = (tokens ? ms : 0.0) + (more ? extra_ms : 0.0);
+    return std::isfinite(sum) ? sum : 0.0;
+  };
+  total->prefill_ms = elapsed(total->prefill_tokens, total->prefill_ms,
+                              run.prefill_tokens, run.prefill_ms);
+  // GenerationTimings treats a lone token as having no decode window.
+  total->decode_ms = total->completion_tokens == 1 || run.completion_tokens == 1
+                         ? 0.0
+                         : elapsed(total->completion_tokens, total->decode_ms,
+                                   run.completion_tokens, run.decode_ms);
+  total->completion_tokens += run.completion_tokens;
+  total->reasoning_tokens += run.reasoning_tokens;
+  total->prefill_tokens += run.prefill_tokens;
+  total->prefill_chunks += run.prefill_chunks;
+  total->active_decode_prefill_chunks += run.active_decode_prefill_chunks;
+  total->max_prefill_chunk_tokens =
+      std::max(total->max_prefill_chunk_tokens, run.max_prefill_chunk_tokens);
+  total->draft_rounds += run.draft_rounds;
+  total->draft_tokens += run.draft_tokens;
+  total->draft_accepted_tokens += run.draft_accepted_tokens;
+  total->lookup_tokens += run.lookup_tokens;
+  total->lookup_accepted_tokens += run.lookup_accepted_tokens;
+  total->grammar_tokens += run.grammar_tokens;
+  total->grammar_accepted_tokens += run.grammar_accepted_tokens;
+}
+
 /// Adds one finished request to the request totals and speed gauges. The
 /// scheduler calls this when a request ends, whether or not its client reads
 /// the result; failed requests are not added.
@@ -125,11 +171,7 @@ inline void RecordRequestMetrics(const TextGenerationBackend::Result& result) {
   detail::TotalLookupAcceptedTokens().fetch_add(result.lookup_accepted_tokens,
                                                 std::memory_order_relaxed);
   const double prompt_per_second = PrefillTokensPerSecond(result);
-  const double tok_per_sec =
-      (result.decode_ms > 0.0 && result.completion_tokens > 0)
-          ? (static_cast<double>(result.completion_tokens) /
-             (result.decode_ms / 1000.0))
-          : 0.0;
+  const double tok_per_sec = DecodeTokensPerSecond(result);
 
   if (prompt_per_second > 0.0) {
     detail::LastPromptSpeed().store(prompt_per_second,
@@ -173,10 +215,8 @@ inline std::string GenerationLogDetails(
       << " shared_prefix_wait_ms=" << result.shared_prefix_wait_ms
       << " ttft_ms=" << result.ttft_ms
       << " prefill_tail_ms=" << result.prefill_tail_ms
-      << " prefill_tps=" << PrefillTokensPerSecond(result) << " decode_tps="
-      << (result.decode_ms > 0
-              ? 1000.0 * result.completion_tokens / result.decode_ms
-              : 0.0)
+      << " prefill_tps=" << PrefillTokensPerSecond(result)
+      << " decode_tps=" << DecodeTokensPerSecond(result)
       << " batch_width=" << result.physical_execution_width
       << " plan=" << result.execution_plan
       << " draft_accepted=" << result.draft_accepted_tokens
@@ -217,11 +257,15 @@ inline std::string GenerationLogDetails(
   if (reasoning.shortened_from && reasoning.budget_tokens)
     out << " reasoning_budget=" << *reasoning.budget_tokens
         << " reasoning_budget_shortened_from=" << *reasoning.shortened_from;
-  if (const auto& d = result.decider; d.mode != ReasoningDecider::kOff)
+  if (const auto& d = result.decider; d.mode != ReasoningDecider::kOff) {
     out << " decider=" << ReasoningDeciderName(d.mode)
         << " choice_at=" << d.choice_at << " choice_closed=" << d.choice_closed
         << " repeated_at=" << d.repeated_at << " stalled_at=" << d.stalled_at
         << " stall_period=" << d.period;
+    if (d.mode == ReasoningDecider::kObserve)
+      out << " choice_peak=" << static_cast<unsigned>(d.choice_peak)
+          << " choice_changed=" << d.choice_changed;
+  }
   return out.str();
 }
 
@@ -247,11 +291,7 @@ inline json::Value GenerationTimings(
       predicted_timed
           ? result.decode_ms / static_cast<double>(result.completion_tokens)
           : 0.0;
-  timings["predicted_per_second"] =
-      predicted_timed && result.decode_ms > 0.0
-          ? static_cast<double>(result.completion_tokens) * 1000.0 /
-                result.decode_ms
-          : 0.0;
+  timings["predicted_per_second"] = DecodeTokensPerSecond(result);
   timings["cache_n"] = result.cached_prompt_tokens;
   timings["cache_restore_ms"] = result.cache_restore_ms;
   timings["cache_snapshot_ms"] = result.cache_snapshot_ms;

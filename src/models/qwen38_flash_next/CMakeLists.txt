@@ -59,8 +59,10 @@ if (ENGINE_ENABLE_HIP)
   # FP4 kernels' flags (no fast-math): its outputs must equal theirs bit for bit.
   add_library(superroc_qwen38_flash_next_xpert STATIC
     ${QFN_ROCM_DIR}/xpert_moe.hip
+    ${QFN_ROCM_DIR}/xpert_moe_fp5.hip
     ${QFN_ROCM_DIR}/kq_routed.hip)
   set_source_files_properties(${QFN_ROCM_DIR}/xpert_moe.hip
+    ${QFN_ROCM_DIR}/xpert_moe_fp5.hip
     ${QFN_ROCM_DIR}/kq_routed.hip
     PROPERTIES LANGUAGE HIP)
   set_target_properties(superroc_qwen38_flash_next_xpert PROPERTIES

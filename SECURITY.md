@@ -18,6 +18,8 @@ Fixes go into the next release. Only the latest release is supported.
   `--api-key-file` before you listen on a network address, and put TLS in a
   reverse proxy.
 - No CORS headers are sent unless `--cors-origin` is given.
+- A server on localhost without a key refuses web pages of other sites and
+  foreign host names unless `--allowed-hosts` lets them in.
 - Model files, recipes and command-line options are trusted input from the
   operator. Requests are not: request bodies, JSON schemas, images, audio
   and tokenizer input are size- and work-limited, and request text is never

@@ -116,6 +116,8 @@ def main():
         assert "api_key=set-from-file" in fromfile.stderr
         assert "secret-from-file" not in fromfile.stderr
         assert "second line" not in fromfile.stderr
+        check(load + ["--allowed-hosts", "a.example, b.example"], 2,
+              "--allowed-hosts must be host names")
         check(load + ["--api-key", "x", "--api-key-file", path], 2,
               "mutually exclusive")
         check(load + ["--api-key-file", os.path.join(d, "missing.txt")], 2,

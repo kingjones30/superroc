@@ -202,6 +202,7 @@ add_library(superroc_core STATIC
   src/core/grammar_draft.cpp
   src/core/json_constraint.cpp
   src/core/json_schema_lexeme.cpp
+  src/core/driver_memory.cpp
   src/core/json_schema_regex.cpp
   src/core/maker_profile.cpp
   src/core/reasoning_fields.cpp
@@ -336,6 +337,7 @@ endif()
 
 add_library(superroc_llm_cli STATIC
   src/cli/bench/bench.cpp
+  src/cli/bench/served_bench.cpp
   src/cli/prompt/prompt.cpp)
 target_link_libraries(superroc_llm_cli PUBLIC superroc_core
   PRIVATE superroc_diagnostics)
@@ -352,7 +354,8 @@ target_compile_features(superroc_logging PUBLIC cxx_std_20)
 # Super Roc recipe (--recipe): pure file/env/argv logic shared by main()'s
 # early pre-scan, the serve llm path, GET /props, and the unit test.
 add_library(superroc_recipe STATIC src/cli/serve/recipe.cpp
-                                   src/cli/serve/bundle.cpp)
+                                   src/cli/serve/bundle.cpp
+                                   src/cli/tune/tune_result.cpp)
 target_link_libraries(superroc_recipe PUBLIC superroc_core)
 
 # The imported DeepSeek V4 Flash runtime routes its informational messages
@@ -370,6 +373,7 @@ add_library(superroc_http STATIC
   src/cli/serve/tts_service.cpp
   src/cli/serve/video_api.cpp
   src/cli/serve/video_jobs.cpp
+  src/cli/serve/host_check.cpp
   src/cli/serve/http_server.cpp
   src/cli/serve/shutdown_signals.cpp
   src/cli/serve/websocket.cpp
@@ -459,6 +463,7 @@ endif()
 
 add_executable(superroc
   src/cli/main.cpp
+  src/cli/bench/served_model.cpp
   src/cli/quality_capture.cpp
   src/cli/logits/ids.cpp
   src/cli/logits/write.cpp
@@ -466,6 +471,7 @@ add_executable(superroc
   src/cli/banner.cpp
   src/cli/eval/eval.cpp
   src/cli/transcribe/transcribe.cpp
+  src/cli/tune/tune.cpp
   src/cli/video/video.cpp
   src/cli/serve/serve.cpp
   src/cli/serve/cache_disk_auto.cpp
@@ -689,6 +695,11 @@ if (BUILD_TESTING)
     COMMAND recipe_test ${CMAKE_CURRENT_SOURCE_DIR}/docs/models)
   set_tests_properties(recipe_test PROPERTIES LABELS "cpu;cli")
 
+  add_executable(tune_test tests/cli/tune_test.cpp)
+  target_link_libraries(tune_test PRIVATE superroc_recipe)
+  add_test(NAME tune_test COMMAND tune_test)
+  set_tests_properties(tune_test PROPERTIES LABELS "cpu;cli")
+
   add_executable(bundle_test tests/cli/bundle_test.cpp)
   target_link_libraries(bundle_test PRIVATE superroc_recipe)
   add_test(NAME bundle_test COMMAND bundle_test)
@@ -755,6 +766,16 @@ if (BUILD_TESTING)
   target_link_libraries(content_spans_test PRIVATE superroc_core)
   add_test(NAME content_spans_test COMMAND content_spans_test)
   set_tests_properties(content_spans_test PROPERTIES LABELS "cpu;core")
+
+  add_executable(driver_memory_test tests/core/driver_memory_test.cpp)
+  target_link_libraries(driver_memory_test PRIVATE superroc_core)
+  add_test(NAME driver_memory_test COMMAND driver_memory_test)
+  set_tests_properties(driver_memory_test PROPERTIES LABELS "cpu")
+
+  add_executable(run_on_threads_test tests/core/run_on_threads_test.cpp)
+  target_link_libraries(run_on_threads_test PRIVATE superroc_core)
+  add_test(NAME run_on_threads_test COMMAND run_on_threads_test)
+  set_tests_properties(run_on_threads_test PROPERTIES LABELS "cpu")
 
   add_executable(json_test tests/core/json_test.cpp)
   target_link_libraries(json_test PRIVATE superroc_core)
@@ -1719,6 +1740,8 @@ if (BUILD_TESTING)
 
   add_executable(fp4_steps_test tests/core/fp4_steps_test.cpp)
   target_link_libraries(fp4_steps_test PRIVATE superroc_core)
+  add_executable(fp5_block_test tests/core/fp5_block_test.cpp)
+  target_link_libraries(fp5_block_test PRIVATE superroc_core)
 
   add_executable(glimmer_g1_test tests/models/glimmer/glimmer_g1_test.cpp)  # GLIMMER
   target_link_libraries(glimmer_g1_test PRIVATE superroc_core)
@@ -1760,6 +1783,8 @@ if (BUILD_TESTING)
   set_tests_properties(rocmfp4_oracle_test PROPERTIES LABELS "cpu;core;quant")
   add_test(NAME fp4_steps_test COMMAND fp4_steps_test)
   set_tests_properties(fp4_steps_test PROPERTIES LABELS "cpu;core;quant")
+  add_test(NAME fp5_block_test COMMAND fp5_block_test)
+  set_tests_properties(fp5_block_test PROPERTIES LABELS "cpu;core;quant")
 
   add_executable(kat_bind_test tests/models/qwen/kat_bind_test.cpp)  # KAT:
   target_link_libraries(kat_bind_test PRIVATE superroc_core)
@@ -1960,6 +1985,10 @@ if (BUILD_TESTING)
     add_test(NAME fp4_regw_test COMMAND fp4_regw_test)
     set_tests_properties(fp4_regw_test PROPERTIES
       LABELS "gpu;core;rocm_fp4")
+    # The same shapes with two row tiles in a group (SUPERROC_FP4_DOWN_PAIRS).
+    add_test(NAME fp4_regw_pairs_test COMMAND fp4_regw_test pairs)
+    set_tests_properties(fp4_regw_pairs_test PROPERTIES
+      LABELS "gpu;core;rocm_fp4")
 
     add_executable(fp4_short_rows_test tests/core/rocm_fp4/fp4_short_rows_test.cpp)
     target_link_libraries(fp4_short_rows_test PRIVATE superroc_core)
@@ -1971,19 +2000,28 @@ if (BUILD_TESTING)
     set_tests_properties(fp4_short_rows_test PROPERTIES
       LABELS "gpu;core;rocm_fp4")
 
-    # Rows-per-wave gate/down variants vs defaults (bit-identity + timing).
-    # SKIPs (77) unless SUPERROC_INK_FP4_GGUF + SUPERROC_INK_FP4FAST_GGUF name
-    # the two ROCmFP4 files.
+    # Dense matrices in 5-bit blocks: replies and prompts against the host.
+    foreach(form IN ITEMS rows gemm)
+      add_executable(fp5_dense_${form}_test
+        tests/core/rocm_fp4/fp5_dense_${form}_test.cpp)
+      target_link_libraries(fp5_dense_${form}_test PRIVATE superroc_core)
+      set_source_files_properties(
+        tests/core/rocm_fp4/fp5_dense_${form}_test.cpp
+        TARGET_DIRECTORY fp5_dense_${form}_test
+        PROPERTIES LANGUAGE HIP)
+      add_test(NAME fp5_dense_${form}_test COMMAND fp5_dense_${form}_test)
+      set_tests_properties(fp5_dense_${form}_test PROPERTIES
+        LABELS "gpu;core;rocm_fp4")
+    endforeach()
+
+    # Rows-per-wave gate/down variants vs defaults (bit-identity + timing), one
+    # form per start: not a test of its own, the files it writes are compared.
     add_executable(fp4_situ_variant_test tests/core/rocm_fp4/fp4_situ_variant_test.cpp)
     target_link_libraries(fp4_situ_variant_test PRIVATE superroc_core)
     set_source_files_properties(
       tests/core/rocm_fp4/fp4_situ_variant_test.cpp
       TARGET_DIRECTORY fp4_situ_variant_test
       PROPERTIES LANGUAGE HIP)
-    add_test(NAME fp4_situ_variant_test COMMAND fp4_situ_variant_test)
-    set_tests_properties(fp4_situ_variant_test PROPERTIES
-      LABELS "gpu;core;rocm_fp4"
-      SKIP_RETURN_CODE 77)
 
     # Per-slot experts decode bandwidth driver (no gates, timing only).
     add_executable(fp4_expert_percall_bw_test tests/core/rocm_fp4/fp4_expert_percall_bw_test.cpp)
@@ -1992,10 +2030,6 @@ if (BUILD_TESTING)
       tests/core/rocm_fp4/fp4_expert_percall_bw_test.cpp
       TARGET_DIRECTORY fp4_expert_percall_bw_test
       PROPERTIES LANGUAGE HIP)
-    add_test(NAME fp4_expert_percall_bw_test COMMAND fp4_expert_percall_bw_test)
-    set_tests_properties(fp4_expert_percall_bw_test PROPERTIES
-      LABELS "gpu;core;rocm_fp4"
-      SKIP_RETURN_CODE 77)
 
     # Step 1: DRAM ceiling bench over a rotating 1 GiB set (no model needed).
     add_executable(read_bandwidth_bench tests/core/rocm_fp4/read_bandwidth_bench.cpp)
@@ -2595,8 +2629,8 @@ if(ENGINE_ENABLE_HIP)
 endif()
 
 # The kernel tests of the 4-bit types once more, with the second set of steps
-# (file types 130 and 131), the third (132 and 133) and the fourth (134 and
-# 135).
+# (file types 130 and 131), the third (132 and 133), the fourth (134 and 135)
+# and the two with fine scales (136 to 139).
 if(BUILD_TESTING AND ENGINE_ENABLE_HIP)
   foreach(name IN ITEMS
       fp4_grp64_test fp4_situ_union_test fp4_verify_xq_test split_head_test
@@ -2611,7 +2645,7 @@ if(BUILD_TESTING AND ENGINE_ENABLE_HIP)
       flint_rows_fused_test lfm2_half_rows_test step_fuse_test
       qwen_moe_routed_f16_repeat_test)
     if(TARGET ${name})
-      foreach(set IN ITEMS 2 3 4)
+      foreach(set IN ITEMS 2 3 4 5 6)
         add_test(NAME steps${set}.${name} COMMAND ${name})
         set_tests_properties(steps${set}.${name} PROPERTIES
           LABELS "gpu;core;rocm_fp4" SKIP_RETURN_CODE 77

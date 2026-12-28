@@ -6,6 +6,82 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.27.2] - 2026-12-28
+
+### Added
+
+- Flint and Gemma 4 mixture files with experts in formats that the kernels do not read (IQ4_XS, IQ3_S, Q4_K and the
+  like, as in many community files) load now: those experts go to 8 bits while the model loads, with the same values.
+- ROCmFP5 (file type 141): blocks of 32 weights in 21 bytes, 5.25 bits a weight, for the experts and dense matrices of
+  Qwen4 and Qwen3.8 Flash-Next files. They read prompts and write replies on kernels of their own.
+- The tokens that one step of the model gives leave the server in one network write; the messages stay one per token.
+  `--stream-interval` and the request field `stream_interval` join them: `step`, a number of tokens, or `end`
+  ([guide](docs/SERVER.md#how-often-a-stream-sends)).
+- `superroc tune MODEL` measures which forms of the prompt kernels are the fastest on this machine and stores the answer
+  for `--recipe auto` ([guide](docs/CLI.md#tune)). All forms give the same words. For Muse Glimmer and Qwen3.8 27B files
+  with 4-bit ROCmFP4 tensors.
+- `superroc bench --json` also prints the timed runs behind each row.
+- `SUPERROC_DFLASH2_BLOCK=16` (off by default) lets a DFlash2 drafter for blocks of 8 tokens draft up to 15
+  ([guide](docs/SERVER.md)).
+- `SUPERROC_FP4_DOWN_PAIRS=1` (off by default): Muse Glimmer's widest prompt product fetches its input once for two
+  groups of rows, with the same results. Faster on one of our test machines, slower on another; `superroc tune` tells.
+- `--think-when-stuck` (off by default) enables a single recovery reply when two consecutive shell commands fail; the
+  bare flag uses low effort, `=high` uses high effort and `=off` disables it. It overrides `SUPERROC_THINK_WHEN_STUCK`
+  ([guide](docs/SERVER.md#reasoning-decider)).
+- `superroc_recovery` (off by default) lets a request restrict the server's command recovery: omit it, pass `null` or
+  send `"default"` for the server policy, `"consecutive"` for consecutive failures only, `"off"` to disable it on this
+  request. Other values are refused with 400 ([guide](docs/SERVER.md#reasoning-decider)).
+- `"tool_cycle_guard"` (off by default) on Chat Completions for Qwen4 and Flint asks for a different approach after the
+  same two or three calls repeat three times; omit it, send `null` or send an empty list to disable it
+  ([guide](docs/SERVER.md#reasoning-decider)).
+- The server can add `X-SuperRoc-Reasoning-Warning: no-answer-reserve` when a short reply has no room left for an
+  answer after reasoning: the output limit is below 512 tokens with no smaller reasoning budget
+  ([guide](docs/SERVER.md#reasoning-controls)).
+- `reasoning_decider` `observe` also reports `choice_peak` and `choice_changed`: the longest run of spaced statements
+  for one choice (4 means four or more) and whether a different choice broke it
+  ([guide](docs/SERVER.md#reasoning-decider)).
+
+### Changed
+
+- A server that listens on localhost without an API key refuses requests that come from a web page of another site or
+  that carry a foreign `Host` name, with 403 and the name to add. Programs, SDKs, `curl`, desktop apps and pages from
+  localhost are let in as before. `--allowed-hosts NAME` lets a page or a proxy with a name of its own in
+  ([guide](docs/SERVER.md)).
+- `SUPERROC_QUEUE_SAVE_AREAS=driver` (off by default) takes the save areas of the GPU queues from the graphics driver
+  when the model leaves room for them, so Linux cannot move them and no locked-memory limit (`LimitMEMLOCK`, `ulimit -l`)
+  is needed. With the IOMMU on it costs reply speed for models with a DFlash2 drafter ([guide](docs/SERVER.md)).
+- Gemma 4 26B reads a prompt in blocks of 8,192 tokens instead of 4,096, and blocks of its window attention that run
+  together read the same keys: 3,324 to 3,538 tokens/s on prompts of 8,192 tokens, about 5 % at 32,000 tokens. On twelve
+  chat turns the loss is the same within 0.001. `SUPERROC_G4_PASS_ROWS=4096` goes back to the smaller block.
+- The server reports one decode rate everywhere: usage, timings, logs and gauges share the same tokens per second.
+- A prompt read from the conversation cache reuses its saved scores on exact hits; the visible token range stays per
+  request ([how](docs/KV-CACHE.md#the-disk-tier)).
+- A request that sets a thinking budget keeps it when the model cannot switch thinking off; the answer's note says so
+  ([guide](docs/SERVER.md#reasoning-controls)).
+
+### Fixed
+
+- Inkling 2 Mini and Gemma 4 26B files with 8-bit experts answer prompts of more than 4,096 tokens again: a pass that is
+  wider than one call of the expert kernel takes goes through it in parts.
+- Files made by others load: Muse Glimmer and Flint with one number for the layer pattern, Flint with BF16 routers, and
+  Gemma 4 with dense parts in Q4_K, Q5_K, Q6_K, IQ4_NL or IQ4_XS or with more than one number format in a feed-forward.
+- A model file in more than 4,096 parts, or more than 256 overlay files, is refused with a clear message; before, the
+  server ran out of memory or took seconds to read them.
+- A server that has no thread left reads a saved conversation from the disk with fewer threads; before, the process
+  ended.
+- A request that came right after a reply waited while the server fetched memory for the next saved conversations from
+  the driver and gave other memory back. A thread of its own makes these calls now.
+- A silent client is dropped after the usual time on systems where a connection takes over the settings of its listener.
+- A `superroc logits` run whose IDs fail, or whose manifest cannot be flushed, is refused before anything is published
+  ([command line](docs/CLI.md#logits)).
+- A Muse Glimmer or Flint file whose layer pattern names more layers than the model has is refused.
+- The input buffer of the 8-bit prompt kernels covers the whole last group of tokens that they read.
+- Scores of an echoed prompt stay right after the model was loaded again, and tokenizers without a leading token get an
+  empty first score.
+- A reply that is cancelled counts the tokens it had already written.
+- The install check refuses failed engine startups and unresolved HIP instead of passing silently
+  ([guide](docs/INSTALL.md)).
+
 ## [0.27.1] - 2026-12-28
 
 ### Added

@@ -95,6 +95,7 @@ enum class WeightType : std::uint32_t {
   // the core::GgmlType constants so a WeightType round-trips the GGUF type.
   kQ4_0_ROCMFP4 = 100,
   kQ4_0_ROCMFP4_FAST = 101,
+  kQ5_0_ROCMFP5 = 141,
 };
 
 /// res[t][s][hidden] = table[tokens[t]] for every stream s (Q8_0 rows).
@@ -498,7 +499,7 @@ bool Q4Pipe89(const void* w, const void* up, const __half* x,
               const std::int32_t* blocks, std::uint32_t count,
               const std::int32_t* bounds, const std::int32_t* rows_in,
               const std::int32_t* rows_out, __half* out, hipStream_t stream,
-              unsigned mode);
+              unsigned mode, WeightType type = WeightType::kQ4_0_ROCMFP4_FAST);
 // x_pitch of the mapped gate/up forms: halves from one token row to the next,
 // 0 = packed rows. The products are the same.
 // Qwen4 full Q4Map67 block list. Modes 1,2,4 share activations
@@ -507,19 +508,22 @@ bool Q4PF97(const void* w, const void* up, const __half* x,
             const std::int32_t* blocks, std::uint32_t count,
             const std::int32_t* bounds, const std::int32_t* rows_in,
             const std::int32_t* rows_out, __half* out, hipStream_t stream,
-            unsigned mode, std::size_t x_pitch = 0);
+            unsigned mode, std::size_t x_pitch = 0,
+            WeightType type = WeightType::kQ4_0_ROCMFP4_FAST);
 /// Use with complete maps and the single-tile suffix from Q4Map98.
 bool Q4PP98(const void* w, const void* up, const __half* x,
             const std::int32_t* blocks, std::uint32_t count,
             const std::int32_t* bounds, const std::int32_t* rows_in,
             const std::int32_t* rows_out, __half* out, hipStream_t stream,
-            unsigned mode, unsigned small, std::size_t x_pitch = 0);
+            unsigned mode, unsigned small, std::size_t x_pitch = 0,
+            WeightType type = WeightType::kQ4_0_ROCMFP4_FAST);
 bool Q4Mapped81(const void* w, const void* up, const __half* x,
                 const std::int32_t* blocks, std::uint32_t n_blocks,
                 std::uint32_t wide, const std::int32_t* bounds,
                 const std::int32_t* rows_in, const std::int32_t* rows_out,
                 __half* out, hipStream_t stream, int row_group,
-                std::size_t x_pitch = 0);
+                std::size_t x_pitch = 0,
+                WeightType type = WeightType::kQ4_0_ROCMFP4_FAST);
 bool Q4Mapped74(const void* packed, bool pair, const __half* x,
                 const std::int32_t* blocks, std::uint32_t n_blocks,
                 const std::int32_t* bounds, const std::int32_t* rows_in,

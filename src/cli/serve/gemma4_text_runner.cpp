@@ -160,17 +160,17 @@ std::vector<std::uint8_t> Gemma4CompatibilityIdentity(
   return bytes;
 }
 
-/// The prompt pass runs in chunks of up to this many rows
-/// (models/gemma4/hip/gemma4_engine.hpp, Engine::Prefill), so the stable
-/// snapshot boundary rounds down to the same multiple.
-constexpr std::uint32_t kGemma4PrefillChunk = 2048;
+/// With the canonical cache the stable snapshot boundary rounds down to a
+/// multiple of this many tokens.
+constexpr std::uint32_t kGemma4CacheGrid = 2048;
 
-/// Where a prompt step from `offset` ends: after one chunk at most.
+/// Where a prompt step from `offset` ends: after one pass of the engine at most
+/// (models/gemma4/hip/gemma4_engine.hpp, Engine::PassRows).
 std::size_t ChunkEnd(std::span<const TextRunnerToken> prompt,
-                     std::size_t offset, std::size_t max_input_tokens) {
-  return std::min(
-      prompt.size(),
-      offset + std::min<std::size_t>(max_input_tokens, kGemma4PrefillChunk));
+                     std::size_t offset, std::size_t max_input_tokens,
+                     std::size_t pass_rows) {
+  return std::min(prompt.size(),
+                  offset + std::min(max_input_tokens, pass_rows));
 }
 
 }  // namespace
@@ -291,7 +291,9 @@ Gemma4TextRunner::Gemma4TextRunner(
   }
 }
 
-Gemma4TextRunner::~Gemma4TextRunner() = default;
+Gemma4TextRunner::~Gemma4TextRunner() {
+  ::superroc::core::hip::StateMemory::Shared().Settle();
+}
 
 bool Gemma4TextRunner::RoutesExperts() const noexcept {
   return engine_->config().expert_count != 0;
@@ -498,8 +500,7 @@ std::optional<TextPreparedPrompt> Gemma4TextRunner::PreparePrompt(
                       continued->begin(), continued->end())
             .first -
         prepared.tokens.begin());
-    const std::size_t aligned =
-        stable / kGemma4PrefillChunk * kGemma4PrefillChunk;
+    const std::size_t aligned = stable / kGemma4CacheGrid * kGemma4CacheGrid;
     prepared.cache_prefix_tokens =
         core::CanonicalCacheOn() && aligned != 0 ? aligned : stable;
   }
@@ -549,7 +550,8 @@ std::optional<std::size_t> Gemma4TextRunner::PrefillCheckpointBytes(
     const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
     std::size_t offset, std::size_t max_input_tokens,
     std::size_t boundary) const {
-  const std::size_t end = ChunkEnd(prompt, offset, max_input_tokens);
+  const std::size_t end =
+      ChunkEnd(prompt, offset, max_input_tokens, engine_->PassRows());
   if (core::CanonicalCacheOn() || boundary >= end ||
       !RequireGemma4State(state).engine().PromptChunkHolds(
           static_cast<std::uint32_t>(offset), static_cast<std::uint32_t>(end),
@@ -635,7 +637,8 @@ TextPrefillStep Gemma4TextRunner::Prefill(
   // One engine chunk per step: the passes are the ones a longer step would
   // run, a request that arrives waits for one of them instead of the whole
   // prompt, and the engine keeps the tap rows of its last chunk only.
-  const std::size_t end = ChunkEnd(prompt, offset, max_input_tokens);
+  const std::size_t end =
+      ChunkEnd(prompt, offset, max_input_tokens, engine_->PassRows());
   // Decode-ready only at the prompt frontier: the scheduler requires
   // decode_ready == (offset + consumed == prompt.size()).
   const bool frontier = end == prompt.size() && end > offset;
@@ -1372,7 +1375,7 @@ std::unique_ptr<TextRunnerSnapshot> Gemma4TextRunner::Snapshot(
 
 void Gemma4TextRunner::PrepareNextTurn(
     bool room, const std::function<bool()>& stop) const {
-  ::superroc::core::hip::StateMemory::Shared().Refill(room, stop);
+  ::superroc::core::hip::StateMemory::Shared().RefillLater(room, stop);
 }
 
 void Gemma4TextRunner::RestoreOrFork(TextRunnerState& state,

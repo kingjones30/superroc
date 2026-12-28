@@ -56,6 +56,10 @@ text program and its declared tokenizer, weights and execution preset.
   HTTP serving. Model runtimes choose their own internal prefill batch sizes.
 - `maxTokens` — maximum number of tokens a request may generate. In practice:
   stops a model that rambles forever.
+- `--stream-interval VALUE` — how many tokens one message of a stream carries:
+  `token` (default), `step`, `end`, or a number N of at least 1. A request's
+  `stream_interval` wins over it. See
+  [How often a stream sends](SERVER.md#how-often-a-stream-sends).
 
 **Sampling (how the next token is picked)**
 
@@ -207,7 +211,8 @@ seed. Speed depends on acceptance and verification cost.
   they were checked with; `tuned` adds the family's quality-gated ones, which
   are also on by default for a model file that passed with them; `auto`
   also loads the `superroc-recipe.json` beside `--model` (engine variables,
-  sidecar files and tuning flags); a path loads that recipe file; `off`
+  sidecar files and tuning flags) and applies what [`superroc tune`](#tune)
+  stored for the model; a path loads that recipe file; `off`
   applies nothing. The command line and the environment take precedence over
   a recipe file, which takes precedence over the built-in switches.
   `superroc recipe MODEL.gguf` prints what applies to a file. See
@@ -462,12 +467,16 @@ These apply to every modality, before or after the subcommand:
 - `maxRequestBytes` — maximum request body size. In practice: matters mostly
   for ASR, since requests carry whole audio files (the audio benchmark used
   32 MiB).
-- `apiKey` — if set, requests require `Authorization: Bearer <key>`, including
-  health checks. Browser CORS preflight (`OPTIONS`) remains unauthenticated.
+- `apiKey` — if set, requests require `Authorization: Bearer <key>`, except the
+  probes `GET /health` and `GET /ready`. Browser CORS preflight (`OPTIONS`) remains unauthenticated.
   `--api-key-file PATH` reads the key from the first line of a file instead
   (not together with `--api-key`).
 - `corsOrigin` (`--cors-origin ORIGIN`) — send CORS headers that allow
   ORIGIN (`*` for any origin); by default none are sent.
+- `--allowed-hosts NAMES` — further host names, separated by commas, under which
+  a server on localhost without a key answers; needed behind a reverse proxy
+  that passes its own name on. `*` lets every name and every web page in
+  ([details](SERVER.md#authentication-and-exposure)).
 - `logLevel` (`--log-level <error|warn|info|debug>`, default `info`) — how much
   the server logs. In practice: `debug` is the level that explains a stalled
   client, because it also shows health polls, admission refusals with the limit
@@ -493,6 +502,7 @@ superroc video
 superroc transcribe
 superroc diagnose
 superroc recipe
+superroc tune
 ```
 
 `serve` starts the OpenAI-compatible server. `chat` maintains an interactive
@@ -502,7 +512,8 @@ DS4 capability questions through an already running OpenAI-compatible server.
 `transcribe` runs native Qwen3-ASR-1.7B speech recognition, `diagnose` runs
 non-interactive system and hardware diagnostics, and `recipe MODEL.gguf` prints
 a model file's family, tensor types and built-in switches (see
-[Model recipes](recipes.md)).
+[Model recipes](recipes.md)). `tune MODEL.gguf` finds the fastest prompt kernels
+for this machine (see [Tune](#tune)).
 
 All commands support `--help`; `superroc --version` (or `-v` as the first
 argument) prints the version. Inside `serve llm`, `-v` means `--verbose`.
@@ -544,9 +555,71 @@ superroc serve llm --help
 
 SuperROC can self detect if everything is correctly configured to be able to run, such as drivers, groups, permissions, etc.
 
+### Tune
+
+A few prompt kernels exist in two or three forms that return the same bits. Which form is the fastest depends on the
+machine: its power limit, whether an IOMMU stands before the GPU, its memory. `superroc tune` measures them once:
+
+```sh
+superroc tune MODEL.gguf               # measure and store the result
+superroc tune MODEL.gguf --show        # print the stored result
+superroc tune MODEL.gguf --forget      # delete it
+superroc serve llm --recipe auto --model MODEL.gguf   # use it
+```
+
+It reads a prompt of 4,096 tokens three times with every form, each time in a process of its own, forth and back
+(A B B A), so that a machine that slows down on the way slows down for all of them. A form replaces the default when it
+is at least 1 % faster and the gain is more than three times the spread of the default's own runs. Nothing else on the
+GPU may work meanwhile: the command stops and says so when another program does. `--minutes N` (10) is the time after
+which it begins no further choice; the first one is always measured. One of our test machines took 2 minutes for
+Muse Glimmer 1.5 and 5 for Qwen3.8 27B.
+
+| Model family | Switch | Values tried |
+|---|---|---|
+| Muse Glimmer | `SUPERROC_FP4_DOWN_PAIRS` | `1`: two row tiles of the down product share the fetch of the activations |
+| Qwen3.8 27B and other dense models of its family | `SUPERROC_QWEN_FP4_LANE` | `1`: the lane kernel takes products of every width, `6144`: up to 6,144 columns. The default is the first without an IOMMU and the second with one |
+| the same | `SUPERROC_QWEN_FP4_LANE_ORDER` | `4,4,4` and `8,8,8`: how many blocks of tokens read the weights together (default `4,4,8`) |
+
+These are kernels for 4-bit ROCmFP4 tensors; for other files and families there is nothing to choose.
+
+The result stands in `$XDG_CACHE_HOME/superroc/tune` (or `~/.cache/superroc/tune`), one file for each model file. It
+belongs to the GPU, the driver version, the state of the IOMMU, the engine version and the model's size and storage
+layout. When one of them changes, the server says so in one line and starts with the defaults. A changed power limit is
+not noticed: run the command again. `--recipe auto` applies the result with one line in the log; it then also starts a
+model without a `superroc-recipe.json` beside it. A switch that you set yourself, or that the model's recipe sets, stays
+as it is, here and in the measurement.
+
 ### Benchmarks and Evaluations
 
 Two utilities are shipped with superroc to quickly verify the speed of a model (`bench`) and the accuracy of it (`eval`).
+
+`bench` loads every text model that `serve llm` loads, and two paths measure them:
+
+| Model families | How `bench` runs them |
+|---|---|
+| Qwen3.5 / 3.6 / 3.8 dense and mixture files, Flint, Muse-Glimmer, Inkling 2, LFM2, Llama, North, MiniCPM5 | the shared executor, with the policy of the family |
+| Qwen4 and Qwen3.8-Flash-Next, DeepSeek V4 Flash | their own model package |
+| Gemma 4, NemoChonk, Raon-1, Ling 3, and Inkling 2 with `--speculative dspark` | loaded as `serve` loads them; each row is one request of token IDs |
+
+On the last path a `pp` row gives the prompt tokens that were computed over the prompt time, and a `tg` row the tokens
+behind the first one over the decode time. The first token of a reply comes with the prompt. One uncounted run warms up
+each row. For a depth (`-d`) the prompt cache holds the depth, as in a chat. When the cache of a family kept an earlier
+position, the row also covers the tokens between the two, and a line on stderr says how many. `-c` above 1 and
+`--validate-prefill` are refused there.
+
+Without `--speculative` a row runs without a drafter, also for a file whose own draft block `serve` would take by
+itself. `bench` never copies from the prompt; `serve` does beside a drafter (see `--no-prompt-lookup` in [SERVER.md](SERVER.md)).
+
+```sh
+superroc bench -m gemma-4-26B.gguf -p 512,2048 -n 128 -r 3
+superroc bench -m gemma-4-26B.gguf --speculative mtp --mtp-model gemma-4-26B-mtp.gguf -n 256
+superroc bench -m nemochonk.gguf --speculative mtp -n 256   # the file holds its own draft block
+```
+
+The prompts are a fixed pattern of token IDs, not text. A drafter guesses such a reply better or worse than real text:
+compare drafted speeds with each other, and measure a drafter on requests of your own.
+
+`bench --json` also prints the timed runs behind each row as one line of JSON.
 
 ### Logits
 

@@ -29,6 +29,41 @@ bool States(std::string_view text) {
   return scan.Read(twice);
 }
 
+void TestWholeNumbersAcrossPieces() {
+  const auto check = [](std::string_view text, bool expected) {
+    for (std::size_t i = 0; i <= text.size(); ++i) {
+      AnswerScanner scanner(
+          {.times = 2, .gap = 0, .kinds = ReasoningAnswerRule::kNumbers});
+      scanner.Read(text.substr(0, i));
+      scanner.Read(text.substr(i));
+      Expect(scanner.met() == expected, std::string(text));
+    }
+  };
+  for (auto text :
+       {"answer is 1/2. answer is 1/3. ", "answer is 1⁄2. answer is 1⁄3. ",
+        "answer is 9*37. answer is 9*39. ",
+        "answer is **9*37**. answer is **9*39**. ",
+        "answer is **9** + 1. answer is **9** + 2. ",
+        "answer is 9 × 37. answer is 9 × 39. ",
+        "answer is 12 / 3. answer is 12 / 4. ",
+        "answer is 21 + 3. answer is 21 + 4. ",
+        "answer is 15 ÷ 3. answer is 15 ÷ 5. ",
+        "answer is 24 ? answer is 24 ? ",
+        "answer is 4\u202F800. answer is 4\u202F700. ",
+        "answer is 24. answer is 24 + 5. answer is 24. ",
+        "answer is 12:45. answer is 12:50. ",
+        "answer is 1,700. answer is 1,100. ", "answer is 4:7. answer is 4:9. ",
+        "answer is 152? answer is 152? ", "answer is 17–20. answer is 17–19. ",
+        "answer is 23. answer is 23.4. answer is 23. ",
+        "answer is 23. answer is 1234567. answer is 23. "})
+    check(text, false);
+  check("answer is 152, and the answer is 152: yes.", true);
+  check("answer is 12:30. answer is 7. answer is 7. ", true);
+  check("answer is **17**. answer is **17**. ", true);
+  check("answer is 24 hours. answer is 24 hours. ", true);
+  check("answer is 45 \nanswer is 45 \n", true);
+}
+
 void TestWhatCountsAsStated() {
   for (const std::string_view text : {"So the answer is B.",
                                       "answer: C",
@@ -199,6 +234,16 @@ void TestDecider() {
   const auto gap = std::string(200, ' ');
   const auto b = "Answer: B." + gap;
   const auto d = "Answer: D." + gap;
+  AnswerScanner observed({.times = 2,
+                          .gap = 200,
+                          .kinds = ReasoningAnswerRule::kLetters,
+                          .decider = superroc::ReasoningDecider::kObserve,
+                          .choices = options});
+  Expect(!observed.Read(b + b + "So B is wrong." + gap + b) &&
+             observed.choice_peak() == 2 && observed.choice_changed(),
+         "a streak broken inside a single piece keeps its peak");
+  Expect(observed.Read(b + b + b) && observed.choice_peak() == 4,
+         "a new longer run updates the observed peak");
   for (const auto text : {"The evidence rules out A and also B.",
                           "The file labels this a nonanswer: B."}) {
     const auto phrase = text + gap;
@@ -212,6 +257,24 @@ void TestDecider() {
     Expect(!decides(phrase + phrase + phrase) && !decides(b + b + phrase),
            "modified cues and illustrative answers cannot close thinking");
   }
+  for (const auto text :
+       {"Wrong answer: B.", "An incorrect Answer: **B**.",
+        "The invalid answer is B.", "NOT the answer: B.",
+        "Not the correct answer: B.", "Not a valid answer: B.",
+        "The answer is not B.", "The answer is NOT (B)."}) {
+    const auto no = text + gap;
+    Expect(!decides(no + no + no) && !decides(b + b + no + b),
+           "a rejected answer label breaks the confirmation streak");
+    Expect(decides(b + b + no + b + b + b + b),
+           "a fresh streak after rejection still counts");
+  }
+  for (const auto text :
+       {"The correct answer is B.", "My final answer: B.",
+        "Knot the answer: B.", "Wrong answer: Banana. Answer: B."}) {
+    const auto ok = text + gap;
+    Expect(decides(ok + ok + ok), "a valid choice survives unrelated words");
+  }
+  Expect(States("Wrong answer: B."), "the operator watch is unchanged");
   const auto so = "So B." + gap;
   Expect(decides(so + so + so), "a standalone cue still counts");
   for (const auto text :
@@ -284,6 +347,7 @@ void TestDecider() {
 
 int main() {
   TestWhatCountsAsStated();
+  TestWholeNumbersAcrossPieces();
   TestTimesAndGap();
   TestParsing();
   TestLetteredChoices();

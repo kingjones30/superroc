@@ -81,7 +81,7 @@ without them.
 | absent | the family's exact switches, for a file of a checked storage layout; the tuned ones too, for a model file that passed with them | none |
 | `family` | the family's exact switches | none |
 | `tuned` | exact, plus the family's quality-gated switches and drafting policy | none |
-| `auto` | as with no `--recipe` | `superroc-recipe.json` beside `-m` |
+| `auto` | as with no `--recipe`, plus the stored result of [`superroc tune`](CLI.md#tune) | `superroc-recipe.json` beside `-m`; it may be missing when there is such a result |
 | a path | as with no `--recipe` | that file |
 | `off` | none | none |
 

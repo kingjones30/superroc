@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "src/core/rocm_fp4/fp4_steps.hpp"
+#include "src/core/rocm_fp4/fp5_block.hpp"
 
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
 #define SUPERROC_FP4_HD __host__ __device__
@@ -52,7 +53,8 @@ enum {
   SUPERROC_FP4_Q8_0 = 8,
   SUPERROC_FP4_Q6_K = 14,
   SUPERROC_FP4_Q4_0_ROCMFP4 = 100,
-  SUPERROC_FP4_Q4_0_ROCMFP4_FAST = 101
+  SUPERROC_FP4_Q4_0_ROCMFP4_FAST = 101,
+  SUPERROC_FP4_Q5_0_ROCMFP5 = 141
 };
 
 // Readable bytes past the last row. Covers a widened tail load.
@@ -169,6 +171,7 @@ SUPERROC_FP4_HD inline int superroc_fp4_blck_size(int qtype) {
     case SUPERROC_FP4_Q4_0_ROCMFP4:
       return 32;
     case SUPERROC_FP4_Q4_0_ROCMFP4_FAST:
+    case SUPERROC_FP4_Q5_0_ROCMFP5:
       return 32;
     default:
       return 0;
@@ -187,6 +190,8 @@ SUPERROC_FP4_HD inline int superroc_fp4_type_size(int qtype) {
       return 18;
     case SUPERROC_FP4_Q4_0_ROCMFP4_FAST:
       return 17;
+    case SUPERROC_FP4_Q5_0_ROCMFP5:
+      return ::superroc::core::kFp5BlockBytes;
     default:
       return 0;
   }
@@ -244,6 +249,11 @@ SUPERROC_FP4_HD inline struct superroc_fp4_term superroc_fp4_term_block(
     }
     t.c0 = superroc_fp4_rocmfp4_code((uint32_t)nib);
     t.f = superroc_fp4_ue4m3_half(superroc_fp4_ld8(blk + eoff));
+    return t;
+  }
+  if (qtype == SUPERROC_FP4_Q5_0_ROCMFP5) {
+    t.c0 = ::superroc::core::Fp5CodeAt(blk, local);
+    t.f = ::superroc::core::Fp5ScaleOf(blk[20]);
     return t;
   }
   if (qtype == SUPERROC_FP4_Q6_K) {

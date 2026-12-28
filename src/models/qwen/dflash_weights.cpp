@@ -500,6 +500,18 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
       return std::nullopt;
     }
     df_cfg.causal = *is_causal;
+    // A drafter that was trained on blocks of 8 tokens can fill longer ones
+    // with the same weights; the check of its proposals keeps the text the
+    // same. SUPERROC_DFLASH2_BLOCK=16 asks for that.
+    if (const char* wide = ::superroc::core::GetEnv("SUPERROC_DFLASH2_BLOCK")) {
+      char* end = nullptr;
+      const unsigned long parsed = std::strtoul(wide, &end, 10);
+      if (end != wide && *end == '\0' && !df_cfg.causal &&
+          parsed > df_cfg.block_size && parsed <= 16U &&
+          parsed <= df_cfg.sliding_window) {
+        df_cfg.block_size = static_cast<std::uint32_t>(parsed);
+      }
+    }
   } else {
     if (!has_markov_tensor) {
       SetError(error_msg,

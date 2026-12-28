@@ -223,8 +223,24 @@ struct DevLayer {
   float* layer_output_scale{nullptr};
 };
 
-/// Rows of one prompt-pass chunk (the ring holds window + chunk rows).
-constexpr std::uint32_t kPromptChunk = 2048;
+/// Rows the attention of a prompt pass takes at once (a sliding block's ring
+/// holds the window and this many rows).
+constexpr std::uint32_t kAttentionRows = 2048;
+
+/// Rows of one prompt pass. A routed model takes 8,192: every expert then gets
+/// more rows, so fewer of its kernels' row blocks run partly filled.
+/// Dense models gain little from it and hold large buffers per row.
+/// SUPERROC_G4_PASS_ROWS=2048, 4096, 8192 or 16384 sets it for both kinds.
+std::uint32_t PromptPassRows(const Config& config) {
+  static const int asked = [] {
+    const char* env = ::superroc::core::GetEnv("SUPERROC_G4_PASS_ROWS");
+    return env == nullptr ? 0 : std::atoi(env);
+  }();
+  if (asked == 2048 || asked == 4096 || asked == 8192 || asked == 16384) {
+    return static_cast<std::uint32_t>(asked);
+  }
+  return config.expert_count != 0 ? 8192 : 2048;
+}
 
 Gemma4WeightType KernelType(GgmlType t) {
   switch (t) {
@@ -235,6 +251,14 @@ Gemma4WeightType KernelType(GgmlType t) {
     default:
       return Gemma4WeightType::kQ8_0;
   }
+}
+
+/// The K-quant types of other people's files. Their products run one after the
+/// other through the general GEMM and GEMV; the fused Gemma kernels take
+/// ROCmFP4 and Q8_0 only.
+bool PlainQuant(GgmlType t) {
+  return superroc::hip::detail::IsNativeWmmaQuant(t) &&
+         !superroc::hip::IsRocmFp4(t);
 }
 
 bool RingCopy(std::uint8_t* ring, std::uint8_t* host, std::uint32_t first,
@@ -1014,7 +1038,7 @@ struct Engine::Impl {
         c->type, c->p, slot, yc, static_cast<std::size_t>(c->rows), k, stream);
   }
 
-  // Prompt-pass scratch (CONTRACT: chunk <= 2048 rows), made on first use.
+  // Prompt-pass scratch (PromptPassRows rows), made on first use.
   std::uint32_t pf_rows{0};
   float *px{}, *ph{}, *pq{}, *pk{}, *pv{}, *pattn{}, *po{}, *pattn_out{}, *pm{},
       *pdense{}, *prouter_in{}, *prouter_logits{}, *proute_w{}, *pmoe_in{},
@@ -1026,6 +1050,9 @@ struct Engine::Impl {
   bool experts_f16{false};      // the experts' half-precision scratch is held
   std::int32_t* pids{nullptr};  // token ids of a prompt chunk
   __half* pxh{nullptr};  // F32->F16 prompt activations (SUPERROC_G4_F16_PROMPT)
+  // Gate, up and GELU rows of PlainFeedForward ([kPlainRows][ff]).
+  static constexpr std::uint32_t kPlainRows = 512;
+  float *plain_gate{nullptr}, *plain_up{nullptr}, *plain_h{nullptr};
   // Per-row halves pxh holds: the projections' widest reduction, grown to
   // the dense FFN's largest cast width (gate/up take H rows in, down takes
   // feed_forward_length in) when that is wider.
@@ -1114,7 +1141,7 @@ struct Engine::Impl {
     };
     float* prompt = nullptr;
     float* verify = nullptr;
-    if (!alloc(&prompt, kPromptChunk, "tap prompt capture") ||
+    if (!alloc(&prompt, PromptPassRows(config), "tap prompt capture") ||
         !alloc(&verify, kVerifyRows, "tap verify capture")) {
       (void)hipFree(prompt);
       (void)hipFree(verify);
@@ -1149,7 +1176,7 @@ struct Engine::Impl {
     if (pf_rows != 0) {
       return true;
     }
-    const std::uint32_t n = kPromptChunk;
+    const std::uint32_t n = PromptPassRows(config);
     const std::size_t H = config.hidden_size;
     std::size_t qw = 0, kvw = 0;
     for (std::uint32_t il = 0; il < config.block_count; ++il) {
@@ -1206,10 +1233,12 @@ struct Engine::Impl {
     // The dense feed-forward's part for the longest pass, so that no request
     // has to ask for it when the memory is full. What does not fit now is
     // asked for by the first pass that needs it.
-    (void)Gemma4ReserveDensePrefill(
-        KernelType(layers.front().gate.type), std::min(n, options.max_context),
-        static_cast<std::uint32_t>(H),
-        static_cast<std::uint32_t>(config.feed_forward_length));
+    if (!PlainDense(layers.front())) {
+      (void)Gemma4ReserveDensePrefill(
+          KernelType(layers.front().gate.type),
+          std::min(n, options.max_context), static_cast<std::uint32_t>(H),
+          static_cast<std::uint32_t>(config.feed_forward_length));
+    }
     // The half-precision route is an extra: what does not fit leaves its part
     // of the pass on the 8-bit route, whose buffers are the ones above.
     if (G4F16PromptMode() >= 1) {
@@ -1340,6 +1369,17 @@ struct Engine::Impl {
       }
       return true;
     }
+    if (PlainQuant(t.type) && pxh != nullptr) {
+      if (!pxh_ready) {
+        superroc::hip::LaunchFloatToFp16(
+            xin, pxh, static_cast<std::size_t>(n) * t.cols, stream);
+        pxh_ready = true;
+      }
+      superroc::hip::LaunchBatchedQuantGEMMFp16(
+          t.type, t.p, pxh, y, n, static_cast<std::size_t>(t.rows),
+          static_cast<std::size_t>(t.cols), stream);
+      return true;
+    }
     // 8-bit weights: the same half-precision activations through the dense
     // 8-bit GEMM, for every row count.
     if (t.type == GgmlType::kQ8_0 && pxh != nullptr) {
@@ -1362,6 +1402,62 @@ struct Engine::Impl {
     for (std::uint32_t r = 0; r < n; ++r) {
       Gemv(t, xin + static_cast<std::size_t>(r) * t.cols,
            y + static_cast<std::size_t>(r) * t.rows);
+    }
+    return true;
+  }
+
+  [[nodiscard]] static bool PlainDense(const DevLayer& l) {
+    return PlainQuant(l.gate.type) || PlainQuant(l.up.type) ||
+           PlainQuant(l.down.type) || l.gate.type != l.up.type ||
+           l.gate.type != l.down.type;
+  }
+
+  /// The dense feed-forward one product at a time, for a layer that holds a
+  /// K-quant or more than one number format: out [n][H] = down(gelu(gate(in)) *
+  /// up(in)). A prompt pass takes the GEMM route of Rows, a reply step the GEMV
+  /// route.
+  bool PlainFeedForward(const DevLayer& l, const float* in, std::uint32_t n,
+                        float* out, bool prompt, std::string* error) {
+    const std::size_t ff = config.feed_forward_length;
+    if (plain_h == nullptr) {
+      std::size_t bytes = 0;
+      // One allocation leaves no partial planes behind when a request retries.
+      const std::size_t plane = kPlainRows * ff;
+      float* const scratch = Alloc<float>(3 * plane, &bytes);
+      if (scratch == nullptr) {
+        if (error != nullptr) {
+          *error = "device allocation failed for the feed-forward rows";
+        }
+        return false;
+      }
+      plain_gate = scratch;
+      plain_up = scratch + plane;
+      plain_h = scratch + 2 * plane;
+    }
+    for (std::uint32_t first = 0; first < n; first += kPlainRows) {
+      const std::uint32_t rows = std::min(kPlainRows, n - first);
+      const float* const x = in + std::size_t{first} * l.gate.cols;
+      float* const y = out + std::size_t{first} * l.down.rows;
+      if (prompt) {
+        if (!Rows(l.gate, x, rows, plain_gate, error) ||
+            !Rows(l.up, x, rows, plain_up, error, /*same_input=*/true)) {
+          return false;
+        }
+      } else {
+        GemvVerifyRows(l.gate, x, rows, plain_gate);
+        GemvVerifyRows(l.up, x, rows, plain_up);
+      }
+      if (!Gemma4GeluRows(plain_gate, plain_up, plain_h, rows * ff, stream)) {
+        *error = "Gemma4GeluRows: launch failed";
+        return false;
+      }
+      if (prompt) {
+        if (!Rows(l.down, plain_h, rows, y, error)) {
+          return false;
+        }
+      } else {
+        GemvVerifyRows(l.down, plain_h, rows, y);
+      }
     }
     return true;
   }
@@ -1451,6 +1547,56 @@ struct Engine::Impl {
     }
   }
 
+  /// The attention of a prompt block: pq, pk and a sliding block's pv hold the
+  /// n rows' projections, pattn gets the outputs (F16 with `half`). Runs in
+  /// parts of kAttentionRows, each written into the session's rows and read
+  /// before the next one: a sliding block's ring holds no more.
+  bool AttendRows(std::uint32_t il, std::uint32_t pos0, std::uint32_t n,
+                  bool half, std::string* error) {
+    const DevLayer& l = layers[il];
+    const auto heads = static_cast<std::uint32_t>(config.num_heads);
+    const std::size_t qw = static_cast<std::size_t>(heads) * l.head_dim;
+    const std::size_t kw = static_cast<std::size_t>(l.kv_heads) * l.head_dim;
+    const float eps = config.rms_eps;
+    for (std::uint32_t at = 0; at < n; at += kAttentionRows) {
+      const std::uint32_t m = std::min(n - at, kAttentionRows);
+      const std::uint32_t pos = pos0 + at;
+      float* const q = pq + at * qw;
+      float* const k = pk + at * kw;
+      float* const y = half ? reinterpret_cast<float*>(
+                                  reinterpret_cast<__half*>(pattn) + at * qw)
+                            : pattn + at * qw;
+      if (l.full) {
+        const Gemma4RopeParams rope = FullRope(il);
+        if (!Check(Gemma4QkNormRopeWriteFull(q, k, l.q_norm, eps, rope, pos, m,
+                                             heads, planes[il], stream),
+                   "Gemma4QkNormRopeWriteFull", error) ||
+            !Check(Gemma4AttnFullPrefill(
+                       q, planes[il], l.k_norm, rope, pos, m, heads, y,
+                       rope.factors == rope_factors ? full_prefill_scratch
+                                                    : nullptr,
+                       full_prefill_scratch_bytes, full_rot_pairs, stream,
+                       G4LeanAttention(), half),
+                   "Gemma4AttnFullPrefill", error)) {
+          return false;
+        }
+        continue;
+      }
+      const Gemma4RopeParams rope{config.rope_freq_base_swa, nullptr,
+                                  static_cast<std::uint32_t>(l.head_dim)};
+      if (!Check(Gemma4QkNormRopeWriteSliding(q, k, pv + at * kw, l.q_norm,
+                                              l.k_norm, eps, rope, pos, m,
+                                              heads, rings[il], stream),
+                 "Gemma4QkNormRopeWriteSliding", error) ||
+          !Check(Gemma4AttnSlidingPrefill(q, rings[il], pos, m, heads, y,
+                                          stream, G4LeanAttention(), half),
+                 "Gemma4AttnSlidingPrefill", error)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// One block over n rows at positions pos0 .. pos0+n-1 (the prompt pass,
   /// PHASE2-SPEC 3.5); px holds the input rows and receives the output rows.
   bool BlockRows(std::uint32_t il, std::uint32_t pos0, std::uint32_t n,
@@ -1459,7 +1605,6 @@ struct Engine::Impl {
     const std::size_t H = config.hidden_size;
     const std::size_t nq = config.num_heads;
     const float eps = config.rms_eps;
-    const auto nq32 = static_cast<std::uint32_t>(nq);
     const bool routed = config.expert_count != 0;
     const bool tails = routed && G4PromptTails();
     const auto fp4 = [](GgmlType t) {
@@ -1486,35 +1631,9 @@ struct Engine::Impl {
     if (!Rows(l.q, ph, n, pq, error) || !Rows(l.k, ph, n, pk, error, true)) {
       return false;
     }
-    if (l.full) {
-      const Gemma4RopeParams rope = FullRope(il);
-      if (!Check(Gemma4QkNormRopeWriteFull(pq, pk, l.q_norm, eps, rope, pos0, n,
-                                           nq32, planes[il], stream),
-                 "Gemma4QkNormRopeWriteFull", error) ||
-          !Check(
-              Gemma4AttnFullPrefill(
-                  pq, planes[il], l.k_norm, rope, pos0, n, nq32, pattn,
-                  rope.factors == rope_factors ? full_prefill_scratch : nullptr,
-                  full_prefill_scratch_bytes, full_rot_pairs, stream,
-                  G4LeanAttention()),
-              "Gemma4AttnFullPrefill", error)) {
-        return false;
-      }
-    } else {
-      if (!Rows(l.v, ph, n, pv, error, true)) {
-        return false;
-      }
-      const Gemma4RopeParams rope{config.rope_freq_base_swa, nullptr,
-                                  static_cast<std::uint32_t>(l.head_dim)};
-      if (!Check(Gemma4QkNormRopeWriteSliding(pq, pk, pv, l.q_norm, l.k_norm,
-                                              eps, rope, pos0, n, nq32,
-                                              rings[il], stream),
-                 "Gemma4QkNormRopeWriteSliding", error) ||
-          !Check(Gemma4AttnSlidingPrefill(pq, rings[il], pos0, n, nq32, pattn,
-                                          stream, G4LeanAttention()),
-                 "Gemma4AttnSlidingPrefill", error)) {
-        return false;
-      }
+    if ((!l.full && !Rows(l.v, ph, n, pv, error, true)) ||
+        !AttendRows(il, pos0, n, false, error)) {
+      return false;
     }
     const std::size_t qw = nq * static_cast<std::size_t>(l.head_dim);
     const std::size_t kw = static_cast<std::size_t>(l.kv_heads) * l.head_dim;
@@ -1561,14 +1680,18 @@ struct Engine::Impl {
         npu_->GateUp(il, pm, pn_gate, pn_up, n)) {
       const std::size_t ff = config.feed_forward_length;
       const std::size_t elems = static_cast<std::size_t>(n) * ff;
-      if (!Gemma4NpuGelu(pn_gate, pn_up, pn_h, elems, stream) ||
+      if (!Gemma4GeluRows(pn_gate, pn_up, pn_h, elems, stream) ||
           !Rows(l.down, pn_h, n, pdense, error)) {
         return false;
       }
       npu_done = true;
     }
 #endif
-    if (!npu_done &&
+    const bool plain = !npu_done && PlainDense(l);
+    if (plain && !PlainFeedForward(l, pm, n, pdense, /*prompt=*/true, error)) {
+      return false;
+    }
+    if (!npu_done && !plain &&
         !Check(Gemma4DenseGeluPrefill(
                    KernelType(l.gate.type), l.gate.p, l.up.p, l.down.p, pm, n,
                    static_cast<std::uint32_t>(H),
@@ -1680,7 +1803,6 @@ struct Engine::Impl {
     const std::size_t H = config.hidden_size;
     const std::size_t nq = config.num_heads;
     const float eps = config.rms_eps;
-    const auto nq32 = static_cast<std::uint32_t>(nq);
     if (!Check(Gemma4NormRowsHalf(px, l.attn_norm, eps, H, n, pxh, stream),
                "Gemma4NormRowsHalf", error)) {
       return false;
@@ -1690,35 +1812,9 @@ struct Engine::Impl {
         !Rows(l.k, px, n, pk, error, true)) {
       return false;
     }
-    if (l.full) {
-      const Gemma4RopeParams rope = FullRope(il);
-      if (!Check(Gemma4QkNormRopeWriteFull(pq, pk, l.q_norm, eps, rope, pos0, n,
-                                           nq32, planes[il], stream),
-                 "Gemma4QkNormRopeWriteFull", error) ||
-          !Check(
-              Gemma4AttnFullPrefill(
-                  pq, planes[il], l.k_norm, rope, pos0, n, nq32, pattn,
-                  rope.factors == rope_factors ? full_prefill_scratch : nullptr,
-                  full_prefill_scratch_bytes, full_rot_pairs, stream,
-                  G4LeanAttention(), true),
-              "Gemma4AttnFullPrefill", error)) {
-        return false;
-      }
-    } else {
-      if (!Rows(l.v, px, n, pv, error, true)) {
-        return false;
-      }
-      const Gemma4RopeParams rope{config.rope_freq_base_swa, nullptr,
-                                  static_cast<std::uint32_t>(l.head_dim)};
-      if (!Check(Gemma4QkNormRopeWriteSliding(pq, pk, pv, l.q_norm, l.k_norm,
-                                              eps, rope, pos0, n, nq32,
-                                              rings[il], stream),
-                 "Gemma4QkNormRopeWriteSliding", error) ||
-          !Check(Gemma4AttnSlidingPrefill(pq, rings[il], pos0, n, nq32, pattn,
-                                          stream, G4LeanAttention(), true),
-                 "Gemma4AttnSlidingPrefill", error)) {
-        return false;
-      }
+    if ((!l.full && !Rows(l.v, px, n, pv, error, true)) ||
+        !AttendRows(il, pos0, n, true, error)) {
+      return false;
     }
     const std::size_t qw = nq * static_cast<std::size_t>(l.head_dim);
     const bool fast_o = l.o.type == GgmlType::kQ4_0_ROCMFP4_FAST;
@@ -1945,12 +2041,17 @@ struct Engine::Impl {
 
     // Dense GELU branch.
     RecStage(il, kStDense, false);
-    if (!Check(Gemma4DenseGeluDecode(
-                   KernelType(l.gate.type), l.gate.p, l.up.p, l.down.p, m,
-                   static_cast<std::uint32_t>(H),
-                   static_cast<std::uint32_t>(config.feed_forward_length),
-                   dense, stream),
-               "Gemma4DenseGeluDecode", error)) {
+    if (PlainDense(l)) {
+      if (!PlainFeedForward(l, m, 1, dense, /*prompt=*/false, error)) {
+        return false;
+      }
+    } else if (!Check(
+                   Gemma4DenseGeluDecode(
+                       KernelType(l.gate.type), l.gate.p, l.up.p, l.down.p, m,
+                       static_cast<std::uint32_t>(H),
+                       static_cast<std::uint32_t>(config.feed_forward_length),
+                       dense, stream),
+                   "Gemma4DenseGeluDecode", error)) {
       return false;
     }
     if (routed) {
@@ -2148,7 +2249,7 @@ struct Engine::Impl {
             static_cast<int>(n), stream) == SUPERROC_FP4_OK) {
       return;
     }
-    if (n >= 2 && t.type == GgmlType::kQ8_0) {
+    if (n >= 2 && (t.type == GgmlType::kQ8_0 || PlainQuant(t.type))) {
       superroc::hip::LaunchBatchedQuantGEMMFp32(
           t.type, t.p, xin, y, n, static_cast<std::size_t>(t.rows),
           static_cast<std::size_t>(t.cols), stream);
@@ -2223,6 +2324,9 @@ struct Engine::Impl {
   }
 
   bool DenseVerifyRows(const DevLayer& l, std::uint32_t n, std::string* error) {
+    if (PlainDense(l)) {
+      return PlainFeedForward(l, vm, n, vdense, /*prompt=*/false, error);
+    }
     const std::size_t H = config.hidden_size;
     const Gemma4Status st = Gemma4DenseGeluVerifyFast(
         KernelType(l.gate.type), l.gate.p, l.up.p, l.down.p, vm, n,
@@ -2771,6 +2875,10 @@ bool Engine::SaveSnapshot(StateCopy& out, std::string* error_msg) const {
   return impl_->SaveState(impl_->position, out, error_msg);
 }
 
+std::uint32_t Engine::PassRows() const noexcept {
+  return PromptPassRows(impl_->config);
+}
+
 bool Engine::PromptChunkHolds(std::uint32_t begin, std::uint32_t end,
                               std::uint32_t p) const noexcept {
   return p > begin && p <= end &&
@@ -3212,7 +3320,9 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
           &l.ffn_up, &l.ffn_down, &l.ffn_gate_up_exps, &l.ffn_down_exps}) {
       if (!t->empty() && t->type != GgmlType::kQ4_0_ROCMFP4 &&
           t->type != GgmlType::kQ4_0_ROCMFP4_FAST &&
-          t->type != GgmlType::kQ8_0_ROCMFPX && t->type != GgmlType::kQ8_0) {
+          t->type != GgmlType::kQ8_0_ROCMFPX && t->type != GgmlType::kQ8_0 &&
+          (!PlainQuant(t->type) || t == &l.ffn_gate_up_exps ||
+           t == &l.ffn_down_exps)) {
         return fail(std::string(t->name) +
                     ": storage type not served by the GPU path");
       }
@@ -3220,17 +3330,15 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
   }
   // One storage type per operator group (the kernels take one type), and the
   // embedding / router types the shared kernels serve.
-  if (weights->token_embd.type != GgmlType::kQ6_K &&
+  if (!PlainQuant(weights->token_embd.type) &&
       weights->token_embd.type != GgmlType::kQ8_0) {
     return fail("token_embd: storage type not served by the GPU path");
   }
   const bool moe = config->expert_count != 0;
   for (const auto& l : weights->layers) {
-    if (l.ffn_gate.type != l.ffn_up.type ||
-        l.ffn_gate.type != l.ffn_down.type ||
-        (moe && (l.ffn_gate_up_exps.type != l.ffn_down_exps.type ||
-                 l.ffn_gate_inp.type != GgmlType::kF32))) {
-      return fail(std::string(l.ffn_gate.name) +
+    if (moe && (l.ffn_gate_up_exps.type != l.ffn_down_exps.type ||
+                l.ffn_gate_inp.type != GgmlType::kF32)) {
+      return fail(std::string(l.ffn_gate_up_exps.name) +
                   ": mixed storage types in one operator group");
     }
   }
@@ -3293,8 +3401,8 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
       npu_layers.push_back(nl);
     }
     std::string why;
-    e.npu_ =
-        Gemma4Npu::Create(*config, npu_layers, kPromptChunk, e.stream, &why);
+    e.npu_ = Gemma4Npu::Create(*config, npu_layers, PromptPassRows(*config),
+                               e.stream, &why);
     if (e.npu_ == nullptr && why != "off") {
       std::fprintf(stderr, "superroc: npu prefill off: %s\n", why.c_str());
     }
@@ -4442,10 +4550,11 @@ bool Engine::Prefill(const std::int32_t* tokens, std::size_t count,
   }
 #endif
   const std::size_t H = c.hidden_size;
+  const std::size_t pass_rows = PromptPassRows(c);
   std::size_t done = 0;
   while (done < count) {
-    const auto n = static_cast<std::uint32_t>(
-        std::min<std::size_t>(count - done, kPromptChunk));
+    const auto n =
+        static_cast<std::uint32_t>(std::min(count - done, pass_rows));
     e.chunk_rows = 0;  // px takes this chunk's rows from here on
     if (G4PromptQueue()) {
       if (hipMemcpyAsync(e.pids, tokens + done, n * sizeof(std::int32_t),

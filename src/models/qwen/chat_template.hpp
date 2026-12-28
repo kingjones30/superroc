@@ -65,6 +65,7 @@ struct ChatMessage {
   std::string name;     ///< Optional function/tool name
   std::string thought;  ///< Optional thinking/reasoning prefix
   std::string tool_call_id;
+  bool tool_error{false};  ///< Anthropic tool_result metadata, never rendered.
   struct ImagePart {
     /// Insert an image before this byte of content. Equal offsets preserve
     /// input order; image-only messages use offset zero.
@@ -212,11 +213,16 @@ struct ChatTemplateOptions {
   /// Tokens that the pictures of a prompt may take together. Counted from the
   /// headers of the files, before the first one is decoded.
   std::size_t max_image_tokens{std::numeric_limits<std::size_t>::max()};
+  bool tool_cycle_reminder{false};
 };
 
 /// Why a prompt with more picture tokens than its limit is refused.
 inline constexpr std::string_view kTooManyImageTokens =
     "image tokens exceed model context";
+
+inline constexpr std::string_view kToolCycleReminder =
+    "The same tool calls returned the same results three times. Try a "
+    "different approach or report the blocker. Do not assume success.";
 
 /// A byte span of the rendered prompt that came from a message. Content is
 /// tokenized as text, never as framing: a `<|im_end|>` a client sends is the

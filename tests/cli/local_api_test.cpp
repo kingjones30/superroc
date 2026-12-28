@@ -72,8 +72,11 @@ public:
   superroc::ReasoningOptions reasoning_defaults() const override {
     superroc::ReasoningOptions reasoning;
     reasoning.maker = maker;
+    if (recover)
+      reasoning.think_when_stuck = superroc::ReasoningEffort::kHigh;
     return reasoning;
   }
+  bool recover{false};
   const superroc::MakerProfile* maker{nullptr};
   std::size_t count_tokens(std::string_view text) const override {
     return text.size();
@@ -397,6 +400,31 @@ void TestThinking() {
              backend.messages_[1].content == "391" &&
              backend.messages_[2].thought.empty(),
          "an earlier thought reaches the model");
+
+  backend.maker = &superroc::MakerProfileOf(superroc::MakerModel::kFlint);
+  Expect(ask(R"("think":false,"thinking_budget":64,)").status == 200 &&
+             backend.reasoning_.budget_tokens == 64 &&
+             !backend.reasoning_.budget_from_server,
+         "local chat preserves a budget when off cannot apply");
+  backend.maker = &superroc::MakerProfileOf(superroc::MakerModel::kNemoChonk);
+  const auto generated = superroc::server::HandleLocalApiGenerate(
+      Request(
+          "/api/generate",
+          R"({"model":"test-model","stream":false,"think":false,"thinking_budget":32,"prompt":"hi"})"),
+      backend);
+  Expect(generated.status == 200 && backend.reasoning_.budget_tokens == 32 &&
+             !backend.reasoning_.budget_from_server,
+         "local generate preserves a budget when off cannot apply");
+
+  backend.maker = &superroc::MakerProfileOf(superroc::MakerModel::kQwen38);
+  backend.recover = true;
+  Expect(ask(R"("think":false,"thinking_budget":48,)").status == 200 &&
+             backend.reasoning_.enabled == false &&
+             backend.reasoning_.budget_tokens == 48 &&
+             !backend.reasoning_.budget_from_server,
+         "local chat keeps the cap when recovery is possible");
+  backend.recover = false;
+  backend.maker = &superroc::MakerProfileOf(superroc::MakerModel::kNemoChonk);
 
   const auto capabilities = [&] {
     return superroc::server::HandleLocalApiShow(

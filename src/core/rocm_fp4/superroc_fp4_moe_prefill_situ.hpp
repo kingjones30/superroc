@@ -27,6 +27,9 @@
 
 #include <hip/hip_runtime.h>
 
+/// The most rows one call takes; a caller with a wider pass splits it.
+inline constexpr int kFp4MoePrefillMaxTokens = 4096;
+
 int superroc_fp4_moe_prefill_situ(int qtype, const void* gate_up,
                                   const void* down, const float* x,
                                   const int* ids_d, const float* w_d,

@@ -3,13 +3,11 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <cmath>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -18,10 +16,12 @@
 #include <vector>
 
 #include "src/cli/arg_parser.hpp"
+#include "src/cli/bench/bench_report.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/diagnostics/linux_sysfs.h"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/json.hpp"
 #include "src/core/model_family.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
@@ -228,6 +228,7 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
           return false;
         }
         opt.draft_tokens = count;
+        opt.draft_tokens_given = true;
         return true;
       });
 
@@ -254,6 +255,10 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
                  "Print detailed timing, latency breakdown, and tok/s metrics",
                  "General", &opt.verbose);
 
+  parser.AddFlag("", "--json",
+                 "Also print each row's timed runs as one JSON line", "General",
+                 &opt.json);
+
   parser.SetPositionalHandler(
       [&opt](std::string_view arg, std::string*) -> bool {
         opt.model_path = std::string(arg);
@@ -262,47 +267,6 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
 }
 
 #if defined(ENGINE_ENABLE_HIP)
-struct BenchStats {
-  double mean{0.0};
-  double stddev{0.0};
-};
-
-BenchStats ComputeStats(const std::vector<double>& values) {
-  if (values.empty()) {
-    return {.mean = 0.0, .stddev = 0.0};
-  }
-  const double sum = std::accumulate(values.begin(), values.end(), 0.0);
-  const double mean = sum / static_cast<double>(values.size());
-  if (values.size() <= 1) {
-    return {.mean = mean, .stddev = 0.0};
-  }
-  double sq_sum = 0.0;
-  for (const double v : values) {
-    sq_sum += (v - mean) * (v - mean);
-  }
-  const double variance = sq_sum / static_cast<double>(values.size() - 1);
-  return {.mean = mean, .stddev = std::sqrt(variance)};
-}
-
-std::vector<tokenization::TokenId> MakeBenchmarkTokens(
-    std::size_t count, std::size_t start_pos = 0) {
-  std::vector<tokenization::TokenId> tokens(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    tokens[i] =
-        static_cast<tokenization::TokenId>(((start_pos + i) % 1000) + 100);
-  }
-  return tokens;
-}
-
-std::string MakeTestName(std::string_view prefix, std::size_t count,
-                         std::size_t depth) {
-  std::string result = std::string(prefix) + std::to_string(count);
-  if (depth > 0) {
-    result += " @ d" + std::to_string(depth);
-  }
-  return result;
-}
-
 bool ValidatePrefill(hip::QwenGpuExecutor& executor,
                      std::size_t prompt_length) {
   if (prompt_length == 0 || prompt_length > executor.GetMaxPromptBatch()) {
@@ -686,6 +650,10 @@ int RunDeepSeekBenchmark(
             print_result(MakeTestName(generate ? "tg" : "pp", count, depth) +
                              " C" + std::to_string(concurrency),
                          ComputeStats(runs));
+            PrintBenchRuns(std::cout, options.json,
+                           MakeTestName(generate ? "tg" : "pp", count, depth) +
+                               " C" + std::to_string(concurrency),
+                           runs);
           }
         }
       }
@@ -770,6 +738,8 @@ int RunDeepSeekBenchmark(
         }
         print_result(MakeTestName("pp", prompt_length, depth),
                      ComputeStats(runs));
+        PrintBenchRuns(std::cout, options.json,
+                       MakeTestName("pp", prompt_length, depth), runs);
       }
 
       for (const std::size_t generation_length : options.n_gens) {
@@ -864,6 +834,8 @@ int RunDeepSeekBenchmark(
         }
         print_result(MakeTestName("tg", generation_length, depth),
                      ComputeStats(runs));
+        PrintBenchRuns(std::cout, options.json,
+                       MakeTestName("tg", generation_length, depth), runs);
       }
 
       if (snapshot && !prepared_session->RestoreSnapshot(*snapshot, &error)) {
@@ -874,6 +846,45 @@ int RunDeepSeekBenchmark(
   }
   std::cout << '\n';
   return 0;
+}
+
+int RunServed(const BenchOptions& options, const core::GgufReader& reader,
+              const BenchModelLoader& load,
+              std::chrono::steady_clock::time_point model_load_start) {
+  if (const auto refusal = ServedBenchRefusal(options); !refusal.empty()) {
+    std::cerr << "Error: " << refusal << '\n';
+    return 1;
+  }
+  const auto workload = QwenBenchRequiredContext(options);
+  if (!workload.has_value() ||
+      *workload > std::numeric_limits<std::uint32_t>::max() - 16) {
+    std::cerr << "Error: requested benchmark context is too large.\n";
+    return 1;
+  }
+  if (!load) {
+    std::cerr << "Error: this program has no loader for the model family\n";
+    return 1;
+  }
+  // Each request also takes the first token of its reply.
+  const auto context = static_cast<std::uint32_t>(*workload + 16);
+  try {
+    std::string error;
+    const auto backend = load(options, context, &error);
+    if (backend == nullptr) {
+      std::cerr << "Error loading model '" << options.model_path
+                << "': " << error << '\n';
+      PrintModelLoadTime(model_load_start, false);
+      return 1;
+    }
+    PrintModelLoadTime(model_load_start);
+    const std::string name(
+        reader.GetMetadataString("general.name").value_or("model"));
+    return RunServedBenchmark(options, DescribeBenchModel(reader, name),
+                              *backend, std::cout, std::cerr);
+  } catch (const std::exception& exception) {
+    std::cerr << "Error: " << exception.what() << '\n';
+    return 1;
+  }
 }
 
 bool IsQwen38FlashNext(const core::GgufReader& reader) {
@@ -1084,6 +1095,8 @@ int RunQwen38FlashNextBenchmark(
       }
       print_result(MakeTestName("pp", prompt_length, depth),
                    ComputeStats(runs));
+      PrintBenchRuns(std::cout, options.json,
+                     MakeTestName("pp", prompt_length, depth), runs);
     }
 
     for (const std::size_t generation_length : options.n_gens) {
@@ -1146,6 +1159,8 @@ int RunQwen38FlashNextBenchmark(
       }
       print_result(MakeTestName("tg", generation_length, depth),
                    ComputeStats(runs));
+      PrintBenchRuns(std::cout, options.json,
+                     MakeTestName("tg", generation_length, depth), runs);
     }
   }
   std::cout << '\n';
@@ -1272,7 +1287,8 @@ std::optional<std::size_t> QwenBenchRequiredContext(const BenchOptions& opt) {
                    opt.validate_prefill_tokens});
 }
 
-int RunBench(std::span<const char* const> args) {
+int RunBench(std::span<const char* const> args,
+             const BenchModelLoader& load_served) {
   std::string parse_err;
   const auto opt_res = ParseBenchOptions(args, &parse_err);
   if (!opt_res.has_value()) {
@@ -1312,6 +1328,11 @@ int RunBench(std::span<const char* const> args) {
   }
 
 #if defined(ENGINE_ENABLE_HIP)
+  const std::string architecture(
+      reader->GetMetadataString("general.architecture").value_or(""));
+  if (BenchRunsServed(architecture, opt.speculative_backend)) {
+    return RunServed(opt, *reader, load_served, model_load_start);
+  }
   if (IsDeepSeekV4Flash(*reader)) {
     return RunDeepSeekBenchmark(opt, reader, model_load_start);
   }
@@ -1333,6 +1354,11 @@ int RunBench(std::span<const char* const> args) {
           << "Error: sampled model benchmarks support DS4 and Flash-Next; "
              "use the serving benchmark for Qwen\n";
       return 1;
+    }
+
+    if (opt.speculative_backend == "dspark") {
+      std::cerr << "Error: DSpark requires a DeepSeek or an Inkling 2 model\n";
+      return 2;
     }
 
     // Argument errors are reported before the weights load. Serve's
@@ -1521,33 +1547,14 @@ int RunBench(std::span<const char* const> args) {
       dflash_verifier = std::make_unique<speculative::SpeculativeVerifier>(
           *gpu_exec, std::move(draft_backend), options);
     }
-    const std::string model_name =
-        config.model_name + " " + reader->GetQuantizationLabel();
-    const double model_size_gib =
-        static_cast<double>(reader->GetSize()) / (1024.0 * 1024.0 * 1024.0);
-    std::uint64_t parameter_count = 0;
-    for (const auto& tensor : reader->GetTensors()) {
-      parameter_count += tensor.ElementCount();
-    }
-    const double model_params_b =
-        static_cast<double>(parameter_count) / 1'000'000'000.0;
+    const auto columns = DescribeBenchModel(*reader, config.model_name);
 
     if (opt.validate_prefill_tokens > 0 &&
         !ValidatePrefill(*gpu_exec, opt.validate_prefill_tokens)) {
       return 1;
     }
 
-    std::cout << "| " << std::left << std::setw(30) << "model"
-              << " | " << std::right << std::setw(10) << "size"
-              << " | " << std::right << std::setw(10) << "params"
-              << " | " << std::left << std::setw(10) << "backend"
-              << " | " << std::right << std::setw(15) << "test"
-              << " | " << std::right << std::setw(21) << "t/s"
-              << " |\n";
-    std::cout << "| " << std::string(30, '-') << " | " << std::string(10, '-')
-              << " | " << std::string(10, '-') << " | " << std::string(10, '-')
-              << " | " << std::string(15, '-') << " | " << std::string(21, '-')
-              << " |\n";
+    PrintBenchHeader(std::cout);
 
     // Warmup run
     {
@@ -1557,24 +1564,9 @@ int RunBench(std::span<const char* const> args) {
       HIP_CHECK(hipDeviceSynchronize());
     }
 
-    std::ostringstream ss_size, ss_params;
-    ss_size << std::fixed << std::setprecision(2) << model_size_gib << " GiB";
-    ss_params << std::fixed << std::setprecision(2) << model_params_b << " B";
-
-    const std::string_view backend_name = "ROCm (HIP)";
     const auto print_result = [&](std::string_view test_name,
                                   const BenchStats& stats) {
-      std::ostringstream ss_ts;
-      ss_ts << std::fixed << std::setprecision(2) << stats.mean << " ± "
-            << stats.stddev;
-
-      std::cout << "| " << std::left << std::setw(30) << model_name << " | "
-                << std::right << std::setw(10) << ss_size.str() << " | "
-                << std::right << std::setw(10) << ss_params.str() << " | "
-                << std::left << std::setw(10) << backend_name << " | "
-                << std::right << std::setw(15) << test_name << " | "
-                << std::right << std::setw(21) << ss_ts.str() << " |\n"
-                << std::flush;
+      PrintBenchRow(std::cout, columns, test_name, stats);
     };
 
     // Verification owns the executor's SaveState rollback slot. A benchmark
@@ -1706,6 +1698,8 @@ int RunBench(std::span<const char* const> args) {
         }
 
         print_result(MakeTestName("pp", p_len, depth), ComputeStats(runs));
+        PrintBenchRuns(std::cout, opt.json, MakeTestName("pp", p_len, depth),
+                       runs);
       }
 
       for (const std::size_t g_len : opt.n_gens) {
@@ -1848,6 +1842,7 @@ int RunBench(std::span<const char* const> args) {
           test_name += "-" + opt.speculative_backend;
         }
         print_result(test_name, ComputeStats(runs));
+        PrintBenchRuns(std::cout, opt.json, test_name, runs);
         if (opt.verbose && !acceptance_runs.empty()) {
           const auto acceptance = ComputeStats(acceptance_runs);
           std::cerr << test_name << " acceptance=" << std::fixed

@@ -62,6 +62,10 @@ enum class ReasoningFormat : std::uint8_t {
 /// Fields that contradict each other are no error, because gateways send
 /// several spellings at once. Off wins over everything; else the first field in
 /// the order above counts. Thinking that is off carries no level and no limit.
+/// Supply wish->maker when known so an unsupported off request keeps its
+/// explicit positive token limit if the model still thinks. With command
+/// recovery enabled, retain a positive limit so recovery cannot replace it
+/// with an unbounded or larger server allowance.
 ///
 /// Returns false with a message that names the field on a wrong value in a
 /// field that was always checked. A wrong value in a spelling that was ignored
@@ -71,7 +75,8 @@ enum class ReasoningFormat : std::uint8_t {
                                        ReasoningFormat format,
                                        ReasoningOptions* wish,
                                        std::vector<std::string>* notes,
-                                       std::string* error);
+                                       std::string* error,
+                                       bool may_recover = false);
 
 /// The names of `ReadReasoningFields` that are members of the body itself.
 [[nodiscard]] const std::vector<std::string_view>& ReasoningFieldNames();
@@ -91,6 +96,11 @@ enum class ReasoningFormat : std::uint8_t {
 void ApplyReasoningDefaults(const ReasoningOptions& defaults,
                             ReasoningOptions* request);
 
+/// Whether a short output limit could be spent entirely on thought.
+/// This describes the settled request and never changes its budget.
+[[nodiscard]] bool NoAnswerReserve(std::size_t reply_tokens,
+                                   const ReasoningOptions& options);
+
 /// Where the limit is the server's own: ends the thought early enough that a
 /// reply of `reply_tokens` has room for an answer too, a quarter of it but 256
 /// to 2048 tokens. Changes nothing with thinking off and for a reply below 512
@@ -102,11 +112,13 @@ void LeaveRoomForAnswer(std::size_t reply_tokens, ReasoningOptions* request);
 /// either. One wish goes into one spelling, so a request and a task that use
 /// different names for it cannot contradict each other in `chat`. False with a
 /// message when one of the two is wrong in itself. `format` is the one of
-/// `request`; tasks and `chat` are Chat bodies.
+/// `request`; tasks and `chat` are Chat bodies. The maker tells us whether
+/// an off request can supersede a positive token limit.
 [[nodiscard]] bool WriteMergedReasoningFields(
     const json::Value& request, const json::Value& task, json::Value* chat,
     std::vector<std::string>* notes, std::string* error,
-    ReasoningFormat format = ReasoningFormat::kChat);
+    ReasoningFormat format = ReasoningFormat::kChat,
+    const MakerProfile* maker = nullptr, bool may_recover = false);
 
 /// The server's thinking flags as they were typed.
 struct ReasoningFlags {

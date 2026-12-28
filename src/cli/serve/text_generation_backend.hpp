@@ -159,6 +159,10 @@ struct ChatRequest {
   /// and runs workers. Never set on a worker; does not change scheduling.
   bool team{false};
   std::size_t output_budget{0};
+  /// How many tokens one message of the stream carries (stream_output.hpp).
+  /// Unset means the server's `--stream-interval`.
+  std::optional<std::size_t> stream_interval;
+  bool tool_cycle_reminder{false};
 };
 
 /// Model-agnostic text generation boundary used by the HTTP transport.
@@ -233,6 +237,10 @@ public:
     sampling::CapturedTokenLogprobs logprobs;
   };
   using TokenMetaCallback = std::function<bool(const TokenMeta&)>;
+  /// Called when every piece published so far was delivered and Wait is about
+  /// to sleep or to return: behind the last token of a step, not between them.
+  /// A false return cancels the request.
+  using DrainedCallback = std::function<bool()>;
 
   struct Result {
     std::optional<ComponentCacheMetrics> component_cache;
@@ -360,6 +368,11 @@ public:
     /// deliver one TokenMeta per published piece. Non-scheduler backends
     /// (deferred requests) never deliver metas.
     virtual void SetTokenMetaCallback(const TokenMetaCallback&) {}
+    /// Streaming transports that gather their writes call this before Wait.
+    virtual void SetDrainedCallback(const DrainedCallback&) {}
+    /// Whether Wait calls the drained callback. Without it a transport sends
+    /// behind every token.
+    [[nodiscard]] virtual bool reports_drained() const { return false; }
   };
 
   TextGenerationBackend() = default;
@@ -536,8 +549,11 @@ public:
     return std::nullopt;
   }
 
-  /// Log probabilities of texts this model read lately.
-  [[nodiscard]] ScoredTexts& scored_texts() noexcept { return scored_texts_; }
+  /// Identity of the loaded model for prompt scoring, even on a cache miss.
+  /// Backends that reload return the current model's cache.
+  [[nodiscard]] virtual std::shared_ptr<ScoredTexts> scored_texts() const {
+    return scored_texts_;
+  }
 
   /// Token ids of raw text. `add_special` adds what a raw prompt starts with
   /// (the BOS the model's file asks for). Empty when the backend cannot tell.
@@ -562,7 +578,7 @@ public:
   }
 
 private:
-  ScoredTexts scored_texts_;
+  std::shared_ptr<ScoredTexts> scored_texts_ = std::make_shared<ScoredTexts>();
 };
 
 inline std::shared_ptr<TextGenerationBackend::GenerationRequest>

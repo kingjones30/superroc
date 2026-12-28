@@ -1361,6 +1361,47 @@ void TestStableBoundaryPrecedesReplacedFinalUserTurn() {
 // Agent clients send system messages in the middle of a chat. A request that
 // adds one must keep every byte before it, or the server reads the whole
 // prompt again.
+void TestCycleReminderForQwen4() {
+  using namespace superroc::tokenization;
+  using Profile = QwenChatTemplate::Profile;
+  const std::vector<ChatTool> tools = {{.name = "run"}};
+  const std::vector<ChatMessage> messages = {
+      {ChatRole::kUser, "Fix"}, {ChatRole::kTool, "AssertionError"}};
+  for (bool thinking : {false, true}) {
+    ChatTemplateOptions opts;
+    opts.enable_thinking = thinking;
+    opts.reasoning_strength = thinking ? "high" : "off";
+    std::size_t base = 0, guarded = 0;
+    const auto plain = QwenChatTemplate::RenderForProfile(
+        Profile::kQwen4, messages, tools, opts, nullptr, nullptr, &base);
+    opts.tool_cycle_reminder = true;
+    std::vector<ContentSpan> spans;
+    auto text = QwenChatTemplate::RenderForProfile(Profile::kQwen4, messages,
+                                                   tools, opts, nullptr,
+                                                   nullptr, &guarded, &spans);
+    const std::string reminder = std::string(kImStart) + "system\n" +
+                                 std::string(kToolCycleReminder) +
+                                 std::string(kImEnd) + "\n";
+    Expect(plain && text && base == guarded && text->find(reminder) == base &&
+               !spans.empty() &&
+               text->substr(spans.back().offset, spans.back().size) ==
+                   kToolCycleReminder,
+           "Qwen4 cycle reminder stays after the stable history");
+    const auto bytes = text->size();
+    text->erase(base, reminder.size());
+    Expect(*text == *plain, "Unchanged Qwen4 tool result and assistant opener");
+    opts.max_output_bytes = bytes - 1;
+    Expect(!QwenChatTemplate::RenderForProfile(Profile::kQwen4, messages, tools,
+                                               opts),
+           "Qwen4 prompt cap includes cycle reminder");
+    opts.add_generation_prompt = false;
+    const auto history = QwenChatTemplate::RenderForProfile(
+        Profile::kQwen4, messages, tools, opts);
+    Expect(history && *history == plain->substr(0, base),
+           "No reminder in Qwen4 history without a generation prompt");
+  }
+}
+
 void TestLaterSystemMessagesKeepThePrefix() {
   using superroc::tokenization::ChatMessage;
   using superroc::tokenization::ChatRole;
@@ -1635,6 +1676,7 @@ int main(int argc, char** argv) {
   TestToolReplayPreservesGeneratedPrefix();
   TestEmptyReasoningReplayChangesThinkingSuffixTokens();
   TestStableBoundaryPrecedesReplacedFinalUserTurn();
+  TestCycleReminderForQwen4();
   TestLaterSystemMessagesKeepThePrefix();
   if (argc == 3 && std::string(argv[1]) == "--venus-templates") {
     TestAgentVenusTemplates(argv[2]);

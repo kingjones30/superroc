@@ -188,6 +188,12 @@ std::vector<std::string> ApplyFamilyEnv(
     std::map<std::string, std::string>* applied = nullptr,
     std::uint64_t layout = 0);
 
+// `--recipe auto` for a model without a recipe file beside it is an error,
+// unless `superroc tune` stored a result for the model: then it means the
+// default (no recipe file) plus that result.
+RecipeChoice SettleAutoRecipe(RecipeChoice choice,
+                              const std::optional<std::string>& model);
+
 // What the pre-scan did with the built-in family switches, handed to the
 // serve path once so its startup lines and /props say what took effect.
 struct FamilyPrescan {
@@ -285,7 +291,9 @@ std::vector<std::string> TakePrescanLog(
 // first SUPERROC_/LFN_ read (RunServe falls back to SUPERROC_HOST/PORT before
 // the llm options are parsed, and several engine readers cache the value in a
 // function-local static on first call). Silent: the serve path logs. Returns
-// an exit code when the recipe refuses to start.
-std::optional<int> PrescanRecipeEnv(std::span<const char* const> args);
+// an exit code when the recipe refuses to start. `engine_version` is what a
+// stored `superroc tune` result must have been measured with.
+std::optional<int> PrescanRecipeEnv(std::span<const char* const> args,
+                                    std::string_view engine_version = {});
 
 }  // namespace superroc::cli

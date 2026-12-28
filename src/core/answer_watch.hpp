@@ -85,6 +85,10 @@ public:
   /// Reads the next piece. True once the rule is met, and from then on.
   bool Read(std::string_view piece) noexcept;
   [[nodiscard]] bool met() const noexcept { return met_; }
+  /// Longest run of spaced statements for one choice in observe mode.
+  [[nodiscard]] std::uint8_t choice_peak() const noexcept { return peak_; }
+  /// The classifier saw a different choice or a break in an existing run.
+  [[nodiscard]] bool choice_changed() const noexcept { return changed_; }
   /// Characters in front of the end of the statement that met the rule.
   [[nodiscard]] std::uint64_t met_at() const noexcept { return counted_at_; }
   /// Characters read so far.
@@ -101,14 +105,20 @@ private:
     /// After a choice, wait for the end of an affirmative clause.
     kConfirmation,
     kDigits,
-    /// Behind digits and a point: another digit makes it a fraction.
-    kPoint,
+    /// A bold answer needs a second closing star.
+    kNumberBold,
+    /// Wait for the operand or unit after whitespace or markup.
+    kNumberSpace,
+    /// A separator between digits may continue a decimal, count or time.
+    kSeparator,
   };
 
   enum class Example : std::uint8_t { kOutside, kString, kEscape };
   [[nodiscard]] bool StartsQuotedExample() const noexcept;
   void ReadCharacter(char32_t c) noexcept;
   void Settle(char32_t c) noexcept;
+  void DiscardNumber() noexcept;
+  void DiscardChoice() noexcept;
   void State(bool question = false) noexcept;
   void Append(char c) noexcept;
   /// The character `back` places from the end of the tail, 0 where none is.
@@ -122,7 +132,10 @@ private:
                            std::size_t* back) const noexcept;
   void SkipBlank(std::size_t* back) const noexcept;
   /// "answer", or with `number` also "boxed{", and the words that may follow.
-  [[nodiscard]] bool AnswerWord(std::size_t back, bool number) const noexcept;
+  [[nodiscard]] bool AnswerWord(std::size_t back, bool number,
+                                std::size_t* before = nullptr) const noexcept;
+  bool TakeWord(std::string_view word, std::size_t* back) const noexcept;
+  [[nodiscard]] bool RejectsAnswer(std::size_t before) const noexcept;
   [[nodiscard]] bool LetterMayFollow() noexcept;
   [[nodiscard]] bool NumberMayFollow() const noexcept;
 
@@ -144,6 +157,7 @@ private:
   std::uint8_t marks_{0};
   std::uint8_t digits_{0};
   bool closed_{false};
+  bool rejected_answer_{false};
   std::uint32_t value_{0};
   std::uint64_t end_{0};
   // The answer that is being repeated.
@@ -154,6 +168,7 @@ private:
   std::uint64_t first_at_{0};
   bool changed_{false};
   bool explicit_answer_{false};
+  std::uint8_t peak_{0};
   // Count statements separately from the classifier's historical cue count.
   std::uint32_t statements_{0};
 };

@@ -7254,12 +7254,22 @@ void Inkling2PromptPass(QwenGpuArena& arena,
                          config.situ_beta, config.situ_linear_beta, d_ffn_out,
                          stream, InkMoeGateUpF16, &f16ctx, down_fn, down_ctx);
         } else {
-          rc = superroc_fp4_moe_prefill_situ(
-              qtype, layer.ffn_gate_up_exps.data, layer.ffn_down_exps.data,
-              d_ffn_in, d_ids, d_weights, static_cast<int>(n),
-              static_cast<int>(n_used), static_cast<int>(n_expert),
-              static_cast<int>(hidden), static_cast<int>(expert_ff),
-              config.situ_beta, config.situ_linear_beta, d_ffn_out, stream);
+          // This route takes at most kFp4MoePrefillMaxTokens rows a call; a
+          // wide pass goes through it in parts.
+          constexpr auto most =
+              static_cast<std::uint32_t>(kFp4MoePrefillMaxTokens);
+          for (std::uint32_t at = 0; at < n && rc == 0; at += most) {
+            const std::uint32_t rows = std::min<std::uint32_t>(n - at, most);
+            const std::size_t slot = static_cast<std::size_t>(at) * n_used;
+            const std::size_t cell = static_cast<std::size_t>(at) * hidden;
+            rc = superroc_fp4_moe_prefill_situ(
+                qtype, layer.ffn_gate_up_exps.data, layer.ffn_down_exps.data,
+                d_ffn_in + cell, d_ids + slot, d_weights + slot,
+                static_cast<int>(rows), static_cast<int>(n_used),
+                static_cast<int>(n_expert), static_cast<int>(hidden),
+                static_cast<int>(expert_ff), config.situ_beta,
+                config.situ_linear_beta, d_ffn_out + cell, stream);
+          }
         }
         if (rc != 0) {
           throw std::runtime_error(

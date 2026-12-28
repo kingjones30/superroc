@@ -8,9 +8,10 @@ Build @REVISION@ of Super Roc for AMD Strix Halo (gfx1151).
 - Ubuntu 24.04 or a compatible distribution.
 - ROCm 7.2: the HIP runtime, hipBLAS, rocBLAS and hipBLASLt. With AMD's ROCm
   package repository configured: `sudo apt install hip-runtime-amd hipblas rocblas hipblaslt`.
-- These system libraries (ICU 74, libjpeg 8, libpng 16, libwebp and libcrypto 3
-  are carried in the package's `lib/`, so they are not needed from the
-  distribution): `sudo apt install libcurl4t64 libgomp1 zlib1g`.
+- Install the system dependencies on Ubuntu 24.04 with
+  `sudo apt install libcurl4t64 libssl3t64 libgomp1 zlib1g`. Super Roc uses the
+  system OpenSSL 3 libraries alongside the system libcurl. The archive bundles
+  ICU 74, libjpeg 8, libpng 16, libwebp and libsharpyuv in `lib/`.
 
 ## Install
 

@@ -6231,18 +6231,39 @@ __device__ __forceinline__ ls1_blk32 q4_panel129(const uint8_t* packed, int inde
     return c;
 }
 
+// A 21-byte block of 5-bit weights: signed bytes -31 to 31, one scale.
+__device__ __forceinline__ ls1_blk32 q4_load5(const uint8_t* blk) {
+    ls1_blk32 c;
+    const unsigned high = unsigned(ls1_ld32(blk + 16));
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const unsigned w = unsigned(ls1_ld32(blk + 4 * l));
+        c.vx[l] = int(::superroc::core::Fp5Codes(
+            ::superroc::core::Fp5Levels(w, high >> (4 * l))));
+        c.vy[l] = int(::superroc::core::Fp5Codes(
+            ::superroc::core::Fp5Levels(w >> 4, high >> (16 + 4 * l))));
+    }
+    c.slo = c.shi = ::superroc::core::Fp5ScaleOf(blk[20]);
+    return c;
+}
+
 // One half-wave per gate/up row. A full 2048-element input spans
 // exactly two 32-block reductions, with no partial third pass.
-template<int F, bool Aligned83, bool Panel, bool AddUpper = false>
+template<int F, bool Aligned83, bool Panel, bool AddUpper = false, bool Five = false>
 __device__ __forceinline__ void q4_gu_step65(
         const uint8_t* w, const int8_t* xq, const float* xd, int qb,
         const int* token, float* acc, int first) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-    const ls1_blk32 c = Panel ? q4_panel129(w, first + qb) :
-        Aligned83 ? q4_load83(w + qb * 34) :
-        ls1_load_blk32(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, w + qb * 34);
+    ls1_blk32 c;
+    if constexpr (Five) {
+        c = q4_load5(w + qb * 42);
+    } else {
+        c = Panel ? q4_panel129(w, first + qb) :
+            Aligned83 ? q4_load83(w + qb * 34) :
+            ls1_load_blk32(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, w + qb * 34);
+    }
 #pragma unroll
     for (int m = 0; m < F; ++m) {
         const int b = token[m] * 64 + qb;
@@ -6256,7 +6277,7 @@ __device__ __forceinline__ void q4_gu_step65(
     }
 }
 
-template<int F, bool Aligned83, bool Panel>
+template<int F, bool Aligned83, bool Panel, bool Five = false>
 __device__ __forceinline__ void q4_gu_body65(
         const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd,
         float* hs, float limit, const int* f, int j, int l, int first) {
@@ -6275,10 +6296,10 @@ __device__ __forceinline__ void q4_gu_body65(
     for (int proj = 0; proj < 2; ++proj) {
         const uint8_t* w = proj ? up : gate;
         float even[F]{}, odd[F]{};
-        q4_gu_step65<F, Aligned83, Panel>(w, xq, xd, l, token, even, first);
-        q4_gu_step65<F, Aligned83, Panel, true>(w, xq, xd, l + 16, token, even, first);
-        q4_gu_step65<F, Aligned83, Panel>(w, xq, xd, l + 32, token, odd, first);
-        q4_gu_step65<F, Aligned83, Panel, true>(w, xq, xd, l + 48, token, odd, first);
+        q4_gu_step65<F, Aligned83, Panel, false, Five>(w, xq, xd, l, token, even, first);
+        q4_gu_step65<F, Aligned83, Panel, true, Five>(w, xq, xd, l + 16, token, even, first);
+        q4_gu_step65<F, Aligned83, Panel, false, Five>(w, xq, xd, l + 32, token, odd, first);
+        q4_gu_step65<F, Aligned83, Panel, true, Five>(w, xq, xd, l + 48, token, odd, first);
 #pragma unroll
         for (int m = 0; m < F; ++m) {
             const float v = (0.f + fn_gu_sum16_38(even[m])) + fn_gu_sum16_38(odd[m]);
@@ -6288,7 +6309,7 @@ __device__ __forceinline__ void q4_gu_body65(
     }
 }
 
-template<int Cap, bool Aligned83 = false, bool Panel = false>
+template<int Cap, bool Aligned83 = false, bool Panel = false, bool Five = false>
 __global__ void q4_once_gu65(const uint8_t* gate, const uint8_t* up,
                              const unsigned long long* recs, const int8_t* xq,
                              const float* xd, float* hs, float limit) {
@@ -6302,7 +6323,8 @@ __global__ void q4_once_gu65(const uint8_t* gate, const uint8_t* up,
     ls1_once_fans(lo, hi, f);
     const int l = int(threadIdx.x) & 15;
     const int j = int(blockIdx.x) * (int(blockDim.x) >> 4) + (int(threadIdx.x) >> 4);
-    const size_t off = Panel ? 0 : ls1_grouped_row(id, 512, j, 1088, 17, 2);
+    static_assert(!Five || (!Aligned83 && !Panel));
+    const size_t off = Panel ? 0 : ls1_grouped_row(id, 512, j, Five ? 1344 : 1088, Five ? 21 : 17, 2);
     const int first = Panel ? (id * 512 + j) * 64 : 0;
     gate += off;
     up += off;
@@ -6313,24 +6335,24 @@ __global__ void q4_once_gu65(const uint8_t* gate, const uint8_t* up,
 #pragma unroll 1
         for (int base = 0; base < cnt; base += 2) {
             const int pair[2] = {base ? f[2] : f[0], base ? f[3] : f[1]};
-            if (cnt - base == 1) q4_gu_body65<1, Aligned83, Panel>(gate, up, xq, xd, hs, limit, pair, j, l, first);
-            else q4_gu_body65<2, Aligned83, Panel>(gate, up, xq, xd, hs, limit, pair, j, l, first);
+            if (cnt - base == 1) q4_gu_body65<1, Aligned83, Panel, Five>(gate, up, xq, xd, hs, limit, pair, j, l, first);
+            else q4_gu_body65<2, Aligned83, Panel, Five>(gate, up, xq, xd, hs, limit, pair, j, l, first);
         }
     } else if (cnt == 1) {
-        q4_gu_body65<1, Aligned83, Panel>(gate, up, xq, xd, hs, limit, f, j, l, first);
+        q4_gu_body65<1, Aligned83, Panel, Five>(gate, up, xq, xd, hs, limit, f, j, l, first);
     } else if (cnt == 2) {
-        q4_gu_body65<2, Aligned83, Panel>(gate, up, xq, xd, hs, limit, f, j, l, first);
+        q4_gu_body65<2, Aligned83, Panel, Five>(gate, up, xq, xd, hs, limit, f, j, l, first);
     } else if (cnt == 3) {
-        q4_gu_body65<3, Aligned83, Panel>(gate, up, xq, xd, hs, limit, f, j, l, first);
+        q4_gu_body65<3, Aligned83, Panel, Five>(gate, up, xq, xd, hs, limit, f, j, l, first);
     } else {
-        q4_gu_body65<4, Aligned83, Panel>(gate, up, xq, xd, hs, limit, f, j, l, first);
+        q4_gu_body65<4, Aligned83, Panel, Five>(gate, up, xq, xd, hs, limit, f, j, l, first);
     }
 }
 
 // Exactly 16 hidden blocks per down row. A half-wave takes each
 // interleaved row. Retain both the seed and the zero-partner addition
 // from the first step of the 32-lane reduction.
-template<int F, bool Aligned83>
+template<int F, bool Aligned83, bool Five = false>
 __device__ __forceinline__ void q4_down_rec65(
         const uint8_t* w, const int8_t* hq, const float* hd, int lane,
         const int* f, float* parts) {
@@ -6339,9 +6361,14 @@ __device__ __forceinline__ void q4_down_rec65(
 #endif
     const int qb = lane & 15;
     const int row = lane >> 4;
-    const ls1_blk32 c = Aligned83 ? q4_load83(w + qb * 34 + row * 17) :
-        ls1_load_blk32(SUPERROC_FP4_Q4_0_ROCMFP4_FAST,
-                                        w + qb * 34 + row * 17);
+    ls1_blk32 c;
+    if constexpr (Five) {
+        c = q4_load5(w + qb * 42 + row * 21);
+    } else {
+        c = Aligned83 ? q4_load83(w + qb * 34 + row * 17) :
+            ls1_load_blk32(SUPERROC_FP4_Q4_0_ROCMFP4_FAST,
+                                            w + qb * 34 + row * 17);
+    }
 #pragma unroll
     for (int m = 0; m < F; ++m) {
         const int b = f[m] * 16 + qb;
@@ -6352,11 +6379,12 @@ __device__ __forceinline__ void q4_down_rec65(
     }
 }
 
-template<bool Aligned83>
+template<bool Aligned83, bool Five = false>
 __global__ void q4_wide65_down(const uint8_t* down, const unsigned long long* recs,
                                const float* weights_d, const int8_t* hq,
                                const float* hd, float* y, int m) {
-    constexpr int k = 2048, nb = 16, tsz = 17, group = 2;
+    static_assert(!Five || !Aligned83);
+    constexpr int k = 2048, nb = 16, tsz = Five ? 21 : 17, group = 2;
     constexpr int rb = tsz * nb;
     __shared__ float parts[2 * SUPERROC_FP4_ONCE_MAX_SLOTS];
     const int lane = threadIdx.x & 31;
@@ -6374,13 +6402,13 @@ __global__ void q4_wide65_down(const uint8_t* down, const unsigned long long* re
         int f[4];
         ls1_once_fans(lo, hi, f);
         if (cnt == 1) {
-            q4_down_rec65<1, Aligned83>(w0, hq, hd, lane, f, parts);
+            q4_down_rec65<1, Aligned83, Five>(w0, hq, hd, lane, f, parts);
         } else if (cnt == 2) {
-            q4_down_rec65<2, Aligned83>(w0, hq, hd, lane, f, parts);
+            q4_down_rec65<2, Aligned83, Five>(w0, hq, hd, lane, f, parts);
         } else if (cnt == 3) {
-            q4_down_rec65<3, Aligned83>(w0, hq, hd, lane, f, parts);
+            q4_down_rec65<3, Aligned83, Five>(w0, hq, hd, lane, f, parts);
         } else {
-            q4_down_rec65<4, Aligned83>(w0, hq, hd, lane, f, parts);
+            q4_down_rec65<4, Aligned83, Five>(w0, hq, hd, lane, f, parts);
         }
     }
     // Only LDS crosses waves. No CTA reuses parts, so no trailing barrier.
@@ -6669,6 +6697,19 @@ extern "C" int superroc_fp4_quant_tiles(const float * x, int m, int k, void * sc
     return ls1_chk("q8 quant tiles");
 }
 
+static int q4_wide65_mode() {
+    static const int mode = [] {
+        const char* v = ::superroc::core::GetEnv("SUPERROC_Q4_WIDE65");
+        return v && v[0] >= '1' && v[0] <= '4' && !v[1] ? v[0] - '0' : 0;
+    }();
+    return mode;
+}
+
+extern "C" int superroc_fp5_once_supported(int n_tokens, int n_used, int n_expert, int k, int n_ff, int group) {
+    return q4_wide65_mode() >= 2 && k == 2048 && n_ff == 512 && n_used == 8 && n_expert == 256 && group == 2 &&
+           n_tokens >= 4 && n_tokens <= 8 && n_tokens >= ls1_once_min_rows() && ls1_variant_once();
+}
+
 static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
                                  const void * down, const float * x,
                                  const int * ids_d, const float * weights_d,
@@ -6679,7 +6720,10 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
     const size_t rb_k = superroc_fp4_row_bytes(qtype, k);
     const size_t rb_ff = superroc_fp4_row_bytes(qtype, n_ff);
     if (!gate || !up || !down || !x || !ids_d || !weights_d || !y) return SUPERROC_FP4_ERR_ARG;
-    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) return SUPERROC_FP4_ERR_ARG;
+    // The 5-bit blocks have the kernels of Qwen4's shape only.
+    const bool five = qtype == SUPERROC_FP4_Q5_0_ROCMFP5 &&
+        superroc_fp5_once_supported(n_tokens, n_used, n_expert, k, n_ff, group) != 0;
+    if (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST && !five) return SUPERROC_FP4_ERR_ARG;
     if (rb_k == 0 || rb_ff == 0) return SUPERROC_FP4_ERR_ARG;
     if (n_tokens < 1 || n_tokens > SUPERROC_FP4_LS1_MAX_M || n_used <= 0 || n_expert <= 0) return SUPERROC_FP4_ERR_ARG;
     if (k <= 0 || n_ff <= 0 || (k % 32) != 0 || (n_ff % 32) != 0) return SUPERROC_FP4_ERR_ARG;
@@ -6691,13 +6735,10 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
     // Size to the decode max (m=8) for this n_used so a later wider verify
     // does not realloc pointers a captured graph still launches.
     const size_t nn_cap = (size_t) SUPERROC_FP4_LS1_MAX_M * (size_t) n_used * (size_t) n_ff;
-    static const int mode65 = [] {
-        const char* v = ::superroc::core::GetEnv("SUPERROC_Q4_WIDE65");
-        return v && v[0] >= '1' && v[0] <= '4' && !v[1] ? v[0] - '0' : 0;
-    }();
-    const bool q465 = mode65 && qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
+    const int mode65 = q4_wide65_mode();
+    const bool q465 = five || (mode65 && qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
         k == 2048 && n_ff == 512 && n_used == 8 && n_expert == 256 &&
-        group == 2 && rb_k == 1088 && rb_ff == 272 && n_tokens >= 4 && n_tokens <= 8;
+        group == 2 && rb_k == 1088 && rb_ff == 272 && n_tokens >= 4 && n_tokens <= 8);
     // Mode 3 at hidden 2560, ff 640, seven routed: the same gate/up cap and
     // eight-wave down, on the kernels that already take that row width.
     const bool wide2560 = mode65 == 3 && qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
@@ -6710,7 +6751,7 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
         const char* v = ::superroc::core::GetEnv("SUPERROC_Q4_VERIFY83");
         return v && v[0] >= '1' && v[0] <= '5' && !v[1] ? v[0] - '0' : 0;
     }();
-    const int mode83 = q465 && mode65 == 3 &&
+    const int mode83 = q465 && !five && mode65 == 3 &&
         !((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up) |
            reinterpret_cast<uintptr_t>(down)) & 3u) ? request83 : 0;
     // Keep the full hidden scratch available to peek tests. Reserve one
@@ -6808,7 +6849,11 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
         }
         if (q465 && mode65 >= 2) {
             const dim3 grid(64, static_cast<unsigned>(n_slots));
-            if (mode83 & 1) {
+            if (five) {
+                q4_once_gu65<2, false, false, true><<<grid, 128, 0, stream>>>(
+                    static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+                    rec, qs, ds, moe_hs_m, limit);
+            } else if (mode83 & 1) {
                 q4_once_gu65<2, true><<<grid, 128, 0, stream>>>(
                     static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
                     rec, qs, ds, moe_hs_m, limit);
@@ -6920,7 +6965,10 @@ static int ls1_expert_ffn_m_impl(int qtype, const void * gate, const void * up,
         }
         if (q465) {
             const int waves = mode65 == 3 ? 8 : 4;
-            if (mode83 & 2) {
+            if (five) {
+                q4_wide65_down<false, true><<<1024, 32 * waves, 0, stream>>>(
+                    static_cast<const uint8_t*>(down), rec, weights_d, hq1, hd1, y, n_tokens);
+            } else if (mode83 & 2) {
                 float* partial = moe_hs_m + nn_cap;
                 q4_split_down83<false><<<dim3(256, static_cast<unsigned>(n_slots)), 128, 0, stream>>>(
                     static_cast<const uint8_t*>(down), rec, hq1, hd1, partial);
@@ -7106,8 +7154,13 @@ __global__ void superroc_fp4_k_group_rows(uint8_t * w, size_t group_bytes, int n
         __builtin_memcpy(&codes, from, 16);
         __builtin_memcpy(to, &codes, 16);
         to[16] = from[16];
-        if (tsz == 18) {
+        if (tsz >= 18) {
             to[17] = from[17];
+        }
+        if (tsz == 21) {
+            to[18] = from[18];
+            to[19] = from[19];
+            to[20] = from[20];
         }
     }
     __syncthreads();
@@ -7118,15 +7171,21 @@ __global__ void superroc_fp4_k_group_rows(uint8_t * w, size_t group_bytes, int n
         __builtin_memcpy(&codes, from, 16);
         __builtin_memcpy(to, &codes, 16);
         to[16] = from[16];
-        if (tsz == 18) {
+        if (tsz >= 18) {
             to[17] = from[17];
+        }
+        if (tsz == 21) {
+            to[18] = from[18];
+            to[19] = from[19];
+            to[20] = from[20];
         }
     }
 }
 
 extern "C" int superroc_fp4_group_rows(void * w, int qtype, size_t rows, int cols, int group,
                                    hipStream_t stream) {
-    if (w == nullptr || (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST)) {
+    if (w == nullptr || (qtype != SUPERROC_FP4_Q4_0_ROCMFP4 && qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
+                         qtype != SUPERROC_FP4_Q5_0_ROCMFP5)) {
         return SUPERROC_FP4_ERR_ARG;
     }
     if (group < 2 || (group & (group - 1)) != 0 || cols <= 0 || (cols % 32) != 0 ||

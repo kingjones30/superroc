@@ -213,6 +213,7 @@ inline constexpr std::int8_t kValuesMxfp4[16] = {
     case core::GgmlType::kQ4_0_ROCMFP4_STEPS4:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS4:
+    case core::GgmlType::kQ5_0_ROCMFP5:
     case core::GgmlType::kMXFP4:
     case core::GgmlType::kQ8_0_ROCMFPX:
       return 32;
@@ -382,6 +383,7 @@ float DotProductQ8_0(const void* row_data, std::span<const float> vec,
 // B / 32.
 void DequantizeROCMFP4_Dual(const void* src, float* dst, std::size_t k);
 void DequantizeROCMFP4_Fast(const void* src, float* dst, std::size_t k);
+void DequantizeROCMFP5(const void* src, float* dst, std::size_t k);
 float DotProductROCMFP4_Dual(const void* row, std::span<const float> vec,
                              std::size_t k);
 float DotProductROCMFP4_Fast(const void* row, std::span<const float> vec,

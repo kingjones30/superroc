@@ -3,13 +3,19 @@
 // ready, nothing may be handed out twice, and nothing may be lost.
 #include "src/core/hip/state_memory.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -26,9 +32,21 @@ void Check(bool ok, std::string_view what) {
   ++failures;
 }
 
+using Clock = std::chrono::steady_clock;
+
+double MsSince(Clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - start)
+      .count();
+}
+
 struct Driver {
+  std::mutex mutex;
   std::map<void*, std::size_t> live;
-  std::size_t calls{0};
+  std::chrono::milliseconds slow{0};
+  std::atomic<std::size_t> on_main{0};
+  std::size_t peak{0};
+  const std::thread::id main{std::this_thread::get_id()};
+  std::atomic<std::size_t> calls{0};
   std::size_t syncs{0};
   std::size_t next{1};
   std::size_t limit{std::size_t{1} << 60};
@@ -43,14 +61,21 @@ struct Driver {
     return StateMemory(
         most,
         [this](void** out, std::size_t bytes) {
+          std::this_thread::sleep_for(slow);
+          const std::lock_guard lock(mutex);
+          on_main += std::this_thread::get_id() == main ? 1 : 0;
           ++calls;
           if (Held() + bytes > limit)
             return hipErrorOutOfMemory;
           *out = reinterpret_cast<void*>(next++ << 12);
           live[*out] = bytes;
+          peak = std::max(peak, Held());
           return hipSuccess;
         },
         [this](void* data) {
+          std::this_thread::sleep_for(slow);
+          const std::lock_guard lock(mutex);
+          on_main += std::this_thread::get_id() == main ? 1 : 0;
           Check(live.erase(data) == 1, "the driver gets back what it gave");
           return hipSuccess;
         },
@@ -58,7 +83,10 @@ struct Driver {
           ++syncs;
           return hipSuccess;
         },
-        [this] { return limit - Held(); });
+        [this] {
+          const std::lock_guard lock(mutex);
+          return limit - Held();
+        });
   }
 };
 
@@ -76,7 +104,7 @@ void Turns() {
                                  Take(memory, 201 * kMb)};
     memory.Refill(true);
     Check(memory.spare_bytes() >= 401 * kMb, "a spare for each piece");
-    const auto calls = driver.calls;
+    const std::size_t calls = driver.calls;
     states.push_back(Take(memory, 203 * kMb));
     states.push_back(Take(memory, 204 * kMb));
     Check(driver.calls == calls, "the next turn asks the driver for nothing");
@@ -168,6 +196,7 @@ void Random() {
         const std::size_t bytes = 1 + rng() % (300 * kMb);
         void* data = Take(memory, bytes);
         Check(held.emplace(data, bytes).second, "a piece has one owner");
+        const std::lock_guard lock(driver.mutex);
         Check(driver.live.contains(data) && driver.live[data] >= bytes,
               "a piece is large enough");
       } else if (act < 9 && !held.empty()) {
@@ -176,7 +205,10 @@ void Random() {
         Check(memory.Give(at->first) == hipSuccess, "given back");
         held.erase(at);
       } else {
-        memory.Refill(rng() % 4 != 0);
+        if (rng() % 2 == 0)
+          memory.RefillLater(rng() % 4 != 0);
+        else
+          memory.Refill(rng() % 4 != 0);
       }
       if (memory.spare_bytes() > 700 * kMb)
         Check(false, "the bound holds");
@@ -187,9 +219,135 @@ void Random() {
   Check(driver.live.empty(), "everything goes back to the driver");
 }
 
+// A driver that is short of memory needs 100 ms and more for a call. The
+// thread that serves requests must not wait for the calls between two turns.
+void SlowDriver() {
+  Driver driver;
+  {
+    auto memory = driver.Memory(2048 * kMb);
+    void* a = Take(memory, 300 * kMb);
+    void* b = Take(memory, 100 * kMb);
+    driver.slow = std::chrono::milliseconds(120);
+    driver.on_main = 0;
+    auto start = Clock::now();
+    memory.RefillLater(true);
+    Check(MsSince(start) < 60.0, "the refill does not keep the caller");
+    // The large piece comes first; whoever needs it takes that very one.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    void* c = Take(memory, 300 * kMb);
+    void* d = Take(memory, 300 * kMb);
+    Check(c != d, "one piece, one owner");
+    memory.RefillLater(true);
+    while (memory.spare_bytes() < 600 * kMb && MsSince(start) < 20000.0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Check(driver.on_main == 1,
+          "only the piece nobody had ordered is waited for");
+    // Four pieces that fit nothing any more.
+    driver.on_main = 0;
+    start = Clock::now();
+    for (void* piece : {a, b, c, d})
+      Check(memory.Give(piece) == hipSuccess, "given back");
+    void* small = Take(memory, 90 * kMb);
+    memory.RefillLater(true);
+    Check(driver.on_main == 0 && MsSince(start) < 60.0,
+          "nor do the pieces that go");
+    Check(memory.Give(small) == hipSuccess, "given back");
+  }
+  Check(driver.live.empty(), "everything goes back to the driver");
+}
+
+// A store that is full: every turn throws out the oldest states before it
+// saves its own. All that the driver has handed out stays below the store's
+// limit and the bound of the spares, also while calls are under way.
+void FullStore() {
+  constexpr std::size_t kStore = 4096 * kMb;
+  constexpr std::size_t kSpare = 1024 * kMb;
+  for (const bool same_sizes : {true, false}) {
+    Driver driver;
+    {
+      auto memory = driver.Memory(kSpare);
+      std::mt19937 rng(11);
+      std::deque<std::pair<void*, std::size_t>> store;
+      std::size_t stored = 0;
+      std::size_t calls_before = 0;
+      for (int turn = 0; turn < 3000; ++turn) {
+        if (turn == 2000)
+          calls_before = driver.calls;
+        for (int copy = 0; copy < 2; ++copy) {
+          const std::size_t bytes = (same_sizes ? 176 : 20 + rng() % 300) * kMb;
+          // A piece may be up to half larger than asked for.
+          while (stored + bytes + bytes / 2 > kStore) {
+            Check(memory.Give(store.front().first) == hipSuccess, "goes");
+            stored -= store.front().second;
+            store.pop_front();
+          }
+          void* data = Take(memory, bytes);
+          std::size_t got = 0;
+          {
+            const std::lock_guard lock(driver.mutex);
+            Check(driver.live.contains(data) && driver.live[data] >= bytes,
+                  "a piece is large enough");
+            got = driver.live[data];
+          }
+          for (const auto& [other, size] : store)
+            Check(other != data, "a piece has one owner");
+          store.emplace_back(data, got);
+          stored += got;
+        }
+        // A request that is there already, one without room, and the rest.
+        if (turn % 7 == 3)
+          memory.RefillLater(true, [] { return true; });
+        else
+          memory.RefillLater(turn % 50 != 49);
+      }
+      Check(driver.peak <= kStore + kSpare, "never above the limits");
+      Check(!same_sizes || driver.calls - calls_before < 100,
+            "a full store lives on the pieces of what it throws out");
+      for (const auto& [data, bytes] : store)
+        Check(memory.Give(data) == hipSuccess, "given back");
+    }
+    Check(driver.live.empty(), "everything goes back to the driver");
+  }
+}
+
+// The end of the server, or a cancel that gives everything back, while the
+// driver is busy with a piece.
+void EndWhileBusy() {
+  Driver driver;
+  {
+    auto memory = driver.Memory(1024 * kMb);
+    driver.slow = std::chrono::milliseconds(40);
+    // Cancelled while the first of two pieces is fetched.
+    std::vector<void*> states = {Take(memory, 200 * kMb),
+                                 Take(memory, 100 * kMb)};
+    memory.RefillLater(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    memory.RefillLater(false);
+    memory.Settle();
+    Check(memory.spare_bytes() == 0, "a cancelled piece is not kept");
+    // Stopped while pieces are freed and others are fetched; starts again.
+    for (int round = 0; round < 4; ++round) {
+      states.push_back(Take(memory, 120 * kMb));
+      memory.RefillLater(true);
+      std::this_thread::sleep_for(std::chrono::milliseconds(15 * round));
+      memory.Settle();
+      memory.Settle();
+    }
+    memory.RefillLater(true);
+    for (void* state : states)
+      Check(memory.Give(state) == hipSuccess, "given back");
+    memory.RefillLater(false);
+    // Destroyed with frees that have not run yet.
+  }
+  Check(driver.live.empty(), "everything goes back to the driver");
+}
+
 }  // namespace
 
 int main() {
+  SlowDriver();
+  FullStore();
+  EndWhileBusy();
   Turns();
   Limits();
   Random();

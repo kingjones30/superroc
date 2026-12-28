@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "src/cli/serve/generated_history.hpp"
+#include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/lfm2_tool_parse.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/logprobs_json.hpp"
@@ -42,11 +43,14 @@
 #include "src/cli/serve/response_format.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
+#include "src/cli/serve/stream_output.hpp"
 #include "src/cli/serve/team.hpp"
 #include "src/cli/serve/text_file_part.hpp"
+#include "src/cli/serve/think_when_stuck.hpp"
 #include "src/cli/serve/xs_loop.hpp"
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
+#include "src/core/reasoning_fields.hpp"
 #include "src/core/utf8.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
 #include "src/models/deepseek_v4_flash/tool_calls.hpp"
@@ -1027,62 +1031,88 @@ bool SameCallArguments(const json::Value& first, const json::Value& next) {
   return json::parse_as_written(a).dump() == json::parse_as_written(b).dump();
 }
 
-// Only the contiguous suffix of completed single calls counts. Never share
-// state between sessions or deduce progress from the text of a tool result.
+// Compare the complete alternating suffix. Reordering adjacent tool results
+// cannot affect a suffix in which every assistant makes exactly one call.
 bool RepeatedToolResult(const ChatRequest& chat, const json::Value& names,
-                        const json::Value& messages) {
+                        const json::Value& messages, std::size_t period) {
   constexpr std::size_t repeats = 3;
-  if (XsRepeatedToolRounds(chat.messages) != repeats ||
-      messages.size() != chat.messages.size())
+  constexpr std::size_t max_period = 3;
+  if (period == 0 || period > max_period ||
+      messages.size() != chat.messages.size() ||
+      messages.size() < 2 * period * repeats)
     return false;
-  // The XS detector also supports observation without IDs. Intervention
-  // requires three independently linked calls, never a replayed call ID.
-  const auto tail = std::span(chat.messages).last(2 * repeats);
-  // Reordering consecutive tool results cannot affect this alternating suffix.
-  const auto wire = std::span(messages.items()).last(2 * repeats);
-  std::array<std::string_view, repeats> ids{};
-  for (std::size_t i = 0; i < repeats; ++i) {
+  const auto tail = std::span(chat.messages).last(2 * period * repeats);
+  const auto wire = std::span(messages.items()).last(tail.size());
+  for (std::size_t phase = 0; phase < period; ++phase) {
+    const auto history = tail.first(tail.size() - 2 * phase);
+    if (XsRepeatedToolRoundsAtStride(history, period) != repeats)
+      return false;
+    const auto& name = history[history.size() - 2].tool_calls.front().name;
+    if (!std::ranges::any_of(
+            names.items(),
+            [&](const auto& entry) { return entry.str() == name; }) ||
+        !std::ranges::any_of(
+            chat.tools, [&](const auto& tool) { return tool.name == name; }))
+      return false;
+  }
+  // Distinct linked IDs across all phases. Check original part boundaries
+  // and exact numeric spellings as well as the parsed action and result.
+  std::array<std::string_view, repeats * max_period> ids{};
+  for (std::size_t i = 0; i < repeats * period; ++i) {
     const auto& id = tail[2 * i].tool_calls.front().id;
     if (id.empty() || std::ranges::find(ids, id) != ids.end())
       return false;
-    if (i != 0 && (!SameTextParts(wire[0], wire[2 * i]) ||
-                   !SameTextParts(wire[1], wire[2 * i + 1]) ||
-                   !SameCallArguments(wire[0], wire[2 * i])))
-      return false;
     ids[i] = id;
+    const auto ref = 2 * (i % period);
+    if (i >= period && (!SameTextParts(wire[ref], wire[2 * i]) ||
+                        !SameTextParts(wire[ref + 1], wire[2 * i + 1]) ||
+                        !SameCallArguments(wire[ref], wire[2 * i])))
+      return false;
   }
-  const auto& name = tail.front().tool_calls.front().name;
-  return std::ranges::any_of(
-             names.items(),
-             [&](const auto& entry) { return entry.str() == name; }) &&
-         std::ranges::any_of(
-             chat.tools, [&](const auto& tool) { return tool.name == name; });
+  return true;
 }
 
 std::optional<HttpResponse> ApplyToolRepeatGuard(const json::Value& body,
                                                  ChatRequest& chat) {
   const auto* names = body.find("tool_repeat_guard");
-  if (!names || names->is_null())
+  const auto* cycles = body.find("tool_cycle_guard");
+  if (!names && !cycles)
     return {};
-  if (!names->is_array() ||
-      std::ranges::any_of(names->items(), [](const auto& entry) {
-        return !entry.is_string() || !RenderableToolName(entry.str());
-      }))
+  const auto invalid = [](const json::Value* list) {
+    return list && !list->is_null() &&
+           (!list->is_array() ||
+            std::ranges::any_of(list->items(), [](const auto& entry) {
+              return !entry.is_string() || !RenderableToolName(entry.str());
+            }));
+  };
+  if (invalid(names))
     return Error(400, "Bad Request",
                  "'tool_repeat_guard' must be an array of function names",
                  "invalid_tool_repeat_guard");
+  if (invalid(cycles))
+    return Error(400, "Bad Request",
+                 "'tool_cycle_guard' must be an array of function names",
+                 "invalid_tool_cycle_guard");
   const auto* parallel = body.find("parallel_tool_calls");
   const auto* messages = body.find("messages");
-  if (names->empty() || chat.team || chat.response_format ||
+  if (chat.team || chat.response_format ||
       chat.tool_choice != ChatRequest::ToolChoice::kAuto ||
-      chat.tools.empty() || (parallel && parallel->as_bool()) || !messages ||
-      !RepeatedToolResult(chat, *names, *messages))
+      chat.tools.empty() || (parallel && parallel->as_bool()) || !messages)
     return {};
-  // Auto can emit undeclared calls, so removing just the repeated
-  // declaration would not prevent another action. Leave the history intact.
-  chat.tools.clear();
-  chat.tool_choice = ChatRequest::ToolChoice::kNone;
-  chat.constrained_tools = false;
+  if (names && names->is_array() && !names->empty() &&
+      RepeatedToolResult(chat, *names, *messages, 1)) {
+    // Preserve the original single-call opt-in and its one-turn suppression.
+    chat.tools.clear();
+    chat.tool_choice = ChatRequest::ToolChoice::kNone;
+    chat.constrained_tools = false;
+  } else if (cycles && cycles->is_array() && !cycles->empty() &&
+             messages->size() >= 12 &&
+             XsRepeatedToolRounds(chat.messages) != 3) {
+    // Longer cycles get a prompt-only reminder. Keep all tools available.
+    chat.tool_cycle_reminder =
+        RepeatedToolResult(chat, *cycles, *messages, 2) ||
+        RepeatedToolResult(chat, *cycles, *messages, 3);
+  }
   return {};
 }
 
@@ -1203,6 +1233,10 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                    "invalid_stream");
     }
     output->stream = stream->as_bool();
+  }
+  if (!ReadStreamInterval(body, &output->chat.stream_interval)) {
+    return Error(400, "Bad Request", std::string(kStreamIntervalError),
+                 "invalid_stream_interval");
   }
   if (const json::Value* progress = body.find("return_progress");
       progress != nullptr && !progress->is_null()) {
@@ -4736,15 +4770,10 @@ json::Value Usage(const TextGenerationBackend::Result& result) {
   orchestration::SetThinkingTokens(&usage, result.reasoning_tokens);
 
   const double prompt_per_second = PrefillTokensPerSecond(result);
-  const double predicted_per_second =
-      (result.decode_ms > 0.0 && result.completion_tokens > 0)
-          ? (static_cast<double>(result.completion_tokens) /
-             (result.decode_ms / 1000.0))
-          : 0.0;
 
   usage["cached_tokens"] = result.cached_prompt_tokens;
   usage["prompt_tokens_per_second"] = prompt_per_second;
-  usage["completion_tokens_per_second"] = predicted_per_second;
+  usage["completion_tokens_per_second"] = DecodeTokensPerSecond(result);
   usage["draft_tokens"] = result.draft_tokens;
   usage["draft_tokens_accepted"] = result.draft_accepted_tokens;
 
@@ -6581,14 +6610,6 @@ private:
   bool ended_{false};
 };
 
-struct ToolDelta {
-  std::size_t index;
-  std::string id;
-  std::string name;
-  std::string arguments;
-  bool complete{false};
-};
-
 // Like llama.cpp's task_result_state, retain IDs by call index and publish
 // only the newly parsed argument suffix. Final parsing remains authoritative.
 class StreamingToolCalls {
@@ -7312,6 +7333,8 @@ HttpResponse StreamingResponse(
            gemma4 = backend.gemma4_channel_parse(),
            nemochonk = backend.nemochonk_parse(), markers, closers, format,
            north, stream_log](const HttpResponse::BodyWriter& writer) {
+            const bool drains = generation->reports_drained();
+            StreamBatch batch(writer, drains);
             bool connected = true;
             bool started = false;
             const auto begin = [&] {
@@ -7319,8 +7342,9 @@ HttpResponse StreamingResponse(
                 started = true;
                 json::Value role_delta = json::Value::object();
                 role_delta["role"] = "assistant";
-                connected = writer(Sse(
-                    ChoiceChunk(id, created, model, std::move(role_delta))));
+                connected = batch.Write(Sse(ChoiceChunk(
+                                id, created, model, std::move(role_delta)))) &&
+                            batch.Flush();
               }
               return connected;
             };
@@ -7330,12 +7354,10 @@ HttpResponse StreamingResponse(
             }
             QuoteTracker quotes;
             const bool want_logprobs = request.sampling.logprobs;
-            StreamingTextFilter filter(
-                initial_output_state,
-                [&](std::string_view text, bool is_reasoning) {
-                  if (text.empty()) {
-                    return true;
-                  }
+            const auto send_text =
+                [&](std::string_view text, bool is_reasoning,
+                    const std::vector<sampling::CapturedTokenLogprobs>&
+                        emitted) {
                   json::Value delta = json::Value::object();
                   if (is_reasoning) {
                     delta["reasoning_content"] = std::string(text);
@@ -7343,26 +7365,14 @@ HttpResponse StreamingResponse(
                     delta["content"] = std::string(text);
                   }
                   std::optional<json::Value> choice_logprobs;
-                  if (want_logprobs) {
-                    auto emitted = filter.take_emitted_logprobs();
-                    if (!emitted.empty()) {
-                      choice_logprobs = ChatContentLogprobsJson(emitted);
-                    }
-                  }
-                  connected = writer(
+                  if (!emitted.empty())
+                    choice_logprobs = ChatContentLogprobsJson(emitted);
+                  connected = batch.Write(
                       Sse(ChoiceChunk(id, created, model, std::move(delta),
                                       nullptr, std::move(choice_logprobs))));
                   return connected;
-                },
-                request.chat.response_format != nullptr,
-                request.chat.constrained_tools && !request.chat.response_format,
-                !request.chat.tools.empty() &&
-                    request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
-                markers, closers, request.chat.tools, muse, format, inkling,
-                /*start_in_tools=*/lfm2_required, gemma4, nemochonk,
-                request.chat.tool_choice);
-            filter.SetContinued(request.chat.continue_final_message);
-            StreamingToolCalls tools([&](const ToolDelta& call) {
+                };
+            const auto send_call = [&](const ToolDelta& call) {
               // Completion without additional arguments needs no Chat delta.
               if (call.id.empty() && call.arguments.empty())
                 return connected;
@@ -7377,10 +7387,42 @@ HttpResponse StreamingResponse(
               auto delta = json::Value::object();
               delta["tool_calls"] = json::Value::array();
               delta["tool_calls"].push_back(std::move(item));
-              connected = writer(
+              connected = batch.Write(
                   Sse(ChoiceChunk(id, created, model, std::move(delta))));
               return connected;
-            });
+            };
+            // Log probabilities belong to one token each.
+            StreamJoin join(
+                want_logprobs ? kStreamPerToken
+                              : request.chat.stream_interval.value_or(
+                                    DefaultStreamInterval()),
+                [&](std::string_view text, bool is_reasoning) {
+                  return send_text(text, is_reasoning, {});
+                },
+                send_call);
+            const auto end_step = [&] {
+              return join.EndStep() && batch.Flush();
+            };
+            StreamingTextFilter filter(
+                initial_output_state,
+                [&](std::string_view text, bool is_reasoning) {
+                  if (text.empty())
+                    return true;
+                  return want_logprobs
+                             ? send_text(text, is_reasoning,
+                                         filter.take_emitted_logprobs())
+                             : join.Text(text, is_reasoning);
+                },
+                request.chat.response_format != nullptr,
+                request.chat.constrained_tools && !request.chat.response_format,
+                !request.chat.tools.empty() &&
+                    request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
+                markers, closers, request.chat.tools, muse, format, inkling,
+                /*start_in_tools=*/lfm2_required, gemma4, nemochonk,
+                request.chat.tool_choice);
+            filter.SetContinued(request.chat.continue_final_message);
+            StreamingToolCalls tools(
+                [&](const ToolDelta& call) { return join.Call(call); });
 
             TextGenerationBackend::ProgressCallback on_progress;
             if (request.chat.return_progress) {
@@ -7389,7 +7431,8 @@ HttpResponse StreamingResponse(
                     auto chunk =
                         ChoiceChunk(id, created, model, json::Value::object());
                     chunk["prompt_progress"] = PromptProgressJson(progress);
-                    connected = begin() && writer(Sse(chunk));
+                    connected =
+                        begin() && batch.Write(Sse(chunk)) && batch.Flush();
                     return connected;
                   };
             }
@@ -7405,6 +7448,7 @@ HttpResponse StreamingResponse(
             filter.TakeOneCall(OneCallReader(
                 request.chat, initial_output_state, markers, closers, muse,
                 lfm2, inkling, format, north, gemma4, nemochonk));
+            generation->SetDrainedCallback(end_step);
             try {
               auto result = generation->Wait(
                   [&](std::string_view piece) {
@@ -7414,22 +7458,26 @@ HttpResponse StreamingResponse(
                     pending_meta.reset();
                     if (!filter.Push(piece, false, std::move(meta)))
                       return false;
-                    if (const auto own = filter.OwnCalls())
-                      return tools.Update(*own);
-                    return !filter.in_tools() || markers.size() > 2 ||
-                           tools.Update(StreamingGeneration(
-                                            filter, request.chat,
-                                            initial_output_state, markers,
-                                            closers, quotes, false, true, false,
-                                            lfm2, inkling, format, north,
-                                            gemma4, nemochonk)
-                                            .tool_calls);
+                    const auto own = filter.OwnCalls();
+                    if (own ? !tools.Update(*own)
+                            : filter.in_tools() && markers.size() <= 2 &&
+                                  !tools.Update(StreamingGeneration(
+                                                    filter, request.chat,
+                                                    initial_output_state,
+                                                    markers, closers, quotes,
+                                                    false, true, false, lfm2,
+                                                    inkling, format, north,
+                                                    gemma4, nemochonk)
+                                                    .tool_calls))
+                      return false;
+                    return join.EndToken() && (drains || end_step());
                   },
                   on_progress, begin);
               stream_log->details =
                   GenerationLogDetails(result, request.chat.reasoning);
               RecordServerMetrics(result);
               if (!connected || result.cancelled) {
+                (void)(join.Send() && batch.Flush());
                 return;
               }
               if (!begin())
@@ -7463,7 +7511,8 @@ HttpResponse StreamingResponse(
               if (!tools.Finish(generated.tool_calls, interrupted))
                 return;
               if (!filter.Finish(generated.hide_tool_markup, generated.text,
-                                 generated.reasoning_content)) {
+                                 generated.reasoning_content) ||
+                  !join.Send()) {
                 return;
               }
               SettleOneCall(request.chat, generated, &result);
@@ -7482,7 +7531,7 @@ HttpResponse StreamingResponse(
               // of the optional OpenAI usage chunk. Proxies need these even
               // when a client does not request stream_options.include_usage.
               terminal_chunk["timings"] = GenerationTimings(result);
-              if (!writer(Sse(terminal_chunk))) {
+              if (!batch.Write(Sse(terminal_chunk))) {
                 return;
               }
               if (request.include_usage) {
@@ -7490,11 +7539,11 @@ HttpResponse StreamingResponse(
                 usage_chunk["choices"] = json::Value::array();
                 usage_chunk["usage"] = Usage(result);
                 usage_chunk["timings"] = GenerationTimings(result);
-                if (!writer(Sse(usage_chunk))) {
+                if (!batch.Write(Sse(usage_chunk))) {
                   return;
                 }
               }
-              (void)writer("data: [DONE]\n\n");
+              (void)(batch.Write("data: [DONE]\n\n") && batch.Flush());
             } catch (const TextGenerationError& exception) {
               if (!started)
                 throw;
@@ -7505,8 +7554,9 @@ HttpResponse StreamingResponse(
               detail["type"] = "server_error";
               detail["code"] = exception.stable_code();
               error["error"] = std::move(detail);
-              stream_log->error_event_sent = writer(Sse(error));
-              (void)writer("data: [DONE]\n\n");
+              (void)(join.Send() && batch.Write(Sse(error)) &&
+                     batch.Write("data: [DONE]\n\n"));
+              stream_log->error_event_sent = batch.Flush();
             } catch (const std::exception& error) {
               if (!started)
                 throw;
@@ -7519,8 +7569,9 @@ HttpResponse StreamingResponse(
               detail["type"] = "server_error";
               detail["code"] = "generation_failed";
               err["error"] = std::move(detail);
-              stream_log->error_event_sent = writer(Sse(err));
-              (void)writer("data: [DONE]\n\n");
+              (void)(join.Send() && batch.Write(Sse(err)) &&
+                     batch.Write("data: [DONE]\n\n"));
+              stream_log->error_event_sent = batch.Flush();
             }
           },
       .stream_log = std::move(stream_log),
@@ -7645,21 +7696,31 @@ json::Value ReasoningCaps(const TextGenerationBackend& backend) {
   const std::string standard = ApplyThinking(*defaults.maker, unsaid).word;
   out["default"] = standard;
   out["can_turn_off"] = CanTurnOff(*defaults.maker);
+  if (defaults.think_when_stuck)
+    out["think_when_stuck"] =
+        std::string(ReasoningEffortName(*defaults.think_when_stuck));
   if (!defaults.maker->start.empty() && standard != defaults.maker->standard)
     out["maker_default"] = std::string(defaults.maker->standard);
   return out;
 }
 
 void ReportReasoning(const TextGenerationBackend& backend,
-                     const ChatRequest& chat, HttpResponse* reply) {
+                     const ChatRequest& chat, std::size_t max_tokens,
+                     HttpResponse* reply) {
   if (reply->status != 200)
     return;
   const bool format_first = backend.format_starts_reply(chat);
   if (const auto note = ThinkingNote(chat.reasoning);
       !note.empty() && !format_first)
     Logger::WarnOnce("reasoning", "request: " + note);
-  reply->headers.emplace_back(std::string(kReasoningHeader),
-                              ThinkingHeader(chat.reasoning, format_first));
+  const auto header = ThinkingHeader(chat.reasoning, format_first);
+  if (chat.reasoning.source == ReasoningSource::kStuck)
+    Logger::Info("reasoning", header);
+  reply->headers.emplace_back(std::string(kReasoningHeader), header);
+  if (!format_first && !chat.team &&
+      NoAnswerReserve(max_tokens, chat.reasoning))
+    reply->headers.emplace_back(std::string(kReasoningWarning),
+                                "no-answer-reserve");
 }
 
 void LeaveRoomForFormat(const TextGenerationBackend& backend,
@@ -7686,11 +7747,28 @@ std::optional<HttpResponse> ParseReasoningControls(
   std::string error;
   std::vector<std::string> notes;
   ReasoningOptions wish;
-  if (!ReadReasoningFields(body, format, &wish, &notes, &error))
+  wish.maker = defaults.maker;
+  if (!ReadReasoningFields(body, format, &wish, &notes, &error,
+                           defaults.think_when_stuck.has_value()))
     return Error(400, "Bad Request", std::move(error), "invalid_reasoning");
   LogReasoningNotes(notes);
   WarnUnreadReasoningFields(body);
-  ApplyReasoningDefaults(defaults, &wish);
+  auto limit = stuck::RecoveryLimit::kDefault;
+  if (const auto* field = body.find("superroc_recovery");
+      field && !field->is_null()) {
+    const auto value = field->is_string() ? std::string_view(field->str())
+                                          : std::string_view{};
+    if (value == "off")
+      limit = stuck::RecoveryLimit::kOff;
+    else if (value == "consecutive")
+      limit = stuck::RecoveryLimit::kConsecutive;
+    else if (value != "default")
+      return Error(400, "Bad Request",
+                   "'superroc_recovery' expects 'off', 'consecutive' or "
+                   "'default'",
+                   "invalid_reasoning");
+  }
+  stuck::Resolve(defaults, chat->messages, &wish, limit);
   chat->reasoning = std::move(wish);
   if (const auto* kwargs = body.find("chat_template_kwargs")) {
     if (const auto* vision_id = kwargs->find("add_vision_id")) {
@@ -7707,7 +7785,7 @@ std::optional<HttpResponse> ParseReasoningControls(
 std::optional<HttpResponse> ParseOpenAiResponseControls(const json::Value& body,
                                                         ChatRequest* chat) {
   ParsedChatRequest parsed;
-  parsed.chat = *chat;
+  parsed.chat = std::move(*chat);
   // Responses declares host tools (namespace/web_search) that only OpenAI can
   // execute; skip them rather than reject the whole request.
   if (auto error = ParseToolControls(body, &parsed, true, true))
@@ -8198,6 +8276,7 @@ bool ParseAnthropicToolMessage(const json::Value& item,
     }
     tokenization::ChatMessage result(tokenization::ChatRole::kTool, "");
     result.tool_call_id = id->str();
+    result.tool_error = failed && failed->as_bool();
     if (const auto* output = part.find("content")) {
       if (output->is_string()) {
         result.content = output->str();
@@ -8466,7 +8545,8 @@ TurnEnd RunTurn(TextGenerationBackend& backend, const ChatRequest& chat,
                 const TextGenerationBackend::CancellationCheck& cancelled,
                 bool streaming, Sink& sink, HttpResponse::StreamLog* stream_log,
                 std::shared_ptr<TextGenerationBackend::GenerationRequest>
-                    pregenerated = nullptr) {
+                    pregenerated = nullptr,
+                StreamBatch* batch = nullptr) {
   ChatRequest chat_local = chat;  // LFM2: cleared below for pythonic tools
   if (backend.lfm2_pythonic_tools())
     chat_local.constrained_tools = false;
@@ -8516,11 +8596,13 @@ TurnEnd RunTurn(TextGenerationBackend& backend, const ChatRequest& chat,
   const bool pieces = streaming || want_logprobs;
   TurnEnd out;
   bool started = false;
+  // `sink` writes into `batch` when there is one, else to the connection.
+  const auto flush = [&] { return batch == nullptr || batch->Flush(); };
   const auto begin = [&] {
     if (started)
       return true;
     started = true;
-    if (sink.Begin())
+    if (sink.Begin() && flush())
       return true;
     generation->Cancel();
     return false;
@@ -8530,17 +8612,26 @@ TurnEnd RunTurn(TextGenerationBackend& backend, const ChatRequest& chat,
     return out;
   }
   QuoteTracker quotes;
+  // Log probabilities belong to one token each.
+  StreamJoin join(
+      streaming && !want_logprobs
+          ? chat_local.stream_interval.value_or(DefaultStreamInterval())
+          : kStreamPerToken,
+      [&](std::string_view piece, bool reasoning) {
+        return sink.Append(piece, reasoning);
+      },
+      [&](const ToolDelta& call) { return sink.Tool(call); });
+  const auto end_step = [&] { return join.EndStep() && flush(); };
   StreamingTextFilter filter(
       initial,
       [&](std::string_view piece, bool reasoning) {
         bool sent = false;
         if constexpr (kCarriesLogprobs) {
-          sent = sink.Append(
-              piece, reasoning,
-              want_logprobs ? filter.take_emitted_logprobs()
-                            : std::vector<sampling::CapturedTokenLogprobs>{});
+          sent = want_logprobs ? sink.Append(piece, reasoning,
+                                             filter.take_emitted_logprobs())
+                               : join.Text(piece, reasoning);
         } else {
-          sent = sink.Append(piece, reasoning);
+          sent = join.Text(piece, reasoning);
         }
         if (sent)
           return true;
@@ -8554,7 +8645,7 @@ TurnEnd RunTurn(TextGenerationBackend& backend, const ChatRequest& chat,
       /*start_in_tools=*/lfm2_required, gemma4, owns_nemochonk,
       chat_local.tool_choice);
   StreamingToolCalls tools([&](const ToolDelta& call) {
-    if (sink.Tool(call))
+    if (join.Call(call))
       return true;
     generation->Cancel();
     return false;
@@ -8566,9 +8657,12 @@ TurnEnd RunTurn(TextGenerationBackend& backend, const ChatRequest& chat,
     TextGenerationBackend::ProgressCallback on_progress;
     if (streaming && chat_local.return_progress) {
       on_progress = [&](const TextGenerationBackend::PromptProgress& progress) {
-        return begin() && sink.Progress(progress);
+        return begin() && sink.Progress(progress) && flush();
       };
     }
+    if (streaming)
+      generation->SetDrainedCallback(end_step);
+    const bool drains = generation->reports_drained();
     std::optional<TextGenerationBackend::TokenMeta> pending_meta;
     if (want_logprobs) {
       generation->SetTokenMetaCallback(
@@ -8590,15 +8684,18 @@ TurnEnd RunTurn(TextGenerationBackend& backend, const ChatRequest& chat,
                     // parse. It may drop one that looked good on the way.
                     if (!streaming)
                       return true;
-                    if (const auto own = filter.OwnCalls())
-                      return tools.Update(*own);
-                    return !filter.in_tools() || markers.size() > 2 ||
-                           tools.Update(StreamingGeneration(
-                                            filter, chat_local, initial,
-                                            markers, closers, quotes, false,
-                                            true, false, lfm2, inkling, format,
-                                            north, gemma4, owns_nemochonk)
-                                            .tool_calls);
+                    const auto own = filter.OwnCalls();
+                    if (own ? !tools.Update(*own)
+                            : filter.in_tools() && markers.size() <= 2 &&
+                                  !tools.Update(StreamingGeneration(
+                                                    filter, chat_local, initial,
+                                                    markers, closers, quotes,
+                                                    false, true, false, lfm2,
+                                                    inkling, format, north,
+                                                    gemma4, owns_nemochonk)
+                                                    .tool_calls))
+                      return false;
+                    return join.EndToken() && (drains || end_step());
                   },
                   on_progress, begin)
             : generation->Wait();
@@ -8607,6 +8704,7 @@ TurnEnd RunTurn(TextGenerationBackend& backend, const ChatRequest& chat,
           GenerationLogDetails(out.result, chat_local.reasoning);
     RecordServerMetrics(out.result);
     if (out.result.cancelled) {
+      (void)(join.Send() && flush());
       out.cancelled = true;
       return out;
     }
@@ -8647,7 +8745,8 @@ TurnEnd RunTurn(TextGenerationBackend& backend, const ChatRequest& chat,
       return out;
     }
     if (!filter.Finish(out.generation.hide_tool_markup, out.generation.text,
-                       out.generation.reasoning_content)) {
+                       out.generation.reasoning_content) ||
+        !join.Send()) {
       generation->Cancel();
       out.cancelled = true;
       return out;
@@ -8666,13 +8765,12 @@ TurnEnd RunTurn(TextGenerationBackend& backend, const ChatRequest& chat,
     const auto* generation_error =
         dynamic_cast<const TextGenerationError*>(&error);
     Logger::Error("chat", error.what());
+    const bool sent = join.Send() && sink.Fail("generation failed") && flush();
     if (stream_log != nullptr) {
       stream_log->error_code = generation_error
                                    ? generation_error->stable_code()
                                    : "generation_failed";
-      stream_log->error_event_sent = sink.Fail("generation failed");
-    } else {
-      sink.Fail("generation failed");
+      stream_log->error_event_sent = sent;
     }
     generation->Cancel();
     out.failed = true;
@@ -9210,7 +9308,6 @@ struct TeamStats {
   std::size_t delegations{0};
   std::size_t workers{0};
   std::size_t worker_completion_tokens{0};
-  std::size_t worker_thinking_tokens{0};
   std::size_t shared_prompt_tokens{0};
   long long wall_ms{0};
 };
@@ -9276,7 +9373,8 @@ std::string RunTeamWorkers(
     const std::function<void(const orchestration::Event&, const std::string&,
                              long long)>& emit,
     const HttpResponse::BodyWriter& writer, const std::string& keepalive,
-    std::atomic<bool>* client_gone, TeamStats* stats) {
+    std::atomic<bool>* client_gone, TeamStats* stats,
+    TextGenerationBackend::Result* summed) {
   orchestration::Plan plan;
   plan.tasks.reserve(tasks.size());
   plan.max_concurrency = options.max_concurrency;
@@ -9299,12 +9397,15 @@ std::string RunTeamWorkers(
     plan.tasks.push_back(std::move(entry));
   }
   const std::string model = backend.model_id();
+  // Each task runs once and writes only its own counters. Fold them in task
+  // order after Run joins the workers, without retaining text or token arrays.
+  std::vector<TextGenerationBackend::Result> work(tasks.size());
   orchestration::ChatFn chat_fn =
       [&](const json::Value& chat_body,
           const orchestration::DeltaFn& /*on_delta*/,
           const std::function<bool()>& task_cancelled) {
-        ChatRequest worker =
-            worker_requests.at(chat_body.member_size("team_worker_index"));
+        const auto index = chat_body.member_size("team_worker_index");
+        ChatRequest worker = worker_requests.at(index);
         if (const json::Value* messages = chat_body.find("messages");
             messages != nullptr && messages->is_array() &&
             messages->size() == worker.messages.size()) {
@@ -9327,6 +9428,7 @@ std::string RunTeamWorkers(
                       task_cancelled, false, sink, nullptr);
           if (turn.cancelled)
             return std::nullopt;
+          AddGenerationWork(turn.result, &work[index]);
           return WorkerChatCompletion(turn, model);
         });
       };
@@ -9381,7 +9483,11 @@ std::string RunTeamWorkers(
                         .count();
   stats->worker_completion_tokens +=
       result.usage.member_size("completion_tokens");
-  stats->worker_thinking_tokens += orchestration::ThinkingTokens(result.usage);
+  // Failed generations and skipped tasks have no usage. A completed
+  // generation marked no_text still consumed its budget and carries usage.
+  for (std::size_t i = 0; i < result.results.size(); ++i)
+    if (result.results[i].find("usage"))
+      AddGenerationWork(work[i], summed);
   if (const json::Value* orch = result.usage.find("orchestration");
       orch != nullptr && orch->is_object())
     stats->shared_prompt_tokens += orch->member_size("cached_prompt_tokens");
@@ -9447,10 +9553,9 @@ TeamOutcome DriveTeamLoop(
   const std::vector<tokenization::ChatMessage> before = lead.messages;
   ChatRequest cur = lead;
   std::size_t lead_completion = 0;
-  std::size_t lead_thinking = 0;
   std::string visible;
   bool have_first = false;
-  TextGenerationBackend::Result first_result;
+  TextGenerationBackend::Result summed;
   TextGenerationBackend::Result last_result;
   auto cancelled = [&] {
     return (request.is_cancelled && request.is_cancelled()) ||
@@ -9478,11 +9583,12 @@ TeamOutcome DriveTeamLoop(
       break;
     }
     if (!have_first) {
-      first_result = turn.result;
+      summed = turn.result;
       have_first = true;
+    } else {
+      AddGenerationWork(turn.result, &summed);
     }
     lead_completion += turn.result.completion_tokens;
-    lead_thinking += turn.result.reasoning_tokens;
     last_result = turn.result;
     visible += turn.generation.text;
     cur.messages.push_back(team_mode::AssistantFromTurn(turn));
@@ -9515,7 +9621,7 @@ TeamOutcome DriveTeamLoop(
           worker_requests.push_back(team::WorkerRequest(cur, task));
         main_result = team_mode::RunTeamWorkers(
             backend, worker_requests, tasks, *options, sampling, cancelled,
-            emit, writer, keepalive_payload, client_gone, &stats);
+            emit, writer, keepalive_payload, client_gone, &stats, &summed);
       }
       ++stats.delegations;
     }
@@ -9534,10 +9640,8 @@ TeamOutcome DriveTeamLoop(
   }
   if (outcome.cancelled || outcome.failed || !have_first)
     return outcome;
-  TextGenerationBackend::Result summed = first_result;
-  summed.completion_tokens = lead_completion + stats.worker_completion_tokens;
-  summed.reasoning_tokens = lead_thinking + stats.worker_thinking_tokens;
   summed.finish_reason = last_result.finish_reason;
+  summed.stop_sequence = last_result.stop_sequence;
   summed.cancelled = false;
   outcome.summed = summed;
   outcome.stats = stats;
@@ -9786,10 +9890,14 @@ HttpResponse CreateCompatibilityResponse(
                     stream_log, timing, cancelled, generation,
                     thinking = ThinkingWord(backend, chat)](
                        const HttpResponse::BodyWriter& writer) {
-    Output output(model, writer, chat_local, thinking);
+    StreamBatch batch(writer, generation->reports_drained());
+    HttpResponse::BodyWriter gather;
+    if (writer)
+      gather = [&](std::string_view message) { return batch.Write(message); };
+    Output output(model, std::move(gather), chat_local, thinking);
     TurnEnd turn = RunTurn(backend, chat_local, max_tokens, sampling,
                            request.is_cancelled, static_cast<bool>(writer),
-                           output, stream_log.get(), generation);
+                           output, stream_log.get(), generation, &batch);
     if (turn.cancelled) {
       *cancelled = true;
       return json::Value();
@@ -9805,7 +9913,9 @@ HttpResponse CreateCompatibilityResponse(
             << ", max_inter_token;dur=" << turn.result.max_inter_token_ms;
       *timing = value.str();
     }
-    return output.Complete(turn.result);
+    auto body = output.Complete(turn.result);
+    (void)batch.Flush();
+    return body;
   };
   if (stream) {
     return {.status = 200,
@@ -9847,7 +9957,7 @@ HttpResponse CreateOpenAiResponse(const HttpRequest& request,
                          request, backend, chat, max_tokens, sampling, stream)
                    : CreateCompatibilityResponse<ResponsesOutput>(
                          request, backend, chat, max_tokens, sampling, stream);
-  ReportReasoning(backend, chat, &reply);
+  ReportReasoning(backend, chat, max_tokens, &reply);
   return reply;
 }
 
@@ -9862,7 +9972,7 @@ HttpResponse CreateAnthropicMessage(const HttpRequest& request,
                          request, backend, chat, max_tokens, sampling, stream)
                    : CreateCompatibilityResponse<AnthropicOutput>(
                          request, backend, chat, max_tokens, sampling, stream);
-  ReportReasoning(backend, chat, &reply);
+  ReportReasoning(backend, chat, max_tokens, &reply);
   return reply;
 }
 
@@ -9882,6 +9992,7 @@ std::vector<std::string_view> ChatAcceptedFields() {
                                        "max_tokens",
                                        "max_completion_tokens",
                                        "stream",
+                                       "stream_interval",
                                        "stream_options",
                                        "n",
                                        "stop",
@@ -9889,6 +10000,7 @@ std::vector<std::string_view> ChatAcceptedFields() {
                                        "tool_choice",
                                        "parallel_tool_calls",
                                        "tool_repeat_guard",
+                                       "tool_cycle_guard",
                                        "response_format",
                                        "modalities",
                                        "cache_prompt",
@@ -9919,7 +10031,7 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
   }
   if (parsed.chat.team) {
     auto reply = HandleTeamChat(request, backend, parsed);
-    ReportReasoning(backend, parsed.chat, &reply);
+    ReportReasoning(backend, parsed.chat, parsed.max_tokens, &reply);
     return reply;
   }
   if (admit_trace) {
@@ -9954,7 +10066,7 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
                                          initial_output_state)
                      : NonStreamingResponse(parsed, backend, generation,
                                             initial_output_state);
-    ReportReasoning(backend, parsed.chat, &reply);
+    ReportReasoning(backend, parsed.chat, parsed.max_tokens, &reply);
     return reply;
   } catch (const TextGenerationError& exception) {
     return GenerationError(exception);

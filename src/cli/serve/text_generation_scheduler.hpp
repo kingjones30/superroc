@@ -132,6 +132,8 @@ public:
     /// Must be set before Wait; unset delivers no metas.
     void SetTokenMetaCallback(
         TextGenerationBackend::TokenMetaCallback callback);
+    /// Must be set before Wait. See TextGenerationBackend::DrainedCallback.
+    void SetDrainedCallback(TextGenerationBackend::DrainedCallback callback);
 
   private:
     friend class TextGenerationScheduler;

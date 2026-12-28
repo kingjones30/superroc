@@ -16,6 +16,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace superroc::json {
@@ -39,64 +40,61 @@ public:
 
   Value() = default;
   Value(std::nullptr_t) {}
-  Value(bool v) : type_(Type::kBool), bool_(v) {}
-  Value(double v) : type_(Type::kNumber), num_(v) {}
-  Value(int v) : type_(Type::kNumber), num_(static_cast<double>(v)) {}
-  Value(long v) : type_(Type::kNumber), num_(static_cast<double>(v)) {}
-  Value(long long v) : type_(Type::kNumber), num_(static_cast<double>(v)) {}
-  Value(unsigned long long v)
-      : type_(Type::kNumber), num_(static_cast<double>(v)) {}
-  Value(std::size_t v) : type_(Type::kNumber), num_(static_cast<double>(v)) {}
-  Value(const char* v) : type_(Type::kString), str_(v) {}
-  Value(const std::string& v) : type_(Type::kString), str_(v) {}
-  Value(std::string&& v) : type_(Type::kString), str_(std::move(v)) {}
+  Value(bool v) : data_(v) {}
+  Value(double v) : data_(v) {}
+  Value(int v) : data_(static_cast<double>(v)) {}
+  Value(long v) : data_(static_cast<double>(v)) {}
+  Value(long long v) : data_(static_cast<double>(v)) {}
+  Value(unsigned long long v) : data_(static_cast<double>(v)) {}
+  Value(std::size_t v) : data_(static_cast<double>(v)) {}
+  Value(const char* v) : data_(std::string(v)) {}
+  Value(const std::string& v) : data_(v) {}
+  Value(std::string&& v) : data_(std::move(v)) {}
 
   static Value object() {
     Value v;
-    v.type_ = Type::kObject;
+    v.data_.emplace<Object>();
     return v;
   }
   static Value array() {
     Value v;
-    v.type_ = Type::kArray;
+    v.data_.emplace<Array>();
     return v;
   }
   /// A number that is written back as `text` instead of being spelled from
   /// the double. The parser uses it for integers a double cannot hold
-  /// (9007199254740993) and, in parse_as_written, for every number. The text
-  /// lives in the string member, which only strings expose.
+  /// (9007199254740993) and, in parse_as_written, for every number.
   static Value number(double v, std::string text) {
-    Value value(v);
-    value.str_ = std::move(text);
+    Value value;
+    value.data_ = WrittenNumber{v, std::move(text)};
     return value;
   }
 
-  Type type() const noexcept { return type_; }
-  bool is_null() const noexcept { return type_ == Type::kNull; }
-  bool is_bool() const noexcept { return type_ == Type::kBool; }
-  bool is_number() const noexcept { return type_ == Type::kNumber; }
-  bool is_string() const noexcept { return type_ == Type::kString; }
-  bool is_array() const noexcept { return type_ == Type::kArray; }
-  bool is_object() const noexcept { return type_ == Type::kObject; }
+  Type type() const noexcept {
+    return is_number() ? Type::kNumber : static_cast<Type>(data_.index());
+  }
+  bool is_null() const noexcept { return holds<std::monostate>(); }
+  bool is_bool() const noexcept { return holds<bool>(); }
+  bool is_number() const noexcept {
+    return holds<double>() || holds<WrittenNumber>();
+  }
+  bool is_string() const noexcept { return holds<std::string>(); }
+  bool is_array() const noexcept { return holds<Array>(); }
+  bool is_object() const noexcept { return holds<Object>(); }
 
   // ---- Object access ----
   /// Returns the member for `key`, inserting a null value if absent.
   Value& operator[](const std::string& key) {
-    if (type_ != Type::kObject) {
-      type_ = Type::kObject;
-      obj_.clear();
-    }
-    for (auto& kv : obj_) {
+    Object& object = become<Object>();
+    for (auto& kv : object) {
       if (kv.first == key)
         return kv.second;
     }
-    obj_.emplace_back(key, Value());
-    return obj_.back().second;
+    object.emplace_back(key, Value());
+    return object.back().second;
   }
   const Value* find(const std::string& key) const noexcept {
-    if (type_ != Type::kObject)
-      return nullptr;
-    for (const auto& kv : obj_) {
+    for (const auto& kv : members()) {
       if (kv.first == key)
         return &kv.second;
     }
@@ -105,13 +103,10 @@ public:
   bool contains(const std::string& key) const noexcept {
     return find(key) != nullptr;
   }
-  const Object& members() const noexcept { return obj_; }
+  /// The members, none if this is not an object.
+  const Object& members() const noexcept { return get_or_empty<Object>(); }
   void append_member(std::string key, Value value) {
-    if (type_ != Type::kObject) {
-      type_ = Type::kObject;
-      obj_.clear();
-    }
-    obj_.emplace_back(std::move(key), std::move(value));
+    become<Object>().emplace_back(std::move(key), std::move(value));
   }
   /// String value of member `key` (or `def` if missing / not a string).
   std::string member_str(const std::string& key,
@@ -131,55 +126,44 @@ public:
   }
 
   // ---- Array access ----
-  void push_back(Value v) {
-    if (type_ != Type::kArray) {
-      type_ = Type::kArray;
-      arr_.clear();
-    }
-    arr_.push_back(std::move(v));
-  }
-  void push_back() {
-    if (type_ != Type::kArray) {
-      type_ = Type::kArray;
-      arr_.clear();
-    }
-    arr_.emplace_back();
-  }
-  const Array& items() const noexcept { return arr_; }
+  void push_back(Value v) { become<Array>().push_back(std::move(v)); }
+  void push_back() { become<Array>().emplace_back(); }
+  /// The items, none if this is not an array.
+  const Array& items() const noexcept { return get_or_empty<Array>(); }
   std::size_t size() const noexcept {
-    if (type_ == Type::kArray)
-      return arr_.size();
-    if (type_ == Type::kObject)
-      return obj_.size();
-    return 0;
+    return is_array() ? items().size() : members().size();
   }
   bool empty() const noexcept { return size() == 0; }
 
   // ---- Typed getters (on the value itself) ----
   bool as_bool(bool def = false) const noexcept {
-    return is_bool() ? bool_ : def;
+    const bool* value = std::get_if<bool>(&data_);
+    return value != nullptr ? *value : def;
   }
   double as_double(double def = 0.0) const noexcept {
-    return is_number() ? num_ : def;
+    if (const double* value = std::get_if<double>(&data_))
+      return *value;
+    const auto* written = std::get_if<WrittenNumber>(&data_);
+    return written != nullptr ? written->value : def;
   }
   std::size_t as_size(std::size_t def = 0) const noexcept {
     // The largest size_t rounds up when converted to double on x86-64.
     // Compare against the exclusive power-of-two bound before conversion.
-    if (!is_number() || !std::isfinite(num_) || num_ < 0.0 ||
-        std::floor(num_) != num_ ||
-        num_ >= std::ldexp(1.0, std::numeric_limits<std::size_t>::digits)) {
+    const double number = as_double(-1.0);
+    if (!std::isfinite(number) || number < 0.0 ||
+        std::floor(number) != number ||
+        number >= std::ldexp(1.0, std::numeric_limits<std::size_t>::digits)) {
       return def;
     }
-    return static_cast<std::size_t>(num_);
+    return static_cast<std::size_t>(number);
   }
   /// The string payload (empty string if this is not a string).
   const std::string& str() const noexcept {
-    static const std::string kEmpty;
-    return is_string() ? str_ : kEmpty;
+    return get_or_empty<std::string>();
   }
   /// The string payload, or `def` if not a string.
   std::string get_str(const std::string& def = "") const {
-    return is_string() ? str_ : def;
+    return is_string() ? str() : def;
   }
 
   std::string dump() const {
@@ -198,22 +182,43 @@ public:
   }
 
 private:
+  struct WrittenNumber {
+    double value{0.0};
+    std::string text;
+  };
+
+  template<typename T>
+  [[nodiscard]] bool holds() const noexcept {
+    return std::holds_alternative<T>(data_);
+  }
+  template<typename T>
+  [[nodiscard]] const T& get_or_empty() const noexcept {
+    static const T kEmpty;
+    const T* value = std::get_if<T>(&data_);
+    return value != nullptr ? *value : kEmpty;
+  }
+  template<typename T>
+  T& become() {
+    T* value = std::get_if<T>(&data_);
+    return value != nullptr ? *value : data_.template emplace<T>();
+  }
+
   // NOLINTNEXTLINE(misc-no-recursion)
   void dump_to(std::ostream& os, bool spaced) const {
-    switch (type_) {
+    switch (type()) {
       case Type::kNull:
         os << "null";
         break;
       case Type::kBool:
-        os << (bool_ ? "true" : "false");
+        os << (as_bool() ? "true" : "false");
         break;
       case Type::kNumber: {
-        if (!std::isfinite(num_)) {
+        const double number = as_double();
+        if (!std::isfinite(number)) {
           throw std::invalid_argument("JSON numbers must be finite");
         }
-        // A number that carries its own text is written as that text.
-        if (!str_.empty()) {
-          os << str_;
+        if (const auto* written = std::get_if<WrittenNumber>(&data_)) {
+          os << written->text;
           break;
         }
         // Integers keep their decimal spelling, as Python's json.dumps and
@@ -221,14 +226,14 @@ private:
         // 100000 as 1e+05: clients that declared an integer get a float, and
         // replayed tool calls no longer match the tokens the model generated.
         constexpr double kExactIntegers = 9007199254740992.0;  // 2^53
-        const bool integral = std::trunc(num_) == num_ &&
-                              std::fabs(num_) <= kExactIntegers &&
-                              !(num_ == 0.0 && std::signbit(num_));
+        const bool integral = std::trunc(number) == number &&
+                              std::fabs(number) <= kExactIntegers &&
+                              !(number == 0.0 && std::signbit(number));
         char buffer[64];
         const auto [end, error] =
             integral ? std::to_chars(buffer, buffer + sizeof(buffer),
-                                     static_cast<std::int64_t>(num_))
-                     : std::to_chars(buffer, buffer + sizeof(buffer), num_);
+                                     static_cast<std::int64_t>(number))
+                     : std::to_chars(buffer, buffer + sizeof(buffer), number);
         if (error != std::errc{}) {
           throw std::runtime_error("JSON number serialization failed");
         }
@@ -236,25 +241,27 @@ private:
         break;
       }
       case Type::kString:
-        os << '"' << escape(str_) << '"';
+        os << '"' << escape(str()) << '"';
         break;
       case Type::kArray: {
+        const Array& array = items();
         os << '[';
-        for (std::size_t i = 0; i < arr_.size(); ++i) {
+        for (std::size_t i = 0; i < array.size(); ++i) {
           if (i)
             os << (spaced ? ", " : ",");
-          arr_[i].dump_to(os, spaced);
+          array[i].dump_to(os, spaced);
         }
         os << ']';
         break;
       }
       case Type::kObject: {
+        const Object& object = members();
         os << '{';
-        for (std::size_t i = 0; i < obj_.size(); ++i) {
+        for (std::size_t i = 0; i < object.size(); ++i) {
           if (i)
             os << (spaced ? ", " : ",");
-          os << '"' << escape(obj_[i].first) << (spaced ? "\": " : "\":");
-          obj_[i].second.dump_to(os, spaced);
+          os << '"' << escape(object[i].first) << (spaced ? "\": " : "\":");
+          object[i].second.dump_to(os, spaced);
         }
         os << '}';
         break;
@@ -301,12 +308,11 @@ private:
     return out;
   }
 
-  Type type_ = Type::kNull;
-  bool bool_ = false;
-  double num_ = 0.0;
-  std::string str_;
-  Array arr_;
-  Object obj_;
+  // In the order of Type. One of them at a time: a list of numbers takes half
+  // of the memory that a value with a place for each kind needs.
+  std::variant<std::monostate, bool, double, std::string, Array, Object,
+               WrittenNumber>
+      data_;
 };
 
 namespace detail {

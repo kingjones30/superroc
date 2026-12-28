@@ -193,6 +193,12 @@ std::optional<std::string> FlintRender(
     AppendToolPreamble(out, tools);
   }
   if (options.add_generation_prompt) {
+    if (options.tool_cycle_reminder && !options.continue_final_message &&
+        !tools.empty() && !messages.empty() &&
+        messages.back().role == ChatRole::kTool) {
+      out.append("<|developer|>");
+      AppendContent(out, content_spans, kToolCycleReminder);
+    }
     out.append("<|assistant|>");
     if (!options.enable_thinking) {
       // The template has no switch for it. Behind an empty thought the model

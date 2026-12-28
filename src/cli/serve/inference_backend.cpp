@@ -307,6 +307,7 @@ tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
   options.max_output_bytes =
       tokenization::RenderedPromptBoundBytes(max_context);
   options.max_image_tokens = max_context;
+  options.tool_cycle_reminder = request.tool_cycle_reminder;
   options.continue_final_message = request.continue_final_message;
   if (options.continue_final_message)
     options.add_generation_prompt = false;
@@ -2160,6 +2161,7 @@ public:
     }
   }
   ~HipTextModelRunner() override {
+    ::superroc::core::hip::StateMemory::Shared().Settle();
     hip::LogCleanupError(hipFree(probe_buffer_));
     hip::LogCleanupError(hipStreamDestroy(probe_stream_));
   }
@@ -2170,7 +2172,7 @@ public:
 
   void PrepareNextTurn(bool room,
                        const std::function<bool()>& stop) const override {
-    ::superroc::core::hip::StateMemory::Shared().Refill(room, stop);
+    ::superroc::core::hip::StateMemory::Shared().RefillLater(room, stop);
   }
 
   [[nodiscard]] DeviceProbeStatus PollDevice() const override {
@@ -6522,6 +6524,9 @@ std::string GlimmerReplyPrefix(
 struct InferenceBackend::Impl {
 #if defined(ENGINE_ENABLE_HIP)
   struct State {
+    // Metadata-only copies retain the cache. A fresh load always gets a new
+    // one.
+    std::shared_ptr<ScoredTexts> scores = std::make_shared<ScoredTexts>();
     std::shared_ptr<TextGenerationScheduler> scheduler;
     std::string model_id;
     SamplingDefaults sampling_defaults;
@@ -6589,6 +6594,12 @@ struct InferenceBackend::Impl {
     void SetTokenMetaCallback(const TokenMetaCallback& callback) override {
       request_.SetTokenMetaCallback(callback);
     }
+
+    void SetDrainedCallback(const DrainedCallback& callback) override {
+      request_.SetDrainedCallback(callback);
+    }
+
+    [[nodiscard]] bool reports_drained() const override { return true; }
 
     void Cancel() noexcept override { request_.Cancel(); }
 
@@ -8855,6 +8866,14 @@ bool InferenceBackend::load(
 }
 
 #endif  // ENGINE_ENABLE_HIP
+
+std::shared_ptr<ScoredTexts> InferenceBackend::scored_texts() const {
+#if defined(ENGINE_ENABLE_HIP)
+  if (const auto state = impl_->Snapshot())
+    return state->scores;
+#endif
+  return TextGenerationBackend::scored_texts();
+}
 
 std::string InferenceBackend::model_id() const {
 #if defined(ENGINE_ENABLE_HIP)

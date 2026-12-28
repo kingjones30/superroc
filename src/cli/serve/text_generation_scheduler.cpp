@@ -149,6 +149,9 @@ struct ScheduledRequest {
   double last_decode_progress_ms{0.0};
   std::optional<TextGenerationScheduler::Clock::time_point> prefill_start;
   bool decode_due{false};
+  // End of the last successful step, measured from the start of the reply.
+  // The generation trace compares it with the published token count.
+  std::size_t confirmed_end{0};
   std::optional<TextRunnerToken> preview_token;
   bool shared_admission{false};
   std::exception_ptr first_token_failure;
@@ -180,9 +183,15 @@ struct ScheduledRequest {
     std::optional<TextGenerationBackend::TokenMeta> meta;
   };
   std::deque<QueuedPiece> output_pieces;
+  // Guarded by output_mutex. While a step publishes its tokens the reader
+  // leaves them, the last `step_pieces` of the queue, where they are and is
+  // not woken for them (see StepOutput).
+  bool step_open{false};
+  std::size_t step_pieces{0};
   std::optional<TextGenerationBackend::PromptProgress> pending_progress;
   // Set by the transport before Wait when it consumes per-token logprobs.
   TextGenerationBackend::TokenMetaCallback token_meta_callback;
+  TextGenerationBackend::DrainedCallback drained_callback;
   // Set at admission for streams; the consumer reports its start at most once.
   bool admitted{false};
   std::size_t buffered_output_bytes{0};
@@ -344,8 +353,10 @@ void LogBackpressure(const std::shared_ptr<ScheduledRequest>& request,
   const std::size_t piece_bytes = QueuedPieceCost(piece);
   std::string_view reason;
   std::size_t buffered = 0;
+  bool wake = false;
   {
     const std::lock_guard<std::mutex> lock(request->output_mutex);
+    wake = !request->step_open;
     if (request->buffered_output_bytes > request->max_buffered_output_bytes ||
         piece_bytes > request->max_buffered_output_bytes -
                           request->buffered_output_bytes) {
@@ -362,6 +373,8 @@ void LogBackpressure(const std::shared_ptr<ScheduledRequest>& request,
                      request->buffered_output_bytes);
         request->output_pieces.push_back(
             {.text = std::move(piece), .meta = std::move(meta)});
+        if (request->step_open)
+          ++request->step_pieces;
       } catch (...) {
         request->output_budget->Release(piece_bytes);
         request->buffered_output_bytes -= piece_bytes;
@@ -370,7 +383,8 @@ void LogBackpressure(const std::shared_ptr<ScheduledRequest>& request,
     }
   }
   if (reason.empty()) {
-    request->output_condition.notify_one();
+    if (wake)
+      request->output_condition.notify_one();
     return true;
   }
   // Reported after releasing output_mutex: the line names which budget refused
@@ -378,6 +392,34 @@ void LogBackpressure(const std::shared_ptr<ScheduledRequest>& request,
   LogBackpressure(request, reason, buffered, piece_bytes);
   return false;
 }
+
+/// Hands the tokens of one step to the reader together: one wake-up instead of
+/// one for each, and the transport can send them in one write.
+class StepOutput {
+public:
+  explicit StepOutput(ScheduledRequest& request) : request_(request) {
+    const std::lock_guard<std::mutex> lock(request_.output_mutex);
+    request_.step_open = true;
+  }
+
+  ~StepOutput() noexcept {
+    bool wake = false;
+    {
+      const std::lock_guard<std::mutex> lock(request_.output_mutex);
+      request_.step_open = false;
+      request_.step_pieces = 0;
+      wake = !request_.output_pieces.empty();
+    }
+    if (wake)
+      request_.output_condition.notify_one();
+  }
+
+  StepOutput(const StepOutput&) = delete;
+  StepOutput& operator=(const StepOutput&) = delete;
+
+private:
+  ScheduledRequest& request_;
+};
 
 /// Lets a streaming consumer commit its response before prompt processing.
 void PublishAdmission(const std::shared_ptr<ScheduledRequest>& request) {
@@ -480,6 +522,7 @@ GenerationTrace StartGenerationTrace(const ScheduledRequest& request,
 
 void WriteGenerationTrace(GenerationTrace trace,
                           const TextGenerationScheduler::Result& result,
+                          std::size_t confirmed_end,
                           const std::exception_ptr& failure) {
   auto& record = trace.record;
   if (result.component_cache)
@@ -495,6 +538,9 @@ void WriteGenerationTrace(GenerationTrace trace,
     record["nearest_checkpoint_tokens"] = result.cache_checkpoint_tokens;
   }
   record["generated_tokens"] = result.tokens.size();
+  record["unpublished_selections"] = confirmed_end > result.tokens.size()
+                                         ? confirmed_end - result.tokens.size()
+                                         : 0;
   record["finish"] = std::string(FinishName(result));
   if (!result.stop_sequence.empty()) {
     record["stop_sequence"] = Trace::Text(result.stop_sequence);
@@ -908,6 +954,18 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
+  // Capture accepted work before completion or cancellation releases the
+  // runner.
+  void RecordReasoningOutcome(
+      const std::shared_ptr<ScheduledRequest>& request) {
+    NoteLoopGuardFired(request);
+    if (request->runner_request) {
+      request->result.reasoning_budget_fired =
+          request->runner_request.reasoning_budget_fired();
+      request->result.decider = request->runner_request.decider();
+    }
+  }
+
   void CompleteCancelled(
       const std::shared_ptr<ScheduledRequest>& request) noexcept {
     EndPublicationWait(request, "cancelled");
@@ -920,6 +978,7 @@ struct TextGenerationScheduler::Impl {
         // A cancelled warm-up keeps nothing either (see the completion path).
         request->runner_request.Invalidate();
       } else if (request->runner_request) {
+        RecordReasoningOutcome(request);
         DropUnsent(request);
         const auto retained = request->runner_request.Cancel();
         request->result.component_cache = retained.component_cache;
@@ -1067,7 +1126,8 @@ struct TextGenerationScheduler::Impl {
   }
 
   [[nodiscard]] bool CompleteIfStopped(
-      const std::shared_ptr<ScheduledRequest>& request) noexcept {
+      const std::shared_ptr<ScheduledRequest>& request,
+      std::optional<Clock::time_point> decode_start = std::nullopt) noexcept {
     if (IsTerminal(request))
       return true;
     if (device_lost.load(std::memory_order_acquire)) {
@@ -1080,6 +1140,13 @@ struct TextGenerationScheduler::Impl {
         return true;
       }
       if (CancellationRequested(request)) {
+        // A cancellation inside a step publishes the result immediately,
+        // before the ordinary end-of-step timer can include the work.
+        if (decode_start) {
+          const auto elapsed = Clock::now() - *decode_start;
+          request->result.decode_ms +=
+              std::chrono::duration<double, std::milli>(elapsed).count();
+        }
         CompleteCancelled(request);
         return true;
       }
@@ -1105,14 +1172,7 @@ struct TextGenerationScheduler::Impl {
 
   void CompleteSuccess(const std::shared_ptr<ScheduledRequest>& request,
                        TextGenerationBackend::FinishReason finish_reason) {
-    // Backstop: every completed request carries the flag, even if the firing
-    // step took a path without its own check.
-    NoteLoopGuardFired(request);
-    if (request->runner_request) {
-      request->result.reasoning_budget_fired =
-          request->runner_request.reasoning_budget_fired();
-      request->result.decider = request->runner_request.decider();
-    }
+    RecordReasoningOutcome(request);
     if (request->stop_filter.enabled()) {
       auto tail = request->stop_filter.Finish();
       request->result.text += tail;
@@ -1832,7 +1892,7 @@ struct TextGenerationScheduler::Impl {
       return PrepareDecode(request);
     }
 
-    if (!PublishSelection(request, selection)) {
+    if (!PublishSelection(request, selection, decode_start)) {
       return std::nullopt;
     }
     request->result.decode_ms +=
@@ -1863,12 +1923,12 @@ struct TextGenerationScheduler::Impl {
 
   [[nodiscard]] bool PublishSelection(
       const std::shared_ptr<ScheduledRequest>& request,
-      const TextDecodeSelection& selection) {
+      const TextDecodeSelection& selection, Clock::time_point decode_start) {
     if (auto failure = PublishSelectionOutput(request, selection)) {
       CompleteFailure(request, failure);
       return false;
     }
-    return !CompleteIfStopped(request);
+    return !CompleteIfStopped(request, decode_start);
   }
 
   /// Sends one selected token to the client. Returns why it could not.
@@ -1999,8 +2059,12 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
-  static void AddDraftCounts(const std::shared_ptr<ScheduledRequest>& request,
-                             const TextDecodeStep& step) {
+  static void AccountStep(const std::shared_ptr<ScheduledRequest>& request,
+                          const TextDecodeStep& step) {
+    // Count confirmed selections before publication can stop. RemainingTokens
+    // already excludes held text and credits a preview that this step repeats.
+    request->confirmed_end = request->token_limit - RemainingTokens(*request) +
+                             step.selections.size();
     auto& result = request->result;
     result.draft_rounds += step.draft_rounds;
     result.draft_tokens += step.draft_tokens;
@@ -2015,26 +2079,35 @@ struct TextGenerationScheduler::Impl {
   /// confirmed after it. False when that ended the request.
   [[nodiscard]] bool AdvancePublished(
       const std::shared_ptr<ScheduledRequest>& request,
-      Clock::time_point decode_start) {
+      std::optional<Clock::time_point>& decode_start) {
     // The last token of a reply that ends at its limit is selected and never
     // stored, so that the next turn finds the same prefix.
     const auto taken =
         request->result.tokens.size() + (final_token_advance_required ? 0 : 1);
     const auto step = request->runner_request.AdvanceThroughGrammar(
         request->token_limit > taken ? request->token_limit - taken : 0);
-    AddDraftCounts(request, step);
-    for (const auto& selection : step.selections) {
-      if (!PublishSelection(request, selection))
-        return false;
-      if (EndedEarly(request)) {
-        request->step_ends_reply = request->result.reply_ended &&
-                                   &selection == &step.selections.back();
-        request->result.decode_ms += std::chrono::duration<double, std::milli>(
-                                         Clock::now() - decode_start)
-                                         .count();
-        CompleteEarly(request);
-        return false;
+    AccountStep(request, step);
+    bool ended = false;
+    {
+      const StepOutput output(*request);
+      for (const auto& selection : step.selections) {
+        if (!PublishSelection(request, selection, *decode_start))
+          return false;
+        ended = EndedEarly(request);
+        if (ended) {
+          request->step_ends_reply = request->result.reply_ended &&
+                                     &selection == &step.selections.back();
+          break;
+        }
       }
+    }
+    if (ended) {
+      const auto elapsed = Clock::now() - *decode_start;
+      request->result.decode_ms +=
+          std::chrono::duration<double, std::milli>(elapsed).count();
+      decode_start.reset();
+      CompleteEarly(request);
+      return false;
     }
     if (!step.selections.empty())
       NoteLoopGuardFired(request);
@@ -2047,22 +2120,25 @@ struct TextGenerationScheduler::Impl {
       StepMultiTokenDecode(request);
       return;
     }
+    std::optional<Clock::time_point> decode_start;
     try {
-      const auto decode_start = PrepareDecode(request);
+      decode_start = PrepareDecode(request);
       if (!decode_start.has_value()) {
         return;
       }
       {
         const ::superroc::core::SpecRequestTagScope spec_tag(
             request->trace_request_id);
-        if (!AdvancePublished(request, *decode_start))
+        if (!AdvancePublished(request, decode_start))
           return;
       }
-      FinishAdvanced(request, *decode_start);
+      const auto start = *decode_start;
+      decode_start.reset();
+      FinishAdvanced(request, start);
     } catch (...) {
       // Classify before the stop check (see StepPrefill's catch).
       const auto failure = ClassifyFailure(std::current_exception());
-      if (!CompleteIfStopped(request)) {
+      if (!CompleteIfStopped(request, decode_start)) {
         CompleteFailure(request, failure, true);
       }
     }
@@ -2109,6 +2185,8 @@ struct TextGenerationScheduler::Impl {
             taken_back, request->text_calls->name(),
             request->token_limit - sent);
         if (!opening.empty()) {
+          // The runner took the old text back. Its replacement is forced.
+          request->confirmed_end = sent;
           Logger::Info("scheduler",
                        "request=" + std::to_string(request->id) +
                            " event=text_call_opened name=" +
@@ -2146,6 +2224,7 @@ struct TextGenerationScheduler::Impl {
 
   void StepMultiTokenDecode(const std::shared_ptr<ScheduledRequest>& request) {
     consecutive_active_prefill_chunks = 0;
+    std::optional<Clock::time_point> decode_start;
     try {
       if (CompleteIfStopped(request)) {
         return;
@@ -2155,33 +2234,37 @@ struct TextGenerationScheduler::Impl {
                            std::memory_order_release);
       if (!PrepareFirstSnapshot(request))
         return;
-      const auto decode_start = Clock::now();
+      decode_start = Clock::now();
       const std::size_t remaining = RemainingTokens(*request);
       auto step = [&] {
         const ::superroc::core::SpecRequestTagScope spec_tag(
             request->trace_request_id);
         return request->runner_request.DecodeStep(remaining);
       }();
-      AddDraftCounts(request, step);
+      AccountStep(request, step);
       WatchDrafter(step);
 
       CheckPreviewResult(request, step);
       WatchTextCalls(request, &step);
-      for (const auto& selection : step.selections) {
-        if (!PublishDecodedSelection(request, selection)) {
-          return;
-        }
-        if (EndedEarly(request)) {
-          request->step_ends_reply = request->result.reply_ended &&
-                                     &selection == &step.selections.back();
-          break;
+      {
+        const StepOutput output(*request);
+        for (const auto& selection : step.selections) {
+          if (!PublishDecodedSelection(request, selection, *decode_start)) {
+            return;
+          }
+          if (EndedEarly(request)) {
+            request->step_ends_reply = request->result.reply_ended &&
+                                       &selection == &step.selections.back();
+            break;
+          }
         }
       }
       NoteLoopGuardFired(request);
 
+      const auto elapsed = Clock::now() - *decode_start;
       request->result.decode_ms +=
-          std::chrono::duration<double, std::milli>(Clock::now() - decode_start)
-              .count();
+          std::chrono::duration<double, std::milli>(elapsed).count();
+      decode_start.reset();
       LogDecodeProgress(request);
       if (EndedEarly(request)) {
         CompleteEarly(request);
@@ -2197,7 +2280,7 @@ struct TextGenerationScheduler::Impl {
     } catch (...) {
       // Classify before the stop check (see StepPrefill's catch).
       const auto failure = ClassifyFailure(std::current_exception());
-      if (!CompleteIfStopped(request)) {
+      if (!CompleteIfStopped(request, decode_start)) {
         CompleteFailure(request, failure, true);
       }
     }
@@ -2210,7 +2293,7 @@ struct TextGenerationScheduler::Impl {
       const auto preview_start = Clock::now();
       const auto preview = request->runner_request.PreviewFirstToken();
       if (preview && !preview->stop) {
-        if (!PublishSelection(request, *preview))
+        if (!PublishSelection(request, *preview, preview_start))
           return false;
         request->preview_token = preview->token;
       }
@@ -2244,12 +2327,13 @@ struct TextGenerationScheduler::Impl {
   }
 
   bool PublishDecodedSelection(const std::shared_ptr<ScheduledRequest>& request,
-                               const TextDecodeSelection& selection) {
+                               const TextDecodeSelection& selection,
+                               Clock::time_point decode_start) {
     if (request->preview_token) {
       request->preview_token.reset();
       return true;
     }
-    return PublishSelection(request, selection);
+    return PublishSelection(request, selection, decode_start);
   }
 
   void StepDecodeBatch(
@@ -2334,7 +2418,7 @@ struct TextGenerationScheduler::Impl {
       // stopped lane would otherwise cancel on the context that just failed.
       const auto failure = ClassifyFailure(std::current_exception());
       for (const auto& item : prepared) {
-        if (!CompleteIfStopped(item.request))
+        if (!CompleteIfStopped(item.request, item.decode_start))
           CompleteFailure(item.request, failure, true);
       }
       return;
@@ -2356,7 +2440,7 @@ struct TextGenerationScheduler::Impl {
     for (std::size_t i = 0; i < prepared.size(); ++i) {
       const auto& item = prepared[i];
       if (failures[i]) {
-        if (!CompleteIfStopped(item.request))
+        if (!CompleteIfStopped(item.request, item.decode_start))
           CompleteFailure(item.request, failures[i], true);
         continue;
       }
@@ -2454,7 +2538,7 @@ struct TextGenerationScheduler::Impl {
       // Classify once before the stop checks (see the AdvanceBatch catch).
       const auto failure = ClassifyFailure(std::current_exception());
       for (const auto& item : prepared) {
-        if (!CompleteIfStopped(item.request))
+        if (!CompleteIfStopped(item.request, item.decode_start))
           CompleteFailure(item.request, failure, true);
       }
       return;
@@ -2471,11 +2555,15 @@ struct TextGenerationScheduler::Impl {
     }
     for (std::size_t index = 0; index < prepared.size(); ++index) {
       const auto& item = prepared[index];
-      if (CompleteIfStopped(item.request))
-        continue;
       auto& step = steps[index];
+      // The pool already accepted this step. Count its work even if the
+      // client cancelled while the batch was running.
+      if (!step.failure)
+        AccountStep(item.request, step);
+      if (CompleteIfStopped(item.request, item.decode_start))
+        continue;
       if (step.failure) {
-        if (!CompleteIfStopped(item.request))
+        if (!CompleteIfStopped(item.request, item.decode_start))
           CompleteFailure(item.request, step.failure, true);
         continue;
       }
@@ -2490,7 +2578,6 @@ struct TextGenerationScheduler::Impl {
                 : (runner_pool->capacity() == 1 ? "serial-c1"
                                                 : "serial-fallback");
       }
-      AddDraftCounts(item.request, step);
       // A shared pass may leave drafting out on purpose: only a pass with
       // drafts says something about the drafter.
       if (step.draft_tokens > 0)
@@ -2515,16 +2602,20 @@ struct TextGenerationScheduler::Impl {
       }
       // Publishing a token can throw for this request alone; fail only it.
       try {
-        for (const auto& selection : step.selections) {
-          if (!PublishDecodedSelection(item.request, selection)) {
-            published = false;
-            break;
-          }
-          if (EndedEarly(item.request)) {
-            item.request->step_ends_reply =
-                item.request->result.reply_ended &&
-                &selection == &step.selections.back();
-            break;
+        {
+          const StepOutput output(*item.request);
+          for (const auto& selection : step.selections) {
+            if (!PublishDecodedSelection(item.request, selection,
+                                         item.decode_start)) {
+              published = false;
+              break;
+            }
+            if (EndedEarly(item.request)) {
+              item.request->step_ends_reply =
+                  item.request->result.reply_ended &&
+                  &selection == &step.selections.back();
+              break;
+            }
           }
         }
         // A one-row turn can consume just the token already streamed.
@@ -2534,10 +2625,11 @@ struct TextGenerationScheduler::Impl {
             !item.request->preview_token &&
             item.request->result.tokens.size() + 1 <
                 item.request->token_limit &&
-            !CompleteIfStopped(item.request)) {
+            !CompleteIfStopped(item.request, item.decode_start)) {
           auto next = item.request->runner_request.PreviewVerifiedNext();
           if (next && !next->stop) {
-            published = PublishSelection(item.request, *next);
+            published =
+                PublishSelection(item.request, *next, item.decode_start);
             if (published) {
               item.request->preview_token = next->token;
               if (!admission_cap) {
@@ -2558,19 +2650,18 @@ struct TextGenerationScheduler::Impl {
         }
       } catch (...) {
         const auto failure = std::current_exception();
-        if (!CompleteIfStopped(item.request))
+        if (!CompleteIfStopped(item.request, item.decode_start))
           CompleteFailure(item.request, failure);
         continue;
       }
+      if (!published || IsTerminal(item.request))
+        continue;
       NoteLoopGuardFired(item.request);
       item.request->result.decode_ms +=
           std::chrono::duration<double, std::milli>(Clock::now() -
                                                     item.decode_start)
               .count();
       LogDecodeProgress(item.request);
-      if (!published || IsTerminal(item.request)) {
-        continue;
-      }
       try {
         if (EndedEarly(item.request)) {
           CompleteEarly(item.request);
@@ -3483,6 +3574,8 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
   std::exception_ptr callback_failure;
   Result result;
   std::exception_ptr scheduler_failure;
+  // Pieces went to the consumer since the drained callback last ran.
+  bool undrained = false;
 
   while (true) {
     std::string piece;
@@ -3491,15 +3584,24 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
     bool start = false;
     bool has_piece = false;
     bool terminal = false;
+    bool idle = false;
     {
       std::unique_lock<std::mutex> lock(impl_->request->output_mutex);
+      // The tokens of an open step wait for each other. A request that ended
+      // delivers what is left either way.
+      const auto pieces = [&] {
+        return impl_->request->output_pieces.size() >
+               (impl_->request->terminal ? 0 : impl_->request->step_pieces);
+      };
       const auto ready = [&] {
         return impl_->request->terminal ||
                (!started && impl_->request->admitted) ||
-               impl_->request->pending_progress.has_value() ||
-               !impl_->request->output_pieces.empty();
+               impl_->request->pending_progress.has_value() || pieces();
       };
-      if (started) {
+      if (undrained && !ready()) {
+        // Never sleep on output that the transport still gathers.
+        idle = true;
+      } else if (started) {
         impl_->request->output_condition.wait(lock, ready);
       } else {
         // A request still queued at the deadline also starts, so transport
@@ -3510,11 +3612,11 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
         // it also failed before the consumer woke.
         start = !woke || impl_->request->admitted;
       }
-      if (start) {
-        // Delivered below, before any progress or output.
+      if (idle || start) {
+        // Handled below, before any progress or output.
       } else if (impl_->request->pending_progress.has_value()) {
         progress = std::exchange(impl_->request->pending_progress, {});
-      } else if (!impl_->request->output_pieces.empty()) {
+      } else if (pieces()) {
         has_piece = true;
         auto queued = std::move(impl_->request->output_pieces.front());
         impl_->request->output_pieces.pop_front();
@@ -3560,6 +3662,13 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
     }
     if (has_piece && deliver_pieces && on_token) {
       deliver(on_token, piece);
+      undrained = impl_->request->drained_callback != nullptr;
+    }
+    if ((idle || terminal) && undrained) {
+      undrained = false;
+      if (deliver_pieces) {
+        deliver([&](bool) { return impl_->request->drained_callback(); }, true);
+      }
     }
     if (terminal) {
       break;
@@ -3573,6 +3682,7 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
   if (impl_->trace.has_value()) {
     WriteGenerationTrace(
         *std::exchange(impl_->trace, std::nullopt), result,
+        impl_->request->confirmed_end,
         callback_failure != nullptr ? callback_failure : scheduler_failure);
   }
   if (callback_failure != nullptr) {
@@ -3596,6 +3706,13 @@ void TextGenerationScheduler::Request::SetTokenMetaCallback(
     TextGenerationBackend::TokenMetaCallback callback) {
   if (*this) {
     impl_->request->token_meta_callback = std::move(callback);
+  }
+}
+
+void TextGenerationScheduler::Request::SetDrainedCallback(
+    TextGenerationBackend::DrainedCallback callback) {
+  if (*this) {
+    impl_->request->drained_callback = std::move(callback);
   }
 }
 

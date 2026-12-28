@@ -14,6 +14,7 @@
 #include <sstream>
 
 #include "src/cli/serve/bundle.hpp"
+#include "src/cli/tune/tune.hpp"
 #include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
@@ -1673,6 +1674,18 @@ RecipeChoice ParseRecipeChoice(const std::optional<std::string>& value) {
   return choice;
 }
 
+RecipeChoice SettleAutoRecipe(RecipeChoice choice,
+                              const std::optional<std::string>& model) {
+  std::error_code code;
+  if (choice.kind == RecipeKind::kFile && choice.file == "auto" &&
+      model.has_value() && !model->empty() &&
+      !std::filesystem::exists(AutoRecipePathFor(*model), code) &&
+      HasTune(*model)) {
+    choice.kind = RecipeKind::kFamily;
+  }
+  return choice;
+}
+
 std::optional<std::string> ReadModelArchitecture(const std::string& model_path,
                                                  std::string* err) {
   std::string reason;
@@ -2038,7 +2051,8 @@ std::vector<std::string> TakePrescanLog(
   return std::move(slot.log);
 }
 
-std::optional<int> PrescanRecipeEnv(std::span<const char* const> args) {
+std::optional<int> PrescanRecipeEnv(std::span<const char* const> args,
+                                    std::string_view engine_version) {
   std::vector<std::string> tokens;
   tokens.reserve(args.size());
   for (const char* a : args) {
@@ -2089,13 +2103,14 @@ std::optional<int> PrescanRecipeEnv(std::span<const char* const> args) {
   }
   tokens.erase(tokens.begin(),
                tokens.begin() + static_cast<std::ptrdiff_t>(llm_at) + 1);
-  const RecipeChoice choice =
-      ParseRecipeChoice(RecipeSetting(ScanRawOption(tokens, {"--recipe"})));
+  const std::optional<std::string> model =
+      ScanRawOption(tokens, {"-m", "--model"});
+  const RecipeChoice choice = SettleAutoRecipe(
+      ParseRecipeChoice(RecipeSetting(ScanRawOption(tokens, {"--recipe"}))),
+      model);
   if (choice.kind == RecipeKind::kOff) {
     return std::nullopt;
   }
-  const std::optional<std::string> model =
-      ScanRawOption(tokens, {"-m", "--model"});
   if (choice.kind == RecipeKind::kFile) {
     std::string path = choice.file;
     if (path == "auto") {
@@ -2130,6 +2145,12 @@ std::optional<int> PrescanRecipeEnv(std::span<const char* const> args) {
   // model error itself.
   if (model.has_value() && !model->empty()) {
     if (std::optional<FamilyPrescan> result = RunFamilyRecipe(*model, choice)) {
+      if (choice.file == "auto") {
+        if (std::string line = ApplyTuneTo(*model, engine_version);
+            !line.empty()) {
+          result->log.push_back(std::move(line));
+        }
+      }
       FamilySlot& family = FamilySlotRef();
       family.ran = true;
       family.result = std::move(*result);

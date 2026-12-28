@@ -3,6 +3,7 @@
 // the host dequantizers read, and RepackQwenMoeExperts re-encodes those to
 // Q8_0 in one anonymous region while every already-supported tensor keeps
 // its bytes and its pointer. CPU only.
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -488,10 +489,102 @@ void TestNoopCases() {
   }
 }
 
+// Flint keeps three expert matrices in a layer, Gemma 4 two (gate and up in
+// one). A layer the kernels take as it is stays; of the others exactly the
+// tensors that stand in the way go to Q8_0.
+void TestOtherFamilies() {
+  constexpr auto kFast = GgmlType::kQ4_0_ROCMFP4_FAST;
+  constexpr auto kDual = GgmlType::kQ4_0_ROCMFP4;
+  constexpr auto kQ4K = GgmlType::kQ4_K;
+  constexpr auto kQ8 = GgmlType::kQ8_0;
+  struct Layer {
+    std::vector<GgmlType> types;
+    std::vector<int> moved;
+  };
+  struct Family {
+    const char* name;
+    std::vector<const char*> tensors;
+    std::vector<Layer> layers;
+  };
+  const Family families[] = {
+      {"flint",
+       {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"},
+       {{{kFast, kFast, kFast}, {}},
+        {{kQ4K, kQ4K, GgmlType::kQ5_K}, {}},
+        {{GgmlType::kIQ4_XS, GgmlType::kIQ4_XS, kQ4K}, {0, 1}},
+        {{kQ4K, GgmlType::kQ5_K, GgmlType::kIQ3_S}, {0, 1, 2}},
+        {{kQ8, GgmlType::kBF16, kQ4K}, {1}},
+        {{kDual, kFast, kFast}, {0, 1, 2}},
+        {{kFast, kFast, kQ4K}, {0, 1}}}},
+      {"gemma4",
+       {"ffn_gate_up_exps", "ffn_down_exps"},
+       {{{kFast, kFast}, {}},
+        {{kQ8, kQ8}, {}},
+        {{kQ4K, kQ4K}, {0, 1}},
+        {{kQ8, kQ4K}, {1}},
+        {{kDual, kFast}, {0, 1}}}}};
+  for (const Family& family : families) {
+    GgufBuilder builder;
+    builder.AddMetadataString("general.architecture", family.name);
+    std::vector<std::string> names;
+    std::vector<std::string> moved;
+    std::size_t offset = 0;
+    for (std::size_t il = 0; il < family.layers.size(); ++il) {
+      const Layer& layer = family.layers[il];
+      for (std::size_t i = 0; i < family.tensors.size(); ++i) {
+        names.push_back("blk." + std::to_string(il) + "." + family.tensors[i] +
+                        ".weight");
+        builder.AddTensor(names.back(), {kRow, 8, 2}, layer.types[i], offset);
+        offset +=
+            (superroc::quant::EncodedSizeBytes(layer.types[i], kRow * 8 * 2) +
+             31) /
+            32 * 32;
+      }
+      for (const int i : layer.moved) {
+        moved.push_back(names[names.size() - family.tensors.size() +
+                              static_cast<std::size_t>(i)]);
+      }
+    }
+    auto image = builder.Build(offset);
+    std::string error;
+    auto reader = superroc::core::GgufReader::OpenMemory(image.data(),
+                                                         image.size(), &error);
+    Expect(reader != nullptr, std::string(family.name) + " opens: " + error);
+    if (reader == nullptr) {
+      continue;
+    }
+    std::vector<std::string> planned;
+    for (const auto& item :
+         superroc::core::GgufReader::QwenMoeExpertReencodePlan(*reader)) {
+      planned.emplace_back(item.name);
+    }
+    std::sort(planned.begin(), planned.end());
+    std::sort(moved.begin(), moved.end());
+    Expect(planned == moved, std::string(family.name) + ": the plan holds " +
+                                 std::to_string(planned.size()) +
+                                 " tensors, not the " +
+                                 std::to_string(moved.size()) + " expected");
+    auto repacked = superroc::core::GgufReader::RepackQwenMoeExperts(
+        std::move(reader), &error);
+    Expect(repacked != nullptr,
+           std::string(family.name) + " repacks: " + error);
+    if (repacked == nullptr) {
+      continue;
+    }
+    for (const std::string& name : moved) {
+      Expect(repacked->FindTensor(name)->type == kQ8, name + " is Q8_0");
+    }
+    Expect(superroc::core::GgufReader::QwenMoeExpertReencodePlan(*repacked)
+               .empty(),
+           std::string(family.name) + ": nothing is left to do");
+  }
+}
+
 }  // namespace
 
 int main() {
   TestPlanAndRepack();
+  TestOtherFamilies();
   TestNoopCases();
   if (fails != 0) {
     std::cerr << fails << " assertion(s) failed\n";

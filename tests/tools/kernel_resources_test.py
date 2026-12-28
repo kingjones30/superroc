@@ -143,6 +143,14 @@ class ScratchBudgetTest(unittest.TestCase):
             self.assertEqual(rc, want, out)
             self.assertIn("0 one side only", out)
 
+    def test_a_kernel_with_a_count_of_one_is_the_same_kernel(self):
+        # Two parts of a group are a kernel of their own; one part is the old kernel.
+        old = "_ZN2sr4GemmILb1ELb0ELb1EEEvPKvm"
+        one, two = "_ZN2sr4GemmILb1ELb0ELb1ELi1EEEvPKvm", "_ZN2sr4GemmILb1ELb0ELb1ELi2EEEvPKvm"
+        self.assertEqual(RESOURCES.renamed({old: {}}, {one: {}, two: {}}), {one: old})
+        # A new switch that is on is not the old kernel.
+        self.assertEqual(RESOURCES.renamed({old: {}}, {"_ZN2sr4GemmILb1ELb0ELb1ELb1EEEvPKvm": {}}), {})
+
     def test_compare_without_baseline_fails_when_scratch_increases(self):
         old = {"rows": kernel(100)}
         for scratch, want in ((100, 0), (96, 0), (104, 1)):

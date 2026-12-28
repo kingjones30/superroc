@@ -94,26 +94,30 @@ inline json::Value ChatContentLogprobsJson(
 /// completion: single-element arrays per token, with the byte offset of each
 /// token's text from `base_offset`.
 inline json::Value CompletionLogprobsJson(
-    const std::vector<sampling::CapturedTokenLogprobs>& entries,
-    std::size_t base_offset = 0) {
+    std::span<const sampling::CapturedTokenLogprobs> entries,
+    std::size_t base_offset = 0,
+    std::span<const sampling::CapturedTokenLogprobs> suffix = {}) {
   json::Value tokens = json::Value::array();
   json::Value token_logprobs = json::Value::array();
   json::Value top_logprobs = json::Value::array();
   json::Value text_offset = json::Value::array();
   std::size_t offset = base_offset;
-  for (const auto& entry : entries) {
-    tokens.push_back(CompletionTokenText(entry.text));
-    token_logprobs.push_back(LogprobValueJson(entry.logprob));
-    json::Value top = json::Value::object();
-    for (const auto& candidate : entry.top) {
-      top[CompletionTokenText(candidate.text)] =
-          LogprobValueJson(candidate.logprob);
+  // The optional generated suffix continues the echoed prompt's byte offsets.
+  for (const auto part : {entries, suffix}) {
+    for (const auto& entry : part) {
+      tokens.push_back(CompletionTokenText(entry.text));
+      token_logprobs.push_back(LogprobValueJson(entry.logprob));
+      json::Value top = json::Value::object();
+      for (const auto& candidate : entry.top) {
+        top[CompletionTokenText(candidate.text)] =
+            LogprobValueJson(candidate.logprob);
+      }
+      // The first token of a text has nothing in front that could give it one.
+      const bool unknown = entry.top.empty() && std::isnan(entry.logprob);
+      top_logprobs.push_back(unknown ? json::Value() : std::move(top));
+      text_offset.push_back(static_cast<long long>(offset));
+      offset += entry.text.size();
     }
-    // The first token of a text has nothing in front that could give it one.
-    const bool unknown = entry.top.empty() && std::isnan(entry.logprob);
-    top_logprobs.push_back(unknown ? json::Value() : std::move(top));
-    text_offset.push_back(static_cast<long long>(offset));
-    offset += entry.text.size();
   }
   json::Value out = json::Value::object();
   out["tokens"] = std::move(tokens);

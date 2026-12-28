@@ -1442,6 +1442,61 @@ void TestCompletionsLogprobsValidation() {
   ExpectStatus(post(R"({"prompt":"hi","logprobs":5})"), 200);
 }
 
+// The route that streams plain text joins it as asked, and every route that
+// takes `stream_interval` refuses a value it does not know.
+void TestStreamIntervalRoutes() {
+  RunningServer server;
+  server.backend->SetOutput("hello");
+  const auto texts = [&](const char* interval) {
+    const std::string response = server.Post(
+        "/v1/completions",
+        std::string(R"({"prompt":"hi","max_tokens":8,"stream":true,)"
+                    R"("stream_interval":)") +
+            interval + "}");
+    ExpectStatus(response, 200);
+    std::vector<std::string> found;
+    std::size_t cursor = 0;
+    while ((cursor = response.find("data: {", cursor)) != std::string::npos) {
+      const auto event = superroc::json::parse(response.substr(
+          cursor + 6, response.find('\n', cursor) - cursor - 6));
+      ++cursor;
+      const auto text = event.find("choices")->items()[0].member_str("text");
+      if (!text.empty())
+        found.push_back(text);
+    }
+    assert(response.find("data: [DONE]") != std::string::npos);
+    return found;
+  };
+  const auto token = texts(R"("token")");
+  std::string whole;
+  for (const auto& text : token)
+    whole += text;
+  assert(whole == "hello");
+  assert(texts("null") == token && texts("1") == token &&
+         texts(R"("step")") == token);
+  assert(texts(R"("end")") == std::vector<std::string>{"hello"} &&
+         texts("100") == std::vector<std::string>{"hello"});
+  for (const char* route :
+       {R"(/v1/completions {"prompt":"hi",)",
+        R"(/v1/chat/completions {"messages":[{"role":"user","content":"hi"}],)",
+        R"(/v1/responses {"input":"hi",)",
+        R"(/v1/messages {"max_tokens":8,"messages":[{"role":"user",)"
+        R"("content":"hi"}],)"}) {
+    const std::string line(route);
+    const auto split = line.find(' ');
+    const auto post = [&](const char* interval) {
+      return server.Post(
+          line.substr(0, split),
+          line.substr(split + 1) + R"("stream_interval":)" + interval + "}");
+    };
+    ExpectStatus(post(R"("step")"), 200);
+    const auto refused = post(R"("often")");
+    ExpectStatus(refused, 400);
+    assert(refused.find("stream_interval") != std::string::npos);
+    ExpectStatus(post("0"), 400);
+  }
+}
+
 // Several prompts, several replies and an echoed prompt in one request; what
 // cannot be done is refused before anything runs.
 void TestCompletionSets() {
@@ -1473,6 +1528,17 @@ void TestCompletionSets() {
       body_of(post(R"({"prompt":"say ","echo":true,"max_tokens":0})"));
   assert(only.find("choices")->items()[0].member_str("text") == "say ");
   assert(server.backend->calls == ++calls);
+  // Replies larger than a socket send buffer must arrive in full.
+  const std::string large(600 * 1024, 'x');
+  server.backend->SetOutput(large);
+  const auto long_reply =
+      body_of(post(R"({"prompt":"a","n":2,"max_tokens":8})"));
+  const auto& long_choices = long_reply.find("choices")->items();
+  assert(long_choices.size() == 2);
+  for (const auto& choice : long_choices)
+    assert(choice.member_str("text") == large);
+  calls += 2;
+  assert(server.backend->calls == calls);
   for (const char* refused :
        {R"({"prompt":["a","b"],"stream":true})",
         R"({"prompt":"a","n":2,"stream":true})",
@@ -1655,7 +1721,8 @@ void TestCompletionsSupportListIsAccepted() {
     "temperature": 0.7, "top_k": 40, "top_p": 0.9, "min_p": 0.05,
     "min_keep": 1, "seed": 7, "repeat_penalty": 1.1, "repeat_last_n": 64,
     "frequency_penalty": 0.1, "presence_penalty": 0.1,
-    "logit_bias": {"5": 1}
+    "logit_bias": {"5": 1},
+    "stream_interval": "token"
   })");
   body["stream_options"] = parse(R"({"include_usage": false})");
   body["stream"] = true;
@@ -3193,6 +3260,9 @@ void TestRawCompletionStreaming() {
   const auto& usage = events[2];
   assert(usage.find("choices")->items().empty());
   assert(usage.find("usage")->member_size("completion_tokens") == 1);
+  assert(timings->member_double("predicted_per_second", -1) == 0.0);
+  assert(usage.find("usage")->member_double("completion_tokens_per_second",
+                                            -1) == 0.0);
   assert(usage.find("usage")->member_size("cached_tokens") == 8);
   assert(response.find("data: [DONE]\n\n") != std::string::npos);
   assert(server.backend->last_ignore_eos);
@@ -5462,6 +5532,115 @@ void TestNoThreadLeft() {
 #endif
 }
 
+// A page of another site, or a site that gives its name the address of this
+// machine, does not reach a server on localhost without a key.
+void TestHostCheck() {
+  const auto ask = [](RunningServer& server, const std::string& headers,
+                      const std::string& start = "GET /health") {
+    return server.Send(start + " HTTP/1.1\r\n" + headers + "\r\n");
+  };
+  RunningServer server;
+  for (const std::string headers :
+       {"", "Host: localhost:8080\r\n", "Host: LOCALHOST\r\n",
+        "Host: ui.localhost.:80\r\n", "Host: 127.0.0.1:8080\r\n",
+        "Host: [::1]:8080\r\n", "Host: 192.168.1.5:8080\r\n",
+        "Host: localhost\r\nOrigin: http://localhost:8377\r\n",
+        "Origin: http://127.0.0.1:13305\r\n", "Origin: http://[::1]:3000\r\n",
+        "Origin: https://ui.localhost\r\n", "Origin: null\r\n",
+        "Origin: vscode-webview://abc\r\n", "Origin: app://-\r\n",
+        "Origin: chrome-extension://abc\r\n"})
+    ExpectStatus(ask(server, headers), 200);
+  for (const std::string headers :
+       {"Origin: https://example.com\r\n", "Origin: HTTP://Example.com:80\r\n",
+        "Host: example.com:8080\r\n", "host: localhost.example.com\r\n",
+        "Host: localhost\r\nHost: example.com\r\n",
+        "Host: 127.0.0.1.example.com\r\n", "Host: localhost@example.com\r\n",
+        "Host: localhost\r\nOrigin: http://192.168.1.5:3000\r\n",
+        "Origin: http://[2001:db8::1]:3000\r\n"}) {
+    for (const std::string start :
+         {"GET /health", "GET /metrics", "GET /", "OPTIONS /v1/models",
+          "POST /v1/chat/completions"})
+      ExpectStatus(ask(server, headers, start), 403);
+  }
+  assert(server.backend->calls == 0);
+  assert(ask(server, "Origin: https://chat.example.com:8443\r\n")
+             .find("--allowed-hosts chat.example.com\"") != std::string::npos);
+  assert(ask(server, "Host: a\x1b[31m\r\n").find("--allowed-hosts NAME\"") !=
+         std::string::npos);
+  const auto anthropic =
+      ask(server, "Origin: https://example.com\r\n", "POST /v1/messages");
+  ExpectStatus(anthropic, 403);
+  assert(anthropic.find("\"type\":\"error\"") != std::string::npos);
+  // The refusal does not wait for the body.
+  const int fd = server.Connect();
+  SendText(fd,
+           "POST /echo HTTP/1.1\r\nOrigin: https://example.com\r\n"
+           "Content-Length: 4000000\r\n\r\n");
+  ExpectStatus(ReadFor(fd, std::chrono::seconds(2)), 403);
+  ::close(fd);
+
+  const std::string page =
+      "Host: chat.example.com\r\nOrigin: https://chat.example.com\r\n";
+  {
+    RunningServer named(
+        {.allowed_hosts = {"other.example", "Chat.Example.com"}});
+    ExpectStatus(ask(named, page), 200);
+    ExpectStatus(ask(named, "Host: example.com\r\n"), 403);
+  }
+  {
+    RunningServer cors({.cors_origin = "https://chat.example.com"});
+    ExpectStatus(ask(cors,
+                     "Host: localhost\r\n"
+                     "Origin: https://chat.example.com\r\n"),
+                 200);
+    ExpectStatus(ask(cors, "Origin: https://example.com\r\n"), 403);
+  }
+  for (const auto& options : std::vector<superroc::server::HttpServerOptions>{
+           {.allowed_hosts = {"*"}},
+           {.cors_origin = "*"},
+           {.api_key = "key"}}) {
+    RunningServer open(options);
+    ExpectStatus(ask(open, page), 200);
+  }
+  RunningServer everywhere({}, false, "0.0.0.0");
+  ExpectStatus(ask(everywhere, page), 200);
+
+  using superroc::server::ParseAllowedHosts;
+  assert(ParseAllowedHosts("a.example,b") ==
+         (std::vector<std::string>{"a.example", "b"}));
+  for (const std::string list : {"", "a,", ",a", "a, b", "a\n"})
+    assert(!ParseAllowedHosts(list));
+}
+
+// A server that nobody asks anything lets the processor sleep, and gives the
+// threads of its last requests back.
+void TestIdleServerSleeps() {
+  RunningServer server;
+  ExpectStatus(server.Send("GET /health HTTP/1.1\r\n\r\n"), 200);
+  const auto wakeups = [] {
+    long total = 0;
+    for (const auto& task :
+         std::filesystem::directory_iterator("/proc/self/task")) {
+      std::ifstream status(task.path() / "status");
+      for (std::string word; status >> word;) {
+        if (word == "voluntary_ctxt_switches:") {
+          long count = 0;
+          status >> count;
+          total += count;
+        }
+      }
+    }
+    return total;
+  };
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const long before = wakeups();
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  const long count = wakeups() - before;
+  Expect(count <= 6, "an idle server woke up " + std::to_string(count) +
+                         " times in two seconds");
+  ExpectStatus(server.Send("GET /health HTTP/1.1\r\n\r\n"), 200);
+}
+
 }  // namespace
 
 int main() {
@@ -5502,6 +5681,7 @@ int main() {
   TestKfdCwsrParser();
   TestCompletionsLogprobsValidation();
   TestCompletionSets();
+  TestStreamIntervalRoutes();
   TestCompletionsLogprobsShape();
   TestCompletionsLogprobsStreamingShape();
   TestCompletionsLogprobsFollowSplitCharacters();
@@ -5554,5 +5734,7 @@ int main() {
   TestRefusedConnectionsDoNotHoldTheOthers();
   TestNoDescriptorLeft();
   TestNoThreadLeft();
+  TestHostCheck();
+  TestIdleServerSleeps();
   std::cout << "HTTP transport checks passed.\n";
 }

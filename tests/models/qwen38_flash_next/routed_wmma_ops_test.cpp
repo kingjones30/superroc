@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/rocm_fp4/fp5_block.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemm.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_moe_group.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
@@ -2586,6 +2588,249 @@ static void CheckPP98(unsigned mode) {
   CheckHip(hipStreamDestroy(st), "free stream");
 }
 
+// Group-two pack: rows 2g and 2g+1 interleave their K blocks.
+std::size_t GroupedBlockOff(std::size_t expert, std::size_t row, std::size_t kb,
+                            std::size_t m, std::size_t k, int stride) {
+  const std::size_t row_bytes = (k / 32) * static_cast<std::size_t>(stride);
+  const std::size_t group = row & ~std::size_t{1};
+  const std::size_t in = row & 1;
+  return expert * m * row_bytes + group * row_bytes +
+         (in + kb * 2) * static_cast<std::size_t>(stride);
+}
+
+struct GroupedExperts {
+  std::vector<std::uint8_t> packed;
+  std::vector<float> values;
+};
+
+GroupedExperts MakeGrouped101(std::size_t e, std::size_t m, std::size_t k,
+                              std::uint32_t seed) {
+  GroupedExperts w;
+  constexpr int stride = 17;
+  w.packed.assign(e * m * (k / 32) * stride, 0);
+  w.values.resize(e * m * k);
+  for (std::size_t expert = 0; expert < e; ++expert) {
+    for (std::size_t row = 0; row < m; ++row) {
+      for (std::size_t kb = 0; kb < k / 32; ++kb) {
+        std::uint8_t* blk =
+            w.packed.data() + GroupedBlockOff(expert, row, kb, m, k, stride);
+        for (int i = 0; i < 16; ++i)
+          blk[i] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFF);
+        blk[16] = static_cast<std::uint8_t>(14 + NextRandom(&seed) % 26);
+        float* dst = w.values.data() + ((expert * m + row) * k) + kb * 32;
+        for (int j = 0; j < 32; ++j) {
+          const int byte = j < 16 ? blk[j] : blk[j - 16];
+          const int nib = j < 16 ? (byte & 0xF) : (byte >> 4);
+          const int code =
+              static_cast<int>(q::fp4_f16::Fp4CodeBiased(nib)) - 32;
+          const std::uint16_t hbits = q::fp4_f16::Fp4Ue4m3ToHalfU16(blk[16]);
+          __half h;
+          std::memcpy(&h, &hbits, 2);
+          dst[j] = static_cast<float>(code) * __half2float(h);
+        }
+      }
+    }
+  }
+  return w;
+}
+
+GroupedExperts MakeGrouped141(std::size_t e, std::size_t m, std::size_t k,
+                              std::uint32_t seed) {
+  GroupedExperts w;
+  constexpr int stride = 21;
+  w.packed.assign(e * m * (k / 32) * stride, 0);
+  w.values.resize(e * m * k);
+  for (std::size_t expert = 0; expert < e; ++expert) {
+    for (std::size_t row = 0; row < m; ++row) {
+      for (std::size_t kb = 0; kb < k / 32; ++kb) {
+        std::uint8_t* blk =
+            w.packed.data() + GroupedBlockOff(expert, row, kb, m, k, stride);
+        std::uint32_t high = 0;
+        for (int j = 0; j < 32; ++j) {
+          const int u = static_cast<int>(NextRandom(&seed) % 32);
+          if (j < 16)
+            blk[j] = static_cast<std::uint8_t>((blk[j] & 0xF0) | (u & 15));
+          else
+            blk[j - 16] = static_cast<std::uint8_t>((blk[j - 16] & 0x0F) |
+                                                    ((u & 15) << 4));
+          if (u & 16)
+            high |= 1U << j;
+        }
+        std::memcpy(blk + 16, &high, 4);
+        blk[20] = static_cast<std::uint8_t>(60 + NextRandom(&seed) % 31);
+        float* dst = w.values.data() + ((expert * m + row) * k) + kb * 32;
+        const double scale = superroc::core::Fp5ScaleOf(blk[20]);
+        for (int j = 0; j < 32; ++j)
+          dst[j] =
+              static_cast<float>(superroc::core::Fp5CodeAt(blk, j) * scale);
+      }
+    }
+  }
+  return w;
+}
+
+void HostGemm(const float* weights, std::size_t m, std::size_t k,
+              const float* x, double* out) {
+  for (std::size_t row = 0; row < m; ++row) {
+    double sum = 0.0;
+    const float* w = weights + row * k;
+    for (std::size_t i = 0; i < k; ++i)
+      sum += static_cast<double>(w[i]) * static_cast<double>(x[i]);
+    out[row] = sum;
+  }
+}
+
+void HostGemm141(const std::uint8_t* packed, std::size_t expert, std::size_t m,
+                 std::size_t k, const float* x, double* out) {
+  constexpr int stride = 21;
+  for (std::size_t row = 0; row < m; ++row) {
+    double sum = 0.0;
+    for (std::size_t kb = 0; kb < k / 32; ++kb) {
+      const std::uint8_t* blk =
+          packed + GroupedBlockOff(expert, row, kb, m, k, stride);
+      const double scale = superroc::core::Fp5ScaleOf(blk[20]);
+      for (int j = 0; j < 32; ++j) {
+        sum += static_cast<double>(superroc::core::Fp5CodeAt(blk, j)) * scale *
+               static_cast<double>(x[kb * 32 + static_cast<std::size_t>(j)]);
+      }
+    }
+    out[row] = sum;
+  }
+}
+
+bool CheckFp5Shape(q::WeightType type, bool pair, std::uint32_t seed) {
+  constexpr std::size_t experts = 256;
+  constexpr std::size_t used = 8;
+  constexpr std::size_t tokens = 32;
+  const std::size_t m = pair ? 512 : 2048;
+  const std::size_t k = pair ? 2048 : 512;
+  const bool fp5 = type == q::WeightType::kQ5_0_ROCMFP5;
+  GroupedExperts gate = fp5 ? MakeGrouped141(experts, m, k, seed)
+                            : MakeGrouped101(experts, m, k, seed);
+  GroupedExperts up =
+      pair ? (fp5 ? MakeGrouped141(experts, m, k, seed ^ 0x9E3779B9U)
+                  : MakeGrouped101(experts, m, k, seed ^ 0x9E3779B9U))
+           : GroupedExperts{};
+  const std::size_t slots = tokens * used;
+  std::vector<std::int32_t> ids(slots);
+  std::uint32_t state = seed ^ 0x5A5A5A5AU;
+  for (std::size_t t = 0; t < tokens; ++t) {
+    std::vector<std::int32_t> chosen;
+    while (chosen.size() < used) {
+      const auto e = static_cast<std::int32_t>(NextRandom(&state) % experts);
+      if (std::find(chosen.begin(), chosen.end(), e) == chosen.end())
+        chosen.push_back(e);
+    }
+    std::copy(chosen.begin(), chosen.end(), ids.begin() + t * used);
+  }
+  std::vector<float> x(tokens * k);
+  for (float& v : x)
+    v = Uniform(&state, 0.16F);
+  std::vector<std::uint32_t> counts(experts, 0);
+  for (std::int32_t e : ids)
+    ++counts[e];
+  std::uint8_t* d_w = Upload(gate.packed);
+  std::uint8_t* d_up = pair ? Upload(up.packed) : nullptr;
+  std::int32_t* d_ids = Upload(ids);
+  std::uint32_t* d_counts = Upload(counts);
+  const std::size_t compact = q::RoutedCompactRows(slots, experts);
+  std::vector<std::int32_t> zeros(compact + experts + 1, 0);
+  std::int32_t* d_bounds = Upload(std::vector<std::int32_t>(experts + 1, 0));
+  std::int32_t* d_cursors = Upload(std::vector<std::int32_t>(experts, 0));
+  std::int32_t* d_rows_token = Upload(zeros);
+  std::int32_t* d_rows_slot = Upload(zeros);
+  q::RoutedCompact(d_ids, d_counts, d_bounds, d_cursors, d_rows_token,
+                   d_rows_slot, static_cast<std::uint32_t>(tokens),
+                   static_cast<std::uint32_t>(used),
+                   static_cast<std::uint32_t>(experts), nullptr);
+  std::vector<__half> x_half(x.size());
+  for (std::size_t i = 0; i < x.size(); ++i)
+    x_half[i] = __float2half(x[i]);
+  const std::uint32_t tile_rows = pair ? 128 : 64;
+  std::vector<std::int32_t> tiles;
+  for (std::size_t e = 0; e < experts; ++e) {
+    const std::uint32_t padded = (counts[e] + 15u) / 16u * 16u;
+    for (std::uint32_t j = 0; j < (padded + tile_rows - 1) / tile_rows; ++j)
+      tiles.push_back(static_cast<std::int32_t>(e | (j << 16)));
+  }
+  __half* d_x = Upload(x_half);
+  std::int32_t* d_tiles = Upload(tiles);
+  std::vector<__half> zero_out(slots * m, __float2half(0.0F));
+  __half* d_out = Upload(zero_out);
+  const bool launched =
+      pair ? q::RoutedGatedF16Gemm(d_w, d_up, type, d_x, d_tiles,
+                                   static_cast<std::uint32_t>(tiles.size()),
+                                   d_bounds, d_rows_token, d_rows_slot, d_out,
+                                   m, k, nullptr, 2)
+           : q::RoutedF16Gemm(d_w, type, d_x, d_tiles,
+                              static_cast<std::uint32_t>(tiles.size()),
+                              tile_rows, d_bounds, d_rows_token, d_rows_slot,
+                              nullptr, nullptr, d_out, m, k, nullptr, 2, 128,
+                              true);
+  if (!launched)
+    throw std::runtime_error("FP5 prompt launch rejected the shape");
+  CheckHip(hipDeviceSynchronize(), "FP5 prompt GEMM");
+  const auto got = Download(d_out, slots * m);
+  double worst = 0.0, scale = 0.0, num = 0.0, den_a = 0.0, den_b = 0.0;
+  std::vector<double> gate_row(m), up_row(m);
+  for (std::size_t s = 0; s < slots; ++s) {
+    const float* xv = x.data() + (s / used) * k;
+    const auto expert = static_cast<std::size_t>(ids[s]);
+    if (fp5) {
+      HostGemm141(gate.packed.data(), expert, m, k, xv, gate_row.data());
+      if (pair)
+        HostGemm141(up.packed.data(), expert, m, k, xv, up_row.data());
+    } else {
+      const float* gw = gate.values.data() + expert * m * k;
+      HostGemm(gw, m, k, xv, gate_row.data());
+      if (pair) {
+        const float* uw = up.values.data() + expert * m * k;
+        HostGemm(uw, m, k, xv, up_row.data());
+      }
+    }
+    for (std::size_t row = 0; row < m; ++row) {
+      double ref = gate_row[row];
+      if (pair) {
+        const double g = gate_row[row];
+        ref = (g / (1.0 + std::exp(-g))) * up_row[row];
+      }
+      const float f = __half2float(got[s * m + row]);
+      if (!std::isfinite(f) || !std::isfinite(ref))
+        throw std::runtime_error("FP5 prompt output is not finite");
+      worst = std::max(worst, OrInf(std::abs(ref - f)));
+      scale = std::max(scale, std::abs(ref));
+      num += f * ref;
+      den_a += static_cast<double>(f) * f;
+      den_b += ref * ref;
+    }
+  }
+  const double cosine = num / std::sqrt(den_a * den_b);
+  std::cout << (fp5 ? "FP5-141" : "FP4-101") << " prompt "
+            << (pair ? "pair" : "down") << " E=" << experts << " m=" << m
+            << " k=" << k << " group=2: worst |F16 - F64| " << worst
+            << ", cosine " << cosine << " (scale " << scale << ")\n";
+  for (void* p : {static_cast<void*>(d_w), static_cast<void*>(d_up),
+                  static_cast<void*>(d_ids), static_cast<void*>(d_counts),
+                  static_cast<void*>(d_bounds), static_cast<void*>(d_cursors),
+                  static_cast<void*>(d_rows_token),
+                  static_cast<void*>(d_rows_slot), static_cast<void*>(d_x),
+                  static_cast<void*>(d_tiles), static_cast<void*>(d_out)}) {
+    if (p)
+      (void)hipFree(p);
+  }
+  Result r{0.0, worst, 0.0, scale, 0.0, 0.0, cosine};
+  return OkFp4(r);
+}
+
+bool CheckFp5Prompt() {
+  bool ok = true;
+  ok = CheckFp5Shape(q::WeightType::kQ4_0_ROCMFP4_FAST, true, 0xF51001U) && ok;
+  ok = CheckFp5Shape(q::WeightType::kQ4_0_ROCMFP4_FAST, false, 0xF51002U) && ok;
+  ok = CheckFp5Shape(q::WeightType::kQ5_0_ROCMFP5, true, 0xF51401U) && ok;
+  ok = CheckFp5Shape(q::WeightType::kQ5_0_ROCMFP5, false, 0xF51402U) && ok;
+  return ok;
+}
+
 int main() {
   if (!superroc::test::StepSetFromEnvironment()) {
     return 99;
@@ -2713,6 +2958,7 @@ int main() {
                 64)) &&
          ok;
     ok = OkFp4VsW8A8(RunFp4VsW8A8(0xF41C0DEU, true)) && ok;
+    ok = CheckFp5Prompt() && ok;
     return ok ? 0 : 1;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -20,6 +20,7 @@
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/dflash/draft_vocab_gate.hpp"
+#include "src/models/qwen/hip/dflash/skipped_history.hpp"
 #include "src/models/qwen/hip/dflash/value_width.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/tokenizer.hpp"
@@ -408,6 +409,7 @@ private:
   std::shared_ptr<const QwenDFlashGpuModel> model_;
   std::uint32_t max_context_{4096};
   std::uint32_t injected_context_len_{0};
+  DFlashSkippedHistory skipped_history_;
   /// Rows committed but not projected yet (StageDeviceRows).
   static constexpr std::uint32_t kStagedRows = 64;
   float* d_staged_{nullptr};

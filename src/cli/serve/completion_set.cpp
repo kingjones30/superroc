@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/logprobs_json.hpp"
 #include "src/core/utf8.hpp"
 
@@ -59,13 +60,7 @@ void AddRun(const Backend::Result& run, bool prompt, Backend::Result* total) {
     total->prompt_tokens += run.prompt_tokens;
     total->cached_prompt_tokens += run.cached_prompt_tokens;
   }
-  total->completion_tokens += run.completion_tokens;
-  total->prefill_tokens += run.prefill_tokens;
-  total->prefill_ms += run.prefill_ms;
-  total->decode_ms += run.decode_ms;
-  total->draft_rounds += run.draft_rounds;
-  total->draft_tokens += run.draft_tokens;
-  total->draft_accepted_tokens += run.draft_accepted_tokens;
+  AddGenerationWork(run, total);
   total->mean_inter_token_ms =
       std::max(total->mean_inter_token_ms, run.mean_inter_token_ms);
   total->max_inter_token_ms =
@@ -87,23 +82,29 @@ public:
 
   CompletionSetReply Run() {
     reply_.choices = json::Value::array();
+    if (set_.echo && set_.sampling.logprobs)
+      scores_ = backend_.scored_texts();
     // Several sessions answer several prompts at once.
     const std::size_t together =
         std::max<std::size_t>(1, backend_.session_states().size());
     for (const auto& prompt : set_.prompts) {
-      Echo echo;
-      if (set_.echo)
-        echo.text = prompt.ids ? backend_.detokenize(prompt.tokens).value_or("")
-                               : prompt.text;
+      // All copies of a prompt use the same immutable text and scores.
+      std::shared_ptr<Echo> echo;
       const bool scores = set_.echo && set_.sampling.logprobs;
-      if (scores && !Score(TokensOf(backend_, prompt), &echo))
-        return std::move(reply_);
+      if (set_.echo) {
+        echo = std::make_shared<Echo>();
+        echo->text = prompt.ids
+                         ? backend_.detokenize(prompt.tokens).value_or("")
+                         : prompt.text;
+        if (scores && !Score(TokensOf(backend_, prompt), echo.get()))
+          return std::move(reply_);
+      }
       if (!set_.generate) {
         reply_.total.prompt_tokens += prompt.ids
                                           ? prompt.tokens.size()
                                           : backend_.count_tokens(prompt.text);
         for (std::size_t copy = 0; copy < set_.copies; ++copy)
-          AddChoice(echo, nullptr);
+          AddChoice(echo.get(), nullptr);
         continue;
       }
       for (std::size_t copy = 0; copy < set_.copies; ++copy) {
@@ -120,16 +121,22 @@ public:
     while (!running_.empty())
       if (!FinishOldest())
         break;
+    if (scores_ && !reply_.total.cancelled &&
+        scores_ != backend_.scored_texts())
+      throw TextGenerationError(
+          TextGenerationErrorCode::kSchedulerStopping,
+          "model changed while scoring, retry the request");
     return std::move(reply_);
   }
 
 private:
   struct Echo {
     std::string text;
-    std::vector<Report> reports;
+    ScoredTexts::Scores reports;
+    std::size_t hidden{0};
   };
   struct Running {
-    Echo echo;
+    std::shared_ptr<const Echo> echo;
     std::shared_ptr<Backend::GenerationRequest> request;
     bool first;
   };
@@ -161,7 +168,7 @@ private:
       return false;
     }
     AddRun(result, run.first, &reply_.total);
-    AddChoice(run.echo, &result);
+    AddChoice(run.echo.get(), &result);
     return true;
   }
 
@@ -169,16 +176,23 @@ private:
   // gets the text's own token as the reply. False when the client left.
   bool Score(const Tokens& prompt, Echo* echo) {
     const auto& tokens = prompt.all;
+    // Empty text on a model without a BOS has no token to score.
+    if (tokens.empty())
+      return true;
     if (const auto context = backend_.max_context();
         context > 0 && tokens.size() > context)
       throw std::length_error(
           "the prompt has " + std::to_string(tokens.size()) +
           " tokens, but the context holds " + std::to_string(context));
     const auto top_n = set_.sampling.logprobs_top_n;
-    auto& known = backend_.scored_texts();
+    auto& known = *scores_;
     std::vector<Report> reports;
-    if (set_.cache_prompt)
-      reports = known.Find(tokens, top_n);
+    echo->hidden = prompt.hidden;
+    if (set_.cache_prompt) {
+      echo->reports = known.Find(tokens, top_n, reports);
+      if (echo->reports)
+        return true;
+    }
     if (reports.empty()) {
       // Nothing stands in front of the first token.
       Report& first = reports.emplace_back();
@@ -186,7 +200,8 @@ private:
       first.logprob = std::numeric_limits<double>::quiet_NaN();
       first.text = backend_.detokenize(std::span(tokens).first(1)).value_or("");
     }
-    if (reports.size() < tokens.size()) {
+    const bool extend = reports.size() < tokens.size();
+    if (extend) {
       const auto split =
           tokens.begin() + static_cast<std::ptrdiff_t>(reports.size());
       sampling::SamplingConfig reading;
@@ -206,6 +221,7 @@ private:
           result.token_logprobs.size() == result.tokens.size();
       // The text was read, not written.
       result.completion_tokens = 0;
+      result.reasoning_tokens = 0;
       if (finished_)
         finished_(result);
       if (result.cancelled) {
@@ -223,28 +239,30 @@ private:
             backend_.detokenize(std::span(result.tokens).subspan(i, 1))
                 .value_or(std::move(report.text));
       }
-      if (set_.cache_prompt)
-        known.Keep(tokens, reports, top_n);
     }
-    echo->reports.assign(
-        std::make_move_iterator(reports.begin() +
-                                static_cast<std::ptrdiff_t>(prompt.hidden)),
-        std::make_move_iterator(reports.end()));
+    echo->reports =
+        std::make_shared<const std::vector<Report>>(std::move(reports));
+    if (extend && set_.cache_prompt)
+      known.Keep(tokens, echo->reports, top_n);
     return true;
   }
 
-  void AddChoice(const Echo& echo, const Backend::Result* result) {
+  void AddChoice(const Echo* echo, const Backend::Result* result) {
     json::Value choice = json::Value::object();
-    choice["text"] = core::Utf8Decoder{}.Push(
-        echo.text + (result != nullptr ? result->text : std::string()), true);
+    std::string text;
+    if (echo)
+      text = echo->text;
+    if (result)
+      text += result->text;
+    choice["text"] = core::Utf8Decoder{}.Push(text, true);
     choice["index"] = static_cast<long long>(reply_.choices.items().size());
     choice["logprobs"] = json::Value();
     if (set_.sampling.logprobs) {
-      auto reports = echo.reports;
-      if (result != nullptr)
-        reports.insert(reports.end(), result->token_logprobs.begin(),
-                       result->token_logprobs.end());
-      choice["logprobs"] = CompletionLogprobsJson(reports);
+      using Reports = std::span<const Report>;
+      choice["logprobs"] = CompletionLogprobsJson(
+          echo && echo->reports ? Reports(*echo->reports).subspan(echo->hidden)
+                                : Reports{},
+          0, result ? Reports(result->token_logprobs) : Reports{});
     }
     const bool limited =
         result == nullptr ||
@@ -257,6 +275,7 @@ private:
   const CompletionSet& set_;
   const std::function<void(const Backend::Result&)>& finished_;
   std::deque<Running> running_;
+  std::shared_ptr<ScoredTexts> scores_;
   CompletionSetReply reply_;
 };
 

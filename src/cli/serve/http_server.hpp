@@ -16,6 +16,7 @@
 
 #include "src/cli/serve/environment.hpp"
 #include "src/cli/serve/generation_metrics.hpp"
+#include "src/cli/serve/host_check.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/core/json.hpp"
 
@@ -154,6 +155,9 @@ struct HttpServerOptions {
   /// Origin allowed by the CORS response headers. Empty (the default) sends
   /// no CORS headers at all.
   std::string cors_origin;
+  /// Further host names for a server on a loopback address without a key; "*"
+  /// lets every name and every web page in (see HostCheck).
+  std::vector<std::string> allowed_hosts;
   // Bound slowloris and huge-header resource use.
   std::chrono::seconds header_deadline{30};
   std::size_t body_min_bytes_per_second{65536};
@@ -225,6 +229,7 @@ private:
   std::shared_ptr<ImageService> images_;
   HttpServerOptions options_;
   std::string api_key_hash_;
+  HostCheck host_check_;
   int listen_fd_ = -1;
   std::atomic<bool> stopped_{false};
   std::atomic<bool> device_lost_reported_{false};

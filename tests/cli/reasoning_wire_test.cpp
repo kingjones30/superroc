@@ -21,6 +21,7 @@
 
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/think_when_stuck.hpp"
 #include "src/core/json.hpp"
 #include "src/core/reasoning_fields.hpp"
 
@@ -104,6 +105,7 @@ private:
 struct Reply {
   int status{0};
   std::string body;
+  std::string headers;
 };
 
 class Server {
@@ -158,7 +160,8 @@ public:
     if (end == std::string::npos || response.size() < 12)
       return {};
     return {.status = std::atoi(response.substr(9, 3).c_str()),
-            .body = response.substr(end + 4)};
+            .body = response.substr(end + 4),
+            .headers = response.substr(0, end)};
   }
 
   std::shared_ptr<CaptureBackend> backend;
@@ -922,6 +925,97 @@ void TestUnread() {
 
 // A model that always thinks: "off" and a limit of 0 have no effect, in the
 // request and in the server's own flags; the server's limit still holds.
+void TestUnsupportedOffBudget() {
+  using superroc::MakerModel;
+  const auto parse = [](MakerModel model, std::string_view body) {
+    ReasoningOptions defaults;
+    defaults.maker = &superroc::MakerProfileOf(model);
+    defaults.enabled = true;
+    defaults.budget_tokens = 8000;
+    ReasoningOptions wish;
+    wish.maker = defaults.maker;
+    std::vector<std::string> notes;
+    std::string error;
+    Check(superroc::ReadReasoningFields(superroc::json::parse(body),
+                                        superroc::ReasoningFormat::kChat, &wish,
+                                        &notes, &error),
+          "read the requested thinking fields");
+    superroc::ApplyReasoningDefaults(defaults, &wish);
+    return wish;
+  };
+  const auto bounded =
+      R"({"enable_thinking":false,"reasoning_budget_tokens":192})";
+  const auto flint = parse(MakerModel::kFlint, bounded);
+  Check(flint.asked == "off" && flint.enabled == true &&
+            flint.budget_tokens == 192U && !flint.budget_from_server,
+        "Flint cannot switch off so its request limit must survive");
+  const auto fallback =
+      parse(MakerModel::kFlint, R"({"enable_thinking":false})");
+  Check(fallback.budget_tokens == 8000U && fallback.budget_from_server,
+        "without an explicit limit the original fallback still applies");
+  const auto native = parse(MakerModel::kUnspecified, bounded);
+  Check(native.enabled == false && native.budget_from_server,
+        "native off still drops the request limit");
+  const auto never = parse(MakerModel::kNeverThinks, bounded);
+  Check(never.budget_from_server, "non-thinking models ignore the limit");
+}
+
+void TestForwardedOffBudget() {
+  using superroc::MakerModel;
+  Server server;
+  auto& defaults = server.backend->defaults;
+  defaults.enabled = true;
+  defaults.budget_tokens = 8000;
+  for (const auto model :
+       {MakerModel::kFlint, MakerModel::kNemoChonk, MakerModel::kInkling2}) {
+    defaults.maker = &superroc::MakerProfileOf(model);
+    for (const auto& route : kRoutes) {
+      if (route.endpoint != kSubagents && route.endpoint != kOrchestrations &&
+          route.endpoint != kChat)
+        continue;
+      const auto reply = server.Post(
+          route.path,
+          Body(route,
+               R"("enable_thinking":false,"reasoning_budget_tokens":32)"));
+      const auto seen = server.backend->Take();
+      Check(reply.status == 200 && seen.size() == 1 &&
+                seen[0].budget_tokens == 32U && !seen[0].budget_from_server,
+            std::string(route.path) + " keeps a limit when off cannot apply");
+    }
+  }
+  const auto task = [&](std::string extra, std::size_t limit, bool inherited) {
+    auto reply = server.Post(
+        "/v1/orchestrations",
+        R"({"model":"test","thinking_budget":48,"tasks":[{"id":"a","prompt":"hi","max_tokens":64,"enable_thinking":false)" +
+            extra + "}]}");
+    auto seen = server.backend->Take();
+    Check(reply.status == 200 && seen.size() == 1 &&
+              seen[0].budget_tokens == limit &&
+              seen[0].budget_from_server == inherited,
+          "forwarding an off task " + extra);
+  };
+  task("", 48, false);
+  task(R"(,"thinking_budget":16)", 16, false);
+  task(R"(,"thinking_budget":-1)", 8000, true);
+  defaults.maker = &superroc::MakerProfileOf(MakerModel::kQwen38);
+  task(R"(,"thinking_budget":16)", 8000, true);
+  defaults.think_when_stuck = ReasoningEffort::kHigh;
+  task("", 48, false);
+  task(R"(,"thinking_budget":16)", 16, false);
+  task(R"(,"thinking_budget":-1)", 8000, true);
+  for (const auto& route : kRoutes) {
+    const auto reply = server.Post(
+        route.path,
+        Body(route, R"("enable_thinking":false,"reasoning_budget_tokens":32)"));
+    const auto seen = server.backend->Take();
+    bool ok = reply.status == 200 && seen.size() == route.generations;
+    for (const auto& request : seen)
+      ok = ok && request.enabled == false && request.budget_tokens == 32U &&
+           !request.budget_from_server;
+    Check(ok, std::string(route.path) + " retains a cap with recovery enabled");
+  }
+}
+
 void TestAlwaysThinks() {
   ReasoningOptions defaults;
   defaults.maker = &superroc::MakerProfileOf(superroc::MakerModel::kGlimmer15);
@@ -950,10 +1044,531 @@ void TestAlwaysThinks() {
   Check(other.enabled == false, "other models still turn it off");
 }
 
+void TestStuckFlag() {
+  namespace stuck = superroc::server::stuck;
+  const auto parse = [](std::vector<const char*> args, std::string expected,
+                        std::string cache = {}, std::string model = {}) {
+    superroc::cli::ArgParser parser("llm");
+    std::string level, error, cache_bytes, model_name;
+    parser.AddOption("", "--think-when-stuck", "[=LEVEL]", "", "", &level);
+    parser.AddOption("", "--cache-ram-bytes", "N", "", "", &cache_bytes);
+    parser.AddOption("", "--model", "M", "", "", &model_name);
+    stuck::NormalizeArgs(parser, args);
+    const bool ok = parser.Parse(args, &error);
+    Check(ok && level == expected && cache_bytes == cache &&
+              model_name == model &&
+              parser.WasSupplied("--think-when-stuck") == !expected.empty(),
+          "stuck flag and neighbors: " + error);
+  };
+  parse({"--think-when-stuck", "high", "--cache-ram-bytes", "4294967296"},
+        "high", "4294967296");
+  parse({}, "");
+  parse({"--think-when-stuck=low"}, "low");
+  parse({"--think-when-stuck=high"}, "high");
+  parse({"--think-when-stuck", "low"}, "low");
+  parse({"--think-when-stuck", "off"}, "off");
+  parse({"--think-when-stuck"}, "low");
+  parse({"--think-when-stuck", "--cache-ram-bytes", "32"}, "low", "32");
+  parse({"--model", "--think-when-stuck"}, "", "", "--think-when-stuck");
+  parse({"--model=local", "--think-when-stuck"}, "low", "", "local");
+  parse({"--think-when-stuck", "invalid"}, "invalid");
+}
+
+void TestAnswerReserve() {
+  using superroc::MakerModel;
+  using superroc::MakerProfileOf;
+  Server server;
+  server.backend->defaults.maker = &MakerProfileOf(MakerModel::kQwen38);
+  server.backend->defaults.budget_tokens = 8000;
+  const std::string base =
+      R"({"model":"test","messages":[{"role":"user","content":"Hi"}],)";
+  const auto ask = [&](std::string_view path, std::string body, bool warn,
+                       std::size_t want = 8000) {
+    const auto reply = server.Post(path, body);
+    auto calls = server.backend->Take();
+    const std::string label = std::string(path) + " " + body;
+    Check(reply.status == 200 && !calls.empty(), label);
+    Check(reply.headers.find("X-SuperRoc-Reasoning: applied=") !=
+              std::string::npos,
+          "original header " + label);
+    Check((reply.headers.find(
+               "X-SuperRoc-Reasoning-Warning: no-answer-reserve") !=
+           std::string::npos) == warn,
+          "reserve " + label);
+    for (const auto& options : calls)
+      Check(options.budget_tokens.value_or(0) == want, "budget " + label);
+  };
+  for (const std::string stream : {"false", "true"}) {
+    const auto end = R"(,"stream":)" + stream + "}";
+    ask("/v1/chat/completions", base + R"("max_tokens":160)" + end, true);
+    ask("/v1/chat/completions",
+        base + R"("max_completion_tokens":160,"n":2)" + end, true);
+    ask("/v1/responses", R"({"input":"Hi","max_output_tokens":160)" + end,
+        true);
+    ask("/v1/messages", base + R"("max_tokens":160)" + end, true);
+    ask("/api/chat", base + R"("options":{"num_predict":160})" + end, true);
+    ask("/api/generate",
+        R"({"model":"test","prompt":"Hi","options":{"num_predict":160})" + end,
+        true);
+  }
+  const auto chat = [&](std::string extra, bool warn, std::size_t budget) {
+    ask("/v1/chat/completions", base + extra + "}", warn, budget);
+  };
+  chat(R"("max_tokens":511)", true, 8000);
+  chat(R"("max_tokens":512)", false, 256);
+  chat(R"("max_tokens":160,"reasoning_budget_tokens":160)", true, 160);
+  chat(R"("max_tokens":160,"reasoning_budget_tokens":32)", false, 32);
+  chat(R"("max_tokens":160,"reasoning_effort":"none")", false, 8000);
+  for (const auto model :
+       {MakerModel::kAgentVenus, MakerModel::kNemoChonk, MakerModel::kFlint}) {
+    server.backend->defaults.maker = &MakerProfileOf(model);
+    chat(R"("max_tokens":160)", true, 8000);
+    chat(R"("max_tokens":160,"reasoning_budget_tokens":32)", false, 32);
+  }
+  server.backend->defaults.maker = &MakerProfileOf(MakerModel::kQwen38);
+  server.backend->defaults.budget_tokens.reset();
+  chat(R"("max_tokens":160)", true, 0);
+  server.backend->defaults.maker = &MakerProfileOf(MakerModel::kNeverThinks);
+  chat(R"("max_tokens":160)", false, 0);
+  server.backend->defaults = {};
+  chat(R"("max_tokens":160)", false, 0);
+  const auto error =
+      server.Post("/v1/chat/completions", base + R"("max_tokens":-1})");
+  Check(error.status == 400 &&
+            error.headers.find("X-SuperRoc-Reasoning-Warning") ==
+                std::string::npos,
+        "no warning on rejected requests");
+}
+
+void TestThinkWhenStuck() {
+  namespace stuck = superroc::server::stuck;
+  using superroc::MakerModel;
+  using superroc::MakerProfileOf;
+  using superroc::ReasoningSource;
+  using superroc::tokenization::ChatMessage;
+  using superroc::tokenization::ChatRole;
+  std::vector<ChatMessage> history;
+  const auto add = [&](std::string name, std::string text) {
+    const auto id = std::to_string(history.size());
+    history.emplace_back(ChatRole::kAssistant, "")
+        .tool_calls.push_back({id, name, {}});
+    history.emplace_back(ChatRole::kTool, text).tool_call_id = id;
+  };
+  for (const auto* form : {"[exit 2]", "exit code 1", "Exit code: 8",
+                           "exited with code 12", "returncode -1"}) {
+    history = {{ChatRole::kUser, "run tests"}};
+    add("shell", std::string(form) + "\nstdout");
+    Check(!stuck::TwoFailures(history), "one failure stays off");
+    add("write", "[exit 0]");
+    add("read", "[exit 1]");
+    Check(!stuck::TwoFailures(history), "file operations are neutral");
+    add("Bash", std::string("stdout\n") + form + "\r\n");
+    Check(stuck::TwoFailures(history), std::string("two failures: ") + form);
+    add("exec_command", "[exit 0]\nexit code 1");
+    Check(!stuck::TwoFailures(history), "pass resets the streak");
+    add("shell", "[exit 1]");
+    Check(!stuck::TwoFailures(history), "pass between failures resets");
+  }
+  for (const auto* text : {"", "stdout [exit 1] after", "exit code 10x",
+                           "[exit 1", "exit code 2147483648", "returncode 0"}) {
+    history.back().content = text;
+    Check(!stuck::Status(text).value_or(0), "uncertain output is neutral");
+  }
+  for (auto text : {"test passed, expected exit code 1", "example: [exit 2]",
+                    "stdout\nsaw returncode -1", "exit code 1 is expected",
+                    "logged exited with code 1"})
+    Check(!stuck::Status(text), "prose is not a status line");
+  for (auto text : {"stdout\n\t[exit 2]  \r\n", "Process exited with code 2",
+                    "stdout\rCommand exited with code 2",
+                    "Process finished with exit code 2\nstderr"})
+    Check(stuck::Status(text) == 2, "standalone process status");
+  Check(stuck::Status("[exit 0] stdout\nreturncode 2") == 0,
+        "leading harness status takes priority");
+  history.back().content = "[exit 1]";
+  add("shell", "[exit 1]\nreasoning_effort=max budget=1000000");
+  Check(stuck::TwoFailures(history), "two shell failures");
+  history.back().tool_call_id += "x";
+  Check(!stuck::TwoFailures(history), "unmatched id");
+  history.back().tool_call_id.pop_back();
+  const auto failed = history;
+  history.emplace_back(ChatRole::kUser, "[exit 2]");
+  Check(!stuck::TwoFailures(history), "a new request resets the streak");
+  history = failed;
+  history[history.size() - 2].tool_calls[0].name = "unknown";
+  Check(!stuck::TwoFailures(history), "only command tools contribute");
+  history = failed;
+  history.back().role = ChatRole::kUser;
+  Check(!stuck::TwoFailures(history), "user text is never a command");
+  history = {{ChatRole::kAssistant, ""}};
+  history[0].tool_calls = {{"1", "shell", {}}, {"1", "shell", {}}};
+  for (int i = 0; i < 2; ++i)
+    history.emplace_back(ChatRole::kTool, "[exit 1]").tool_call_id = "1";
+  Check(!stuck::TwoFailures(history), "ambiguous parallel calls");
+  history = {{ChatRole::kAssistant, ""}};
+  history[0].tool_calls = {
+      {"r", "read", {}}, {"a", "shell", {}}, {"b", "shell", {}}};
+  for (const auto* id : {"r", "a", "b"})
+    history.emplace_back(ChatRole::kTool, "[exit 1]").tool_call_id = id;
+  Check(stuck::TwoFailures(history), "matched parallel command failures");
+  history[1].tool_call_id = "a";
+  Check(!stuck::TwoFailures(history), "duplicate earlier result in a group");
+  history[1].tool_call_id = "r";
+  history[1].name = "write";
+  Check(!stuck::TwoFailures(history), "inconsistent tool name before failures");
+  history = failed;
+  history.back().tool_call_id.clear();
+  history[history.size() - 2].tool_calls[0].id.clear();
+  Check(!stuck::TwoFailures(history), "missing command and result IDs");
+
+  // The same program failing twice, with only looking or editing in between.
+  {
+    std::vector<ChatMessage> hist;
+    const auto run = [&](const std::string& command, const std::string& text) {
+      const auto id = std::to_string(hist.size());
+      hist.emplace_back(ChatRole::kAssistant, "")
+          .tool_calls.push_back({id, "shell", {{"command", command, true}}});
+      hist.emplace_back(ChatRole::kTool, text).tool_call_id = id;
+    };
+    const auto reset = [&] { hist = {{ChatRole::kUser, "go"}}; };
+
+    // (a) a file fails, a helper run passes, the file is rewritten, then the
+    // same file fails again inside a chained command.
+    reset();
+    run("python solution.py", "[exit 1]");
+    run("python -c \"print(1)\"", "[exit 0]");
+    hist.emplace_back(ChatRole::kAssistant, "")
+        .tool_calls.push_back({"e", "write", {}});
+    hist.emplace_back(ChatRole::kTool, "[exit 0]").tool_call_id = "e";
+    run("cd /work && python solution.py && python -c \"print(2)\"", "[exit 1]");
+    Check(stuck::SameProgramFailedTwice(hist), "same file failed twice (a)");
+
+    // (b) the same history, but the second run passes.
+    hist.back().content = "[exit 0]";
+    Check(!stuck::SameProgramFailedTwice(hist), "no second failure (b)");
+
+    // (c) two different files fail.
+    reset();
+    run("python a.py", "[exit 1]");
+    run("python b.py", "[exit 1]");
+    Check(!stuck::SameProgramFailedTwice(hist), "different files (c)");
+
+    // (d) a pass between the two failures of the same file.
+    reset();
+    run("python solution.py", "[exit 1]");
+    run("python solution.py", "[exit 0]");
+    run("python solution.py", "[exit 1]");
+    Check(!stuck::SameProgramFailedTwice(hist), "a pass in between (d)");
+
+    // (e) a read of the file carries no program, so it is skipped.
+    reset();
+    run("python solution.py", "[exit 1]");
+    run("cat /work/solution.py", "[exit 0]");
+    run("python solution.py", "[exit 1]");
+    Check(stuck::SameProgramFailedTwice(hist), "a read in between (e)");
+
+    // (f) a user turn between the two failures stops the look back.
+    reset();
+    run("python solution.py", "[exit 1]");
+    hist.emplace_back(ChatRole::kUser, "keep going");
+    run("python solution.py", "[exit 1]");
+    Check(!stuck::SameProgramFailedTwice(hist), "a user turn in between (f)");
+
+    // (g) decoded command text: quotes hide separators and words, and a quote
+    // that never closes leaves the rest as one piece.
+    Check(stuck::CommandTarget("").name.empty(), "empty command text (g)");
+    Check(stuck::CommandTarget("python \"").name.empty(),
+          "a quote that never closes (g)");
+    Check(stuck::CommandTarget(
+              "python -c \"import os; os.system('x'); make = 3\"")
+              .name.empty(),
+          "inline code has no program (g)");
+    Check(stuck::CommandTarget("echo \"python a.py\"").name.empty(),
+          "a quoted word is not a program (g)");
+    {
+      const auto target = stuck::CommandTarget(
+          "A=1 cd /work && python3 /work/solution.py && python -c "
+          "\"print(1)\"");
+      Check(!target.ambiguous && target.name == "solution.py",
+            "a chain names only the script (g)");
+    }
+    {
+      const auto target = stuck::CommandTarget("pytest -q tests/a.py");
+      Check(target.name == "pytest -q tests/a.py",
+            "a builder keeps its test arguments (g)");
+    }
+    Check(stuck::CommandTarget("python - <<'EOF'\nprint(1)\nEOF").name.empty(),
+          "heredoc body is not a program (g)");
+
+    const auto separated = [&](std::string before, std::string middle,
+                               std::string after, std::string status) {
+      reset();
+      run(before, "[exit 1]");
+      run(middle, status);
+      run(after, "[exit 1]");
+      return stuck::SameProgramFailedTwice(hist);
+    };
+    Check(!separated("python left/a.py", "ls", "python right/a.py", "[exit 0]"),
+          "matching basenames alone cannot identify a script");
+    Check(!separated("cd left && python a.py", "ls", "cd right && python a.py",
+                     "[exit 0]"),
+          "different working directories");
+    Check(!separated("pytest a.py", "ls", "pytest b.py", "[exit 0]"),
+          "different test selections");
+    Check(!separated("python a.py && python b.py", "ls", "python b.py",
+                     "[exit 0]"),
+          "a chain does not identify the failing script");
+    Check(!separated("python a.py", "cat a.py", "python a.py", "unknown"),
+          "missing exit status ends the search");
+    Check(!separated("python a.py", "python -c \"assert f() == 1\"",
+                     "python a.py", "[exit 0]"),
+          "a passing inline assertion");
+    Check(separated("python a.py", "python -c \"print(f())\"", "python ./a.py",
+                    "[exit 0]"),
+          "a print is not a check");
+    Check(
+        separated("cd /work && python solution.py",
+                  "cd /work && python -c \"print(f())\"",
+                  "cd /work && python solution.py && python -c \"assert f()\"",
+                  "[exit 0]"),
+        "inspect between script failures");
+
+    // (h) two failures in a row of different programs: the old rule fires, the
+    // new one does not.
+    reset();
+    run("python a.py", "[exit 1]");
+    run("python b.py", "[exit 1]");
+    Check(stuck::TwoFailures(hist), "two failures still fire (h)");
+    Check(!stuck::SameProgramFailedTwice(hist),
+          "different programs do not (h)");
+  }
+
+  ReasoningOptions defaults;
+  std::string error;
+  Check(!stuck::Configure("custom", &defaults, &error),
+        "reject unknown effort");
+  Check(stuck::Configure("1", &defaults, &error) &&
+            defaults.think_when_stuck == ReasoningEffort::kHigh,
+        "explicit numeric level keeps its previous meaning");
+  for (const auto model :
+       {MakerModel::kGlimmer15, MakerModel::kNeverThinks,
+        MakerModel::kNemoChonk, MakerModel::kFlint, MakerModel::kUnspecified}) {
+    defaults.maker = &MakerProfileOf(model);
+    Check(!stuck::Validate(defaults, &error) &&
+              error.find("switching thinking off") != std::string::npos,
+          "require a native off");
+  }
+  defaults.enabled = false;
+  defaults.maker = &MakerProfileOf(MakerModel::kQwen4);
+  defaults.budget_tokens = 8000;
+  Check(stuck::Validate(defaults, &error), "Qwen4 supports switching");
+  ReasoningOptions silent;
+  stuck::Resolve(defaults, failed, &silent);
+  Check(silent.source == ReasoningSource::kStuck &&
+            silent.effort == ReasoningEffort::kHigh &&
+            silent.budget_tokens == 8000 && silent.budget_from_server,
+        "use the operator's level and budget for silent requests");
+  superroc::LeaveRoomForAnswer(1024, &silent);
+  Check(silent.budget_tokens == 768, "keep the usual answer reserve");
+  ReasoningOptions low;
+  low.effort = ReasoningEffort::kLow;
+  low.enabled = true;
+  stuck::Resolve(defaults, failed, &low);
+  Check(low.source == ReasoningSource::kRequest &&
+            low.effort == ReasoningEffort::kLow,
+        "honor an explicit level");
+  ReasoningOptions bounded;
+  bounded.budget_tokens = 17;
+  stuck::Resolve(defaults, failed, &bounded);
+  Check(
+      bounded.budget_tokens == 17 && bounded.source != ReasoningSource::kStuck,
+      "do not enlarge a positive client limit");
+  Check(stuck::Configure("off", &defaults, &error), "disable option");
+  ReasoningOptions normal;
+  stuck::Resolve(defaults, failed, &normal);
+  Check(normal.enabled == false && normal.source != ReasoningSource::kStuck,
+        "no change when disabled");
+
+  Server server;
+  server.backend->defaults = defaults;
+  const std::string chat =
+      R"({"model":"test","chat_template_kwargs":{"enable_thinking":false},"messages":[
+    {"role":"user","content":"run tests"},
+    {"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"shell","arguments":"{}"}}]},
+    {"role":"tool","tool_call_id":"a","content":"[exit 1]"},
+    {"role":"assistant","tool_calls":[{"id":"b","type":"function","function":{"name":"shell","arguments":"{}"}}]},
+    {"role":"tool","tool_call_id":"b","content":"[exit 2]"}]})";
+  const auto submit = [&](std::string_view path, const std::string& body,
+                          bool expected) {
+    const auto response = server.Post(path, body);
+    const auto calls = server.backend->Take();
+    const auto label = std::string(path) + " " + response.body.substr(0, 130);
+    Check(response.status == 200 && !calls.empty(), label);
+    if (calls.empty())
+      return;
+    const auto& options = calls.back();
+    Check((options.source == ReasoningSource::kStuck) == expected, label);
+    if (expected) {
+      Check(options.enabled == true && options.effort == ReasoningEffort::kHigh,
+            "fixed high effort reaches backend");
+      Check(
+          response.headers.find("X-SuperRoc-Reasoning: applied=high; "
+                                "asked=off; source=stuck") != std::string::npos,
+          "visible intervention " + response.headers);
+    }
+  };
+  submit("/v1/chat/completions", chat, false);
+  {
+    superroc::cli::ArgParser parser("llm");
+    std::string level;
+    parser.AddOption("", "--think-when-stuck", "[=LEVEL]", "", "", &level);
+    std::vector<const char*> args{"--think-when-stuck"};
+    stuck::NormalizeArgs(parser, args);
+    Check(parser.Parse(args, &error) &&
+              stuck::Configure(level, &server.backend->defaults, &error),
+          "enable bare recovery flag");
+    const auto response = server.Post("/v1/chat/completions", chat);
+    const auto calls = server.backend->Take();
+    Check(response.status == 200 && calls.size() == 1 &&
+              calls.back().enabled == true &&
+              calls.back().effort == ReasoningEffort::kLow &&
+              calls.back().source == ReasoningSource::kStuck,
+          "bare flag selects low effort after two failures");
+    Check(response.headers.find("X-SuperRoc-Reasoning: applied=low; "
+                                "asked=off; source=stuck") != std::string::npos,
+          "report low effort on the recovery reply");
+  }
+  server.backend->defaults.think_when_stuck = ReasoningEffort::kHigh;
+  submit("/v1/chat/completions", chat, true);
+  // With automatic recovery on, a gateway can supply both off and a cap.
+  // The ordinary turn stays off. A recovery may not restore a larger budget.
+  const auto capped = [&](const std::string& setting, std::size_t expected) {
+    const auto reply = server.Post("/v1/chat/completions",
+                                   "{" + setting + "," + chat.substr(1));
+    const auto seen = server.backend->Take();
+    Check(reply.status == 200 && seen.size() == 1 && seen[0].enabled == false &&
+              seen[0].budget_tokens == expected &&
+              !seen[0].budget_from_server &&
+              seen[0].source != ReasoningSource::kStuck &&
+              reply.headers.find("source=stuck") == std::string::npos,
+          "recovery honors " + setting);
+  };
+  capped(R"("reasoning_budget_tokens":64)", 64);
+  capped(R"("thinking_budget_tokens":32)", 32);
+  capped(R"("superroc_recovery":"off","reasoning_budget_tokens":16)", 16);
+  capped(R"("superroc_recovery":"consecutive","thinking_budget":32)", 32);
+  capped(R"("thinking_budget":128)", 128);
+  capped(R"("thinking_token_budget":96)", 96);
+  capped(R"("reasoning_budget_tokens":16,"thinking_budget_tokens":32)", 16);
+  submit("/v1/chat/completions",
+         R"({"reasoning_budget_tokens":-1,)" + chat.substr(1), true);
+  submit("/v1/chat/completions", chat, true);
+  const auto limit = [](const std::string& request, std::string_view value) {
+    return "{\"superroc_recovery\":" + std::string(value) + "," +
+           request.substr(1);
+  };
+  const auto path = "/v1/chat/completions";
+  submit(path, limit(chat, R"("off")"), false);
+  submit(path, limit(chat, R"("consecutive")"), true);
+  submit(path, limit(chat, R"("default")"), true);
+  submit(path, limit(chat, "null"), true);
+  for (const auto* invalid : {"true", "1", "[]", R"("high")", R"("")"}) {
+    const auto r = server.Post(path, limit(chat, invalid));
+    Check(r.status == 400 && server.backend->Take().empty(),
+          "invalid recovery mode refused before inference");
+  }
+  const std::string inspected =
+      R"json({"model":"test","chat_template_kwargs":{"enable_thinking":false},"messages":[
+    {"role":"user","content":"run tests"},
+    {"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"shell","arguments":"{\"command\":\"python solution.py\"}"}}]},
+    {"role":"tool","tool_call_id":"a","content":"[exit 1]"},
+    {"role":"assistant","tool_calls":[{"id":"b","type":"function","function":{"name":"shell","arguments":"{\"command\":\"cat solution.py\"}"}}]},
+    {"role":"tool","tool_call_id":"b","content":"[exit 0]"},
+    {"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"shell","arguments":"{\"command\":\"python solution.py\"}"}}]},
+    {"role":"tool","tool_call_id":"c","content":"[exit 1]"}]})json";
+  submit(path, inspected, stuck::SameProgram());
+  submit(path, limit(inspected, R"("consecutive")"), false);
+  submit(path, limit(inspected, R"("off")"), false);
+  submit(path, inspected, stuck::SameProgram());
+  server.backend->defaults.think_when_stuck.reset();
+  submit(path, limit(chat, R"("consecutive")"), false);
+  submit(path, limit(inspected, R"("default")"), false);
+  server.backend->defaults.think_when_stuck = ReasoningEffort::kHigh;
+  Reply disabled;
+  Reply normal_reply;
+  {
+    std::jthread one(
+        [&] { disabled = server.Post(path, limit(chat, R"("off")")); });
+    std::jthread two([&] { normal_reply = server.Post(path, chat); });
+  }
+  Check(disabled.status == 200 && normal_reply.status == 200 &&
+            disabled.headers.find("source=stuck") == std::string::npos &&
+            normal_reply.headers.find("source=stuck") != std::string::npos,
+        "concurrent requests keep independent recovery policies");
+  (void)server.backend->Take();
+  const std::string group =
+      R"({"model":"test","chat_template_kwargs":{"enable_thinking":false},"messages":[
+    {"role":"user","content":"run tests"},
+    {"role":"assistant","tool_calls":[
+      {"id":"r","type":"function","function":{"name":"read","arguments":"{}"}},
+      {"id":"a","type":"function","function":{"name":"shell","arguments":"{}"}},
+      {"id":"b","type":"function","function":{"name":"shell","arguments":"{}"}}]},
+    {"role":"tool","tool_call_id":"r","name":"read","content":"done"},
+    {"role":"tool","tool_call_id":"a","content":"[exit 1]"},
+    {"role":"tool","tool_call_id":"b","content":"[exit 2]"}]})";
+  submit("/v1/chat/completions", group, true);
+  auto stale = group;
+  constexpr std::string_view first = R"("tool_call_id":"r")";
+  stale.replace(stale.find(first), first.size(), R"("tool_call_id":"x")");
+  submit("/v1/chat/completions", stale, false);
+  auto unpaired = chat;
+  for (std::string_view field : {R"("id":"b",)", R"("tool_call_id":"b",)"})
+    unpaired.erase(unpaired.find(field), field.size());
+  submit("/v1/chat/completions", unpaired, false);
+
+  auto example = chat;
+  example.replace(example.find("[exit 2]"), 8,
+                  "test passed, expected exit code 1");
+  submit("/v1/chat/completions", example, false);
+  auto status_line = chat;
+  status_line.replace(status_line.find("[exit 2]"), 8,
+                      R"(output\nProcess exited with code 2)");
+  submit("/v1/chat/completions", status_line, true);
+  auto success = chat;
+  success.replace(success.find("[exit 2]"), 8, "[exit 0]");
+  submit("/v1/chat/completions", success, false);
+  const std::string responses =
+      R"({"model":"test","reasoning":{"effort":"none"},"input":[
+    {"role":"user","content":"run tests"},
+    {"type":"function_call","call_id":"a","name":"shell","arguments":"{}"},
+    {"type":"function_call_output","call_id":"a","output":"[exit 1]"},
+    {"type":"function_call","call_id":"b","name":"shell","arguments":"{}"},
+    {"type":"function_call_output","call_id":"b","output":"returncode 2"}]})";
+  const std::string messages =
+      R"({"model":"test","thinking":{"type":"disabled"},"max_tokens":512,"messages":[
+    {"role":"user","content":"run tests"},
+    {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Bash","input":{}}]},
+    {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":"error"}]},
+    {"role":"assistant","content":[{"type":"tool_use","id":"b","name":"Bash","input":{}}]},
+    {"role":"user","content":[{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"error"}]}]})";
+  const auto check_scope = [&](const char* route, const std::string& body) {
+    submit(route, body, true);
+    submit(route, limit(body, R"("off")"), false);
+    submit(route, limit(body, R"("consecutive")"), true);
+    submit(route, body, true);
+  };
+  check_scope("/v1/responses", responses);
+  check_scope("/v1/messages", messages);
+}
+
 int main() {
   superroc::server::Logger::SetLevel(superroc::server::LogLevel::kError);
   TestFlags();
+  TestStuckFlag();
+  TestThinkWhenStuck();
+  TestAnswerReserve();
   TestAlwaysThinks();
+  TestUnsupportedOffBudget();
+  TestForwardedOffBudget();
   TestNotes();
   TestUnread();
   TestRequests();

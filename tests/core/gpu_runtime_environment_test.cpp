@@ -41,6 +41,15 @@ int main() {
   ::setenv(kRuntimePinnedCopyKey, "", 1);
   ApplyGpuRuntimeDefaults();
   Expect(Is(kRuntimePinnedCopyKey, ""), "an empty value counts as set");
+
+  ::unsetenv(kRuntimeSharedMemoryKey);
+  ApplyGpuRuntimeDefaults();
+  Expect(!QueueSaveAreasComeFromDriver(), "the defaults leave this one alone");
+  TakeQueueSaveAreasFromDriver();
+  Expect(QueueSaveAreasComeFromDriver(), "the save areas come from the driver");
+  ::setenv(kRuntimeSharedMemoryKey, "1", 1);
+  TakeQueueSaveAreasFromDriver();
+  Expect(!QueueSaveAreasComeFromDriver(), "a set value is kept here too");
   if (failures != 0) {
     return 1;
   }

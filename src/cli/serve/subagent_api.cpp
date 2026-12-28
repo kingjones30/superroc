@@ -60,10 +60,12 @@ bool IsReasoningField(std::string_view field) {
 // Puts the thinking settings of a request and one of its tasks into the task's
 // chat body.
 bool WriteReasoning(const json::Value& request, const json::Value& task,
-                    json::Value* chat, std::string* error) {
+                    json::Value* chat, const ReasoningOptions& defaults,
+                    std::string* error) {
   std::vector<std::string> notes;
-  const bool read =
-      WriteMergedReasoningFields(request, task, chat, &notes, error);
+  const bool read = WriteMergedReasoningFields(
+      request, task, chat, &notes, error, ReasoningFormat::kChat,
+      defaults.maker, defaults.think_when_stuck.has_value());
   LogReasoningNotes(notes);
   return read;
 }
@@ -419,7 +421,8 @@ HttpResponse HandleSubagents(const HttpRequest& request,
     }
   }
   if (std::string error;
-      !WriteReasoning(body, json::Value::object(), &shared, &error)) {
+      !WriteReasoning(body, json::Value::object(), &shared,
+                      backend.reasoning_defaults(), &error)) {
     return BadRequest(std::move(error), "invalid_reasoning");
   }
 
@@ -1135,13 +1138,14 @@ HttpResponse HandleOrchestrations(const HttpRequest& request,
     }
   }
   std::string reasoning_error;
-  if (json::Value checked; !WriteReasoning(body, json::Value::object(),
-                                           &checked, &reasoning_error)) {
+  const auto reasoning = backend.reasoning_defaults();
+  if (json::Value checked; !WriteReasoning(
+          body, json::Value::object(), &checked, reasoning, &reasoning_error)) {
     return BadRequest(std::move(reasoning_error), "invalid_reasoning");
   }
   for (std::size_t t = 0; t < raw.size(); ++t) {
-    if (json::Value checked;
-        !WriteReasoning(body, raw[t].item, &checked, &reasoning_error)) {
+    if (json::Value checked; !WriteReasoning(body, raw[t].item, &checked,
+                                             reasoning, &reasoning_error)) {
       return BadRequest("task '" + ordered_ids[t] + "': " + reasoning_error,
                         "invalid_reasoning");
     }
@@ -1184,7 +1188,7 @@ HttpResponse HandleOrchestrations(const HttpRequest& request,
                         "invalid_cache_prompt");
     }
   }
-  const auto judge = orchestration::JudgeOf(backend.reasoning_defaults().maker);
+  const auto judge = orchestration::JudgeOf(reasoning.maker);
   if (!orchestration::ShareTokenBudget(
           total_cap, DefaultTaskLimit(backend, options), all_best_of,
           &all_limits, judge.max_tokens)) {
@@ -1286,7 +1290,7 @@ HttpResponse HandleOrchestrations(const HttpRequest& request,
       }
     }
     // Both were checked above.
-    (void)WriteReasoning(body, item, &chat_body, &reasoning_error);
+    (void)WriteReasoning(body, item, &chat_body, reasoning, &reasoning_error);
     if (const json::Value* stop = item.find("stop");
         stop != nullptr && !stop->is_null()) {
       chat_body["stop"] = *stop;

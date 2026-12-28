@@ -463,13 +463,26 @@ int main(int argc, char** argv) {
   if (argc == 1 || !superroc::test::ExpandArguments(argc, argv))
     return 77;
   try {
-    const bool disk_only =
-        argc == 5 && std::string_view(argv[4]) == "--disk-only";
-    const bool append_only =
-        argc == 5 && std::string_view(argv[4]) == "--append-only";
-    Require(argc == 4 || disk_only || append_only,
+    bool disk_only = false;
+    bool append_only = false;
+    bool known = argc >= 4;
+    // Without a name the engine takes mmproj-BF16.gguf beside the model. The
+    // published picture files are called after their model.
+    const char* picture_file = std::getenv("SUPERROC_FN_MMPROJ");
+    for (int i = 4; i < argc; ++i) {
+      const std::string_view option(argv[i]);
+      if (option == "--disk-only")
+        disk_only = true;
+      else if (option == "--append-only")
+        append_only = true;
+      else if (option == "--pictures" && i + 1 < argc)
+        picture_file = argv[++i];
+      else
+        known = false;
+    }
+    Require(known && !(disk_only && append_only),
             "usage: qwen_vision_serving_test MODEL DRAFT_OR_DASH "
-            "IMAGE_DIRECTORY [--disk-only|--append-only]");
+            "IMAGE_DIRECTORY [--disk-only|--append-only] [--pictures FILE]");
     const std::string model_path(argv[1]);
     const std::string draft = std::string_view(argv[2]) == "-" ? "" : argv[2];
     const std::filesystem::path images(argv[3]);
@@ -501,7 +514,7 @@ int main(int argc, char** argv) {
       Require(qfn != nullptr, error);
       if (qfn->VisionEncoder() == nullptr) {
         std::cout << "skipped: no mmproj-BF16.gguf beside " << model_path
-                  << " and SUPERROC_FN_MMPROJ is not set\n";
+                  << " and no picture file is named\n";
         return 77;
       }
     } else {

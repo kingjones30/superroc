@@ -144,6 +144,9 @@ struct DeciderReport {
   std::size_t stalled_at{0};
   std::uint32_t period{0};
   bool choice_closed{false};
+  /// Observe only, through the first signal or the end of reasoning.
+  std::uint8_t choice_peak{0};  // Four or more is reported as four.
+  bool choice_changed{false};
 };
 
 /// Parses the variable's value. Throws `std::invalid_argument` on any
@@ -450,7 +453,15 @@ public:
   [[nodiscard]] bool AnswerWatchFired() const noexcept {
     return loop_guard_fired_ && answer_met_ && !decider_.choice_closed;
   }
-  [[nodiscard]] DeciderReport decider() const noexcept { return decider_; }
+  [[nodiscard]] DeciderReport decider() const noexcept {
+    auto report = decider_;
+    if (report.mode == ReasoningDecider::kObserve) {
+      report.choice_peak =
+          std::max(report.choice_peak, answer_scanner_.choice_peak());
+      report.choice_changed |= answer_scanner_.choice_changed();
+    }
+    return report;
+  }
   /// Latched when a spent token budget started emitting its forced end. Not
   /// set by a budget of nothing, which is thinking turned off.
   [[nodiscard]] bool ReasoningBudgetFired() const noexcept {

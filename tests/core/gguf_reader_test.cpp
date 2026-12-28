@@ -468,6 +468,19 @@ void TestSplitGgufDiscovery() {
   WriteBinaryFile(second_path, second.Build(128));
 
   std::string err;
+  {
+    GgufBuilder crowd;
+    crowd.AddMetadataString("general.architecture", "qwen35");
+    crowd.AddMetadataUint32("split.no", 0);
+    crowd.AddMetadataUint32("split.count", 4097);
+    crowd.AddTensor("token_embd.weight", {8, 4},
+                    superroc::core::GgmlType::kBF16, 0);
+    const auto crowd_path = temp_dir / "crowd-00001-of-04097.gguf";
+    WriteBinaryFile(crowd_path, crowd.Build(128));
+    Expect(superroc::core::GgufReader::OpenFile(crowd_path, &err) == nullptr &&
+               err == "Invalid GGUF split count",
+           "4,097 parts are refused: " + err);
+  }
   const auto reader = superroc::core::GgufReader::OpenFile(second_path, &err);
   Expect(reader != nullptr, "Split reader opens from any shard: " + err);
   Expect(reader->GetTensorCount() == 2, "Split reader merges tensor indexes");
@@ -479,6 +492,24 @@ void TestSplitGgufDiscovery() {
          "Split reader exposes two mapped regions");
   Expect(reader->GetData() == nullptr,
          "Split reader has no single contiguous backing pointer");
+
+  GgufBuilder layer;
+  layer.AddTensor("output_norm.weight", {4}, superroc::core::GgmlType::kBF16,
+                  0);
+  const auto extra = temp_dir / "extra.gguf";
+  WriteBinaryFile(extra, layer.Build(128));
+  setenv("SUPERROC_TENSOR_OVERLAY", extra.c_str(), 1);
+  const auto joined = superroc::core::GgufReader::OpenFile(second_path, &err);
+  unsetenv("SUPERROC_TENSOR_OVERLAY");
+  Expect(joined && joined->GetMappedRegions().size() == 3 &&
+             joined->GetIdentityRegions().size() == 3,
+         "Both split parts and the overlay stay mapped: " + err);
+  Expect(joined->GetMetadataString("general.architecture") == "qwen35" &&
+             joined->FindTensor("token_embd.weight") &&
+             joined->FindTensor("output_norm.weight") &&
+             joined->FindTensor("output_norm.weight")->type ==
+                 superroc::core::GgmlType::kBF16,
+         "Overlay keeps split metadata and replaces the second part");
 
   std::filesystem::remove_all(temp_dir);
 }
@@ -625,6 +656,17 @@ void TestTensorOverlay() {
     Expect(reader->GetMappedRegions().size() == 3,
            "Two files add two mapped regions");
   }
+  // Their number has a limit, and the message names it.
+  {
+    std::string many;
+    for (int i = 0; i < 257; ++i)
+      many += first_path.string() + ";";
+    setenv("SUPERROC_TENSOR_OVERLAY", many.c_str(), 1);
+    err.clear();
+    Expect(superroc::core::GgufReader::OpenFile(base_path, &err) == nullptr &&
+               err.find("257, at most 256") != std::string::npos,
+           "257 overlay files are refused: " + err);
+  }
   // The other order: the first file now wins the shared tensor.
   setenv("SUPERROC_TENSOR_OVERLAY",
          (second_path.string() + ";" + first_path.string()).c_str(), 1);
@@ -685,6 +727,39 @@ void TestTensorOverlay() {
                reader->GetTensorCount() == 2 &&
                reader->GetMappedRegions().size() == 2,
            "An empty piece behaves like the single file");
+  }
+  // A later file replaces only the shared name. The other tensor must
+  // still point into the first overlay through a move of the whole reader.
+  {
+    std::string layers = second_path.string();
+    for (int i = 0; i < 7; ++i)
+      layers += ";" + first_path.string();
+    setenv("SUPERROC_TENSOR_OVERLAY", layers.c_str(), 1);
+    err.clear();
+    auto reader = superroc::core::GgufReader::OpenFile(base_path, &err);
+    Expect(reader != nullptr, "Eight overlays open: " + err);
+    auto moved = std::move(*reader);
+    reader.reset();
+    const auto regions = moved.GetMappedRegions();
+    Expect(regions.size() == 9 && moved.GetIdentityRegions().size() == 9,
+           "All nine mappings participate in model identity");
+    std::size_t total = 0;
+    for (const auto& region : regions)
+      total += region.size;
+    Expect(moved.GetSize() == total && moved.GetData() == nullptr,
+           "Multi-file reader preserves the sum of its sizes");
+    Expect(moved.GetMetadataString("general.architecture") == "qwen35",
+           "Base metadata survives the move");
+    const auto in = [&](std::string_view name, std::size_t index) {
+      const auto* tensor = moved.FindTensor(name);
+      if (!tensor)
+        return false;
+      const auto p = reinterpret_cast<std::uintptr_t>(tensor->data);
+      const auto b = reinterpret_cast<std::uintptr_t>(regions[index].data);
+      return p >= b && p - b < regions[index].size;
+    };
+    Expect(in("output_norm.weight", 1), "First matching mapping survives");
+    Expect(in("blk.0.attn_output.weight", 8), "Last matching mapping wins");
   }
   unsetenv("SUPERROC_TENSOR_OVERLAY");
   std::filesystem::remove_all(temp_dir);
@@ -1008,6 +1083,34 @@ void TestFileSampling() {
          "values that no request could use are left out");
 }
 
+void TestSlidingWindowPattern() {
+  GgufBuilder builder;
+  builder.AddMetadataUint32("period", 4);
+  builder.AddMetadataUint32("every", 1);
+  builder.AddMetadataUint32("none", 0);
+  builder.AddMetadataInt32Array("explicit", {0, 1, 0});
+  auto binary = builder.Build(0);
+  std::string err;
+  auto reader = superroc::core::GgufReader::OpenMemory(binary.data(),
+                                                       binary.size(), &err);
+  Expect(reader != nullptr, "sliding window patterns parse");
+  using Pattern = std::vector<std::uint64_t>;
+  Expect(reader->SlidingWindowPattern("period", 5) == Pattern{1, 1, 1, 0, 1},
+         "period counts full attention from the first layer");
+  Expect(reader->SlidingWindowPattern("every", 3) == Pattern{0, 0, 0},
+         "period one is full attention");
+  Expect(reader->SlidingWindowPattern("none", 3).empty(),
+         "period zero has no pattern");
+  Expect(reader->SlidingWindowPattern("explicit", 3) == Pattern{0, 1, 0},
+         "an explicit list keeps its order");
+  const auto limit =
+      static_cast<std::uint32_t>(superroc::core::ModelConfig{}.use_rope.size());
+  Expect(reader->SlidingWindowPattern("period", limit).size() == limit,
+         "the largest supported layer count fits");
+  Expect(reader->SlidingWindowPattern("period", limit + 1).empty(),
+         "unsupported layer counts must not expand a period");
+}
+
 void TestNarrowIntegerArrays() {
   // Writers store small integer lists in the narrowest type. Each width must
   // decode, and an array must never read back as a scalar.
@@ -1103,6 +1206,7 @@ int main() {
   TestMappedPrefetch();
   TestIntegerRoutingTensor();
   TestVisionMetadataArrays();
+  TestSlidingWindowPattern();
   TestNarrowIntegerArrays();
   TestFileSampling();
   std::cout << "Running GgufReader unit tests...\n";

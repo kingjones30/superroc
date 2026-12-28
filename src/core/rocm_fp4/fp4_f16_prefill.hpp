@@ -386,9 +386,9 @@ bool Fp4DenseLaneGemmTakes(std::size_t batch, std::size_t m, std::size_t k);
 /// tile with the large tile's K order (kOwnStart), bit-identical to
 /// the Qwen large tile. It takes products of up to 6,144 columns, and wider
 /// ones where the GPU has no IOMMU (gpu_iommu.hpp); SUPERROC_QWEN_FP4_LANE "1"
-/// gives it every width, "0" none. It takes
-/// only shapes the large tile takes today at batch >= 512, m a
-/// multiple of 256 (128 for the pair), k a multiple of 256, gfx1151.
+/// gives it every width, "0" none, a larger number the products of up to that
+/// many columns. It takes only shapes the large tile takes today at batch >=
+/// 512, m a multiple of 256 (128 for the pair), k a multiple of 256, gfx1151.
 /// Types 130/131 arrive as 100/101 (the reader remaps them and selects
 /// the step set the decode tables read), so they route the same way.
 std::size_t QwenFp4LaneMostColumns();
@@ -439,6 +439,10 @@ void W8A8ShortReference(const void* w, const void* x, float* y, std::size_t n,
 bool Fp4RegWF16Gemm(const void* w, const __half* x, float* out,
                     std::size_t batch, std::size_t m, std::size_t k, bool fast,
                     hipStream_t stream, std::uint32_t order = kTokGroupDefault);
+/// The launch order it takes for a shape by itself. SUPERROC_FP4_DOWN_PAIRS=1
+/// adds kRowTilePairs to that of the 6656 x 19968 product.
+std::uint32_t Fp4RegWLaunchOrder(std::size_t batch, std::size_t m,
+                                 std::size_t k);
 
 /// The same product with `k` neighbouring input values only, whose first weight
 /// `w` points to in a matrix of `row_k` values a row: a part of the sum over

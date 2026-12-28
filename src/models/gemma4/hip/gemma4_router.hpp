@@ -7,7 +7,7 @@
 // (src/core/rocm_fp4). Each logit is written once, fp32 accumulated, by the
 // thread that owns it.
 //
-// Real extents: k = 2816, n_expert = 128, n_rows up to 2048 (the prompt
+// Real extents: k = 2816, n_expert = 128, n_rows up to 16384 (the prompt
 // chunk); k must be a multiple of 32 because the kernel steps K by float4.
 
 #ifndef SUPERROC_MODELS_GEMMA4_HIP_GEMMA4_ROUTER_HPP_

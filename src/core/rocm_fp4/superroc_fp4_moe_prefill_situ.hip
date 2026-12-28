@@ -20,7 +20,7 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kGroupCap = 256;
 constexpr int kActTileBytes = 576;
-constexpr int kMaxTokens = 4096;
+constexpr int kMaxTokens = kFp4MoePrefillMaxTokens;
 constexpr int kMaxUsed = 8;
 constexpr int kMaxExpert = 256;
 

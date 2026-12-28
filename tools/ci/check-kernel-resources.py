@@ -41,7 +41,8 @@ the same across compilers. The tool removes the version from the rocPRIM
 inline namespace, so a baseline stays valid after a ROCm update.
 A template that got more parameters or arguments has a new name. The tool then
 finds the kernel again by its name and its template arguments without the
-trailing zeros, when exactly one kernel on each side fits.
+trailing zeros, or without the trailing zeros and ones, when exactly one kernel
+on each side fits.
 
 Compressed offload bundles (CCOB) need Python zstd or zlib. If they are not
 available, the tool uses clang-offload-bundler (--bundler, the HIP toolchain,
@@ -258,16 +259,28 @@ def stem(name: str) -> str | None:
     return re.sub(r"(?:L[a-z]0E)+$", "", m.group()) if m else None
 
 
+def stem_count(name: str) -> str | None:
+    """As stem(), also without trailing counts of 1: what stays when a template gets a number of
+    parts whose plain form is one part."""
+    m = None if "ROCPRIM" in name else re.match(r"_ZN.*?I.*?E(?=EEv)|_Z[^N].*?I.*?E(?=Ev)", name)
+    return re.sub(r"(?:L[a-z]0E|L[hijlmst]1E)+$", "", m.group()) if m else None
+
+
 def renamed(old, new) -> dict[str, str]:
     """New name -> old name for the kernels that only changed their list of parameters."""
-    def by_stem(names):
+    def by_stem(names, short):
         found: dict[str, list[str]] = {}
         for n in names:
-            if (s := stem(n)) is not None:
+            if (s := short(n)) is not None:
                 found.setdefault(s, []).append(n)
         return found
-    before, after = by_stem(set(old) - set(new)), by_stem(set(new) - set(old))
-    return {names[0]: before[s][0] for s, names in after.items() if len(names) == 1 and len(before.get(s, ())) == 1}
+    pairs: dict[str, str] = {}
+    for short in (stem, stem_count):
+        before = by_stem(set(old) - set(new) - set(pairs.values()), short)
+        after = by_stem(set(new) - set(old) - set(pairs), short)
+        pairs |= {names[0]: before[s][0] for s, names in after.items()
+                  if len(names) == 1 and len(before.get(s, ())) == 1}
+    return pairs
 
 
 def binary_kernels(path: str, bundler: str | None) -> dict[str, dict]:

@@ -308,6 +308,8 @@ void SettleThinking(ReasoningOptions* options) {
 }
 
 std::string ThinkingNote(const ReasoningOptions& options) {
+  if (options.source == ReasoningSource::kStuck)
+    return {};
   const MakerProfile& maker = MakerOf(options);
   const std::string applied = ApplyThinking(maker, options).word;
   const std::string& asked = options.asked;
@@ -337,6 +339,8 @@ std::string ThinkingHeader(const ReasoningOptions& options, bool format_first) {
   out += options.asked.empty() ? "-" : Printable(options.asked);
   out += "; source=";
   switch (options.source) {
+    case ReasoningSource::kStuck:
+      return out + "stuck";
     case ReasoningSource::kRequest:
       return out + "request";
     case ReasoningSource::kServer:

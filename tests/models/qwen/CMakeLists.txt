@@ -82,6 +82,9 @@ add_qwen_cpu_test(qwen_kv_q8_format_test
 add_qwen_cpu_test(qwen_mtp_snapshot_guard_test
   tests/models/qwen/hip/mtp_snapshot_guard_test.cpp
   "cpu;models;qwen;hip;mtp;snapshot")
+add_qwen_cpu_test(qwen_dflash_skipped_history_test
+  tests/models/qwen/hip/dflash/skipped_history_test.cpp
+  "cpu;models;qwen;hip;dflash;cache")
 add_qwen_cpu_test(qwen_dflash_draft_vocab_fallback_test
   tests/models/qwen/hip/dflash/draft_vocab_fallback_test.cpp
   "cpu;models;qwen;hip;dflash;draft_vocab")
@@ -205,6 +208,8 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_fp4_lane_test
     tests/models/qwen/hip/qwen_fp4_lane_test.cpp
     "hip;gpu;kernels;qwen;prefill")
+  # It tries every value `superroc tune` can choose for the route.
+  target_link_libraries(qwen_fp4_lane_test PRIVATE superroc_recipe)
   add_qwen_hip_test(step_fuse_test
     tests/models/qwen/hip/step_fuse_test.cpp
     "hip;gpu;kernels;qwen;glimmer;gemma4")

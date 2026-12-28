@@ -31,6 +31,7 @@ namespace superroc::speculative {
       // refused by the qwen4exp loader block.
       return {.mtp = true, .dflash2 = true, .dflash2_mtp = true};
     case Family::kBailingMoe3:
+    case Family::kNemoChonk:
       return {.mtp = true};
     case Family::kDeepSeek4:
       return {.dspark = true};

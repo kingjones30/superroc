@@ -7,6 +7,8 @@ file tests/tools/h3_lpips_test.py needs the pinned Nix development shell
 program depth_rule_test built by name only; no check starts it yet
 program kda_layer_test built by name only; no check starts it yet
 program kda_math_test built by name only; no check starts it yet
+program fp4_expert_percall_bw_test a measurement that compares nothing: needs a model and SUPERROC_INK_EXPERT_SPLIT=1
+program fp4_situ_variant_test writes the results of one kernel form to a file for a comparison by hand: needs a model and a name
 program ling3_bw_forms_test built by name only; no check starts it yet
 program ling3_dense_fuse_forms_test built by name only; no check starts it yet
 program ling3_kda_fusion_test built by name only; no check starts it yet

@@ -41,7 +41,7 @@ enum class ReasoningDecider : std::uint8_t { kOff, kObserve, kClose, kLoops };
 }
 
 /// Who decided how a reply thinks.
-enum class ReasoningSource : std::uint8_t { kMaker, kServer, kRequest };
+enum class ReasoningSource : std::uint8_t { kMaker, kServer, kRequest, kStuck };
 
 struct MakerProfile;
 
@@ -73,6 +73,8 @@ struct ReasoningOptions {
   /// The server's own limit, where `budget_tokens` is a shorter one that leaves
   /// room for an answer (LeaveRoomForAnswer).
   std::optional<std::size_t> shortened_from;
+  /// Server policy only. Never populated from a request.
+  std::optional<ReasoningEffort> think_when_stuck;
 };
 
 }  // namespace superroc

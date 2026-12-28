@@ -1194,6 +1194,12 @@ std::optional<std::string> RenderQwen4(
   if (options.continue_final_message) {
     LeaveTurnOpen(&output, std::string(kImEnd) + "\n");
   } else if (options.add_generation_prompt) {
+    if (options.tool_cycle_reminder && !tools.empty() && !messages.empty() &&
+        messages.back().role == ChatRole::kTool) {
+      output.append(kImStart).append("system\n");
+      AppendContent(output, content_spans, kToolCycleReminder);
+      output.append(kImEnd).append("\n");
+    }
     output.append(
         GenerationPrompt(*effort != "off", QwenChatTemplate::Profile::kQwen4));
   }

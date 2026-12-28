@@ -2073,7 +2073,24 @@ bool Session::Impl::RunDsa(const DsaWeights& d, AttentionCache* cache,
     // The score weights read the unnormalized row; the query reads the
     // normalized one, so the two projections cannot share the half staging.
     StageEnter(Stage::kProjections);
-    if (!Project(d.indexer_proj, x, xf, scratch.wI, tokens, error_msg)) {
+    // A one-bit weight change can change the last key in the sparse list.
+    // Keep decode's reduction order for verification, even across a pair.
+    static const bool exact_index = [] {
+      const char* flag = core::GetEnv("SUPERROC_NEMO_INDEX_EXACT");
+      return flag && std::string_view(flag) == "1";
+    }();
+    if (exact_index && capture && batch && !prompt) {
+      if (d.indexer_proj.type != GgmlType::kF32 ||
+          d.indexer_proj.cols != hidden ||
+          d.indexer_proj.rows != rocm::kDsaIndexerHeads ||
+          !superroc::hip::TryLaunchExactF32Rows(
+              d.indexer_proj.data, x, scratch.wI, tokens,
+              rocm::kDsaIndexerHeads, hidden, nullptr)) {
+        return Fail(error_msg, "the exact indexer shape is unsupported");
+      }
+      if (!CheckLaunch("the exact indexer projection", error_msg))
+        return false;
+    } else if (!Project(d.indexer_proj, x, xf, scratch.wI, tokens, error_msg)) {
       return false;
     }
     if (batch && !capture &&

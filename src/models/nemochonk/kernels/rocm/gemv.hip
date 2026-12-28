@@ -396,7 +396,7 @@ __device__ __forceinline__ void PairBody(unsigned block,
     for (unsigned c = 0; c < C; ++c) {
       const auto* blk = w + ((row + c) * nb + b) * 17;
       __builtin_memcpy(code[c], blk, 16);
-      scale[c] = superroc::hip::RocmFp4Ue4m3Select(blk[16]);
+      scale[c] = superroc::core::Fp4ScaleSelect(SUPERROC_FP4_STEPS, blk[16]);
     }
 #pragma unroll
     for (unsigned t = 0; t < M; ++t) {
@@ -446,7 +446,8 @@ __device__ __forceinline__ void PairBody(unsigned block,
 }
 
 template<unsigned M, unsigned C=2, unsigned W=4>
-__global__ __launch_bounds__(32*W) void NcVerifyPair(
+__global__ __launch_bounds__(32 * W, M == 4 && C == 2 && W == 4 ? 12 : 1)
+void NcVerifyPair(
     const unsigned char* w, const float* x, float* y, unsigned rows, unsigned cols) {
   PairBody<M,C,W>(blockIdx.x, w, x, y, rows, cols);
 }

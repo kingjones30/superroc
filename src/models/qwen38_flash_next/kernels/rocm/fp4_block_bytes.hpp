@@ -27,6 +27,15 @@ __device__ __forceinline__ int2 xp_fp4_codebook16(int q4) {
                    __builtin_amdgcn_perm(v_odd_high, v_odd_low, mask_odd));
 }
 
+__device__ __forceinline__ int2 xp_fp5_codes(uint32_t word, uint32_t high,
+                                             int l) {
+  const uint32_t xl = ::superroc::core::Fp5Levels(word, high >> (4 * l));
+  const uint32_t yl =
+      ::superroc::core::Fp5Levels(word >> 4, high >> (16 + 4 * l));
+  return make_int2((int)::superroc::core::Fp5Codes(xl),
+                   (int)::superroc::core::Fp5Codes(yl));
+}
+
 __device__ __forceinline__ int xp_ld32(const uint8_t* p) {
   return (int)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
                ((uint32_t)p[3] << 24));

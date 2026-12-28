@@ -23,6 +23,10 @@ bool IsSupportedType(GgmlType type) {
     case GgmlType::kQ8_0:
     case GgmlType::kQ8_0_ROCMFPX:
     case GgmlType::kQ6_K:
+    case GgmlType::kQ5_K:
+    case GgmlType::kQ4_K:
+    case GgmlType::kIQ4_NL:
+    case GgmlType::kIQ4_XS:
     case GgmlType::kQ4_0_ROCMFP4:
     case GgmlType::kQ4_0_ROCMFP4_FAST:
       return true;

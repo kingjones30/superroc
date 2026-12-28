@@ -405,7 +405,8 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
   identity.Update(
       {reinterpret_cast<const std::uint8_t*>(encoder_identity.data()),
        encoder_identity.size()});
-  const IncAdmitMode inc_mode = IncAdmitModeNow();
+  const IncAdmitMode inc_mode =
+      options.tool_cycle_reminder ? IncAdmitMode::Off : IncAdmitModeNow();
   const bool inc_text_only =
       std::none_of(messages.begin(), messages.end(),
                    [](const auto& m) { return !m.images.empty(); });

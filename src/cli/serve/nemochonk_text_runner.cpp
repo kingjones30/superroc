@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -876,6 +877,14 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   const bool couple = stochastic && CoupledSampling();
   const bool adapt = adaptive && depth_ != 0 && !couple;
   const auto begin = adapt ? Clock::now() : Clock::time_point{};
+  static const bool watched_pair = [] {
+    const char* flag = core::GetEnv("SUPERROC_NEMO_WATCHED_PAIR");
+    const char* index = core::GetEnv("SUPERROC_NEMO_INDEX_EXACT");
+    return flag && std::string_view(flag) == "1" && index &&
+           std::string_view(index) == "1";
+  }();
+  const bool watch =
+      watched_pair && !plain && !s.retained && CanCheckWatchedPair(sampler);
   const auto first = SelectNext(state, sampler);
   TextDecodeStep step;
   if (first.stop) {
@@ -888,8 +897,8 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   // step regenerates that row. Never draft from stale request state.
   // A tool's name is written token by token (CallNames).
   const bool can_draft =
-      plain && !s.calls.Open() && !s.calls.Opens(first.token) && depth_ != 0 &&
-      !s.hidden.empty() &&
+      (plain || watch) && !s.calls.Open() && !s.calls.Opens(first.token) &&
+      depth_ != 0 && !s.hidden.empty() &&
       (draft_limit_ == 0 || session.Position() < draft_limit_);
   // SUPERROC_NEMO_VERIFY_KEEP checks two and three rows with fewer experts
   // than a plain step or a longer pass.
@@ -897,9 +906,12 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
     const char* flag = core::GetEnv("SUPERROC_NEMO_VERIFY_KEEP");
     return flag && flag[0] >= '5' && flag[0] <= '9' && !flag[1];
   }();
+  // Require every expert on a watched pair. Keep these measurements out
+  // of the depth controller for ordinary answers.
+  const bool pair = watch && can_draft && !keep;
   // Where the reply repeats the conversation, the drafts are a copy of it.
   std::vector<std::uint32_t> copy;
-  if (can_draft && s.copies && max_tokens > 1 && room > 1) {
+  if (can_draft && !watch && s.copies && max_tokens > 1 && room > 1) {
     constexpr std::uint32_t kMostCopied =
         models::nemochonk::Session::kVerifyRows - 1;
     const auto found = s.copies->Propose(
@@ -915,8 +927,10 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   const bool copied = !copy.empty();
   std::uint32_t depth = copied ? static_cast<std::uint32_t>(copy.size())
                                : (can_draft ? depth_ : 0);
+  if (watch)
+    depth = pair ? 1u : 0u;
   const bool measured =
-      can_draft && !copied && adapt && max_tokens > 1 && room > 1;
+      can_draft && !watch && !copied && adapt && max_tokens > 1 && room > 1;
   if (measured) {
     // The clock must not decide between passes with all experts and with
     // fewer, or it would decide the text.
@@ -947,6 +961,11 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
       report(1, observe(0));
     return step;
   }
+  auto preview = pair ? BeginWatchedPair(sampler, first.token) : std::nullopt;
+  if (pair && !preview) {
+    Advance(state, first.token);
+    return step;
+  }
   const auto started = timing ? Clock::now() : Clock::time_point{};
   if (!copied || s.unread.tokens.size() >= 64)
     ReadCopied(s);
@@ -956,13 +975,14 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   std::string error;
   const char* tree = core::GetEnv("SUPERROC_NEMO_TREE");
   const bool branch =
-      !copied && tree &&
+      !pair && !copied && tree &&
       (std::string_view(tree) == "1" || std::string_view(tree) == "selective");
   const char* device = core::GetEnv("SUPERROC_NEMO_RETAIN");
   // Rows that stay on the device give their argmax only. Where that is a token
   // this reply must not write, the pass ends in front of it and the next step
   // reads the kept row and picks among the others.
-  const bool retain = !stochastic && device && std::string_view(device) == "1";
+  const bool retain =
+      !pair && !stochastic && device && std::string_view(device) == "1";
   const char* sample_prior_env = core::GetEnv("SUPERROC_NEMO_SAMPLE_PRIOR");
   static const bool multi_prior = [] {
     const char* flag = core::GetEnv("SUPERROC_NEMO_MULTI_PRIOR");
@@ -1061,7 +1081,14 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
       // complete row.
       if (margin > 0.0F && BestIsBanned(row, sampler))
         break;
-      if (leaf.valid && accepted + 2 == path) {
+      if (pair) {
+        if (path != 2 || fork || margin != 0.0F)
+          throw std::runtime_error("nemochonk expected a full linear pair");
+        const auto next = WatchedPairNext(*preview, row);
+        if (!next)
+          break;
+        target = *next;
+      } else if (leaf.valid && accepted + 2 == path) {
         // Maximal coupling. Accept mass min(p,q), then draw any correction
         // from (p-q)+. This uses the target's full filtered distribution.
         const auto p = sampler.Distribution(row);

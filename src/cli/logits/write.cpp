@@ -1,11 +1,12 @@
 #include "src/cli/logits/write.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <system_error>
 
 #include "src/core/crypto/sha256.hpp"
@@ -58,12 +59,15 @@ bool WriteRowBytes(std::ostream& out, std::span<const float> row) {
 }
 
 bool FiniteRow(std::span<const float> row) {
-  for (const float value : row) {
-    if (!std::isfinite(value)) {
-      return false;
-    }
+  // Keep this check valid under finite-math flags. A maximum over
+  // signless IEEE bits also lets the compiler check a vector at a time.
+  static_assert(std::numeric_limits<float>::is_iec559);
+  std::uint32_t largest = 0;
+  for (const float& value : row) {
+    const auto bits = std::bit_cast<std::uint32_t>(value);
+    largest = std::max(largest, bits & 0x7fffffffU);
   }
-  return true;
+  return largest < 0x7f800000U;
 }
 
 std::size_t RowsFor(std::size_t ids, bool all_rows) {
@@ -131,6 +135,25 @@ int WriteLogits(const std::filesystem::path& dir,
                 const std::vector<Text>& texts, bool all_rows,
                 RowSource* source, const ManifestInfo& info, std::ostream& err,
                 std::string* error) {
+  const std::size_t vocab =
+      source != nullptr ? source->vocab() : info.vocabulary;
+
+  if (vocab == 0 || vocab != info.vocabulary) {
+    *error = "row source and manifest disagree on vocabulary";
+    return 2;
+  }
+  // ParseIds checked the header. A padded vocabulary can shrink on load.
+  // A final id without its own row still labels the preceding row.
+  for (const Text& text : texts) {
+    for (const auto id : text.ids) {
+      if (id < 0 || static_cast<std::size_t>(id) >= vocab) {
+        *error = "text " + std::to_string(text.w) +
+                 " contains an id outside the loaded vocabulary";
+        return 2;
+      }
+    }
+  }
+
   json::Value manifest = json::Value::object();
   manifest["version"] = info.version;
   if (!info.commit.empty() && info.commit != "unknown") {
@@ -151,9 +174,6 @@ int WriteLogits(const std::filesystem::path& dir,
   manifest["device"] = info.device;
   json::Value windows = json::Value::array();
 
-  const std::size_t vocab =
-      source != nullptr ? source->vocab() : info.vocabulary;
-
   for (const Text& text : texts) {
     const std::size_t want = RowsFor(text.ids.size(), all_rows);
     const auto ids_path = dir / WindowIds(text.w);
@@ -164,6 +184,7 @@ int WriteLogits(const std::filesystem::path& dir,
         return 1;
       }
       ids_out << IdsJson(text.ids).dump() << '\n';
+      ids_out.close();
       if (!ids_out) {
         *error = "cannot write " + ids_path.string();
         return 1;
@@ -186,28 +207,40 @@ int WriteLogits(const std::filesystem::path& dir,
       }
       const std::span<const std::int32_t> feed(
           text.ids.data(), all_rows ? text.ids.size() : text.ids.size() - 1);
-      std::string run_error;
+      std::string run_error, row_error;
       const bool ran = source->Run(
           feed, info.path == "reply",
           [&](std::span<const float> logits) {
+            if (!row_error.empty()) {
+              return false;
+            }
+            if (got >= want) {
+              row_error = "too many logit rows";
+              return false;
+            }
             if (logits.size() < vocab) {
-              run_error = "short logit row";
+              row_error = "short logit row";
               return false;
             }
             const std::span<const float> row = logits.first(vocab);
             if (!FiniteRow(row)) {
-              run_error = "text " + std::to_string(text.w) + " row " +
+              row_error = "text " + std::to_string(text.w) + " row " +
                           std::to_string(got) + " is not finite";
               return false;
             }
             if (!WriteRowBytes(bin, row)) {
-              run_error = "write failed";
+              row_error = "write failed";
               return false;
             }
             ++got;
-            return got <= want;
+            return true;
           },
           &run_error);
+      // The source may replace its own diagnostic or ignore a sink failure.
+      if (!row_error.empty()) {
+        *error = row_error;
+        return 1;
+      }
       if (!ran || got != want) {
         *error = run_error.empty() ? "row source failed" : run_error;
         return 1;
@@ -244,6 +277,7 @@ int WriteLogits(const std::filesystem::path& dir,
       return 1;
     }
     out << manifest.dump() << '\n';
+    out.close();
     if (!out) {
       *error = "cannot write manifest";
       return 1;

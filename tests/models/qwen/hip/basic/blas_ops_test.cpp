@@ -33,6 +33,66 @@ using superroc::test::OrInf;
 #include "tests/models/qwen/hip/support/comparisons.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
 
+// Four sparse index weights must reproduce single-token rounding. Exercise
+// both decode block sizes and prove unused rows and sentinels stay untouched.
+void TestExactF32Rows(std::size_t k) {
+  constexpr std::size_t m = 4, guard = 4, count = 8 * m + 2 * guard;
+  std::vector<float> w(m * k), x(8 * k), got(count), ref(count);
+  std::uint32_t state = 71;
+  const auto sample = [&]() {
+    state = state * 1664525u + 1013904223u;
+    return (static_cast<int>(state >> 9) - 4194304) / 4194559.0F;
+  };
+  std::generate(w.begin(), w.end(), sample);
+  std::generate(x.begin(), x.end(), sample);
+  hipStream_t stream;
+  HIP_CHECK(hipStreamCreate(&stream));
+  float *dw = nullptr, *dx = nullptr, *out = nullptr, *base = nullptr;
+  const std::size_t bytes = count * sizeof(float);
+  HIP_CHECK(hipMalloc(&dw, w.size() * sizeof(float)));
+  HIP_CHECK(hipMalloc(&dx, x.size() * sizeof(float)));
+  HIP_CHECK(hipMalloc(&out, bytes));
+  HIP_CHECK(hipMalloc(&base, bytes));
+  HIP_CHECK(
+      hipMemcpy(dw, w.data(), w.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_CHECK(
+      hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
+  const auto launch = [&](std::size_t n, std::size_t cols) {
+    return superroc::hip::TryLaunchExactF32Rows(dw, dx, out + guard, n, m, cols,
+                                                stream);
+  };
+  superroc::test::Expect(!launch(0, k) && !launch(1, k) && !launch(9, k) &&
+                             !launch(2, 0) && !launch(2, k - 1),
+                         "invalid exact row shape accepted");
+  for (std::size_t rows = 2; rows <= 8; ++rows) {
+    HIP_CHECK(hipMemsetAsync(out, 0xff, bytes, stream));
+    HIP_CHECK(hipMemsetAsync(base, 0xff, bytes, stream));
+    for (std::size_t r = 0; r < rows; ++r) {
+      superroc::hip::LaunchGEMV(dw, superroc::core::GgmlType::kF32, dx + r * k,
+                                base + guard + r * m, m, k, stream);
+    }
+    superroc::test::Expect(launch(rows, k), "exact indexer launch declined");
+    HIP_CHECK(hipStreamSynchronize(stream));
+    HIP_CHECK(hipMemcpy(ref.data(), base, bytes, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(got.data(), out, bytes, hipMemcpyDeviceToHost));
+    superroc::test::Expect(std::memcmp(ref.data(), got.data(), bytes) == 0,
+                           "indexer weights differ from single-row GEMV");
+    for (std::size_t i = 0; i < count; ++i) {
+      const bool touched = i >= guard && i < guard + rows * m;
+      std::uint32_t bits;
+      std::memcpy(&bits, &got[i], sizeof(bits));
+      superroc::test::Expect(
+          touched ? std::isfinite(got[i]) : bits == 0xffffffffu,
+          "indexer output or guard mismatch");
+    }
+  }
+  HIP_CHECK(hipFree(dw));
+  HIP_CHECK(hipFree(dx));
+  HIP_CHECK(hipFree(out));
+  HIP_CHECK(hipFree(base));
+  HIP_CHECK(hipStreamDestroy(stream));
+}
+
 void TestGpuGEMV() {
   // Test 1: FP32 GEMV baseline fallback
   {
@@ -496,6 +556,8 @@ int main() {
   }
 
   TestGpuGEMV();
+  for (auto k : {4096U, 16380U, 16384U})
+    TestExactF32Rows(k);
   TestBatchedGEMM();
   for (std::size_t batch : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
     TestExactBf16SmallBatchGEMM(batch);

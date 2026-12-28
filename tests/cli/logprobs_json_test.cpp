@@ -65,6 +65,15 @@ int main() {
             "\xEF\xBF\xBD",
         "top_logprobs tokens are sanitized too");
 
+  const auto reports = std::span<const CapturedTokenLogprobs>(entries);
+  const auto joined = superroc::server::CompletionLogprobsJson(reports, 9);
+  for (std::size_t i = 0; i <= reports.size(); ++i) {
+    const auto split = superroc::server::CompletionLogprobsJson(
+        reports.first(i), 9, reports.subspan(i));
+    Check(split.dump() == joined.dump(),
+          "splitting prompt and suffix preserves bytes and offsets");
+  }
+
   const auto completion = superroc::server::CompletionLogprobsJson(entries);
   const std::string completion_text = completion.dump();
   Check(ValidUtf8(completion_text), "completion logprobs are valid UTF-8");

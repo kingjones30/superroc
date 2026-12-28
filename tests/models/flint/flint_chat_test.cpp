@@ -274,6 +274,35 @@ int TestClosedThoughtHistory() {
   return failures;
 }
 
+int CycleReminderCases() {
+  using namespace superroc::tokenization;
+  const std::vector<ChatTool> tools = {{.name = "run"}};
+  for (bool thinking : {false, true}) {
+    std::vector<ChatMessage> messages = {{ChatRole::kUser, "Fix"},
+                                         {ChatRole::kTool, "AssertionError"}};
+    ChatTemplateOptions opts;
+    opts.enable_thinking = thinking;
+    opts.open_thinking = thinking;
+    const auto plain = FlintRender(messages, tools, opts);
+    opts.tool_cycle_reminder = true;
+    std::vector<ContentSpan> spans;
+    auto text = FlintRender(messages, tools, opts, nullptr, &spans);
+    const auto reminder = "<|developer|>" + std::string(kToolCycleReminder);
+    if (!plain || !text || text->find(reminder) == std::string::npos ||
+        spans.empty() ||
+        text->substr(spans.back().offset, spans.back().size) !=
+            kToolCycleReminder ||
+        text->erase(text->find(reminder), reminder.size()) != *plain)
+      return 1;
+    // The extra system message probes where the next turn diverges.
+    messages.push_back({ChatRole::kSystem, "probe"});
+    const auto probe = FlintRender(messages, tools, opts);
+    if (!probe || probe->find(kToolCycleReminder) != std::string::npos)
+      return 1;
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -298,6 +327,7 @@ int main() {
 
   int failures = 0;
   int count = 0;
+  failures += CycleReminderCases();
   failures += GoldenReasoningCases();
   failures += TestClosedThoughtHistory();
   for (const json::Value& entry : cases.items()) {

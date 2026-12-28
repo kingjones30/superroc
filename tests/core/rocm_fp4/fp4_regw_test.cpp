@@ -137,10 +137,28 @@ static int CheckSwiGLU(std::size_t batch, hipStream_t st) {
   return ok ? 0 : 1;
 }
 
-int main() {
+// `pairs`: the same shapes with SUPERROC_FP4_DOWN_PAIRS=1, which is read once
+// per process. Two row tiles in one group must give the bits of the default.
+int main(int argc, char** argv) {
+  const bool pairs = argc > 1 && std::strcmp(argv[1], "pairs") == 0;
+  if (pairs) {
+    setenv("SUPERROC_FP4_DOWN_PAIRS", "1", 1);
+  } else {
+    unsetenv("SUPERROC_FP4_DOWN_PAIRS");
+  }
   hipStream_t st = nullptr;
   HIP_OK(hipStreamCreate(&st));
   int fail = 0;
+  for (const std::size_t batch : {300, 2048, 4096}) {
+    const auto order = f16::Fp4RegWLaunchOrder(batch, 6656, 19968);
+    const auto other = f16::Fp4RegWLaunchOrder(batch, 19968, 6656);
+    if (((order & f16::kRowTilePairs) != 0) != pairs ||
+        (other & f16::kRowTilePairs) != 0) {
+      std::printf("REGW batch=%zu order 0x%x / 0x%x is not the asked form\n",
+                  batch, order, other);
+      fail = 1;
+    }
+  }
   fail |= CheckShape(2048, 4096, 6656, true, st);
   fail |= CheckShape(2048, 6656, 4096, true, st);
   fail |= CheckShape(2048, 19968, 6656, true, st);
@@ -156,6 +174,9 @@ int main() {
   // Short passes: the last block of 128 tokens without its empty columns.
   fail |= CheckShape(77, 19968, 6656, true, st);
   fail |= CheckShape(278, 6656, 19968, true, st);
+  fail |= CheckShape(260, 6656, 19968, true, st);
+  fail |= CheckShape(512, 6656, 19968, false, st);
+  fail |= CheckShape(4000, 6656, 19968, true, st);
   fail |= CheckSwiGLU(1, st);
   fail |= CheckSwiGLU(77, st);
   fail |= CheckSwiGLU(128, st);

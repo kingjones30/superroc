@@ -99,8 +99,8 @@ LevelRun PlainRun(std::size_t rows, std::size_t width, std::size_t used,
 
 }  // namespace
 
-bool Gemma4NpuGelu(const float* gate, const float* up, float* h, std::size_t n,
-                   hipStream_t stream) {
+bool Gemma4GeluRows(const float* gate, const float* up, float* h, std::size_t n,
+                    hipStream_t stream) {
   if (gate == nullptr || up == nullptr || h == nullptr || n == 0) {
     return false;
   }

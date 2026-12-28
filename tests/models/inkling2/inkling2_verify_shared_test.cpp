@@ -611,10 +611,13 @@ void AttnCases(std::mt19937& rng) {
                false, true);
     }
   }
-  // Rows whose split counts differ are refused.
-  AttnCase(rng, "s2-split-edge", Form::kS2, false, 4096, 62, 4, false, true);
+  // Rows whose split counts differ: the one-pass form serves them where the
+  // window form cannot (S2), the ring-free form refuses them.
+  const char* one_pass = std::getenv("SUPERROC_INK_WINDOW_ONEPASS");
+  const bool refused = one_pass != nullptr && std::strcmp(one_pass, "0") == 0;
+  AttnCase(rng, "s2-split-edge", Form::kS2, false, 4096, 62, 4, false, refused);
   AttnCase(rng, "v6-split-edge", Form::kV6, false, 8192, 2046, 4, false, true);
-  AttnCase(rng, "s2-split-edge", Form::kS2, false, 4096, 62, 8, false, true);
+  AttnCase(rng, "s2-split-edge", Form::kS2, false, 4096, 62, 8, false, refused);
   AttnCase(rng, "v6-split-edge", Form::kV6, false, 8192, 2046, 8, false, true);
 }
 

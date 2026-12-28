@@ -66,6 +66,11 @@ const json::Value* Given(const json::Value& body, std::string_view name) {
 // What becomes of a value that a field cannot have.
 enum class Wrong : std::uint8_t { kRefuse, kIgnore };
 
+bool KeepBudgetWhenOff(const MakerProfile* maker) {
+  return maker && maker->model != MakerModel::kNeverThinks &&
+         !CanTurnOff(*maker);
+}
+
 // Collects the wishes of one source. The fields come in the order of their
 // precedence. Fields that contradict each other are no error: off wins over
 // everything, else the first field that speaks counts, and a note says so.
@@ -348,12 +353,23 @@ public:
   }
 
   // Settles what the fields ask for together.
-  void Finish() {
+  void Finish(bool may_recover = false) {
     if (limit_ >= 0.0)
       wish_->budget_tokens = static_cast<std::size_t>(limit_);
     if (!off_field_.empty()) {
       wish_->enabled = false;
-      if (!on_field_.empty())
+      // If off cannot apply, losing the request limit can expand it to
+      // thousands of tokens when the server defaults are filled in.
+      const bool keep_limit =
+          !server_ && limit_ > 0.0 && KeepBudgetWhenOff(wish_->maker);
+      if (keep_limit)
+        notes_->push_back("'" + off_field_ +
+                          "' cannot turn thinking off. Keeping '" +
+                          limit_field_ + "'");
+      else if (!server_ && may_recover && limit_ > 0.0)
+        notes_->push_back("'" + limit_field_ +
+                          "' prevents automatic command recovery");
+      else if (!on_field_.empty())
         notes_->push_back(Quoted(off_field_, on_field_) +
                           " disagree: thinking is off");
       else if (limit_ > 0.0 && !server_)
@@ -363,7 +379,8 @@ public:
       if (!server_) {
         wish_->effort.reset();
         wish_->reasoning_strength.reset();
-        wish_->budget_tokens.reset();
+        if (!keep_limit && !(may_recover && limit_ > 0.0))
+          wish_->budget_tokens.reset();
       }
     } else if (!on_field_.empty() || limit_turns_on_) {
       wish_->enabled = true;
@@ -463,8 +480,8 @@ static bool ReadReasoningOverrides(const json::Value& body,
                                    ReasoningFormat format,
                                    ReasoningOptions* wish,
                                    std::vector<std::string>* notes,
-                                   std::string* error,
-                                   bool* use_server_budget) {
+                                   std::string* error, bool* use_server_budget,
+                                   bool may_recover) {
   if (!body.is_object())
     return true;
   Reader reader(wish, notes, error);
@@ -518,7 +535,7 @@ static bool ReadReasoningOverrides(const json::Value& body,
       !reader.CloseMessage(kCloseMessage, Given(body, kCloseMessage)) ||
       !reader.Kwargs(Given(body, kKwargs), "chat_template_kwargs.", checked))
     return false;
-  reader.Finish();
+  reader.Finish(may_recover);
   if (use_server_budget)
     *use_server_budget = reader.UsesServerBudget();
   return true;
@@ -526,8 +543,10 @@ static bool ReadReasoningOverrides(const json::Value& body,
 
 bool ReadReasoningFields(const json::Value& body, ReasoningFormat format,
                          ReasoningOptions* wish,
-                         std::vector<std::string>* notes, std::string* error) {
-  return ReadReasoningOverrides(body, format, wish, notes, error, nullptr);
+                         std::vector<std::string>* notes, std::string* error,
+                         bool may_recover) {
+  return ReadReasoningOverrides(body, format, wish, notes, error, nullptr,
+                                may_recover);
 }
 
 std::vector<std::string> UnreadReasoningFields(const json::Value& body) {
@@ -621,9 +640,20 @@ void ApplyReasoningDefaults(const ReasoningOptions& server,
     SettleThinking(request);
 }
 
+// The shortest reply that holds the smallest reserve twice.
+static constexpr std::size_t kLeastReply = 512;
+
+bool NoAnswerReserve(std::size_t reply_tokens,
+                     const ReasoningOptions& options) {
+  if (reply_tokens == 0 || reply_tokens >= kLeastReply ||
+      options.budget_tokens.value_or(reply_tokens) < reply_tokens ||
+      !options.maker || options.maker->model == MakerModel::kUnspecified ||
+      options.maker->model == MakerModel::kNeverThinks)
+    return false;
+  return !ApplyThinking(*options.maker, options).off;
+}
+
 void LeaveRoomForAnswer(std::size_t reply_tokens, ReasoningOptions* request) {
-  // The shortest reply that holds the smallest reserve twice.
-  constexpr std::size_t kLeastReply = 512;
   if (!request->budget_from_server || !request->budget_tokens.has_value() ||
       request->enabled == false || reply_tokens < kLeastReply)
     return;
@@ -637,21 +667,28 @@ void LeaveRoomForAnswer(std::size_t reply_tokens, ReasoningOptions* request) {
 bool WriteMergedReasoningFields(const json::Value& request,
                                 const json::Value& task, json::Value* chat,
                                 std::vector<std::string>* notes,
-                                std::string* error, ReasoningFormat format) {
+                                std::string* error, ReasoningFormat format,
+                                const MakerProfile* maker, bool may_recover) {
   ReasoningOptions defaults;
   ReasoningOptions wish;
+  defaults.maker = wish.maker = maker;
   bool use_server_budget = false;
-  if (!ReadReasoningFields(request, format, &defaults, notes, error) ||
+  if (!ReadReasoningFields(request, format, &defaults, notes, error,
+                           may_recover) ||
       !ReadReasoningOverrides(task, ReasoningFormat::kChat, &wish, notes, error,
-                              &use_server_budget))
+                              &use_server_budget, may_recover))
     return false;
   // A task's -1 selects the server limit. Omitted and null inherit the parent.
   if (use_server_budget)
     defaults.budget_tokens.reset();
+  // Merge the two requests without inserting the model's default level.
+  // Chat settles the actual level once it has the server settings.
+  defaults.maker = nullptr;
   ApplyReasoningDefaults(defaults, &wish);
   if (wish.enabled == false) {
     wish.effort.reset();
-    wish.budget_tokens.reset();
+    if (!may_recover && !KeepBudgetWhenOff(maker))
+      wish.budget_tokens.reset();
   }
   json::Value kwargs = json::Value::object();
   for (const json::Value* source : {&request, &task}) {

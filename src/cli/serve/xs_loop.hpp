@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -13,12 +14,11 @@
 
 namespace superroc::server {
 
-/// Count a suffix of repeated single-call rounds (0, 2, or 3). Polling can
-/// legitimately repeat, so this is only a signal. At most six messages are
-/// inspected, with no allocations, logging, or state shared across requests.
-/// Never infer a match from truncated fields.
-[[nodiscard]] inline std::size_t XsRepeatedToolRounds(
-    const std::vector<tokenization::ChatMessage>& messages) noexcept {
+/// Compare one position across the last three cycles. Never infer a match
+/// from truncated fields. The caller checks all positions for longer cycles.
+[[nodiscard]] inline std::size_t XsRepeatedToolRoundsAtStride(
+    std::span<const tokenization::ChatMessage> messages,
+    std::size_t period) noexcept {
   using Role = tokenization::ChatRole;
   constexpr std::size_t kMaxBytes = 64 * 1024;
   constexpr std::size_t kMaxName = 256;
@@ -37,13 +37,14 @@ namespace superroc::server {
     }
     return true;
   };
-  if (messages.size() < 4)
+  if (period == 0 || period > 3 || messages.size() < 2 + 2 * period)
     return 0;
 
   const auto& latest = messages[messages.size() - 2];
   const auto& result = messages.back();
   std::size_t rounds = 0;
-  for (auto end = messages.size(); end >= 2 && rounds < 3; end -= 2) {
+  for (std::size_t i = 0; i < 3 && messages.size() >= 2 + 2 * i * period; ++i) {
+    const auto end = messages.size() - 2 * i * period;
     const auto& assistant = messages[end - 2];
     const auto& tool = messages[end - 1];
     if (assistant.role != Role::kAssistant || tool.role != Role::kTool ||
@@ -89,6 +90,12 @@ namespace superroc::server {
     ++rounds;
   }
   return rounds >= 2 ? rounds : 0;
+}
+
+/// Polling may legitimately repeat. This signal alone never stops a call.
+[[nodiscard]] inline std::size_t XsRepeatedToolRounds(
+    const std::vector<tokenization::ChatMessage>& messages) noexcept {
+  return XsRepeatedToolRoundsAtStride(messages, 1);
 }
 
 }  // namespace superroc::server

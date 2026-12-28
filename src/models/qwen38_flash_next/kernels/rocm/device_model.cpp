@@ -233,8 +233,9 @@ bool RowGroupMatches(const DeviceTensor& d, const TensorRef& t) {
     return false;
   }
   const auto* file = static_cast<const std::uint8_t*>(t.data);
-  const std::size_t tsz =
-      t.type == core::GgmlType::kQ4_0_ROCMFP4_FAST ? 17 : 18;
+  const std::size_t tsz = t.type == core::GgmlType::kQ5_0_ROCMFP5        ? 21
+                          : t.type == core::GgmlType::kQ4_0_ROCMFP4_FAST ? 17
+                                                                         : 18;
   const std::size_t nb = t.cols / 32;
   const std::size_t rb = nb * tsz;
   const std::size_t rows = size / rb;
@@ -282,6 +283,8 @@ std::size_t DeviceRowBytes(const DeviceTensor& t) noexcept {
       return static_cast<std::size_t>(t.cols / 32) * 18;
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
       return static_cast<std::size_t>(t.cols / 32) * 17;
+    case core::GgmlType::kQ5_0_ROCMFP5:
+      return static_cast<std::size_t>(t.cols / 32) * 21;
     default:
       return 0;
   }
@@ -571,10 +574,11 @@ struct Uploader {
     for (const TensorRef* t : parts) {
       if (t->empty() || t->type != type || t->cols != (*parts.begin())->cols ||
           (type != core::GgmlType::kF32 && type != core::GgmlType::kQ8_0 &&
-           type != core::GgmlType::kBF16 && !IsRocmFp4(type))) {
+           type != core::GgmlType::kBF16 &&
+           type != core::GgmlType::kQ5_0_ROCMFP5 && !IsRocmFp4(type))) {
         Fail(
-            "stacked upload needs F32, BF16, Q8_0 or ROCmFP4 tensors of one "
-            "shape");
+            "stacked upload needs F32, BF16, Q8_0, ROCmFP4 or ROCmFP5 tensors "
+            "of one shape");
         return d;
       }
       rows += t->rows;
@@ -599,7 +603,7 @@ struct Uploader {
       }
     }
     if (type == core::GgmlType::kQ8_0 || type == core::GgmlType::kBF16 ||
-        IsRocmFp4(type)) {
+        type == core::GgmlType::kQ5_0_ROCMFP5 || IsRocmFp4(type)) {
       if (Measuring()) {
         return d;
       }
@@ -818,11 +822,13 @@ struct Uploader {
     d.linear = l.linear;
     d.hc_attn = Mixer(l.hc_attn);
     d.hc_ffn = Mixer(l.hc_ffn);
-    // Projections of one input are stacked into one Q8_0 GEMV where the
-    // quantization allows; otherwise they stay separate.
+    // Projections of one input are stacked into one Q8_0 or ROCmFP5 GEMV where
+    // the quantization allows; otherwise they stay separate.
     const auto stackable = [](std::initializer_list<const TensorRef*> parts) {
       for (const TensorRef* t : parts) {
-        if (t->empty() || t->type != core::GgmlType::kQ8_0 ||
+        if (t->empty() || t->type != (*parts.begin())->type ||
+            (t->type != core::GgmlType::kQ8_0 &&
+             t->type != core::GgmlType::kQ5_0_ROCMFP5) ||
             t->cols != (*parts.begin())->cols) {
           return false;
         }
@@ -1523,9 +1529,11 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
                                &l.ffn_down_exps};
       bool groupable = true;
       for (const DeviceTensor* t : parts) {
-        groupable = groupable && !t->empty() && IsRocmFp4(t->type) &&
-                    t->type == l.ffn_gate_exps.type && t->experts > 1 &&
-                    t->rows % group == 0 && t->cols % 64 == 0;
+        groupable =
+            groupable && !t->empty() &&
+            (IsRocmFp4(t->type) || t->type == core::GgmlType::kQ5_0_ROCMFP5) &&
+            t->type == l.ffn_gate_exps.type && t->experts > 1 &&
+            t->rows % group == 0 && t->cols % 64 == 0;
       }
       if (!groupable) {
         continue;

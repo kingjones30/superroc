@@ -30,15 +30,26 @@ bool IsDigit(char32_t c) noexcept {
   return c >= U'0' && c <= U'9';
 }
 
+// A repeated first operand does not confirm a whole-number answer.
+bool IsNumericOperator(char32_t c) noexcept {
+  return c == U'+' || c == U'-' || c == U'*' || c == U'/' || c == U'^' ||
+         c == U'=' || c == U'<' || c == U'>' || c == 0xD7 || c == 0xF7 ||
+         c == 0x2044 || c == 0x2215 || c == 0x2013 || c == 0x2212;
+}
+
 bool IsSmall(char32_t c) noexcept {
   return c >= U'a' && c <= U'z';
 }
 
-bool IsBlank(char32_t c) noexcept {
-  return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) || c == 0x85 ||
-         c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
-         c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F ||
+bool IsHorizontalBlank(char32_t c) noexcept {
+  return c == U' ' || c == U'\t' || c == 0xA0 || c == 0x1680 ||
+         (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F ||
          c == 0x3000;
+}
+
+bool IsBlank(char32_t c) noexcept {
+  return IsHorizontalBlank(c) || (c >= 0x0A && c <= 0x0D) ||
+         (c >= 0x1C && c <= 0x1F) || c == 0x85 || c == 0x2028 || c == 0x2029;
 }
 
 // Whether a number in front of `c` goes on: "12th", "3x" and "5π" are no
@@ -286,6 +297,12 @@ void AnswerScanner::Settle(char32_t c) noexcept {
           open_ = Open::kNone;
           return;
         }
+        // Wait for the word boundary: "Wrong answer: Banana" does not
+        // reject choice B.
+        if (rejected_answer_) {
+          DiscardChoice();
+          return;
+        }
         confirmation_size_ = 0;
         open_ = Open::kConfirmation;
       } else {
@@ -329,11 +346,7 @@ void AnswerScanner::Settle(char32_t c) noexcept {
           }
         }
       }
-      open_ = Open::kNone;
-      current_ = UINT32_MAX;
-      changed_ |= times_ != 0;
-      times_ = 0;
-      statements_ = 0;
+      DiscardChoice();
       return;
     }
     case Open::kArticle:
@@ -347,26 +360,61 @@ void AnswerScanner::Settle(char32_t c) noexcept {
       if (IsDigit(c)) {
         // More than six digits are no answer.
         if (++digits_ > 6) {
-          open_ = Open::kNone;
+          DiscardNumber();
           return;
         }
         value_ = value_ * 10 + static_cast<std::uint32_t>(c - U'0');
         end_ = read_ + 1;
-      } else if (c == U'.') {
-        open_ = Open::kPoint;
-      } else if (IsWord(c)) {
-        open_ = Open::kNone;
+      } else if (c == U'.' || c == U',' || c == U':') {
+        open_ = Open::kSeparator;
+      } else if (IsHorizontalBlank(c)) {
+        open_ = Open::kNumberSpace;
+      } else if (c == U'*' && Tail(digits_) == '*') {
+        open_ =
+            Tail(digits_ + 1) == '*' ? Open::kNumberBold : Open::kNumberSpace;
+      } else if (question || IsWord(c) || IsNumericOperator(c)) {
+        DiscardNumber();
       } else {
         State();
       }
       return;
-    case Open::kPoint:
-      if (IsDigit(c))
-        open_ = Open::kNone;
+    case Open::kNumberBold:
+      if (c == U'*')
+        open_ = Open::kNumberSpace;
+      else
+        DiscardNumber();
+      return;
+    case Open::kNumberSpace:
+      if (IsHorizontalBlank(c))
+        return;
+      if (question || IsDigit(c) || IsNumericOperator(c) || c == U':' ||
+          c == U'x' || c == U'X')
+        DiscardNumber();
+      else
+        State();
+      return;
+    case Open::kSeparator:
+      if (IsDigit(c) || question)
+        DiscardNumber();
       else
         State();
       return;
   }
+}
+
+void AnswerScanner::DiscardChoice() noexcept {
+  open_ = Open::kNone;
+  current_ = UINT32_MAX;
+  changed_ |= times_ != 0;
+  times_ = 0;
+  statements_ = 0;
+}
+
+// A different or uncertain number breaks a run of matching statements.
+void AnswerScanner::DiscardNumber() noexcept {
+  open_ = Open::kNone;
+  current_ = UINT32_MAX;
+  times_ = 0;
 }
 
 // The answer `value_` was stated and ends at `end_`.
@@ -390,6 +438,10 @@ void AnswerScanner::State(bool question) noexcept {
     if (question)
       return;
     ++statements_;
+    // Observe only, once per counted statement. The score saturates at four.
+    if (rule_.decider == ReasoningDecider::kObserve && statements_ > peak_ &&
+        peak_ < 4)
+      peak_ = static_cast<std::uint8_t>(statements_);
     // Never act on a first mention, an unlisted option or the pronoun I.
     met_ = times_ >= rule_.times && statements_ >= rule_.times &&
            value_ - kFirstLetter < rule_.choices &&
@@ -415,10 +467,15 @@ void AnswerScanner::SkipBlank(std::size_t* back) const noexcept {
     ++*back;
 }
 
-bool AnswerScanner::AnswerWord(std::size_t back, bool number) const noexcept {
+bool AnswerScanner::AnswerWord(std::size_t back, bool number,
+                               std::size_t* before) const noexcept {
   const auto answer = [&](std::size_t at) {
-    return Match("nswer", &at) && (Tail(at) == 'a' || Tail(at) == 'A') &&
-           CueStartsWord(rule_.decider, Tail(at + 1));
+    if (!Match("nswer", &at) || (Tail(at) != 'a' && Tail(at) != 'A') ||
+        !CueStartsWord(rule_.decider, Tail(at + 1)))
+      return false;
+    if (before)
+      *before = at + 1;
+    return true;
   };
   if (answer(back))
     return true;
@@ -441,8 +498,44 @@ bool AnswerScanner::AnswerWord(std::size_t back, bool number) const noexcept {
   return false;
 }
 
+// Read one space-separated modifier backwards within the fixed tail.
+bool AnswerScanner::TakeWord(std::string_view word,
+                             std::size_t* back) const noexcept {
+  auto at = *back;
+  SkipBlank(&at);
+  if (at == *back)
+    return false;
+  for (std::size_t i = word.size(); i != 0; --i) {
+    char c = Tail(at++);
+    if (c >= 'A' && c <= 'Z')
+      c += 'a' - 'A';
+    if (c != word[i - 1])
+      return false;
+  }
+  if (!CueStartsWord(rule_.decider, Tail(at)))
+    return false;
+  *back = at;
+  return true;
+}
+
+bool AnswerScanner::RejectsAnswer(std::size_t before) const noexcept {
+  const auto take = [&](std::string_view word) {
+    return TakeWord(word, &before);
+  };
+  if (take("wrong") || take("incorrect") || take("false") || take("invalid") ||
+      take("rejected"))
+    return true;
+  // "not the correct answer", "not a valid answer", "not an answer".
+  if (!take("correct"))
+    take("valid");
+  if (!take("the") && !take("an"))
+    take("a");
+  return take("not");
+}
+
 bool AnswerScanner::LetterMayFollow() noexcept {
   explicit_answer_ = false;
+  rejected_answer_ = false;
   std::size_t back = 0;
   while (back < 3 && Tail(back) == '*')
     ++back;
@@ -450,14 +543,28 @@ bool AnswerScanner::LetterMayFollow() noexcept {
     return false;
   if (Tail(back) == '(')
     ++back;
+  auto modifier = back;
   SkipBlank(&back);
   if (Tail(back) == ':') {
     // "answer:" may have one more colon behind it.
     ++back;
     SkipBlank(&back);
   }
-  explicit_answer_ = AnswerWord(back, false);
-  if (Tail(back) == kArrow || explicit_answer_)
+  std::size_t before = 0;
+  explicit_answer_ = AnswerWord(back, false, &before);
+  if (explicit_answer_) {
+    rejected_answer_ =
+        rule_.decider != ReasoningDecider::kOff && RejectsAnswer(before);
+    return true;
+  }
+  if (rule_.decider != ReasoningDecider::kOff && TakeWord("not", &modifier)) {
+    SkipBlank(&modifier);
+    if (AnswerWord(modifier, false)) {
+      rejected_answer_ = true;
+      return true;
+    }
+  }
+  if (Tail(back) == kArrow)
     return true;
   if (auto at = back; Match("=>", &at))
     return true;

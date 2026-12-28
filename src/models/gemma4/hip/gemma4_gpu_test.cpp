@@ -2080,12 +2080,8 @@ int SnapshotBehind(const std::string& model, const std::string& ids_path,
     }
   }
   const auto n = static_cast<std::uint32_t>(ids.size());
-  const std::uint32_t begin = n == 0 ? 0 : (n - 1) / 2048 * 2048;
-  if (n < 2 || ps.empty() ||
-      std::ranges::any_of(
-          ps, [&](std::uint32_t p) { return p <= begin || p >= n; })) {
-    std::printf("RESULT snapshot-behind: %u ids, need every P in (%u, %u)\n", n,
-                begin, n);
+  if (n < 2) {
+    std::printf("RESULT snapshot-behind: %u ids are too few\n", n);
     return 1;
   }
   ids[0] = 2;
@@ -2095,6 +2091,15 @@ int SnapshotBehind(const std::string& model, const std::string& ids_path,
   auto engine = g4::Engine::Load(model, opt, &error);
   if (!engine) {
     std::printf("RESULT snapshot-behind: load: %s\n", error.c_str());
+    return 1;
+  }
+  const std::uint32_t pass = engine->PassRows();
+  const std::uint32_t begin = (n - 1) / pass * pass;
+  if (ps.empty() || std::ranges::any_of(ps, [&](std::uint32_t p) {
+        return p <= begin || p >= n;
+      })) {
+    std::printf("RESULT snapshot-behind: %u ids, need every P in (%u, %u)\n", n,
+                begin, n);
     return 1;
   }
   const std::size_t vocab = engine->config().vocab_size;
@@ -4772,10 +4777,10 @@ int NpuGateUpCheck(hipStream_t stream) {
   }
   // Reference block: GELU over full GPU gate/up, then down.
   // NPU block: GELU over merged rows, then the same down.
-  if (!g4::Gemma4NpuGelu(static_cast<float*>(g0.p), static_cast<float*>(u0.p),
-                         static_cast<float*>(h0.p), kRows * kF, stream) ||
-      !g4::Gemma4NpuGelu(static_cast<float*>(g1.p), static_cast<float*>(u1.p),
-                         static_cast<float*>(h1.p), kRows * kF, stream)) {
+  if (!g4::Gemma4GeluRows(static_cast<float*>(g0.p), static_cast<float*>(u0.p),
+                          static_cast<float*>(h0.p), kRows * kF, stream) ||
+      !g4::Gemma4GeluRows(static_cast<float*>(g1.p), static_cast<float*>(u1.p),
+                          static_cast<float*>(h1.p), kRows * kF, stream)) {
     std::printf("NPU-SPLIT gelu failed\n");
     return 1;
   }

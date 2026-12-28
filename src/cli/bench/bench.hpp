@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/cli/bench/served_bench.hpp"
 #include "src/core/sampling.hpp"
 
 namespace superroc::cli {
@@ -27,9 +28,11 @@ struct BenchOptions {
   std::string draft_policy;
   std::string dspark_model_path;
   std::uint32_t draft_tokens{7};
+  bool draft_tokens_given{false};
   std::uint32_t min_draft_tokens{1};
   sampling::SamplingConfig sampling{.seed = 0};
   bool verbose{false};
+  bool json{false};
 };
 
 void PrintBenchHelp(std::string_view program_name);
@@ -39,7 +42,10 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
 /// llama) must allocate for `opt`; nullopt when it exceeds 32-bit positions.
 [[nodiscard]] std::optional<std::size_t> QwenBenchRequiredContext(
     const BenchOptions& opt);
-int RunBench(std::span<const char* const> args);
+/// `load_served` loads the model families that run through the server's
+/// request path (see BenchRunsServed); without it they are refused.
+int RunBench(std::span<const char* const> args,
+             const BenchModelLoader& load_served = {});
 
 }  // namespace superroc::cli
 

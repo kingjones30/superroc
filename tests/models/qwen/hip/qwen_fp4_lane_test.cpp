@@ -3,7 +3,8 @@
 // sigmoid included, and the public launchers must
 // route to them. Each case runs in two worker
 // processes (SUPERROC_QWEN_FP4_LANE=0 vs 1: the switch is read
-// once per process), whose outputs the parent memcmps. With "time"
+// once per process), whose outputs the parent memcmps, once more for every
+// value `superroc tune` can choose for this route. With "time"
 // the workers print median-of-7 microseconds for the full shapes at
 // batch 4096 instead. SKIP (77) without a device, or off gfx1151,
 // where the lane route declines.
@@ -21,6 +22,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "src/cli/tune/tune.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
@@ -117,14 +119,18 @@ void* Upload(const void* data, std::size_t bytes) {
 // Runs one side of a case through the public launcher; the lane
 // worker also runs the core lane launcher and requires both outputs
 // to match, proving the public route fired.
+/// `setting`: "NAME=VALUE", one more switch of the lane worker, or empty.
 int RunCase(const char* which, const Case& c, const char* out_path,
-            bool check_route) {
+            bool check_route, const std::string& setting) {
   if (NoDevice()) {
     return 77;
   }
   const bool lane = std::strcmp(which, "lane") == 0;
   if (lane) {
     setenv("SUPERROC_QWEN_FP4_LANE", "1", 1);
+    if (const std::size_t at = setting.find('='); at != std::string::npos) {
+      setenv(setting.substr(0, at).c_str(), setting.c_str() + at + 1, 1);
+    }
   } else {
     setenv("SUPERROC_QWEN_FP4_LANE", "0", 1);
   }
@@ -206,7 +212,14 @@ int RunCase(const char* which, const Case& c, const char* out_path,
     }
     HIP_OK(hipGetLastError());
     HIP_OK(hipStreamSynchronize(nullptr));
-    if (lane) {
+    if (lane && setting == "SUPERROC_QWEN_FP4_LANE=6144" && c.k > 6144) {
+      // Wider than the setting allows: the large tile has to take it.
+      HIP_OK(hipFree(dy2));
+      if (took) {
+        std::printf("lane took k=%zu with %s\n", c.k, setting.c_str());
+        return 1;
+      }
+    } else if (lane) {
       if (!took) {
         HIP_OK(hipFree(dy2));
         return 2;  // lane declined: wrong device or shape gate
@@ -412,20 +425,20 @@ float HalfBitsToFloat(std::uint16_t h) {
   return (float)(s ? -v : v);
 }
 
-void CompareOne(const Case& c, int& serial) {
-  const std::string today = OutPath(serial++);
-  const std::string lane = OutPath(serial++);
+void CompareLane(const Case& c, const std::string& setting, int rt,
+                 const std::vector<std::uint8_t>& a, const std::string& lane) {
   char mb[32], kb[32], nb[32];
   std::snprintf(mb, sizeof(mb), "%zu", c.m);
   std::snprintf(kb, sizeof(kb), "%zu", c.k);
   std::snprintf(nb, sizeof(nb), "%zu", c.batch);
-  const int rt = Spawn({"dump", "today", c.epi, c.type, mb, kb, nb, today});
-  const int rl = Spawn({"dump", "lane", c.epi, c.type, mb, kb, nb, lane});
-  const char* name = c.full ? "full" : "memcmp";
+  const int rl =
+      Spawn({"dump", "lane", c.epi, c.type, mb, kb, nb, lane, setting});
+  const std::string label =
+      (c.full ? "full" : "memcmp") + (setting.empty() ? "" : " " + setting);
+  const char* name = label.c_str();
   if (rt == 77 || rl == 77) {
     std::printf("SKIP %s %s %s m=%zu k=%zu n=%zu (no device)\n", name, c.epi,
                 c.type, c.m, c.k, c.batch);
-    std::remove(today.c_str());
     std::remove(lane.c_str());
     std::exit(77);
   }
@@ -433,7 +446,6 @@ void CompareOne(const Case& c, int& serial) {
     std::printf("SKIP %s %s %s m=%zu k=%zu n=%zu (lane declined)\n", name,
                 c.epi, c.type, c.m, c.k, c.batch);
     ++g_skipped;
-    std::remove(today.c_str());
     std::remove(lane.c_str());
     return;
   }
@@ -441,13 +453,10 @@ void CompareOne(const Case& c, int& serial) {
     std::printf("FAIL %s %s %s m=%zu k=%zu n=%zu (worker %d/%d)\n", name, c.epi,
                 c.type, c.m, c.k, c.batch, rt, rl);
     ++g_failed;
-    std::remove(today.c_str());
     std::remove(lane.c_str());
     return;
   }
-  const auto a = ReadFile(today);
   const auto b = ReadFile(lane);
-  std::remove(today.c_str());
   std::remove(lane.c_str());
   if (a.size() != b.size() || a.empty() ||
       std::memcmp(a.data(), b.data(), a.size()) != 0) {
@@ -510,6 +519,21 @@ void CompareOne(const Case& c, int& serial) {
               c.k, c.batch);
 }
 
+void CompareOne(const Case& c, const std::vector<std::string>& settings,
+                int& serial) {
+  const std::string today = OutPath(serial++);
+  char mb[32], kb[32], nb[32];
+  std::snprintf(mb, sizeof(mb), "%zu", c.m);
+  std::snprintf(kb, sizeof(kb), "%zu", c.k);
+  std::snprintf(nb, sizeof(nb), "%zu", c.batch);
+  const int rt = Spawn({"dump", "today", c.epi, c.type, mb, kb, nb, today});
+  const auto a = ReadFile(today);
+  std::remove(today.c_str());
+  for (const std::string& setting : settings) {
+    CompareLane(c, setting, rt, a, OutPath(serial++));
+  }
+}
+
 void AddMemcmp(std::vector<Case>& cases) {
   const char* epis[] = {"store", "half"};
   const std::size_t pairs[][2] = {{2560, 5120}, {2560, 6144}, {2560, 17408}};
@@ -548,8 +572,8 @@ void AddTiming(std::vector<Case>& cases) {
 int main(int argc, char** argv) {
   g_argv0 = argv[0];
   if (argc >= 2 && std::strcmp(argv[1], "dump") == 0) {
-    // dump <today|lane> <epi> <type> <m> <k> <batch> <out>
-    if (argc != 9) {
+    // dump <today|lane> <epi> <type> <m> <k> <batch> <out> [NAME=VALUE]
+    if (argc != 9 && argc != 10) {
       return 1;
     }
     const Case c = {argv[3],
@@ -558,7 +582,7 @@ int main(int argc, char** argv) {
                     (std::size_t)std::strtoul(argv[6], nullptr, 10),
                     (std::size_t)std::strtoul(argv[7], nullptr, 10),
                     false};
-    return RunCase(argv[2], c, argv[8], true);
+    return RunCase(argv[2], c, argv[8], true, argc == 10 ? argv[9] : "");
   }
   if (argc == 3 && std::strcmp(argv[1], "time") == 0) {
     // Full-shape timing table.
@@ -595,9 +619,18 @@ int main(int argc, char** argv) {
   // Default: bit-equality over the capped shapes.
   std::vector<Case> cases;
   AddMemcmp(cases);
+  std::vector<std::string> settings = {""};
+  for (const auto& choice : superroc::cli::TuneChoices()) {
+    if (choice.same_bits_test != "qwen_fp4_lane_test") {
+      continue;
+    }
+    for (const std::string_view value : choice.values) {
+      settings.push_back(std::string(choice.env) + "=" + std::string(value));
+    }
+  }
   int serial = 0;
   for (const auto& c : cases) {
-    CompareOne(c, serial);
+    CompareOne(c, settings, serial);
   }
   std::printf("qwen fp4 lane: %d passed, %d failed, %d skipped\n", g_passed,
               g_failed, g_skipped);

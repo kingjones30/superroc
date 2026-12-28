@@ -242,6 +242,7 @@ public:
 
   /// Stable model identifier used in API responses.
   [[nodiscard]] std::string model_id() const override;
+  [[nodiscard]] std::shared_ptr<ScoredTexts> scored_texts() const override;
   [[nodiscard]] bool ready() const override;
   [[nodiscard]] bool device_lost() const override;
   [[nodiscard]] bool supports_images() const override;

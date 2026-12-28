@@ -184,7 +184,7 @@ int RunLogits(std::span<const char* const> args) {
   }
   const std::string arch(
       reader->GetMetadataString("general.architecture").value_or(""));
-  std::size_t vocab = HeaderVocab(*reader);
+  const std::size_t vocab = HeaderVocab(*reader);
   reader.reset();
   if (arch.empty() || vocab == 0) {
     std::cerr << "model header has no architecture or vocabulary\n";
@@ -269,8 +269,13 @@ int RunLogits(std::span<const char* const> args) {
               << "\n";
     return open_error.find("not supported") != std::string::npos ? 2 : 1;
   }
-  if (source->vocab() != vocab) {
-    vocab = source->vocab();
+  if (source->vocab() > vocab) {
+    const auto actual = logits::BytesNeeded(texts, source->vocab(), all_rows);
+    const int resized = logits::CheckFreeSpace(out_dir, actual, &dir_error);
+    if (resized != 0) {
+      std::cerr << dir_error << "\n";
+      return resized;
+    }
   }
 
   logits::ManifestInfo info;

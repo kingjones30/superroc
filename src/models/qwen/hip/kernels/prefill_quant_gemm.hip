@@ -1,6 +1,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/core/hip/rows_epilogue.hpp"
 #include "src/core/amd/wmma.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
@@ -1080,7 +1081,12 @@ void LaunchBatchedFusedSwiGLUQuantizeQ8_1(const float* gate, const float* up,
 }
 
 std::size_t QuantizedActivationBytes(std::size_t batch, std::size_t k) {
-  return Q8ActTiledBytes(batch, k) + Q8ActSumBytes(batch, k);
+  // The blocked kernels fetch whole groups of up to 128 tokens and drop the
+  // rows past `batch` afterwards, so the last group has to be readable.
+  constexpr std::size_t kGroup = 128;
+  const std::size_t whole = (batch + kGroup - 1) / kGroup * kGroup;
+  return std::max(Q8ActTiledBytes(batch, k) + Q8ActSumBytes(batch, k),
+                  Q8ActTiledBytes(whole, k));
 }
 
 // opt-q4kxl: two-level dispatch for SmallBatchKQuantExactFp32GEMMKernel --

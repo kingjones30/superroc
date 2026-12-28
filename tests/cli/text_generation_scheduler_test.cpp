@@ -239,6 +239,7 @@ struct FakeControl {
   bool final_token_advance_required{true};
   bool incremental_text_is_exact{false};
   bool multi_token_decode{false};
+  std::size_t decode_step_tokens{3};
   bool drafts_only_from_text{false};
   bool silent_drafter{false};
   bool batched_multi_token_decode{false};
@@ -721,7 +722,8 @@ public:
     if (!fake.frontier.has_value()) {
       throw std::logic_error("scheduler fake has no multi-token frontier");
     }
-    const std::size_t count = std::min<std::size_t>(max_tokens, 3);
+    const std::size_t count =
+        std::min(max_tokens, control_->decode_step_tokens);
     fake.step_frontier = fake.frontier;
     fake.step_position = fake.position;
     TextDecodeStep step;
@@ -1251,6 +1253,21 @@ void TestGenerationTraceRecordsPromptAndOutput() {
       failed = true;
     }
   }
+  // A reader ends both replies on token four. Pairs end there, whereas
+  // a three-token step followed by a capped pair confirms one more token.
+  for (std::size_t width : {2U, 3U}) {
+    auto c = std::make_shared<FakeControl>();
+    c->incremental_text_is_exact = true;
+    c->multi_token_decode = c->preview_first_token = true;
+    c->decode_step_tokens = width;
+    c->output_pieces = {"a", "b", "c", "d", "e"};
+    auto paired = MakeScheduler(c, 1);
+    TextRequestMetadata metadata;
+    metadata.reply_end = [](std::string_view piece) { return piece == "d"; };
+    const auto ended = paired->Submit({1}, 5, 0.0F, {}, false, metadata).Wait();
+    Expect(ended.reply_ended && ended.completion_tokens == 4,
+           "reader ends on the fourth token");
+  }
   Trace::Close();
   Expect(failed, "the injected runner failure reaches the consumer");
 
@@ -1262,7 +1279,13 @@ void TestGenerationTraceRecordsPromptAndOutput() {
     }
   }
   fs::remove(path);
-  Expect(records.size() == 2, "one generation record per request");
+  Expect(records.size() == 4, "one generation record per request");
+  for (std::size_t i = 0; i < records.size(); ++i) {
+    Expect(records[i].find("unpublished_selections") &&
+               records[i].member_size("unpublished_selections") ==
+                   (i == 3 ? 1U : 0U),
+           "only selections past the published reply count");
+  }
   const auto& record = records.front();
   Expect(record.member_str("event") == "generation" &&
              record.member_str("request") == "r42",
@@ -1286,7 +1309,7 @@ void TestGenerationTraceRecordsPromptAndOutput() {
              record.member_str("finish") == "length" &&
              record.find("error") == nullptr,
          "the record carries the cache outcome and finish");
-  const auto& failure = records.back();
+  const auto& failure = records[1];
   Expect(failure.member_str("request") == "r43" &&
              failure.member_str("prompt") == "9" &&
              failure.member_str("error") == "injected scheduler runner failure",
@@ -3028,6 +3051,60 @@ void TestSignalEndsWarmupBehindThePass() {
                result.tokens.empty() == (signal != 0) &&
                passes == (signal != 0 ? 1U : 5U),
            "a signal ends the warm-up behind the running pass");
+  }
+}
+
+void TestCancelledStepTime() {
+  using Clock = std::chrono::steady_clock;
+  for (const bool batched : {false, true}) {
+    for (const bool cancel : {false, true}) {
+      auto control = std::make_shared<FakeControl>();
+      control->multi_token_decode = true;
+      control->decode_step_tokens = 2;
+      control->preview_first_token = true;
+      control->supports_batched_advance = batched;
+      control->batched_multi_token_decode = batched;
+      control->block_advance_label = 2;
+      std::atomic<bool> stopped{false};
+      control->advance_callback = [&](TextRunnerToken label) {
+        if (label == 1) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          stopped = cancel;
+        }
+      };
+      auto scheduler = MakeScheduler(control, batched ? 2 : 1);
+      std::optional<TextGenerationScheduler::Request> peer;
+      if (batched) {
+        peer.emplace(scheduler->Submit({2}, 12, 0.0F));
+        control->WaitForAdvance(2);
+      }
+      const auto start = Clock::now();
+      auto request =
+          scheduler->Submit({1}, 2, 0.0F, [&] { return stopped.load(); });
+      control->ReleaseAdvance();
+      const auto result = request.Wait();
+      const auto elapsed =
+          std::chrono::duration<double, std::milli>(Clock::now() - start);
+      const auto work_ms =
+          control->first_request_advance_ns.load(std::memory_order_relaxed) /
+          1e6;
+      Expect(result.cancelled == cancel && work_ms > 0,
+             "the request ran a step before it ended");
+      // FakeRunner's two-token step verifies three proposals, two copied.
+      Expect(result.draft_rounds == 1 && result.draft_tokens == 3 &&
+                 result.draft_accepted_tokens == 2 &&
+                 result.lookup_tokens == 2 &&
+                 result.lookup_accepted_tokens == 1,
+             "a completed step counts its drafts even on cancellation");
+      Expect(result.decode_ms >= work_ms && result.decode_ms <= elapsed.count(),
+             "decode time includes the last step exactly once");
+      if (peer) {
+        const auto other = peer->Wait();
+        Expect(other.physical_execution_width == 2 &&
+                   other.tokens == ExpectedTokens(2, 12),
+               "the peer completes its shared decode normally");
+      }
+    }
   }
 }
 
@@ -4787,14 +4864,166 @@ void TestDeciderIsReported() {
                    .choices = 2};
   config.reasoning_loop_guard = guard;
   const auto observed = scheduler->Submit({1}, 4, config).Wait();
+  const auto line = superroc::server::GenerationLogDetails(observed);
   Expect(observed.text == plain.text && observed.tokens == plain.tokens &&
              !observed.loop_guard_fired && !observed.answer_watch_fired &&
-             superroc::server::GenerationLogDetails(observed).find(
-                 "decider=observe choice_at=3 choice_closed=0") !=
+             line.find("decider=observe choice_at=3 choice_closed=0") !=
                  std::string::npos &&
+             line.ends_with(" choice_peak=3 choice_changed=0") &&
              superroc::server::GenerationLogDetails(plain).find("decider=") ==
                  std::string::npos,
          "observation reports the decision without changing the reply");
+  for (auto mode :
+       {superroc::ReasoningDecider::kOff, superroc::ReasoningDecider::kLoops,
+        superroc::ReasoningDecider::kClose}) {
+    auto result = observed;
+    result.decider.mode = mode;
+    const auto other = superroc::server::GenerationLogDetails(result);
+    Expect(other.find("choice_peak=") == std::string::npos &&
+               other.find("choice_changed=") == std::string::npos,
+           "only observe logs the choice summary");
+  }
+
+  const auto cancel_after = [&](int count) {
+    std::atomic<int> advances{0};
+    control->advance_callback = [&](TextRunnerToken) { ++advances; };
+    auto request = scheduler->Submit({1}, 4, config,
+                                     [&] { return advances.load() >= count; });
+    auto result = request.Wait();
+    control->advance_callback = {};
+    using Reason = superroc::server::TextGenerationBackend::FinishReason;
+    Expect(result.cancelled && result.finish_reason == Reason::kCancelled,
+           "the external stop still determines the finish reason");
+    return result;
+  };
+  for (const int stop_after : {1, 3}) {
+    const auto stopped = cancel_after(stop_after);
+    Expect(stopped.decider.mode == superroc::ReasoningDecider::kObserve &&
+               stopped.decider.choice_at == (stop_after == 1 ? 0u : 3u) &&
+               stopped.decider.choice_peak == stop_after &&
+               !stopped.decider.choice_closed,
+           "cancellation preserves observations from accepted tokens only");
+  }
+  config.reasoning_loop_guard.reset();
+  auto budget = std::make_shared<superroc::sampling::ReasoningBudget>();
+  budget->tokens = 2;
+  budget->ends = budget->forced = {102};
+  config.reasoning_budget = budget;
+  const auto stopped = cancel_after(2);
+  Expect(stopped.cancelled && stopped.reasoning_budget_fired &&
+             stopped.decider.mode == superroc::ReasoningDecider::kOff,
+         "an active budget remains visible independently of the decider");
+  const auto next = scheduler->Submit({1}, 4, 0.0F).Wait();
+  Expect(!next.cancelled && !next.reasoning_budget_fired &&
+             next.decider.mode == superroc::ReasoningDecider::kOff &&
+             next.tokens == plain.tokens,
+         "a following request inherits no reasoning state");
+}
+
+// The tokens of a step reach the reader together, and the drained callback
+// tells the transport to send behind the last of them. `reply_end` runs on the
+// scheduler's thread behind every token, while the step is still open.
+void TestStepReachesTheReaderAtOnce() {
+  using namespace std::chrono_literals;
+  auto control = std::make_shared<FakeControl>();
+  control->multi_token_decode = true;
+  control->decode_step_tokens = 4;
+  control->incremental_text_is_exact = true;
+  control->output_pieces = {"a", "b", "c", "d", "e", "f", "g", "h"};
+  auto scheduler = MakeScheduler(control, 1);
+  std::atomic<std::size_t> pieces{0};
+  std::atomic<std::size_t> drains{0};
+  std::size_t published = 0;
+  std::vector<std::size_t> early;
+  TextRequestMetadata metadata;
+  metadata.reply_end = [&](std::string_view) {
+    const std::size_t step = published++ / 4;
+    // The step before this one leaves while this one is still open.
+    for (int wait = 0; wait < 2000 && drains < step; ++wait)
+      std::this_thread::sleep_for(1ms);
+    // A reader that was woken too early would take the piece now.
+    std::this_thread::sleep_for(3ms);
+    early.push_back(pieces.load() - step * 4);
+    return false;
+  };
+  auto request = scheduler->Submit({1}, 8, superroc::sampling::SamplingConfig{},
+                                   {}, true, metadata);
+  std::vector<std::size_t> drained_at;
+  request.SetDrainedCallback([&] {
+    drained_at.push_back(pieces);
+    ++drains;
+    return true;
+  });
+  const auto result = request.Wait([&](std::string_view) {
+    ++pieces;
+    return true;
+  });
+  Expect(result.text == "abcdefgh" && pieces == 8,
+         "every token still has a callback of its own");
+  Expect(early == std::vector<std::size_t>(8, 0),
+         "no token of an open step reaches the reader");
+  Expect(drained_at == std::vector<std::size_t>{4, 8},
+         "the drained callback runs once behind each step");
+}
+
+void TestDrainedCallbackEndsTheRequest() {
+  const auto start = [](const std::shared_ptr<FakeControl>& control) {
+    control->multi_token_decode = true;
+    control->output_pieces = {"a", "b", "c", "d", "e", "f"};
+    return MakeScheduler(control, 1);
+  };
+  {
+    auto control = std::make_shared<FakeControl>();
+    auto scheduler = start(control);
+    auto request = scheduler->Submit({1}, 64, 0.0F, {}, true);
+    std::size_t calls = 0;
+    request.SetDrainedCallback([&] {
+      ++calls;
+      return false;
+    });
+    const auto result = request.Wait([](std::string_view) { return true; });
+    Expect(result.cancelled && calls == 1 &&
+               result.finish_reason == superroc::server::TextGenerationBackend::
+                                           FinishReason::kCancelled,
+           "a client that left at a flush cancels the request once");
+  }
+  {
+    auto control = std::make_shared<FakeControl>();
+    auto scheduler = start(control);
+    auto request = scheduler->Submit({1}, 64, 0.0F, {}, true);
+    request.SetDrainedCallback(
+        []() -> bool { throw std::runtime_error("flush failed"); });
+    bool thrown = false;
+    try {
+      (void)request.Wait([](std::string_view) { return true; });
+    } catch (const std::runtime_error& error) {
+      thrown = std::string_view(error.what()) == "flush failed";
+    }
+    Expect(thrown, "a failure in the drained callback reaches the consumer");
+  }
+  // Two requests at a time: each reader sees whole steps of its own.
+  auto control = std::make_shared<FakeControl>();
+  auto scheduler = start(control);
+  std::vector<std::future<bool>> readers;
+  for (int i = 0; i < 4; ++i) {
+    readers.push_back(std::async(std::launch::async, [&scheduler, i] {
+      auto request = scheduler->Submit({static_cast<TextRunnerToken>(i + 1)}, 6,
+                                       0.0F, {}, true);
+      std::size_t pieces = 0;
+      bool whole = true;
+      request.SetDrainedCallback([&] {
+        whole = whole && pieces % 3 == 0;
+        return true;
+      });
+      const auto result = request.Wait([&](std::string_view) {
+        ++pieces;
+        return true;
+      });
+      return whole && pieces == 6 && !result.cancelled;
+    }));
+  }
+  for (auto& reader : readers)
+    Expect(reader.get(), "every reader gets whole steps of its own request");
 }
 
 void TestLogprobsCarryThroughScheduler() {
@@ -5122,6 +5351,8 @@ int main() {
   TestAwaitedCheckpointSurvivesCachePressure();
   TestRunnerCanSkipUnusedFinalAdvance();
   TestRunnerCanReuseExactIncrementalText();
+  TestStepReachesTheReaderAtOnce();
+  TestDrainedCallbackEndsTheRequest();
   TestGenerationTraceRecordsPromptAndOutput();
   TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse();
   TestGrammarTextIsConfirmedWithTheAdvance();
@@ -5161,6 +5392,7 @@ int main() {
   TestServerMetricsAreLive();
   TestMetricsDuringCacheAdmission();
   TestSessionStatesFollowAdmittedRequests();
+  TestCancelledStepTime();
   TestDecodeCancellationAndStateReclamation();
   TestFourResidentRequestsMakeProgress();
   TestRunnerFailureInvalidatesAndDoesNotPoisonReplacement();
