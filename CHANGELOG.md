@@ -6,6 +6,11 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Fixed
+
+- The build without a GPU (`-DENGINE_ENABLE_HIP=OFF`) compiles again; 0.27.4 broke it. The published programs are not
+  affected.
+
 ## [0.27.4] - 2026-12-29
 
 ### Fixed

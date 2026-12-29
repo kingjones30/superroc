@@ -6527,7 +6527,6 @@ private:
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
   cache::Identity component_identity_;
 };
-#endif
 
 // What a session's passes take beside its state, in the families whose estimate
 // holds the state only (the most: Gemma 4 26B, 2.4 GiB).
@@ -6571,6 +6570,7 @@ constexpr std::size_t kPromptPassBytes = 3ULL << 30;
   max_context = fitting;
   return true;
 }
+#endif
 
 // With thinking off the reply of a Glimmer model is read as the answer from
 // its first byte, unless it starts with a header. With tools the model writes
