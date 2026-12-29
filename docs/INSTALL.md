@@ -8,11 +8,18 @@ that depend on the distribution you run.
 
 ## Check an install before you start a server
 
-Every release carries `install.sh` at the repository root, and you can
-run it against the unpacked archive’s `bin`:
+`install.sh` lies beside `bin/` in the unpacked archive:
 
 ```bash
-./install.sh /path/to/archive/bin
+./install.sh
+```
+
+The archives up to 0.27.3 do not hold it. Fetch it for them and name the `bin`
+directory:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/kingjones30/superroc/v0.27.3/install.sh
+sh install.sh /path/to/archive/bin
 ```
 
 It prints one PASS or FAIL line for each of four checks - the GPU is an

@@ -83,6 +83,8 @@ cp "$prefix/share/licenses/superroc/LICENSE" "$prefix/share/licenses/superroc/NO
   "$prefix/share/licenses/superroc/THIRD_PARTY_NOTICES.md" "$tmp/$name/"
 sed -e "s/@VERSION@/$version/g" -e "s/@NAME@/$name/g" -e "s/@REVISION@/${revision:-unknown}/g" \
   "$here/INSTALL.md.in" > "$tmp/$name/INSTALL.md"
+# The install check looks for bin/superroc beside itself.
+install -m 755 "$here/../../install.sh" "$tmp/$name/install.sh"
 mkdir -p "$out"
 tar -C "$tmp" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$name.tar.gz" "$name"
 (cd "$out" && sha256sum "$name.tar.gz" > SHA256SUMS)

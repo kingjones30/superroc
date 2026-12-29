@@ -2587,6 +2587,47 @@ std::size_t Engine::WeightBytes() const noexcept {
 std::size_t Engine::StateBytes() const noexcept {
   return impl_->state_bytes;
 }
+
+// Mirrors the session-state sizing in Load: the full-block planes for
+// `max_context` rows, the sliding rings, the attention scratch and the
+// prompt scratch, plus the fixed vectors.
+std::size_t Engine::StateBytesForContext(const Config& config,
+                                         std::uint32_t max_context) {
+  std::size_t bytes = 0;
+  for (std::uint32_t i = 0; i < config.block_count; ++i) {
+    const std::size_t row =
+        static_cast<std::size_t>(config.HeadCountKv(i)) * config.HeadDim(i);
+    if (config.IsFull(i)) {
+      bytes +=
+          static_cast<std::size_t>(max_context) * row * sizeof(std::uint16_t);
+    } else {
+      bytes +=
+          2 * static_cast<std::size_t>(kRingRows) * row * sizeof(std::uint16_t);
+    }
+  }
+  // The full-block prompt scratch of the first full block, as Load sizes it.
+  // Load reads the rotating-pair count from the device; both model sizes
+  // have 64 (the fast prefill form takes four rotating steps).
+  for (std::uint32_t i = 0; i < config.block_count; ++i) {
+    if (!config.IsFull(i))
+      continue;
+    bytes +=
+        Gemma4AttnFullPrefillScratchBytes(max_context, config.HeadCountKv(i),
+                                          /*rot_pairs=*/64);
+    break;
+  }
+  const std::size_t hidden = config.hidden_size;
+  const std::size_t qw = static_cast<std::size_t>(config.num_heads) * 512;
+  bytes += 9 * hidden * sizeof(float) + 4 * qw * sizeof(float) +
+           static_cast<std::size_t>(config.expert_count) * sizeof(float) +
+           static_cast<std::size_t>(config.expert_used_count) *
+               (sizeof(float) + sizeof(std::int32_t)) +
+           static_cast<std::size_t>(config.vocab_size) * sizeof(float);
+  bytes += std::max(
+      Gemma4AttnDecodeScratchBytes(max_context, config.num_heads),
+      Gemma4AttnVerifyScratchBytes(max_context, config.num_heads, kStepRows));
+  return bytes;
+}
 hipStream_t Engine::Stream() const noexcept {
   return impl_->stream;
 }

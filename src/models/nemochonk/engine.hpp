@@ -201,6 +201,12 @@ public:
   /// delta-rule block's convolution and delta state. A session's scratch is
   /// not part of it.
   [[nodiscard]] std::size_t SessionBytes(const Session& session) const;
+  /// Device bytes of one sequence state for `max_context` positions: the
+  /// stream, attention-cache and recurrent state `CreateSession` allocates
+  /// for that context. The forward scratch is not part of it: it grows later
+  /// and a short memory only narrows the prompt pass.
+  [[nodiscard]] std::size_t StateBytesForContext(
+      std::uint32_t max_context) const;
   /// Copies the state of `session` into `image`. Throws std::invalid_argument
   /// when the span is not exactly SessionBytes(session) bytes, and
   /// std::runtime_error when a device copy fails.

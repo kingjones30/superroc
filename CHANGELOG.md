@@ -6,6 +6,17 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.27.4] - 2026-12-29
+
+### Fixed
+
+- A server started without `--context` on a chip with shared memory now counts the memory that other programs use, and
+  plans with a reserve of 4 GiB. Before, it could take a context that did not fit, and the system ended it.
+- Gemma 4, Qwen3.8 Flash-Next and NemoChonk serve the largest round context that fits when `--context` is not given, as the
+  other families do, and log what they chose. Before, they failed to start when the longest chat of the model did not fit.
+- The Linux archive holds `install.sh`, the check of GPU, ROCm, libraries and memory. The instructions named it, but it was
+  only in the repository.
+
 ## [0.27.3] - 2026-12-29
 
 ### Added

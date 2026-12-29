@@ -45,6 +45,7 @@
 #include "src/core/quant/stock_experts.hpp"
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
 #include "src/core/rocm_fp4/fp5_dense.hpp"
+#include "src/core/unified_memory.hpp"
 #include "src/models/nemochonk/engine.hpp"
 #include "src/models/nemochonk/kernels/rocm/decode.hpp"
 #include "src/models/nemochonk/kernels/rocm/dsa.hpp"
@@ -3852,11 +3853,19 @@ std::uint64_t WorkLimitBytes() {
 }
 
 std::uint64_t FreeWorkBytes() {
-  // Unified memory: the driver's own figure does not see other programs.
-  if (!superroc::hip::RequiresLocalVram())
-    return core::HostAvailableBytes();
   std::size_t device = 0, total = 0;
-  return hipMemGetInfo(&device, &total) == hipSuccess ? device : 0;
+  if (hipMemGetInfo(&device, &total) != hipSuccess)
+    device = 0;
+  if (superroc::hip::RequiresLocalVram())
+    return device;
+  // Unified memory: the driver's own figure does not see other programs.
+  int current = 0;
+  char bus[64] = {};
+  if (device == 0 || hipGetDevice(&current) != hipSuccess ||
+      hipDeviceGetPCIBusId(bus, sizeof(bus), current) != hipSuccess)
+    return core::HostAvailableBytes();
+  return core::SharedMemoryFreeBytes(device, bus)
+      .value_or(core::HostAvailableBytes());
 }
 
 }  // namespace
@@ -3982,6 +3991,16 @@ SessionSections SessionSectionBytes(const NemoChonkConfig& c,
 }
 
 }  // namespace
+
+std::size_t Model::StateBytesForContext(std::uint32_t max_context) const {
+  if (impl_ == nullptr)
+    return 0;
+  const SessionSections sections =
+      SessionSectionBytes(impl_->weights.config, max_context, max_context);
+  return static_cast<std::size_t>(sizeof(SessionImageHeader) +
+                                  sections.streams + sections.attention +
+                                  sections.recurrent);
+}
 
 std::size_t Model::SessionBytes(const Session& session) const {
   const Session::Impl* s = session.impl_.get();

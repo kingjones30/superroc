@@ -409,6 +409,8 @@ See the card for memory requirements, the different test method and the output-f
 
 Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); the short version:
 
+- **A start without `--context`** (0.27.4) picks a chat length that fits into the memory other programs leave free, for every
+  model family, and says which one it took.
 - **Long Inkling 2 chats** (0.27.3): a chat of more than 65,536 tokens works without `--recipe tuned` too, and Inkling keeps
   its weights in VRAM when a large share of the memory is set aside for it.
 - **Lemonade** (0.27.3) starts Inkling 2, NemoChonk, Gemma 4 and Raon 1 through Super Roc, and every preview archive has
@@ -477,8 +479,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.27.3-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.27.3 release](https://github.com/kingjones30/superroc/releases/tag/v0.27.3) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.27.4-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.27.4 release](https://github.com/kingjones30/superroc/releases/tag/v0.27.4) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 

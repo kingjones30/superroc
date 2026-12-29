@@ -644,6 +644,32 @@ std::size_t PromptCopyBudgetBytes(std::size_t free_bytes,
   return std::max<std::size_t>(dedicated_card ? budget / 2 : budget, 1);
 }
 
+std::size_t AutomaticContextFreeBytes(std::size_t free_bytes,
+                                      std::size_t limit_bytes,
+                                      bool shared_memory,
+                                      std::size_t shared_working_bytes) {
+  std::size_t free = free_bytes;
+  if (shared_memory)
+    free -= std::min(free, kAutomaticContextOthersBytes);
+  if (limit_bytes != 0)
+    free = std::min(free, limit_bytes);
+  return free > shared_working_bytes ? free - shared_working_bytes : 0;
+}
+
+std::uint32_t FitAutomaticContext(
+    std::uint32_t wanted, std::size_t sessions, std::size_t free_bytes,
+    std::size_t limit_bytes, bool shared_memory,
+    std::size_t shared_working_bytes,
+    const std::function<std::size_t(std::uint32_t)>& claim, bool automatic) {
+  if (!automatic)
+    return wanted;
+  return LargestFittingContext(
+      wanted, sessions,
+      AutomaticContextFreeBytes(free_bytes, limit_bytes, shared_memory,
+                                shared_working_bytes),
+      claim);
+}
+
 SessionFit FitSession(
     std::uint32_t wanted, std::span<const std::uint32_t> passes,
     const std::function<std::uint32_t(std::uint32_t)>& context,

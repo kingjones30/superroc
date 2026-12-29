@@ -326,6 +326,28 @@ struct SessionFit {
     const std::function<std::uint32_t(std::uint32_t)>& context,
     const std::function<std::uint32_t(std::uint32_t)>& tight = {});
 
+/// Bytes of the session memory the other programs keep on a shared-memory
+/// machine when the user gave no --context.
+constexpr std::size_t kAutomaticContextOthersBytes = 4ULL << 30;
+
+/// Bytes an automatic (no --context) session fit may spend: the free memory
+/// minus room for the other programs of a shared-memory machine, at most
+/// `limit_bytes` (the user's limit for sessions, 0 is none), minus the family's
+/// own shared working bytes. Saturates at zero.
+[[nodiscard]] std::size_t AutomaticContextFreeBytes(
+    std::size_t free_bytes, std::size_t limit_bytes, bool shared_memory,
+    std::size_t shared_working_bytes);
+
+/// The context to serve `sessions` sessions with (`claim` is one session's
+/// bytes at a context): `wanted` itself when the user asked for it
+/// (`automatic` false); otherwise the largest round context whose sessions
+/// fit into the bytes above, or 0 when not even 2,048 tokens fit.
+[[nodiscard]] std::uint32_t FitAutomaticContext(
+    std::uint32_t wanted, std::size_t sessions, std::size_t free_bytes,
+    std::size_t limit_bytes, bool shared_memory,
+    std::size_t shared_working_bytes,
+    const std::function<std::size_t(std::uint32_t)>& claim, bool automatic);
+
 /// GPU memory in words: "3.1 GiB of 15.9 GiB is free".
 [[nodiscard]] std::string MemoryShare(std::size_t free_bytes,
                                       std::size_t total_bytes);

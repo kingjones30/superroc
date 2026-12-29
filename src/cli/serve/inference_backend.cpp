@@ -48,6 +48,7 @@
 #include "src/core/sampling.hpp"
 #include "src/core/speculative/draft_capabilities.hpp"
 #include "src/core/speculative/draft_route.hpp"
+#include "src/core/unified_memory.hpp"
 #include "src/models/flint/flint_chat.hpp"
 #include "src/models/flint/flint_state.hpp"
 #include "src/models/glimmer/glimmer15_chat.hpp"
@@ -891,6 +892,16 @@ struct GpuMemory {
   }
 };
 
+/// The address of the current device, as sysfs names it. Empty when unknown.
+std::string CurrentPciAddress() {
+  int device = -1;
+  char bus[64] = {};
+  if (hipGetDevice(&device) != hipSuccess ||
+      hipDeviceGetPCIBusId(bus, sizeof(bus), device) != hipSuccess)
+    return {};
+  return bus;
+}
+
 /// The GPU memory that is free now, and the most the sessions and their saved
 /// prompt copies may use of it with SUPERROC_SESSION_MEMORY_MIB (a card shared
 /// with other programs). Nothing when it cannot be read.
@@ -898,6 +909,11 @@ std::optional<GpuMemory> SessionGpuMemory() {
   GpuMemory memory;
   if (hipMemGetInfo(&memory.free_bytes, &memory.total_bytes) != hipSuccess)
     return std::nullopt;
+  // The driver does not see what other programs take of a shared memory.
+  if (!hip::RequiresLocalVram())
+    memory.free_bytes = static_cast<std::size_t>(
+        core::SharedMemoryFreeBytes(memory.free_bytes, CurrentPciAddress())
+            .value_or(memory.free_bytes));
   if (const char* limit = core::GetEnv("SUPERROC_SESSION_MEMORY_MIB");
       limit != nullptr && *limit != '\0') {
     const auto mib = std::strtoull(limit, nullptr, 10);
@@ -2642,14 +2658,23 @@ public:
     memory->free_bytes += released;
     constexpr std::size_t kSpare = 64ULL << 20;
     const auto largest = [&](std::uint32_t pass, std::size_t spare) {
-      const std::size_t taken = spare + SharedMemory(pass);
-      return LargestFittingContext(
-          max_context_, sessions,
-          memory->UsableBytes() > taken ? memory->UsableBytes() - taken : 0,
-          [&](std::uint32_t context) {
-            const auto usage = SessionMemory(context, pass);
-            return usage.request_state_bytes + usage.temporary_scratch_bytes;
-          });
+      const auto claim = [&](std::uint32_t context) {
+        const auto usage = SessionMemory(context, pass);
+        return usage.request_state_bytes + usage.temporary_scratch_bytes;
+      };
+      // The other programs of the machine live in the same memory and may
+      // grow; a context the user asked for may take that room, so only the
+      // automatic fit keeps it.
+      if (!automatic) {
+        const std::size_t taken = spare + SharedMemory(pass);
+        return LargestFittingContext(
+            max_context_, sessions,
+            memory->UsableBytes() > taken ? memory->UsableBytes() - taken : 0,
+            claim);
+      }
+      return FitAutomaticContext(max_context_, sessions, memory->free_bytes,
+                                 memory->limit_bytes, !hip::RequiresLocalVram(),
+                                 spare + SharedMemory(pass), claim, automatic);
     };
     std::vector<std::uint32_t> passes{widest};
     // Inkling 2 keeps its own pass, whatever is asked for here.
@@ -6504,6 +6529,49 @@ private:
 };
 #endif
 
+// What a session's passes take beside its state, in the families whose estimate
+// holds the state only (the most: Gemma 4 26B, 2.4 GiB).
+constexpr std::size_t kPromptPassBytes = 3ULL << 30;
+
+// Serves `fitting` instead of `max_context` when the automatic (no
+// --context) fit shrank the context, with the same log line and error text
+// as the Qwen families. The caller only fits automatic contexts, so an
+// explicit --context arrives untouched. False when not even 2,048 tokens fit.
+[[nodiscard]] bool ApplyFittingContext(std::string* error,
+                                       std::uint32_t& max_context,
+                                       std::uint32_t fitting,
+                                       std::size_t session_count) {
+  if (fitting >= max_context)
+    return true;
+  const auto memory = SessionGpuMemory().value_or(GpuMemory{});
+  const auto share = memory.Limited()
+                         ? "SUPERROC_SESSION_MEMORY_MIB allows " +
+                               std::to_string(memory.limit_bytes >> 20) + " MiB"
+                         : MemoryShare(memory.free_bytes, memory.total_bytes);
+  const std::string advice =
+      memory.Limited() ? "raise it" : "close other programs that use the GPU";
+  const auto wanted =
+      std::to_string(max_context) + " tokens" +
+      (session_count == 1
+           ? std::string()
+           : " x " + std::to_string(session_count) + " sessions");
+  if (fitting == 0) {
+    SetError(error, "not enough GPU memory for a context of " + wanted + ": " +
+                        share + ". Not even 2048 tokens fit; " + advice);
+    return false;
+  }
+  Logger::Warn(
+      "loader",
+      "event=context_reduced context_tokens=" + std::to_string(fitting) +
+          " model_context_tokens=" + std::to_string(max_context) +
+          " sessions=" + std::to_string(session_count) +
+          " detail=a context of " + wanted +
+          " does not fit into the GPU memory (" + share + "); " + advice +
+          " for more, or set --context");
+  max_context = fitting;
+  return true;
+}
+
 // With thinking off the reply of a Glimmer model is read as the answer from
 // its first byte, unless it starts with a header. With tools the model writes
 // that header, all but the part the prompt ends with: this is what goes back
@@ -7172,9 +7240,10 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         return false;
       }
     }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
+    return load(std::move(model), error, native_context ? 0 : max_context,
+                session_count, prefill_policy, scheduler_policy,
+                speculative_config, std::move(resolved_disk_cache_config),
+                ram_cache_config);
   }
   // Raon-1 mini (raon1). Recognised before the registry gate so the artifact
   // is bound by its own loader instead of falling through into the Qwen one,
@@ -7269,8 +7338,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     return load(std::move(model),
                 std::shared_ptr<const tokenization::QwenTokenizer>(
                     std::move(tokenizer)),
-                error, max_context, session_count, prefill_policy,
-                scheduler_policy, speculative_config,
+                error, native_context ? 0 : max_context, session_count,
+                prefill_policy, scheduler_policy, speculative_config,
                 std::move(resolved_disk_cache_config), ram_cache_config);
   }
   // The registry is the architecture gate. Unknown arches
@@ -7404,6 +7473,42 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     if (tokenizer == nullptr) {
       SetError(error, "Unsupported gemma4 tokenizer: " + load_error);
       return false;
+    }
+    // Without --context serve the largest round context the session has
+    // memory for, as the Qwen families do. The engine state is sized for it
+    // at Engine::Load below, so the fit runs before the load.
+    if (native_context) {
+      if (const auto config = models::gemma4::Config::FromGguf(*reader)) {
+        if (const auto memory = SessionGpuMemory()) {
+          // One session: the engine owns the single session state. Nothing of
+          // the model is loaded yet, so its weights and the drafter's still
+          // have to come out of the free memory. A session limit of the user
+          // is for the session alone.
+          std::size_t to_load = 0;
+          for (const auto& tensor : reader->GetTensors())
+            to_load += tensor.size_bytes;
+          const auto& draft = speculative_config.draft_model_path;
+          std::error_code missing;
+          if (!draft.empty() &&
+              !std::filesystem::equivalent(draft, model_path, missing)) {
+            const auto draft_bytes = std::filesystem::file_size(draft, missing);
+            if (!missing)
+              to_load += draft_bytes;
+          }
+          const std::size_t free_bytes =
+              memory->free_bytes - std::min(memory->free_bytes, to_load);
+          const std::uint32_t fitting = FitAutomaticContext(
+              max_context, session_count, free_bytes, memory->limit_bytes,
+              !hip::RequiresLocalVram(), kPromptPassBytes,
+              [&](std::uint32_t context) {
+                return models::gemma4::gpu::Engine::StateBytesForContext(
+                    *config, context);
+              },
+              /*automatic=*/true);
+          if (!ApplyFittingContext(error, max_context, fitting, session_count))
+            return false;
+        }
+      }
     }
     // The MTP drafter (--speculative mtp --mtp-model FILE), loaded exactly
     // as gemma4_gpu_test loads it: models::gemma4::gpu::MtpGpu::Load on the
@@ -8441,7 +8546,8 @@ bool InferenceBackend::load(
     SetError(error, "Qwen3.8-Flash-Next model must not be null");
     return false;
   }
-  if (max_context == 0)
+  const bool automatic = max_context == 0;
+  if (automatic)
     max_context = model->MaxContext();
 
   if (session_count == 0) {
@@ -8492,15 +8598,34 @@ bool InferenceBackend::load(
     // The drafter reads a prompt with library kernels that take 0.15 s to load,
     // which the first reply would wait for.
     new_state->long_warmup = {700};
+    std::uint32_t serving_context = max_context;
+    if (automatic) {
+      if (const auto memory = SessionGpuMemory()) {
+        // The sizes are the resident-table decision's (PlaceNgramTable plans
+        // one speculative session of the whole context), so that decision
+        // stands when the native context fits.
+        const std::uint32_t fitting = FitAutomaticContext(
+            max_context, session_count, memory->free_bytes, memory->limit_bytes,
+            !hip::RequiresLocalVram(), model->DeferredScratchBytes(),
+            [&](std::uint32_t context) {
+              return model->SessionBytes(core::SessionMode::kSpeculative,
+                                         context);
+            },
+            automatic);
+        if (!ApplyFittingContext(error, serving_context, fitting,
+                                 session_count))
+          return false;
+      }
+    }
     auto runner = std::make_shared<QwenFlashNextTextRunner>(
-        std::move(model), max_context,
+        std::move(model), serving_context,
         speculative_config.backend == TextSpeculativeBackend::kMtp ||
             qwen4_pair_runner,
         speculative_config.max_draft_tokens,
         disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint);
     new_state->model_id = runner->Descriptor().model_id;
-    new_state->max_context = max_context;
+    new_state->max_context = serving_context;
     auto runner_disk_cache = RunnerDiskCache(std::move(disk_cache_config));
     if (!ConfigureFp4SlotSets(session_count, error)) {
       return false;
@@ -8602,7 +8727,8 @@ bool InferenceBackend::load(
     SetError(error, "HTTP session count must be at least one");
     return false;
   }
-  if (max_context == 0) {
+  const bool automatic = max_context == 0;
+  if (automatic) {
     max_context = model->MaxContext();
   }
   if (max_context < 2 || max_context > model->MaxContext()) {
@@ -8624,8 +8750,24 @@ bool InferenceBackend::load(
   try {
     auto new_state = std::make_shared<Impl::State>();
     const bool disk = DiskCacheEnabled(disk_cache_config);
+    std::uint32_t serving_context = max_context;
+    if (automatic) {
+      if (const auto memory = SessionGpuMemory()) {
+        // The forward scratch grows with the first long prompt, after this fit.
+        const std::uint32_t fitting = FitAutomaticContext(
+            max_context, session_count, memory->free_bytes, memory->limit_bytes,
+            !hip::RequiresLocalVram(), kPromptPassBytes,
+            [&](std::uint32_t context) {
+              return model->StateBytesForContext(context);
+            },
+            automatic);
+        if (!ApplyFittingContext(error, serving_context, fitting,
+                                 session_count))
+          return false;
+      }
+    }
     auto runner = std::make_shared<NemochonkTextRunner>(
-        std::move(model), std::move(tokenizer), max_context,
+        std::move(model), std::move(tokenizer), serving_context,
         disk ? disk_cache_config.model_artifact_fingerprint : std::string{},
         depth, speculative_config.draft_max_context,
         speculative_config.prompt_lookup ||
@@ -8638,7 +8780,7 @@ bool InferenceBackend::load(
           "mtp depth=" + std::to_string(depth) + " sampled_requests=plain";
     }
     new_state->model_id = runner->Descriptor().model_id;
-    new_state->max_context = max_context;
+    new_state->max_context = serving_context;
     auto runner_disk_cache = RunnerDiskCache(std::move(disk_cache_config));
     auto runner_pool = std::make_shared<TextRunnerPool>(
         std::move(runner), session_count, std::move(runner_disk_cache),

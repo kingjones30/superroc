@@ -6382,6 +6382,51 @@ void TestLargestFittingContext() {
          "a short model context has no smaller step");
 }
 
+// The automatic fit with a made-up byte function: the native context is
+// served when it fits, a smaller round one when half fits, 0 when nothing
+// fits, less with more sessions, and an explicit context is untouched.
+void TestFitAutomaticContext() {
+  using superroc::server::FitAutomaticContext;
+  constexpr std::size_t kGiB = 1ULL << 30;
+  const auto claim = [](std::uint32_t context) {
+    return kGiB + static_cast<std::size_t>(context) * 48 * 1024;
+  };
+  constexpr std::uint32_t kNative = 128000;
+  Expect(FitAutomaticContext(kNative, 1, 16 * kGiB, 0, false, 0, claim,
+                             /*automatic=*/true) == kNative,
+         "the native context is served when it fits");
+  const std::uint32_t half =
+      FitAutomaticContext(kNative, 1, claim(kNative) / 2, 0, false, 0, claim,
+                          /*automatic=*/true);
+  const std::uint32_t step = std::max(1024U, std::bit_floor(half) / 8);
+  Expect(half < kNative && half % step == 0,
+         "half the memory serves the round value below");
+  Expect(FitAutomaticContext(kNative, 1, kGiB, 0, false, 0, claim,
+                             /*automatic=*/true) == 0,
+         "nothing fits below the fixed part");
+  const std::uint32_t one = FitAutomaticContext(kNative, 1, 6 * kGiB, 0, false,
+                                                0, claim, /*automatic=*/true);
+  const std::uint32_t four = FitAutomaticContext(kNative, 4, 6 * kGiB, 0, false,
+                                                 0, claim, /*automatic=*/true);
+  Expect(one > 0 && four > 0 && four <= one,
+         "four sessions serve no more than one");
+  Expect(FitAutomaticContext(kNative, 4, 0, 0, true, 8 * kGiB, claim,
+                             /*automatic=*/false) == kNative,
+         "an explicit context stays untouched");
+  using superroc::server::AutomaticContextFreeBytes;
+  Expect(AutomaticContextFreeBytes(40 * kGiB, 0, false, kGiB) == 39 * kGiB,
+         "a card of its own keeps nothing back for others");
+  Expect(AutomaticContextFreeBytes(40 * kGiB, 0, true, kGiB) == 35 * kGiB,
+         "shared memory keeps room for the other programs");
+  Expect(AutomaticContextFreeBytes(40 * kGiB, 8 * kGiB, true, 0) == 8 * kGiB,
+         "that room does not shorten the user's limit");
+  Expect(AutomaticContextFreeBytes(10 * kGiB, 8 * kGiB, true, 0) == 6 * kGiB,
+         "less free memory than the limit decides");
+  Expect(AutomaticContextFreeBytes(3 * kGiB, 0, true, 0) == 0 &&
+             AutomaticContextFreeBytes(9 * kGiB, 0, true, 6 * kGiB) == 0,
+         "too little memory gives nothing, not a wrapped number");
+}
+
 void TestPromptCopyBudget() {
   using superroc::server::PromptCopyBudgetBytes;
   constexpr std::size_t kGiB = 1ULL << 30;
@@ -7636,6 +7681,7 @@ int main(int argc, char** argv) {
   // [cache]" text captured from a redirected sink; a TTY stderr tints it.
   ::setenv("NO_COLOR", "1", 1);
   TestLargestFittingContext();
+  TestFitAutomaticContext();
   TestPromptCopyBudget();
   TestFitSession();
   TestInPassStableCheckpoint();

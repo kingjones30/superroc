@@ -102,8 +102,11 @@ and keeps using the conversations saved on disk. The log says so with
 `event=context_reduced` and `/v1/models` reports the context in use. An explicit
 `--context` is never shortened; when it does not fit, the load stops and the
 error names the free memory and a context that fits. The dense and hybrid Qwen,
-LFM2, Glimmer, Flint, Llama and Inkling 2 families work this way. Another program
-that uses the GPU counts as used memory; `SUPERROC_SESSION_MEMORY_MIB=N` keeps the
+LFM2, Glimmer, Flint, Llama, Inkling 2, Gemma 4, Flash-Next and NemoChonk
+families work this way. Another program
+that uses the GPU counts as used memory. On a chip that shares memory between
+processor and graphics, memory used by other programs counts too.
+`SUPERROC_SESSION_MEMORY_MIB=N` keeps the
 sessions and the prompt copies saved for them within N MiB on a card you want to share
 (the weights come on top).
 

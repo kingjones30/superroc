@@ -20,6 +20,13 @@ sha256sum -c SHA256SUMS
 tar -xzf @NAME@.tar.gz
 ```
 
+Check the GPU, the ROCm runtime, the libraries and the memory. The script only
+looks and prints the fix for whatever is missing:
+
+```bash
+./@NAME@/install.sh
+```
+
 The archive runs where it is unpacked:
 
 ```bash

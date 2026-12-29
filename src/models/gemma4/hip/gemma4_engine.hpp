@@ -165,6 +165,12 @@ public:
   [[nodiscard]] std::size_t WeightBytes() const noexcept;
   /// Device bytes of the session state (rings, planes, scratch).
   [[nodiscard]] std::size_t StateBytes() const noexcept;
+  /// Device bytes one session state takes for `max_context` positions when
+  /// `Load` builds it with that context: the full-block planes, the sliding
+  /// rings, the attention scratch and the prompt scratch, plus the fixed
+  /// vectors. Pure in the context, for the serve fit before the load.
+  [[nodiscard]] static std::size_t StateBytesForContext(
+      const Config& config, std::uint32_t max_context);
   /// The session's work stream. The serve runner submits the drafter's
   /// chains on it, the same stream Engine::GenerateDrafted uses, so a
   /// drafted cycle and a bench cycle are ordered identically.

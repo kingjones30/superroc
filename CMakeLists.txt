@@ -193,6 +193,7 @@ endif()
 add_library(superroc_core STATIC
   src/core/speculative/numbered_source.cpp
   src/core/host_memory.cpp
+  src/core/unified_memory.cpp
   src/core/image.cpp
   src/core/crypto/sha256.cpp
   src/core/gguf_reader.cpp
@@ -749,6 +750,11 @@ if (BUILD_TESTING)
   target_link_libraries(host_memory_test PRIVATE superroc_core)
   add_test(NAME host_memory_test COMMAND host_memory_test)
   set_tests_properties(host_memory_test PROPERTIES LABELS "cpu;core")
+
+  add_executable(unified_memory_test tests/core/unified_memory_test.cpp)
+  target_link_libraries(unified_memory_test PRIVATE superroc_core)
+  add_test(NAME unified_memory_test COMMAND unified_memory_test)
+  set_tests_properties(unified_memory_test PROPERTIES LABELS "cpu;core")
 
   add_executable(json_constraint_test tests/core/json_constraint_test.cpp)
   target_link_libraries(json_constraint_test PRIVATE superroc_core)
