@@ -16,11 +16,13 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"  // Flint
 #include "src/models/flint/hip/flint_decode.hpp"     // Flint rows pass
+#include "src/models/flint/hip/flint_fp5.hpp"        // Flint ROCmFP5
 #include "src/models/glimmer/hip/glimmer_decode.hpp"  // LFM2 (fp32 KV + attention)
 #include "src/models/inkling2/hip/inkling2_decode.hpp"
 #include "src/models/lfm2/hip/lfm2_attention.hpp"
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"
 #include "src/models/llama/hip/llama_rope.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
 #include "src/models/qwen/hip/detail/kv_q8_store.hpp"
@@ -350,12 +352,48 @@ bool TryLaunchVerifyIntegerGroup(
   return true;
 }
 
+// One member of a layer with a ROCmFP5 matrix: the 141 tensor takes the
+// separate helper launch, a Q8_0 tensor one batched launch that reads it
+// once for every check row, every other tensor the launches decode runs for
+// one row (per-row LaunchGEMV), so every check row has decode's bits. No
+// half, integer-group or shared-read path is taken here: those do not serve
+// 141, and mixing them in for the other members would diverge from decode's
+// per-row calls for the same layer.
+void LaunchDenseFp5Member(const models::QwenTensorRef& weight,
+                          const float* input, float* output,
+                          std::size_t batch_size, std::size_t output_size,
+                          std::size_t input_size, hipStream_t stream,
+                          const char* role) {
+  if (IsDenseFp5(weight.type)) {
+    DenseFp5Rows(weight.data, input, output, batch_size, output_size,
+                 input_size, stream, role);
+    return;
+  }
+  if (weight.type == core::GgmlType::kQ8_0) {
+    LaunchBatchedQuantGEMMFp32(weight.type, weight.data, input, output,
+                               batch_size, output_size, input_size, stream);
+    return;
+  }
+  for (std::size_t row = 0; row < batch_size; ++row) {
+    LaunchGEMV(weight.data, weight.type, input + (row * input_size),
+               output + (row * output_size), output_size, input_size, stream);
+  }
+}
+
 void LaunchVerifyProjection(const models::QwenTensorRef& weight,
                             const float* input, float* output,
                             std::size_t batch_size, std::size_t output_size,
                             std::size_t input_size, hipStream_t stream,
                             bool integer_path, bool coded = false,
                             void* half_rows = nullptr) {
+  // A ROCmFP5 tensor takes the separate helper launch; a layer with one
+  // never reaches the joint launches below (the group wrappers route every
+  // member of such a layer through LaunchDenseFp5Member instead).
+  if (IsDenseFp5(weight.type)) {
+    DenseFp5Rows(weight.data, input, output, batch_size, output_size,
+                 input_size, stream, "verify projection");
+    return;
+  }
   // sq16: decode's fused kernels (LaunchFusedSSMInputProjections,
   // LaunchFusedQKVProjections) take the integer Q8 path only when EVERY
   // tensor in the fused group is FP4; otherwise every tensor in the group
@@ -427,6 +465,22 @@ void LaunchVerifyProjection(const models::QwenTensorRef& weight,
   }
 }
 
+// Flint: LaunchVerifyProjection of an attention matrix; ROCmFP5 takes its own
+// launch.
+void LaunchFlintAttnProjection(const models::QwenTensorRef& weight,
+                               const float* input, float* output,
+                               std::size_t batch_size, std::size_t output_size,
+                               std::size_t input_size, hipStream_t stream,
+                               bool integer_path, const char* role) {
+  if (IsFlintFp5(weight.type)) {
+    FlintFp5Rows(weight.data, input, output, batch_size, output_size,
+                 input_size, stream, role);
+    return;
+  }
+  LaunchVerifyProjection(weight, input, output, batch_size, output_size,
+                         input_size, stream, integer_path);
+}
+
 // `coded`: the Q8 rows of the normed input are already there. With
 // `down_coded` the activation may write the Q8 rows its down projection reads,
 // and says so there.
@@ -438,6 +492,30 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
                          void* half_rows = nullptr) {
   const auto& gate = layer.ffn_gate;
   const auto& up = layer.ffn_up;
+  if (IsDenseFp5(gate.type) || IsDenseFp5(up.type) ||
+      IsDenseFp5(layer.ffn_down.type)) {
+    // Decode runs such a layer one projection at a time. Gate and up share
+    // one input coding when both are ROCmFP5. The down leg runs after this,
+    // through the ROCmFP5 branch of LaunchVerifyProjection.
+    if (IsDenseFp5(gate.type) && IsDenseFp5(up.type)) {
+      DenseFp5Pair(gate.data, scratch.ffn.gate.data(), "ffn_gate", up.data,
+                   scratch.ffn.up.data(), "ffn_up",
+                   scratch.decode.normed.data(), batch_size, intermediate_size,
+                   hidden_size, stream);
+    } else {
+      LaunchDenseFp5Member(gate, scratch.decode.normed.data(),
+                           scratch.ffn.gate.data(), batch_size,
+                           intermediate_size, hidden_size, stream, "ffn_gate");
+      LaunchDenseFp5Member(up, scratch.decode.normed.data(),
+                           scratch.ffn.up.data(), batch_size, intermediate_size,
+                           hidden_size, stream, "ffn_up");
+    }
+    LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(),
+                                  scratch.ffn.up.data(),
+                                  scratch.ffn.activation.data(), nullptr,
+                                  batch_size * intermediate_size, stream);
+    return;
+  }
   // Decode runs gate/up through the fused SwiGLU GEMV,
   // which takes the integer path only when both are FP4 with an acceptable
   // shape and ready scratch (swiglu.hip). Mirror it atomically: both
@@ -819,6 +897,50 @@ void LaunchVerifyQkvGroup(const models::QwenLayerWeights& layer,
                           std::size_t hidden_size, hipStream_t stream,
                           bool integer_path, bool coded = false,
                           void* half_rows = nullptr) {
+  if (IsDenseFp5(layer.attn_q.type) || IsDenseFp5(layer.attn_k.type) ||
+      IsDenseFp5(layer.attn_v.type)) {
+    // Decode runs such a layer one projection at a time. The 141 members
+    // share one input coding; any other member takes the same launch decode
+    // runs for one row.
+    const bool q5 = IsDenseFp5(layer.attn_q.type);
+    const bool k5 = IsDenseFp5(layer.attn_k.type);
+    const bool v5 = IsDenseFp5(layer.attn_v.type);
+    if (q5 && k5 && v5) {
+      DenseFp5Group({{layer.attn_q.data, q_out, q_projection_size, "attn_q"},
+                     {layer.attn_k.data, k_out, kv_size, "attn_k"},
+                     {layer.attn_v.data, v_out, kv_size, "attn_v"}},
+                    input, batch_size, hidden_size, stream);
+      return;
+    }
+    if (q5 && k5) {
+      DenseFp5Group({{layer.attn_q.data, q_out, q_projection_size, "attn_q"},
+                     {layer.attn_k.data, k_out, kv_size, "attn_k"}},
+                    input, batch_size, hidden_size, stream);
+    } else if (q5 && v5) {
+      DenseFp5Group({{layer.attn_q.data, q_out, q_projection_size, "attn_q"},
+                     {layer.attn_v.data, v_out, kv_size, "attn_v"}},
+                    input, batch_size, hidden_size, stream);
+    } else if (k5 && v5) {
+      DenseFp5Group({{layer.attn_k.data, k_out, kv_size, "attn_k"},
+                     {layer.attn_v.data, v_out, kv_size, "attn_v"}},
+                    input, batch_size, hidden_size, stream);
+    }
+    // A 141 member the group above already ran is skipped; any other member
+    // takes the same launch decode runs for one row.
+    if (!(q5 && (k5 || v5))) {
+      LaunchDenseFp5Member(layer.attn_q, input, q_out, batch_size,
+                           q_projection_size, hidden_size, stream, "attn_q");
+    }
+    if (!(k5 && (q5 || v5))) {
+      LaunchDenseFp5Member(layer.attn_k, input, k_out, batch_size, kv_size,
+                           hidden_size, stream, "attn_k");
+    }
+    if (!(v5 && (q5 || k5))) {
+      LaunchDenseFp5Member(layer.attn_v, input, v_out, batch_size, kv_size,
+                           hidden_size, stream, "attn_v");
+    }
+    return;
+  }
   if (integer_path &&
       TryLaunchVerifyIntegerGroup({{&layer.attn_q, q_out, q_projection_size},
                                    {&layer.attn_k, k_out, kv_size},
@@ -857,6 +979,26 @@ SsmControls LaunchVerifySsmGroup(
     std::size_t hidden_size, hipStream_t stream, bool integer_path,
     bool coded = false, void* half_rows = nullptr) {
   const float* input = scratch.decode.normed.data();
+  if (IsDenseFp5(layer.attn_qkv.type) || IsDenseFp5(layer.attn_gate.type)) {
+    // Decode runs such a layer one projection at a time; the controls keep
+    // the no-integer path below. Both 141 share one input coding.
+    if (IsDenseFp5(layer.attn_qkv.type) && IsDenseFp5(layer.attn_gate.type)) {
+      DenseFp5Group({{layer.attn_qkv.data, scratch.ssm.qkv.data(), ssm_qkv_size,
+                      "attn_qkv"},
+                     {layer.attn_gate.data, scratch.ssm.gate.data(),
+                      ssm_inner_size, "attn_gate"}},
+                    input, batch_size, hidden_size, stream);
+    } else {
+      LaunchDenseFp5Member(layer.attn_qkv, input, scratch.ssm.qkv.data(),
+                           batch_size, ssm_qkv_size, hidden_size, stream,
+                           "attn_qkv");
+      LaunchDenseFp5Member(layer.attn_gate, input, scratch.ssm.gate.data(),
+                           batch_size, ssm_inner_size, hidden_size, stream,
+                           "attn_gate");
+    }
+    return LaunchSsmControls(layer, scratch, batch_size, time_step_rank,
+                             hidden_size, stream, false, half_rows);
+  }
   if (integer_path &&
       TryLaunchVerifyIntegerGroup(
           {{&layer.attn_qkv, scratch.ssm.qkv.data(), ssm_qkv_size},
@@ -2864,12 +3006,15 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
             ? static_cast<const char*>(arena_.d_flint_router_f16) +
                   static_cast<std::size_t>(l) * n_expert * H * 2U
             : nullptr;
+    // A ROCmFP5 attn_output takes its own launch for two to eight rows; above
+    // four the experts behind it run their separate launches.
+    const bool oproj_fp5 = IsFlintFp5(layer.attn_output.type);
     const bool fused_rows =
         FlintRowsFusedEnabled() && !config.cohere2moe && layer.is_moe &&
-        rows >= 2 && rows <= 4 && router_f16 != nullptr &&
-        FlintFuseRouterEnabled() && FlintVerifyRowsRouterOn() &&
-        FlintVerifyRowsSharedExpertOn() &&
-        layer.attn_output.type == core::GgmlType::kQ8_0 &&
+        rows >= 2 && rows <= (oproj_fp5 ? kFlintFp5Rows : 4) &&
+        router_f16 != nullptr && FlintFuseRouterEnabled() &&
+        FlintVerifyRowsRouterOn() && FlintVerifyRowsSharedExpertOn() &&
+        (layer.attn_output.type == core::GgmlType::kQ8_0 || oproj_fp5) &&
         layer.ffn_gate_shexp.type == core::GgmlType::kQ8_0 &&
         layer.ffn_up_shexp.type == core::GgmlType::kQ8_0 &&
         layer.ffn_down_shexp.type == core::GgmlType::kQ8_0 &&
@@ -2893,25 +3038,51 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
                                   layer.attn_v.data};
     const bool qkv_heads =
         FlintQkvHeadsEnabled() && FlintVrowsGroupEnabled() &&
-        FlintFuseQkRopeEnabled() && !config.cohere2moe && rows >= 2 &&
-        rows <= 4 && layer.attn_q.type == core::GgmlType::kQ8_0 &&
-        layer.attn_k.type == core::GgmlType::kQ8_0 &&
-        layer.attn_v.type == core::GgmlType::kQ8_0 &&
-        LaunchFlintQkvHeads(
-            qkv_w, scratch.decode.normed.data(), H, scratch.attention.q.data(),
-            scratch.attention.k.data(), scratch.attention.v.data(),
-            static_cast<const float*>(layer.attn_q_norm.data),
-            static_cast<const float*>(layer.attn_k_norm.data),
-            arena_.d_kv_cache, v_cache,
-            ((FlintKv16DecodeEnabled() && arena_.d_glimmer_kv_f16 != nullptr) ||
-             (FlintKv8DecodeEnabled() && arena_.d_flint_kv8_values != nullptr &&
-              arena_.d_flint_kv8_scales != nullptr))
-                ? arena_.d_glimmer_kv_f16
-                : nullptr,
-            l, d_pos, static_cast<std::uint32_t>(rows), config.LayerUsesRope(l),
-            max_ctx, heads, kv_heads, head_dim, rotary_dim, rope_theta, eps,
-            plane, arena_.stream)
-            .ok;
+            FlintFuseQkRopeEnabled() && !config.cohere2moe && rows >= 2 &&
+            rows <= 4 && layer.attn_q.type == core::GgmlType::kQ8_0 &&
+            layer.attn_k.type == core::GgmlType::kQ8_0 &&
+            layer.attn_v.type == core::GgmlType::kQ8_0 &&
+            LaunchFlintQkvHeads(
+                qkv_w, scratch.decode.normed.data(), H,
+                scratch.attention.q.data(), scratch.attention.k.data(),
+                scratch.attention.v.data(),
+                static_cast<const float*>(layer.attn_q_norm.data),
+                static_cast<const float*>(layer.attn_k_norm.data),
+                arena_.d_kv_cache, v_cache,
+                ((FlintKv16DecodeEnabled() &&
+                  arena_.d_glimmer_kv_f16 != nullptr) ||
+                 (FlintKv8DecodeEnabled() &&
+                  arena_.d_flint_kv8_values != nullptr &&
+                  arena_.d_flint_kv8_scales != nullptr))
+                    ? arena_.d_glimmer_kv_f16
+                    : nullptr,
+                l, d_pos, static_cast<std::uint32_t>(rows),
+                config.LayerUsesRope(l), max_ctx, heads, kv_heads, head_dim,
+                rotary_dim, rope_theta, eps, plane, arena_.stream)
+                .ok ||
+        // The same launch with q, k and v in ROCmFP5 blocks, two to eight
+        // rows.
+        (IsFlintFp5(layer.attn_q.type) && IsFlintFp5(layer.attn_k.type) &&
+         IsFlintFp5(layer.attn_v.type) && FlintQkvHeadsEnabled() &&
+         FlintVrowsGroupEnabled() && FlintFuseQkRopeEnabled() &&
+         !config.cohere2moe && rows >= 2 && rows <= kFlintFp5Rows &&
+         LaunchFlintQkvHeadsFp5(
+             qkv_w, scratch.decode.normed.data(), H, scratch.attention.q.data(),
+             scratch.attention.k.data(), scratch.attention.v.data(),
+             static_cast<const float*>(layer.attn_q_norm.data),
+             static_cast<const float*>(layer.attn_k_norm.data),
+             arena_.d_kv_cache, v_cache,
+             ((FlintKv16DecodeEnabled() &&
+               arena_.d_glimmer_kv_f16 != nullptr) ||
+              (FlintKv8DecodeEnabled() &&
+               arena_.d_flint_kv8_values != nullptr &&
+               arena_.d_flint_kv8_scales != nullptr))
+                 ? arena_.d_glimmer_kv_f16
+                 : nullptr,
+             l, d_pos, static_cast<std::uint32_t>(rows),
+             config.LayerUsesRope(l), max_ctx, heads, kv_heads, head_dim,
+             rotary_dim, rope_theta, eps, plane, arena_.stream)
+             .ok);
     if (qkv_heads) {
       // Ran in the launch above.
     } else if (config.cohere2moe) {
@@ -2950,18 +3121,18 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
               scratch.decode.normed.data(), rows, H, arena_.stream)) {
         // Grouped: q, k and v written by the one launch above.
       } else {
-        LaunchVerifyProjection(layer.attn_q, scratch.decode.normed.data(),
-                               scratch.attention.q.data(), rows, attn, H,
-                               arena_.stream,
-                               DecodeSingleIntegerPath(layer.attn_q, attn, H));
-        LaunchVerifyProjection(layer.attn_k, scratch.decode.normed.data(),
-                               scratch.attention.k.data(), rows, kv, H,
-                               arena_.stream,
-                               DecodeSingleIntegerPath(layer.attn_k, kv, H));
-        LaunchVerifyProjection(layer.attn_v, scratch.decode.normed.data(),
-                               scratch.attention.v.data(), rows, kv, H,
-                               arena_.stream,
-                               DecodeSingleIntegerPath(layer.attn_v, kv, H));
+        LaunchFlintAttnProjection(
+            layer.attn_q, scratch.decode.normed.data(),
+            scratch.attention.q.data(), rows, attn, H, arena_.stream,
+            DecodeSingleIntegerPath(layer.attn_q, attn, H), "attn_q");
+        LaunchFlintAttnProjection(
+            layer.attn_k, scratch.decode.normed.data(),
+            scratch.attention.k.data(), rows, kv, H, arena_.stream,
+            DecodeSingleIntegerPath(layer.attn_k, kv, H), "attn_k");
+        LaunchFlintAttnProjection(
+            layer.attn_v, scratch.decode.normed.data(),
+            scratch.attention.v.data(), rows, kv, H, arena_.stream,
+            DecodeSingleIntegerPath(layer.attn_v, kv, H), "attn_v");
       }
     }
     // Row order matters: row r reads the K/V rows the rows before it wrote.
@@ -3159,7 +3330,8 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
           superroc_fp4_rows_x_map(static_cast<int>(rows), static_cast<int>(H),
                                   &expert_qs, &expert_ds,
                                   arena_.stream) == SUPERROC_FP4_OK &&
-          TryLaunchQ8RowsAddNormQ8(
+          (oproj_fp5 ? TryLaunchFlintFp5RowsAddNormQ8
+                     : TryLaunchQ8RowsAddNormQ8)(
               layer.attn_output.data, scratch.ssm.out.data(),
               scratch.attention.output.data(), rows, H, attn,
               scratch.decode.hidden.data(),
@@ -3167,10 +3339,10 @@ QwenGpuExecutor::ForwardFlintVerificationRows(
               scratch.decode.normed.data(), eps, expert_qs, expert_ds,
               arena_.stream);
       if (!expert_x_ready) {
-        LaunchVerifyProjection(
+        LaunchFlintAttnProjection(
             layer.attn_output, scratch.ssm.out.data(),
             scratch.attention.output.data(), rows, H, attn, arena_.stream,
-            DecodeSingleIntegerPath(layer.attn_output, H, attn));
+            DecodeSingleIntegerPath(layer.attn_output, H, attn), "attn_output");
       }
     }
     // Flint: residual + ffn_norm, all rows in one launch of the same body.
@@ -3848,15 +4020,18 @@ std::vector<tokenization::TokenId> ExecuteFlintDecodeRowsMulti(
                             {&layer.attn_k, scratch.attention.k.data(), kv},
                             {&layer.attn_v, scratch.attention.v.data(), kv}},
                            scratch.decode.normed.data(), n, H, stream)) {
-      LaunchVerifyProjection(layer.attn_q, scratch.decode.normed.data(),
-                             scratch.attention.q.data(), n, attn, H, stream,
-                             DecodeSingleIntegerPath(layer.attn_q, attn, H));
-      LaunchVerifyProjection(layer.attn_k, scratch.decode.normed.data(),
-                             scratch.attention.k.data(), n, kv, H, stream,
-                             DecodeSingleIntegerPath(layer.attn_k, kv, H));
-      LaunchVerifyProjection(layer.attn_v, scratch.decode.normed.data(),
-                             scratch.attention.v.data(), n, kv, H, stream,
-                             DecodeSingleIntegerPath(layer.attn_v, kv, H));
+      LaunchFlintAttnProjection(layer.attn_q, scratch.decode.normed.data(),
+                                scratch.attention.q.data(), n, attn, H, stream,
+                                DecodeSingleIntegerPath(layer.attn_q, attn, H),
+                                "attn_q");
+      LaunchFlintAttnProjection(layer.attn_k, scratch.decode.normed.data(),
+                                scratch.attention.k.data(), n, kv, H, stream,
+                                DecodeSingleIntegerPath(layer.attn_k, kv, H),
+                                "attn_k");
+      LaunchFlintAttnProjection(layer.attn_v, scratch.decode.normed.data(),
+                                scratch.attention.v.data(), n, kv, H, stream,
+                                DecodeSingleIntegerPath(layer.attn_v, kv, H),
+                                "attn_v");
     }
     const bool use_rope = config.LayerUsesRope(l);
     const std::uint32_t window = config.LayerSwaWindow(l);
@@ -3945,9 +4120,10 @@ std::vector<tokenization::TokenId> ExecuteFlintDecodeRowsMulti(
       }
     }
     // Hoisted o projection.
-    LaunchVerifyProjection(layer.attn_output, scratch.ssm.out.data(),
-                           scratch.attention.output.data(), n, H, attn, stream,
-                           DecodeSingleIntegerPath(layer.attn_output, H, attn));
+    LaunchFlintAttnProjection(
+        layer.attn_output, scratch.ssm.out.data(),
+        scratch.attention.output.data(), n, H, attn, stream,
+        DecodeSingleIntegerPath(layer.attn_output, H, attn), "attn_output");
     // Per row: residual add + ffn RMSNorm (decode's exact unfused pair; the
     // Q8 side copy of FUSE_QUANT is the same norm plus the expert batch's own
     // per-32-block quant, so the bytes it feeds are identical).

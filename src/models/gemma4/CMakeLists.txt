@@ -164,6 +164,19 @@ function(superroc_gemma4_register_tests)
     add_test(NAME gemma4_moe_shared_test COMMAND gemma4_moe_shared_test)
     set_tests_properties(gemma4_moe_shared_test PROPERTIES
       LABELS "gpu;hip;gemma4_shared" SKIP_RETURN_CODE 77)
+
+    # gemma4_moe_fp5_test checks the routed experts in the 5.25-bit blocks
+    # (file type 141) against a CPU image in double: the union path of one
+    # row to eight rows (the same bits), the reply path and the prompt path
+    # (9, 64 and 600 rows, with and without the F16 route), and the 4-bit
+    # fast type (101) beside it.
+    set(_g4_moe_fp5_src ${PROJECT_SOURCE_DIR}/tests/models/gemma4/moe_fp5_test.cpp)
+    set_source_files_properties(${_g4_moe_fp5_src} PROPERTIES LANGUAGE HIP)
+    add_executable(gemma4_moe_fp5_test ${_g4_moe_fp5_src})
+    target_link_libraries(gemma4_moe_fp5_test PRIVATE superroc_gemma4_gpu)
+    add_test(NAME gemma4_moe_fp5_test COMMAND gemma4_moe_fp5_test)
+    set_tests_properties(gemma4_moe_fp5_test PROPERTIES
+      LABELS "gpu;hip;gemma4_unit" SKIP_RETURN_CODE 77)
   endif()
 
   # gemma4_router_test checks the batched prompt-pass router logits against

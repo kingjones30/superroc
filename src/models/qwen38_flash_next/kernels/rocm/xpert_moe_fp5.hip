@@ -10,5 +10,8 @@
 #define superroc_xpert_pack48 superroc_xpert_pack48_fp5
 #define superroc_xpert_moe_ffn48 superroc_xpert_moe_ffn48_fp5
 #define superroc_xpert_moe50 superroc_xpert_moe50_fp5
+#define superroc_xpert_placed_gu superroc_xpert_placed_gu_fp5
+#define superroc_xpert_placed_down superroc_xpert_placed_down_fp5
+#define superroc_xpert_placed_both superroc_xpert_placed_both_fp5
 
 #include "xpert_moe.hip"

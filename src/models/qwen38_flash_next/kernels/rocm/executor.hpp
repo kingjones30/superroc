@@ -30,6 +30,7 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/gate_npu.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/route_plan.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/split_head.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
@@ -716,7 +717,7 @@ private:
   void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
   /// Reads the routing of the current batch back and derives the tile
   /// hints for its expert GEMMs (tiled batches only).
-  bool RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
+  bool RouteHints(const DeviceLayer& l, std::uint32_t n_tokens, bool fp4_mapped,
                   std::string* error_msg, bool kq_down,
                   std::uint32_t device_tiles) const;
   /// Routed gate/up projections followed by SwiGLU.
@@ -1404,6 +1405,11 @@ private:
   mutable std::uint32_t gate_small98_{0}, down_small98_{0};
   mutable std::uint32_t routed_tile_rows_{48};  ///< token rows per tile
   mutable int routed_tile_cols_{0};
+  mutable RoutePlan route_plan_{};
+  mutable RoutePlan route_plan_low_{};
+  mutable RoutePlan route_plan_high_{};
+  std::uint32_t tiles_cap_{0};
+  mutable std::vector<std::uint32_t> counts_level_;
   float* logits_host_{nullptr};
   std::int32_t* mtp_token_host_{nullptr};
   MtpCandidateLogits* mtp_candidates_host_{nullptr};

@@ -45,6 +45,7 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/q4mix62.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/q4mix62_api.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/route67.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/route_plan.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
 #include "src/models/qwen38_flash_next/mtp_defaults.hpp"
 #include "src/models/qwen38_flash_next/ssm_fused_route.hpp"
@@ -923,6 +924,46 @@ bool IsFastExpert(GgmlType t) {
 bool IsFastExpert(WeightType t) {
   return t == WeightType::kQ4_0_ROCMFP4_FAST || t == WeightType::kQ5_0_ROCMFP5;
 }
+// Both place tables, high stacks ROCmFP5, low stacks FAST, every routed
+// tensor in groups of two rows, and the three high+low expert counts equal.
+bool TwoLevels(const DeviceLayer& l) {
+  if (l.exps_place_high == nullptr || l.exps_place_low == nullptr) {
+    return false;
+  }
+  const auto high = GgmlType::kQ5_0_ROCMFP5;
+  const auto low = GgmlType::kQ4_0_ROCMFP4_FAST;
+  if (l.ffn_gate_exps.type != high || l.ffn_up_exps.type != high ||
+      l.ffn_down_exps.type != high || l.ffn_gate_low.type != low ||
+      l.ffn_up_low.type != low || l.ffn_down_low.type != low) {
+    return false;
+  }
+  if (l.ffn_gate_exps.row_group != 2 || l.ffn_up_exps.row_group != 2 ||
+      l.ffn_down_exps.row_group != 2 || l.ffn_gate_low.row_group != 2 ||
+      l.ffn_up_low.row_group != 2 || l.ffn_down_low.row_group != 2) {
+    return false;
+  }
+  const std::uint32_t gate = l.ffn_gate_exps.experts + l.ffn_gate_low.experts;
+  const std::uint32_t up = l.ffn_up_exps.experts + l.ffn_up_low.experts;
+  const std::uint32_t down = l.ffn_down_exps.experts + l.ffn_down_low.experts;
+  return gate == up && gate == down && l.ffn_gate_exps.experts > 0 &&
+         l.ffn_gate_low.experts > 0;
+}
+// One gate/up and one down launch across both levels;
+// SUPERROC_TWO_LEVEL_FUSED=0 keeps the four launches. Read once: captured
+// graphs bake the choice.
+int TwoLevelFused() {
+  static const int fused = LfnEnvDefaultOn("SUPERROC_TWO_LEVEL_FUSED") ? 1 : 0;
+  return fused;
+}
+bool ExpertsCovered(const DeviceLayer& l, const Config& c) {
+  return l.ffn_gate_exps.experts == c.num_experts ||
+         (TwoLevels(l) &&
+          l.ffn_gate_exps.experts + l.ffn_gate_low.experts == c.num_experts);
+}
+bool PlaceTablesDisagree(const DeviceLayer& l) {
+  return (l.exps_place_high != nullptr || l.exps_place_low != nullptr) &&
+         !TwoLevels(l);
+}
 // Keep prompt arithmetic independent of chunk width. A scoped, per-thread
 // policy also lets the output head retain its existing logits-row arithmetic.
 // Joined short prompts must not switch to wide HC injection or wide
@@ -957,8 +998,7 @@ bool MatrixRows(std::uint32_t rows) {
 constexpr std::uint32_t kTileRows = 2;
 // Prefill batches from here on take the wide routes: F16 activations, fused
 // projections, the block-mixed tile map. Below it a batch has too few rows per
-// weight read for them to pay.
-constexpr std::uint32_t kWidePrefillRows = 128;
+// weight read for them to pay. kWidePrefillRows lives in route_plan.hpp.
 bool ExpertMatrixRows(std::uint32_t rows) {
   return prefill_phase || copy_verify_phase || rows > 4 * kVecBatch;
 }
@@ -986,8 +1026,7 @@ constexpr std::uint32_t kDenseF16MaxCols = 2560;
 /// Token rows per routed F16 expert GEMM tile: the narrow tile for batches
 /// whose buckets pad to one or two 16-row tiles, the wide one when the
 /// mean bucket fills most of it (the weight dequantization is per tile).
-constexpr std::uint32_t kRoutedTileRowsNarrow = 16;
-constexpr std::uint32_t kRoutedTileRowsWide = 48;
+/// kRoutedTileRowsNarrow and kRoutedTileRowsWide live in route_plan.hpp.
 
 // Keep the mapped gate/up result in expert order until down writes it.
 bool CompactMiddle(const Config& c) {
@@ -999,39 +1038,7 @@ bool CompactMiddle(const Config& c) {
 }
 
 unsigned Pp98Mode(bool pair) {
-  static const auto select = [](const char* name, const char* parent,
-                                char required) {
-    const char* p = std::getenv(name);
-    const char* old = std::getenv(parent);
-    if (!p || p[0] < '1' || p[0] > '3' || p[1] || !old || old[0] != required ||
-        old[1] || !LfnEnvExact1("SUPERROC_FN_PF_DOWN_HALF2") ||
-        std::getenv("SUPERROC_Q4_GATE81") ||
-        std::getenv("SUPERROC_Q4_DOWN81") ||
-        LfnEnvExact1("SUPERROC_Q4_STRIPE") ||
-        LfnEnvExact1("SUPERROC_FN_PF_MAPPED_BK4"))
-      return 0u;
-    return unsigned(p[0] - '0');
-  };
-  static const unsigned gate =
-      select("SUPERROC_Q4_GATE98", "SUPERROC_Q4_GATE97", '2');
-  static const unsigned down =
-      select("SUPERROC_Q4_DOWN98", "SUPERROC_Q4_DOWN97", '1');
-  return pair ? gate : down;
-}
-
-std::uint32_t RoutedTileRows(std::size_t slots, const Config& c) {
-  // Two routed rows per expert on average: below that most tiles are empty.
-  return slots >= static_cast<std::size_t>(2) * c.num_experts
-             ? kRoutedTileRowsWide
-             : kRoutedTileRowsNarrow;
-}
-
-/// Upper bound on launched routed tiles: every 16-padded bucket contributes
-/// at most one partial tile beyond its rows.
-std::size_t RoutedTileCapacity(std::size_t slots, const Config& c) {
-  return (slots + static_cast<std::size_t>(c.num_experts) * 15) /
-             kRoutedTileRowsNarrow +
-         c.num_experts + 1;
+  return RoutePlanPp98Mode(pair);
 }
 
 // FLASHNEXT: S8 -- superroc_fp4's W8A8 activation tile is 16 tokens x 32
@@ -2526,8 +2533,18 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
     s.rows_token = Alloc<std::int32_t>(a, compact, error_msg);
     s.rows_slot = Alloc<std::int32_t>(a, compact, error_msg);
-    s.routed_tiles =
-        Alloc<std::int32_t>(a, 32 * RoutedTileCapacity(slots, c), error_msg);
+    const bool two_level_model = [&] {
+      for (const DeviceLayer& layer : model.layers()) {
+        if (layer.exps_place_high != nullptr)
+          return true;
+      }
+      return model.has_mtp() && model.mtp().exps_place_high != nullptr;
+    }();
+    const std::size_t tile_cap = two_level_model
+                                     ? TwoLevelRoutePlanCapacity(slots, c)
+                                     : RoutePlanCapacity(slots, c);
+    e->tiles_cap_ = static_cast<std::uint32_t>(tile_cap);
+    s.routed_tiles = Alloc<std::int32_t>(a, tile_cap, error_msg);
   }
   s.weights = f32(slots);
   cursor = stage;
@@ -2554,7 +2571,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
             &l.attn_k,          &l.attn_v,          &l.attn_out,
             &l.attn_qkv,        &l.indexer_q,       &l.indexer_k,
             &l.ple_key,         &l.ple_value,       &l.ffn_gate_exps,
-            &l.ffn_up_exps,     &l.ffn_down_exps,   &l.shexp_gate,
+            &l.ffn_up_exps,     &l.ffn_down_exps,   &l.ffn_gate_low,
+            &l.ffn_up_low,      &l.ffn_down_low,    &l.shexp_gate,
             &l.shexp_up,        &l.shexp_down,      &l.hc_attn.down,
             &l.hc_attn.up,      &l.hc_attn.inject,  &l.hc_ffn.down,
             &l.hc_ffn.up,       &l.hc_ffn.inject,   &l.nextn_fc_embedding,
@@ -2698,12 +2716,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     e->counts_host_ = static_cast<std::uint32_t*>(counts);
     void* tiles = nullptr;
     if (!Check(e->host_allocations_.Allocate(
-                   &tiles,
-                   32 * RoutedTileCapacity(slots, c) * sizeof(std::int32_t)),
+                   &tiles, e->tiles_cap_ * sizeof(std::int32_t)),
                "pinned routed tile map", error_msg)) {
       return nullptr;
     }
     e->tiles_host_ = static_cast<std::int32_t*>(tiles);
+    e->counts_level_.assign(c.num_experts, 0);
     e->control_host_ = static_cast<Session::Control*>(control);
     e->tokens_host_ = static_cast<std::int32_t*>(tokens);
     e->logits_host_ = static_cast<float*>(logits);
@@ -2801,31 +2819,36 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->pitched_half_ =
       (c.hidden_size == 2048 || c.hidden_size == 2560) &&
       LfnEnvDefaultOn("SUPERROC_FN_HALF_PITCH") &&
-      std::all_of(model.layers().begin(), model.layers().end(),
-                  [&](const DeviceLayer& l) {
-                    const auto type = l.ffn_gate_exps.type;
-                    const auto packed = [](GgmlType t) {
-                      return IsFp4(t) || IsFastExpert(t);
-                    };
-                    const DeviceTensor& attention =
-                        !l.ssm_in.empty()     ? l.ssm_in
-                        : !l.ssm_qkv.empty()  ? l.ssm_qkv
-                        : !l.attn_qkv.empty() ? l.attn_qkv
-                                              : l.attn_q;
-                    if (packed(type) && packed(l.ffn_up_exps.type))
-                      return packed(attention.type) ||
-                             attention.type == GgmlType::kQ8_0;
-                    return c.hidden_size == 2048 &&
-                           (!l.ssm_in.empty() || !l.attn_qkv.empty()) &&
-                           (type == GgmlType::kQ4_K || type == GgmlType::kQ5_K);
-                  });
+      std::all_of(
+          model.layers().begin(), model.layers().end(),
+          [&](const DeviceLayer& l) {
+            const auto type = l.ffn_gate_exps.type;
+            const auto packed = [](GgmlType t) {
+              return IsFp4(t) || IsFastExpert(t);
+            };
+            const DeviceTensor& attention = !l.ssm_in.empty()     ? l.ssm_in
+                                            : !l.ssm_qkv.empty()  ? l.ssm_qkv
+                                            : !l.attn_qkv.empty() ? l.attn_qkv
+                                                                  : l.attn_q;
+            const bool low_packed =
+                l.ffn_gate_low.empty() ||
+                (packed(l.ffn_gate_low.type) && packed(l.ffn_up_low.type) &&
+                 packed(l.ffn_down_low.type));
+            if (packed(type) && packed(l.ffn_up_exps.type) && low_packed)
+              return packed(attention.type) ||
+                     attention.type == GgmlType::kQ8_0;
+            return c.hidden_size == 2048 &&
+                   (!l.ssm_in.empty() || !l.attn_qkv.empty()) &&
+                   (type == GgmlType::kQ4_K || type == GgmlType::kQ5_K);
+          });
   if (!e->PrepareSplitHead(error_msg))
     return nullptr;
   // The small buffers of the routed 4-bit experts for the rows of a check, so
   // that no request has to ask for them. What does not fit is asked for then.
   if (std::ranges::any_of(model.layers(), [](const DeviceLayer& l) {
         return IsFp4(l.ffn_gate_exps.type) ||
-               IsFastExpert(l.ffn_gate_exps.type);
+               IsFastExpert(l.ffn_gate_exps.type) ||
+               IsFp4(l.ffn_gate_low.type) || IsFastExpert(l.ffn_gate_low.type);
       })) {
     const auto routed = static_cast<int>(
         kVecBatch * std::max(c.num_experts_file, c.num_experts_used) *
@@ -3718,7 +3741,8 @@ bool Executor::ExpertsTakePitch(const DeviceLayer& l,
           kRoutedTileRowsWide) {
     return false;
   }
-  if (IsFp4(l.ffn_gate_exps.type) || IsFastExpert(l.ffn_gate_exps.type))
+  if (IsFp4(l.ffn_gate_exps.type) || IsFastExpert(l.ffn_gate_exps.type) ||
+      IsFp4(l.ffn_gate_low.type) || IsFastExpert(l.ffn_gate_low.type))
     return true;
   return (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
           l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
@@ -3783,7 +3807,8 @@ bool Executor::Fp4SharedDownF16(const DeviceTensor& down,
 bool Executor::Fp4FfnHalfOnly(const DeviceLayer& l,
                               std::uint32_t n_tokens) const {
   return WmmaExperts(l, n_tokens) &&
-         (IsFp4(l.ffn_gate_exps.type) || IsFastExpert(l.ffn_gate_exps.type)) &&
+         (IsFp4(l.ffn_gate_exps.type) || IsFastExpert(l.ffn_gate_exps.type) ||
+          IsFp4(l.ffn_gate_low.type) || IsFastExpert(l.ffn_gate_low.type)) &&
          ReadsHalfRows(l.router, n_tokens) &&
          ReadsHalfRows(l.shexp_gate, n_tokens) &&
          ReadsHalfRows(l.shexp_up, n_tokens) &&
@@ -4392,8 +4417,8 @@ void Executor::RoutedHints(const DeviceTensor& w,
       RoutedTileCols(n_tokens, ActiveExperts(), w.experts));
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
-                          std::string* error_msg, bool kq_down,
+bool Executor::RouteHints(const DeviceLayer& l, std::uint32_t n_tokens,
+                          bool fp4_mapped, std::string* error_msg, bool kq_down,
                           std::uint32_t device_tiles) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
@@ -4409,6 +4434,9 @@ bool Executor::RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
   down_wide81_ = gate_wide81_ = 0;
   down_small98_ = gate_small98_ = 0;
   routed_kqd_split_ = false;
+  route_plan_ = RoutePlan{};
+  route_plan_low_ = RoutePlan{};
+  route_plan_high_ = RoutePlan{};
   if (!ExpertMatrixRows(n_tokens)) {
     return true;
   }
@@ -4418,6 +4446,11 @@ bool Executor::RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
     routed_mixed_ = false;
     routed_tile_rows_ = kRoutedTileRowsNarrow;
     routed_n_tiles_ = device_tiles;
+    route_plan_.mixed = false;
+    route_plan_.tile_rows = kRoutedTileRowsNarrow;
+    route_plan_.n_tiles = device_tiles;
+    route_plan_.written = device_tiles;
+    route_plan_.down_offset = 0;
     static const bool reported = [] {
       std::fprintf(stderr, "SUPERROC_Q4_SHORT_ROUTE124 device map BN=16\n");
       return true;
@@ -4438,9 +4471,6 @@ bool Executor::RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
   // launches on the same stream. Tile heights are multiples of 16, so a
   // bucket's tile count follows from its unpadded rows.
   std::uint32_t max_rows = 0;
-  std::uint32_t n_tiles = 0;
-  routed_tile_rows_ =
-      RoutedTileRows(static_cast<std::size_t>(n_tokens) * ActiveExperts(), c);
   for (std::uint32_t e = 0; e < c.num_experts; ++e) {
     max_rows = std::max(max_rows, counts_host_[e]);
   }
@@ -4470,231 +4500,71 @@ bool Executor::RouteHints(std::uint32_t n_tokens, bool fp4_mapped,
                  n_tokens, live, c.num_experts, le16, le32, le64, le128,
                  live - le16 - le32 - le64 - le128, max_rows, t128, t64);
   }
-  const auto append = [&](std::uint32_t tile_rows) {
-    for (std::uint32_t e = 0; e < c.num_experts; ++e) {
-      for (std::uint32_t j = 0;
-           j < (counts_host_[e] + tile_rows - 1) / tile_rows; ++j) {
-        tiles_host_[n_tiles++] = static_cast<std::int32_t>(e | (j << 16));
-      }
-    }
+  const auto apply = [&](const RoutePlan& plan) {
+    routed_mixed_ = plan.mixed;
+    routed_tile_rows_ = plan.tile_rows;
+    routed_n_tiles_ = plan.n_tiles;
+    routed_64_tiles_ = plan.tiles_64;
+    routed_pair_offset_ = plan.pair_offset;
+    routed_pair_tiles_ = plan.pair_tiles;
+    routed_pair_blocks_ = plan.pair_blocks;
+    routed_pair_tail_ = plan.pair_tail;
+    routed_down_blocks_ = plan.down_blocks;
+    mapped_pair_rows_ = plan.mapped_pair_rows;
+    gate_wide81_ = plan.gate_wide81;
+    down_wide81_ = plan.down_wide81;
+    gate_small98_ = plan.gate_small98;
+    down_small98_ = plan.down_small98;
+    routed_kqd_split_ = plan.kqd_split;
+    routed_kqd_light_offset_ = plan.kqd_light_offset;
+    routed_kqd_light_tiles_ = plan.kqd_light_tiles;
+    routed_kqd_heavy_offset_ = plan.kqd_heavy_offset;
+    routed_kqd_heavy_tiles_ = plan.kqd_heavy_tiles;
+    routed_kqp_wide_offset_ = plan.kqp_wide_offset;
+    routed_kqp_wide_tiles_ = plan.kqp_wide_tiles;
+    routed_kqp_tail_offset_ = plan.kqp_tail_offset;
+    routed_kqp_tail_tiles_ = plan.kqp_tail_tiles;
   };
-  routed_mixed_ = false;
-  if (fp4_mapped && n_tokens >= kWidePrefillRows && c.num_experts <= 1024 &&
-      routed_tile_rows_ == kRoutedTileRowsWide) {
-    static const unsigned schedule67 = [] {
-      const char* s = std::getenv("SUPERROC_Q4_ROUTE67");
-      if (!s || (*s != '1' && *s != '2') || s[1] ||
-          LfnEnvExact1("SUPERROC_FN_PF_PAIR64") ||
-          LfnEnvExact1("SUPERROC_Q4_SPLIT_TAIL"))
-        return 0U;
-      return static_cast<unsigned>(*s - '0');
-    }();
-    const bool mapped67 = schedule67 && prefill_phase && !kq_down &&
-                          c.hidden_size == 2048 && c.expert_ff == 512 &&
-                          c.num_experts == 256 && c.num_layers == 40 &&
-                          ActiveExperts() == 8;
-    if (mapped67) {
-      static const bool log67 = [] {
-        std::fprintf(stderr, "Q4_ROUTE67 mode=%u gate=128x8 down=64x16\n",
-                     schedule67);
-        return true;
-      }();
-      (void)log67;
+  std::uint32_t n_tiles = 0;
+  if (TwoLevels(l)) {
+    const std::uint32_t high = l.ffn_gate_exps.experts;
+    if (counts_level_.size() < c.num_experts) {
+      AssignError(error_msg, "two-level experts: count scratch is short");
+      return false;
     }
-    // Blocks of full tiles (matrix-bound) and short tiles (memory-bound),
-    // merged so that both kinds run side by side all through the layer.
-    const auto append_blocks = [&](std::uint32_t tile_rows,
-                                   std::uint32_t row_tiles) {
-      if (mapped67) {
-        const bool pair = tile_rows == 128;
-        const unsigned mode = schedule67 == 2 ? Pp98Mode(pair) : 0;
-        const auto written =
-            mode ? Q4Map98(tiles_host_ + n_tiles, counts_host_, pair, mode,
-                           pair ? gate_small98_ : down_small98_)
-                 : Q4Map67(tiles_host_ + n_tiles, counts_host_, tile_rows,
-                           row_tiles, schedule67 == 2);
-        n_tiles += written;
-        return written;
-      }
-      const std::uint32_t begin = n_tiles;
-      std::uint32_t full = 0;
-      std::uint32_t light = 0;
-      for (std::uint32_t e = 0; e < c.num_experts; ++e) {
-        const std::uint32_t r = counts_host_[e];
-        full += r / tile_rows;
-        light += r % tile_rows != 0 ? 1U : 0U;
-      }
-      const std::uint32_t total = full + light;
-      std::uint32_t e_full = 0;
-      std::uint32_t j_full = 0;
-      std::uint32_t e_light = 0;
-      std::uint32_t done_full = 0;
-      std::uint32_t done_light = 0;
-      const auto next_full = [&] {
-        while (e_full < c.num_experts &&
-               j_full >= counts_host_[e_full] / tile_rows) {
-          ++e_full;
-          j_full = 0;
-        }
-        return e_full | ((j_full++) << 16);
-      };
-      const auto next_light = [&] {
-        while (e_light < c.num_experts &&
-               counts_host_[e_light] % tile_rows == 0) {
-          ++e_light;
-        }
-        const std::uint32_t tile =
-            e_light | ((counts_host_[e_light] / tile_rows) << 16);
-        ++e_light;
-        return tile;
-      };
-      for (std::uint32_t t = 0; t < total; ++t) {
-        // Keep the two kinds in proportion over the whole layer.
-        const bool take_full =
-            done_light == light ||
-            (done_full < full &&
-             static_cast<std::uint64_t>(done_full) * light <=
-                 static_cast<std::uint64_t>(done_light) * full);
-        const std::uint32_t tile = take_full ? next_full() : next_light();
-        done_full += take_full ? 1U : 0U;
-        done_light += take_full ? 0U : 1U;
-        for (std::uint32_t r = 0; r < row_tiles; ++r) {
-          tiles_host_[n_tiles++] = static_cast<std::int32_t>(
-              (tile & 0x3FFU) | (r << 10) | (tile & 0xFFFF0000U));
-        }
-      }
-      return n_tiles - begin;
-    };
-    static const unsigned down81 = [] {
-      const char* v = std::getenv("SUPERROC_Q4_DOWN81");
-      return v && (*v == '1' || *v == '2') && !v[1] &&
-                     LfnEnvExact1("SUPERROC_FN_PF_DOWN_HALF2") &&
-                     !LfnEnvExact1("SUPERROC_FN_PF_MAPPED_BK4") &&
-                     !LfnEnvExact1("SUPERROC_Q4_STRIPE")
-                 ? unsigned(*v - '0')
-                 : 0u;
-    }();
-    static const unsigned gate81 = [] {
-      const char* v = std::getenv("SUPERROC_Q4_GATE81");
-      return v && (*v == '1' || *v == '2') && !v[1] ? unsigned(*v - '0') : 0u;
-    }();
-    // 74 has its own layout and launchers, which require the original map.
-    static const bool plain81 = [] {
-      const char* v = std::getenv("SUPERROC_Q4_ROUTE74");
-      return !v || !*v || *v == '0';
-    }();
-    const bool use81 = mapped67 && plain81;
-    routed_down_blocks_ = use81 && down81
-                              ? Q4Map81(tiles_host_, counts_host_, false,
-                                        down81, schedule67 == 2, down_wide81_)
-                              : append_blocks(64, (c.hidden_size + 127) / 128);
-    if (use81 && down81)
-      n_tiles = routed_down_blocks_;
-    routed_pair_offset_ = n_tiles;
-    // Grid and kernel must use the same token stride. These two shapes
-    // need 16+8 or 20+10 row blocks per 64 slots, within the 32x plan.
-    static const bool pair64 = LfnEnvExact1("SUPERROC_FN_PF_PAIR64");
-    const bool eligible = (c.hidden_size == 2048 && c.expert_ff == 512) ||
-                          (c.hidden_size == 2560 && c.expert_ff == 640);
-    mapped_pair_rows_ = pair64 && eligible ? 64U : 128U;
-    if (use81 && gate81) {
-      routed_pair_blocks_ = Q4Map81(tiles_host_ + n_tiles, counts_host_, true,
-                                    gate81, schedule67 == 2, gate_wide81_);
-      n_tiles += routed_pair_blocks_;
-    } else {
-      routed_pair_blocks_ =
-          append_blocks(mapped_pair_rows_, (c.expert_ff + 63) / 64);
+    for (std::uint32_t e = 0; e < c.num_experts; ++e) {
+      counts_level_[e] = e < high ? 0U : counts_host_[e];
     }
-    // The final 1..64 rows of a 128-row tile fit in one small tile.
-    // Keep the same map capacity and all original row/slot indices.
-    static const bool split = LfnEnvExact1("SUPERROC_Q4_SPLIT_TAIL");
-    if (split && !pair64 && c.hidden_size == 2048 && c.expert_ff == 512) {
-      auto* first = tiles_host_ + routed_pair_offset_;
-      auto* last = first + routed_pair_blocks_;
-      // There are eight 64-channel blocks per gate/up projection. Move
-      // whole groups so the expert weights retain their access order.
-      auto* it = first;
-      while (it != last) {
-        const auto code = static_cast<std::uint32_t>(*it);
-        const auto remain = counts_host_[code & 1023U] - (code >> 16) * 128U;
-        if (remain > 64) {
-          it += 8;
-          continue;
-        }
-        last -= 8;
-        for (int j = 0; j < 8; ++j) {
-          // Re-encode the local tile number in 64-row units.
-          const auto tail =
-              static_cast<std::uint32_t>(it[j]) + (code & 0xffff0000U);
-          it[j] = last[j];
-          last[j] = static_cast<std::int32_t>(tail);
-        }
-      }
-      routed_pair_tail_ =
-          static_cast<std::uint32_t>(first + routed_pair_blocks_ - last);
-      routed_pair_blocks_ -= routed_pair_tail_;
-      static const bool logged = [this] {
-        std::fprintf(stderr, "Q4_SPLIT_TAIL wide=%u narrow=%u\n",
-                     routed_pair_blocks_, routed_pair_tail_);
-        return true;
-      }();
-      (void)logged;
+    if (!BuildRoutePlan(tiles_host_, tiles_cap_, 0, counts_level_.data(), c,
+                        n_tokens, ActiveExperts(), fp4_mapped, kq_down,
+                        prefill_phase, &route_plan_low_)) {
+      AssignError(error_msg, "routed tile map exceeded its capacity");
+      return false;
     }
-    routed_mixed_ = true;
-  }
-  if (routed_mixed_) {
-    // Listed above.
-  } else if (n_tokens >= kWidePrefillRows &&
-             routed_tile_rows_ == kRoutedTileRowsWide) {
-    // Wide batches: 64-token tiles for the down projection, then 128-token
-    // tiles for the paired gate/up projections.
-    append(64);
-    routed_64_tiles_ = n_tiles;
-    routed_pair_offset_ = n_tiles;
-    append(128);
-    routed_pair_tiles_ = n_tiles - routed_pair_offset_;
-    if (kq_down && KqDownReg()) {
-      // K-quant down: experts of up to 64 rows, one 64-token tile each,
-      // then the 128-token tiles of the larger experts.
-      constexpr std::uint32_t kLight = 64;
-      routed_kqd_light_offset_ = n_tiles;
-      for (std::uint32_t e = 0; e < c.num_experts; ++e) {
-        if (counts_host_[e] != 0 && counts_host_[e] <= kLight) {
-          tiles_host_[n_tiles++] = static_cast<std::int32_t>(e);
-        }
-      }
-      routed_kqd_light_tiles_ = n_tiles - routed_kqd_light_offset_;
-      routed_kqd_heavy_offset_ = n_tiles;
-      for (std::uint32_t e = 0; e < c.num_experts; ++e) {
-        if (counts_host_[e] <= kLight) {
-          continue;
-        }
-        for (std::uint32_t j = 0; j < (counts_host_[e] + 127) / 128; ++j) {
-          tiles_host_[n_tiles++] = static_cast<std::int32_t>(e | (j << 16));
-        }
-      }
-      routed_kqd_heavy_tiles_ = n_tiles - routed_kqd_heavy_offset_;
-      // The gate/up pair: a bucket's last 1..64 rows on a 64-token tile.
-      routed_kqp_wide_offset_ = n_tiles;
-      for (std::uint32_t e = 0; e < c.num_experts; ++e) {
-        for (std::uint32_t j = 0; j < (counts_host_[e] + 63) / 128; ++j)
-          tiles_host_[n_tiles++] = static_cast<std::int32_t>(e | (j << 16));
-      }
-      routed_kqp_wide_tiles_ = n_tiles - routed_kqp_wide_offset_;
-      routed_kqp_tail_offset_ = n_tiles;
-      for (std::uint32_t e = 0; e < c.num_experts; ++e) {
-        const std::uint32_t rest = counts_host_[e] % 128;
-        if (rest >= 1 && rest <= 64) {
-          const std::uint32_t j = counts_host_[e] / 128 * 2;
-          tiles_host_[n_tiles++] = static_cast<std::int32_t>(e | (j << 16));
-        }
-      }
-      routed_kqp_tail_tiles_ = n_tiles - routed_kqp_tail_offset_;
-      routed_kqd_split_ = true;
+    for (std::uint32_t e = 0; e < c.num_experts; ++e) {
+      counts_level_[e] = e < high ? counts_host_[e] : 0U;
     }
+    if (!BuildRoutePlan(tiles_host_, tiles_cap_, route_plan_low_.written,
+                        counts_level_.data(), c, n_tokens, ActiveExperts(),
+                        fp4_mapped, kq_down, prefill_phase,
+                        &route_plan_high_)) {
+      AssignError(error_msg, "routed tile map exceeded its capacity");
+      return false;
+    }
+    n_tiles = route_plan_low_.written + route_plan_high_.written;
+    apply(route_plan_low_);
+    routed_mixed_ = route_plan_low_.mixed || route_plan_high_.mixed;
+    routed_pair_tiles_ =
+        route_plan_low_.pair_tiles + route_plan_high_.pair_tiles;
+    routed_64_tiles_ = route_plan_low_.tiles_64 + route_plan_high_.tiles_64;
+  } else if (!BuildRoutePlan(tiles_host_, tiles_cap_, 0, counts_host_, c,
+                             n_tokens, ActiveExperts(), fp4_mapped, kq_down,
+                             prefill_phase, &route_plan_)) {
+    AssignError(error_msg, "routed tile map exceeded its capacity");
+    return false;
   } else {
-    append(routed_tile_rows_);
-    routed_n_tiles_ = n_tiles;
+    apply(route_plan_);
+    n_tiles = route_plan_.written;
   }
   routed_tile_cols_ = qfn_mmq_routed_tile_cols_for_counts(
       counts_host_, static_cast<int>(c.num_experts));
@@ -6420,12 +6290,17 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       F16OutShape(l.ssm_out.rows, l.ssm_out.cols) && c.ssm_head_dim == 128 &&
       c.SsmValueDim() == l.ssm_out.cols &&
       ((project_output && ssm_rows % 128 == 0) || gdn_f16_panel);
+  // A ROCmFP5 output reads the epilogue's half rows on every prompt pass; its
+  // kernel takes any shape in whole blocks of 32 columns.
+  const bool ssm_fp5 = l.ssm_out.type == GgmlType::kQ5_0_ROCMFP5 &&
+                       MatrixRows(n_tokens) && n_tokens <= options_.max_batch;
   // The F16-output arm stays Q8_0-only (FP4 ssm_out takes tiled-int8).
   const bool half_output =
-      ssm_f16 || (tiled && l.ssm_out.type == GgmlType::kQ8_0 &&
-                  ((l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144) ||
-                   (SsmOutHalf2048() && l.ssm_out.rows == 2048 &&
-                    l.ssm_out.cols == 4096)));
+      ssm_f16 || ssm_fp5 ||
+      (tiled && l.ssm_out.type == GgmlType::kQ8_0 &&
+       ((l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144) ||
+        (SsmOutHalf2048() && l.ssm_out.rows == 2048 &&
+         l.ssm_out.cols == 4096)));
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
@@ -6564,6 +6439,15 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     half_block_ = half_rows_ok_ && out == s_.block_out && project(true);
     if (!half_block_ && !project(false)) {
       AssignError(error_msg, "SSM output F16 GEMM failed");
+      return false;
+    }
+    return true;
+  }
+  if (ssm_fp5) {
+    if (!superroc::core::Fp5DenseGemm(l.ssm_out.data, out_half, out, nullptr,
+                                      n_tokens, l.ssm_out.rows, l.ssm_out.cols,
+                                      half_stride, 1U, stream_)) {
+      AssignError(error_msg, "SSM output ROCmFP5 GEMM failed");
       return false;
     }
     return true;
@@ -7251,17 +7135,29 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = ActiveExperts();
   shexp_fp4_src_ = nullptr;
+  if (PlaceTablesDisagree(l)) {
+    AssignError(error_msg,
+                "two-level experts: place tables need high ROCmFP5 and low "
+                "FAST stacks in groups of two");
+    return false;
+  }
+  const bool two_levels = TwoLevels(l);
   // Router logits and the shared-expert gate come out of one GEMM.
   // Only target decode using the mixer's exact prequantized Q8 rows.
   // The draft block's routed tensors have a different storage type.
   static const bool enable_shared31 = LfnEnvExact1("SUPERROC_FN_SHARED31");
   const void* shared31 = nullptr;
   bool shared20 = false;
-  if (enable_shared31 && !last_only && !MatrixRows(n_tokens) &&
+  // Experts of two widths change nothing here: the router and the shared
+  // expert are the file's own, and leave_out below stays false for them.
+  static const bool two_shared31 =
+      LfnEnvDefaultOn("SUPERROC_FN_TWO_SHARED31");
+  if (enable_shared31 && (!two_levels || two_shared31) && !last_only &&
+      !MatrixRows(n_tokens) &&
       !ExpertMatrixRows(n_tokens) && n_tokens >= 1 && n_tokens <= 8 &&
       c.hidden_size == 2560 && c.num_experts == 512 &&
       (used == 6 || used == 7 || used == 8 || used == 10) &&
-      l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
+      (two_levels || l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST) &&
       l.router.type == GgmlType::kQ8_0 && l.router.rows == 513 &&
       l.shexp_gate.type == GgmlType::kQ8_0 && l.shexp_gate.rows == 640 &&
       l.shexp_up.type == GgmlType::kQ8_0 && l.shexp_up.rows == 640 &&
@@ -7354,17 +7250,18 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     // Combined cold prompts originate from individual BN16 batches. Keep
     // that tile geometry even when the joined batch crosses 64 rows, and
     // let the device construct the map before the three expert projections.
-    const bool joint_route = shared_prompt && n_tokens < kWidePrefillRows &&
-                             !RoutedF16DecodeCommitOn() &&
-                             IsFastExpert(l.ffn_gate_exps.type) &&
-                             l.ffn_up_exps.type == l.ffn_gate_exps.type &&
-                             l.ffn_down_exps.type == l.ffn_gate_exps.type;
-    if ((joint_route || (short_route && n_tokens < 64)) && prefill_phase &&
-        !in_draft_head_ && !last_only && n_tokens && c.hidden_size == 2048 &&
-        c.expert_ff == 512 && c.num_layers == 40 && c.num_experts == 256 &&
-        used == 8 && IsFastExpert(l.ffn_gate_exps.type) &&
-        l.ffn_gate_exps.row_group == 2 && l.ffn_up_exps.row_group == 2 &&
-        l.ffn_down_exps.row_group == 2 && WmmaExperts(l, n_tokens)) {
+    const bool joint_route =
+        !two_levels && shared_prompt && n_tokens < kWidePrefillRows &&
+        !RoutedF16DecodeCommitOn() && IsFastExpert(l.ffn_gate_exps.type) &&
+        l.ffn_up_exps.type == l.ffn_gate_exps.type &&
+        l.ffn_down_exps.type == l.ffn_gate_exps.type;
+    if (!two_levels && (joint_route || (short_route && n_tokens < 64)) &&
+        prefill_phase && !in_draft_head_ && !last_only && n_tokens &&
+        c.hidden_size == 2048 && c.expert_ff == 512 && c.num_layers == 40 &&
+        c.num_experts == 256 && used == 8 &&
+        IsFastExpert(l.ffn_gate_exps.type) && l.ffn_gate_exps.row_group == 2 &&
+        l.ffn_up_exps.row_group == 2 && l.ffn_down_exps.row_group == 2 &&
+        WmmaExperts(l, n_tokens)) {
       // Each live 16-row tile takes at least one assignment. Padding adds
       // at most 15 rows per expert, even if some assignments are missing.
       const std::uint32_t slots = n_tokens * used;
@@ -7420,8 +7317,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     if (!shared20 && (capture47_ & 1) && prof_il_ < 0 && FuseMoeCombine() &&
         moe_fuse_allowed_ && out == s_.block_out && UnpaddedQ8(c.HcDim()) &&
         l.ffn_up_exps.type == l.ffn_gate_exps.type &&
-        l.ffn_down_exps.type == l.ffn_gate_exps.type &&
-        l.ffn_gate_exps.experts == c.num_experts && MixFp4Q8() &&
+        l.ffn_down_exps.type == l.ffn_gate_exps.type && ExpertsCovered(l, c) &&
+        !two_levels && MixFp4Q8() &&
         ReadyFp4Mixed(x, n_tokens, c.hidden_size)) {
       const auto shared = [&] {
         if (qfn_mmq_q8_0_dense_vec_preq(
@@ -7464,8 +7361,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
              !is("SUPERROC_FN_XPERT_PAIR", '1') &&
              !is("SUPERROC_FN_INT35", '1') && !is("SUPERROC_FN_INT35", '3');
     }();
-    if (moe50 && !shared20 && prof_il_ < 0 && n_tokens >= 1 && n_tokens <= 3 &&
-        !MatrixRows(n_tokens) && !last_only && XpertFuse() &&
+    if (moe50 && !two_levels && !shared20 && prof_il_ < 0 && n_tokens >= 1 &&
+        n_tokens <= 3 && !MatrixRows(n_tokens) && !last_only && XpertFuse() &&
         XpertSlotWalkRows(n_tokens) && XpertGuRows() == 2 &&
         c.hidden_size == 2560 && c.expert_ff == 640 && c.num_experts == 512 &&
         (ActiveExperts() == 6 || ActiveExperts() == 7 || ActiveExperts() == 8 ||
@@ -7473,8 +7370,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
         !l.gu48 && l.shexp_down.experts == 1 && l.shexp_down.row_group == 1 &&
         l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST &&
         l.ffn_up_exps.type == l.ffn_gate_exps.type &&
-        l.ffn_down_exps.type == l.ffn_gate_exps.type &&
-        l.ffn_gate_exps.experts == c.num_experts &&
+        l.ffn_down_exps.type == l.ffn_gate_exps.type && ExpertsCovered(l, c) &&
         l.ffn_gate_exps.row_group == 2 && l.ffn_up_exps.row_group == 2 &&
         l.ffn_down_exps.row_group == 2) {
       shared_span.Stop();
@@ -7557,9 +7453,8 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
                         IsFastExpert(l.ffn_gate_exps.type)) &&
                        l.ffn_up_exps.type == l.ffn_gate_exps.type &&
                        l.ffn_down_exps.type == l.ffn_gate_exps.type &&
-                       l.ffn_gate_exps.experts == c.num_experts &&
-                       MatrixRows(n_tokens) && ExpertMatrixRows(n_tokens) &&
-                       Fp4PrefillF16();
+                       ExpertsCovered(l, c) && MatrixRows(n_tokens) &&
+                       ExpertMatrixRows(n_tokens) && Fp4PrefillF16();
   const bool kq_down = KqDownRoute(l, c);
   if (Q8ExpertTiles(l, n_tokens)) {
     return true;
@@ -7631,7 +7526,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   // type only. The other FP4 type keeps the wide-tile plan.
   const bool fp4_mapped = fp4_routed && IsFastExpert(l.ffn_gate_exps.type);
   const bool kq_down_route = KqDownRoute(l, c);
-  if (!RouteHints(n_tokens, fp4_mapped, error_msg, kq_down_route,
+  if (!RouteHints(l, n_tokens, fp4_mapped, error_msg, kq_down_route,
                   device_tiles)) {
     return false;
   }
@@ -7644,13 +7539,117 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                         IsFastExpert(l.ffn_gate_exps.type)) &&
                        l.ffn_up_exps.type == l.ffn_gate_exps.type &&
                        l.ffn_down_exps.type == l.ffn_gate_exps.type &&
-                       l.ffn_gate_exps.experts == c.num_experts;
+                       ExpertsCovered(l, c);
   // Wide FP4 batches take the stock F16 WMMA expert GEMMs (same tiles,
   // same epilogue); LFN_FP4_PREFILL=w8a8 keeps today's grouped route, and
   // narrow decode batches stay on no matter what.
   const bool fp4_f16 = fp4_all && MatrixRows(n_tokens) &&
                        ExpertMatrixRows(n_tokens) && Fp4PrefillF16();
   if (fp4_all && !fp4_f16) {
+    if (TwoLevels(l)) {
+      // Placed reply kernels serve the Qwen4 and Flash Next shapes at 1..8
+      // rows. A wider batch, or a shape those functions refuse, has no
+      // fallback.
+      if (MatrixRows(n_tokens) || n_tokens == 0 || n_tokens > kVecBatch) {
+        AssignError(error_msg, "two-level experts: this batch is not served");
+        return false;
+      }
+      if (moe_ones_ == nullptr) {
+        static constexpr float kOnes[kVecBatch] = {1.0F, 1.0F, 1.0F, 1.0F,
+                                                   1.0F, 1.0F, 1.0F, 1.0F};
+        if (!Check(
+                hipMalloc(reinterpret_cast<void**>(&moe_ones_), sizeof(kOnes)),
+                "fp4 moe ones", error_msg) ||
+            !Check(hipMemcpy(moe_ones_, kOnes, sizeof(kOnes),
+                             hipMemcpyHostToDevice),
+                   "fp4 moe ones", error_msg)) {
+          return false;
+        }
+      }
+      const int group = static_cast<int>(l.ffn_gate_exps.row_group);
+      // Flash Next takes the fused grouped kernels at every row count.
+      const bool flash_next =
+          c.hidden_size == 2560 && c.expert_ff == 640 && c.num_experts == 512 &&
+          group == 2 && (used == 6 || used == 7 || used == 8 || used == 10);
+      for (std::uint32_t t0 = 0; t0 < n_tokens; t0 += kVecBatch) {
+        const int m_chunk =
+            static_cast<int>(std::min<std::uint32_t>(kVecBatch, n_tokens - t0));
+        if (decode_prof_ && n_tokens == 1) {
+          // Four stages: low gate/up, high gate/up, low down, high down;
+          // two when fused.
+          prof_fp4_pending_ += TwoLevelFused() ? 2 : 4;
+        }
+        const bool preq = fp4_x_ready_ == x && n_tokens <= kVecBatch;
+        const bool preq_mixed = !preq && t0 == 0 && MixFp4Q8() &&
+                                ReadyFp4Mixed(x, n_tokens, c.hidden_size);
+        bool launched = false;
+        if (m_chunk <= 3 && !flash_next) {
+          if (!XpertBuffers(error_msg)) {
+            return false;
+          }
+          const int8_t* xq = preq         ? s_.fp4_x_q
+                             : preq_mixed ? s_.mixed_fp4_q
+                                          : xp_xq_;
+          const float* xd = preq         ? s_.fp4_x_d
+                            : preq_mixed ? s_.mixed_fp4_d
+                                         : xp_xd_;
+          const float* xin = x + static_cast<std::size_t>(t0) * c.hidden_size;
+          launched =
+              (preq || preq_mixed ||
+               superroc_fp4_quant_to(xin, m_chunk,
+                                     static_cast<int>(c.hidden_size), xp_xq_,
+                                     xp_xd_, stream_) == SUPERROC_FP4_OK) &&
+              superroc_xpert_moe_placed(
+                  static_cast<int>(l.ffn_gate_low.type), l.ffn_gate_low.data,
+                  l.ffn_up_low.data, l.ffn_down_low.data, l.exps_place_low,
+                  static_cast<int>(l.ffn_gate_exps.type), l.ffn_gate_exps.data,
+                  l.ffn_up_exps.data, l.ffn_down_exps.data, l.exps_place_high,
+                  xq, xd, s_.ids + static_cast<std::size_t>(t0) * used,
+                  s_.weights + static_cast<std::size_t>(t0) * used, m_chunk,
+                  static_cast<int>(used), static_cast<int>(c.num_experts),
+                  static_cast<int>(c.hidden_size),
+                  static_cast<int>(c.expert_ff), 0.0F,
+                  s_.down_e + static_cast<std::size_t>(t0) * c.hidden_size,
+                  xp_hq_, xp_hd_, xp_rc_host_, group, TwoLevelFused(),
+                  stream_) == 0;
+        } else {
+          launched =
+              superroc_fp4_expert_ffn_placed(
+                  static_cast<int>(l.ffn_gate_low.type), l.ffn_gate_low.data,
+                  l.ffn_up_low.data, l.ffn_down_low.data, l.exps_place_low,
+                  static_cast<int>(l.ffn_gate_exps.type), l.ffn_gate_exps.data,
+                  l.ffn_up_exps.data, l.ffn_down_exps.data, l.exps_place_high,
+                  x + static_cast<std::size_t>(t0) * c.hidden_size,
+                  s_.ids + static_cast<std::size_t>(t0) * used,
+                  s_.weights + static_cast<std::size_t>(t0) * used, m_chunk,
+                  static_cast<int>(used), static_cast<int>(c.num_experts),
+                  static_cast<int>(c.hidden_size),
+                  static_cast<int>(c.expert_ff), 0.0F,
+                  s_.down_e + static_cast<std::size_t>(t0) * c.hidden_size,
+                  preq         ? s_.fp4_x_q
+                  : preq_mixed ? s_.mixed_fp4_q
+                               : nullptr,
+                  preq         ? s_.fp4_x_d
+                  : preq_mixed ? s_.mixed_fp4_d
+                               : nullptr,
+                  group, TwoLevelFused(), stream_) == SUPERROC_FP4_OK;
+        }
+        if (!launched) {
+          AssignError(error_msg, "two-level experts: this batch is not served");
+          return false;
+        }
+      }
+      fp4_x_ready_ = nullptr;
+      if (FuseMoeCombine() && moe_fuse_allowed_ && out == s_.block_out &&
+          !MatrixRows(n_tokens) && UnpaddedQ8(c.HcDim())) {
+        moe_fuse_pending_ = true;
+        return true;
+      }
+      (void)SettleHalfRows(n_tokens);
+      MoeEpilogue(s_.down_e, moe_ones_, s_.shexp_out, s_.router + c.num_experts,
+                  c.num_experts + 1, out, n_tokens, 1, c.hidden_size, stream_);
+      return true;
+    }
     if (MatrixRows(n_tokens)) {
       if (l.ffn_gate_exps.row_group != 1) {
         AssignError(
@@ -7814,18 +7813,31 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // Large batches pair the gate/up projections and apply SwiGLU without
     // materializing the gate. Smaller buckets favor separate projections.
     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
-    WeightType gate_type = WeightType::kQ4_K;
-    if (l.ffn_gate_exps.type == GgmlType::kQ8_0) {
-      gate_type = WeightType::kQ8_0;
-    } else if (l.ffn_gate_exps.type == GgmlType::kQ5_K) {
-      gate_type = WeightType::kQ5_K;
-    } else if (l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4) {
-      gate_type = WeightType::kQ4_0_ROCMFP4;
-    } else if (l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST) {
-      gate_type = WeightType::kQ4_0_ROCMFP4_FAST;
-    } else if (l.ffn_gate_exps.type == GgmlType::kQ5_0_ROCMFP5) {
-      gate_type = WeightType::kQ5_0_ROCMFP5;
-    }
+    const auto to_gate = [](GgmlType t) {
+      if (t == GgmlType::kQ8_0)
+        return WeightType::kQ8_0;
+      if (t == GgmlType::kQ5_K)
+        return WeightType::kQ5_K;
+      if (t == GgmlType::kQ4_0_ROCMFP4)
+        return WeightType::kQ4_0_ROCMFP4;
+      if (t == GgmlType::kQ4_0_ROCMFP4_FAST)
+        return WeightType::kQ4_0_ROCMFP4_FAST;
+      if (t == GgmlType::kQ5_0_ROCMFP5)
+        return WeightType::kQ5_0_ROCMFP5;
+      return WeightType::kQ4_K;
+    };
+    const auto to_down = [](GgmlType t) {
+      if (t == GgmlType::kQ8_0)
+        return WeightType::kQ8_0;
+      if (t == GgmlType::kQ4_0_ROCMFP4)
+        return WeightType::kQ4_0_ROCMFP4;
+      if (t == GgmlType::kQ4_0_ROCMFP4_FAST)
+        return WeightType::kQ4_0_ROCMFP4_FAST;
+      if (t == GgmlType::kQ5_0_ROCMFP5)
+        return WeightType::kQ5_0_ROCMFP5;
+      return WeightType::kQ5_1;
+    };
+    WeightType gate_type = to_gate(l.ffn_gate_exps.type);
     // s_.up_e has float capacity but stores halves. Include all possible
     // padding in the bound. Padded rows are discarded by the final slot map.
     const bool compact_middle =
@@ -7861,245 +7873,292 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     };
     static const unsigned gate97 = selector97("SUPERROC_Q4_GATE97");
     static const unsigned down97 = selector97("SUPERROC_Q4_DOWN97");
+    const bool two_levels = TwoLevels(l);
     const bool ready97 =
         (gate97 || down97) && routed_mixed_ && prefill_phase &&
         n_tokens >= kWidePrefillRows && used == 8 && c.hidden_size == 2048 &&
         c.expert_ff == 512 && c.num_experts == 256 && c.num_layers == 40 &&
-        !gate_wide81_ && !down_wide81_ && !l.pair74 && !l.down74 &&
-        IsFastExpert(l.ffn_gate_exps.type) &&
+        !l.pair74 && !l.down74 && IsFastExpert(l.ffn_gate_exps.type) &&
         l.ffn_up_exps.type == l.ffn_gate_exps.type &&
         l.ffn_down_exps.type == l.ffn_gate_exps.type &&
         l.ffn_gate_exps.row_group == 2 && l.ffn_up_exps.row_group == 2 &&
         l.ffn_down_exps.row_group == 2;
-    const auto mapped_pair = [&](std::uint32_t offset, std::uint32_t count,
-                                 std::uint32_t rows) {
-      if (count && gate97 && ready97 && rows == 128 && gate_small98_)
-        return Q4PP98(l.ffn_gate_exps.data, l.ffn_up_exps.data, x_half,
-                      s_.routed_tiles + offset, count, s_.routed_bounds,
-                      s_.rows_token, middle, up_half, stream_, Pp98Mode(true),
-                      gate_small98_, half_pitch_, gate_type);
-      if (count && gate97 && ready97 && rows == 128)
-        return Q4PF97(l.ffn_gate_exps.data, l.ffn_up_exps.data, x_half,
-                      s_.routed_tiles + offset, count, s_.routed_bounds,
-                      s_.rows_token, middle, up_half, stream_, gate97,
-                      half_pitch_, gate_type);
-      if (count && gate_wide81_)
-        return Q4Mapped81(l.ffn_gate_exps.data, l.ffn_up_exps.data, x_half,
-                          s_.routed_tiles + offset, count, gate_wide81_,
-                          s_.routed_bounds, s_.rows_token, middle, up_half,
-                          stream_, static_cast<int>(l.ffn_gate_exps.row_group),
-                          half_pitch_, gate_type);
-      if (count && rows == 128 && l.pair74 && used == 8 && n_tokens >= 128 &&
-          l.ffn_gate_exps.row_group == 2 && l.ffn_up_exps.row_group == 2)
-        return Q4Mapped74(l.pair74, true, x_half, s_.routed_tiles + offset,
-                          count, s_.routed_bounds, s_.rows_token, middle,
-                          up_half, stream_, half_pitch_);
-      return count == 0 ||
-             RoutedMappedGatedF16Gemm(
-                 l.ffn_gate_exps.data, l.ffn_up_exps.data, gate_type, x_half,
-                 s_.routed_tiles + offset, count, s_.routed_bounds,
-                 s_.rows_token, middle, up_half, c.expert_ff, c.hidden_size,
-                 stream_, static_cast<int>(l.ffn_gate_exps.row_group), 0, rows,
-                 RoutedF16Epilogue::SwiGLU, 0, half_pitch_);
+    // One routed stack of a prompt pass: its tile plan and the three
+    // weight tensors. A one-level layer has a single level.
+    struct Level {
+      const RoutePlan* plan;
+      const void* gate;
+      const void* up;
+      const void* down;
+      WeightType gate_type;
+      WeightType down_type;
+      GgmlType down_ggml;
+      int row_group;
+      int down_row_group;
+      int up_row_group;
+      const void* pair74;
+      const void* down74;
     };
-    // A row's products and their order do not depend on its tile.
-    const auto gated_kq = [&](std::uint32_t offset, std::uint32_t count,
-                              int rows) {
-      return count == 0 ||
-             RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
-                                gate_type, x_half, s_.routed_tiles + offset,
-                                count, s_.routed_bounds, s_.rows_token,
-                                s_.rows_slot, up_half, c.expert_ff,
-                                c.hidden_size, stream_,
-                                static_cast<int>(l.ffn_gate_exps.row_group),
-                                rows, false, 0.0F, 0.0F, 0, 128, half_pitch_);
+    const auto weight_of = [&](const DeviceTensor& t, bool low_stack) {
+      if (!low_stack) {
+        return static_cast<const void*>(t.data);
+      }
+      const std::size_t row_bytes = superroc_fp4_row_bytes(
+          static_cast<int>(t.type), static_cast<int>(t.cols));
+      const std::size_t stride = static_cast<std::size_t>(t.rows) * row_bytes;
+      // The F16 expert kernels address expert e as w + e * (rows * row
+      // bytes). Low experts have e >= H, so the pointer is moved back by H
+      // experts and nothing below the low stack is read.
+      return reinterpret_cast<const void*>(
+          reinterpret_cast<std::uintptr_t>(t.data) -
+          static_cast<std::uintptr_t>(l.ffn_gate_exps.experts) * stride);
     };
-    // The paired gate+up kernels have no Q8_0 form. Gate, then up with the
-    // SwiGLU epilogue, on the 64-row tiles of the down projection.
-    const auto separate_q8 = [&](const DeviceTensor& w, const float* gate,
-                                 float* gate_out, __half* out) {
-      return RoutedF16Gemm(
-          w.data, gate_type, x_half, s_.routed_tiles,
-          routed_64_tiles_ != 0 ? routed_64_tiles_ : routed_n_tiles_,
-          routed_64_tiles_ != 0 ? 64 : routed_tile_rows_, s_.routed_bounds,
-          s_.rows_token, s_.rows_slot, gate, gate_out, out, c.expert_ff,
-          c.hidden_size, stream_, static_cast<int>(w.row_group), 128, false,
-          routed_64_tiles_ == 0 && device_tiles != 0);
+    const auto fill_level =
+        [&](Level* level, const RoutePlan& plan, const DeviceTensor& gate,
+            const DeviceTensor& up, const DeviceTensor& down, bool low_stack) {
+          level->plan = &plan;
+          level->gate = weight_of(gate, low_stack);
+          level->up = weight_of(up, low_stack);
+          level->down = weight_of(down, low_stack);
+          level->gate_type = to_gate(gate.type);
+          level->down_type = to_down(down.type);
+          level->down_ggml = down.type;
+          level->row_group = static_cast<int>(gate.row_group);
+          level->up_row_group = static_cast<int>(up.row_group);
+          level->down_row_group = static_cast<int>(down.row_group);
+          level->pair74 = (!two_levels && !low_stack) ? l.pair74 : nullptr;
+          level->down74 = (!two_levels && !low_stack) ? l.down74 : nullptr;
+        };
+    const auto gate_up = [&](const Level& level) {
+      const RoutePlan& plan = *level.plan;
+      if (plan.written == 0) {
+        return true;
+      }
+      const bool level_ready97 =
+          ready97 && !plan.gate_wide81 && !plan.down_wide81;
+      const auto mapped_pair = [&](std::uint32_t offset, std::uint32_t count,
+                                   std::uint32_t rows) {
+        if (count && gate97 && level_ready97 && rows == 128 &&
+            plan.gate_small98)
+          return Q4PP98(level.gate, level.up, x_half, s_.routed_tiles + offset,
+                        count, s_.routed_bounds, s_.rows_token, middle, up_half,
+                        stream_, Pp98Mode(true), plan.gate_small98, half_pitch_,
+                        level.gate_type);
+        if (count && gate97 && level_ready97 && rows == 128)
+          return Q4PF97(level.gate, level.up, x_half, s_.routed_tiles + offset,
+                        count, s_.routed_bounds, s_.rows_token, middle, up_half,
+                        stream_, gate97, half_pitch_, level.gate_type);
+        if (count && plan.gate_wide81)
+          return Q4Mapped81(
+              level.gate, level.up, x_half, s_.routed_tiles + offset, count,
+              plan.gate_wide81, s_.routed_bounds, s_.rows_token, middle,
+              up_half, stream_, level.row_group, half_pitch_, level.gate_type);
+        if (count && rows == 128 && level.pair74 && used == 8 &&
+            n_tokens >= 128 && level.row_group == 2)
+          return Q4Mapped74(level.pair74, true, x_half,
+                            s_.routed_tiles + offset, count, s_.routed_bounds,
+                            s_.rows_token, middle, up_half, stream_,
+                            half_pitch_);
+        return count == 0 ||
+               RoutedMappedGatedF16Gemm(
+                   level.gate, level.up, level.gate_type, x_half,
+                   s_.routed_tiles + offset, count, s_.routed_bounds,
+                   s_.rows_token, middle, up_half, c.expert_ff, c.hidden_size,
+                   stream_, level.row_group, 0, rows, RoutedF16Epilogue::SwiGLU,
+                   0, half_pitch_);
+      };
+      const auto gated_kq = [&](std::uint32_t offset, std::uint32_t count,
+                                int rows) {
+        return count == 0 ||
+               RoutedGatedF16Gemm(level.gate, level.up, level.gate_type, x_half,
+                                  s_.routed_tiles + offset, count,
+                                  s_.routed_bounds, s_.rows_token, s_.rows_slot,
+                                  up_half, c.expert_ff, c.hidden_size, stream_,
+                                  level.row_group, rows, false, 0.0F, 0.0F, 0,
+                                  128, half_pitch_);
+      };
+      const auto separate_q8 = [&](const void* w, std::uint32_t row_group,
+                                   const float* gate, float* gate_out,
+                                   __half* out) {
+        return RoutedF16Gemm(
+            w, level.gate_type, x_half, s_.routed_tiles + plan.down_offset,
+            plan.tiles_64 != 0 ? plan.tiles_64 : plan.n_tiles,
+            plan.tiles_64 != 0 ? 64 : plan.tile_rows, s_.routed_bounds,
+            s_.rows_token, s_.rows_slot, gate, gate_out, out, c.expert_ff,
+            c.hidden_size, stream_, static_cast<int>(row_group), 128, false,
+            plan.tiles_64 == 0 && device_tiles != 0);
+      };
+      if (level.gate_type == WeightType::kQ8_0) {
+        return separate_q8(level.gate,
+                           static_cast<std::uint32_t>(level.row_group), nullptr,
+                           s_.gate_e, nullptr) &&
+               separate_q8(level.up,
+                           static_cast<std::uint32_t>(level.up_row_group),
+                           s_.gate_e, nullptr, up_half);
+      }
+      if (plan.mixed) {
+        return mapped_pair(plan.pair_offset, plan.pair_blocks,
+                           plan.mapped_pair_rows) &&
+               mapped_pair(plan.pair_offset + plan.pair_blocks, plan.pair_tail,
+                           64);
+      }
+      if (kq_pair) {
+        return gated_kq(plan.kqp_wide_offset, plan.kqp_wide_tiles, 128) &&
+               gated_kq(plan.kqp_tail_offset, plan.kqp_tail_tiles, 64);
+      }
+      if (n_tokens >= kWidePrefillRows && plan.tile_rows == 48) {
+        return RoutedGatedF16Gemm(
+            level.gate, level.up, level.gate_type, x_half,
+            s_.routed_tiles + plan.pair_offset, plan.pair_tiles,
+            s_.routed_bounds, s_.rows_token, s_.rows_slot, up_half, c.expert_ff,
+            c.hidden_size, stream_, level.row_group, 128, false, 0.0F, 0.0F, 0,
+            128, half_pitch_);
+      }
+      return RoutedF16Gemm(level.gate, level.gate_type, x_half,
+                           s_.routed_tiles + plan.down_offset, plan.n_tiles,
+                           plan.tile_rows, s_.routed_bounds, s_.rows_token,
+                           s_.rows_slot, nullptr, s_.gate_e, nullptr,
+                           c.expert_ff, c.hidden_size, stream_, level.row_group,
+                           128, false, device_tiles != 0) &&
+             RoutedF16Gemm(level.up, level.gate_type, x_half,
+                           s_.routed_tiles + plan.down_offset, plan.n_tiles,
+                           plan.tile_rows, s_.routed_bounds, s_.rows_token,
+                           s_.rows_slot, s_.gate_e, nullptr, up_half,
+                           c.expert_ff, c.hidden_size, stream_, level.row_group,
+                           128, false, device_tiles != 0);
     };
+    const auto down = [&](const Level& level) {
+      const RoutePlan& plan = *level.plan;
+      if (plan.written == 0) {
+        return true;
+      }
+      const bool level_ready97 =
+          ready97 && !plan.gate_wide81 && !plan.down_wide81;
+      const bool wide_down = plan.tiles_64 != 0;
+      if (IsKqDown(level.down_ggml)) {
+        static bool said = false;
+        if (!said) {
+          said = true;
+          std::fprintf(stderr,
+                       "SUPERROC_FN_KQ_EXPERTS on (K-quant routed experts on "
+                       "the F16 matrix-core route; =0 keeps the Q8_1 tiles)\n");
+        }
+        const bool kq_wide = plan.pair_tiles != 0;
+        if (kq_wide && plan.kqd_split) {
+          static bool said_reg = false;
+          if (!said_reg) {
+            said_reg = true;
+            std::fprintf(
+                stderr,
+                "SUPERROC_FN_KQ_DOWN_REG on (K-quant down experts of up "
+                "to 64 rows on the register-weight kernel; =0 keeps "
+                "128-token tiles)\n");
+          }
+          return superroc_kq_routed_reg_f16(
+                     static_cast<int>(level.down_ggml), level.down, up_half,
+                     s_.routed_tiles + plan.kqd_light_offset,
+                     plan.kqd_light_tiles, 64U, s_.routed_bounds, s_.rows_slot,
+                     s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
+                     c.hidden_size, c.expert_ff, stream_) == 0 &&
+                 superroc_kq_routed_f16(
+                     static_cast<int>(level.down_ggml), level.down, up_half,
+                     s_.routed_tiles + plan.kqd_heavy_offset,
+                     plan.kqd_heavy_tiles, 128U, s_.routed_bounds, s_.rows_slot,
+                     s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
+                     c.hidden_size, c.expert_ff, stream_) == 0;
+        }
+        return superroc_kq_routed_f16(
+                   static_cast<int>(level.down_ggml), level.down, up_half,
+                   s_.routed_tiles +
+                       (kq_wide ? plan.pair_offset : plan.down_offset),
+                   kq_wide     ? plan.pair_tiles
+                   : wide_down ? plan.tiles_64
+                               : plan.n_tiles,
+                   kq_wide     ? 128U
+                   : wide_down ? 64U
+                               : plan.tile_rows,
+                   s_.routed_bounds, s_.rows_slot, s_.rows_slot,
+                   reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                   c.expert_ff, stream_) == 0;
+      }
+      if (plan.mixed) {
+        if (down97 && level_ready97 && !moe_striped_ && plan.down_small98) {
+          return Q4PP98(level.down, nullptr, up_half,
+                        s_.routed_tiles + plan.down_offset, plan.down_blocks,
+                        s_.routed_bounds, middle, s_.rows_slot,
+                        reinterpret_cast<__half*>(s_.down_e), stream_,
+                        Pp98Mode(false), plan.down_small98, 0, level.down_type);
+        }
+        if (down97 && level_ready97 && !moe_striped_) {
+          return Q4PF97(level.down, nullptr, up_half,
+                        s_.routed_tiles + plan.down_offset, plan.down_blocks,
+                        s_.routed_bounds, middle, s_.rows_slot,
+                        reinterpret_cast<__half*>(s_.down_e), stream_, down97,
+                        0, level.down_type);
+        }
+        if (plan.down_wide81) {
+          return Q4Mapped81(
+              level.down, nullptr, up_half, s_.routed_tiles + plan.down_offset,
+              plan.down_blocks, plan.down_wide81, s_.routed_bounds, middle,
+              s_.rows_slot, reinterpret_cast<__half*>(s_.down_e), stream_,
+              level.down_row_group, 0, level.down_type);
+        }
+        if (level.down74 && used == 8 && n_tokens >= 128 && !moe_striped_ &&
+            level.down_row_group == 2) {
+          return Q4Mapped74(
+              level.down74, false, up_half, s_.routed_tiles + plan.down_offset,
+              plan.down_blocks, s_.routed_bounds, middle, s_.rows_slot,
+              reinterpret_cast<__half*>(s_.down_e), stream_);
+        }
+        return RoutedMappedF16Gemm(
+            level.down, level.down_type, up_half,
+            s_.routed_tiles + plan.down_offset, plan.down_blocks,
+            s_.routed_bounds, middle, s_.rows_slot,
+            reinterpret_cast<__half*>(s_.down_e), c.hidden_size, c.expert_ff,
+            stream_, level.row_group, moe_striped_);
+      }
+      return RoutedF16Gemm(level.down, level.down_type, up_half,
+                           s_.routed_tiles + plan.down_offset,
+                           wide_down ? plan.tiles_64 : plan.n_tiles,
+                           wide_down ? 64 : plan.tile_rows, s_.routed_bounds,
+                           s_.rows_slot, s_.rows_slot, nullptr, nullptr,
+                           reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                           c.expert_ff, stream_, level.row_group, 128, false,
+                           device_tiles != 0);
+    };
+    Level low{};
+    Level high{};
+    Level one{};
+    if (two_levels) {
+      fill_level(&low, route_plan_low_, l.ffn_gate_low, l.ffn_up_low,
+                 l.ffn_down_low, true);
+      fill_level(&high, route_plan_high_, l.ffn_gate_exps, l.ffn_up_exps,
+                 l.ffn_down_exps, false);
+    } else {
+      fill_level(&one, route_plan_, l.ffn_gate_exps, l.ffn_up_exps,
+                 l.ffn_down_exps, false);
+    }
     const bool gated_ok =
-        gate_type == WeightType::kQ8_0
-            ? (separate_q8(l.ffn_gate_exps, nullptr, s_.gate_e, nullptr) &&
-               separate_q8(l.ffn_up_exps, s_.gate_e, nullptr, up_half))
-        : routed_mixed_
-            ? (mapped_pair(routed_pair_offset_, routed_pair_blocks_,
-                           mapped_pair_rows_) &&
-               mapped_pair(routed_pair_offset_ + routed_pair_blocks_,
-                           routed_pair_tail_, 64))
-        : kq_pair
-            ? (gated_kq(routed_kqp_wide_offset_, routed_kqp_wide_tiles_, 128) &&
-               gated_kq(routed_kqp_tail_offset_, routed_kqp_tail_tiles_, 64))
-        : n_tokens >= kWidePrefillRows && routed_tile_rows_ == 48
-            ? RoutedGatedF16Gemm(
-                  l.ffn_gate_exps.data, l.ffn_up_exps.data, gate_type, x_half,
-                  s_.routed_tiles + routed_pair_offset_, routed_pair_tiles_,
-                  s_.routed_bounds, s_.rows_token, s_.rows_slot, up_half,
-                  c.expert_ff, c.hidden_size, stream_,
-                  static_cast<int>(l.ffn_gate_exps.row_group), 128, false, 0.0F,
-                  0.0F, 0, 128, half_pitch_)
-            : (RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half,
-                             s_.routed_tiles, routed_n_tiles_,
-                             routed_tile_rows_, s_.routed_bounds, s_.rows_token,
-                             s_.rows_slot, nullptr, s_.gate_e, nullptr,
-                             c.expert_ff, c.hidden_size, stream_,
-                             static_cast<int>(l.ffn_gate_exps.row_group), 128,
-                             false, device_tiles != 0) &&
-               RoutedF16Gemm(l.ffn_up_exps.data, gate_type, x_half,
-                             s_.routed_tiles, routed_n_tiles_,
-                             routed_tile_rows_, s_.routed_bounds, s_.rows_token,
-                             s_.rows_slot, s_.gate_e, nullptr, up_half,
-                             c.expert_ff, c.hidden_size, stream_,
-                             static_cast<int>(l.ffn_gate_exps.row_group), 128,
-                             false, device_tiles != 0));
+        two_levels ? (gate_up(low) && gate_up(high)) : gate_up(one);
     if (!gated_ok) {
       AssignError(error_msg, "routed F16 gate/up GEMM failed");
       return false;
     }
-    WeightType down_type = WeightType::kQ5_1;
-    if (l.ffn_down_exps.type == GgmlType::kQ8_0) {
-      down_type = WeightType::kQ8_0;
-    } else if (l.ffn_down_exps.type == GgmlType::kQ4_0_ROCMFP4) {
-      down_type = WeightType::kQ4_0_ROCMFP4;
-    } else if (l.ffn_down_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST) {
-      down_type = WeightType::kQ4_0_ROCMFP4_FAST;
-    } else if (l.ffn_down_exps.type == GgmlType::kQ5_0_ROCMFP5) {
-      down_type = WeightType::kQ5_0_ROCMFP5;
-    }
-    // Wide batches take the 64-token down tiles: they decode each expert's
-    // weights over more rows, also where 48-token tiles would be fewer.
-    const std::uint32_t down_heavy_offset = 0U;
-    const std::uint32_t down_heavy_tiles = routed_64_tiles_;
-    const bool wide_down = routed_64_tiles_ != 0;
-    // The down projection's rows are F16 too: the epilogue reads half the
-    // bytes of the largest routed intermediate.
-    if (IsKqDown(l.ffn_down_exps.type)) {
-      // Stock K-quant down experts (SUPERROC_FN_KQ_EXPERTS): the same tile
-      // map and rows as the F16 route below.
-      static bool said = false;
-      if (!said) {
-        said = true;
-        std::fprintf(stderr,
-                     "SUPERROC_FN_KQ_EXPERTS on (K-quant routed experts on the "
-                     "F16 matrix-core route; =0 keeps the Q8_1 tiles)\n");
-      }
-      // Wide batches take the 128-token tiles of the gate/up pair: each
-      // expert's weights are decoded half as often as on 64-token tiles.
-      const bool kq_wide = routed_pair_tiles_ != 0;
-      if (kq_wide && routed_kqd_split_) {
-        static bool said_reg = false;
-        if (!said_reg) {
-          said_reg = true;
-          std::fprintf(stderr,
-                       "SUPERROC_FN_KQ_DOWN_REG on (K-quant down experts of up "
-                       "to 64 rows on the register-weight kernel; =0 keeps "
-                       "128-token tiles)\n");
-        }
-        if (superroc_kq_routed_reg_f16(
-                static_cast<int>(l.ffn_down_exps.type), l.ffn_down_exps.data,
-                up_half, s_.routed_tiles + routed_kqd_light_offset_,
-                routed_kqd_light_tiles_, 64U, s_.routed_bounds, s_.rows_slot,
-                s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
-                c.hidden_size, c.expert_ff, stream_) != 0 ||
-            superroc_kq_routed_f16(
-                static_cast<int>(l.ffn_down_exps.type), l.ffn_down_exps.data,
-                up_half, s_.routed_tiles + routed_kqd_heavy_offset_,
-                routed_kqd_heavy_tiles_, 128U, s_.routed_bounds, s_.rows_slot,
-                s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
-                c.hidden_size, c.expert_ff, stream_) != 0) {
-          AssignError(error_msg, "routed K-quant down GEMM failed");
-          return false;
-        }
-      } else if (superroc_kq_routed_f16(
-                     static_cast<int>(l.ffn_down_exps.type),
-                     l.ffn_down_exps.data, up_half,
-                     s_.routed_tiles +
-                         (kq_wide ? routed_pair_offset_ : down_heavy_offset),
-                     kq_wide     ? routed_pair_tiles_
-                     : wide_down ? down_heavy_tiles
-                                 : routed_n_tiles_,
-                     kq_wide     ? 128U
-                     : wide_down ? 64U
-                                 : routed_tile_rows_,
-                     s_.routed_bounds, s_.rows_slot, s_.rows_slot,
-                     reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
-                     c.expert_ff, stream_) != 0) {
-        AssignError(error_msg, "routed K-quant down GEMM failed");
-        return false;
-      }
-    } else if (routed_mixed_) {
-      static const bool stripe = [] {
-        const char* v = std::getenv("SUPERROC_Q4_STRIPE");
-        return v && v[0] == '1' && !v[1];
-      }();
-      moe_striped_ =
-          stripe && used == 8 && n_tokens >= 128 && c.hidden_size == 2048 &&
-          c.expert_ff == 512 && c.hc_count == 4 &&
-          down_type == WeightType::kQ4_0_ROCMFP4_FAST && !res16_on_ &&
-          wide_mixer_ && MatrixRows(n_tokens) && out == s_.block_out;
-      if (down97 && ready97 && !moe_striped_ && down_small98_) {
-        if (!Q4PP98(l.ffn_down_exps.data, nullptr, up_half, s_.routed_tiles,
-                    routed_down_blocks_, s_.routed_bounds, middle, s_.rows_slot,
-                    reinterpret_cast<__half*>(s_.down_e), stream_,
-                    Pp98Mode(false), down_small98_, 0, down_type)) {
-          AssignError(error_msg, "Q4_DOWN98 launch failed");
-          return false;
-        }
-      } else if (down97 && ready97 && !moe_striped_) {
-        if (!Q4PF97(l.ffn_down_exps.data, nullptr, up_half, s_.routed_tiles,
-                    routed_down_blocks_, s_.routed_bounds, middle, s_.rows_slot,
-                    reinterpret_cast<__half*>(s_.down_e), stream_, down97, 0,
-                    down_type)) {
-          AssignError(error_msg, "Q4_DOWN97 launch failed");
-          return false;
-        }
-      } else if (down_wide81_) {
-        if (!Q4Mapped81(
-                l.ffn_down_exps.data, nullptr, up_half, s_.routed_tiles,
-                routed_down_blocks_, down_wide81_, s_.routed_bounds, middle,
-                s_.rows_slot, reinterpret_cast<__half*>(s_.down_e), stream_,
-                static_cast<int>(l.ffn_down_exps.row_group), 0, down_type)) {
-          AssignError(error_msg, "Q4_DOWN81 mapped down GEMM failed");
-          return false;
-        }
-      } else if (l.down74 && used == 8 && n_tokens >= 128 && !moe_striped_ &&
-                 l.ffn_down_exps.row_group == 2) {
-        if (!Q4Mapped74(l.down74, false, up_half, s_.routed_tiles,
-                        routed_down_blocks_, s_.routed_bounds, middle,
-                        s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
-                        stream_)) {
-          AssignError(error_msg, "Q4_ROUTE74 mapped down GEMM failed");
-          return false;
-        }
-      } else if (!RoutedMappedF16Gemm(
-                     l.ffn_down_exps.data, down_type, up_half, s_.routed_tiles,
-                     routed_down_blocks_, s_.routed_bounds, middle,
-                     s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
-                     c.hidden_size, c.expert_ff, stream_,
-                     static_cast<int>(l.ffn_gate_exps.row_group),
-                     moe_striped_)) {
-        AssignError(error_msg, "routed F16 mapped down GEMM failed");
-        return false;
-      }
-    } else if (!RoutedF16Gemm(l.ffn_down_exps.data, down_type, up_half,
-                              s_.routed_tiles + down_heavy_offset,
-                              wide_down ? down_heavy_tiles : routed_n_tiles_,
-                              wide_down ? 64 : routed_tile_rows_,
-                              s_.routed_bounds, s_.rows_slot, s_.rows_slot,
-                              nullptr, nullptr,
-                              reinterpret_cast<__half*>(s_.down_e),
-                              c.hidden_size, c.expert_ff, stream_,
-                              static_cast<int>(l.ffn_gate_exps.row_group), 128,
-                              false, device_tiles != 0)) {
-      AssignError(error_msg, "routed F16 down GEMM failed");
+    WeightType down_type = to_down(l.ffn_down_exps.type);
+    static const bool stripe = [] {
+      const char* v = std::getenv("SUPERROC_Q4_STRIPE");
+      return v && v[0] == '1' && !v[1];
+    }();
+    moe_striped_ = !two_levels && routed_mixed_ && stripe && used == 8 &&
+                   n_tokens >= 128 && c.hidden_size == 2048 &&
+                   c.expert_ff == 512 && c.hc_count == 4 &&
+                   down_type == WeightType::kQ4_0_ROCMFP4_FAST && !res16_on_ &&
+                   wide_mixer_ && MatrixRows(n_tokens) && out == s_.block_out;
+    const bool down_ok = two_levels ? (down(low) && down(high)) : down(one);
+    if (!down_ok) {
+      AssignError(error_msg, IsKqDown(l.ffn_down_exps.type)
+                                 ? "routed K-quant down GEMM failed"
+                                 : "routed F16 down GEMM failed");
       return false;
     }
   } else {
@@ -9788,7 +9847,8 @@ bool Executor::ForwardBody(
                                   static_cast<int>(out_head.rows), rows, cols,
                                   split_.slack,
                                   split_raise_ ? split_.draw_top : nullptr,
-                                  split_.scratch, split_.top, stream_) &&
+                                  split_.scratch, split_.top, stream_,
+                                  out_head.type == GgmlType::kQ8_0) &&
                   Check(superroc::hip::DirectMemcpyAsync(
                             split_top_host_, split_.top,
                             offsetof(SplitHeadTop, entries) +
@@ -10661,11 +10721,12 @@ bool Executor::RestoreSnapshot(Session& session,
 }
 
 bool Executor::PrepareSplitHead(std::string* error_msg) {
-  // The two-stage head reads a two-bit copy of a Q6_K head of 2048 or 2560
-  // columns, derived here on the device from the head's own rows. Without room
-  // for it and one session of the full context the full head serves.
+  // The copy is always derived from the loaded output tensor. Keep the
+  // full path unless the device confirms the selected format row for row.
   const DeviceTensor& head = model_->output();
-  if (head.type != GgmlType::kQ6_K ||
+  const bool q8 = head.type == GgmlType::kQ8_0;
+  if ((head.type != GgmlType::kQ6_K &&
+       !(q8 && LfnEnvExact1("SUPERROC_FN_SPLIT_HEAD_Q8"))) ||
       (head.cols != 2048 && head.cols != 2560) || head.rows == 0 ||
       head.experts > 1 || !LfnEnvDefaultOn("SUPERROC_FN_SPLIT_HEAD"))
     return true;
@@ -10694,7 +10755,7 @@ bool Executor::PrepareSplitHead(std::string* error_msg) {
              "pinned two-stage head result", error_msg) ||
       !Check(host_allocations_.Allocate(&slack_host, sizeof(SplitReach)),
              "pinned two-stage head slack", error_msg) ||
-      !SplitHeadBuild(head.data, split_.copy, rows, cols, stream_) ||
+      !SplitHeadBuild(head.data, split_.copy, rows, cols, stream_, q8) ||
       !Check(hipStreamSynchronize(stream_), "two-stage head build",
              error_msg)) {
     return false;
@@ -10704,7 +10765,7 @@ bool Executor::PrepareSplitHead(std::string* error_msg) {
   *split_reach_host_ = {};
   split_raise_ = LfnEnvExact1("SUPERROC_FN_SPLIT_HEAD_TOPK");
   // Rows from either head meet in one reply, so they must be the same.
-  if (!SplitHeadMatchesFull(head.data, rows, cols, stream_)) {
+  if (!SplitHeadMatchesFull(head.data, rows, cols, stream_, q8)) {
     split::Free(&split_);
     std::fprintf(stderr,
                  "two-stage output head: off, its rows were not confirmed "
@@ -10763,10 +10824,15 @@ bool Executor::RecomputeSplitHead(const Session& session, std::uint32_t row,
   }
   ++split_stats_.complete;
   // The full head's kernel at the pass's own row count.
-  if (qfn_mmq_q6_K_dense_vec_preq(head.data, session.split_input_, s_.logits,
-                                  static_cast<int>(head.rows),
-                                  static_cast<int>(session.split_rows_),
-                                  static_cast<int>(head.cols), stream_) != 0) {
+  const auto rows = static_cast<int>(head.rows);
+  const auto count = static_cast<int>(session.split_rows_);
+  const auto cols = static_cast<int>(head.cols);
+  const int rc = head.type == GgmlType::kQ8_0
+      ? qfn_mmq_q8_0_dense_vec_preq(head.data, nullptr, session.split_input_,
+                                    s_.logits, rows, count, cols, stream_)
+      : qfn_mmq_q6_K_dense_vec_preq(head.data, session.split_input_, s_.logits,
+                                    rows, count, cols, stream_);
+  if (rc != 0) {
     AssignError(error_msg, "full head pass failed");
     return false;
   }
@@ -11029,7 +11095,8 @@ bool Executor::MtpForward(Session& session,
     return false;
   }
   // The draft head's form; captured graphs bake it in, so it is keyed.
-  const bool draft_coarse = split_.copy != nullptr && DraftCoarseHead() &&
+  const bool draft_coarse = model_->output().type == GgmlType::kQ6_K &&
+                            split_.copy != nullptr && DraftCoarseHead() &&
                             !model_->drafts_read_sidecar();
   draft_estimate_now_ = draft_coarse;
   const std::uint64_t key =
@@ -11472,7 +11539,8 @@ void Executor::ProfEnsureBytes() const {
       const std::uint32_t e = std::max<std::uint32_t>(1, t.experts);
       return static_cast<double>(DevBytes(t)) / static_cast<double>(e);
     };
-    exp += (one(l.ffn_gate_exps) + one(l.ffn_up_exps) + one(l.ffn_down_exps)) *
+    exp += (one(l.ffn_gate_exps) + one(l.ffn_up_exps) + one(l.ffn_down_exps) +
+            one(l.ffn_gate_low) + one(l.ffn_up_low) + one(l.ffn_down_low)) *
            static_cast<double>(used);
     if (l.linear) {
       ++n_lin;

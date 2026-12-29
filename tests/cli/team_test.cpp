@@ -777,6 +777,8 @@ void TestTeamWorkTotals() {
       r.prefill_chunks = 1;
       r.prefill_ms = 2.0 * r.prefill_tokens;
       r.decode_ms = 4.0 * r.completion_tokens;
+      r.multi_token_steps = pieces + 1;
+      r.multi_token_selections = 2 * pieces;
       r.draft_rounds = pieces;
       r.draft_tokens = 2 * pieces;
       r.draft_accepted_tokens = pieces;
@@ -820,6 +822,11 @@ void TestTeamWorkTotals() {
                metrics->member_size("prefill_chunks") == 4 &&
                usage->member_double("prompt_tokens_per_second") == 500.0,
            "prefill time and executed tokens include hidden turns");
+    Expect(timings->member_size("multi_token_steps") == 14 &&
+               timings->member_size("multi_token_selections") == 20 &&
+               metrics->member_size("multi_token_steps") == 14 &&
+               metrics->member_size("multi_token_selections") == 20,
+           "runner steps include hidden work even when no draft was offered");
     Expect(timings->member_size("draft_rounds") == 10 &&
                timings->member_size("draft_n") == 20 &&
                timings->member_size("draft_n_accepted") == 10 &&

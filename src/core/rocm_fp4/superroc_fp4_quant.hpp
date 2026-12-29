@@ -54,6 +54,7 @@ enum {
   SUPERROC_FP4_Q6_K = 14,
   SUPERROC_FP4_Q4_0_ROCMFP4 = 100,
   SUPERROC_FP4_Q4_0_ROCMFP4_FAST = 101,
+  SUPERROC_FP4_Q4_0_ROCMFP4_FINE = 136,
   SUPERROC_FP4_Q5_0_ROCMFP5 = 141
 };
 
@@ -127,6 +128,16 @@ SUPERROC_FP4_HD inline float superroc_fp4_fp16_to_fp32(uint16_t h) {
       (two_w < denormalized_cutoff ? superroc_fp4_f32_as_u32(denormalized_value)
                                    : superroc_fp4_f32_as_u32(normalized_value));
   return superroc_fp4_u32_as_f32(result);
+}
+
+// Fine scale byte: 3 exponent bits, 5 fraction bits. Byte 1 is 2^-16,
+// the largest 63 * 2^-10. All 256 bytes are valid.
+SUPERROC_FP4_HD inline float superroc_fp4_fine_half(uint8_t e) {
+  const unsigned x = (unsigned)e >> 5;
+  const unsigned f = (unsigned)e & 31U;
+  const unsigned mant = x != 0U ? (32U | f) : f;
+  const int exp = (x != 0U ? (int)x : 1) - 17;
+  return ldexpf((float)mant, exp);
 }
 
 // Unsigned E4M3 interpreted at half scale. e > 0x7e (NaN / sign bit) -> 0.

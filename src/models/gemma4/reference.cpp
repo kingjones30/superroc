@@ -45,6 +45,9 @@ void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
     case GgmlType::kQ4_0_ROCMFP4_FAST:
       quant::DequantizeROCMFP4_Fast(src, out, k);
       break;
+    case GgmlType::kQ5_0_ROCMFP5:
+      quant::DequantizeROCMFP5(src, out, k);
+      break;
     default:
       std::fill_n(out, k, 0.0F);
       break;
@@ -168,6 +171,7 @@ void ConvertActivations(GgmlType type, ActivationRounding rounding,
       case GgmlType::kQ8_0_ROCMFPX:
       case GgmlType::kQ4_0_ROCMFP4:
       case GgmlType::kQ4_0_ROCMFP4_FAST:
+      case GgmlType::kQ5_0_ROCMFP5:
         QuantizeToQ8_0(row, dst, cols);
         break;
       case GgmlType::kQ6_K:

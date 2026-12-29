@@ -342,7 +342,7 @@ struct Scratch {
   float* table = nullptr;
   float* sinks = nullptr;
   float* scores = nullptr;
-  /// Split-K decode (V2) partials: [heads][kInkling2DattnMaxSplits][head_dim
+  /// Split-K decode (V2) partials: [heads][Inkling2DattnSplitRoom][head_dim
   /// + 2] (per head and split: max, sum, then the unnormalized out row).
   float* dattn_partials = nullptr;
   float* gate = nullptr;       // control gate concat [2 * hidden]
@@ -385,8 +385,21 @@ inline constexpr std::uint32_t kInkling2DumpPerSlot = 19;
 /// ceil(n_cells / 2048) at n_cells >= 4608 and group <= 4,
 /// ceil(n_cells / 1024) for 1024 < n_cells <= 8192 at group >= 5, and
 /// ceil(n_cells / 512) above n_cells = 8192 at group >= 5,
-/// clamped to kInkling2DattnMaxSplits.
-inline constexpr std::uint32_t kInkling2DattnMaxSplits = 128;
+/// clamped to kInkling2DattnMaxSplits. The kernels keep the scores of at most
+/// 512 cells a split, so above 8192 cells a split must never hold more: 2,048
+/// splits cover the longest context of the model, 1,048,576 cells.
+inline constexpr std::uint32_t kInkling2DattnMaxSplits = 2048;
+/// Splits that the partials buffer of a state has room for: one for every 512
+/// cells of its context, and at least the 128 the short-chat kernels may take.
+inline constexpr std::uint32_t kInkling2DattnMinSplits = 128;
+[[nodiscard]] inline constexpr std::uint32_t Inkling2DattnSplitRoom(
+    std::uint32_t max_context) noexcept {
+  const std::uint32_t need =
+      max_context / 512U + (max_context % 512U != 0 ? 1U : 0U);
+  return need < kInkling2DattnMinSplits   ? kInkling2DattnMinSplits
+         : need > kInkling2DattnMaxSplits ? kInkling2DattnMaxSplits
+                                          : need;
+}
 
 /// S2 decode-attention last-block counters: one device uint32 per kv head
 /// (sized for 64 heads; the model uses 8), zeroed once at allocation. One
@@ -430,7 +443,7 @@ inline constexpr std::uint32_t kInkling2DattnS2DoneCap = 64;
   total += config.num_attention_heads;    // sinks
   total += static_cast<std::size_t>(config.num_attention_heads) * max_context;
   // Split-K decode (V2) partials: [heads][max splits][head_dim + 2].
-  total += static_cast<std::size_t>(kInkling2DattnMaxSplits) *
+  total += static_cast<std::size_t>(Inkling2DattnSplitRoom(max_context)) *
            config.num_attention_heads * (config.head_dim + 2);
   // gate (2 * hidden), the control down output, its gain and forget pair and
   // the FFN output.
@@ -499,8 +512,9 @@ inline constexpr std::uint32_t kInkling2DattnS2DoneCap = 64;
   s.table = take(table);
   s.sinks = take(config.num_attention_heads);
   s.scores = take(scores);
-  s.dattn_partials = take(static_cast<std::size_t>(kInkling2DattnMaxSplits) *
-                          config.num_attention_heads * (config.head_dim + 2));
+  s.dattn_partials =
+      take(static_cast<std::size_t>(Inkling2DattnSplitRoom(max_context)) *
+           config.num_attention_heads * (config.head_dim + 2));
   s.gate = take(2 * hidden);
   s.ctrl_gate = take(config.loop_gate_rank);
   s.ctrl_gain = take(hidden);
@@ -574,8 +588,9 @@ inline constexpr std::uint32_t kInkling2DattnS2DoneCap = 64;
   s.table = take(table);
   s.sinks = take(config.num_attention_heads);
   s.scores = take(scores);
-  s.dattn_partials = take(static_cast<std::size_t>(kInkling2DattnMaxSplits) *
-                          config.num_attention_heads * (config.head_dim + 2));
+  s.dattn_partials =
+      take(static_cast<std::size_t>(Inkling2DattnSplitRoom(max_context)) *
+           config.num_attention_heads * (config.head_dim + 2));
   s.gate = take(2 * hidden);
   s.ctrl_gate = take(config.loop_gate_rank);
   s.ctrl_gain = take(hidden);

@@ -12,6 +12,11 @@
 //
 // The sums are formed per row with the same operations at any row count, so a
 // row's result does not depend on the other rows of the pass.
+//
+// Q8_0 experts ride the same shapes below as InkMoeWideGatePlanQ8 (gate +
+// up) and InkMoeWideDownQ8 (down): a gate or up row is 72 34-byte blocks
+// (2,448 bytes = 153 quads), a down row 36 blocks (1,224 bytes). See the Q8
+// note above those kernels.
 
 #include <hip/hip_runtime.h>
 
@@ -23,6 +28,7 @@
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/core/rocm_fp4/fp4_steps.hpp"
+#include "src/core/rocm_fp4/fp5_block.hpp"
 
 namespace {
 
@@ -169,6 +175,87 @@ __device__ __forceinline__ float sc_half(uint8_t b) {
   const int mant = ex ? (8 | m) : m;
   const float f = __builtin_amdgcn_ldexpf((float)mant, (ex ? ex : 1) + (int)SUPERROC_FP4_STEPS.float_exponent - 130);
   return b > 0x7e ? 0.f : f;
+}
+
+// Fine scale sister: 3 exponent bits, 5 fraction bits, every byte valid.
+// Byte 1 is 2^-16, the largest 63 * 2^-10.
+__device__ __forceinline__ float sc_half_fine(uint8_t b) {
+  const int x = b >> 5, f = b & 31;
+  const int mant = x ? (32 | f) : f;
+  return __builtin_amdgcn_ldexpf((float)mant, (x ? x : 1) - 17);
+}
+
+// The ROCmFP5 scale byte (file type 141): 4 exponent bits and 3 fraction
+// bits, byte 1 is 2^-14, bytes above 126 are zero. The formula of
+// fp5_block.hpp, so the device and the host reference agree bit for bit.
+__device__ __forceinline__ float sc_five(uint8_t b) {
+  return ::superroc::core::Fp5ScaleOf(static_cast<uint32_t>(b));
+}
+
+// The codes of one ROCmFP5 block: its four nibble words and its fifth-bit
+// word. Weight i has the low nibble of byte i (byte i + 16 for the high
+// half) and the fifth bit of bit i of the word at byte 16, so a nibble word
+// and the fifth-bit word give the codes of the block's low half and of its
+// high half -- the same pair cb16 gives for an 18-byte block.
+__device__ __forceinline__ int2 cb16_five(uint32_t n, uint32_t hi, int l) {
+  return make_int2(
+      (int)::superroc::core::Fp5Codes(
+          ::superroc::core::Fp5Levels(n, hi >> (4 * l))),
+      (int)::superroc::core::Fp5Codes(
+          ::superroc::core::Fp5Levels(n >> 4, hi >> (16 + 4 * l))));
+}
+
+// Cut one 21-byte block out of a lane's share of a ROCmFP5 row. The block
+// does not lie on a 4-byte grid: the block m of the share starts at byte
+// 21m, which is word 5m + (m >> 2) plus byte offset m & 3, and it spans six
+// words. The six words are read as three (or four) eight-byte units of the
+// share -- the units are eight-byte aligned, the words are not -- so the
+// share is neither held in registers (a local array indexed by a runtime
+// number would live in private memory) nor cut out of the weight buffer one
+// word at a time.
+//
+// The fifth-bit word is the block's bytes 16 to 19 and the scale byte is its
+// byte 20.
+__device__ __forceinline__ void cut8_five(const uint32_t* w, int k, int o,
+                                           uint32_t& a, uint32_t& b,
+                                           uint32_t& c, uint32_t& d,
+                                           uint32_t& h, uint32_t& s) {
+  const uint2* u = (const uint2*)w;
+  const int j = k >> 1;
+  const int e = k & 1;
+  const uint2 p0 = u[j];
+  const uint2 p1 = u[j + 1];
+  const uint2 p2 = u[j + 2];
+  // The fourth unit is only read when the block starts at an odd word; the
+  // index is clamped so that the load stays inside the share.
+  const uint2 p3 = u[e ? j + 3 : j];
+  const uint32_t w0 = e ? p0.y : p0.x;
+  const uint32_t w1 = e ? p1.x : p0.y;
+  const uint32_t w2 = e ? p1.y : p1.x;
+  const uint32_t w3 = e ? p2.x : p1.y;
+  const uint32_t w4 = e ? p2.y : p2.x;
+  const uint32_t w5 = e ? p3.x : p2.y;
+  a = __builtin_amdgcn_alignbyte(w1, w0, o);
+  b = __builtin_amdgcn_alignbyte(w2, w1, o);
+  c = __builtin_amdgcn_alignbyte(w3, w2, o);
+  d = __builtin_amdgcn_alignbyte(w4, w3, o);
+  h = __builtin_amdgcn_alignbyte(w5, w4, o);
+  s = (w5 >> (8 * o)) & 0xffu;
+}
+
+// The codes and the scale of one 21-byte block: the four code words (the
+// low and the high half of each quarter of the block) and the block's one
+// scale.
+__device__ __forceinline__ void block_five(const uint32_t* w, int k, int o,
+                                           int2& v0, int2& v1, int2& v2,
+                                           int2& v3, float& lo, float& hi) {
+  uint32_t a, b, c, d, h, s;
+  cut8_five(w, k, o, a, b, c, d, h, s);
+  v0 = cb16_five(a, h, 0);
+  v1 = cb16_five(b, h, 1);
+  v2 = cb16_five(c, h, 2);
+  v3 = cb16_five(d, h, 3);
+  lo = hi = sc_five((uint8_t)s);
 }
 
 // Dot one decoded block against ONE activation row. The four int2 codes
@@ -415,7 +502,7 @@ __global__ void InkMoeWideGate(const uint8_t* gate_up, size_t rb_k,
 // Four words lie between the shares of the lanes in shared memory (one share
 // is four blocks, 32 words): without them the nine lanes read the same banks
 // at the same time and wait for each other.
-template <int C, bool DLC, int W, int UN>
+template <int C, bool DLC, int W, int UN, bool FINE = false, bool FIVE = false>
 __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
                                          const int8_t* hq, const float* hd,
                                          float* partial, const int* plan,
@@ -451,6 +538,43 @@ __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
       a1[p] = 0.f;
     }
     if (live) {
+      if constexpr (FIVE) {
+        // The 21-byte blocks (ROCmFP5, file type 141): a down row is 756
+        // bytes and a row pair 1,512, so the lane's share is 168 bytes at
+        // word 42 * g of the pair -- eight-byte aligned, not 16-byte
+        // aligned. r0 is even (the kernel walks row pairs), so the pair's
+        // base is eight-byte aligned.
+        const uint32_t* base =
+            (const uint32_t*)(dn + ebase + (size_t)(r0 >> 1) * 1512u) + 42 * g;
+        // One block at a time: a 21-byte block needs six words cut out of
+        // the share and its codes eight, so eight decoded blocks at once
+        // do not fit in the register file.
+#pragma unroll 1
+        for (int m = 0; m < 8; ++m) {
+          int2 v0, v1, v2, v3;
+          float lo, hi;
+          block_five(base, 5 * m + (m >> 2), m & 3, v0, v1, v2, v3, lo, hi);
+          const int bw = 8 * g + m;
+          const bool second = bw >= 36;
+          const int qb = second ? bw - 36 : bw;
+#pragma unroll
+          for (int p = 0; p < C; ++p) {
+            const int* x = &sx[p][qb * 8 + 4 * (qb >> 2)];
+            int s0 = 0, s1 = 0;
+            s0 = __builtin_amdgcn_sudot4(true, v0.x, true, x[0], s0, false);
+            s0 = __builtin_amdgcn_sudot4(true, v1.x, true, x[1], s0, false);
+            s0 = __builtin_amdgcn_sudot4(true, v2.x, true, x[2], s0, false);
+            s0 = __builtin_amdgcn_sudot4(true, v3.x, true, x[3], s0, false);
+            s1 = __builtin_amdgcn_sudot4(true, v0.y, true, x[4], s1, false);
+            s1 = __builtin_amdgcn_sudot4(true, v1.y, true, x[5], s1, false);
+            s1 = __builtin_amdgcn_sudot4(true, v2.y, true, x[6], s1, false);
+            s1 = __builtin_amdgcn_sudot4(true, v3.y, true, x[7], s1, false);
+            const float z = sd[p][qb] * (lo * (float)s0 + hi * (float)s1);
+            a0[p] += second ? 0.f : z;
+            a1[p] += second ? z : 0.f;
+          }
+        }
+      } else {
       uint4 quads[9];
       if (DLC) {
         const __amdgpu_buffer_rsrc_t wr = ink_wide_rsrc(dn);
@@ -473,8 +597,10 @@ __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
         uint32_t a, b, cc, d, sc;
         cut8(quads, m, a, b, cc, d, sc);
         const int2 v0 = cb16(a), v1 = cb16(b), v2 = cb16(cc), v3 = cb16(d);
-        const float lo = sc_half((uint8_t)(sc & 0xffu));
-        const float hi = sc_half((uint8_t)((sc >> 8) & 0xffu));
+        const float lo =
+            FINE ? sc_half_fine((uint8_t)(sc & 0xffu)) : sc_half((uint8_t)(sc & 0xffu));
+        const float hi = FINE ? sc_half_fine((uint8_t)((sc >> 8) & 0xffu))
+                              : sc_half((uint8_t)((sc >> 8) & 0xffu));
         const int bw = 8 * g + m;
         const bool second = bw >= 36;
         const int qb = second ? bw - 36 : bw;
@@ -494,6 +620,7 @@ __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
           a0[p] += second ? 0.f : z;
           a1[p] += second ? z : 0.f;
         }
+      }
       }
     }
 #pragma unroll
@@ -519,12 +646,15 @@ __device__ __forceinline__ void DownBody(const uint8_t* dn, size_t ebase,
 // expert with eight waves, 24 with four. The plan holds each expert's pairs;
 // up to four of them share one read of the weights, the groups run behind a
 // barrier. The sums of a pair do not depend on its group.
-template <bool DLC, int W>
+template <bool DLC, int W, bool FINE = false, bool FIVE = false>
 __global__ void __launch_bounds__(32 * W)
     InkMoeWideDown(const uint8_t* dn, const int8_t* hq,
                                const float* hd, float* partial,
                                const int* plan) {
   constexpr int UN = 4, kOut = W * UN * 6, kBlocks = 2304 / kOut;
+  // A down row: 36 blocks of 18 bytes (the ROCmFP4 types) or of 21 bytes
+  // (ROCmFP5, file type 141).
+  constexpr size_t kRowBytes = FIVE ? 756u : 648u;
   const int di = (int)blockIdx.x / kBlocks;
   const int cb = (int)blockIdx.x - di * kBlocks;
   if (di >= plan[0]) {
@@ -532,20 +662,20 @@ __global__ void __launch_bounds__(32 * W)
   }
   const int e = plan[1 + di];
   const int pairs = plan[65 + di];
-  const size_t eb = (size_t)e * 2304u * 648u;
+  const size_t eb = (size_t)e * 2304u * kRowBytes;
   const int j0 = cb * kOut;
   int c0 = 0;
   for (; c0 + 4 <= pairs; c0 += 4) {
-    DownBody<4, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+    DownBody<4, DLC, W, UN, FINE, FIVE>(dn, eb, hq, hd, partial, plan, di, c0, j0);
     __syncthreads();
   }
   const int left = pairs - c0;
   if (left == 3) {
-    DownBody<3, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+    DownBody<3, DLC, W, UN, FINE, FIVE>(dn, eb, hq, hd, partial, plan, di, c0, j0);
   } else if (left == 2) {
-    DownBody<2, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+    DownBody<2, DLC, W, UN, FINE, FIVE>(dn, eb, hq, hd, partial, plan, di, c0, j0);
   } else if (left == 1) {
-    DownBody<1, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+    DownBody<1, DLC, W, UN, FINE, FIVE>(dn, eb, hq, hd, partial, plan, di, c0, j0);
   }
 }
 
@@ -556,7 +686,7 @@ __global__ void __launch_bounds__(32 * W)
 // Four words lie between the shares of the nine lanes in shared memory (one
 // share is eight blocks, 256 bytes), so that the lanes read different banks.
 constexpr int kGateRowBytes = 2304 + 9 * 16;
-template <int R>
+template <int R, bool FINE = false>
 __device__ __forceinline__ void GateStep(const uint4 (&qa)[9],
                                          const uint4 (&qu)[9], int g,
                                          int used_mask, bool masked,
@@ -569,8 +699,10 @@ __device__ __forceinline__ void GateStep(const uint4 (&qa)[9],
     uint32_t a, b, cc, dd, s;
     cut8(qa, i, a, b, cc, dd, s);
     const int2 v0 = cb16(a), v1 = cb16(b), v2 = cb16(cc), v3 = cb16(dd);
-    const float glo = sc_half((uint8_t)(s & 0xffu));
-    const float ghi = sc_half((uint8_t)((s >> 8) & 0xffu));
+    const float glo =
+        FINE ? sc_half_fine((uint8_t)(s & 0xffu)) : sc_half((uint8_t)(s & 0xffu));
+    const float ghi = FINE ? sc_half_fine((uint8_t)((s >> 8) & 0xffu))
+                           : sc_half((uint8_t)((s >> 8) & 0xffu));
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       if (!masked || (used_mask & (1 << r))) {
@@ -580,8 +712,10 @@ __device__ __forceinline__ void GateStep(const uint4 (&qa)[9],
     uint32_t e2, f2, g2, h2, s2;
     cut8(qu, i, e2, f2, g2, h2, s2);
     const int2 w0 = cb16(e2), w1 = cb16(f2), w2 = cb16(g2), w3 = cb16(h2);
-    const float ulo = sc_half((uint8_t)(s2 & 0xffu));
-    const float uhi = sc_half((uint8_t)((s2 >> 8) & 0xffu));
+    const float ulo = FINE ? sc_half_fine((uint8_t)(s2 & 0xffu))
+                           : sc_half((uint8_t)(s2 & 0xffu));
+    const float uhi = FINE ? sc_half_fine((uint8_t)((s2 >> 8) & 0xffu))
+                           : sc_half((uint8_t)((s2 >> 8) & 0xffu));
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       if (!masked || (used_mask & (1 << r))) {
@@ -591,7 +725,45 @@ __device__ __forceinline__ void GateStep(const uint4 (&qa)[9],
   }
 }
 
-template <int R, bool MASKED, int W, int UN, bool DLC>
+// The ROCmFP5 sister of GateStep: a lane's share of a row is 168 bytes at
+// word 42 * g (the 21-byte blocks do not lie on a 4-byte grid), and one
+// block is decoded at a time out of the weight buffer, so neither the share
+// nor the decoded blocks crowd the register file.
+template <int R>
+__device__ __forceinline__ void GateStepFive(const uint32_t* qa,
+                                              const uint32_t* qu, int g,
+                                              int used_mask, bool masked,
+                                              int8_t (*sx)[kGateRowBytes],
+                                              float (*sd)[72],
+                                              float (&da)[R], float (&db)[R]) {
+#pragma unroll 1
+  for (int i = 0; i < 8; ++i) {
+    const int qb = 8 * g + i;
+    const int k = 5 * i + (i >> 2);
+    const int o = i & 3;
+    int2 v0, v1, v2, v3;
+    float glo, ghi;
+    block_five(qa, k, o, v0, v1, v2, v3, glo, ghi);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (!masked || (used_mask & (1 << r))) {
+        dotb_row(v0, v1, v2, v3, glo, ghi, sx[r] + 16 * g, sd[r], qb, da[r]);
+      }
+    }
+    int2 w0, w1, w2, w3;
+    float ulo, uhi;
+    block_five(qu, k, o, w0, w1, w2, w3, ulo, uhi);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (!masked || (used_mask & (1 << r))) {
+        dotb_row(w0, w1, w2, w3, ulo, uhi, sx[r] + 16 * g, sd[r], qb, db[r]);
+      }
+    }
+  }
+}
+
+template <int R, bool MASKED, int W, int UN, bool DLC, bool FINE = false,
+          bool FIVE = false>
 __global__ void __launch_bounds__(32 * W)
     InkMoeWideGatePlan(const uint8_t* gate_up, size_t rb_k, const int* plan,
                        const int8_t* xq, const float* xd, int8_t* hq,
@@ -646,7 +818,294 @@ __global__ void __launch_bounds__(32 * W)
       }
     }
   };
+  // The ROCmFP5 load: a lane's share of a 21-byte row is 168 bytes at word
+  // 42 * g of the row, eight-byte aligned but not 16-byte aligned, and the
+  // blocks are cut out of the weight buffer where they lie, so there is no
+  // no-allocate path for it.
+  const auto load_five = [&](int c, const uint32_t*& qa, const uint32_t*& qu) {
+    const int j = j_base + w * (UN * 3) + c * 3 + t;
+    qa = (const uint32_t*)(ebase + (size_t)j * rb_k) + 42 * g;
+    qu = (const uint32_t*)(ebase + (size_t)(n_ff + j) * rb_k) + 42 * g;
+  };
   uint4 qa0[9], qu0[9];
+  const uint32_t* wa0 = nullptr;
+  const uint32_t* wu0 = nullptr;
+  if (row_lane) {
+    if constexpr (FIVE) {
+      load_five(0, wa0, wu0);
+    } else {
+      load(0, qa0, qu0);
+    }
+  }
+  for (int i = tid; i < P; i += 32 * W) {
+    s_f[i] = plan[129 + e_idx * 64 + i];
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    for (int i = tid; i < 576; i += 32 * W) {
+      ((int*)sx[r])[i + 4 * (i >> 6)] = ((const int*)xq)[r * 576 + i];
+    }
+  }
+  for (int i = tid; i < R * 72; i += 32 * W) {
+    ((float*)sd)[i] = xd[i];
+  }
+  __syncthreads();
+  int used_mask = 0;
+  for (int i = 0; i < P; ++i) {
+    const int prow = s_f[i] / n_used;
+    if (prow >= 0 && prow < R) {
+      used_mask |= (1 << prow);
+    }
+  }
+  const auto finish = [&](int c, float(&da)[R], float(&db)[R]) {
+    const int lj = w * (UN * 3) + c * 3 + t;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (MASKED && !(used_mask & (1 << r))) {
+        continue;
+      }
+      const float x8 = __shfl_down_sync(~0ull, da[r], 8);
+      const float y8 = __shfl_down_sync(~0ull, db[r], 8);
+      float p = g < 8 ? da[r] : 0.f;
+      float q = g < 8 ? db[r] : 0.f;
+#pragma unroll
+      for (int off = 4; off > 0; off >>= 1) {
+        p += __shfl_down_sync(~0ull, p, (unsigned)off);
+        q += __shfl_down_sync(~0ull, q, (unsigned)off);
+      }
+      if (g == 0 && row_lane) {
+        sh[r][lj] = wide_situ(p + x8, q + y8, beta, lb);
+      }
+    }
+  };
+#pragma unroll 1
+  for (int c = 0; c < UN; ++c) {
+    if (c > 0 && row_lane) {
+      if constexpr (FIVE) {
+        load_five(c, wa0, wu0);
+      } else {
+        load(c, qa0, qu0);
+      }
+    }
+    asm volatile("" ::: "memory");
+    float da[R] = {};
+    float db[R] = {};
+    if (row_lane) {
+      if constexpr (FIVE) {
+        GateStepFive<R>(wa0, wu0, g, used_mask, MASKED, sx, sd, da, db);
+      } else {
+        GateStep<R, FINE>(qa0, qu0, g, used_mask, MASKED, sx, sd, da, db);
+      }
+    }
+    finish(c, da, db);
+  }
+  __syncthreads();
+  constexpr int QB = OUT / 32;
+  const int nq = P * QB;
+  for (int b0 = 0; b0 < nq; b0 += W) {
+    const int b = b0 + w;
+    const bool active = b < nq;
+    int q = 0, f = 0;
+    float v = 0.f;
+    if (active) {
+      const int pi = b / QB;
+      q = b - pi * QB;
+      f = s_f[pi];
+      v = sh[f / n_used][q * 32 + lane];
+    }
+    float m = active ? fabsf(v) : 0.f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      m = fmaxf(m, __shfl_xor_sync(~0ull, m, off));
+    }
+    const unsigned long long bits = __ballot_sync(
+        ~0ull, active && m > 0.f && fabsf(v) == m);
+    float maxv = 0.f;
+    if (m > 0.f) {
+      const int jmin = (int)__ffsll((long long)bits) - 1;
+      maxv = __shfl_sync(~0ull, v, (unsigned)jmin);
+    }
+    if (active) {
+      const float dd = (m > 0.f) ? maxv / 127.f : 0.f;
+      const float id = (dd != 0.f) ? 1.0f / dd : 0.f;
+      const int bo = (j_base + q * 32) >> 5;
+      if (lane == 0) {
+        hd[(size_t)f * (size_t)(n_ff >> 5) + (size_t)bo] = dd;
+      }
+      hq[(size_t)f * (size_t)n_ff + (size_t)(j_base + q * 32 + lane)] =
+          (int8_t)roundf(v * id);
+    }
+  }
+}
+
+// Q8_0 forms of the plan-fed gate + up and the down kernels: the same plan
+// format, the same outputs (Q8_1 hq + hd, float partials) and the same
+// summation order per row for any row count as the 18-byte forms above.
+//
+// A gate or up row is 72 blocks of 34 bytes (half scale, 32 int8) = 2,448
+// bytes = 153 aligned 16-byte quads; a down row is 36 blocks = 1,224 bytes
+// = 76.5 quads, so two rows are 153 quads. Nine lane groups take 17 quads
+// each (8 blocks), cutting the blocks out of registers; no weight byte is
+// read twice. The dots use the int8 x int8 instruction as dotb_row does;
+// the activations stay int8 with one scale per 32, staged exactly as above.
+
+// Half bits to float, bit-identical to __half2float (this file uses no half
+// types): normals are an 11-bit mantissa times a power of two, exactly
+// representable in float.
+__device__ __forceinline__ float q8_half_to_float(uint32_t h) {
+  const uint32_t sign = (h >> 15) & 1u;
+  const uint32_t exp = (h >> 10) & 0x1fu;
+  const uint32_t mant = h & 0x3ffu;
+  float f;
+  if (exp == 0) {
+    f = ldexpf((float)mant, -24);
+  } else if (exp == 31) {
+    f = mant ? __builtin_nanf("") : __builtin_inff();
+  } else {
+    f = ldexpf((float)(0x400u | mant), (int)exp - 25);
+  }
+  return sign ? -f : f;
+}
+
+// Cut 8 consecutive 34-byte Q8_0 blocks out of 17 aligned quads. Block i
+// starts at byte 34*i: even i is word-aligned, odd i straddles by 2 bytes.
+__device__ __forceinline__ void cut8q(const uint4* q, int i, uint32_t& d,
+                                     uint32_t* w) {
+  const uint32_t* v = (const uint32_t*)q;
+  if (i & 1) {
+    const int k = 17 * (i >> 1) + 8;
+    uint32_t a[9];
+#pragma unroll
+    for (int k2 = 0; k2 < 8; ++k2) {
+      a[k2] = __builtin_amdgcn_alignbyte(v[k + k2 + 1], v[k + k2], 2);
+    }
+    // Only the low half of the last word lies inside the 17 quads; the
+    // block's final two code bytes live there.
+    a[8] = v[k + 8] >> 16;
+    d = a[0] & 0xffffu;
+#pragma unroll
+    for (int k2 = 0; k2 < 7; ++k2) {
+      w[k2] = (a[k2] >> 16) | (a[k2 + 1] << 16);
+    }
+    w[7] = (a[7] >> 16) | ((a[8] & 0xffffu) << 16);
+  } else {
+    const int k = 17 * (i >> 1);
+    d = v[k] & 0xffffu;
+#pragma unroll
+    for (int k2 = 0; k2 < 7; ++k2) {
+      w[k2] = (v[k + k2] >> 16) | (v[k + k2 + 1] << 16);
+    }
+    w[7] = (v[k + 7] >> 16) | ((v[k + 8] & 0xffffu) << 16);
+  }
+}
+
+// Dot one decoded Q8_0 block against ONE activation row: the 8 int words
+// hold the block's 32 int8 codes, the half scale and the row's int8 words
+// and scale come straight from shared memory.
+__device__ __forceinline__ void dotq_row(const uint32_t* qw, float ds,
+                                        const int8_t* sx_row,
+                                        const float* sd_row, int qb,
+                                        float& acc) {
+  const int* x = (const int*)&sx_row[(size_t)qb * 32u];
+  const float xdp = sd_row[qb];
+  int s = 0;
+#pragma unroll
+  for (int k2 = 0; k2 < 8; ++k2) {
+    s = (int)__builtin_amdgcn_sudot4(true, (int)qw[k2], true, x[k2], s, false);
+  }
+  acc += (xdp * ds) * (float)s;
+}
+
+template <int R>
+__device__ __forceinline__ void GateQ8Step(const uint4 (&qa)[17],
+                                          const uint4 (&qu)[17], int g,
+                                          int used_mask, bool masked,
+                                          int8_t (*sx)[kGateRowBytes],
+                                          float (*sd)[72],
+                                          float (&da)[R], float (&db)[R]) {
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int qb = 8 * g + i;
+    uint32_t d;
+    uint32_t w[8];
+    cut8q(qa, i, d, w);
+    const float ds = q8_half_to_float(d);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (!masked || (used_mask & (1 << r))) {
+        dotq_row(w, ds, sx[r] + 16 * g, sd[r], qb, da[r]);
+      }
+    }
+    uint32_t d2;
+    uint32_t w2[8];
+    cut8q(qu, i, d2, w2);
+    const float ds2 = q8_half_to_float(d2);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (!masked || (used_mask & (1 << r))) {
+        dotq_row(w2, ds2, sx[r] + 16 * g, sd[r], qb, db[r]);
+      }
+    }
+  }
+}
+
+template <int R, bool MASKED, int W, int UN, bool DLC>
+__global__ void __launch_bounds__(32 * W)
+    InkMoeWideGatePlanQ8(const uint8_t* gate_up, size_t rb_k, const int* plan,
+                         const int8_t* xq, const float* xd, int8_t* hq,
+                         float* hd, int n_ff, int n_used, float beta,
+                         float lb) {
+  const int tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5;
+  const int t = lane / 9, g = lane - t * 9;
+  const bool row_lane = (lane < 27);
+  constexpr int OUT = W * UN * 3;
+  constexpr int BPE = 1152 / OUT;
+  const int e_idx = (int)blockIdx.x / BPE;
+  const int jb = (int)blockIdx.x - e_idx * BPE;
+  if (e_idx >= plan[0]) {
+    return;
+  }
+  const int e = plan[1 + e_idx];
+  // The plan format allows 64 pairs per expert (plan[129 + d * 64 + c]);
+  // router ids give at most `rows`, but a bad id is planned as expert 0, so
+  // the list below is sized for the format and P is held to it.
+  const int P = min(plan[65 + e_idx], 64);
+  const int j_base = jb * OUT;
+  __shared__ int8_t sx[R][kGateRowBytes];
+  __shared__ float sd[R][72];
+  __shared__ float sh[R][OUT];
+  __shared__ int s_f[64];
+  const uint8_t* ebase = gate_up + (size_t)e * (size_t)(2 * n_ff) * rb_k;
+  const __amdgpu_buffer_rsrc_t wr = ink_wide_rsrc(ebase);
+  const auto load = [&](int c, uint4(&qa)[17], uint4(&qu)[17]) {
+    const int j = j_base + w * (UN * 3) + c * 3 + t;
+    if (DLC) {
+      const int og = 17 * 16 * g;
+      const int offg = (int)((size_t)j * rb_k) + og;
+      const int offu = (int)((size_t)(n_ff + j) * rb_k) + og;
+#pragma unroll
+      for (int i = 0; i < 17; ++i) {
+        qa[i] = ink_wide_dlc_load16(wr, offg + 16 * i);
+      }
+#pragma unroll
+      for (int i = 0; i < 17; ++i) {
+        qu[i] = ink_wide_dlc_load16(wr, offu + 16 * i);
+      }
+    } else {
+      const uint4* rg = (const uint4*)(ebase + (size_t)j * rb_k) + 17 * g;
+      const uint4* ru =
+          (const uint4*)(ebase + (size_t)(n_ff + j) * rb_k) + 17 * g;
+#pragma unroll
+      for (int i = 0; i < 17; ++i) {
+        qa[i] = rg[i];
+      }
+#pragma unroll
+      for (int i = 0; i < 17; ++i) {
+        qu[i] = ru[i];
+      }
+    }
+  };
+  uint4 qa0[17], qu0[17];
   if (row_lane) {
     load(0, qa0, qu0);
   }
@@ -700,7 +1159,7 @@ __global__ void __launch_bounds__(32 * W)
     float da[R] = {};
     float db[R] = {};
     if (row_lane) {
-      GateStep<R>(qa0, qu0, g, used_mask, MASKED, sx, sd, da, db);
+      GateQ8Step<R>(qa0, qu0, g, used_mask, MASKED, sx, sd, da, db);
     }
     finish(c, da, db);
   }
@@ -740,6 +1199,142 @@ __global__ void __launch_bounds__(32 * W)
       hq[(size_t)f * (size_t)n_ff + (size_t)(j_base + q * 32 + lane)] =
           (int8_t)roundf(v * id);
     }
+  }
+}
+
+// One chunk of C pairs of one distinct expert's Q8_0 down rows. Nine lane
+// groups take one row pair (153 quads): groups 0-3 hold blocks 0-31 of the
+// first row, group 4 holds its blocks 32-35 and blocks 0-3 of the second
+// row, groups 5-8 the rest of the second. Each group keeps one sum per row
+// of the pair; the split is a select, so every register index is constant.
+// W waves take UN steps each.
+template <int C, bool DLC, int W, int UN>
+__device__ __forceinline__ void DownBodyQ8(const uint8_t* dn, size_t ebase,
+                                          const int8_t* hq, const float* hd,
+                                          float* partial, const int* plan,
+                                          int di, int c0, int j0) {
+  __shared__ int sx[C][324];
+  __shared__ float sd[C][36];
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, t = lane / 9,
+            g = lane - 9 * t;
+  int fl[C];
+#pragma unroll
+  for (int i = 0; i < C; ++i) {
+    fl[i] = plan[129 + di * 64 + c0 + i];
+  }
+#pragma unroll
+  for (int p = 0; p < C; ++p) {
+    const int* sw = (const int*)(hq + (size_t)fl[p] * 1152u);
+    for (int i = tid; i < 288; i += 32 * W) {
+      sx[p][i + 4 * (i >> 5)] = sw[i];
+    }
+    const float* sf = hd + (size_t)fl[p] * 36u;
+    for (int i = tid; i < 36; i += 32 * W) {
+      sd[p][i] = sf[i];
+    }
+  }
+  __syncthreads();
+  for (int c = 0; c < UN; ++c) {
+    const int r0 = j0 + ((w * UN + c) * 3 + t) * 2;
+    const bool live = lane < 27;
+    float a0[C], a1[C];
+#pragma unroll
+    for (int p = 0; p < C; ++p) {
+      a0[p] = 0.f;
+      a1[p] = 0.f;
+    }
+    if (live) {
+      uint4 quads[17];
+      if (DLC) {
+        const __amdgpu_buffer_rsrc_t wr = ink_wide_rsrc(dn);
+        const int off0 = (int)(ebase + (size_t)r0 * 1224u) + 17 * 16 * g;
+#pragma unroll
+        for (int i = 0; i < 17; ++i) {
+          quads[i] = ink_wide_dlc_load16(wr, off0 + 16 * i);
+        }
+      } else {
+        const uint4* base =
+            (const uint4*)(dn + ebase + (size_t)r0 * 1224u) + 17 * g;
+#pragma unroll
+        for (int i = 0; i < 17; ++i) {
+          quads[i] = base[i];
+        }
+      }
+      asm volatile("" ::: "memory");
+#pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        uint32_t d;
+        uint32_t qw[8];
+        cut8q(quads, m, d, qw);
+        const float ds = q8_half_to_float(d);
+        const int bw = 8 * g + m;
+        const bool second = bw >= 36;
+        const int qb = second ? bw - 36 : bw;
+#pragma unroll
+        for (int p = 0; p < C; ++p) {
+          const int* x = &sx[p][qb * 8 + 4 * (qb >> 2)];
+          int s = 0;
+#pragma unroll
+          for (int k2 = 0; k2 < 8; ++k2) {
+            s = (int)__builtin_amdgcn_sudot4(true, (int)qw[k2], true, x[k2], s,
+                                            false);
+          }
+          const float z = sd[p][qb] * (ds * (float)s);
+          a0[p] += second ? 0.f : z;
+          a1[p] += second ? z : 0.f;
+        }
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < C; ++p) {
+      const float x8 = __shfl_down_sync(~0ull, a0[p], 8),
+                  y8 = __shfl_down_sync(~0ull, a1[p], 8);
+      float u = g < 8 ? a0[p] : 0.f, v = g < 8 ? a1[p] : 0.f;
+#pragma unroll
+      for (int o = 4; o > 0; o >>= 1) {
+        u += __shfl_down_sync(~0ull, u, (unsigned)o);
+        v += __shfl_down_sync(~0ull, v, (unsigned)o);
+      }
+      if (g == 0 && live) {
+        float* dst = partial + (size_t)fl[p] * 2304u + (size_t)r0;
+        dst[0] = u + x8;
+        dst[1] = v + y8;
+      }
+    }
+  }
+}
+
+// Down for Q8_0 weights. W waves x 4 steps x 3 row pairs per block: 12
+// blocks per distinct expert with eight waves, 24 with four. The plan holds
+// each expert's pairs; up to four of them share one read of the weights,
+// the groups run behind a barrier. The sums of a pair do not depend on its
+// group.
+template <bool DLC, int W>
+__global__ void __launch_bounds__(32 * W)
+    InkMoeWideDownQ8(const uint8_t* dn, const int8_t* hq, const float* hd,
+                     float* partial, const int* plan) {
+  constexpr int UN = 4, kOut = W * UN * 6, kBlocks = 2304 / kOut;
+  const int di = (int)blockIdx.x / kBlocks;
+  const int cb = (int)blockIdx.x - di * kBlocks;
+  if (di >= plan[0]) {
+    return;
+  }
+  const int e = plan[1 + di];
+  const int pairs = plan[65 + di];
+  const size_t eb = (size_t)e * 2304u * 1224u;
+  const int j0 = cb * kOut;
+  int c0 = 0;
+  for (; c0 + 4 <= pairs; c0 += 4) {
+    DownBodyQ8<4, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+    __syncthreads();
+  }
+  const int left = pairs - c0;
+  if (left == 3) {
+    DownBodyQ8<3, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+  } else if (left == 2) {
+    DownBodyQ8<2, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
+  } else if (left == 1) {
+    DownBodyQ8<1, DLC, W, UN>(dn, eb, hq, hd, partial, plan, di, c0, j0);
   }
 }
 
@@ -800,6 +1395,17 @@ __global__ void __launch_bounds__(64)
 
 }  // namespace
 
+// SUPERROC_INK_Q8_FUSED=0 restores the old Q8_0 expert routes (the unfused
+// F16 GEMM on prompts, the non-wide decode path on replies). Default on.
+// Separate TU from inkling2_prefill.hip, so a local copy.
+static bool InkQ8FusedOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_Q8_FUSED");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
 extern "C" {
 
 int superroc_ink_moe_wide_gate(const void* gate_up, size_t rb_k,
@@ -853,10 +1459,19 @@ int superroc_ink_moe_wide_down(int qtype, const void* down, size_t rb_ff,
                                const int8_t* hq, const float* hd,
                                float* partial, const int* plan_d,
                                int max_distinct, hipStream_t stream) {
+  const bool q8 = qtype == SUPERROC_FP4_Q8_0 && rb_ff == 1224;
+  const bool fine =
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FINE && rb_ff == 648;
+  // ROCmFP5 (file type 141): a down row is 36 blocks of 21 bytes, 756 bytes.
+  const bool five = qtype == SUPERROC_FP4_Q5_0_ROCMFP5 && rb_ff == 756;
   if (down == nullptr || hq == nullptr || hd == nullptr ||
-      partial == nullptr || plan_d == nullptr ||
-      qtype != SUPERROC_FP4_Q4_0_ROCMFP4 || rb_ff != 648 || max_distinct < 1 ||
-      max_distinct > 64) {
+      partial == nullptr || plan_d == nullptr || max_distinct < 1 ||
+      max_distinct > 64 ||
+      !(q8 || fine || five ||
+        (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 && rb_ff == 648))) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  if (q8 && !InkQ8FusedOn()) {
     return SUPERROC_FP4_ERR_ARG;
   }
   // The no-allocate loads are kept only up to four rows by default (the
@@ -868,15 +1483,53 @@ int superroc_ink_moe_wide_down(int qtype, const void* down, size_t rb_ff,
       ink_wide_dlc_note();
     }
     if (max_distinct <= 8) {
-      InkMoeWideDown<true, 8><<<max_distinct * 12, 256, 0, stream>>>(
-          (const uint8_t*)down, hq, hd, partial, plan_d);
+      if (q8) {
+        InkMoeWideDownQ8<true, 8><<<max_distinct * 12, 256, 0, stream>>>(
+            (const uint8_t*)down, hq, hd, partial, plan_d);
+      } else if (fine) {
+        InkMoeWideDown<true, 8, true><<<max_distinct * 12, 256, 0, stream>>>(
+            (const uint8_t*)down, hq, hd, partial, plan_d);
+      } else if (five) {
+        // The 21-byte blocks have no no-allocate path, so the five kernel is
+        // the plain one.
+        InkMoeWideDown<false, 8, false, true>
+            <<<max_distinct * 12, 256, 0, stream>>>(
+                (const uint8_t*)down, hq, hd, partial, plan_d);
+      } else {
+        InkMoeWideDown<true, 8><<<max_distinct * 12, 256, 0, stream>>>(
+            (const uint8_t*)down, hq, hd, partial, plan_d);
+      }
     } else {
-      InkMoeWideDown<true, 4><<<max_distinct * 24, 128, 0, stream>>>(
-          (const uint8_t*)down, hq, hd, partial, plan_d);
+      if (q8) {
+        InkMoeWideDownQ8<true, 4><<<max_distinct * 24, 128, 0, stream>>>(
+            (const uint8_t*)down, hq, hd, partial, plan_d);
+      } else if (fine) {
+        InkMoeWideDown<true, 4, true><<<max_distinct * 24, 128, 0, stream>>>(
+            (const uint8_t*)down, hq, hd, partial, plan_d);
+      } else if (five) {
+        InkMoeWideDown<false, 4, false, true>
+            <<<max_distinct * 24, 128, 0, stream>>>(
+                (const uint8_t*)down, hq, hd, partial, plan_d);
+      } else {
+        InkMoeWideDown<true, 4><<<max_distinct * 24, 128, 0, stream>>>(
+            (const uint8_t*)down, hq, hd, partial, plan_d);
+      }
     }
   } else {
-    InkMoeWideDown<false, 4><<<max_distinct * 24, 128, 0, stream>>>(
-        (const uint8_t*)down, hq, hd, partial, plan_d);
+    if (q8) {
+      InkMoeWideDownQ8<false, 4><<<max_distinct * 24, 128, 0, stream>>>(
+          (const uint8_t*)down, hq, hd, partial, plan_d);
+    } else if (fine) {
+      InkMoeWideDown<false, 4, true><<<max_distinct * 24, 128, 0, stream>>>(
+          (const uint8_t*)down, hq, hd, partial, plan_d);
+    } else if (five) {
+      InkMoeWideDown<false, 4, false, true>
+          <<<max_distinct * 24, 128, 0, stream>>>(
+              (const uint8_t*)down, hq, hd, partial, plan_d);
+    } else {
+      InkMoeWideDown<false, 4><<<max_distinct * 24, 128, 0, stream>>>(
+          (const uint8_t*)down, hq, hd, partial, plan_d);
+    }
   }
   return hipGetLastError() == hipSuccess ? SUPERROC_FP4_OK
                                          : SUPERROC_FP4_ERR_HIP;
@@ -887,13 +1540,25 @@ int superroc_ink_moe_wide_gate_plan(const void* gate_up, size_t rb_k,
                                     const int8_t* xq, const float* xd,
                                     int8_t* hq, float* hd, int n_ff,
                                     int n_used, int k, float beta, float lb,
-                                    hipStream_t stream) {
+                                    int qtype, hipStream_t stream) {
   if (gate_up == nullptr || plan_d == nullptr || xq == nullptr ||
       xd == nullptr || hq == nullptr || hd == nullptr) {
     return SUPERROC_FP4_ERR_ARG;
   }
-  if (k != 2304 || n_ff != 1152 || rb_k != 1296 || rows < 1 || rows > 8 ||
-      n_used <= 0 || n_used > 8) {
+  const bool q8 = qtype == SUPERROC_FP4_Q8_0 && rb_k == 2448;
+  const bool fine =
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FINE && rb_k == 1296;
+  // ROCmFP5 (file type 141): a gate or up row is 72 blocks of 21 bytes.
+  const bool five = qtype == SUPERROC_FP4_Q5_0_ROCMFP5 && rb_k == 1512;
+  if (k != 2304 || n_ff != 1152 || !(rb_k == 1296 || q8 || five) || rows < 1 ||
+      rows > 8 || n_used <= 0 || n_used > 8) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  if (!(q8 || fine || five ||
+        (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 && rb_k == 1296))) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  if (q8 && !InkQ8FusedOn()) {
     return SUPERROC_FP4_ERR_ARG;
   }
   constexpr int W = 4;
@@ -908,15 +1573,49 @@ int superroc_ink_moe_wide_gate_plan(const void* gate_up, size_t rb_k,
       if (dlc58 && rows > 4) {                                             \
         ink_wide_dlc_note();                                               \
       }                                                                    \
-      InkMoeWideGatePlan<RR, (RR > 2), W, UN, true>                       \
-          <<<grid, 32 * W, 0, stream>>>(                                  \
-              (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,      \
-              n_ff, n_used, beta, lb);                                    \
+      if (q8) {                                                            \
+        InkMoeWideGatePlanQ8<RR, (RR > 2), W, UN, true>                   \
+            <<<grid, 32 * W, 0, stream>>>(                                \
+                (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,    \
+                n_ff, n_used, beta, lb);                                  \
+      } else if (fine) {                                                   \
+        InkMoeWideGatePlan<RR, (RR > 2), W, UN, true, true>               \
+            <<<grid, 32 * W, 0, stream>>>(                                \
+                (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,    \
+                n_ff, n_used, beta, lb);                                  \
+      } else if (five) {                                                   \
+        InkMoeWideGatePlan<RR, (RR > 2), W, UN, false, false, true>       \
+            <<<grid, 32 * W, 0, stream>>>(                                \
+                (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,    \
+                n_ff, n_used, beta, lb);                                  \
+      } else {                                                             \
+        InkMoeWideGatePlan<RR, (RR > 2), W, UN, true>                     \
+            <<<grid, 32 * W, 0, stream>>>(                                \
+                (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,    \
+                n_ff, n_used, beta, lb);                                  \
+      }                                                                    \
     } else {                                                              \
-      InkMoeWideGatePlan<RR, (RR > 2), W, UN, false>                      \
-          <<<grid, 32 * W, 0, stream>>>(                                  \
-              (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,      \
-              n_ff, n_used, beta, lb);                                    \
+      if (q8) {                                                            \
+        InkMoeWideGatePlanQ8<RR, (RR > 2), W, UN, false>                  \
+            <<<grid, 32 * W, 0, stream>>>(                                \
+                (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,    \
+                n_ff, n_used, beta, lb);                                  \
+      } else if (fine) {                                                   \
+        InkMoeWideGatePlan<RR, (RR > 2), W, UN, false, true>              \
+            <<<grid, 32 * W, 0, stream>>>(                                \
+                (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,    \
+                n_ff, n_used, beta, lb);                                  \
+      } else if (five) {                                                   \
+        InkMoeWideGatePlan<RR, (RR > 2), W, UN, false, false, true>       \
+            <<<grid, 32 * W, 0, stream>>>(                                \
+                (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,    \
+                n_ff, n_used, beta, lb);                                  \
+      } else {                                                             \
+        InkMoeWideGatePlan<RR, (RR > 2), W, UN, false>                    \
+            <<<grid, 32 * W, 0, stream>>>(                                \
+                (const uint8_t*)gate_up, rb_k, plan_d, xq, xd, hq, hd,    \
+                n_ff, n_used, beta, lb);                                  \
+      }                                                                    \
     }                                                                     \
     break;                                                                \
   }

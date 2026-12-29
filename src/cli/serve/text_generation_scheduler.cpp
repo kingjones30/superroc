@@ -2075,6 +2075,14 @@ struct TextGenerationScheduler::Impl {
     result.grammar_accepted_tokens += step.grammar_accepted_tokens;
   }
 
+  static void AccountMultiTokenStep(
+      const std::shared_ptr<ScheduledRequest>& request,
+      const TextDecodeStep& step) {
+    ++request->result.multi_token_steps;
+    request->result.multi_token_selections += step.selections.size();
+    AccountStep(request, step);
+  }
+
   /// Advances over the published token and publishes the tokens the same pass
   /// confirmed after it. False when that ended the request.
   [[nodiscard]] bool AdvancePublished(
@@ -2241,7 +2249,7 @@ struct TextGenerationScheduler::Impl {
             request->trace_request_id);
         return request->runner_request.DecodeStep(remaining);
       }();
-      AccountStep(request, step);
+      AccountMultiTokenStep(request, step);
       WatchDrafter(step);
 
       CheckPreviewResult(request, step);
@@ -2559,7 +2567,7 @@ struct TextGenerationScheduler::Impl {
       // The pool already accepted this step. Count its work even if the
       // client cancelled while the batch was running.
       if (!step.failure)
-        AccountStep(item.request, step);
+        AccountMultiTokenStep(item.request, step);
       if (CompleteIfStopped(item.request, item.decode_start))
         continue;
       if (step.failure) {

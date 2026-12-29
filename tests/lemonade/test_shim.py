@@ -52,6 +52,27 @@ def _arch_kv(arch):
             + _gguf_string(arch))
 
 
+def write_gguf_with_tensors(path, arch, types, width=4096):
+    """Minimal GGUF v3 header with tensor infos of the given storage types.
+
+    No tensor data is written: the shim reads the header only.
+    """
+    kvs = b""
+    kvs += _gguf_string("general.name") + struct.pack("<I", 8) + _gguf_string("tiny")
+    kvs += _gguf_string("general.architecture") + struct.pack("<I", 8) + _gguf_string(arch)
+    kvs += (_gguf_string(arch + ".embedding_length") + struct.pack("<I", 4)
+            + struct.pack("<I", width))
+    infos = b""
+    for i, ttype in enumerate(types):
+        infos += _gguf_string("blk.0.weight%d" % i)
+        infos += struct.pack("<I", 1) + struct.pack("<Q", 32)
+        infos += struct.pack("<I", ttype) + struct.pack("<Q", 0)
+    with open(path, "wb") as fh:
+        fh.write(b"GGUF" + struct.pack("<I", 3)
+                 + struct.pack("<Q", len(types))
+                 + struct.pack("<Q", 3) + kvs + infos)
+
+
 class ShimTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="shim-test-"))
@@ -457,6 +478,96 @@ class ShimTest(unittest.TestCase):
     def test_lemonade_api_key_falls_back(self):
         out = self.run_shim(["-m", self.model, "--api-key", "secret"])
         self.assertEqual(out["mode"], "fallback")
+
+    def test_new_families_run_on_super_roc(self):
+        for arch in ("inkling2_loop", "nemochonk", "gemma4", "raon1"):
+            model = self.tmp / ("%s.gguf" % arch)
+            write_gguf(model, arch)
+            out = self.run_shim(["-m", model])
+            self.assertEqual(out["mode"], "superroc", arch)
+            self.assertIn(arch, out["reason"])
+
+    def test_kquant_only_file_goes_to_stock(self):
+        # A file with only types the engine never reads (Q6_K dense rows):
+        # the stock server reads them, so it gets the model.
+        model = self.tmp / "inkling-k.gguf"
+        write_gguf_with_tensors(model, "inkling2_loop", [8, 0, 14])
+        out = self.run_shim(["-m", model])
+        self.assertEqual(out["mode"], "fallback")
+        self.assertIn("tensor type 14", out["reason"])
+
+    def test_rocmfp4_file_stays_on_super_roc(self):
+        model = self.tmp / "inkling-fp4.gguf"
+        write_gguf_with_tensors(model, "inkling2_loop", [8, 0, 100])
+        out = self.run_shim(["-m", model])
+        self.assertEqual(out["mode"], "superroc")
+
+    def test_mixed_file_stays_on_super_roc(self):
+        # A file with an unknown type beside a ROCmFP4 one is one of ours:
+        # the engine then names the tensor it cannot read.
+        model = self.tmp / "inkling-mix.gguf"
+        write_gguf_with_tensors(model, "inkling2_loop", [14, 100])
+        out = self.run_shim(["-m", model])
+        self.assertEqual(out["mode"], "superroc")
+
+    def test_draft_without_spec_type_maps_dflash(self):
+        model = self.tmp / "inkling.gguf"
+        write_gguf(model, "inkling2_loop")
+        draft = self.tmp / "draft.gguf"
+        write_gguf(draft, "dflash")
+        out = self.run_shim(["-m", model, "--model-draft", draft])
+        start = out["argv"].index("--speculative")
+        self.assertEqual(out["argv"][start:start + 4],
+                         ["--speculative", "dflash2",
+                          "--dflash-model", str(draft)])
+        stock = self.tmp / "stock-draft.gguf"
+        write_gguf(stock, "qwen3_dflash2")
+        out2 = self.run_shim(["-m", model, "--model-draft", stock])
+        start2 = out2["argv"].index("--speculative")
+        self.assertEqual(out2["argv"][start2:start2 + 4],
+                         ["--speculative", "dflash2",
+                          "--dflash-model", str(stock)])
+
+    def test_draft_of_unknown_kind_is_unused(self):
+        model = self.tmp / "inkling2.gguf"
+        write_gguf(model, "inkling2_loop")
+        plain = self.tmp / "plain-draft.gguf"
+        write_gguf(plain, "qwen35")
+        out, err = self.run_shim_full(
+            ["-m", model, "--model-draft", plain])
+        self.assertEqual(out["mode"], "superroc")
+        self.assertNotIn("--speculative", out["argv"])
+        self.assertIn("is not used", err)
+
+    def test_missing_recipe_auto_is_dropped(self):
+        model = self.tmp / "recipe.gguf"
+        write_gguf(model, "qwen35")
+        (self.tmp / "superroc-models.json").write_text(json.dumps({
+            "recipe.gguf": ["--recipe", "auto", "--think", "off"]}))
+        out, err = self.run_shim_full(["-m", model])
+        self.assertEqual(out["mode"], "superroc")
+        self.assertNotIn("--recipe", out["argv"])
+        self.assertIn("--think", out["argv"])
+        self.assertIn("dropped --recipe auto", err)
+
+    def test_missing_recipe_path_is_dropped(self):
+        model = self.tmp / "recipe2.gguf"
+        write_gguf(model, "qwen35")
+        (self.tmp / "superroc-models.json").write_text(json.dumps({
+            "recipe2.gguf": ["--recipe", "missing.json"]}))
+        out, err = self.run_shim_full(["-m", model])
+        self.assertNotIn("--recipe", out["argv"])
+        self.assertIn("dropped --recipe missing.json", err)
+
+    def test_present_recipe_auto_is_kept(self):
+        model = self.tmp / "recipe3.gguf"
+        write_gguf(model, "qwen35")
+        (self.tmp / "superroc-recipe.json").write_text("{}")
+        (self.tmp / "superroc-models.json").write_text(json.dumps({
+            "recipe3.gguf": ["--recipe", "auto"]}))
+        out, err = self.run_shim_full(["-m", model])
+        self.assertIn("--recipe", out["argv"])
+        self.assertNotIn("dropped", err)
 
     def test_version(self):
         proc = subprocess.run([sys.executable, str(self.shim), "--version"],

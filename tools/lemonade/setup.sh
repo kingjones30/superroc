@@ -1,12 +1,14 @@
 #!/bin/bash
 # One-step Super Roc setup for a stock Lemonade install (see docs/LEMONADE.md).
 #
-#   tools/lemonade/setup.sh [options]
+#   tools/lemonade/setup.sh [options]     from the source tree
+#   lemonade/setup.sh [options]           from an unpacked preview archive
 #
-# 1. Checks this machine: Linux x86-64, an AMD gfx1151 (Strix Halo) GPU and
+# 1. Checks this machine: Linux x86-64, the AMD GPU the program is built for
+#    (gfx1151, Strix Halo, unless it comes from a preview for another chip) and
 #    the build tools.
 # 2. Builds Super Roc (`cmake --preset release`), unless --superroc names a
-#    binary you already have.
+#    program or an unpacked release you already have, or this script lies in one.
 # 3. Installs the binary and the Lemonade launcher under PREFIX (install.sh).
 #    Uses sudo for that step only when PREFIX is not writable.
 # 4. Points the running Lemonade server at the launcher and adds the Super Roc
@@ -36,14 +38,15 @@ usage() {
     cat <<'EOF'
 usage: tools/lemonade/setup.sh [options]
 
-  --superroc PATH      use this superroc binary instead of building one
+  --superroc PATH      use this superroc binary, or the unpacked release or
+                       preview folder at PATH, instead of building one
   --prefix DIR         install location (default /opt/superroc)
   --jobs N             parallel build jobs (default 4)
   --lemonade-url URL   Lemonade server (default $LEMONADE_URL or http://localhost:13305)
   --model NAME         download this Super Roc model through Lemonade at the end
   --no-lemonade        build and install only; do not change Lemonade
   --undo               switch Lemonade back to its own llama-server
-  --force              continue when no gfx1151 GPU is found
+  --force              continue when the GPU the program is built for is not found
   --dry-run            print the steps, change nothing
   -h, --help           this help
 
@@ -173,18 +176,41 @@ step "Checking this machine"
 [ "$(uname -s)" = Linux ] || die "Super Roc runs on Linux x86-64 (this is $(uname -s))"
 [ "$(uname -m)" = x86_64 ] || die "Super Roc runs on Linux x86-64 (this is $(uname -m))"
 command -v python3 >/dev/null || die "python3 is required (the Lemonade launcher is a Python script)"
-gpu=0
-if command -v rocminfo >/dev/null && rocminfo 2>/dev/null | grep -q 'gfx1151'; then
-    gpu=1
-elif grep -qs 'gfx_target_version 110501' /sys/class/kfd/kfd/topology/nodes/*/properties; then
-    gpu=1
+
+# has_gpu CHIP: the driver lists this chip. The kernel writes gfx1151 as 110501.
+has_gpu() {
+    local n="${1#gfx}"
+    if command -v rocminfo >/dev/null && rocminfo 2>/dev/null | grep -qw "$1"; then return 0; fi
+    grep -qsx "gfx_target_version $((${n:0:2} * 10000 + ${n:2:1} * 100 + ${n:3:1}))" \
+        /sys/class/kfd/kfd/topology/nodes/*/properties
+}
+# program_in DIR: the program of an unpacked release (bin/superroc) or preview
+# (one folder a chip; with several, the one of a GPU in this machine).
+program_in() {
+    local dir="$1" file first=""
+    if [ -f "$dir/bin/superroc" ]; then echo "$dir/bin/superroc"; return 0; fi
+    for file in "$dir"/gfx*/superroc; do
+        [ -f "$file" ] || continue
+        [ -n "$first" ] || first="$file"
+        if has_gpu "$(basename "$(dirname "$file")")"; then echo "$file"; return 0; fi
+    done
+    [ -n "$first" ] && echo "$first"
+}
+# In an unpacked preview this folder lies beside the programs.
+if [ -z "$SUPERROC" ] && [ -f "$HERE/../detect-amd" ]; then SUPERROC="$(cd "$HERE/.." && pwd)"; fi
+if [ -d "$SUPERROC" ]; then
+    SUPERROC="$(program_in "$(cd "$SUPERROC" && pwd)")" || die "no superroc program in that folder"
 fi
-if [ "$gpu" -eq 1 ]; then
-    note "AMD gfx1151 (Strix Halo) GPU found."
+chip="$(basename "$(dirname "${SUPERROC:-/none/x}")")"
+[[ "$chip" =~ ^gfx[0-9]{4}$ ]] || chip=gfx1151
+name="AMD $chip"
+[ "$chip" != gfx1151 ] || name="$name (Strix Halo)"
+if has_gpu "$chip"; then
+    note "$name GPU found."
 elif [ "$FORCE" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
-    note "WARNING: no gfx1151 GPU found; continuing."
+    note "WARNING: no $chip GPU found; continuing."
 else
-    die "no AMD gfx1151 (Strix Halo) GPU found. Super Roc targets that GPU; --force continues anyway."
+    die "no $name GPU found. This Super Roc is built for that GPU; there are previews for other chips on the releases page. --force continues anyway."
 fi
 
 if [ -n "$SUPERROC" ]; then

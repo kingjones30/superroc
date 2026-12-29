@@ -102,6 +102,16 @@ struct DeviceLayer {
   const void* down129{nullptr};
   DeviceTensor ffn_gate_exps, ffn_up_exps, ffn_down_exps, shexp_gate, shexp_up,
       shexp_down;
+  // Two levels of experts: the low stacks, uploaded like the high stacks
+  // above. Empty without a place tensor.
+  DeviceTensor ffn_gate_low, ffn_up_low, ffn_down_low;
+  // One stack slot per model expert: place_high[e] is the high-stack index
+  // of expert e (SUPERROC_FP4_NO_EXPERT for a low expert), place_low[e]
+  // the low-stack index (-1 - place, SUPERROC_FP4_NO_EXPERT for a high
+  // expert). Null without a place tensor; owned like the other device
+  // memory of the layer.
+  std::int32_t* exps_place_high{nullptr};
+  std::int32_t* exps_place_low{nullptr};
   DeviceTensor nextn_enorm, nextn_hnorm, nextn_fc_embedding, nextn_fc_hidden;
   DeviceMixer nextn_head;
 };

@@ -1198,7 +1198,7 @@ int GroupedForMarkedTokens(F16MoeScratch& s, const int* marks, int qtype,
                            const float* x, const int* ids, const float* weights,
                            int n_tokens, int n_used, int n_expert, int hidden,
                            int n_ff, float* y, hipStream_t stream, bool gelu,
-                           const __half* x_half) {
+                           const __half* x_half, MoeMarkedRows marked_rows) {
   constexpr std::size_t kAtOnce = 64;
   const std::size_t row = static_cast<std::size_t>(hidden);
   const std::size_t used = static_cast<std::size_t>(n_used);
@@ -1254,9 +1254,14 @@ int GroupedForMarkedTokens(F16MoeScratch& s, const int* marks, int qtype,
     const int rows = static_cast<int>(m);
     const int rc =
         gelu
-            ? superroc_fp4_moe_prefill_gelu(qtype, gate, down, few_x, few_ids,
-                                            few_weights, rows, n_used, n_expert,
-                                            hidden, n_ff, few_y, stream)
+            ? (marked_rows != nullptr
+                   ? marked_rows(qtype, gate, down, few_x, few_ids, few_weights,
+                                 rows, n_used, n_expert, hidden, n_ff, few_y,
+                                 stream)
+                   : superroc_fp4_moe_prefill_gelu(qtype, gate, down, few_x,
+                                                   few_ids, few_weights, rows,
+                                                   n_used, n_expert, hidden,
+                                                   n_ff, few_y, stream))
             : LaunchKatMoeRoutedGrouped(qtype, gate, up, down, few_x, few_ids,
                                         few_weights, rows, n_used, n_expert,
                                         hidden, n_ff, few_y, stream);
@@ -1283,7 +1288,8 @@ int RoutedF16(int qtype, const void* gate, const void* up, const void* down,
               const float* x, const int* ids, const float* weights,
               int n_tokens, int n_used, int n_expert, int hidden, int n_ff,
               float* y, hipStream_t stream, bool gelu, QwenMoeRowTail* tail,
-              const __half* x_half_in = nullptr) {
+              const __half* x_half_in = nullptr,
+              MoeMarkedRows marked_rows = nullptr) {
   if (tail != nullptr) {
     tail->partial = false;
     if (!QwenMoeRowTailFits(static_cast<std::size_t>(hidden)) ||
@@ -1294,11 +1300,16 @@ int RoutedF16(int qtype, const void* gate, const void* up, const void* down,
   }
   const bool ready_half =
       (tail != nullptr && tail->x_half != nullptr) || x_half_in != nullptr;
-  // Not taken: the caller keeps today's grouped path.
+  // Not taken: the caller keeps today's grouped path. The 5.25-bit type
+  // (file type 141) is taken with the GELU experts only, and only with a
+  // route for the rows that overflow: the grouped path has no 141.
+  const bool fp5 = (qtype == SUPERROC_FP4_Q5_0_ROCMFP5);
   if ((qtype != SUPERROC_FP4_Q4_0_ROCMFP4 &&
-       qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) ||
+       qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST &&
+       !(fp5 && gelu)) ||
       (n_tokens < MoeF16MinRows() && !gelu) ||
       (gelu && hidden % 256 != 0) ||
+      (fp5 && gelu && marked_rows == nullptr) ||
       !superroc::models::qwen::QwenMoeShapeFitsF16(hidden, n_ff, n_expert,
                                                    n_used)) {
     return 1;
@@ -1424,7 +1435,9 @@ int RoutedF16(int qtype, const void* gate, const void* up, const void* down,
   const fn_rocm::WeightType wt =
       qtype == SUPERROC_FP4_Q4_0_ROCMFP4
           ? fn_rocm::WeightType::kQ4_0_ROCMFP4
-          : fn_rocm::WeightType::kQ4_0_ROCMFP4_FAST;
+          : (qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST
+                 ? fn_rocm::WeightType::kQ4_0_ROCMFP4_FAST
+                 : fn_rocm::WeightType::kQ5_0_ROCMFP5);
   const bool guard = MoeF16GuardOn();
   int* nonfinite = guard ? s.nonfinite.As<int>() : nullptr;
   int* nonfinite_host = s.nonfinite_host.As<int>();
@@ -1556,7 +1569,7 @@ int RoutedF16(int qtype, const void* gate, const void* up, const void* down,
       }
       return GroupedForMarkedTokens(s, retry, qtype, gate, up, down, x, ids,
                                     weights, n_tokens, n_used, n_expert, hidden,
-                                    n_ff, y, stream, gelu, x_half);
+                                    n_ff, y, stream, gelu, x_half, marked_rows);
     }
     pair_shift = next;
     if (KatSyncProfOn()) ++KatSync().f16_again[(next - 4) / 2];
@@ -1579,7 +1592,7 @@ int LaunchGeluMoeRoutedF16(int qtype, const void* gate_up, const void* down,
                            const float* x, const int* ids, const float* weights,
                            int n_tokens, int n_used, int n_expert, int hidden,
                            int n_ff, float* y, hipStream_t stream,
-                           const __half* x_half) {
+                           const __half* x_half, MoeMarkedRows marked_rows) {
   if (gate_up == nullptr || hidden <= 0 || n_ff <= 0) {
     return SUPERROC_FP4_ERR_ARG;
   }
@@ -1588,7 +1601,7 @@ int LaunchGeluMoeRoutedF16(int qtype, const void* gate_up, const void* down,
       static_cast<std::size_t>(n_ff) * superroc_fp4_row_bytes(qtype, hidden);
   return RoutedF16(qtype, gate_up, up, down, x, ids, weights, n_tokens, n_used,
                    n_expert, hidden, n_ff, y, stream, /*gelu=*/true, nullptr,
-                   x_half);
+                   x_half, marked_rows);
 }
 
 bool QwenMoeRowTailFits(std::size_t hidden) { return hidden == kTailDim; }

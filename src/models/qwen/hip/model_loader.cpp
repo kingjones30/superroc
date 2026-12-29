@@ -1,10 +1,12 @@
 #include "src/models/qwen/hip/detail/visit_weights.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -13,7 +15,13 @@
 #include <thread>
 #include <utility>
 
+#include "src/core/env.hpp"
 #include "src/core/hip/local_vram.hpp"
+#include "src/models/flint/hip/flint_fp5.hpp"
+#include "src/models/glimmer/glimmer_profile.hpp"
+#include "src/models/glimmer/hip/glimmer_fp5.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
+#include "src/models/qwen/qwen_fp4_f16_gate.hpp"
 #include "src/models/llama/spm_tokenizer.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/hip/detail/plan_weights.hpp"
@@ -131,8 +139,27 @@ void CopyMappedWeights(const core::GgufMappedRegion& source, void* copy) {
   return hipSuccess;
 }
 
+// On a large VRAM split a second host copy can starve the prompt cache.
+// Check physical RAM so transient host pressure cannot trigger a copy.
+bool PreferInklingDevice(std::span<const core::GgufMappedRegion> regions) {
+  const long pages = sysconf(_SC_PHYS_PAGES);
+  const long size = sysconf(_SC_PAGESIZE);
+  if (pages <= 0 || size <= 0)
+    return false;
+  const auto page_size = static_cast<std::size_t>(size);
+  if (static_cast<std::size_t>(pages) > placement::Unlimited / page_size)
+    return false;
+  std::size_t free = 0, total = 0;
+  if (hipMemGetInfo(&free, &total) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  const auto host = static_cast<std::size_t>(pages) * page_size;
+  return free <= total && placement::PreferDeviceCopies(regions, host, free);
+}
+
 [[nodiscard]] bool CreateWeightRegions(
-    const core::GgufReader& reader,
+    const core::GgufReader& reader, bool inkling,
     std::vector<QwenGpuWeightRegion>& weight_regions, std::string* error_msg) {
   const auto source_regions = reader.GetMappedRegions();
   if (source_regions.empty()) {
@@ -160,16 +187,24 @@ void CopyMappedWeights(const core::GgufMappedRegion& source, void* copy) {
       available -= region.size;
     }
   }
+  const bool carved = inkling && !local && PreferInklingDevice(source_regions);
+  bool prefer = carved;
   weight_regions.resize(source_regions.size());
   for (std::size_t i = 0; i < source_regions.size(); ++i) {
     const auto& source = source_regions[i];
     auto& destination = weight_regions[i];
     hipError_t map_error;
     try {
-      if (local) {
+      if (local || (prefer && !source.anonymous)) {
         void* data = nullptr;
         map_error = hipMalloc(&data, source.size);
-        if (map_error == hipSuccess) {
+        if (!local && map_error == hipErrorOutOfMemory) {
+          // The heap may have changed since the check. Keep earlier shards
+          // and map this one and the rest through the original APU path.
+          (void)hipGetLastError();
+          prefer = false;
+          map_error = MapRegisteredRegion(source, destination);
+        } else if (map_error == hipSuccess) {
           map_error =
               hipMemcpy(data, source.data, source.size, hipMemcpyHostToDevice);
           if (map_error == hipSuccess) {
@@ -198,6 +233,19 @@ void CopyMappedWeights(const core::GgufMappedRegion& source, void* copy) {
       }
       return false;
     }
+  }
+  if (carved) {
+    std::size_t device = 0, mapped = 0;
+    for (const auto& region : weight_regions) {
+      if (region.owns_device_copy)
+        device += region.size;
+      else if (region.host_copy)
+        mapped += region.size;
+    }
+    std::fprintf(stderr,
+                 "[placement] inkling_carveout gpu_shard_bytes=%zu "
+                 "host_copy_bytes=%zu fallback=%d\n",
+                 device, mapped, !prefer);
   }
   return true;
 }
@@ -315,6 +363,31 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   if (!weights_opt.has_value()) {
     return nullptr;
   }
+  // GLIMMER: ROCmFP5 matrices read prompts on the F16 route only.
+  if (weights_opt->config.attention_only && GlimmerHasFp5(*weights_opt) &&
+      !models::glimmer::ResolveProfileBool(
+          "SUPERROC_GLIMMER_F16_PREFILL",
+          models::glimmer::kGlimmerFamilyProfile.f16_prefill)) {
+    if (error_msg != nullptr) {
+      *error_msg =
+          "muse-glimmer files with Q5_0_ROCMFP5 matrices need the F16 prompt "
+          "route: SUPERROC_GLIMMER_F16_PREFILL=0 switches it off";
+    }
+    return nullptr;
+  }
+  // Dense hybrid files with ROCmFP5 matrices read prompts on the F16 route
+  // only.
+  if (!weights_opt->config.attention_only && DenseHasFp5(*weights_opt) &&
+      models::qwen::ParseQwenFp4F16PrefillMode(
+          ::superroc::core::GetEnv("SUPERROC_QWEN_FP4_F16_PREFILL")) ==
+          models::qwen::kQwenFp4F16PrefillOff) {
+    if (error_msg != nullptr) {
+      *error_msg =
+          "qwen files with Q5_0_ROCMFP5 matrices need the F16 prompt route: "
+          "SUPERROC_QWEN_FP4_F16_PREFILL=0 switches it off";
+    }
+    return nullptr;
+  }
 
   std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer;
@@ -346,7 +419,8 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   }
   SplitWeights split(count, cpu_layers);
   if (!split.Active() &&
-      !CreateWeightRegions(*reader, weight_regions, error_msg)) {
+      !CreateWeightRegions(*reader, weights_opt->config.inkling2,
+                           weight_regions, error_msg)) {
     return nullptr;
   }
 
@@ -384,11 +458,21 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
 
 namespace {
 
-// Capture must not perform the first allocation for any FP4 tensor.
+// Capture must not perform the first allocation for any FP4 tensor. ROCmFP5
+// tensors code their input in the same slots.
 bool ModelHasRocmFp4Tensors(const models::QwenModelWeights& weights) {
   return !VisitWeights(weights, [](const auto& tensor, std::size_t) {
-    return tensor.empty() || !IsRocmFp4(tensor.type);
+    return tensor.empty() ||
+           !(IsRocmFp4(tensor.type) || IsGlimmerFp5(tensor.type));
   });
+}
+
+// Rows of the widest width the small-m pair holds after load.
+std::size_t SmallMRows(const models::QwenModelWeights& weights) {
+  if (FlintHasFp5(weights)) {
+    return kFlintFp5Rows;
+  }
+  return GlimmerHasFp5(weights) ? kGlimmerFp5Piece : 4;
 }
 
 }  // namespace
@@ -421,8 +505,8 @@ void AttachAndWarmRocmFp4ExecutorSet(hipStream_t stream,
   const std::size_t hs_m_elems =
       4 * std::max(config.expert_used_count * config.expert_feed_forward_length,
                    config.expert_shared_feed_forward_length);
-  const std::size_t m_total =
-      std::max<std::size_t>({4 * wk, (hs_m_elems + 31) / 32 * 32});
+  const std::size_t m_total = std::max<std::size_t>(
+      {SmallMRows(weights) * wk, (hs_m_elems + 31) / 32 * 32});
   if (superroc_fp4_slots_warm_moe(
           static_cast<int>(hs_elems), static_cast<int>(hs_m_elems),
           static_cast<int>(m_total)) != SUPERROC_FP4_OK) {
@@ -497,8 +581,8 @@ std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(
         4 *
         std::max(config.expert_used_count * config.expert_feed_forward_length,
                  config.expert_shared_feed_forward_length);
-    const std::size_t m_total =
-        std::max<std::size_t>({4 * wk, (hs_m_elems + 31) / 32 * 32});
+    const std::size_t m_total = std::max<std::size_t>(
+        {SmallMRows(model->GetWeights()) * wk, (hs_m_elems + 31) / 32 * 32});
     if (superroc_fp4_slots_warm_moe(
             static_cast<int>(hs_elems), static_cast<int>(hs_m_elems),
             static_cast<int>(m_total)) != SUPERROC_FP4_OK) {

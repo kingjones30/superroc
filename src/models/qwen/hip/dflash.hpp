@@ -370,7 +370,8 @@ private:
                                 std::uint32_t position,
                                 std::uint32_t num_tokens,
                                 const DFlashTrace& trace,
-                                const float* device_features = nullptr);
+                                const float* device_features = nullptr,
+                                bool short_injection = false);
   void Allocate();
   void Free() noexcept;
   [[nodiscard]] static std::size_t BatchScratchBytes(

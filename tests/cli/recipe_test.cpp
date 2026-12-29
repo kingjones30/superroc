@@ -1662,7 +1662,7 @@ void TestCheckedLayouts() {
             std::find(flint_ids.begin(), flint_ids.end(),
                       0x73fa828d5ef3b240ULL) != flint_ids.end(),
         "Flint's checked layouts are Flint-M7 and the PAS layout");
-  // qwen4exp: exact only, checked on the Qwen4 and Flash-Next ROCmFP4
+  // qwen4exp: checked on the Qwen4 and Flash-Next ROCmFP4
   // files, so a Q4_K_M file of the family holds them by default.
   const std::vector<std::uint64_t> qwen4_ids =
       cli::FamilyCheckedLayouts("qwen4exp");
@@ -1696,6 +1696,21 @@ void TestCheckedLayouts() {
     Check(fuse && overlap && combine && prep && ssm && qsplit && tuned,
           "qwen4exp keeps the six exact switches and has a tuned tier");
   }
+  for (const auto layout : qwen4_ids) {
+    const char* key = "SUPERROC_FN_SPLIT_HEAD_Q8";
+    UnsetFamilyKeys();
+    (void)cli::ApplyFamilyEnv("qwen4exp", false, nullptr, layout);
+    Check(::superroc::core::GetEnv(key) == nullptr,
+          "Q8 screen stays unset for exact family switches");
+    UnsetFamilyKeys();
+    (void)cli::ApplyFamilyEnv("qwen4exp", true, nullptr, layout);
+    Check(EnvOr(key, "") == "1", "Q8 screen is enabled by tuned switches");
+    UnsetFamilyKeys();
+    ::setenv(key, "0", 1);
+    (void)cli::ApplyFamilyEnv("qwen4exp", true, nullptr, layout);
+    Check(EnvOr(key, "") == "0", "Q8 screen honors an explicit opt-out");
+  }
+  UnsetFamilyKeys();
   const fs::path qfn = dir / "qfn.gguf";
   WriteTinyGguf(qfn, "qwen4exp", {0, 2});
   {

@@ -19,6 +19,7 @@
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/flint/hip/flint_attention.hpp"
+#include "src/models/flint/hip/flint_fp5.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"
 #include "src/models/llama/hip/llama_rope.hpp"
@@ -53,6 +54,17 @@ void Require(const FlintLaunchStatus& status) {
     throw std::runtime_error(status.error != nullptr ? status.error
                                                      : "flint launch failed");
   }
+}
+
+// One-row projection of an attention matrix; ROCmFP5 takes its own launch.
+void LaunchFlintAttnGemv(const models::QwenTensorRef& weight, const float* x,
+                         float* y, std::size_t m, std::size_t k,
+                         hipStream_t stream, const char* role) {
+  if (IsFlintFp5(weight.type)) {
+    FlintFp5Rows(weight.data, x, y, 1, m, k, stream, role);
+    return;
+  }
+  LaunchGEMV(weight.data, weight.type, x, y, m, k, stream);
 }
 
 }  // namespace
@@ -447,7 +459,28 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
             l, scratch.decode.prompt_tokens.data() + 1, 1U,
             config.LayerUsesRope(l), max_ctx, heads, kv_heads, head_dim,
             rotary_dim, rope_theta, eps, plane, arena.stream)
-            .ok;
+            .ok ||
+        // The same launch with q, k and v in ROCmFP5 blocks.
+        (IsFlintFp5(qkv_t[0]) && IsFlintFp5(qkv_t[1]) &&
+         IsFlintFp5(qkv_t[2]) && FlintQkvHeadsEnabled() &&
+         FlintQkvOneEnabled() && FlintFuseQkRopeEnabled() &&
+         !config.minicpm5 &&
+         LaunchFlintQkvHeadsFp5(
+             qkv_a, scratch.decode.normed.data(), hidden, qkv_y[0], qkv_y[1],
+             qkv_y[2], static_cast<const float*>(layer.attn_q_norm.data),
+             static_cast<const float*>(layer.attn_k_norm.data),
+             arena.d_kv_cache, v_cache,
+             ((FlintKv16DecodeEnabled() &&
+               arena.d_glimmer_kv_f16 != nullptr) ||
+              (FlintKv8DecodeEnabled() &&
+               arena.d_flint_kv8_values != nullptr &&
+               arena.d_flint_kv8_scales != nullptr))
+                 ? arena.d_glimmer_kv_f16
+                 : nullptr,
+             l, scratch.decode.prompt_tokens.data() + 1, 1U,
+             config.LayerUsesRope(l), max_ctx, heads, kv_heads, head_dim,
+             rotary_dim, rope_theta, eps, plane, arena.stream)
+             .ok);
     const bool qkv_list =
         !qkv_heads &&
         LaunchGemvParts(qkv_parts, scratch.decode.normed.data(), hidden,
@@ -471,9 +504,9 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                                    SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
                                    scratch.attention.q.data(), attn, hidden,
                                    arena.stream))) {
-      LaunchGEMV(layer.attn_q.data, layer.attn_q.type,
-                 scratch.decode.normed.data(), scratch.attention.q.data(),
-                 attn, hidden, arena.stream);
+      LaunchFlintAttnGemv(layer.attn_q, scratch.decode.normed.data(),
+                          scratch.attention.q.data(), attn, hidden,
+                          arena.stream, "attn_q");
     }
     if (!qkv_one &&
         (!shared_qkv ||
@@ -481,9 +514,9 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                                    SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
                                    scratch.attention.k.data(), kv, hidden,
                                    arena.stream))) {
-      LaunchGEMV(layer.attn_k.data, layer.attn_k.type,
-                 scratch.decode.normed.data(), scratch.attention.k.data(),
-                 kv, hidden, arena.stream);
+      LaunchFlintAttnGemv(layer.attn_k, scratch.decode.normed.data(),
+                          scratch.attention.k.data(), kv, hidden,
+                          arena.stream, "attn_k");
     }
     if (!qkv_one &&
         (!shared_qkv ||
@@ -491,9 +524,9 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                                    SUPERROC_FP4_Q8_SLOT_ATTN_NORM,
                                    scratch.attention.v.data(), kv, hidden,
                                    arena.stream))) {
-      LaunchGEMV(layer.attn_v.data, layer.attn_v.type,
-                 scratch.decode.normed.data(), scratch.attention.v.data(),
-                 kv, hidden, arena.stream);
+      LaunchFlintAttnGemv(layer.attn_v, scratch.decode.normed.data(),
+                          scratch.attention.v.data(), kv, hidden,
+                          arena.stream, "attn_v");
     }
     if (config.minicpm5) {
       if (scratch.ssm.gate.size() < attn) {
@@ -635,11 +668,21 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
             static_cast<const float*>(layer.ffn_norm.data),
             scratch.decode.normed.data(), ffn_x_qs, ffn_x_ds, eps,
             arena.stream)
-            .ok;
+            .ok ||
+        // The same launch with attn_output in ROCmFP5 blocks.
+        (IsFlintFp5(layer.attn_output.type) && layer.is_moe && fuse_quant &&
+         FlintOprojNormEnabled() &&
+         TryLaunchFlintFp5RowsAddNormQ8(
+             layer.attn_output.data, scratch.ssm.out.data(),
+             scratch.attention.output.data(), 1, hidden, attn,
+             scratch.decode.hidden.data(),
+             static_cast<const float*>(layer.ffn_norm.data),
+             scratch.decode.normed.data(), eps, ffn_x_qs, ffn_x_ds,
+             arena.stream));
     if (!oproj_norm) {
-      LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
-                 scratch.ssm.out.data(), scratch.attention.output.data(),
-                 hidden, attn, arena.stream);
+      LaunchFlintAttnGemv(layer.attn_output, scratch.ssm.out.data(),
+                          scratch.attention.output.data(), hidden, attn,
+                          arena.stream, "attn_output");
     }
     if (oproj_norm) {
       // The add + RMSNorm + Q8_1 ran in the projection launch.

@@ -90,6 +90,10 @@ if (ENGINE_ENABLE_HIP)
     tests/models/flint/hip/flint_rows_fused_test.cpp
     "hip;gpu;kernels;flint")
 
+  add_flint_hip_test(flint_fp5_test
+    tests/models/flint/hip/flint_fp5_test.cpp
+    "hip;gpu;kernels;flint")
+
   add_flint_hip_test(flint_router_vote_test
     tests/models/flint/hip/flint_router_vote_test.cpp
     "hip;gpu;kernels;flint")

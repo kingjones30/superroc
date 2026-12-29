@@ -11,6 +11,7 @@
 
 #include "src/models/flint/hip/flint_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_attention.hpp"
+#include "src/models/glimmer/hip/glimmer_fp5.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/core/hip/q8_group.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
@@ -1021,9 +1022,15 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
           config.head_dim, attention, attention, plane, attention,
           arena.stream, nullptr, ring_rows));
     }
-    LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
-               scratch.ssm.out.data(), scratch.attention.output.data(), hidden,
-               attention, arena.stream);
+    if (IsGlimmerFp5(layer.attn_output.type)) {
+      GlimmerFp5Rows(layer.attn_output.data, scratch.ssm.out.data(),
+                     scratch.attention.output.data(), 1, hidden, attention,
+                     arena.stream, "attn_output");
+    } else {
+      LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
+                 scratch.ssm.out.data(), scratch.attention.output.data(),
+                 hidden, attention, arena.stream);
+    }
     // hidden += RMSNorm(add), then the norm that the next product reads.
     const auto close = [&](const float* add, const void* add_weight,
                            const void* weight, int slot) {
@@ -1058,7 +1065,38 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
                     scratch.decode.normed.data(), hidden, config.norm_eps_pre,
                     arena.stream);
     }
-    if (!LaunchSwiGluFfn(
+    const bool gate_fp5 = IsGlimmerFp5(layer.ffn_gate.type);
+    const bool up_fp5 = IsGlimmerFp5(layer.ffn_up.type);
+    const bool down_fp5 = IsGlimmerFp5(layer.ffn_down.type);
+    if (gate_fp5 || up_fp5 || down_fp5) {
+      // The fused launches do not read ROCmFP5: one projection at a time.
+      const auto one = [&](const models::QwenTensorRef& weight,
+                           const float* x, float* y, std::size_t m,
+                           std::size_t k, const char* role) {
+        if (IsGlimmerFp5(weight.type)) {
+          GlimmerFp5Rows(weight.data, x, y, 1, m, k, arena.stream, role);
+        } else {
+          LaunchGEMV(weight.data, weight.type, x, y, m, k, arena.stream);
+        }
+      };
+      const float* const x = scratch.decode.normed.data();
+      if (gate_fp5 && up_fp5) {
+        GlimmerFp5Pair(layer.ffn_gate.data, scratch.ffn.gate.data(),
+                       "ffn_gate", layer.ffn_up.data, scratch.ffn.up.data(),
+                       "ffn_up", x, 1, intermediate, hidden, arena.stream);
+      } else {
+        one(layer.ffn_gate, x, scratch.ffn.gate.data(), intermediate, hidden,
+            "ffn_gate");
+        one(layer.ffn_up, x, scratch.ffn.up.data(), intermediate, hidden,
+            "ffn_up");
+      }
+      LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(),
+                                    scratch.ffn.up.data(),
+                                    scratch.ffn.activation.data(), nullptr,
+                                    intermediate, arena.stream);
+      one(layer.ffn_down, scratch.ffn.activation.data(),
+          scratch.ffn.out.data(), hidden, intermediate, "ffn_down");
+    } else if (!LaunchSwiGluFfn(
             {layer.ffn_gate.data, layer.ffn_gate.type, nullptr, intermediate},
             {layer.ffn_up.data, layer.ffn_up.type, nullptr, intermediate},
             {layer.ffn_down.data, layer.ffn_down.type, scratch.ffn.out.data(),

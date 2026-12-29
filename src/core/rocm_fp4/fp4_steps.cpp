@@ -67,18 +67,24 @@ bool SelectFp4Steps(int set) noexcept {
 
 bool ClaimFp4Steps(int set, std::string* error_msg) {
   const std::lock_guard<std::mutex> lock(selection_mutex);
-  const char* reason = nullptr;
-  if (claimed != 0 && claimed != set) {
-    reason =
-        "This model's 4-bit weights have other steps than the ones already "
-        "open: a model and its drafter must share one set";
-  } else if (!SelectLocked(set)) {
-    reason = "The kernels could not be given this file's 4-bit steps";
+  if (set < 1 || set > kFp4StepSetCount) {
+    if (error_msg != nullptr)
+      *error_msg = "Unknown 4-bit step set " + std::to_string(set);
+    return false;
   }
-  if (reason != nullptr) {
+  if (claimed != 0 && claimed != set) {
     if (error_msg != nullptr) {
-      *error_msg = reason;
+      *error_msg = "4-bit step set mismatch. The engine holds set " +
+                   std::to_string(claimed) + ", this file needs set " +
+                   std::to_string(set) +
+                   ". Use matching 4-bit weights for the model and drafter.";
     }
+    return false;
+  }
+  if (!SelectLocked(set)) {
+    if (error_msg != nullptr)
+      *error_msg = "The kernels could not be given 4-bit step set " +
+                   std::to_string(set);
     return false;
   }
   claimed = set;

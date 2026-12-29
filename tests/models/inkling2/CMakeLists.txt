@@ -540,6 +540,49 @@ if (ENGINE_ENABLE_HIP)
     LABELS "hip;gpu;models;inkling2"
     ENVIRONMENT "SUPERROC_INK_MOE_GATE_LEAN=0"
     SKIP_RETURN_CODE 77)
+  # Q8_0 wide expert routes vs the slower union route, row-independence and
+  # a timing run of both (no model file; fixed-seed Q8_0 weights).
+  add_executable(inkling2_moe_wide_q8_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_moe_wide_q8_test.cpp)
+  target_link_libraries(inkling2_moe_wide_q8_test PRIVATE
+    superroc_core superroc_qwen38_flash_next hip::host roc::hipblas
+    roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_moe_wide_q8_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_moe_wide_q8_test
+    COMMAND inkling2_moe_wide_q8_test)
+  set_tests_properties(inkling2_moe_wide_q8_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
+  add_executable(inkling2_moe_wide_fine_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_moe_wide_fine_test.cpp)
+  target_link_libraries(inkling2_moe_wide_fine_test PRIVATE
+    superroc_core superroc_qwen38_flash_next hip::host roc::hipblas
+    roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_moe_wide_fine_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_moe_wide_fine_test
+    COMMAND inkling2_moe_wide_fine_test)
+  set_tests_properties(inkling2_moe_wide_fine_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
+  # ROCmFP5 (file type 141) routed experts beside the fine ones (no model
+  # file; random 21-byte blocks).
+  add_executable(inkling2_moe_wide_five_test
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_moe_wide_five_test.cpp)
+  target_link_libraries(inkling2_moe_wide_five_test PRIVATE
+    superroc_core superroc_qwen38_flash_next hip::host roc::hipblas
+    roc::rocblas)
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/tests/models/inkling2/inkling2_moe_wide_five_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  add_test(NAME inkling2_moe_wide_five_test
+    COMMAND inkling2_moe_wide_five_test)
+  set_tests_properties(inkling2_moe_wide_five_test PROPERTIES
+    LABELS "hip;gpu;models;inkling2"
+    SKIP_RETURN_CODE 77)
   # F16 routed gate/up hook vs today's W8A8 gate/up inside the MoE
   # (no model file; random type-100 stacks). Needs the inkling2 prefill TU
   # (InkMoeGateUpF16) and the Flash-Next routed kernels (LANGUAGE HIP).

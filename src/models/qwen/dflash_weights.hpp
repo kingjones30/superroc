@@ -114,11 +114,18 @@ struct QwenDFlashLayerWeights {
 
   /// Draft-only 4-bit copies of the three feed-forward projections
   /// (Q4_0_ROCMFP4_FAST), built at load from the Q8_0 weights when
-  /// SUPERROC_DFLASH_BLOCK4=1; empty otherwise. They only steer draft
-  /// proposals, so the target's emitted tokens cannot change.
+  /// SUPERROC_DFLASH_BLOCK4 is 1 or more; empty otherwise. They only steer
+  /// draft proposals, so the target's emitted tokens cannot change.
   models::QwenTensorRef ffn_gate_block4;
   models::QwenTensorRef ffn_up_block4;
   models::QwenTensorRef ffn_down_block4;
+  /// The same kind of copy of K and V (level 2 or more) and of Q and the
+  /// output projection (level 3). The BF16 K and V stay for prompt injection.
+  /// A Q4_K or Q6_K K or V of the file is kept here in its own format.
+  models::QwenTensorRef attn_k_block4;
+  models::QwenTensorRef attn_v_block4;
+  models::QwenTensorRef attn_q_block4;
+  models::QwenTensorRef attn_output_block4;
 
   /// [hidden_size, conv_kernel_size, 2]
   models::QwenTensorRef attention_conv_base;
@@ -137,6 +144,10 @@ struct QwenDFlashWeights {
   // Feature fusion encoder: compresses multi-layer target hidden states
   models::QwenTensorRef
       fc_projection;  // [n_target_layers * target_hidden_size, hidden_size]
+  /// Draft-only 4-bit copy of `fc_projection` for short injections
+  /// (SUPERROC_DFLASH_BLOCK4 level 2 or more); empty otherwise. A Q4_K or
+  /// Q6_K matrix of the file is kept here in its own format.
+  models::QwenTensorRef fc_projection_block4;
   models::QwenTensorRef fc_norm;  // [draft_hidden_size] RMSNorm
 
   // Shared / tied target embeddings and LM head

@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 import platform
+import shutil
 import socket
 import subprocess
 import sys
@@ -79,10 +80,10 @@ class SetupScriptTest(unittest.TestCase):
         self.server.server_close()
         self.tmp.cleanup()
 
-    def run_setup(self, *args, url=None):
+    def run_setup(self, *args, url=None, setup=SETUP, force=True):
         env = {k: v for k, v in os.environ.items() if not k.startswith("LEMONADE_")}
-        cmd = ["bash", str(SETUP), "--force", "--prefix", str(self.prefix),
-               "--lemonade-url", url or self.url, *args]
+        cmd = ["bash", str(setup), "--prefix", str(self.prefix),
+               "--lemonade-url", url or self.url, *(["--force"] if force else []), *args]
         return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
 
     def catalogs(self):
@@ -127,6 +128,45 @@ class SetupScriptTest(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertTrue((self.prefix / "bin" / "superroc").is_file())
         self.assertIn("--superroc %s" % (self.prefix / "bin" / "superroc"), r.stderr)
+
+    def unpacked_preview(self, *chips):
+        """The layout of a preview archive, with stand-ins for its programs."""
+        top = self.dir / "preview"
+        for folder in ("lemonade", "lib", "share/superroc"):
+            (top / folder).mkdir(parents=True)
+        for name in ("setup.sh", "install.sh", "llama-server", "superroc-models.json"):
+            shutil.copy(SETUP.parent / name, top / "lemonade" / name)
+        (top / "detect-amd").touch()
+        (top / "lib" / "libicuuc.so.74").write_text("packed library")
+        for chip in chips:
+            (top / chip).mkdir()
+            (top / chip / "superroc").write_text("#!/bin/sh\necho 'Super Roc for %s'\n" % chip)
+            (top / chip / "superroc").chmod(0o755)
+        return top
+
+    def test_preview_archive_installs_its_own_program_and_libraries(self):
+        top = self.unpacked_preview("gfx1150")
+        for setup, more in ((top / "lemonade" / "setup.sh", []), (SETUP, ["--superroc", str(top)])):
+            r = self.run_setup(*more, setup=setup)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("gfx1150", (self.prefix / "bin" / "superroc").read_text())
+            self.assertEqual((self.prefix / "lib" / "libicuuc.so.74").read_text(), "packed library")
+            self.assertEqual(self.server.config["llamacpp"]["rocm_bin"], str(self.prefix / "lemonade"))
+            shutil.rmtree(self.prefix)
+
+    def test_wrong_gpu_is_named(self):
+        top = self.unpacked_preview("gfx1201")
+        r = self.run_setup(setup=top / "lemonade" / "setup.sh", force=False)
+        if r.returncode == 0:
+            self.skipTest("this machine has a gfx1201")
+        self.assertIn("no AMD gfx1201 GPU found", r.stderr)
+        self.assertFalse(self.prefix.exists())
+
+    def test_folder_without_a_program_is_refused(self):
+        (self.dir / "empty").mkdir()
+        r = self.run_setup("--superroc", str(self.dir / "empty"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no superroc program", r.stderr)
 
 
 if __name__ == "__main__":

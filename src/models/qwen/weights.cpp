@@ -158,16 +158,31 @@ inline bool RequireOneExpertRoute(const QwenLayerWeights& layer,
   return false;
 }
 
+// A ROCmFP5 projection whose width and rows are multiples of 32. Glimmer
+// passes rocm_fp5 for its four matrices; the dense hybrid path below passes
+// it for its eight when the model has no routed experts.
+[[nodiscard]] constexpr bool TakesRocmFp5(core::GgmlType type, TensorRole role,
+                                          std::size_t expected_elements,
+                                          std::size_t row_elements) noexcept {
+  return type == core::GgmlType::kQ5_0_ROCMFP5 &&
+         role == TensorRole::kProjection && row_elements != 0 &&
+         row_elements % 32 == 0 && expected_elements != 0 &&
+         (expected_elements / row_elements) % 32 == 0;
+}
+
 bool ValidateTensor(const QwenTensorRef& tensor, std::size_t expected_elements,
                     TensorRole role, std::string_view name,
-                    std::string* error_msg, std::size_t row_elements = 0) {
+                    std::string* error_msg, std::size_t row_elements = 0,
+                    bool rocm_fp5 = false) {
   if (tensor.empty()) {
     if (error_msg != nullptr) {
       *error_msg = "Missing required Qwen tensor: " + std::string(name);
     }
     return false;
   }
-  if (!SupportsTensorType(tensor.type, role)) {
+  if (!SupportsTensorType(tensor.type, role) &&
+      !(rocm_fp5 &&
+        TakesRocmFp5(tensor.type, role, expected_elements, row_elements))) {
     if (error_msg != nullptr) {
       *error_msg = "Unsupported " + std::string(TensorRoleName(role)) +
                    " tensor type for " + std::string(name) + ": " +
@@ -299,7 +314,7 @@ std::optional<QwenModelWeights> BindGlimmerWeights(
                         error_msg, hidden_size) ||
         !ValidateTensor(layer.attn_output, hidden_size * attention_size,
                         TensorRole::kProjection, prefix + "attn_output.weight",
-                        error_msg, attention_size) ||
+                        error_msg, attention_size, config.attention_only) ||
         !ValidateTensor(layer.attn_q_norm, config.head_dim, TensorRole::kNorm,
                         prefix + "attn_q_norm.weight", error_msg) ||
         !ValidateTensor(layer.attn_k_norm, config.head_dim, TensorRole::kNorm,
@@ -309,13 +324,13 @@ std::optional<QwenModelWeights> BindGlimmerWeights(
                         error_msg, hidden_size) ||
         !ValidateTensor(layer.ffn_gate, intermediate_size * hidden_size,
                         TensorRole::kProjection, prefix + "ffn_gate.weight",
-                        error_msg, hidden_size) ||
+                        error_msg, hidden_size, config.attention_only) ||
         !ValidateTensor(layer.ffn_up, intermediate_size * hidden_size,
                         TensorRole::kProjection, prefix + "ffn_up.weight",
-                        error_msg, hidden_size) ||
+                        error_msg, hidden_size, config.attention_only) ||
         !ValidateTensor(layer.ffn_down, hidden_size * intermediate_size,
                         TensorRole::kProjection, prefix + "ffn_down.weight",
-                        error_msg, intermediate_size)) {
+                        error_msg, intermediate_size, config.attention_only)) {
       return std::nullopt;
     }
   }
@@ -772,15 +787,17 @@ std::optional<QwenModelWeights> BindFlintWeights(
         !hidden_attn.has_value()) {
       return std::nullopt;
     }
+    // FLINT: the four attention matrices may be ROCmFP5.
+    const bool fp5 = !config.cohere2moe && !config.minicpm5;
     if (!ValidateTensor(layer.attn_q, *attn_hidden, TensorRole::kProjection,
-                        prefix + "attn_q.weight", error_msg, hidden) ||
+                        prefix + "attn_q.weight", error_msg, hidden, fp5) ||
         !ValidateTensor(layer.attn_k, *kv_hidden, TensorRole::kProjection,
-                        prefix + "attn_k.weight", error_msg, hidden) ||
+                        prefix + "attn_k.weight", error_msg, hidden, fp5) ||
         !ValidateTensor(layer.attn_v, *kv_hidden, TensorRole::kProjection,
-                        prefix + "attn_v.weight", error_msg, hidden) ||
+                        prefix + "attn_v.weight", error_msg, hidden, fp5) ||
         !ValidateTensor(layer.attn_output, *hidden_attn,
                         TensorRole::kProjection, prefix + "attn_output.weight",
-                        error_msg, attn)) {
+                        error_msg, attn, fp5)) {
       return std::nullopt;
     }
     if (config.cohere2moe) {
@@ -1547,15 +1564,18 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
       }
     } else {
       const std::size_t intermediate_size = weights.config.intermediate_size;
+      // No routed experts on this layer, so the dense feed-forward
+      // projections may be ROCmFP5.
+      const bool dense_fp5 = !weights.config.is_moe;
       if (!ValidateTensor(l.ffn_gate, intermediate_size * hidden_size,
                           TensorRole::kProjection, prefix + "ffn_gate.weight",
-                          error_msg, hidden_size) ||
+                          error_msg, hidden_size, dense_fp5) ||
           !ValidateTensor(l.ffn_up, intermediate_size * hidden_size,
                           TensorRole::kProjection, prefix + "ffn_up.weight",
-                          error_msg, hidden_size) ||
+                          error_msg, hidden_size, dense_fp5) ||
           !ValidateTensor(l.ffn_down, hidden_size * intermediate_size,
                           TensorRole::kProjection, prefix + "ffn_down.weight",
-                          error_msg, intermediate_size)) {
+                          error_msg, intermediate_size, dense_fp5)) {
         return std::nullopt;
       }
     }
@@ -1565,9 +1585,12 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
       const std::size_t kv_size =
           static_cast<std::size_t>(weights.config.num_key_value_heads) *
           weights.config.head_dim;
+      // The packed query and the output projection may be ROCmFP5 when
+      // the model has no routed experts; the key and value stay as today.
+      const bool dense_fp5 = !weights.config.is_moe;
       if (!ValidateTensor(l.attn_q, 2 * attention_size * hidden_size,
                           TensorRole::kProjection, prefix + "attn_q.weight",
-                          error_msg, hidden_size) ||
+                          error_msg, hidden_size, dense_fp5) ||
           !ValidateTensor(l.attn_k, kv_size * hidden_size,
                           TensorRole::kProjection, prefix + "attn_k.weight",
                           error_msg, hidden_size) ||
@@ -1577,7 +1600,7 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
           !ValidateTensor(l.attn_output, hidden_size * attention_size,
                           TensorRole::kProjection,
                           prefix + "attn_output.weight", error_msg,
-                          attention_size) ||
+                          attention_size, dense_fp5) ||
           !ValidateTensor(l.attn_q_norm, weights.config.head_dim,
                           TensorRole::kNorm, prefix + "attn_q_norm.weight",
                           error_msg) ||
@@ -1590,12 +1613,15 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
       const std::size_t qkv_size = weights.config.SsmQkvSize();
       const std::size_t inner_size = weights.config.ssm_inner_size;
       const std::size_t rank = weights.config.ssm_time_step_rank;
+      // The DeltaNet input pair and the output projection may be ROCmFP5
+      // when the model has no routed experts; the controls stay F32.
+      const bool dense_fp5 = !weights.config.is_moe;
       if (!ValidateTensor(l.attn_qkv, qkv_size * hidden_size,
                           TensorRole::kProjection, prefix + "attn_qkv.weight",
-                          error_msg, hidden_size) ||
+                          error_msg, hidden_size, dense_fp5) ||
           !ValidateTensor(l.attn_gate, inner_size * hidden_size,
                           TensorRole::kProjection, prefix + "attn_gate.weight",
-                          error_msg, hidden_size) ||
+                          error_msg, hidden_size, dense_fp5) ||
           !ValidateTensor(l.ssm_a, rank, TensorRole::kSsmParameter,
                           prefix + "ssm_a", error_msg) ||
           !ValidateTensor(l.ssm_conv1d,
@@ -1615,7 +1641,7 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
                           error_msg) ||
           !ValidateTensor(l.ssm_out, hidden_size * inner_size,
                           TensorRole::kProjection, prefix + "ssm_out.weight",
-                          error_msg, inner_size)) {
+                          error_msg, inner_size, dense_fp5)) {
         return std::nullopt;
       }
     }

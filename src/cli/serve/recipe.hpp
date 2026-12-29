@@ -227,6 +227,9 @@ struct ModelHeaderFacts {
   std::uint64_t layout_id = 0;
   std::string name;
   std::string base_name;
+  // The layout of the same file with its ROCmFP5 Flint attention matrices
+  // counted as Q8_0; layout_id for every other file.
+  std::uint64_t recipe_layout_id = 0;
 };
 std::optional<ModelHeaderFacts> ReadModelHeaderFacts(
     const std::string& model_path, std::string* err = nullptr);

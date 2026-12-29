@@ -7,11 +7,13 @@
 #include <cstring>
 #include <utility>
 
+#include "src/core/env.hpp"
 #include "src/models/gemma4/draft_words.hpp"
 #include "src/models/gemma4/hip/gemma4_attention.hpp"
 #include "src/models/gemma4/hip/gemma4_moe.hpp"
 #include "src/models/gemma4/hip/gemma4_mtp.hpp"
 #include "src/models/gemma4/hip/gemma4_ops.hpp"
+#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
@@ -122,6 +124,22 @@ __global__ void MtpMapIdsKernel(const std::uint32_t* __restrict__ index,
 /// x[i] = src[i] (device copy of the fed hidden row into the concat input).
 bool DevCopyAsync(void* d, const void* s, std::size_t n, hipStream_t st) {
   return hipMemcpyAsync(d, s, n, hipMemcpyDeviceToDevice, st) == hipSuccess;
+}
+
+/// SUPERROC_G4_MTP_BLOCK4 (read once): which Q8_0 matrices of the drafter are
+/// replaced at load by 4-bit copies. 1 is the feed-forward of every block, 2
+/// (the default) adds Q, the attention output and both projections, 0 keeps
+/// the file's own. The copies only steer what is drafted: the target checks
+/// every drafted token.
+int MtpBlock4Level() {
+  static const int level = [] {
+    const char* value = core::GetEnv("SUPERROC_G4_MTP_BLOCK4");
+    if (value == nullptr || value[0] == '\0') {
+      return 2;
+    }
+    return value[0] == '0' ? 0 : (value[0] == '1' ? 1 : 2);
+  }();
+  return level;
 }
 
 struct DevMat {
@@ -302,6 +320,41 @@ struct MtpGpu::Impl {
     return d->p != nullptr &&
            hipMemcpy(d->p, t.data, bytes, hipMemcpyHostToDevice) == hipSuccess;
   }
+  /// Upload(), then the 4-bit copy (17 bytes for 32 weights) in place of the
+  /// Q8_0 matrix when `shrink` is set. A matrix the copy does not cover, or
+  /// one without room for it, stays as it is.
+  bool UploadDraft(const TensorRef& t, bool shrink, DevMat* d) {
+    if (!shrink || t.type != GgmlType::kQ8_0 || t.rows == 0 || t.cols == 0 ||
+        t.cols % 32 != 0) {
+      return Upload(t, d);
+    }
+    const std::size_t count =
+        static_cast<std::size_t>(t.rows) * static_cast<std::size_t>(t.cols);
+    const std::size_t bytes = t.SizeBytes();
+    void* staged = nullptr;
+    if (hipMalloc(&staged, bytes) != hipSuccess) {
+      return Upload(t, d);
+    }
+    void* copy = Alloc(count / 32 * 17);
+    const bool ok = copy != nullptr &&
+                    hipMemcpy(staged, t.data, bytes,
+                              hipMemcpyHostToDevice) == hipSuccess;
+    if (ok) {
+      superroc::hip::kernels::LaunchDFlashQuantizeQ8_0ToRocmFp4Fast(
+          staged, copy, count, nullptr);
+    }
+    const bool done = ok && hipDeviceSynchronize() == hipSuccess;
+    (void)hipFree(staged);
+    if (!done) {
+      return Upload(t, d);
+    }
+    d->p = copy;
+    d->type = GgmlType::kQ4_0_ROCMFP4_FAST;
+    d->rows = static_cast<std::size_t>(t.rows);
+    d->cols = static_cast<std::size_t>(t.cols);
+    weight_bytes += count / 32 * 17;
+    return true;
+  }
   float* UploadVec(const VectorRef& v) {
     const std::size_t n = static_cast<std::size_t>(v.tensor.cols);
     float* p = AllocF(n);
@@ -311,6 +364,18 @@ struct MtpGpu::Impl {
       return nullptr;
     }
     return p;
+  }
+
+  /// The feed-forward of one block: all three as 4-bit copies or none.
+  bool UploadFfn(const MtpLayerWeights& s, bool shrink, DevBlock* l) {
+    if (shrink && UploadDraft(s.ffn_gate, true, &l->gate) &&
+        UploadDraft(s.ffn_up, true, &l->up) &&
+        UploadDraft(s.ffn_down, true, &l->down) &&
+        l->gate.type == l->up.type && l->up.type == l->down.type) {
+      return true;
+    }
+    return Upload(s.ffn_gate, &l->gate) && Upload(s.ffn_up, &l->up) &&
+           Upload(s.ffn_down, &l->down);
   }
 
   void Gemv(const DevMat& m, const float* in, float* out, hipStream_t st) {
@@ -442,7 +507,11 @@ struct MtpGpu::Impl {
       Trace(attn_out, tr_block_attn_out + at * H, H, st);
       superroc::hip::LaunchRMSNorm(attn_out, l.ffn_norm, m, H, c.rms_eps, st);
       Trace(m, tr_block_m + at * H, H, st);
-      if (Gemma4DenseGeluDecode(Gemma4WeightType::kQ8_0, l.gate.p, l.up.p,
+      // The three matrices always have one type: UploadFfn() sees to it.
+      const Gemma4WeightType ffn_type = l.gate.type == GgmlType::kQ8_0
+                                            ? Gemma4WeightType::kQ8_0
+                                            : Gemma4WeightType::kQ4_0Rocmfp4Fast;
+      if (Gemma4DenseGeluDecode(ffn_type, l.gate.p, l.up.p,
                                 l.down.p, m, static_cast<std::uint32_t>(H),
                                 c.feed_forward_length, f,
                                 st) != Gemma4Status::kOk) {
@@ -500,9 +569,10 @@ std::unique_ptr<MtpGpu> MtpGpu::Load(const std::string& path,
   impl->w = std::move(*w);
   Impl& m = *impl;
   const MtpConfig& c = m.w.config;
+  const int block4 = MtpBlock4Level();
   bool ok = m.Upload(m.w.token_embd, &m.head) &&
-            m.Upload(m.w.pre_projection, &m.pre) &&
-            m.Upload(m.w.post_projection, &m.post);
+            m.UploadDraft(m.w.pre_projection, block4 >= 2, &m.pre) &&
+            m.UploadDraft(m.w.post_projection, block4 >= 2, &m.post);
   m.output_norm = m.UploadVec(m.w.output_norm);
   m.rope_freqs = m.UploadVec(m.w.rope_freqs);
   m.rot_pairs = Gemma4RotatingPairs(
@@ -514,9 +584,9 @@ std::unique_ptr<MtpGpu> MtpGpu::Load(const std::string& path,
     DevBlock l;
     l.sliding = s.sliding;
     l.head_dim = c.HeadDim(b);
-    ok = m.Upload(s.attn_q, &l.q) && m.Upload(s.attn_output, &l.o) &&
-         m.Upload(s.ffn_gate, &l.gate) && m.Upload(s.ffn_up, &l.up) &&
-         m.Upload(s.ffn_down, &l.down);
+    ok = m.UploadDraft(s.attn_q, block4 >= 2, &l.q) &&
+         m.UploadDraft(s.attn_output, block4 >= 2, &l.o) &&
+         m.UploadFfn(s, block4 >= 1, &l);
     l.attn_norm = m.UploadVec(s.attn_norm);
     l.q_norm = m.UploadVec(s.attn_q_norm);
     l.post_attention_norm = m.UploadVec(s.post_attention_norm);

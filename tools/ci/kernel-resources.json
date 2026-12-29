@@ -433,6 +433,34 @@
   "_ZL9mul_mat_qIL9ggml_type8ELi8ELb1ELb1ELb0EEvPKcPKiS4_S4_PfS5_15HIP_vector_typeIjLj3EEiiiiiS7_S7_iiiS7_S7_iiiS7_S2_lPKfS9_S5_P6__halff": {
    "max_scratch": 16
   },
+  "_ZN15superroc_fp4_ks30superroc_q8_k_gemv_verify_listILi2EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 20,
+   "comment": "Q8_0 rows-verify list, 2 rows; superroc_fp4_gemv_q8.hip; vgpr 91, spill 0 (private arrays kept in scratch, not a spill)"
+  },
+  "_ZN15superroc_fp4_ks30superroc_q8_k_gemv_verify_listILi3EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 12,
+   "comment": "Q8_0 rows-verify list, 3 rows; superroc_fp4_gemv_q8.hip; vgpr 90, spill 0 (private arrays kept in scratch, not a spill)"
+  },
+  "_ZN15superroc_fp4_ks30superroc_q8_k_gemv_verify_listILi4EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 12,
+   "comment": "Q8_0 rows-verify list, 4 rows; superroc_fp4_gemv_q8.hip; vgpr 98, spill 0 (private arrays kept in scratch, not a spill)"
+  },
+  "_ZN15superroc_fp4_ks30superroc_q8_k_gemv_verify_listILi5EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 32,
+   "comment": "Q8_0 rows-verify list, 5 rows; superroc_fp4_gemv_q8.hip; vgpr 119, spill 0 (private arrays kept in scratch, not a spill)"
+  },
+  "_ZN15superroc_fp4_ks30superroc_q8_k_gemv_verify_listILi6EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 12,
+   "comment": "Q8_0 rows-verify list, 6 rows; superroc_fp4_gemv_q8.hip; vgpr 126, spill 0 (private arrays kept in scratch, not a spill)"
+  },
+  "_ZN15superroc_fp4_ks30superroc_q8_k_gemv_verify_listILi7EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 48,
+   "comment": "Q8_0 rows-verify list, 7 rows; superroc_fp4_gemv_q8.hip; vgpr 192, spill 11"
+  },
+  "_ZN15superroc_fp4_ks30superroc_q8_k_gemv_verify_listILi8EEEvi29superroc_fp4_verify_list_itemS1_S1_S1_S1_S1_": {
+   "max_scratch": 156,
+   "comment": "Q8_0 rows-verify list, 8 rows; superroc_fp4_gemv_q8.hip; vgpr 192, spill 58"
+  },
   "_ZN8superroc3hip12_GLOBAL__N_122PrefillConvStateKernelEPKfPfjjjj": {
    "max_scratch": 32,
    "comment": "Inkling 2 prefill conv-state update; inkling2_prefill.hip; vgpr 9, spill 0 (private arrays kept in scratch, not a spill)"
@@ -1023,6 +1051,15 @@
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE100ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
    "max_scratch": 48
   },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE136ELi256ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 48
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE136ELi256ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 48
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE136ELi256ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE0ELb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 48
+  },
   "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE101ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
    "max_scratch": 256
   },
@@ -1119,6 +1156,42 @@
   "_ZN8superroc6models6gemma43gpu12_GLOBAL__N_116FullVerifyKernelILi4EEEvNS3_14FullVerifyArgsE": {
    "max_scratch": 80,
    "comment": "Already in v0.26.9 with the release compiler (ROCm 7.2.4), with the same scratch or more."
+  },
+  "_ZN12_GLOBAL__N_116InkMoeWideDownQ8ILb0ELi4EEEvPKhPKaPKfPfPKi": {
+   "max_scratch": 480,
+   "comment": "ink-q8 Q8_0 fused expert routes (remap Q8 launch, wide gate/down Q8)"
+  },
+  "_ZN12_GLOBAL__N_116InkMoeWideDownQ8ILb1ELi4EEEvPKhPKaPKfPfPKi": {
+   "max_scratch": 464,
+   "comment": "ink-q8 Q8_0 fused expert routes (remap Q8 launch, wide gate/down Q8)"
+  },
+  "_ZN12_GLOBAL__N_116InkMoeWideDownQ8ILb1ELi8EEEvPKhPKaPKfPfPKi": {
+   "max_scratch": 464,
+   "comment": "ink-q8 Q8_0 fused expert routes (remap Q8 launch, wide gate/down Q8)"
+  },
+  "_ZN12_GLOBAL__N_120InkMoeWideGatePlanQ8ILi2ELb0ELi4ELi16ELb0EEEvPKhmPKiPKaPKfPaPfiiff": {
+   "max_scratch": 340,
+   "comment": "ink-q8 Q8_0 fused expert routes (remap Q8 launch, wide gate/down Q8)"
+  },
+  "_ZN12_GLOBAL__N_120InkMoeWideGatePlanQ8ILi2ELb0ELi4ELi16ELb1EEEvPKhmPKiPKaPKfPaPfiiff": {
+   "max_scratch": 340,
+   "comment": "ink-q8 Q8_0 fused expert routes (remap Q8 launch, wide gate/down Q8)"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE8ELi128ELi128ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256,
+   "comment": "ink-q8 Q8_0 fused expert routes (remap Q8 launch, wide gate/down Q8)"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE8ELi128ELi16ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256,
+   "comment": "ink-q8 Q8_0 fused expert routes (remap Q8 launch, wide gate/down Q8)"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE8ELi128ELi48ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256,
+   "comment": "ink-q8 Q8_0 fused expert routes (remap Q8 launch, wide gate/down Q8)"
+  },
+  "_ZN8superroc6models17qwen38_flash_next4rocm12_GLOBAL__N_119RoutedF16GEMMKernelILNS2_10WeightTypeE8ELi128ELi64ELi2ELb0ELb0ELb0ELNS2_17RoutedF16EpilogueE1ELb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0ELb0ELb0ELj0ELj0ELb0ELb0EEEvPKvPK6__halfPKiSD_SD_SD_PKfPfPS9_mmS8_iffmm": {
+   "max_scratch": 256,
+   "comment": "ink-q8 Q8_0 fused expert routes (remap Q8 launch, wide gate/down Q8)"
   }
  },
  "fewer_waves": {

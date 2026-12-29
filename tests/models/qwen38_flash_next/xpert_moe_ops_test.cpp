@@ -23,6 +23,7 @@
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/xpert_moe.hpp"
+#include "tests/testing/or_inf.hpp"
 #include "tests/testing/step_set.hpp"
 
 extern "C" int superroc_fp4_plan33_compare(const int*, int, int,
@@ -1427,6 +1428,1193 @@ int CheckFp5Q5(hipStream_t stream) {
   return failures;
 }
 
+int FloatSteps(float a, float b) {
+  if (std::memcmp(&a, &b, 4) == 0)
+    return 0;
+  if (!std::isfinite(a) || !std::isfinite(b))
+    return 1000;
+  float x = a;
+  for (int n = 1; n <= 2; ++n) {
+    x = std::nextafterf(x, b);
+    if (std::memcmp(&x, &b, 4) == 0)
+      return n;
+  }
+  return 3;
+}
+
+std::vector<std::uint8_t> SliceExpertBytes(const std::vector<std::uint8_t>& w,
+                                           const std::vector<int>& keep,
+                                           std::size_t rows_per,
+                                           std::size_t row_bytes) {
+  const std::size_t one = rows_per * row_bytes;
+  std::vector<std::uint8_t> out(keep.size() * one + SUPERROC_FP4_TAIL_PAD);
+  for (std::size_t i = 0; i < keep.size(); ++i) {
+    std::memcpy(out.data() + i * one,
+                w.data() + static_cast<std::size_t>(keep[i]) * one, one);
+  }
+  return out;
+}
+
+int CheckPlacedFfn(hipStream_t stream) {
+  constexpr int k = 2048, ff = 512, experts = 256, used = 8, group = 2;
+  constexpr int low = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+  constexpr int high = SUPERROC_FP4_Q5_0_ROCMFP5;
+  std::uint32_t seed = 0x71ACEF11U;
+  const size_t rb_k_lo = superroc_fp4_row_bytes(low, k);
+  const size_t rb_ff_lo = superroc_fp4_row_bytes(low, ff);
+  const size_t rb_k_hi = superroc_fp4_row_bytes(high, k);
+  const size_t rb_ff_hi = superroc_fp4_row_bytes(high, ff);
+  auto gate_lo_h = MakeWeights(low, (size_t)experts * ff, k, seed + 1);
+  auto up_lo_h = MakeWeights(low, (size_t)experts * ff, k, seed + 2);
+  auto down_lo_h = MakeWeights(low, (size_t)experts * k, ff, seed + 3);
+  auto gate_hi_h = MakeWeights(high, (size_t)experts * ff, k, seed + 4);
+  auto up_hi_h = MakeWeights(high, (size_t)experts * ff, k, seed + 5);
+  auto down_hi_h = MakeWeights(high, (size_t)experts * k, ff, seed + 6);
+
+  std::vector<int> low_of(experts, 0), keep_lo, keep_hi;
+  std::vector<int> place_low(experts, SUPERROC_FP4_NO_EXPERT);
+  std::vector<int> place_high(experts, SUPERROC_FP4_NO_EXPERT);
+  int n_low = 0, n_high = 0;
+  for (int e = 0; e < experts; ++e) {
+    if (NextRandom(&seed) & 1u) {
+      low_of[e] = 1;
+      place_low[e] = n_low++;
+      keep_lo.push_back(e);
+    }
+  }
+  if (n_low == 0 || n_low == experts) {
+    low_of.assign(experts, 0);
+    keep_lo.clear();
+    keep_hi.clear();
+    n_low = n_high = 0;
+    place_low.assign(experts, SUPERROC_FP4_NO_EXPERT);
+    place_high.assign(experts, SUPERROC_FP4_NO_EXPERT);
+    for (int e = 0; e < experts; ++e) {
+      if (e < experts / 2) {
+        low_of[e] = 1;
+        place_low[e] = n_low++;
+        keep_lo.push_back(e);
+      }
+    }
+  }
+  for (int e = 0; e < experts; ++e) {
+    if (!low_of[e]) {
+      place_high[e] = n_high++;
+      keep_hi.push_back(e);
+    }
+  }
+
+  auto gate_lo_c = SliceExpertBytes(gate_lo_h, keep_lo, ff, rb_k_lo);
+  auto up_lo_c = SliceExpertBytes(up_lo_h, keep_lo, ff, rb_k_lo);
+  auto down_lo_c = SliceExpertBytes(down_lo_h, keep_lo, k, rb_ff_lo);
+  auto gate_hi_c = SliceExpertBytes(gate_hi_h, keep_hi, ff, rb_k_hi);
+  auto up_hi_c = SliceExpertBytes(up_hi_h, keep_hi, ff, rb_k_hi);
+  auto down_hi_c = SliceExpertBytes(down_hi_h, keep_hi, k, rb_ff_hi);
+
+  uint8_t* gate_lo_f = Upload(gate_lo_h);
+  uint8_t* up_lo_f = Upload(up_lo_h);
+  uint8_t* down_lo_f = Upload(down_lo_h);
+  uint8_t* gate_hi_f = Upload(gate_hi_h);
+  uint8_t* up_hi_f = Upload(up_hi_h);
+  uint8_t* down_hi_f = Upload(down_hi_h);
+  uint8_t* gate_lo = Upload(gate_lo_c);
+  uint8_t* up_lo = Upload(up_lo_c);
+  uint8_t* down_lo = Upload(down_lo_c);
+  uint8_t* gate_hi = Upload(gate_hi_c);
+  uint8_t* up_hi = Upload(up_hi_c);
+  uint8_t* down_hi = Upload(down_hi_c);
+  auto group_w = [&](uint8_t* w, int type, size_t rows, int cols) {
+    if (superroc_fp4_group_rows(w, type, rows, cols, group, stream) != 0)
+      throw std::runtime_error("group rows");
+  };
+  group_w(gate_lo_f, low, (size_t)experts * ff, k);
+  group_w(up_lo_f, low, (size_t)experts * ff, k);
+  group_w(down_lo_f, low, (size_t)experts * k, ff);
+  group_w(gate_hi_f, high, (size_t)experts * ff, k);
+  group_w(up_hi_f, high, (size_t)experts * ff, k);
+  group_w(down_hi_f, high, (size_t)experts * k, ff);
+  group_w(gate_lo, low, keep_lo.size() * ff, k);
+  group_w(up_lo, low, keep_lo.size() * ff, k);
+  group_w(down_lo, low, keep_lo.size() * k, ff);
+  group_w(gate_hi, high, keep_hi.size() * ff, k);
+  group_w(up_hi, high, keep_hi.size() * ff, k);
+  group_w(down_hi, high, keep_hi.size() * k, ff);
+  CheckHip(hipStreamSynchronize(stream), "group sync");
+
+  int* d_place_low = Upload(place_low);
+  int* d_place_high = Upload(place_high);
+  std::vector<int> none_low(experts, SUPERROC_FP4_NO_EXPERT);
+  std::vector<int> none_high(experts, SUPERROC_FP4_NO_EXPERT);
+  int* d_none_low = Upload(none_low);
+  int* d_none_high = Upload(none_high);
+
+  int failures = 0;
+  const int ms[] = {1, 2, 3, 4, 5, 6, 7, 8, 33};
+  for (int m : ms) {
+    std::vector<float> x((size_t)m * k);
+    for (float& v : x)
+      v = (UnitRandom(&seed) - 0.5f) * 4.f;
+    std::vector<int> ids((size_t)m * used);
+    std::vector<float> wts(ids.size());
+    for (int t = 0; t < m; ++t) {
+      std::vector<int> chosen;
+      chosen.push_back(SUPERROC_FP4_NO_EXPERT);
+      while ((int)chosen.size() < used) {
+        int e = (int)(NextRandom(&seed) % (uint32_t)experts);
+        if (std::find(chosen.begin(), chosen.end(), e) == chosen.end())
+          chosen.push_back(e);
+      }
+      for (int i = 0; i < used; ++i) {
+        ids[(size_t)t * used + i] = chosen[i];
+        wts[(size_t)t * used + i] = chosen[i] == SUPERROC_FP4_NO_EXPERT
+                                        ? 0.f
+                                        : 0.02f + UnitRandom(&seed) * 0.3f;
+      }
+    }
+    // A slot without an expert has the weight 0: the down kernels of the
+    // read-once route look at the weight, not at the id.
+    std::vector<float> wts_lo = wts, wts_hi = wts;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const bool any = ids[i] != SUPERROC_FP4_NO_EXPERT;
+      wts_lo[i] = any && low_of[ids[i]] ? wts[i] : 0.f;
+      wts_hi[i] = any && !low_of[ids[i]] ? wts[i] : 0.f;
+    }
+    std::vector<int> ids_lo = ids, ids_hi = ids;
+    for (int& e : ids_lo) {
+      if (e != SUPERROC_FP4_NO_EXPERT && !low_of[e])
+        e = SUPERROC_FP4_NO_EXPERT;
+    }
+    for (int& e : ids_hi) {
+      if (e != SUPERROC_FP4_NO_EXPERT && low_of[e])
+        e = SUPERROC_FP4_NO_EXPERT;
+    }
+
+    float* x_d = Upload(x);
+    int* ids_d = Upload(ids);
+    int* ids_lo_d = Upload(ids_lo);
+    int* ids_hi_d = Upload(ids_hi);
+    float* w_d = Upload(wts);
+    float* w_lo_d = Upload(wts_lo);
+    float* w_hi_d = Upload(wts_hi);
+    int8_t* xq = nullptr;
+    float* xd = nullptr;
+    int8_t* hq = nullptr;
+    float* hd = nullptr;
+    float* y = nullptr;
+    int* rc = nullptr;
+    const size_t hn = (size_t)m * used * ff;
+    CheckHip(hipMalloc((void**)&xq, x.size()), "placed xq");
+    CheckHip(hipMalloc((void**)&xd, x.size() / 32 * 4), "placed xd");
+    CheckHip(hipMalloc((void**)&hq, hn), "placed hq");
+    CheckHip(hipMalloc((void**)&hd, hn / 32 * 4), "placed hd");
+    CheckHip(hipMalloc((void**)&y, x.size() * 4), "placed y");
+    CheckHip(hipHostMalloc((void**)&rc, sizeof(int)), "placed rc");
+    *rc = 0;
+    if (m <= 8) {
+      if (superroc_fp4_quant_to(x_d, m, k, xq, xd, stream) != 0)
+        throw std::runtime_error("placed quant");
+    } else {
+      const int nb = m * k / 32;
+      // 33 rows sit past quant_to; the placed FFN quantises x itself.
+      (void)nb;
+    }
+
+    std::vector<int8_t> hq_ref_lo(hn), hq_ref_hi(hn), hq_got(hn);
+    std::vector<float> hd_ref_lo(hn / 32), hd_ref_hi(hn / 32), hd_got(hn / 32);
+    std::vector<float> y_lo(x.size()), y_hi(x.size()), y_got(x.size());
+
+    auto download_hq = [&](std::vector<int8_t>& q, std::vector<float>& d) {
+      CheckHip(hipMemcpy(q.data(), hq, hn, hipMemcpyDeviceToHost), "hq down");
+      CheckHip(hipMemcpy(d.data(), hd, hn / 32 * 4, hipMemcpyDeviceToHost),
+               "hd down");
+    };
+
+    if (m <= 3) {
+      CheckHip(hipMemsetAsync(hq, 0, hn, stream), "hq zero lo");
+      CheckHip(hipMemsetAsync(hd, 0, hn / 32 * 4, stream), "hd zero lo");
+      if (superroc_xpert_moe_ffn48(low, gate_lo_f, up_lo_f, down_lo_f, xq, xd,
+                                   ids_lo_d, w_d, m, used, experts, k, ff, 0.f,
+                                   y, hq, hd, rc, group, 4, stream,
+                                   nullptr) != 0)
+        throw std::runtime_error("placed xpert low ref");
+      CheckHip(hipStreamSynchronize(stream), "xpert low sync");
+      download_hq(hq_ref_lo, hd_ref_lo);
+      CheckHip(
+          hipMemcpy(y_lo.data(), y, y_lo.size() * 4, hipMemcpyDeviceToHost),
+          "y low");
+      CheckHip(hipMemsetAsync(hq, 0, hn, stream), "hq zero hi");
+      CheckHip(hipMemsetAsync(hd, 0, hn / 32 * 4, stream), "hd zero hi");
+      if (superroc_xpert_moe_ffn48(high, gate_hi_f, up_hi_f, down_hi_f, xq, xd,
+                                   ids_hi_d, w_d, m, used, experts, k, ff, 0.f,
+                                   y, hq, hd, rc, group, 4, stream,
+                                   nullptr) != 0)
+        throw std::runtime_error("placed xpert high ref");
+      CheckHip(hipStreamSynchronize(stream), "xpert high sync");
+      download_hq(hq_ref_hi, hd_ref_hi);
+      CheckHip(
+          hipMemcpy(y_hi.data(), y, y_hi.size() * 4, hipMemcpyDeviceToHost),
+          "y high");
+      CheckHip(hipMemsetAsync(hq, 0, hn, stream), "hq zero placed");
+      CheckHip(hipMemsetAsync(hd, 0, hn / 32 * 4, stream), "hd zero placed");
+      if (superroc_xpert_moe_placed(low, gate_lo, up_lo, down_lo, d_place_low,
+                                    high, gate_hi, up_hi, down_hi, d_place_high,
+                                    xq, xd, ids_d, w_d, m, used, experts, k, ff,
+                                    0.f, y, hq, hd, rc, group, 0, stream) != 0)
+        throw std::runtime_error("placed xpert launch");
+      CheckHip(hipStreamSynchronize(stream), "placed xpert sync");
+      download_hq(hq_got, hd_got);
+      CheckHip(
+          hipMemcpy(y_got.data(), y, y_got.size() * 4, hipMemcpyDeviceToHost),
+          "y placed");
+    } else {
+      auto run_grouped = [&](int type, uint8_t* g, uint8_t* u, uint8_t* d,
+                             int* idp, const float* wdp,
+                             std::vector<float>& yout,
+                             std::vector<int8_t>& qout,
+                             std::vector<float>& dout) {
+        CheckHip(hipMemsetAsync(y, 0, x.size() * 4, stream), "y zero");
+        const int8_t* qin = m <= 8 ? xq : nullptr;
+        const float* din = m <= 8 ? xd : nullptr;
+        if (superroc_fp4_expert_ffn_grouped(type, g, u, d, x_d, idp, wdp, m,
+                                            used, experts, k, ff, 0.f, y, qin,
+                                            din, group, stream) != 0)
+          throw std::runtime_error("placed grouped ref");
+        CheckHip(hipStreamSynchronize(stream), "grouped ref sync");
+        CheckHip(
+            hipMemcpy(yout.data(), y, yout.size() * 4, hipMemcpyDeviceToHost),
+            "y grouped");
+        if (superroc_fp4_q8m_peek(qout.data(), dout.data(), (int)hn) != 0)
+          throw std::runtime_error("q8m peek");
+      };
+      if (m <= 8) {
+        run_grouped(low, gate_lo_f, up_lo_f, down_lo_f, ids_lo_d, w_lo_d, y_lo,
+                    hq_ref_lo, hd_ref_lo);
+        if (superroc_fp5_once_supported(m, used, experts, k, ff, group) != 0) {
+          run_grouped(high, gate_hi_f, up_hi_f, down_hi_f, ids_hi_d, w_hi_d,
+                      y_hi, hq_ref_hi, hd_ref_hi);
+        } else {
+          if (superroc_fp4_expert_ffn_placed(
+                  low, gate_lo, up_lo, down_lo, d_none_low, high, gate_hi,
+                  up_hi, down_hi, d_place_high, x_d, ids_d, w_d, m, used,
+                  experts, k, ff, 0.f, y, xq, xd, group, 0,
+                  stream) != SUPERROC_FP4_OK)
+            throw std::runtime_error("placed high-only");
+          CheckHip(hipStreamSynchronize(stream), "high-only sync");
+          CheckHip(
+              hipMemcpy(y_hi.data(), y, y_hi.size() * 4, hipMemcpyDeviceToHost),
+              "y high-only");
+          if (superroc_fp4_q8m_peek(hq_ref_hi.data(), hd_ref_hi.data(),
+                                    (int)hn) != 0)
+            throw std::runtime_error("q8m peek high");
+        }
+      } else {
+        auto run_one = [&](const int* plow, const int* phigh,
+                           std::vector<float>& yout, std::vector<int8_t>& qout,
+                           std::vector<float>& dout) {
+          if (superroc_fp4_expert_ffn_placed(
+                  low, gate_lo, up_lo, down_lo, plow, high, gate_hi, up_hi,
+                  down_hi, phigh, x_d, ids_d, w_d, m, used, experts, k, ff, 0.f,
+                  y, nullptr, nullptr, group, 0, stream) != SUPERROC_FP4_OK)
+            throw std::runtime_error("placed 33 one level");
+          CheckHip(hipStreamSynchronize(stream), "placed 33 sync");
+          CheckHip(
+              hipMemcpy(yout.data(), y, yout.size() * 4, hipMemcpyDeviceToHost),
+              "y 33");
+          if (superroc_fp4_q8m_peek(qout.data(), dout.data(), (int)hn) != 0)
+            throw std::runtime_error("q8m peek 33");
+        };
+        run_one(d_place_low, d_none_high, y_lo, hq_ref_lo, hd_ref_lo);
+        run_one(d_none_low, d_place_high, y_hi, hq_ref_hi, hd_ref_hi);
+      }
+      const int8_t* qin = m <= 8 ? xq : nullptr;
+      const float* din = m <= 8 ? xd : nullptr;
+      if (superroc_fp4_expert_ffn_placed(
+              low, gate_lo, up_lo, down_lo, d_place_low, high, gate_hi, up_hi,
+              down_hi, d_place_high, x_d, ids_d, w_d, m, used, experts, k, ff,
+              0.f, y, qin, din, group, 0, stream) != SUPERROC_FP4_OK)
+        throw std::runtime_error("placed grouped launch");
+      CheckHip(hipStreamSynchronize(stream), "placed grouped sync");
+      CheckHip(
+          hipMemcpy(y_got.data(), y, y_got.size() * 4, hipMemcpyDeviceToHost),
+          "y placed grouped");
+      if (superroc_fp4_q8m_peek(hq_got.data(), hd_got.data(), (int)hn) != 0)
+        throw std::runtime_error("q8m peek placed");
+    }
+
+    std::vector<int8_t> hq_f1(hn);
+    std::vector<float> hd_f1(hn / 32), y_f1(x.size());
+    *rc = 0;
+    if (m <= 3) {
+      CheckHip(hipMemsetAsync(hq, 0, hn, stream), "hq zero fused");
+      CheckHip(hipMemsetAsync(hd, 0, hn / 32 * 4, stream), "hd zero fused");
+      if (superroc_xpert_moe_placed(low, gate_lo, up_lo, down_lo, d_place_low,
+                                    high, gate_hi, up_hi, down_hi, d_place_high,
+                                    xq, xd, ids_d, w_d, m, used, experts, k, ff,
+                                    0.f, y, hq, hd, rc, group, 1, stream) != 0)
+        throw std::runtime_error("placed xpert fused launch");
+      CheckHip(hipStreamSynchronize(stream), "placed xpert fused sync");
+      download_hq(hq_f1, hd_f1);
+      CheckHip(
+          hipMemcpy(y_f1.data(), y, y_f1.size() * 4, hipMemcpyDeviceToHost),
+          "y placed fused");
+    } else {
+      const int8_t* qin1 = m <= 8 ? xq : nullptr;
+      const float* din1 = m <= 8 ? xd : nullptr;
+      if (superroc_fp4_expert_ffn_placed(
+              low, gate_lo, up_lo, down_lo, d_place_low, high, gate_hi, up_hi,
+              down_hi, d_place_high, x_d, ids_d, w_d, m, used, experts, k, ff,
+              0.f, y, qin1, din1, group, 1, stream) != SUPERROC_FP4_OK)
+        throw std::runtime_error("placed grouped fused launch");
+      CheckHip(hipStreamSynchronize(stream), "placed grouped fused sync");
+      CheckHip(
+          hipMemcpy(y_f1.data(), y, y_f1.size() * 4, hipMemcpyDeviceToHost),
+          "y placed grouped fused");
+      if (superroc_fp4_q8m_peek(hq_f1.data(), hd_f1.data(), (int)hn) != 0)
+        throw std::runtime_error("q8m peek placed fused");
+    }
+
+    size_t bad_hq = 0, bad_hd = 0, bad_y = 0;
+    for (int t = 0; t < m; ++t) {
+      for (int s = 0; s < used; ++s) {
+        const int e = ids[(size_t)t * used + s];
+        if (e == SUPERROC_FP4_NO_EXPERT)
+          continue;
+        const size_t off = ((size_t)t * used + s) * ff;
+        const auto& qref = low_of[e] ? hq_ref_lo : hq_ref_hi;
+        const auto& dref = low_of[e] ? hd_ref_lo : hd_ref_hi;
+        bad_hq += std::memcmp(hq_got.data() + off, qref.data() + off, ff) != 0;
+        bad_hd += std::memcmp(hd_got.data() + off / 32, dref.data() + off / 32,
+                              (ff / 32) * 4) != 0;
+      }
+    }
+    // A row's experts are added in the order of the launch's plan, which is not
+    // the order of a launch that holds one level only: the sums may differ by
+    // rounding, measured against the size of the row's values.
+    double worst = 0.0;
+    for (int t = 0; t < m; ++t) {
+      double scale = 0.0;
+      for (int c = 0; c < k; ++c) {
+        const size_t i = (size_t)t * k + c;
+        scale = std::max(
+            {scale, std::fabs((double)y_lo[i]), std::fabs((double)y_hi[i])});
+      }
+      for (int c = 0; c < k; ++c) {
+        const size_t i = (size_t)t * k + c;
+        const double off =
+            std::fabs((double)y_got[i] - ((double)y_lo[i] + (double)y_hi[i]));
+        worst = std::max(worst, superroc::test::OrInf(off / scale));
+        bad_y += !(off <= 1e-6 * scale);
+      }
+    }
+    // Fused (one launch per stage) against unfused (two): hq/hd identical,
+    // y within rounding of the row's largest value.
+    for (int t = 0; t < m; ++t) {
+      for (int s = 0; s < used; ++s) {
+        const size_t off = ((size_t)t * used + s) * ff;
+        bad_hq += std::memcmp(hq_f1.data() + off, hq_got.data() + off, ff) != 0;
+        bad_hd += std::memcmp(hd_f1.data() + off / 32, hd_got.data() + off / 32,
+                              (ff / 32) * 4) != 0;
+      }
+    }
+    for (int t = 0; t < m; ++t) {
+      double scale = 0.0;
+      for (int c = 0; c < k; ++c) {
+        const size_t i = (size_t)t * k + c;
+        scale = std::max(scale, std::fabs((double)y_got[i]));
+      }
+      for (int c = 0; c < k; ++c) {
+        const size_t i = (size_t)t * k + c;
+        const double off = std::fabs((double)y_f1[i] - (double)y_got[i]);
+        const double rel = scale > 0.0 ? off / scale : off;
+        worst = std::max(worst, superroc::test::OrInf(rel));
+        bad_y += !(off <= 1e-6 * scale);
+      }
+    }
+    const bool ok = bad_hq == 0 && bad_hd == 0 && bad_y == 0;
+    std::printf("%s placed FFN m=%d hq %zu hd %zu y %zu worst %.2e\n",
+                ok ? "PASS" : "FAIL", m, bad_hq, bad_hd, bad_y, worst);
+    failures += !ok;
+
+    for (void* p : {static_cast<void*>(x_d), static_cast<void*>(ids_d),
+                    static_cast<void*>(ids_lo_d), static_cast<void*>(ids_hi_d),
+                    static_cast<void*>(w_d), static_cast<void*>(w_lo_d),
+                    static_cast<void*>(w_hi_d), static_cast<void*>(xq),
+                    static_cast<void*>(xd), static_cast<void*>(hq),
+                    static_cast<void*>(hd), static_cast<void*>(y)})
+      (void)hipFree(p);
+    (void)hipHostFree(rc);
+  }
+
+  // Edge cases: every expert low (high place table empty), every expert
+  // high (low table empty), and ids holding NO_EXPERT. Fused must match
+  // unfused in each, on both the 1..3-row and the 4..8-row routes.
+  for (int m : {2, 4}) {
+    for (int edge = 0; edge < 3; ++edge) {
+      std::vector<float> xe((size_t)m * k);
+      for (float& v : xe)
+        v = (UnitRandom(&seed) - 0.5f) * 4.f;
+      std::vector<int> ide((size_t)m * used);
+      std::vector<float> wte(ide.size());
+      const int* plow = d_place_low;
+      const int* phigh = d_place_high;
+      const char* ename = nullptr;
+      if (edge == 0) {
+        ename = "all-low";
+        for (size_t i = 0; i < ide.size(); ++i) {
+          ide[i] = keep_lo[NextRandom(&seed) % keep_lo.size()];
+          wte[i] = 0.02f + UnitRandom(&seed) * 0.3f;
+        }
+        phigh = d_none_high;
+      } else if (edge == 1) {
+        ename = "all-high";
+        for (size_t i = 0; i < ide.size(); ++i) {
+          ide[i] = keep_hi[NextRandom(&seed) % keep_hi.size()];
+          wte[i] = 0.02f + UnitRandom(&seed) * 0.3f;
+        }
+        plow = d_none_low;
+      } else {
+        ename = "no-expert";
+        for (size_t i = 0; i < ide.size(); ++i) {
+          ide[i] = SUPERROC_FP4_NO_EXPERT;
+          wte[i] = 0.f;
+        }
+      }
+      float* xe_d = Upload(xe);
+      int* ide_d = Upload(ide);
+      float* wte_d = Upload(wte);
+      int8_t* xqe = nullptr;
+      float* xde = nullptr;
+      int8_t* hqe = nullptr;
+      float* hde = nullptr;
+      float* ye = nullptr;
+      int* rce = nullptr;
+      const size_t hne = (size_t)m * used * ff;
+      CheckHip(hipMalloc((void**)&xqe, xe.size()), "edge xq");
+      CheckHip(hipMalloc((void**)&xde, xe.size() / 32 * 4), "edge xd");
+      CheckHip(hipMalloc((void**)&hqe, hne), "edge hq");
+      CheckHip(hipMalloc((void**)&hde, hne / 32 * 4), "edge hd");
+      CheckHip(hipMalloc((void**)&ye, xe.size() * 4), "edge y");
+      CheckHip(hipHostMalloc((void**)&rce, sizeof(int)), "edge rc");
+      *rce = 0;
+      if (superroc_fp4_quant_to(xe_d, m, k, xqe, xde, stream) != 0)
+        throw std::runtime_error("edge quant");
+      std::vector<int8_t> ehq0(hne), ehq1(hne);
+      std::vector<float> ehd0(hne / 32), ehd1(hne / 32);
+      std::vector<float> ey0(xe.size()), ey1(xe.size());
+      for (int fused = 0; fused <= 1; ++fused) {
+        *rce = 0;
+        if (m <= 3) {
+          CheckHip(hipMemsetAsync(hqe, 0, hne, stream), "edge hq zero");
+          CheckHip(hipMemsetAsync(hde, 0, hne / 32 * 4, stream),
+                   "edge hd zero");
+          if (superroc_xpert_moe_placed(
+                  low, gate_lo, up_lo, down_lo, plow, high, gate_hi, up_hi,
+                  down_hi, phigh, xqe, xde, ide_d, wte_d, m, used, experts, k,
+                  ff, 0.f, ye, hqe, hde, rce, group, fused, stream) != 0)
+            throw std::runtime_error("edge xpert placed");
+          CheckHip(hipStreamSynchronize(stream), "edge xpert sync");
+          auto& eq = fused == 0 ? ehq0 : ehq1;
+          auto& ed = fused == 0 ? ehd0 : ehd1;
+          CheckHip(hipMemcpy(eq.data(), hqe, hne, hipMemcpyDeviceToHost),
+                   "edge hq down");
+          CheckHip(
+              hipMemcpy(ed.data(), hde, hne / 32 * 4, hipMemcpyDeviceToHost),
+              "edge hd down");
+          auto& ey = fused == 0 ? ey0 : ey1;
+          CheckHip(
+              hipMemcpy(ey.data(), ye, ey.size() * 4, hipMemcpyDeviceToHost),
+              "edge y down");
+        } else {
+          if (superroc_fp4_expert_ffn_placed(
+                  low, gate_lo, up_lo, down_lo, plow, high, gate_hi, up_hi,
+                  down_hi, phigh, xe_d, ide_d, wte_d, m, used, experts, k, ff,
+                  0.f, ye, xqe, xde, group, fused, stream) != SUPERROC_FP4_OK)
+            throw std::runtime_error("edge grouped placed");
+          CheckHip(hipStreamSynchronize(stream), "edge grouped sync");
+          auto& ey = fused == 0 ? ey0 : ey1;
+          CheckHip(
+              hipMemcpy(ey.data(), ye, ey.size() * 4, hipMemcpyDeviceToHost),
+              "edge y down");
+          auto& eq = fused == 0 ? ehq0 : ehq1;
+          auto& ed = fused == 0 ? ehd0 : ehd1;
+          if (superroc_fp4_q8m_peek(eq.data(), ed.data(), (int)hne) != 0)
+            throw std::runtime_error("edge q8m peek");
+        }
+      }
+      size_t ehq = 0, ehd = 0, ey_bad = 0;
+      for (size_t i = 0; i < hne; i += ff) {
+        ehq += std::memcmp(ehq1.data() + i, ehq0.data() + i, ff) != 0;
+        ehd += std::memcmp(ehd1.data() + i / 32, ehd0.data() + i / 32,
+                           (ff / 32) * 4) != 0;
+      }
+      double eworst = 0.0;
+      for (int t = 0; t < m; ++t) {
+        double scale = 0.0;
+        for (int c = 0; c < k; ++c) {
+          const size_t i = (size_t)t * k + c;
+          scale = std::max(scale, std::fabs((double)ey0[i]));
+        }
+        for (int c = 0; c < k; ++c) {
+          const size_t i = (size_t)t * k + c;
+          const double off = std::fabs((double)ey1[i] - (double)ey0[i]);
+          const double rel = scale > 0.0 ? off / scale : off;
+          eworst = std::max(eworst, superroc::test::OrInf(rel));
+          ey_bad += !(off <= 1e-6 * scale);
+        }
+      }
+      const bool eok = ehq == 0 && ehd == 0 && ey_bad == 0;
+      std::printf(
+          "%s placed FFN fused-edge m=%d %s hq %zu hd %zu y %zu worst %.2e\n",
+          eok ? "PASS" : "FAIL", m, ename, ehq, ehd, ey_bad, eworst);
+      failures += !eok;
+      for (void* p : {static_cast<void*>(xe_d), static_cast<void*>(ide_d),
+                      static_cast<void*>(wte_d), static_cast<void*>(xqe),
+                      static_cast<void*>(xde), static_cast<void*>(hqe),
+                      static_cast<void*>(hde), static_cast<void*>(ye)})
+        (void)hipFree(p);
+      (void)hipHostFree(rce);
+    }
+  }
+
+  for (void* p :
+       {static_cast<void*>(gate_lo_f), static_cast<void*>(up_lo_f),
+        static_cast<void*>(down_lo_f), static_cast<void*>(gate_hi_f),
+        static_cast<void*>(up_hi_f), static_cast<void*>(down_hi_f),
+        static_cast<void*>(gate_lo), static_cast<void*>(up_lo),
+        static_cast<void*>(down_lo), static_cast<void*>(gate_hi),
+        static_cast<void*>(up_hi), static_cast<void*>(down_hi),
+        static_cast<void*>(d_place_low), static_cast<void*>(d_place_high),
+        static_cast<void*>(d_none_low), static_cast<void*>(d_none_high)})
+    (void)hipFree(p);
+  std::printf("Placed FFN: %d failure(s)\n", failures);
+  return failures;
+}
+
+// The scale byte of `type` that names exactly `want`.
+uint8_t ScaleByteOf(int type, float want) {
+  for (int e = 1; e <= 126; ++e) {
+    const float s = type == SUPERROC_FP4_Q5_0_ROCMFP5
+                        ? ::superroc::core::Fp5ScaleOf(e)
+                        : superroc_fp4_ue4m3_half((uint8_t)e);
+    if (s == want)
+      return (uint8_t)e;
+  }
+  throw std::runtime_error("no scale byte");
+}
+
+// Writes 32 whole-number weights and a scale byte into one block.
+void EncodeBlock(int type, const int* code, uint8_t scale, uint8_t* blk) {
+  std::memset(blk, 0, superroc_fp4_type_size(type));
+  for (int i = 0; i < 32; ++i) {
+    int level = 0;
+    if (type == SUPERROC_FP4_Q5_0_ROCMFP5) {
+      level = (code[i] + 31) / 2;
+      blk[16 + i / 8] |= (uint8_t)((level >> 4) << (i % 8));
+    } else {
+      while (level < 16 && superroc_fp4_rocmfp4_code(level) != code[i])
+        ++level;
+      if (level == 16)
+        throw std::runtime_error("no nibble");
+    }
+    blk[i % 16] |= (uint8_t)((level & 15) << (i < 16 ? 0 : 4));
+  }
+  blk[type == SUPERROC_FP4_Q5_0_ROCMFP5 ? 20 : 16] = scale;
+}
+
+// One expert's matrix decoded on the host: whole-number weights and a scale
+// for each block of 32.
+struct HostMatrix {
+  std::vector<int8_t> code;
+  std::vector<float> scale;
+  int cols = 0;
+};
+
+HostMatrix DecodeExpert(int type, const uint8_t* w, int rows, int cols) {
+  HostMatrix m;
+  m.cols = cols;
+  const int tsz = superroc_fp4_type_size(type);
+  const size_t blocks = (size_t)rows * (cols / 32);
+  m.code.resize(blocks * 32);
+  m.scale.resize(blocks);
+  for (size_t b = 0; b < blocks; ++b) {
+    const uint8_t* blk = w + b * tsz;
+    if (type == SUPERROC_FP4_Q5_0_ROCMFP5) {
+      m.scale[b] = ::superroc::core::Fp5ScaleOf(blk[20]);
+      for (int i = 0; i < 32; ++i)
+        m.code[b * 32 + i] = (int8_t)::superroc::core::Fp5CodeAt(blk, i);
+    } else {
+      m.scale[b] = superroc_fp4_ue4m3_half(blk[16]);
+      for (int i = 0; i < 16; ++i) {
+        m.code[b * 32 + i] = (int8_t)superroc_fp4_rocmfp4_code(blk[i] & 15);
+        m.code[b * 32 + i + 16] =
+            (int8_t)superroc_fp4_rocmfp4_code(blk[i] >> 4);
+      }
+    }
+  }
+  return m;
+}
+
+double HostDot(const HostMatrix& m, int row, const int8_t* xq,
+               const float* xd) {
+  const int nb = m.cols / 32;
+  double acc = 0.0;
+  for (int b = 0; b < nb; ++b) {
+    const size_t at = (size_t)row * nb + b;
+    const int8_t* c = m.code.data() + at * 32;
+    int sum = 0;
+    for (int i = 0; i < 32; ++i)
+      sum += (int)c[i] * (int)xq[b * 32 + i];
+    acc += (double)m.scale[at] * (double)xd[b] * (double)sum;
+  }
+  return acc;
+}
+
+// Two stacks of the 2560 -> 640 -> 2560 shape with 512 experts.
+//
+// The inputs and the gate/up weights are laid out so that every gate and up
+// sum is exact in binary32 and every gate is large enough for SwiGLU to be
+// gate times up. The Q8_1 of the hidden values then has no rounding edge,
+// and a host reference in double can be held to the rounding of the down
+// sum alone. Each pair of neighbouring inputs holds one value; a pair of
+// opposite weights cancels it.
+int CheckPlacedFlashNext(hipStream_t stream) {
+  constexpr int k = 2560, ff = 640, experts = 512, group = 2, rows = 8;
+  constexpr int low = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+  constexpr int high = SUPERROC_FP4_Q5_0_ROCMFP5;
+  constexpr int none = SUPERROC_FP4_NO_EXPERT;
+  std::uint32_t seed = 0x2F1A5E77U;
+
+  // MIXED: half of the experts high, in an order of a fixed seed.
+  std::vector<int> order(experts);
+  for (int e = 0; e < experts; ++e)
+    order[e] = e;
+  for (int e = experts - 1; e > 0; --e)
+    std::swap(order[e], order[NextRandom(&seed) % (uint32_t)(e + 1)]);
+  std::vector<int> high_of(experts, 0);
+  for (int i = 0; i < experts / 2; ++i)
+    high_of[order[i]] = 1;
+  std::vector<int> mix_low(experts, none), mix_high(experts, none);
+  std::vector<int> keep_lo, keep_hi;
+  for (int e = 0; e < experts; ++e) {
+    auto& keep = high_of[e] ? keep_hi : keep_lo;
+    (high_of[e] ? mix_high : mix_low)[e] = (int)keep.size();
+    keep.push_back(e);
+  }
+  std::vector<int> same(experts), empty(experts, none);
+  for (int e = 0; e < experts; ++e)
+    same[e] = e;
+
+  // The called experts: twelve of each level.
+  std::vector<int> pool;
+  for (int i = 0; i < 12; ++i) {
+    pool.push_back(keep_hi[NextRandom(&seed) % keep_hi.size()]);
+    pool.push_back(keep_lo[NextRandom(&seed) % keep_lo.size()]);
+  }
+  std::sort(pool.begin(), pool.end());
+  pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
+  for (int e = 0; pool.size() < 24; ++e) {
+    if (std::find(pool.begin(), pool.end(), e) == pool.end())
+      pool.push_back(e);
+  }
+  int shared_hi = -1, shared_lo = -1;
+  for (int e : pool) {
+    if (high_of[e] && shared_hi < 0)
+      shared_hi = e;
+    if (!high_of[e] && shared_lo < 0)
+      shared_lo = e;
+  }
+
+  // Inputs: pairs of equal values, the first two pairs the same everywhere.
+  constexpr float xstep = 1.0f / 64.0f;
+  std::vector<float> x((size_t)rows * k);
+  for (int t = 0; t < rows; ++t) {
+    for (int b = 0; b < k / 32; ++b) {
+      for (int p = 0; p < 16; ++p) {
+        const int v = p == 0   ? 127
+                      : p == 1 ? 64
+                               : 4 * ((int)(NextRandom(&seed) % 9) - 4);
+        float* at = x.data() + (size_t)t * k + b * 32 + 2 * p;
+        at[0] = at[1] = (float)v * xstep;
+      }
+    }
+  }
+
+  // Routing with ten slots; eight slots take the first eight of each row.
+  // Every row calls one high and one low expert, and others repeat.
+  std::vector<int> ids10((size_t)rows * 10);
+  std::vector<float> wts10(ids10.size());
+  for (int t = 0; t < rows; ++t) {
+    std::vector<int> chosen = {shared_hi, shared_lo};
+    if (t > 0) {
+      for (int i = 2; i < 5; ++i) {
+        const int e = ids10[(size_t)(t - 1) * 10 + i];
+        if (std::find(chosen.begin(), chosen.end(), e) == chosen.end())
+          chosen.push_back(e);
+      }
+    }
+    while (chosen.size() < 10) {
+      const int e = pool[NextRandom(&seed) % pool.size()];
+      if (std::find(chosen.begin(), chosen.end(), e) == chosen.end())
+        chosen.push_back(e);
+    }
+    for (int i = 0; i < 10; ++i) {
+      ids10[(size_t)t * 10 + i] = chosen[(i + t) % 10];
+      wts10[(size_t)t * 10 + i] = 0.02f + UnitRandom(&seed) * 0.3f;
+    }
+  }
+  // Keep both shared experts inside the first eight slots of every row.
+  for (int t = 0; t < rows; ++t) {
+    int* r = ids10.data() + (size_t)t * 10;
+    for (int i = 8; i < 10; ++i) {
+      if (r[i] == shared_hi || r[i] == shared_lo)
+        std::swap(r[i], r[i - 8]);
+    }
+  }
+
+  struct Stack {
+    int type;
+    std::vector<uint8_t> gate, up, down;
+    uint8_t *d_gate = nullptr, *d_up = nullptr, *d_down = nullptr;
+  };
+  Stack stacks[2];
+  stacks[0].type = low;
+  stacks[1].type = high;
+
+  for (Stack& st : stacks) {
+    const int type = st.type;
+    const int tsz = superroc_fp4_type_size(type);
+    const size_t one = (size_t)ff * (k / 32) * tsz;
+    // Positive steps this type has, with their negatives.
+    std::vector<int> steps;
+    for (int c = 1; c <= 31; ++c) {
+      bool has = type == high ? (c & 1) != 0 : false;
+      if (type == low) {
+        for (int n = 1; n < 8; ++n)
+          has = has || superroc_fp4_rocmfp4_code(n) == c;
+      }
+      if (has)
+        steps.push_back(c);
+    }
+    const uint8_t gate_scale[2] = {ScaleByteOf(type, 0.5f),
+                                   ScaleByteOf(type, 1.0f)};
+    const uint8_t up_scale = ScaleByteOf(type, 0.125f);
+    const int sidx = type == high ? 20 : 16;
+    // Cancelled blocks, and the same blocks with one pair set to +-1.
+    constexpr int kKinds = 8;
+    std::vector<uint8_t> cancel((size_t)kKinds * tsz);
+    std::vector<uint8_t> push((size_t)kKinds * 16 * 2 * tsz);
+    for (int c = 0; c < kKinds; ++c) {
+      int code[32];
+      for (int p = 0; p < 16; ++p) {
+        const int s = steps[NextRandom(&seed) % steps.size()];
+        const int sign = (NextRandom(&seed) & 1u) ? 1 : -1;
+        code[2 * p] = sign * s;
+        code[2 * p + 1] = -sign * s;
+      }
+      EncodeBlock(type, code, up_scale, cancel.data() + (size_t)c * tsz);
+      for (int p = 0; p < 16; ++p) {
+        for (int sg = 0; sg < 2; ++sg) {
+          int pushed[32];
+          std::memcpy(pushed, code, sizeof(code));
+          pushed[2 * p] = pushed[2 * p + 1] = sg ? -1 : 1;
+          EncodeBlock(type, pushed, up_scale,
+                      push.data() + ((size_t)(c * 16 + p) * 2 + sg) * tsz);
+        }
+      }
+    }
+    const auto put = [&](uint8_t* blk, int c, int p, int sg, uint8_t sc) {
+      const uint8_t* from =
+          p < 0 ? cancel.data() + (size_t)c * tsz
+                : push.data() + ((size_t)(c * 16 + p) * 2 + sg) * tsz;
+      std::memcpy(blk, from, tsz);
+      blk[sidx] = sc;
+    };
+    const auto make = [&](uint8_t* g, uint8_t* u, std::uint32_t s) {
+      for (int hb = 0; hb < ff / 32; ++hb) {
+        const uint8_t gs = gate_scale[NextRandom(&s) & 1u];
+        const int skip = (int)(NextRandom(&s) % 80);
+        const int peak = (int)(NextRandom(&s) % 32);
+        const int first = (int)(NextRandom(&s) % 80);
+        for (int r = 0; r < 32; ++r) {
+          uint8_t* gr = g + (size_t)(hb * 32 + r) * 80 * tsz;
+          uint8_t* ur = u + (size_t)(hb * 32 + r) * 80 * tsz;
+          for (int b = 0; b < 80; ++b) {
+            // 64 blocks of 2 * 64: the gate is 8192 steps of its scale.
+            const bool on = (b + 80 - skip) % 80 >= 16;
+            put(gr + b * tsz, (int)(NextRandom(&s) % kKinds), on ? 1 : -1, 0,
+                gs);
+            const int c = (int)(NextRandom(&s) % kKinds);
+            if (r == peak) {
+              // Four blocks of 2 * 127: 127 units of eight steps.
+              const bool top = (b + 80 - first) % 80 % 20 == 0;
+              put(ur + b * tsz, c, top ? 0 : -1, 0, up_scale);
+            } else if ((b + r) % 5 == 0) {
+              // Sixteen pairs of at most 32 steps each.
+              const int p = 2 + (int)(NextRandom(&s) % 14);
+              put(ur + b * tsz, c, p, (int)(NextRandom(&s) & 1u), up_scale);
+            } else {
+              put(ur + b * tsz, c, -1, 0, up_scale);
+            }
+          }
+        }
+      }
+    };
+    st.gate.assign(one * experts + SUPERROC_FP4_TAIL_PAD, 0);
+    st.up.assign(one * experts + SUPERROC_FP4_TAIL_PAD, 0);
+    st.down.assign(one * experts + SUPERROC_FP4_TAIL_PAD, 0);
+    for (int e = 0; e < 4; ++e) {
+      make(st.gate.data() + e * one, st.up.data() + e * one, seed + 100 + e);
+      const auto d = MakeWeights(type, k, ff, seed + 200 + e + type);
+      std::memcpy(st.down.data() + e * one, d.data(), one);
+    }
+    for (int e = 4; e < experts; ++e) {
+      for (auto* w : {&st.gate, &st.up, &st.down})
+        std::memcpy(w->data() + e * one, w->data() + (e % 4) * one, one);
+    }
+    for (int e : pool) {
+      make(st.gate.data() + e * one, st.up.data() + e * one,
+           0x51ED270BU + (uint32_t)(e * 977 + type));
+      const auto d = MakeWeights(type, k, ff, 0x7A3C19E5U + e * 131 + type);
+      std::memcpy(st.down.data() + e * one, d.data(), one);
+    }
+    st.d_gate = Upload(st.gate);
+    st.d_up = Upload(st.up);
+    st.d_down = Upload(st.down);
+    if (superroc_fp4_group_rows(st.d_gate, type, (size_t)experts * ff, k, group,
+                                stream) != 0 ||
+        superroc_fp4_group_rows(st.d_up, type, (size_t)experts * ff, k, group,
+                                stream) != 0 ||
+        superroc_fp4_group_rows(st.d_down, type, (size_t)experts * k, ff, group,
+                                stream) != 0)
+      throw std::runtime_error("group rows");
+    CheckHip(hipStreamSynchronize(stream), "group sync");
+  }
+
+  // MIXED reads compact stacks, so its places differ from the expert ids.
+  uint8_t* compact[2][3];
+  for (int l = 0; l < 2; ++l) {
+    const Stack& st = stacks[l];
+    const auto& keep = l ? keep_hi : keep_lo;
+    const size_t one = (size_t)ff * (k / 32) * superroc_fp4_type_size(st.type);
+    uint8_t* full[3] = {st.d_gate, st.d_up, st.d_down};
+    for (int w = 0; w < 3; ++w) {
+      CheckHip(hipMalloc((void**)&compact[l][w],
+                         keep.size() * one + SUPERROC_FP4_TAIL_PAD),
+               "compact stack");
+      for (size_t i = 0; i < keep.size(); ++i) {
+        CheckHip(hipMemcpyAsync(compact[l][w] + i * one,
+                                full[w] + (size_t)keep[i] * one, one,
+                                hipMemcpyDeviceToDevice, stream),
+                 "compact copy");
+      }
+    }
+  }
+
+  // Host copies of the called experts only.
+  struct HostExpert {
+    HostMatrix gate, up, down;
+  };
+  std::vector<HostExpert> host[2];
+  std::vector<int> slot_of(experts, -1);
+  for (size_t i = 0; i < pool.size(); ++i)
+    slot_of[pool[i]] = (int)i;
+  for (int l = 0; l < 2; ++l) {
+    Stack& st = stacks[l];
+    const size_t one = (size_t)ff * (k / 32) * superroc_fp4_type_size(st.type);
+    for (int e : pool) {
+      host[l].push_back(
+          {DecodeExpert(st.type, st.gate.data() + e * one, ff, k),
+           DecodeExpert(st.type, st.up.data() + e * one, ff, k),
+           DecodeExpert(st.type, st.down.data() + e * one, k, ff)});
+    }
+    std::vector<uint8_t>().swap(st.gate);
+    std::vector<uint8_t>().swap(st.up);
+    std::vector<uint8_t>().swap(st.down);
+  }
+
+  float* x_d = Upload(x);
+  int8_t* xq = nullptr;
+  float* xd = nullptr;
+  float* y = nullptr;
+  CheckHip(hipMalloc((void**)&xq, x.size()), "fn placed xq");
+  CheckHip(hipMalloc((void**)&xd, x.size() / 32 * 4), "fn placed xd");
+  CheckHip(hipMalloc((void**)&y, x.size() * 4), "fn placed y");
+  if (superroc_fp4_quant_to(x_d, rows, k, xq, xd, stream) != 0)
+    throw std::runtime_error("fn placed quant");
+  CheckHip(hipStreamSynchronize(stream), "fn placed quant sync");
+  std::vector<int8_t> xq_h(x.size());
+  std::vector<float> xd_h(x.size() / 32);
+  CheckHip(hipMemcpy(xq_h.data(), xq, xq_h.size(), hipMemcpyDeviceToHost),
+           "fn placed xq down");
+  CheckHip(hipMemcpy(xd_h.data(), xd, xd_h.size() * 4, hipMemcpyDeviceToHost),
+           "fn placed xd down");
+
+  // The down output of one expert for one row, before its weight.
+  std::vector<std::vector<double>> slot_out[2];
+  for (auto& v : slot_out)
+    v.resize(pool.size() * rows);
+  const auto host_slot = [&](int l, int e,
+                             int t) -> const std::vector<double>& {
+    auto& out = slot_out[l][(size_t)slot_of[e] * rows + t];
+    if (!out.empty())
+      return out;
+    const HostExpert& hx = host[l][slot_of[e]];
+    const int8_t* q = xq_h.data() + (size_t)t * k;
+    const float* d = xd_h.data() + (size_t)t * (k / 32);
+    std::vector<double> h(ff);
+    for (int j = 0; j < ff; ++j) {
+      const double g = HostDot(hx.gate, j, q, d);
+      const double u = HostDot(hx.up, j, q, d);
+      h[j] = g / (1.0 + std::exp(-g)) * u;
+    }
+    std::vector<int8_t> hq(ff);
+    std::vector<double> hd(ff / 32);
+    for (int b = 0; b < ff / 32; ++b) {
+      double amax = 0.0, peak = 0.0;
+      for (int j = 0; j < 32; ++j) {
+        const double v = h[b * 32 + j];
+        if (std::fabs(v) > amax) {
+          amax = std::fabs(v);
+          peak = v;
+        }
+      }
+      const double sc = peak / 127.0;
+      hd[b] = sc;
+      for (int j = 0; j < 32; ++j)
+        hq[b * 32 + j] =
+            sc != 0.0 ? (int8_t)std::round(h[b * 32 + j] / sc) : (int8_t)0;
+    }
+    out.assign(k, 0.0);
+    for (int j = 0; j < k; ++j) {
+      double acc = 0.0;
+      for (int b = 0; b < ff / 32; ++b) {
+        const size_t at = (size_t)j * (ff / 32) + b;
+        const int8_t* c = hx.down.code.data() + at * 32;
+        int sum = 0;
+        for (int i = 0; i < 32; ++i)
+          sum += (int)c[i] * (int)hq[b * 32 + i];
+        acc += (double)hx.down.scale[at] * hd[b] * (double)sum;
+      }
+      out[j] = acc;
+    }
+    return out;
+  };
+
+  int* d_same = Upload(same);
+  int* d_empty = Upload(empty);
+  int* d_mix_low = Upload(mix_low);
+  int* d_mix_high = Upload(mix_high);
+
+  struct Table {
+    const char* name;
+    uint8_t* lo[3];
+    uint8_t* hi[3];
+    const int* place_low;
+    const int* place_high;
+  };
+  const Stack& L = stacks[0];
+  const Stack& H = stacks[1];
+  const Table tables[3] = {
+      {"all-low",
+       {L.d_gate, L.d_up, L.d_down},
+       {H.d_gate, H.d_up, H.d_down},
+       d_same,
+       d_empty},
+      {"mixed",
+       {compact[0][0], compact[0][1], compact[0][2]},
+       {compact[1][0], compact[1][1], compact[1][2]},
+       d_mix_low,
+       d_mix_high},
+      {"all-high",
+       {L.d_gate, L.d_up, L.d_down},
+       {H.d_gate, H.d_up, H.d_down},
+       d_empty,
+       d_same},
+  };
+
+  struct Result {
+    std::vector<float> y;
+    std::vector<int8_t> hq;
+    std::vector<float> hd;
+  };
+
+  hipEvent_t start = nullptr, stop = nullptr;
+  CheckHip(hipEventCreate(&start), "fn placed start");
+  CheckHip(hipEventCreate(&stop), "fn placed stop");
+
+  int failures = 0;
+  for (int used : {8, 10}) {
+    std::vector<int> ids((size_t)rows * used);
+    std::vector<float> wts(ids.size());
+    for (int t = 0; t < rows; ++t) {
+      for (int s = 0; s < used; ++s) {
+        ids[(size_t)t * used + s] = ids10[(size_t)t * 10 + s];
+        wts[(size_t)t * used + s] = wts10[(size_t)t * 10 + s];
+      }
+    }
+    int* ids_d = Upload(ids);
+    float* w_d = Upload(wts);
+
+    const auto launch = [&](int which, int m, const int* plow = nullptr,
+                            const int* phigh = nullptr) {
+      int rc = 0;
+      if (which < 0) {
+        rc = superroc_fp4_expert_ffn_grouped(
+            low, L.d_gate, L.d_up, L.d_down, x_d, ids_d, w_d, m, used, experts,
+            k, ff, 0.f, y, xq, xd, group, stream);
+      } else {
+        const Table& tb = tables[which];
+        rc = superroc_fp4_expert_ffn_placed(
+            low, tb.lo[0], tb.lo[1], tb.lo[2], plow ? plow : tb.place_low, high,
+            tb.hi[0], tb.hi[1], tb.hi[2], phigh ? phigh : tb.place_high, x_d,
+            ids_d, w_d, m, used, experts, k, ff, 0.f, y, xq, xd, group, 1,
+            stream);
+      }
+      if (rc != SUPERROC_FP4_OK)
+        throw std::runtime_error("fn placed launch");
+    };
+    const auto run = [&](int which, int m, const int* plow = nullptr,
+                         const int* phigh = nullptr) {
+      const size_t hn = (size_t)m * used * ff;
+      Result r{std::vector<float>((size_t)m * k), std::vector<int8_t>(hn),
+               std::vector<float>(hn / 32)};
+      CheckHip(hipMemsetAsync(y, 0xff, r.y.size() * 4, stream),
+               "fn placed memset");
+      launch(which, m, plow, phigh);
+      CheckHip(hipStreamSynchronize(stream), "fn placed sync");
+      if (superroc_fp4_expert_ffn_m_check() != 0)
+        throw std::runtime_error("fn placed status");
+      CheckHip(hipMemcpy(r.y.data(), y, r.y.size() * 4, hipMemcpyDeviceToHost),
+               "fn placed y down");
+      if (superroc_fp4_q8m_peek(r.hq.data(), r.hd.data(), (int)hn) != 0)
+        throw std::runtime_error("fn placed q8m peek");
+      return r;
+    };
+    // Slots whose gate/up result differs from the run of their own level.
+    const auto bad_slots = [&](const Result& got, const Result& lo,
+                               const Result& hi, int m) {
+      size_t bad = 0;
+      for (int s = 0; s < m * used; ++s) {
+        const Result& ref = high_of[ids[s]] ? hi : lo;
+        const size_t off = (size_t)s * ff;
+        bad += std::memcmp(got.hq.data() + off, ref.hq.data() + off, ff) != 0 ||
+               std::memcmp(got.hd.data() + off / 32, ref.hd.data() + off / 32,
+                           (ff / 32) * 4) != 0;
+      }
+      return bad;
+    };
+    // Largest difference from the host reference over the row's RMS.
+    const auto host_error = [&](const Result& got, int m, bool mixed) {
+      double worst = 0.0;
+      std::vector<double> ref(k);
+      for (int t = 0; t < m; ++t) {
+        std::fill(ref.begin(), ref.end(), 0.0);
+        for (int s = 0; s < used; ++s) {
+          const int e = ids[(size_t)t * used + s];
+          const double w = wts[(size_t)t * used + s];
+          const auto& part = host_slot(mixed ? high_of[e] : 1, e, t);
+          for (int j = 0; j < k; ++j)
+            ref[j] += w * part[j];
+        }
+        double sum = 0.0, diff = 0.0;
+        for (int j = 0; j < k; ++j) {
+          sum += ref[j] * ref[j];
+          diff = std::max(
+              diff, superroc::test::OrInf(
+                        std::fabs((double)got.y[(size_t)t * k + j] - ref[j])));
+        }
+        const double rms = std::sqrt(sum / k);
+        worst = std::max(worst, superroc::test::OrInf(diff / rms));
+      }
+      return worst;
+    };
+
+    for (int m : {1, 2, 3, 4, 5, 8}) {
+      const Result single = run(-1, m);
+      const Result lo = run(0, m);
+      const Result mix = run(1, m);
+      const Result hi = run(2, m);
+      const bool same_low =
+          std::memcmp(lo.y.data(), single.y.data(), lo.y.size() * 4) == 0;
+      const size_t bad = bad_slots(mix, lo, hi, m);
+      const double err_high = host_error(hi, m, false);
+      const double err_mix = host_error(mix, m, true);
+      const bool ok = same_low && bad == 0 && err_high < 2e-5 && err_mix < 2e-5;
+      std::printf(
+          "%s fn placed FFN used=%d m=%d all-low %s mixed slots %zu "
+          "all-high %.2e mixed %.2e\n",
+          ok ? "PASS" : "FAIL", used, m, same_low ? "equal" : "differs", bad,
+          err_high, err_mix);
+      failures += !ok;
+
+      // One called expert takes the places of an expert of the other level.
+      std::vector<int> swap_low = mix_low, swap_high = mix_high;
+      std::swap(swap_low[shared_hi], swap_low[shared_lo]);
+      std::swap(swap_high[shared_hi], swap_high[shared_lo]);
+      int* sl = Upload(swap_low);
+      int* sh = Upload(swap_high);
+      const Result wrong = run(1, m, sl, sh);
+      const size_t wrong_bad = bad_slots(wrong, lo, hi, m);
+      const double wrong_err = host_error(wrong, m, true);
+      const bool caught = wrong_bad != 0 || !(wrong_err < 2e-5);
+      std::printf(
+          "%s fn placed FFN used=%d m=%d swapped places: slots %zu error "
+          "%.2e\n",
+          caught ? "PASS" : "FAIL", used, m, wrong_bad, wrong_err);
+      failures += !caught;
+      (void)hipFree(sl);
+      (void)hipFree(sh);
+    }
+
+    for (int m = 1; m <= 4; ++m) {
+      float med[4];
+      for (int which = -1; which < 3; ++which) {
+        for (int i = 0; i < 3; ++i)
+          launch(which, m);
+        CheckHip(hipStreamSynchronize(stream), "fn placed warm-up");
+        float ms[21];
+        for (int i = 0; i < 21; ++i) {
+          CheckHip(hipEventRecord(start, stream), "fn placed record");
+          launch(which, m);
+          CheckHip(hipEventRecord(stop, stream), "fn placed record");
+          CheckHip(hipEventSynchronize(stop), "fn placed event");
+          CheckHip(hipEventElapsedTime(&ms[i], start, stop),
+                   "fn placed elapsed");
+        }
+        std::sort(ms, ms + 21);
+        med[which + 1] = ms[10] * 1000.f;
+      }
+      std::printf(
+          "TIME fn placed FFN used=%d m=%d single %.1f us %s %.1f us %s %.1f "
+          "us %s %.1f us\n",
+          used, m, med[0], tables[0].name, med[1], tables[1].name, med[2],
+          tables[2].name, med[3]);
+    }
+    (void)superroc_fp4_expert_ffn_m_check();
+    (void)hipFree(ids_d);
+    (void)hipFree(w_d);
+  }
+
+  (void)hipEventDestroy(start);
+  (void)hipEventDestroy(stop);
+  for (Stack& st : stacks) {
+    (void)hipFree(st.d_gate);
+    (void)hipFree(st.d_up);
+    (void)hipFree(st.d_down);
+  }
+  for (auto& c : compact)
+    for (uint8_t* p : c)
+      (void)hipFree(p);
+  for (void* p :
+       {static_cast<void*>(x_d), static_cast<void*>(xq), static_cast<void*>(xd),
+        static_cast<void*>(y), static_cast<void*>(d_same),
+        static_cast<void*>(d_empty), static_cast<void*>(d_mix_low),
+        static_cast<void*>(d_mix_high)})
+    (void)hipFree(p);
+  std::printf("Flash Next placed FFN: %d failure(s)\n", failures);
+  return failures;
+}
+
 }  // namespace
 
 int main() {
@@ -1494,6 +2682,8 @@ int main() {
       }
     }
     failures += CheckFp5Q5(stream);
+    failures += CheckPlacedFfn(stream);
+    failures += CheckPlacedFlashNext(stream);
     (void)hipStreamDestroy(stream);
     std::printf("%s: %d failure(s)\n", failures == 0 ? "OK" : "FAILED",
                 failures);

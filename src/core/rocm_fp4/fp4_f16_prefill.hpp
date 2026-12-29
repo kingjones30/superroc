@@ -123,6 +123,25 @@ FP4_F16_HD inline std::uint8_t Fp4CodeBiased(std::uint32_t nib) {
                                    (8U * (nib & 3U)));
 }
 
+// Fine scale byte -> F16 bits. Exact against the host fine formula for all
+// 256 bytes: byte 1 is 2^-16, the largest 63 * 2^-10, every byte valid.
+// Branch-free selects, constant shifts only.
+FP4_F16_HD inline std::uint32_t Fp4FineScaleHalfBits(std::uint32_t e) {
+  const std::uint32_t x = (e >> 5) & 7U;
+  const std::uint32_t f = e & 31U;
+  const std::uint32_t normal = ((x + 3U) << 10) | (f << 5);
+  const std::uint32_t sub = f << 8;
+  const std::uint32_t n47 = 0x0400U | ((f - 4U) << 8);
+  const std::uint32_t n815 = 0x0800U | ((f - 8U) << 7);
+  const std::uint32_t n1631 = 0x0C00U | ((f - 16U) << 6);
+  const std::uint32_t tiny = f == 0U   ? 0U
+                             : f < 4U  ? sub
+                             : f < 8U  ? n47
+                             : f < 16U ? n815
+                                       : n1631;
+  return x == 0U ? tiny : normal;
+}
+
 #if FP4_F16_HAVE_HIP
 // One scale byte -> F16 bits, the same values as Fp4ScaleByteToHalf with no
 // load and no branch. For exp == 0 the F16 low byte is zero, so the high byte

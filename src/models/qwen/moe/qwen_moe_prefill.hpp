@@ -128,16 +128,27 @@ int LaunchQwenMoeRoutedF16(int qtype, const void* gate, const void* up,
                            int n_expert, int hidden, int n_ff, float* y,
                            hipStream_t stream, QwenMoeRowTail* tail = nullptr);
 
+// The rows whose F16 products overflow: a route of the caller's own, for the
+// types superroc_fp4_moe_prefill_gelu does not take. It gets the gathered
+// rows (float), the ids and the weights that go with them, and writes their
+// y. SUPERROC_FP4_OK or an error.
+using MoeMarkedRows = int (*)(int qtype, const void* gate_up, const void* down,
+                              const float* x, const int* ids,
+                              const float* weights, int rows, int n_used,
+                              int n_expert, int hidden, int n_ff, float* y,
+                              hipStream_t stream);
+
 // The same route for experts whose gate and up rows stand behind each other in
 // one tensor, gate_up [n_expert][2 * n_ff][hidden], with the tanh form of GELU
 // on the gate instead of SiLU. `hidden` is a multiple of 256, any other is not
 // taken. Every row count is, with the same bits for a row in a pass of any
 // length. Tokens that overflow at every shift take
-// superroc_fp4_moe_prefill_gelu.
+// superroc_fp4_moe_prefill_gelu, or `marked` when it is given.
 int LaunchGeluMoeRoutedF16(int qtype, const void* gate_up, const void* down,
                            const float* x, const int* ids, const float* weights,
                            int n_tokens, int n_used, int n_expert, int hidden,
                            int n_ff, float* y, hipStream_t stream,
-                           const __half* x_half = nullptr);
+                           const __half* x_half = nullptr,
+                           MoeMarkedRows marked = nullptr);
 
 #endif

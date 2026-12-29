@@ -17,6 +17,14 @@ for target in "${targets[@]}"; do
     test -x "$target/$exe"
   done
 done
+# The Lemonade setup in the bundle finds the bundle's own program and libraries.
+prefix=$(mktemp -d)
+trap 'rm -rf "$prefix"' EXIT
+lemonade/setup.sh --force --no-lemonade --prefix "$prefix/superroc" > /dev/null
+cmp "$prefix/superroc/bin/superroc" "$(ls -d gfx*/superroc | head -1)" ||
+  (( ${#targets[@]} > 1 ))
+if [[ -d lib ]]; then test -f "$prefix/superroc/lib/libicuuc.so.74"; fi
+"$prefix/superroc/bin/superroc" --version > /dev/null
 reject() {
   local status=0
   ./superroc "$@" >/dev/null 2>&1 || status=$?

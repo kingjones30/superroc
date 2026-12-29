@@ -276,6 +276,10 @@ public:
     /// Milliseconds from the first token to each one, for the thought log only:
     /// empty unless the request asked for them.
     std::vector<float> token_ms;
+    /// Successful multi-token runner calls for this request, including steps
+    /// without a draft. Count selections before output filters and rewinds.
+    std::size_t multi_token_steps{0};
+    std::size_t multi_token_selections{0};
     /// Number of speculative verification rounds actually executed.
     std::size_t draft_rounds{0};
     std::size_t draft_tokens{0};

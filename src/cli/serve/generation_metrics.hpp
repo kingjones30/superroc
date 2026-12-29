@@ -128,6 +128,8 @@ inline void AddGenerationWork(const TextGenerationBackend::Result& run,
   total->active_decode_prefill_chunks += run.active_decode_prefill_chunks;
   total->max_prefill_chunk_tokens =
       std::max(total->max_prefill_chunk_tokens, run.max_prefill_chunk_tokens);
+  total->multi_token_steps += run.multi_token_steps;
+  total->multi_token_selections += run.multi_token_selections;
   total->draft_rounds += run.draft_rounds;
   total->draft_tokens += run.draft_tokens;
   total->draft_accepted_tokens += run.draft_accepted_tokens;
@@ -296,6 +298,10 @@ inline json::Value GenerationTimings(
   timings["cache_restore_ms"] = result.cache_restore_ms;
   timings["cache_snapshot_ms"] = result.cache_snapshot_ms;
   timings["cache_disk_enqueue_ms"] = result.cache_disk_enqueue_ms;
+  if (result.multi_token_steps) {
+    timings["multi_token_steps"] = result.multi_token_steps;
+    timings["multi_token_selections"] = result.multi_token_selections;
+  }
   timings["draft_rounds"] = result.draft_rounds;
   timings["draft_n"] = result.draft_tokens;
   timings["draft_n_accepted"] = result.draft_accepted_tokens;

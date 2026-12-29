@@ -12,6 +12,7 @@
 #include "src/models/inkling2/hip/inkling2_decode.hpp"
 #include "src/models/lfm2/hip/lfm2_decode.hpp"
 #include "src/models/llama/hip/llama_decode.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/cpu_prefix.hpp"
 #include "src/models/qwen/hip/detail/kv_q8_store.hpp"
@@ -41,6 +42,25 @@ void EmitDecodeRouteTelemetry(const models::QwenModelWeights& weights,
         resolution.plan.Fingerprint(),
         static_cast<std::uint32_t>(resolution.rejected));
   }
+}
+
+// One projection of a layer with a ROCmFP5 matrix: the 141 tensor takes the
+// separate helper launch, a Q8_0 tensor the same batched launch the check
+// pass runs for it with one row, every other tensor decode's own per-row
+// GEMV, so the check passes below read the same bits.
+void LaunchDenseDecodeMember(const void* weights, core::GgmlType type,
+                             const float* x, float* y, std::size_t m,
+                             std::size_t k, hipStream_t stream,
+                             const char* role) {
+  if (IsDenseFp5(type)) {
+    DenseFp5Rows(weights, x, y, 1, m, k, stream, role);
+    return;
+  }
+  if (type == core::GgmlType::kQ8_0) {
+    LaunchBatchedQuantGEMMFp32(type, weights, x, y, 1, m, k, stream);
+    return;
+  }
+  LaunchGEMV(weights, type, x, y, m, k, stream);
 }
 
 void ExecuteDecodeStep(QwenGpuArena& arena,
@@ -149,12 +169,78 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
       const std::size_t total_k = arena.GetAttentionKvPlaneElements();
       const std::uint32_t attn_layer_idx = l / config.full_attention_interval;
 
-      LaunchFusedQKVProjections(
-          layer.attn_q.data, layer.attn_q.type, layer.attn_k.data,
-          layer.attn_k.type, layer.attn_v.data, layer.attn_v.type,
-          decode_scratch.normed.data(), ssm_scratch.qkv.data(),
-          attention_scratch.k.data(), attention_scratch.v.data(),
-          q_projection_size, kv_size, hidden_size, arena.stream, normed_ready);
+      if (IsDenseFp5(layer.attn_q.type) || IsDenseFp5(layer.attn_k.type) ||
+          IsDenseFp5(layer.attn_v.type)) {
+        // The fused launches do not read ROCmFP5: one projection at a time.
+        // The 141 members share one input coding, as in the check pass.
+        const bool q5 = IsDenseFp5(layer.attn_q.type);
+        const bool k5 = IsDenseFp5(layer.attn_k.type);
+        const bool v5 = IsDenseFp5(layer.attn_v.type);
+        if (q5 && k5 && v5) {
+          DenseFp5Group({{layer.attn_q.data, ssm_scratch.qkv.data(),
+                          q_projection_size, "attn_q"},
+                         {layer.attn_k.data, attention_scratch.k.data(),
+                          kv_size, "attn_k"},
+                         {layer.attn_v.data, attention_scratch.v.data(),
+                          kv_size, "attn_v"}},
+                        decode_scratch.normed.data(), 1, hidden_size,
+                        arena.stream);
+        } else if (q5 && k5) {
+          DenseFp5Group({{layer.attn_q.data, ssm_scratch.qkv.data(),
+                          q_projection_size, "attn_q"},
+                         {layer.attn_k.data, attention_scratch.k.data(),
+                          kv_size, "attn_k"}},
+                        decode_scratch.normed.data(), 1, hidden_size,
+                        arena.stream);
+          LaunchDenseDecodeMember(layer.attn_v.data, layer.attn_v.type,
+                                  decode_scratch.normed.data(),
+                                  attention_scratch.v.data(), kv_size,
+                                  hidden_size, arena.stream, "attn_v");
+        } else if (q5 && v5) {
+          DenseFp5Group({{layer.attn_q.data, ssm_scratch.qkv.data(),
+                          q_projection_size, "attn_q"},
+                         {layer.attn_v.data, attention_scratch.v.data(),
+                          kv_size, "attn_v"}},
+                        decode_scratch.normed.data(), 1, hidden_size,
+                        arena.stream);
+          LaunchDenseDecodeMember(layer.attn_k.data, layer.attn_k.type,
+                                  decode_scratch.normed.data(),
+                                  attention_scratch.k.data(), kv_size,
+                                  hidden_size, arena.stream, "attn_k");
+        } else if (k5 && v5) {
+          DenseFp5Group({{layer.attn_k.data, attention_scratch.k.data(),
+                          kv_size, "attn_k"},
+                         {layer.attn_v.data, attention_scratch.v.data(),
+                          kv_size, "attn_v"}},
+                        decode_scratch.normed.data(), 1, hidden_size,
+                        arena.stream);
+          LaunchDenseDecodeMember(layer.attn_q.data, layer.attn_q.type,
+                                  decode_scratch.normed.data(),
+                                  ssm_scratch.qkv.data(), q_projection_size,
+                                  hidden_size, arena.stream, "attn_q");
+        } else {
+          LaunchDenseDecodeMember(layer.attn_q.data, layer.attn_q.type,
+                                  decode_scratch.normed.data(),
+                                  ssm_scratch.qkv.data(), q_projection_size,
+                                  hidden_size, arena.stream, "attn_q");
+          LaunchDenseDecodeMember(layer.attn_k.data, layer.attn_k.type,
+                                  decode_scratch.normed.data(),
+                                  attention_scratch.k.data(), kv_size,
+                                  hidden_size, arena.stream, "attn_k");
+          LaunchDenseDecodeMember(layer.attn_v.data, layer.attn_v.type,
+                                  decode_scratch.normed.data(),
+                                  attention_scratch.v.data(), kv_size,
+                                  hidden_size, arena.stream, "attn_v");
+        }
+      } else {
+        LaunchFusedQKVProjections(
+            layer.attn_q.data, layer.attn_q.type, layer.attn_k.data,
+            layer.attn_k.type, layer.attn_v.data, layer.attn_v.type,
+            decode_scratch.normed.data(), ssm_scratch.qkv.data(),
+            attention_scratch.k.data(), attention_scratch.v.data(),
+            q_projection_size, kv_size, hidden_size, arena.stream,
+            normed_ready);
+      }
       // De-interleave Q and Gate from attn_q projection
       LaunchUnpackQG(ssm_scratch.qkv.data(), attention_scratch.q.data(),
                      ssm_scratch.gate.data(), config.num_attention_heads,
@@ -283,22 +369,57 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
       // Output projection, routed through the quant_gemm module (HIP
       // backend). Same kernel, same args, same arena slices (d_ssm_out in,
       // d_attn_out out); behavior-identical to the former inline `LaunchGEMV`.
-      superroc::models::qwen::QuantGemm(
-          module_ctx, layer.attn_output, ssm_scratch.out.first(attention_size),
-          hidden_size, attention_size, attention_scratch.output);
+      if (IsDenseFp5(layer.attn_output.type)) {
+        DenseFp5Rows(layer.attn_output.data, ssm_scratch.out.data(),
+                     attention_scratch.output.data(), 1, hidden_size,
+                     attention_size, arena.stream, "attn_output");
+      } else {
+        superroc::models::qwen::QuantGemm(module_ctx, layer.attn_output,
+                                          ssm_scratch.out.first(attention_size),
+                                          hidden_size, attention_size,
+                                          attention_scratch.output);
+      }
       arena.SnapVerifyStage("mix_proj", l, attention_scratch.output.data(),
                             attention_scratch.output.size(), 1);
     } else {
       // SSM path
 
-      LaunchFusedSSMInputProjections(
-          layer.attn_qkv.data, layer.attn_qkv.type, layer.attn_gate.data,
-          layer.attn_gate.type, layer.ssm_alpha.data, layer.ssm_alpha.type,
-          layer.ssm_beta.data, layer.ssm_beta.type,
-          decode_scratch.normed.data(), ssm_scratch.qkv.data(),
-          ssm_scratch.gate.data(), ssm_scratch.alpha.data(),
-          ssm_scratch.beta.data(), hidden_size, ssm_qkv_size, ssm_inner_size,
-          time_step_rank, arena.stream, normed_ready);
+      if (IsDenseFp5(layer.attn_qkv.type) || IsDenseFp5(layer.attn_gate.type)) {
+        // The fused launches do not read ROCmFP5: one projection at a time.
+        // The controls are F32, as the binder requires. Both 141 share one
+        // input coding, as in the check pass.
+        if (IsDenseFp5(layer.attn_qkv.type) &&
+            IsDenseFp5(layer.attn_gate.type)) {
+          DenseFp5Group({{layer.attn_qkv.data, ssm_scratch.qkv.data(),
+                          ssm_qkv_size, "attn_qkv"},
+                         {layer.attn_gate.data, ssm_scratch.gate.data(),
+                          ssm_inner_size, "attn_gate"}},
+                        decode_scratch.normed.data(), 1, hidden_size,
+                        arena.stream);
+        } else {
+          LaunchDenseDecodeMember(layer.attn_qkv.data, layer.attn_qkv.type,
+                                  decode_scratch.normed.data(),
+                                  ssm_scratch.qkv.data(), ssm_qkv_size,
+                                  hidden_size, arena.stream, "attn_qkv");
+          LaunchDenseDecodeMember(layer.attn_gate.data, layer.attn_gate.type,
+                                  decode_scratch.normed.data(),
+                                  ssm_scratch.gate.data(), ssm_inner_size,
+                                  hidden_size, arena.stream, "attn_gate");
+        }
+        LaunchSsmControlRows(layer.ssm_alpha.data, layer.ssm_beta.data,
+                             decode_scratch.normed.data(),
+                             ssm_scratch.alpha.data(), ssm_scratch.beta.data(),
+                             1, hidden_size, time_step_rank, arena.stream);
+      } else {
+        LaunchFusedSSMInputProjections(
+            layer.attn_qkv.data, layer.attn_qkv.type, layer.attn_gate.data,
+            layer.attn_gate.type, layer.ssm_alpha.data, layer.ssm_alpha.type,
+            layer.ssm_beta.data, layer.ssm_beta.type,
+            decode_scratch.normed.data(), ssm_scratch.qkv.data(),
+            ssm_scratch.gate.data(), ssm_scratch.alpha.data(),
+            ssm_scratch.beta.data(), hidden_size, ssm_qkv_size, ssm_inner_size,
+            time_step_rank, arena.stream, normed_ready);
+      }
       arena.SnapVerifyStage("qkv", l, ssm_scratch.qkv.data(),
                             ssm_scratch.qkv.size(), 1);
       arena.SnapVerifyStage("gate", l, ssm_scratch.gate.data(),
@@ -336,9 +457,15 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                             ssm_scratch.conv_out.size(), 1);
       arena.SnapVerifyStage("ssm_out", l, ssm_scratch.out.data(),
                             ssm_scratch.out.size(), 1);
-      LaunchGEMV(layer.ssm_out.data, layer.ssm_out.type, ssm_scratch.out.data(),
-                 attention_scratch.output.data(), hidden_size, ssm_inner_size,
-                 arena.stream);
+      if (IsDenseFp5(layer.ssm_out.type)) {
+        DenseFp5Rows(layer.ssm_out.data, ssm_scratch.out.data(),
+                     attention_scratch.output.data(), 1, hidden_size,
+                     ssm_inner_size, arena.stream, "ssm_out");
+      } else {
+        LaunchGEMV(layer.ssm_out.data, layer.ssm_out.type,
+                   ssm_scratch.out.data(), attention_scratch.output.data(),
+                   hidden_size, ssm_inner_size, arena.stream);
+      }
       arena.SnapVerifyStage("mix_proj", l, attention_scratch.output.data(),
                             attention_scratch.output.size(), 1);
     }
@@ -461,6 +588,34 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
           throw std::runtime_error("qwen35moe decode combine failed");
         }
       }
+    } else if (IsDenseFp5(layer.ffn_gate.type) ||
+               IsDenseFp5(layer.ffn_up.type) ||
+               IsDenseFp5(layer.ffn_down.type)) {
+      // The fused launches do not read ROCmFP5: one projection at a time.
+      // Gate and up share one input coding when both are ROCmFP5.
+      if (IsDenseFp5(layer.ffn_gate.type) && IsDenseFp5(layer.ffn_up.type)) {
+        DenseFp5Pair(layer.ffn_gate.data, ffn_scratch.gate.data(), "ffn_gate",
+                     layer.ffn_up.data, ffn_scratch.up.data(), "ffn_up",
+                     decode_scratch.normed.data(), 1, config.intermediate_size,
+                     hidden_size, arena.stream);
+      } else {
+        LaunchDenseDecodeMember(
+            layer.ffn_gate.data, layer.ffn_gate.type,
+            decode_scratch.normed.data(), ffn_scratch.gate.data(),
+            config.intermediate_size, hidden_size, arena.stream, "ffn_gate");
+        LaunchDenseDecodeMember(layer.ffn_up.data, layer.ffn_up.type,
+                                decode_scratch.normed.data(),
+                                ffn_scratch.up.data(), config.intermediate_size,
+                                hidden_size, arena.stream, "ffn_up");
+      }
+      LaunchBatchedSwiGLUActivation(ffn_scratch.gate.data(),
+                                    ffn_scratch.up.data(),
+                                    ffn_scratch.activation.data(), nullptr,
+                                    config.intermediate_size, arena.stream);
+      LaunchDenseDecodeMember(
+          layer.ffn_down.data, layer.ffn_down.type,
+          ffn_scratch.activation.data(), ffn_scratch.out.data(), hidden_size,
+          config.intermediate_size, arena.stream, "ffn_down");
     } else if (!LaunchSwiGluFfn({layer.ffn_gate.data, layer.ffn_gate.type,
                                  nullptr, config.intermediate_size},
                                 {layer.ffn_up.data, layer.ffn_up.type, nullptr,

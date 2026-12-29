@@ -281,6 +281,23 @@ bool InkFp4Consumer(core::GgmlType type, std::size_t n, std::size_t k) {
   return IsRocmFp4(type) && RocmFp4ShapeOk(n, k);
 }
 
+// SUPERROC_INKLING2_Q8_LIST=1: the F2 projections in one launch when they are
+// Q8_0. Off by default: 2.4 times faster with the weights in the cache, but no
+// gain in a reply step, which waits for the memory (40.5 against 41.1 ms).
+bool InkQ8ListOn() {
+  static const bool on = [] {
+    const char* env = std::getenv("SUPERROC_INKLING2_Q8_LIST");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return on;
+}
+
+// One F2 projection the rows Q8 list can read: Q8_0 with the same shape rule
+// as the FP4 consumers (warmed k, 32-divisible, sane n).
+bool InkQ8ListConsumer(core::GgmlType type, std::size_t n, std::size_t k) {
+  return type == core::GgmlType::kQ8_0 && RocmFp4ShapeOk(n, k);
+}
+
 void InkProjTraceNotePrepare();
 
 // One quant kernel, counted in whichever profile group the caller has open.
@@ -984,6 +1001,27 @@ struct InkRowsFoldF2 {
   bool in2 = false;
 };
 
+// All five F2 input projections (q, rel, gate, k, v) are Q8_0 with listable
+// shapes: the rows Q8 list reads them in one launch from the three fold
+// buffers. False keeps today's launches (and the FP4 rule untouched).
+bool InkQ8List5For(const models::QwenModelWeights& weights,
+                   const models::inkling2::WalkEntry& entry,
+                   const Inkling2StepCtx& ctx) {
+  if (!InkQ8ListOn()) {
+    return false;
+  }
+  const auto& config = weights.config;
+  const auto& layer = weights.layers[entry.physical];
+  const std::size_t hidden = ctx.hidden;
+  const std::size_t rel_n =
+      static_cast<std::size_t>(config.relative_dims) * ctx.heads;
+  return InkQ8ListConsumer(layer.attn_q.type, ctx.attn, hidden) &&
+         InkQ8ListConsumer(layer.attn_rel.type, rel_n, hidden) &&
+         InkQ8ListConsumer(layer.attn_gate.type, ctx.attn, hidden) &&
+         InkQ8ListConsumer(layer.attn_k.type, ctx.kv, hidden) &&
+         InkQ8ListConsumer(layer.attn_v.type, ctx.kv, hidden);
+}
+
 static InkRowsFoldF2 InkRowsFoldF2For(
     const models::QwenModelWeights& weights,
     const models::inkling2::WalkEntry& entry, const Inkling2StepCtx& ctx,
@@ -1039,11 +1077,18 @@ static InkRowsFoldF2 InkRowsFoldF2For(
   const bool kv_list =
       InkProjListOn() && InkProjOncePart('b') && k_fp4 && v_fp4;
   const bool qfold = ctx.qfold;
-  const bool want0 = qfold && in0_fp4 >= 2 && InkProjOncePart('a');
-  const bool want1 =
-      qfold && ((in1_fp4 >= 2 && InkProjOncePart('b')) || kv_list);
-  const bool want2 =
-      qfold && ((in2_fp4 >= 2 && InkProjOncePart('b')) || kv_list);
+  // The Q8 list reads the same three fold buffers, so an all-Q8_0 F2 group
+  // produces all three (the FP4 counts above stay the 4-bit rule: a file
+  // with 4-bit attention takes exactly today's branches).
+  const bool q8_list5 = InkQ8List5For(weights, entry, ctx);
+  const bool want0 =
+      qfold && (in0_fp4 >= 2 || q8_list5) && InkProjOncePart('a');
+  const bool want1 = qfold && ((in1_fp4 >= 2 || q8_list5) &&
+                                   InkProjOncePart('b') ||
+                               kv_list);
+  const bool want2 = qfold && ((in2_fp4 >= 2 || q8_list5) &&
+                                   InkProjOncePart('b') ||
+                               kv_list);
   // Branch selection mirrors InkQ8FoldPlanForG0 exactly.
   const bool has_res = !layer.attn_res_query.empty();
   const bool a1 = has_res && swa && !loop;
@@ -1102,7 +1147,9 @@ static bool InkRowsFoldFfnFor(const models::QwenModelWeights& weights,
       !use_ref_experts &&
       (layer.ffn_gate_up_exps.type == core::GgmlType::kQ8_0 ||
        layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4 ||
-       layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+       layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST ||
+       layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FINE ||
+       layer.ffn_gate_up_exps.type == core::GgmlType::kQ5_0_ROCMFP5);
   if (!situ_experts || (hidden % 32) != 0 || hidden == 5120) {
     return false;
   }
@@ -1905,6 +1952,17 @@ static bool InkWideRouterRowsLive(std::uint32_t nrows, std::uint32_t n_route) {
          n_route >= 1 && n_route <= 8;
 }
 
+// SUPERROC_INK_Q8_FUSED=0 restores the old Q8_0 expert routes (the unfused
+// F16 GEMM on prompts, the non-wide decode path on replies). Default on.
+// Separate TU from inkling2_prefill.hip, so a local copy.
+static bool InkQ8FusedOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_Q8_FUSED");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
 // The routed experts of one visit as one gate + up launch, a plan, one down
 // launch and the combine, reading each distinct expert's weights once for all
 // rows (SUPERROC_INK_ROWS2 bit 1). One arithmetic for the plain step and for
@@ -1940,8 +1998,25 @@ static bool RunF1Wide(QwenGpuArena& arena,
     return false;
   }
   const auto type = layer.ffn_gate_up_exps.type;
-  if (type != core::GgmlType::kQ4_0_ROCMFP4 ||
-      layer.ffn_down_exps.type != core::GgmlType::kQ4_0_ROCMFP4) {
+  // Q8_0 experts ride the plan-fed Q8_0 wide kernels (gate + up and down
+  // read 34-byte blocks); SUPERROC_INK_Q8_FUSED=0 keeps them on the old
+  // per-row route below (RunF1Single).
+  const bool is_q8 = type == core::GgmlType::kQ8_0 &&
+                     layer.ffn_down_exps.type == core::GgmlType::kQ8_0;
+  const bool is_fine = type == core::GgmlType::kQ4_0_ROCMFP4_FINE &&
+                       layer.ffn_down_exps.type ==
+                           core::GgmlType::kQ4_0_ROCMFP4_FINE;
+  // ROCmFP5 (file type 141): the same wide shapes with 21-byte blocks, so a
+  // gate or up row is 1,512 bytes and a down row 756.
+  const bool is_five = type == core::GgmlType::kQ5_0_ROCMFP5 &&
+                       layer.ffn_down_exps.type == core::GgmlType::kQ5_0_ROCMFP5;
+  if (is_q8 && !InkQ8FusedOn()) {
+    Inkling2RowsFallbackOnce(9, "wide-type");
+    return false;
+  }
+  if (!is_q8 && !is_fine && !is_five &&
+      (type != core::GgmlType::kQ4_0_ROCMFP4 ||
+       layer.ffn_down_exps.type != core::GgmlType::kQ4_0_ROCMFP4)) {
     Inkling2RowsFallbackOnce(9, "wide-type");
     return false;
   }
@@ -1987,9 +2062,19 @@ static bool RunF1Wide(QwenGpuArena& arena,
     wide_ids = g_ink_rows_ids;
     wide_wts = g_ink_rows_weights;
   }
-  const size_t rb_k = superroc_fp4_row_bytes(qtype, static_cast<int>(hidden));
-  const std::size_t rb_ff = superroc_fp4_row_bytes(qtype, 1152);
-  if (models::inkling2::Inkling2MoePlanEnabled()) {
+  const int rb_qtype =
+      qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FINE
+          ? SUPERROC_FP4_Q4_0_ROCMFP4
+          : qtype;
+  const size_t rb_k =
+      superroc_fp4_row_bytes(rb_qtype, static_cast<int>(hidden));
+  const std::size_t rb_ff = superroc_fp4_row_bytes(rb_qtype, 1152);
+  // Q8_0 has no self-planning kernel, so it always takes the plan-fed path
+  // (byte-equal to the default form for the FP4 types). The fine type does
+  // the same: only the plan-fed kernels decode its scales. ROCmFP5 takes it
+  // too, so a 141 layer runs the same arithmetic as a 136 one.
+  if (is_fine || is_five || is_q8 ||
+      models::inkling2::Inkling2MoePlanEnabled()) {
     // The union plan first (one thread per pair), then a gate + up that
     // reads it, for every row count: equal at 4..5 rows and faster from 6
     // (at 8 rows the pair-table form of the self-planning kernel holds 2
@@ -2018,14 +2103,18 @@ static bool RunF1Wide(QwenGpuArena& arena,
       }
       return v > 8 ? 8U : static_cast<std::uint32_t>(v);
     }();
+    // Q8_0 has no self-planning kernel: it always takes the plan-fed
+    // gate (rb 2448 selects the Q8_0 form inside). The fine type does the
+    // same (qtype 136 selects its form inside), and so does ROCmFP5
+    // (qtype 141).
     const int gate_rc =
-        nrows <= plan_rows
+        (nrows <= plan_rows || is_q8 || is_fine || is_five)
             ? superroc_ink_moe_wide_gate_plan(
                   layer.ffn_gate_up_exps.data, rb_k, g_ink_wide_plan,
                   static_cast<int>(nrows), wide_xq, wide_xd, g_ink_wide_hq,
                   g_ink_wide_hd, static_cast<int>(ctx.expert_ff),
                   static_cast<int>(n_exec), static_cast<int>(hidden), beta,
-                  lb, stream)
+                  lb, qtype, stream)
             : superroc_ink_moe_wide_gate(
                   layer.ffn_gate_up_exps.data, rb_k, wide_ids,
                   static_cast<int>(nrows), wide_xq, wide_xd, g_ink_wide_hq,
@@ -3609,14 +3698,19 @@ static void RunSite_F2(QwenGpuArena& arena,
           ? Inkling2RowsStride(rows[1].s.gate, rows[0].s.gate)
           : 0;
   bool list5_ok = false;
+  // The second case is five Q8_0 projections: same items in the same order,
+  // qtype 8, one superroc_q8_gemv_verify_list_q launch. Either case keeps
+  // the other file's launches exactly as today.
+  const bool fp4_five = InkFp4Consumer(layer.attn_q.type, attn, hidden) &&
+                        InkFp4Consumer(layer.attn_rel.type, rel_n, hidden) &&
+                        InkFp4Consumer(layer.attn_gate.type, attn, hidden) &&
+                        InkFp4Consumer(layer.attn_k.type, kv, hidden) &&
+                        InkFp4Consumer(layer.attn_v.type, kv, hidden);
+  const bool q8_five = InkQ8List5For(weights, entry, ctx);
   if (Inkling2Rows2NoGather() && fold.in0 && fold.in1 && fold.in2 &&
       nrows >= 2 && nrows <= 8 && q0 != nullptr && d0 != nullptr &&
       q1 != nullptr && d1 != nullptr && q2 != nullptr && d2 != nullptr &&
-      InkFp4Consumer(layer.attn_q.type, attn, hidden) &&
-      InkFp4Consumer(layer.attn_rel.type, rel_n, hidden) &&
-      InkFp4Consumer(layer.attn_gate.type, attn, hidden) &&
-      InkFp4Consumer(layer.attn_k.type, kv, hidden) &&
-      InkFp4Consumer(layer.attn_v.type, kv, hidden)) {
+      (fp4_five || q8_five)) {
     const int lq = RocmFp4Qtype(layer.attn_q.type);
     const int lr = RocmFp4Qtype(layer.attn_rel.type);
     const int lg = RocmFp4Qtype(layer.attn_gate.type);
@@ -3627,9 +3721,15 @@ static void RunSite_F2(QwenGpuArena& arena,
     const int lin_rel = static_cast<int>(rel_n);
     const int lin_kv = static_cast<int>(kv);
     const int lgs = static_cast<int>(list5_gate_stride);
-    if ((lq == 100 || lq == 101) && (lr == 100 || lr == 101) &&
-        (lg == 100 || lg == 101) && (lk == 100 || lk == 101) &&
-        (lv == 100 || lv == 101) && lgs >= lin_q) {
+    const bool fp4_types = (lq == 100 || lq == 101) &&
+                             (lr == 100 || lr == 101) &&
+                             (lg == 100 || lg == 101) &&
+                             (lk == 100 || lk == 101) &&
+                             (lv == 100 || lv == 101);
+    const bool q8_types = q8_five && lq == SUPERROC_FP4_Q8_0 &&
+                          lr == SUPERROC_FP4_Q8_0 && lg == SUPERROC_FP4_Q8_0 &&
+                          lk == SUPERROC_FP4_Q8_0 && lv == SUPERROC_FP4_Q8_0;
+    if ((fp4_types || q8_types) && lgs >= lin_q) {
       const superroc_fp4_verify_list_item mq = {lq,
                                                 layer.attn_q.data,
                                                 0,
@@ -3684,11 +3784,18 @@ static void RunSite_F2(QwenGpuArena& arena,
       mats[nmat++] = mk;
       mats[nmat++] = mv;
       if (lin_rel < lin_kv) mats[nmat++] = mr;
-      if (superroc_fp4_gemv_verify_list_q(5, mats, static_cast<int>(nrows),
-                                          stream) == SUPERROC_FP4_OK) {
+      // Same items in the same order; only the entry differs by type.
+      const int list_rc =
+          q8_types ? superroc_q8_gemv_verify_list_q(5, mats,
+                                                    static_cast<int>(nrows),
+                                                    stream)
+                   : superroc_fp4_gemv_verify_list_q(5, mats,
+                                                     static_cast<int>(nrows),
+                                                     stream);
+      if (list_rc == SUPERROC_FP4_OK) {
         list5_ok = true;
       } else {
-        Inkling2RowsFallbackOnce(1, "verify_list5");
+        Inkling2RowsFallbackOnce(1, q8_types ? "verify_list5_q8" : "verify_list5");
       }
     }
   }
@@ -4533,6 +4640,22 @@ static void RunSite_F3(QwenGpuArena& arena,
   // per-row fold buffer; read it via verify_m_q (no standalone quant).
   const bool fold_s4 = InkRowsFoldS4For(ctx, nrows);
   if ((mask & 4u) != 0u && nrows >= 2 && fold_s4) {
+    // Q8_0 attn_output on its coded S4 input: the same new entry with
+    // count 1. Only where the 4-bit case codes the input (this block);
+    // otherwise the calls below stay today's.
+    if (InkQ8ListOn() &&
+        InkQ8ListConsumer(layer.attn_output.type, hidden, attn)) {
+      const superroc_fp4_verify_list_item out = {
+          SUPERROC_FP4_Q8_0, layer.attn_output.data, 0,
+          g_ink_rows_q8_attn.qs, g_ink_rows_q8_attn.ds, rows[0].s.proj,
+          static_cast<int>(attn), static_cast<int>(hidden),
+          static_cast<int>(hidden)};
+      if (superroc_q8_gemv_verify_list_q(1, &out, static_cast<int>(nrows),
+                                        stream) == SUPERROC_FP4_OK) {
+        return;
+      }
+      Inkling2RowsFallbackOnce(2, "verify_list1_q8");
+    }
     // SUPERROC_INK_DLC: the DLC form first; a refusal keeps today's call.
     if (Inkling2DlcVerifyRowsQ(layer.attn_output.type,
                                layer.attn_output.data,
@@ -4737,7 +4860,9 @@ static void RunVisit_G4(QwenGpuArena& arena,
         !use_ref_experts &&
         (layer.ffn_gate_up_exps.type == core::GgmlType::kQ8_0 ||
          layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4 ||
-         layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+         layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST ||
+         layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FINE ||
+         layer.ffn_gate_up_exps.type == core::GgmlType::kQ5_0_ROCMFP5);
     int8_t* ffn_qs = nullptr;
     float* ffn_ds = nullptr;
     bool ffn_q8 = false;
@@ -4908,14 +5033,38 @@ static void RunF1Single(QwenGpuArena& arena,
       !use_ref_experts &&
       (layer.ffn_gate_up_exps.type == core::GgmlType::kQ8_0 ||
        layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4 ||
-       layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+       layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST ||
+       layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FINE ||
+       layer.ffn_gate_up_exps.type == core::GgmlType::kQ5_0_ROCMFP5);
     InkProfOpen(profile, InkProfGroup::kExperts, static_cast<int>(entry.slot));
     InkProfSplit(profile, "experts-situ");
     // I5A.1: the merged gate_up + SITU expert FFN from the qwen35moe ROCmFP4
     // path (also covers Q8_0 experts). SUPERROC_INK_EXPERTS=ref keeps the old
     // grouped-Q8 path; anything the fused entry refuses falls back to it too.
     int expert_rc = -1;
-    if (situ_experts) {
+    if (situ_experts &&
+        (layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FINE ||
+         layer.ffn_gate_up_exps.type == core::GgmlType::kQ5_0_ROCMFP5)) {
+      // The fine and the ROCmFP5 types decode their own scale bytes: one row
+      // is a union of one.
+      expert_rc =
+          ffn_q8 && !ctx.rows_mode
+              ? superroc_fp4_expert_ffn_dev_union_situ_xq(
+                    static_cast<int>(layer.ffn_gate_up_exps.type),
+                    layer.ffn_gate_up_exps.data, layer.ffn_down_exps.data,
+                    ffn_qs, ffn_ds, s.ids, s.weights, 1,
+                    static_cast<int>(n_exec), static_cast<int>(n_expert),
+                    static_cast<int>(hidden), static_cast<int>(expert_ff),
+                    config.situ_beta, config.situ_linear_beta, s.ffn_out,
+                    arena.stream)
+              : superroc_fp4_expert_ffn_dev_union_situ(
+                    static_cast<int>(layer.ffn_gate_up_exps.type),
+                    layer.ffn_gate_up_exps.data, layer.ffn_down_exps.data,
+                    s.in0, s.ids, s.weights, 1, static_cast<int>(n_exec),
+                    static_cast<int>(n_expert), static_cast<int>(hidden),
+                    static_cast<int>(expert_ff), config.situ_beta,
+                    config.situ_linear_beta, s.ffn_out, arena.stream);
+    } else if (situ_experts) {
       // In rows mode the FFN_X slot holds the last row's Q8 (all rows'
       // norms ran before the expert loop), so never consume it here; situ
       // quantizes the row's own s.in0 identically.
@@ -5103,7 +5252,9 @@ static void RunSite_F1(QwenGpuArena& arena,
       !use_ref_experts &&
       (layer.ffn_gate_up_exps.type == core::GgmlType::kQ8_0 ||
        layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4 ||
-       layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+       layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST ||
+       layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FINE ||
+       layer.ffn_gate_up_exps.type == core::GgmlType::kQ5_0_ROCMFP5);
   const std::size_t used = config.expert_used_count;
   const bool want_union = (mask & 512u) != 0u;
   bool multi_ok = ((mask & 1u) != 0u || want_union) && nrows >= 2 &&

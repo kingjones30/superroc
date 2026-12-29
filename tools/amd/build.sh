@@ -25,6 +25,9 @@ install -m755 tools/amd/launch.sh "$dest/superroc"
 install -m755 tools/amd/check-split.sh "$dest/check-split.sh"
 cp LICENSE NOTICE THIRD_PARTY_NOTICES.md docs/AMD-PREVIEW.md "$dest/"
 cp -R licenses "$dest/"
+mkdir -p "$dest/lemonade"
+install -m755 tools/lemonade/setup.sh tools/lemonade/install.sh tools/lemonade/llama-server "$dest/lemonade/"
+install -m644 tools/lemonade/superroc-models.json "$dest/lemonade/"
 for a in "$@"; do
   [[ $a =~ ^gfx[0-9]+$ ]] || exit 2
   b="$base/$a"

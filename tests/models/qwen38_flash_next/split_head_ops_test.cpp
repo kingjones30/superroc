@@ -120,13 +120,16 @@ std::vector<std::uint8_t> MakeHead(int rows, int k, Random& random, Code code) {
 /// One head on the device with its copy and a pass's buffers.
 struct Fixture {
   int rows, k;
+  bool q8_head;
   Buffer<std::uint8_t> head, copy, scratch, q8;
   Buffer<float> x, full, slack;
   Buffer<std::int32_t> draw_top;
   Buffer<SplitHeadTop> top;
-  Fixture(const std::vector<std::uint8_t>& weights, int rows_, int k_)
+  Fixture(const std::vector<std::uint8_t>& weights, int rows_, int k_,
+          bool use_q8 = false)
       : rows(rows_),
         k(k_),
+        q8_head(use_q8),
         head(weights),
         copy(split::CopyBytes(static_cast<std::size_t>(rows_), k_)),
         scratch(split::ScratchBytes(static_cast<std::size_t>(rows_))),
@@ -136,7 +139,7 @@ struct Fixture {
         slack(1),
         draw_top(1),
         top(1) {
-    Require(SplitHeadBuild(head.data(), copy.data(), rows, k, nullptr),
+    Require(SplitHeadBuild(head.data(), copy.data(), rows, k, nullptr, q8_head),
             "copy build");
   }
   void Input(const std::vector<float>& values) {
@@ -152,11 +155,14 @@ struct Fixture {
     draw_top.Write(&best, 1, 0);
     Require(SplitHeadLogits(head.data(), copy.data(), q8.data(), rows, n, k,
                             slack.data(), best != 0 ? draw_top.data() : nullptr,
-                            scratch.data(), top.data(), nullptr),
+                            scratch.data(), top.data(), nullptr, q8_head),
             "two-stage launch");
-    Require(qfn_mmq_q6_K_dense_vec_preq(head.data(), q8.data(), full.data(),
-                                        rows, n, k, nullptr) == 0,
-            "full launch");
+    int rc = q8_head
+        ? qfn_mmq_q8_0_dense_vec_preq(head.data(), nullptr, q8.data(),
+                                      full.data(), rows, n, k, nullptr)
+        : qfn_mmq_q6_K_dense_vec_preq(head.data(), q8.data(), full.data(),
+                                      rows, n, k, nullptr);
+    Require(rc == 0, "full launch");
   }
 };
 
@@ -470,6 +476,42 @@ void CheckTopCandidates(int k) {
             << " of 32 rows; " << closed << " of 64 passes closed\n";
   Require(closed >= 32, name + ": too few passes closed to test the floor");
   Require(missed > 0, name + ": no row whose best token is no candidate");
+}
+
+void CheckQ8Heads() {
+  Random random{731};
+  for (const int k : {2048, 2560}) {
+    constexpr int rows = 4099;
+    const int pitch = (k / 32) * 34;
+    std::vector<std::uint8_t> weights(rows * pitch);
+    for (int i = 0; i < rows * pitch; i += 34) {
+      const std::uint16_t scale = (random() & 1) ? 0x2000 : 0x1C00;
+      std::memcpy(weights.data() + i, &scale, 2);
+      for (int c = 0; c < 32; ++c)
+        weights[i + 2 + c] = static_cast<std::uint8_t>(random());
+    }
+    std::memcpy(weights.data() + 5 * pitch, weights.data() + 4 * pitch, pitch);
+    Fixture f(weights, rows, k, true);
+    Require(SplitHeadMatchesFull(f.head.data(), rows, k, nullptr, true),
+            "Q8 full row parity");
+    for (int n = 1; n <= kSplitHeadInputs; ++n) {
+      std::vector<float> input(n * k);
+      for (int j = 0; j < n; ++j) {
+        const int row = j == 0 ? 4 : rows - j;
+        for (int c = 0; c < k; ++c) {
+          const auto code = weights[row * pitch + (c / 32) * 34 + 2 + c % 32];
+          input[j * k + c] = static_cast<std::int8_t>(code) / 256.f +
+                             0.1f * random.Normal();
+        }
+      }
+      f.Input(input);
+      CheckKept(f, n, 1.5F, "Q8 K=" + std::to_string(k));
+      const auto top = std::make_unique<SplitHeadTop>(f.top.Read()[0]);
+      Require(!top->open && top->count[0] >= 2, "Q8 tied winners missing");
+      CheckKept(f, n, 1000000.0F, "Q8 full fallback");
+      Require(f.top.Read()[0].open != 0, "Q8 should use the full head");
+    }
+  }
 }
 
 void CheckRandomHeads() {
@@ -1004,6 +1046,7 @@ int main(int argc, char** argv) {
                       argv[5]);
       return 0;
     }
+    CheckQ8Heads();
     CheckRandomHeads();
     for (const float slack : {0.0F, 1.5F, 7.0F}) {
       std::cout << "slack " << slack << ": " << more_in_reach[slack]

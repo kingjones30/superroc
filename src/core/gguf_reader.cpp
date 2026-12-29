@@ -266,6 +266,9 @@ std::unique_ptr<GgufReader> GgufReader::ResolveFp4Steps(
         tensor.type = GgmlType::kQ4_0_ROCMFP4_FAST;
         own = 4;
         break;
+      case GgmlType::kQ4_0_ROCMFP4_FINE:
+        own = 4;
+        break;
       default:
         continue;
     }
@@ -1057,22 +1060,96 @@ std::unique_ptr<GgufReader> GgufReader::ApplyTensorOverlay(
     if (!overlay) {
       return nullptr;
     }
+    // Two levels of experts: the only new names an overlay may bring are
+    // the low stacks and the place tensor of a block, and a replaced
+    // ffn_*_exps.weight may shrink in its third dimension only when the
+    // same block brings its place tensor.
+    const auto split_block = [](std::string_view name, std::string_view* block,
+                                std::string_view* rest) {
+      constexpr std::string_view kPrefix = "blk.";
+      if (!name.starts_with(kPrefix)) {
+        return false;
+      }
+      const std::size_t dot = name.find('.', kPrefix.size());
+      if (dot == std::string_view::npos || dot == kPrefix.size() ||
+          dot + 1 >= name.size()) {
+        return false;
+      }
+      for (std::size_t i = kPrefix.size(); i < dot; ++i) {
+        if (name[i] < '0' || name[i] > '9') {
+          return false;
+        }
+      }
+      *block = name.substr(kPrefix.size(), dot - kPrefix.size());
+      *rest = name.substr(dot + 1);
+      return true;
+    };
+    const auto low_rest = [](std::string_view rest) {
+      return rest == "ffn_gate_exps_low.weight" ||
+             rest == "ffn_up_exps_low.weight" ||
+             rest == "ffn_down_exps_low.weight";
+    };
+    const auto high_rest = [](std::string_view rest) {
+      return rest == "ffn_gate_exps.weight" || rest == "ffn_up_exps.weight" ||
+             rest == "ffn_down_exps.weight";
+    };
+    std::vector<std::string> place_blocks;
+    for (const auto& tensor : overlay->tensors_) {
+      std::string_view block, rest;
+      if (split_block(tensor.name, &block, &rest) &&
+          rest == "ffn_exps_place.weight") {
+        place_blocks.emplace_back(block);
+      }
+    }
+    const auto block_brings_place = [&](std::string_view block) {
+      for (const auto& b : place_blocks) {
+        if (b == block) {
+          return true;
+        }
+      }
+      const std::string name =
+          "blk." + std::string(block) + ".ffn_exps_place.weight";
+      return current->HasTensor(name);
+    };
     std::vector<std::pair<std::size_t, const GgufTensorInfo*>> swaps;
+    std::vector<const GgufTensorInfo*> adds;
     for (const auto& tensor : overlay->tensors_) {
       const auto found = current->tensor_index_.find(tensor.name);
       if (found == current->tensor_index_.end()) {
+        // A new name is only a two-level expert tensor.
+        std::string_view block, rest;
+        const bool low = split_block(tensor.name, &block, &rest) &&
+                         low_rest(rest) && tensor.dimensions.size() == 3;
+        const bool place = split_block(tensor.name, &block, &rest) &&
+                           rest == "ffn_exps_place.weight" &&
+                           tensor.dimensions.size() == 1;
+        if (!low && !place) {
+          continue;
+        }
+        adds.push_back(&tensor);
         continue;
       }
       if (current->tensors_[found->second].dimensions != tensor.dimensions) {
-        if (error_msg != nullptr) {
-          *error_msg = "Overlay tensor has other dimensions: " +
-                       std::string(tensor.name);
+        std::string_view block, rest;
+        const auto& base = current->tensors_[found->second];
+        const bool shrink = split_block(tensor.name, &block, &rest) &&
+                            high_rest(rest) && block_brings_place(block) &&
+                            base.dimensions.size() == 3 &&
+                            tensor.dimensions.size() == 3 &&
+                            tensor.dimensions[0] == base.dimensions[0] &&
+                            tensor.dimensions[1] == base.dimensions[1] &&
+                            tensor.dimensions[2] < base.dimensions[2];
+        if (!shrink) {
+          if (error_msg != nullptr) {
+            *error_msg = "Overlay tensor has other dimensions: " +
+                         std::string(tensor.name);
+          }
+          return nullptr;
         }
-        return nullptr;
       }
       swaps.emplace_back(found->second, &tensor);
     }
-    if (swaps.empty()) {
+    if (swaps.empty() && adds.empty()) {
       std::fprintf(stderr,
                    "tensor overlay: no fitting tensors in %s, dropped\n",
                    piece.c_str());
@@ -1102,8 +1179,12 @@ std::unique_ptr<GgufReader> GgufReader::ApplyTensorOverlay(
     for (const auto& [index, tensor] : swaps) {
       current->tensors_[index] = *tensor;
     }
-    std::fprintf(stderr, "tensor overlay: %zu tensors from %s\n", swaps.size(),
-                 piece.c_str());
+    for (const auto* tensor : adds) {
+      current->tensor_index_.emplace(tensor->name, current->tensors_.size());
+      current->tensors_.push_back(*tensor);
+    }
+    std::fprintf(stderr, "tensor overlay: %zu tensors from %s\n",
+                 swaps.size() + adds.size(), piece.c_str());
     current->shards_.push_back(std::move(overlay));
   }
   return current;

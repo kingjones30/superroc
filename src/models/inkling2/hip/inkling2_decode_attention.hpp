@@ -29,15 +29,17 @@ namespace superroc::hip {
 // [heads][kInkling2DattnMaxSplits][head_dim + 2] (per head and split: max,
 // sum, then the unnormalized out row).
 [[nodiscard]] inline std::size_t Inkling2DattnV2PartialsElements(
-    std::uint32_t heads, std::uint32_t head_dim) noexcept {
+    std::uint32_t heads, std::uint32_t head_dim,
+    std::uint32_t max_cells = 65536U) noexcept {
   return static_cast<std::size_t>(heads) *
-         models::inkling2::kInkling2DattnMaxSplits *
+         models::inkling2::Inkling2DattnSplitRoom(max_cells) *
          (static_cast<std::size_t>(head_dim) + 2);
 }
 
 // Split-K decode over F16 planes. Same inputs/outputs as
 // LaunchInkling2DecodeAttentionF16 plus a `partials` scratch buffer of at
-// least Inkling2DattnV2PartialsElements(heads, head_dim) floats (device).
+// least Inkling2DattnV2PartialsElements(heads, head_dim, n_cells) floats
+// (device).
 // Supported geometry: heads a nonzero multiple of kv_heads with
 // heads/kv_heads <= 8, head_dim <= 128 (throws otherwise; use the V1 kernel
 // for other shapes). Path by cell count: S2 at n <= 1024 (single

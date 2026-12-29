@@ -63,7 +63,33 @@ static void DeviceGate() {
   Require(!NeedsMatchingDevice(Args2{"recipe", "x.gguf"}));
   Require(!NeedsMatchingDevice({}));
 }
+static void CarvedDeviceHeap() {
+  using superroc::core::GgufMappedRegion;
+  constexpr auto GiB = 1024 * MiB;
+  std::array<GgufMappedRegion, 2> regions{
+      GgufMappedRegion{.size = 10 * GiB}, GgufMappedRegion{.size = 5 * GiB}};
+  auto prefer = [&](std::size_t host, std::size_t free) {
+    return PreferDeviceCopies(regions, host, free);
+  };
+  Require(prefer(31 * GiB, 90 * GiB));
+  Require(!prefer(124 * GiB, 62 * GiB));
+  Require(!prefer(31 * GiB, 31 * GiB));
+  Require(!prefer(0, 90 * GiB) && !prefer(31 * GiB, 0));
+  Require(prefer(31 * GiB, 46 * GiB));
+  Require(!prefer(31 * GiB, 46 * GiB - 1));
+  Require(prefer(2 * GiB, 20 * GiB));
+  Require(!prefer(2 * GiB, 20 * GiB - 2));
+  regions[1].size = Unlimited;
+  Require(!prefer(31 * GiB, 90 * GiB));
+  regions[1].anonymous = true;
+  Require(prefer(31 * GiB, 41 * GiB));
+  regions[0].size = 0;
+  Require(!prefer(31 * GiB, 41 * GiB));
+  regions[0].anonymous = true;
+  Require(!prefer(31 * GiB, 41 * GiB));
+}
 int main() {
+  CarvedDeviceHeap();
   DeviceGate();
   Inventory();
   Require(Align(0) == 0 && Align(1) == 256 && Align(257) == 512);

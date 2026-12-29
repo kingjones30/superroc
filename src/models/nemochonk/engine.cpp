@@ -44,6 +44,7 @@
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/stock_experts.hpp"
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
+#include "src/core/rocm_fp4/fp5_dense.hpp"
 #include "src/models/nemochonk/engine.hpp"
 #include "src/models/nemochonk/kernels/rocm/decode.hpp"
 #include "src/models/nemochonk/kernels/rocm/dsa.hpp"
@@ -467,7 +468,8 @@ constexpr std::uint32_t kRouterPanelRows = 256;
 /// Whether a batched projection of this type reads the half staging only.
 bool ReadsHalves(GgmlType type) {
   return type == GgmlType::kQ8_0 || type == GgmlType::kQ4_0_ROCMFP4 ||
-         type == GgmlType::kQ4_0_ROCMFP4_FAST;
+         type == GgmlType::kQ4_0_ROCMFP4_FAST ||
+         type == GgmlType::kQ5_0_ROCMFP5;
 }
 
 /// Whether all six input projections of a delta-rule block do.
@@ -1523,7 +1525,8 @@ bool Session::Impl::Project(const TensorRef& t, const float* x,
     // decode GEMV's arithmetic order per row, so the verify pass matches the
     // plain decode step bit for bit. Half-staged activations and wider
     // batches keep the routes below.
-    if (t.type == GgmlType::kQ8_0 || t.type == GgmlType::kQ4_0_ROCMFP4_FAST) {
+    if (t.type == GgmlType::kQ8_0 || t.type == GgmlType::kQ4_0_ROCMFP4_FAST ||
+        t.type == GgmlType::kQ5_0_ROCMFP5) {
       if (!rocm::NcGemvVerifyM(t.data, t.type, x, y, rows, cols, tokens,
                                nullptr)) {
         return Fail(error_msg, "the small-batch projection was refused");
@@ -1604,6 +1607,20 @@ bool Session::Impl::Project(const TensorRef& t, const float* x,
     }
     superroc::hip::LaunchBatchedQuantGEMMFp16(t.type, t.data, x_fp16, y, tokens,
                                               rows, cols, nullptr);
+    return CheckLaunch("a batched projection launch", error_msg);
+  }
+  // The 5.25-bit dense matrices: the FP5 dense GEMM reads the half staging
+  // and writes floats, one launch for the whole batch.
+  if (t.type == GgmlType::kQ5_0_ROCMFP5) {
+    if (x_fp16 == nullptr) {
+      return Fail(error_msg, "a batched projection has no half activation");
+    }
+    if (!superroc::core::Fp5DenseGemm(t.data, x_fp16, y, nullptr, tokens, rows,
+                                      cols, 0, 1U, nullptr)) {
+      return Fail(error_msg,
+                  "the batched ROCmFP5 projection was refused by the dense "
+                  "FP5 GEMM");
+    }
     return CheckLaunch("a batched projection launch", error_msg);
   }
   if (t.type == GgmlType::kF32) {

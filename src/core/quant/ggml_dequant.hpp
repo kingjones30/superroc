@@ -211,6 +211,7 @@ inline constexpr std::int8_t kValuesMxfp4[16] = {
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS2:
     case core::GgmlType::kQ4_0_ROCMFP4_STEPS3:
     case core::GgmlType::kQ4_0_ROCMFP4_STEPS4:
+    case core::GgmlType::kQ4_0_ROCMFP4_FINE:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS3:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST_STEPS4:
     case core::GgmlType::kQ5_0_ROCMFP5:
@@ -380,13 +381,17 @@ float DotProductQ8_0(const void* row_data, std::span<const float> vec,
                      std::size_t k);
 
 // Type 100 is 18 B / 32 with two UE4M3 scales. Type 101 is 17
-// B / 32.
+// B / 32. Type 136 is 18 B / 32 with two fine scales (3 exponent,
+// 5 fraction bits); steps are those of set 4.
 void DequantizeROCMFP4_Dual(const void* src, float* dst, std::size_t k);
 void DequantizeROCMFP4_Fast(const void* src, float* dst, std::size_t k);
+void DequantizeROCMFP4_Fine(const void* src, float* dst, std::size_t k);
 void DequantizeROCMFP5(const void* src, float* dst, std::size_t k);
 float DotProductROCMFP4_Dual(const void* row, std::span<const float> vec,
                              std::size_t k);
 float DotProductROCMFP4_Fast(const void* row, std::span<const float> vec,
+                             std::size_t k);
+float DotProductROCMFP4_Fine(const void* row, std::span<const float> vec,
                              std::size_t k);
 
 }  // namespace superroc::quant

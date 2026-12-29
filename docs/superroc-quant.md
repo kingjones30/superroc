@@ -97,6 +97,8 @@ recipe behavior, not a request, and the fork writes F16 there too.
 
 ### Tensor-type rules and precedence (v0.5)
 
+Which file runs where, and since which version: [COMPATIBILITY.md](COMPATIBILITY.md).
+
 A rule is `RULE -> TYPE`. The rule list is the `--protect` rules in file order
 followed by the `--tensor-type` rules in command-line order, and the **first
 matching rule wins** for each tensor (`rules.hpp:ParseRule`, `Rule::Matches`).

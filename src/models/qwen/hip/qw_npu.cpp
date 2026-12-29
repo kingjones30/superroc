@@ -1,4 +1,5 @@
 #include "src/models/qwen/hip/qw_npu.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 
@@ -91,6 +92,9 @@ std::unique_ptr<QwNpu> QwNpu::Create(const models::QwenModelWeights& weights,
         !::superroc::npu::IsStageableWeightType(layer.ffn_up.type)) {
       return refuse("not prepared for this file's weight types");
     }
+  }
+  if (DenseHasFp5(weights)) {
+    return refuse("not prepared for this file's weight types");
   }
   const std::uint32_t all = columns / kSliceColumns;
   // Alone, a piece leaves the NPU only the time in which the GPU computes the
@@ -417,6 +421,9 @@ std::size_t QwenNpuWeightCopyCeilingBytes(
         !::superroc::npu::IsStageableWeightType(layer.ffn_up.type)) {
       return 0;
     }
+  }
+  if (DenseHasFp5(weights)) {
+    return 0;
   }
   std::string why;
   if (!::superroc::npu::ReadNpuRequest(&why).has_value()) {

@@ -95,6 +95,7 @@ enum class WeightType : std::uint32_t {
   // the core::GgmlType constants so a WeightType round-trips the GGUF type.
   kQ4_0_ROCMFP4 = 100,
   kQ4_0_ROCMFP4_FAST = 101,
+  kQ4_0_ROCMFP4_FINE = 136,
   kQ5_0_ROCMFP5 = 141,
 };
 
@@ -602,7 +603,8 @@ bool RoutedLimitedGatedF16Gemm(const void* gate, const void* up,
 /// with the gate/up row remap, folding SituMergedKernel + NarrowActivations
 /// into the epilogue. Writes F16 out_half[position][m] directly; every gate
 /// and up accumulator is bit-identical to the F32 gu_pos value, so the h16
-/// output matches the old three steps byte for byte. FP4 only, m % 64 == 0,
+/// output matches the old three steps byte for byte. FP4 and Q8_0 (a row is
+/// k/32 34-byte blocks: half scale, 32 int8), m % 64 == 0,
 /// tile_rows in {16, 48, 64, 128}; returns false (no launch) otherwise.
 bool RoutedF16SituRemapGemm(const void* w, WeightType type, const __half* x,
                             const std::int32_t* tiles, std::uint32_t n_tiles,

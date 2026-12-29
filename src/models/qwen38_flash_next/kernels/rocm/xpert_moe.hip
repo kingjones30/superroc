@@ -30,6 +30,21 @@ extern "C" int superroc_xpert_moe_ffn48_fp5(
     float* y, int8_t* hq, float* hd, int* rc, int group, int gu_rows,
     hipStream_t stream, const void* gu48);
 extern "C" unsigned superroc_xpert_narrow93_rows_fp5(void);
+extern "C" int superroc_xpert_placed_gu_fp5(
+    const void* gate, const void* up, const int8_t* xq, const float* xd,
+    const int* ids, const int* place, int8_t* hq, float* hd, float limit,
+    int n_tokens, int n_expert, int* rc, hipStream_t stream);
+extern "C" int superroc_xpert_placed_down_fp5(
+    const void* down, const int* ids, const int* place, const float* weights,
+    const int8_t* hq, const float* hd, float* y, int n_tokens, int* rc,
+    int add, hipStream_t stream);
+extern "C" int superroc_xpert_placed_both_fp5(
+    const void* gate_low, const void* up_low, const int* place_low,
+    const void* gate_high, const void* up_high, const int* place_high,
+    const void* down_low, const void* down_high, const int8_t* xq,
+    const float* xd, const int* ids, const float* weights, int n_tokens,
+    int n_expert, float limit, float* y, int8_t* hq, float* hd, int* rc,
+    hipStream_t stream);
 #endif
 
 namespace SUPERROC_XPERT_SPACE {
@@ -1545,13 +1560,15 @@ __global__ void xp_k_moe_slots34(
 
 // Qwen4 native verification, 64 blocks per gate/up row. Each half-wave
 // owns one row of a group and folds the first cross-row add locally.
-template<int Waves, int Type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST>
-__global__ void __launch_bounds__(32 * Waves)
-    xp_gu93(const uint8_t* __restrict__ gate,
-                    const uint8_t* __restrict__ up,
-                    const int8_t* __restrict__ xq, const float* __restrict__ xd,
-                    const int* __restrict__ ids, int8_t* __restrict__ hq,
-                    float* __restrict__ hd, float limit, int n_expert, int* rc) {
+// kPlace reads the stack index of the model's expert id; the slot, the
+// bounds check and the output row stay on that model id.
+template<int Waves, int Type, bool kPlace>
+__device__ __forceinline__ void xp_gu93_run(
+    const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
+    const int8_t* __restrict__ xq, const float* __restrict__ xd,
+    const int* __restrict__ ids, const int* __restrict__ place,
+    int8_t* __restrict__ hq, float* __restrict__ hd, float limit, int n_expert,
+    int* rc) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -1565,9 +1582,15 @@ __global__ void __launch_bounds__(32 * Waves)
   constexpr int stride = tsz * 2;
   const int t = (int)blockIdx.x, s = t * 8 + (int)blockIdx.y;
   const int tile = (int)blockIdx.z * 32;
-  const int id = ids[s];
+  int id = ids[s];
   if (id == SUPERROC_FP4_NO_EXPERT) return;
-  const bool ok = id >= 0 && id < n_expert;
+  const int model = id;
+  if constexpr (kPlace) {
+    if (id >= 0 && id < n_expert)
+      id = place[id];
+    if (id == SUPERROC_FP4_NO_EXPERT) return;
+  }
+  const bool ok = model >= 0 && model < n_expert;
   if (!ok && threadIdx.x == 0) *rc = SUPERROC_FP4_ERR_ARG;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int8_t* xqt = xq + t * (nb * 32);
@@ -1608,13 +1631,39 @@ __global__ void __launch_bounds__(32 * Waves)
   hq[dst + lane] = (int8_t)roundf(vals[lane] * inv);
 }
 
-// A workgroup owns one token and two output channels. Each half-wave
-// reduces exactly one slot. Preserve the ordered weight update in lane 0.
 template<int Waves, int Type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST>
 __global__ void __launch_bounds__(32 * Waves)
-xp_down93(const uint8_t* __restrict__ d, const int* __restrict__ ids,
-          const float* __restrict__ weights, const int8_t* __restrict__ hq,
-          const float* __restrict__ hd, float* __restrict__ y, int* rc) {
+    xp_gu93(const uint8_t* __restrict__ gate,
+                    const uint8_t* __restrict__ up,
+                    const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                    const int* __restrict__ ids, int8_t* __restrict__ hq,
+                    float* __restrict__ hd, float limit, int n_expert, int* rc) {
+  xp_gu93_run<Waves, Type, false>(gate, up, xq, xd, ids, nullptr, hq, hd, limit,
+                                  n_expert, rc);
+}
+
+template<int Waves, int Type>
+__global__ void __launch_bounds__(32 * Waves)
+    xp_gu93_placed(const uint8_t* __restrict__ gate,
+                   const uint8_t* __restrict__ up,
+                   const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                   const int* __restrict__ ids, const int* __restrict__ place,
+                   int8_t* __restrict__ hq, float* __restrict__ hd, float limit,
+                   int n_expert, int* rc) {
+  xp_gu93_run<Waves, Type, true>(gate, up, xq, xd, ids, place, hq, hd, limit,
+                                 n_expert, rc);
+}
+
+// A workgroup owns one token and two output channels. Each half-wave
+// reduces exactly one slot. Preserve the ordered weight update in lane 0.
+// With kPlace, an expert of the other stack counts as an empty slot. Add
+// writes the second stack onto the first stack's sum.
+template<int Waves, int Type, bool kPlace, bool Add>
+__device__ __forceinline__ void xp_down93_run(
+    const uint8_t* __restrict__ d, const int* __restrict__ ids,
+    const int* __restrict__ place, const float* __restrict__ weights,
+    const int8_t* __restrict__ hq, const float* __restrict__ hd,
+    float* __restrict__ y, int* rc) {
   static_assert(Waves == 1 || Waves == 4);
   static_assert(Type == SUPERROC_FP4_Q4_0_ROCMFP4_FAST ||
                 Type == SUPERROC_FP4_Q5_0_ROCMFP5);
@@ -1630,12 +1679,20 @@ xp_down93(const uint8_t* __restrict__ d, const int* __restrict__ ids,
   for (int z = wave; z < 4; z += Waves) {
     const int slot = z * 2 + (lane >> 4);
     const int s = t * 8 + slot;
-    const int id = ids[s];
-    const bool none = id == SUPERROC_FP4_NO_EXPERT;
-    const bool ok = (unsigned)id < 256;
+    int id = ids[s];
+    bool none = id == SUPERROC_FP4_NO_EXPERT;
+    const int model = id;
+    if constexpr (kPlace) {
+      if (!none && (unsigned)id < 256) {
+        id = place[id];
+        if (id == SUPERROC_FP4_NO_EXPERT)
+          none = true;
+      }
+    }
+    const bool ok = (unsigned)model < 256;
     if (!ok && !none && !hl) *rc = SUPERROC_FP4_ERR_ARG;
     const size_t b =
-        ok ? xp_grouped_row(id, 2048, j, 16 * tsz, tsz, 2) : 0;
+        ok && !none ? xp_grouped_row(id, 2048, j, 16 * tsz, tsz, 2) : 0;
     float x = 0.f, u = 0.f;
     if (!none)
       xp_dot2(Type, d + b, d + b + (ok ? tsz : 0), true, hq + s * 512,
@@ -1666,13 +1723,184 @@ xp_down93(const uint8_t* __restrict__ d, const int* __restrict__ ids,
     }
   }
   if (!threadIdx.x) {
-    y[t*2048+j] = a0;
-    y[t*2048+j+1] = a1;
+    if constexpr (Add) {
+      y[t*2048+j] += a0;
+      y[t*2048+j+1] += a1;
+    } else {
+      y[t*2048+j] = a0;
+      y[t*2048+j+1] = a1;
+    }
   }
+}
+
+template<int Waves, int Type = SUPERROC_FP4_Q4_0_ROCMFP4_FAST>
+__global__ void __launch_bounds__(32 * Waves)
+xp_down93(const uint8_t* __restrict__ d, const int* __restrict__ ids,
+          const float* __restrict__ weights, const int8_t* __restrict__ hq,
+          const float* __restrict__ hd, float* __restrict__ y, int* rc) {
+  xp_down93_run<Waves, Type, false, false>(d, ids, nullptr, weights, hq, hd, y,
+                                           rc);
+}
+
+template<int Waves, int Type, bool Add>
+__global__ void __launch_bounds__(32 * Waves)
+xp_down93_placed(const uint8_t* __restrict__ d, const int* __restrict__ ids,
+                 const int* __restrict__ place,
+                 const float* __restrict__ weights, const int8_t* __restrict__ hq,
+                 const float* __restrict__ hd, float* __restrict__ y, int* rc) {
+  xp_down93_run<Waves, Type, true, Add>(d, ids, place, weights, hq, hd, y, rc);
+}
+
+// One stage of the placed narrow path. Waves stay 4, the default of the
+// type-141 launch in superroc_xpert_moe_ffn48.
+int xp_placed_gu_stage(const uint8_t* gate, const uint8_t* up, const int8_t* xq,
+                       const float* xd, const int* ids, const int* place,
+                       int8_t* hq, float* hd, float limit, int n_tokens,
+                       int n_expert, int* rc, hipStream_t stream) {
+  const dim3 rank((unsigned)n_tokens, 8, 16);
+#if SUPERROC_XPERT_FP5
+  xp_gu93_placed<4, SUPERROC_FP4_Q5_0_ROCMFP5><<<rank, 128, 0, stream>>>(
+      gate, up, xq, xd, ids, place, hq, hd, limit, n_expert, rc);
+#else
+  xp_gu93_placed<4, SUPERROC_FP4_Q4_0_ROCMFP4_FAST>
+      <<<rank, 128, 0, stream>>>(gate, up, xq, xd, ids, place, hq, hd, limit,
+                                 n_expert, rc);
+#endif
+  return hipPeekAtLastError() == hipSuccess ? 0 : 1;
+}
+
+int xp_placed_down_stage(const uint8_t* down, const int* ids, const int* place,
+                         const float* weights, const int8_t* hq,
+                         const float* hd, float* y, int n_tokens, int* rc,
+                         int add, hipStream_t stream) {
+  const dim3 rows(1024, (unsigned)n_tokens);
+#if SUPERROC_XPERT_FP5
+  if (add)
+    xp_down93_placed<4, SUPERROC_FP4_Q5_0_ROCMFP5, true>
+        <<<rows, 128, 0, stream>>>(down, ids, place, weights, hq, hd, y, rc);
+  else
+    xp_down93_placed<4, SUPERROC_FP4_Q5_0_ROCMFP5, false>
+        <<<rows, 128, 0, stream>>>(down, ids, place, weights, hq, hd, y, rc);
+#else
+  if (add)
+    xp_down93_placed<4, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, true>
+        <<<rows, 128, 0, stream>>>(down, ids, place, weights, hq, hd, y, rc);
+  else
+    xp_down93_placed<4, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, false>
+        <<<rows, 128, 0, stream>>>(down, ids, place, weights, hq, hd, y, rc);
+#endif
+  return hipPeekAtLastError() == hipSuccess ? 0 : 1;
 }
 
 // Row counts this thread launched the narrow kernels for, one bit each.
 thread_local unsigned xp_seen93 = 0;
+
+#if SUPERROC_XPERT_FP5
+// One launch for gate/up across both widths: each block serves one slot,
+// so the width is uniform per block. High wins when the model expert lives
+// there, else low. Grids and lanes match xp_placed_gu_stage.
+template<int Waves>
+__global__ void __launch_bounds__(32 * Waves)
+xp_gu93_both(const uint8_t* __restrict__ gate_low,
+             const uint8_t* __restrict__ up_low,
+             const int* __restrict__ place_low,
+             const uint8_t* __restrict__ gate_high,
+             const uint8_t* __restrict__ up_high,
+             const int* __restrict__ place_high,
+             const int8_t* __restrict__ xq, const float* __restrict__ xd,
+             const int* __restrict__ ids, int8_t* __restrict__ hq,
+             float* __restrict__ hd, float limit, int n_expert, int* rc) {
+  const int t = (int)blockIdx.x;
+  const int s = t * 8 + (int)blockIdx.y;
+  const int model = ids[s];
+  int h = SUPERROC_FP4_NO_EXPERT;
+  if (model != SUPERROC_FP4_NO_EXPERT && model >= 0 && model < n_expert)
+    h = place_high[model];
+  if (h != SUPERROC_FP4_NO_EXPERT) {
+    xp_gu93_run<Waves, SUPERROC_FP4_Q5_0_ROCMFP5, true>(
+        gate_high, up_high, xq, xd, ids, place_high, hq, hd, limit, n_expert,
+        rc);
+  } else {
+    xp_gu93_run<Waves, SUPERROC_FP4_Q4_0_ROCMFP4_FAST, true>(
+        gate_low, up_low, xq, xd, ids, place_low, hq, hd, limit, n_expert,
+        rc);
+  }
+}
+
+// One launch for down across both widths: each block sums one token's eight
+// slots, choosing the width per slot. Assigns y (never adds). Grids and
+// lanes match xp_placed_down_stage.
+template<int Waves>
+__global__ void __launch_bounds__(32 * Waves)
+xp_down93_both(const uint8_t* __restrict__ down_low,
+               const int* __restrict__ place_low,
+               const uint8_t* __restrict__ down_high,
+               const int* __restrict__ place_high,
+               const int* __restrict__ ids,
+               const float* __restrict__ weights,
+               const int8_t* __restrict__ hq, const float* __restrict__ hd,
+               float* __restrict__ y, int* rc) {
+  static_assert(Waves == 4);
+  const int t = blockIdx.y, j = blockIdx.x * 2;
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int hl = lane & 15;
+  __shared__ float p[2][8];
+  float a0 = 0.f, a1 = 0.f;
+#pragma unroll
+  for (int z = wave; z < 4; z += Waves) {
+    const int slot = z * 2 + (lane >> 4);
+    const int s = t * 8 + slot;
+    const int model = ids[s];
+    bool none = model == SUPERROC_FP4_NO_EXPERT;
+    const bool ok = (unsigned)model < 256;
+    const uint8_t* d = down_low;
+    int id = SUPERROC_FP4_NO_EXPERT;
+    int tsz = 17;
+    int qtype = SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+    if (!none && ok) {
+      const int h = place_high[model];
+      if (h != SUPERROC_FP4_NO_EXPERT) {
+        id = h;
+        d = down_high;
+        tsz = ::superroc::core::kFp5BlockBytes;
+        qtype = SUPERROC_FP4_Q5_0_ROCMFP5;
+      } else {
+        const int l = place_low[model];
+        if (l != SUPERROC_FP4_NO_EXPERT) {
+          id = l;
+        } else {
+          none = true;
+        }
+      }
+    } else if (!none) {
+      if (!hl) *rc = SUPERROC_FP4_ERR_ARG;
+      none = true;
+    }
+    const size_t b =
+        ok && !none ? xp_grouped_row(id, 2048, j, 16 * tsz, tsz, 2) : 0;
+    float x = 0.f, u = 0.f;
+    if (!none)
+      xp_dot2(qtype, d + b, d + b + (ok ? tsz : 0), true, hq + s * 512,
+              hd + s * 16, 2 * tsz, hl, &x, &u);
+    const float f0 = 0.f + xp_row16_sum(x);
+    const float f1 = 0.f + xp_row16_sum(u);
+    if (!hl) {
+      p[0][slot] = f0;
+      p[1][slot] = f1;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x) return;
+#pragma unroll
+  for (int slot = 0; slot < 8; ++slot) {
+    const float w = weights[t * 8 + slot];
+    a0 += w * p[0][slot];
+    a1 += w * p[1][slot];
+  }
+  y[t * 2048 + j] = a0;
+  y[t * 2048 + j + 1] = a1;
+}
+#endif
 
 }  // namespace SUPERROC_XPERT_SPACE
 #if SUPERROC_XPERT_FP5
@@ -1703,6 +1931,100 @@ extern "C" int superroc_xpert_control93(
       type,d,272,ids,weights,hq,hd,y,8,256,2048,512,rows,rc,2);
   return hipPeekAtLastError() == hipSuccess ? 0 : 1;
 }
+
+#if SUPERROC_XPERT_FP5
+extern "C" int superroc_xpert_placed_gu(
+    const void* gate, const void* up, const int8_t* xq, const float* xd,
+    const int* ids, const int* place, int8_t* hq, float* hd, float limit,
+    int n_tokens, int n_expert, int* rc, hipStream_t stream) {
+  return xp_placed_gu_stage(static_cast<const uint8_t*>(gate),
+                            static_cast<const uint8_t*>(up), xq, xd, ids, place,
+                            hq, hd, limit, n_tokens, n_expert, rc, stream);
+}
+
+extern "C" int superroc_xpert_placed_down(
+    const void* down, const int* ids, const int* place, const float* weights,
+    const int8_t* hq, const float* hd, float* y, int n_tokens, int* rc,
+    int add, hipStream_t stream) {
+  return xp_placed_down_stage(static_cast<const uint8_t*>(down), ids, place,
+                              weights, hq, hd, y, n_tokens, rc, add, stream);
+}
+
+extern "C" int superroc_xpert_placed_both(
+    const void* gate_low, const void* up_low, const int* place_low,
+    const void* gate_high, const void* up_high, const int* place_high,
+    const void* down_low, const void* down_high, const int8_t* xq,
+    const float* xd, const int* ids, const float* weights, int n_tokens,
+    int n_expert, float limit, float* y, int8_t* hq, float* hd, int* rc,
+    hipStream_t stream) {
+  const dim3 rank((unsigned)n_tokens, 8, 16);
+  xp_gu93_both<4><<<rank, 128, 0, stream>>>(
+      static_cast<const uint8_t*>(gate_low),
+      static_cast<const uint8_t*>(up_low), place_low,
+      static_cast<const uint8_t*>(gate_high),
+      static_cast<const uint8_t*>(up_high), place_high, xq, xd, ids, hq, hd,
+      limit, n_expert, rc);
+  if (hipPeekAtLastError() != hipSuccess) return 1;
+  const dim3 rows(1024, (unsigned)n_tokens);
+  xp_down93_both<4><<<rows, 128, 0, stream>>>(
+      static_cast<const uint8_t*>(down_low), place_low,
+      static_cast<const uint8_t*>(down_high), place_high, ids, weights, hq, hd,
+      y, rc);
+  return hipPeekAtLastError() == hipSuccess ? 0 : 1;
+}
+#else
+extern "C" int superroc_xpert_moe_placed(
+    int low_type, const void* gate_low, const void* up_low,
+    const void* down_low, const int* place_low, int high_type,
+    const void* gate_high, const void* up_high, const void* down_high,
+    const int* place_high, const int8_t* xq, const float* xd, const int* ids_d,
+    const float* weights_d, int n_tokens, int n_used, int n_expert, int k,
+    int n_ff, float limit, float* y, int8_t* hq, float* hd, int* rc, int group,
+    int fused, hipStream_t stream) {
+  if (low_type != SUPERROC_FP4_Q4_0_ROCMFP4_FAST ||
+      high_type != SUPERROC_FP4_Q5_0_ROCMFP5) {
+    return 1;
+  }
+  if (k != 2048 || n_ff != 512 || n_used != 8 || n_expert != 256 ||
+      group != 2 || n_tokens < 1 || n_tokens > 3) {
+    return 1;
+  }
+  if (gate_low == nullptr || up_low == nullptr || down_low == nullptr ||
+      place_low == nullptr || gate_high == nullptr || up_high == nullptr ||
+      down_high == nullptr || place_high == nullptr || xq == nullptr ||
+      xd == nullptr || ids_d == nullptr || weights_d == nullptr ||
+      y == nullptr || hq == nullptr || hd == nullptr || rc == nullptr) {
+    return 1;
+  }
+  if (fused) {
+    return superroc_xpert_placed_both_fp5(
+        gate_low, up_low, place_low, gate_high, up_high, place_high, down_low,
+        down_high, xq, xd, ids_d, weights_d, n_tokens, n_expert, limit, y, hq,
+        hd, rc, stream);
+  }
+  if (xp_placed_gu_stage(static_cast<const uint8_t*>(gate_low),
+                         static_cast<const uint8_t*>(up_low), xq, xd, ids_d,
+                         place_low, hq, hd, limit, n_tokens, n_expert, rc,
+                         stream) != 0) {
+    return 1;
+  }
+  if (superroc_xpert_placed_gu_fp5(gate_high, up_high, xq, xd, ids_d,
+                                   place_high, hq, hd, limit, n_tokens,
+                                   n_expert, rc, stream) != 0) {
+    return 1;
+  }
+  if (xp_placed_down_stage(static_cast<const uint8_t*>(down_low), ids_d,
+                           place_low, weights_d, hq, hd, y, n_tokens, rc, 0,
+                           stream) != 0) {
+    return 1;
+  }
+  if (superroc_xpert_placed_down_fp5(down_high, ids_d, place_high, weights_d,
+                                     hq, hd, y, n_tokens, rc, 1, stream) != 0) {
+    return 1;
+  }
+  return 0;
+}
+#endif
 
 extern "C" int superroc_xpert_moe_supported(int qtype, int n_tokens,
                                             int n_used, int k, int n_ff,

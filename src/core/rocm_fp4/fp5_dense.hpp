@@ -32,6 +32,13 @@ bool Fp5DenseGemm(const void* w, const __half* x, float* out, float* gate,
                   std::size_t x_stride, std::uint32_t order,
                   hipStream_t stream);
 
+/// lane = true runs the register-weight lane kernel, false the staged-weight
+/// kernel. Fp5DenseGemm runs the lane kernel when it takes the shape.
+bool Fp5DenseGemmWith(bool lane, const void* w, const __half* x, float* out,
+                      float* gate, std::size_t batch, std::size_t m,
+                      std::size_t k, std::size_t x_stride, std::uint32_t order,
+                      hipStream_t stream);
+
 }  // namespace superroc::core
 
 #endif  // SUPERROC_CORE_ROCM_FP4_FP5_DENSE_HPP_

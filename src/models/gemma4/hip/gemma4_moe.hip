@@ -30,6 +30,7 @@
 #include <mutex>
 
 #include "src/core/rocm_fp4/fp4_f16_prefill.hpp"
+#include "src/core/rocm_fp4/fp5_block.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_moe_prefill_situ.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"
@@ -266,6 +267,51 @@ bool TypeOk(Gemma4WeightType type) {
   return type == Gemma4WeightType::kQ8_0 ||
          type == Gemma4WeightType::kQ4_0Rocmfp4 ||
          type == Gemma4WeightType::kQ4_0Rocmfp4Fast;
+}
+
+// The routed experts take the 5.25-bit type (file type 141) as well; the
+// dense feed-forwards of this file keep refusing it, the dense 5.25-bit path
+// of the engine stands beside them.
+bool TypeOkExpert(Gemma4WeightType type) {
+  return TypeOk(type) || type == Gemma4WeightType::kQ5_0Rocmfp5;
+}
+
+// The union rows of one expert pass (defined below, with the union kernels).
+Gemma4Status GeluVerifyImpl(Gemma4WeightType type, const void* gate,
+                            const void* up, const void* down, const float* x,
+                            const int* ids, const float* weights, int rows,
+                            int n_used, int n_expert, int k, int n_ff,
+                            int expert_rows, float* y, hipStream_t stream);
+
+// The rows whose F16 products overflow: the union kernels of this file, at
+// most 8 rows a launch. The caller has gathered the rows and the ids and
+// weights that go with them.
+int GvMarkedRows(int qtype, const void* gate_up, const void* down,
+                 const float* x, const int* ids, const float* weights,
+                 int rows, int n_used, int n_expert, int hidden, int n_ff,
+                 float* y, hipStream_t stream) {
+  const std::size_t rb_k = superroc_fp4_row_bytes(qtype, hidden);
+  if (rb_k == 0) {
+    return SUPERROC_FP4_ERR_ARG;
+  }
+  const auto* up = static_cast<const std::uint8_t*>(gate_up) +
+                   static_cast<std::size_t>(n_ff) * rb_k;
+  for (int at = 0; at < rows; at += 8) {
+    const int chunk = (rows - at < 8) ? (rows - at) : 8;
+    const Gemma4Status st = GeluVerifyImpl(
+        static_cast<Gemma4WeightType>(qtype), gate_up, up, down,
+        x + static_cast<std::size_t>(at) * static_cast<std::size_t>(hidden),
+        ids + static_cast<std::size_t>(at) * static_cast<std::size_t>(n_used),
+        weights +
+            static_cast<std::size_t>(at) * static_cast<std::size_t>(n_used),
+        chunk, n_used, n_expert, hidden, n_ff, 2 * n_ff,
+        y + static_cast<std::size_t>(at) * static_cast<std::size_t>(hidden),
+        stream);
+    if (st != Gemma4Status::kOk) {
+      return SUPERROC_FP4_ERR_HIP;
+    }
+  }
+  return SUPERROC_FP4_OK;
 }
 
 Gemma4Status FromFp4(int rc) {
@@ -551,14 +597,31 @@ Gemma4Status Gemma4ExpertGeluDecode(Gemma4WeightType type, const void* gate_up,
                                     std::uint32_t n_expert, std::uint32_t k,
                                     std::uint32_t n_ff, float* y,
                                     hipStream_t stream) {
-  if (!TypeOk(type) || gate_up == nullptr || down == nullptr || x == nullptr ||
-      ids == nullptr || weights == nullptr || y == nullptr) {
+  if (!TypeOkExpert(type) || gate_up == nullptr || down == nullptr ||
+      x == nullptr || ids == nullptr || weights == nullptr || y == nullptr) {
     return Gemma4Status::kBadArgument;
   }
   if (n_used == 0 || n_used > kRouteMaxUsed || n_expert == 0 ||
       n_expert > kRouteMaxExpert || n_used > n_expert || k == 0 || k > 16384 ||
       (k % 32) != 0 || n_ff == 0 || n_ff > kMaxDenseFf || (n_ff % 32) != 0) {
     return Gemma4Status::kBadArgument;
+  }
+  if (type == Gemma4WeightType::kQ5_0Rocmfp5) {
+    // The 5.25-bit type has no single-row core kernel: the row runs as a
+    // union of one row through the same kernels a pass of many rows uses,
+    // so one row and many rows give the same bits.
+    const std::size_t rb_k = superroc_fp4_row_bytes(
+        static_cast<int>(type), static_cast<int>(k));
+    if (rb_k == 0) {
+      return Gemma4Status::kBadArgument;
+    }
+    const auto* up = static_cast<const std::uint8_t*>(gate_up) +
+                     static_cast<std::size_t>(n_ff) * rb_k;
+    return GeluVerifyImpl(
+        type, gate_up, up, down, x, reinterpret_cast<const int*>(ids), weights,
+        1, static_cast<int>(n_used), static_cast<int>(n_expert),
+        static_cast<int>(k), static_cast<int>(n_ff),
+        2 * static_cast<int>(n_ff), y, stream);
   }
   return FromFp4(superroc_fp4_expert_ffn_dev_gelu(
       static_cast<int>(type), gate_up, down, x, ids, weights,
@@ -572,7 +635,7 @@ Gemma4Status Gemma4ExpertGeluPrefill(
     std::uint32_t n_rows, std::uint32_t n_used, std::uint32_t n_expert,
     std::uint32_t k, std::uint32_t n_ff, float* y, hipStream_t stream, bool f16,
     const __half* x_half) {
-  if (!TypeOk(type) || gate_up == nullptr || down == nullptr ||
+  if (!TypeOkExpert(type) || gate_up == nullptr || down == nullptr ||
       (x == nullptr && x_half == nullptr) || ids == nullptr ||
       weights == nullptr || y == nullptr) {
     return Gemma4Status::kBadArgument;
@@ -582,6 +645,36 @@ Gemma4Status Gemma4ExpertGeluPrefill(
       n_used > n_expert || k == 0 || k > 16384 || (k % 32) != 0 || n_ff == 0 ||
       n_ff > kMaxDenseFf || (n_ff % 32) != 0) {
     return Gemma4Status::kBadArgument;
+  }
+  if (type == Gemma4WeightType::kQ5_0Rocmfp5) {
+    // The 5.25-bit type (file type 141): the F16 route with the GELU experts
+    // takes it, and the rows that overflow there go to the union kernels of
+    // this file. Without that route the union kernels take the whole pass,
+    // at most 8 rows a launch.
+    if (f16) {
+      const int rc = LaunchGeluMoeRoutedF16(
+          static_cast<int>(type), gate_up, down, x, ids, weights,
+          static_cast<int>(n_rows), static_cast<int>(n_used),
+          static_cast<int>(n_expert), static_cast<int>(k),
+          static_cast<int>(n_ff), y, stream, x_half, &GvMarkedRows);
+      if (rc != 1) {
+        return FromFp4(rc);
+      }
+      // The route was not taken: the union path below needs float rows.
+      if (x_half != nullptr) {
+        return Gemma4Status::kBadArgument;
+      }
+    } else if (x_half != nullptr) {
+      return Gemma4Status::kBadArgument;
+    }
+    if (x == nullptr) {
+      return Gemma4Status::kBadArgument;
+    }
+    return FromFp4(GvMarkedRows(
+        static_cast<int>(type), gate_up, down, x, reinterpret_cast<const int*>(ids),
+        weights, static_cast<int>(n_rows), static_cast<int>(n_used),
+        static_cast<int>(n_expert), static_cast<int>(k), static_cast<int>(n_ff),
+        y, stream));
   }
   if (f16) {
     // 1 = a shape or a row count that route does not take, nothing launched.
@@ -916,6 +1009,31 @@ __device__ __forceinline__ GvBlk32 GvLoadBlk32(int qtype,
   return c;
 }
 
+// The 5.25-bit block (file type 141): 32 weights in 21 bytes. The low four
+// bits are in the low halves of the first 16 bytes, the fifth bits in the
+// four bytes after them and one scale serves the whole block. The decode is
+// the one of src/core/rocm_fp4/fp5_block.hpp, the same the NemoChonk gemv
+// uses: the codes are 2u - 31 and the weight is the code times the scale.
+__device__ __forceinline__ GvBlk32 GvLoadBlk32Five(const std::uint8_t* blk) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  GvBlk32 c;
+  const std::uint32_t high = static_cast<std::uint32_t>(GvLd32(blk + 16));
+#pragma unroll
+  for (int l = 0; l < 4; ++l) {
+    const std::uint32_t w = static_cast<std::uint32_t>(GvLd32(blk + 4 * l));
+    c.vx[l] = static_cast<int>(superroc::core::Fp5Codes(
+        superroc::core::Fp5Levels(w & 0x0F0F0F0FU, high >> (4 * l))));
+    c.vy[l] = static_cast<int>(superroc::core::Fp5Codes(
+        superroc::core::Fp5Levels(w >> 4, high >> (16 + 4 * l))));
+  }
+  const float s = superroc::core::Fp5ScaleOf(blk[20]);
+  c.slo = s;
+  c.shi = s;
+  return c;
+}
+
 __device__ __forceinline__ float GvDotBlk32(const GvBlk32& c,
                                             const std::int8_t* xq32, float xd) {
 #if defined(__clang__)
@@ -997,6 +1115,9 @@ constexpr int kGvPlanInts = 129 + 64 * 64;
 // Gate/up over the union plan: wave (d, j) owns row j of distinct expert d
 // and replays the single GELU kernel per pair, the pair loop inside the
 // block walk so each weight block is loaded once per chunk of pairs.
+// Five is the 5.25-bit type (file type 141); the false form is the code of
+// today, byte for byte.
+template <bool Five>
 __global__ void GvGateUpGeluUnionKernel(int qtype, const std::uint8_t* gate,
                                         const std::uint8_t* up,
                                         std::size_t rb_k, const std::int8_t* xq,
@@ -1014,8 +1135,9 @@ __global__ void GvGateUpGeluUnionKernel(int qtype, const std::uint8_t* gate,
   const int stride = static_cast<int>(gridDim.x) * nwarps;
   const int tsz = superroc_fp4_type_size(qtype);
   const int nblk = k >> 5;
-  const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
-                    qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+  [[maybe_unused]] const bool fp4 =
+      (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
+       qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
   for (int w = static_cast<int>(blockIdx.x) * nwarps + sub; w < maxwaves;
        w += stride) {
     const int d = w / n_ff;
@@ -1046,7 +1168,21 @@ __global__ void GvGateUpGeluUnionKernel(int qtype, const std::uint8_t* gate,
       for (int qb = lane; qb < nblk; qb += 32) {
         const std::size_t off =
             static_cast<std::size_t>(qb) * static_cast<std::size_t>(tsz);
-        if (fp4) {
+        if constexpr (Five) {
+          const GvBlk32 cg = GvLoadBlk32Five(gw + off);
+          const GvBlk32 cu = GvLoadBlk32Five(uw + off);
+          for (int i = 0; i < count; ++i) {
+            const std::int8_t* xqp = xq +
+                                     static_cast<std::size_t>(prow[i]) *
+                                         static_cast<std::size_t>(k) +
+                                     static_cast<std::size_t>(qb) * 32;
+            const float xdp = xd[static_cast<std::size_t>(prow[i]) *
+                                     static_cast<std::size_t>(nblk) +
+                                 static_cast<std::size_t>(qb)];
+            g[i] += GvDotBlk32(cg, xqp, xdp);
+            u[i] += GvDotBlk32(cu, xqp, xdp);
+          }
+        } else if (fp4) {
           const GvBlk32 cg = GvLoadBlk32(qtype, gw + off);
           const GvBlk32 cu = GvLoadBlk32(qtype, uw + off);
           for (int i = 0; i < count; ++i) {
@@ -1096,7 +1232,7 @@ __global__ void GvGateUpGeluUnionKernel(int qtype, const std::uint8_t* gate,
 // puts them in scratch. The block walk (qb = lane, lane + 32, ..., one
 // accumulator per pair) and the 16..1 warp sum are the chunked form's, so
 // every hs element is bit-identical.
-template <int P>
+template <int P, bool Five>
 __global__ void GvGateUpGeluUnionRowsKernel(
     int qtype, const std::uint8_t* gate, const std::uint8_t* up,
     std::size_t rb_k, const std::int8_t* xq, const float* xd, float* hs,
@@ -1113,8 +1249,9 @@ __global__ void GvGateUpGeluUnionRowsKernel(
   const int stride = static_cast<int>(gridDim.x) * nwarps;
   const int tsz = superroc_fp4_type_size(qtype);
   const int nblk = k >> 5;
-  const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
-                    qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+  [[maybe_unused]] const bool fp4 =
+      (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
+       qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
   for (int w = static_cast<int>(blockIdx.x) * nwarps + sub; w < maxwaves;
        w += stride) {
     const int d = w / n_ff;
@@ -1152,7 +1289,24 @@ __global__ void GvGateUpGeluUnionRowsKernel(
     for (int qb = lane; qb < nblk; qb += 32) {
       const std::size_t off =
           static_cast<std::size_t>(qb) * static_cast<std::size_t>(tsz);
-      if (fp4) {
+      if constexpr (Five) {
+        const GvBlk32 cg = GvLoadBlk32Five(gw + off);
+        const GvBlk32 cu = GvLoadBlk32Five(uw + off);
+#pragma unroll
+        for (int i = 0; i < P; ++i) {
+          if (i < count) {
+            const std::int8_t* xqp =
+                xq + static_cast<std::size_t>(prow[i]) *
+                         static_cast<std::size_t>(k) +
+                static_cast<std::size_t>(qb) * 32;
+            const float xdp = xd[static_cast<std::size_t>(prow[i]) *
+                                     static_cast<std::size_t>(nblk) +
+                                 static_cast<std::size_t>(qb)];
+            g[i] += GvDotBlk32(cg, xqp, xdp);
+            u[i] += GvDotBlk32(cu, xqp, xdp);
+          }
+        }
+      } else if (fp4) {
         const GvBlk32 cg = GvLoadBlk32(qtype, gw + off);
         const GvBlk32 cu = GvLoadBlk32(qtype, uw + off);
 #pragma unroll
@@ -1206,6 +1360,9 @@ __global__ void GvGateUpGeluUnionRowsKernel(
 // Down over the plan: wave (d, c) loads down row c of distinct expert d
 // once per chunk and writes the unweighted per-pair partials with the
 // single down kernel's walk. No fp-contract pragma, like the down kernels.
+// Five is the 5.25-bit type (file type 141); the false form is the code of
+// today, byte for byte.
+template <bool Five>
 __global__ void GvDownUnionRowsKernel(int qtype, const std::uint8_t* down,
                                       std::size_t rb_ff, const std::int8_t* hq,
                                       const float* hd, float* partial, int n_ff,
@@ -1218,8 +1375,9 @@ __global__ void GvDownUnionRowsKernel(int qtype, const std::uint8_t* down,
   const int stride = static_cast<int>(gridDim.x) * nwarps;
   const int tsz = superroc_fp4_type_size(qtype);
   const int nb = n_ff >> 5;
-  const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
-                    qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+  [[maybe_unused]] const bool fp4 =
+      (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
+       qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
   for (int w = static_cast<int>(blockIdx.x) * nwarps + sub; w < maxwaves;
        w += stride) {
     const int d = w / k;
@@ -1244,7 +1402,17 @@ __global__ void GvDownUnionRowsKernel(int qtype, const std::uint8_t* down,
       for (int qb = lane; qb < nb; qb += 32) {
         const std::size_t off =
             static_cast<std::size_t>(qb) * static_cast<std::size_t>(tsz);
-        if (fp4) {
+        if constexpr (Five) {
+          const GvBlk32 cb = GvLoadBlk32Five(drow + off);
+          for (int i = 0; i < count; ++i) {
+            const std::size_t hss = static_cast<std::size_t>(pf[i]);
+            part[i] += GvDotBlk32(cb,
+                                  hq + hss * static_cast<std::size_t>(n_ff) +
+                                      static_cast<std::size_t>(qb) * 32,
+                                  hd[hss * static_cast<std::size_t>(nb) +
+                                     static_cast<std::size_t>(qb)]);
+          }
+        } else if (fp4) {
           const GvBlk32 cb = GvLoadBlk32(qtype, drow + off);
           for (int i = 0; i < count; ++i) {
             const std::size_t hss = static_cast<std::size_t>(pf[i]);
@@ -1286,7 +1454,7 @@ __global__ void GvDownUnionRowsKernel(int qtype, const std::uint8_t* down,
 // the same shuffle tree in the same order: every row stays bit-identical.
 // P is the chunk rows (pairs[d] <= rows: one row holds each expert at most
 // once). No fp-contract pragma, like the down kernels.
-template <int P>
+template <int P, bool Five>
 __global__ void GvDownUnion704Kernel(int qtype, const std::uint8_t* down,
                                      std::size_t rb_ff, const std::int8_t* hq,
                                      const float* hd, float* partial, int k,
@@ -1307,8 +1475,9 @@ __global__ void GvDownUnion704Kernel(int qtype, const std::uint8_t* down,
   const int pairs = plan[65 + d];
   const int count = pairs < P ? pairs : P;
   const int tsz = superroc_fp4_type_size(qtype);
-  const bool fp4 = (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
-                    qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
+  [[maybe_unused]] const bool fp4 =
+      (qtype == SUPERROC_FP4_Q4_0_ROCMFP4 ||
+       qtype == SUPERROC_FP4_Q4_0_ROCMFP4_FAST);
   int pf[P];
   for (int i = 0; i < count; ++i) {
     pf[i] = plan[kGvPlanHead + d * kGvPlanStride + i];
@@ -1319,7 +1488,16 @@ __global__ void GvDownUnion704Kernel(int qtype, const std::uint8_t* down,
                            rb_ff;
   const std::size_t boff =
       static_cast<std::size_t>(qb) * static_cast<std::size_t>(tsz);
-  if (fp4) {
+  if constexpr (Five) {
+    const GvBlk32 cb = GvLoadBlk32Five(down + base + boff);
+#pragma unroll
+    for (int i = 0; i < count; ++i) {
+      const std::size_t hss = static_cast<std::size_t>(pf[i]);
+      part[i][local][qb] = GvDotBlk32(
+          cb, hq + hss * 704 + static_cast<std::size_t>(qb) * 32,
+          hd[hss * 22 + static_cast<std::size_t>(qb)]);
+    }
+  } else if (fp4) {
     const GvBlk32 cb = GvLoadBlk32(qtype, down + base + boff);
 #pragma unroll
     for (int i = 0; i < count; ++i) {
@@ -1641,20 +1819,21 @@ void GvStageCollect() {
   c.calls = 0;
 }
 
-template <int P>
+template <int P, bool Five>
 void GvLaunchGateUpRows(int qtype, const std::uint8_t* gate,
                         const std::uint8_t* up, std::size_t rb_k,
                         const std::int8_t* xq, const float* xd, float* hs,
                         int n_ff, int expert_rows, int n_used, int k,
                         int npairs, const int* plan, hipStream_t stream) {
   constexpr int nwarps = 8;
-  GvGateUpGeluUnionRowsKernel<P><<<static_cast<unsigned>(
-                                       GvBlocks(npairs * n_ff, nwarps)),
-                                   nwarps * 32, 0, stream>>>(
+  GvGateUpGeluUnionRowsKernel<P, Five><<<static_cast<unsigned>(
+                                            GvBlocks(npairs * n_ff, nwarps)),
+                                        nwarps * 32, 0, stream>>>(
       qtype, gate, up, rb_k, xq, xd, hs, n_ff, expert_rows, n_used, k, npairs,
       plan);
 }
 
+template <bool Five>
 void GvLaunchGateUp(int qtype, const std::uint8_t* gate,
                     const std::uint8_t* up, std::size_t rb_k,
                     const std::int8_t* xq, const float* xd, float* hs,
@@ -1662,43 +1841,45 @@ void GvLaunchGateUp(int qtype, const std::uint8_t* gate,
                     int rows, const int* plan, hipStream_t stream) {
   switch (rows) {
     case 1:
-      GvLaunchGateUpRows<1>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
-                            expert_rows, n_used, k, npairs, plan, stream);
+      GvLaunchGateUpRows<1, Five>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
+                                  expert_rows, n_used, k, npairs, plan, stream);
       break;
     case 2:
-      GvLaunchGateUpRows<2>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
-                            expert_rows, n_used, k, npairs, plan, stream);
+      GvLaunchGateUpRows<2, Five>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
+                                  expert_rows, n_used, k, npairs, plan, stream);
       break;
     case 3:
-      GvLaunchGateUpRows<3>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
-                            expert_rows, n_used, k, npairs, plan, stream);
+      GvLaunchGateUpRows<3, Five>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
+                                  expert_rows, n_used, k, npairs, plan, stream);
       break;
     case 4:
-      GvLaunchGateUpRows<4>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
-                            expert_rows, n_used, k, npairs, plan, stream);
+      GvLaunchGateUpRows<4, Five>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
+                                  expert_rows, n_used, k, npairs, plan, stream);
       break;
     case 5:
-      GvLaunchGateUpRows<5>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
-                            expert_rows, n_used, k, npairs, plan, stream);
+      GvLaunchGateUpRows<5, Five>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
+                                  expert_rows, n_used, k, npairs, plan, stream);
       break;
     case 6:
-      GvLaunchGateUpRows<6>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
-                            expert_rows, n_used, k, npairs, plan, stream);
+      GvLaunchGateUpRows<6, Five>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
+                                  expert_rows, n_used, k, npairs, plan, stream);
       break;
     case 7:
-      GvLaunchGateUpRows<7>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
-                            expert_rows, n_used, k, npairs, plan, stream);
+      GvLaunchGateUpRows<7, Five>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
+                                  expert_rows, n_used, k, npairs, plan, stream);
       break;
     default:
-      GvLaunchGateUpRows<8>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
-                            expert_rows, n_used, k, npairs, plan, stream);
+      GvLaunchGateUpRows<8, Five>(qtype, gate, up, rb_k, xq, xd, hs, n_ff,
+                                  expert_rows, n_used, k, npairs, plan, stream);
       break;
   }
 }
 
 // One chunk of up to 8 rows. The caller has validated the geometry; a core
 // refusal before the gate launch still queues nothing the fallback reads
-// (the fallback writes every y row again).
+// (the fallback writes every y row again). Five is the 5.25-bit type (file
+// type 141); the false form is the code of today, byte for byte.
+template <bool Five>
 Gemma4Status GeluVerifyChunk(int qtype, const std::uint8_t* gate,
                              const std::uint8_t* up, const void* down,
                              const float* x, const int* ids,
@@ -1743,13 +1924,13 @@ Gemma4Status GeluVerifyChunk(int qtype, const std::uint8_t* gate,
     GvStageMark(2, stream);
   }
   if (GvUseGateUpRows()) {
-    GvLaunchGateUp(qtype, gate, up, rb_k, s.xq, s.xd, s.hs, n_ff, expert_rows,
-                   n_used, k, npairs, rows, s.plan, stream);
+    GvLaunchGateUp<Five>(qtype, gate, up, rb_k, s.xq, s.xd, s.hs, n_ff,
+                         expert_rows, n_used, k, npairs, rows, s.plan, stream);
   } else {
     constexpr int nwarps = 8;
-    GvGateUpGeluUnionKernel<<<static_cast<unsigned>(
-                                  GvBlocks(npairs * n_ff, nwarps)),
-                              nwarps * 32, 0, stream>>>(
+    GvGateUpGeluUnionKernel<Five><<<static_cast<unsigned>(
+                                       GvBlocks(npairs * n_ff, nwarps)),
+                                   nwarps * 32, 0, stream>>>(
         qtype, gate, up, rb_k, s.xq, s.xd, s.hs, n_ff, expert_rows, n_used, k,
         npairs, s.plan);
   }
@@ -1773,42 +1954,42 @@ Gemma4Status GeluVerifyChunk(int qtype, const std::uint8_t* gate,
                     static_cast<unsigned>(npairs));
     switch (rows) {
       case 1:
-        GvDownUnion704Kernel<1><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<1, Five><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             s.partial, k, s.plan);
         break;
       case 2:
-        GvDownUnion704Kernel<2><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<2, Five><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             s.partial, k, s.plan);
         break;
       case 3:
-        GvDownUnion704Kernel<3><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<3, Five><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             s.partial, k, s.plan);
         break;
       case 4:
-        GvDownUnion704Kernel<4><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<4, Five><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             s.partial, k, s.plan);
         break;
       case 5:
-        GvDownUnion704Kernel<5><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<5, Five><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             s.partial, k, s.plan);
         break;
       case 6:
-        GvDownUnion704Kernel<6><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<6, Five><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             s.partial, k, s.plan);
         break;
       case 7:
-        GvDownUnion704Kernel<7><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<7, Five><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             s.partial, k, s.plan);
         break;
       default:
-        GvDownUnion704Kernel<8><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<8, Five><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             s.partial, k, s.plan);
         break;
@@ -1818,8 +1999,9 @@ Gemma4Status GeluVerifyChunk(int qtype, const std::uint8_t* gate,
     }
   } else {
     constexpr int nwarps = 16;
-    GvDownUnionRowsKernel<<<static_cast<unsigned>(GvBlocks(npairs * k, nwarps)),
-                            nwarps * 32, 0, stream>>>(
+    GvDownUnionRowsKernel<Five><<<static_cast<unsigned>(
+                                      GvBlocks(npairs * k, nwarps)),
+                                  nwarps * 32, 0, stream>>>(
         qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
         s.partial, n_ff, k, npairs, s.plan);
     if (hipGetLastError() != hipSuccess) {
@@ -1879,13 +2061,13 @@ Gemma4Status GeluVerifyDenseChunk(int qtype, const std::uint8_t* gate,
     return st;
   }
   if (GvUseGateUpRows()) {
-    GvLaunchGateUp(qtype, gate, up, rb_k, s.xq, s.xd, s.hs, n_ff, expert_rows,
-                   1, k, npairs, rows, plan, stream);
+    GvLaunchGateUp<false>(qtype, gate, up, rb_k, s.xq, s.xd, s.hs, n_ff,
+                          expert_rows, 1, k, npairs, rows, plan, stream);
   } else {
     constexpr int nwarps = 8;
-    GvGateUpGeluUnionKernel<<<static_cast<unsigned>(
-                                  GvBlocks(npairs * n_ff, nwarps)),
-                              nwarps * 32, 0, stream>>>(
+    GvGateUpGeluUnionKernel<false><<<static_cast<unsigned>(
+                                         GvBlocks(npairs * n_ff, nwarps)),
+                                     nwarps * 32, 0, stream>>>(
         qtype, gate, up, rb_k, s.xq, s.xd, s.hs, n_ff, expert_rows, 1, k,
         npairs, plan);
   }
@@ -1903,42 +2085,42 @@ Gemma4Status GeluVerifyDenseChunk(int qtype, const std::uint8_t* gate,
                     static_cast<unsigned>(npairs));
     switch (rows) {
       case 1:
-        GvDownUnion704Kernel<1><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<1, false><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             y, k, plan);
         break;
       case 2:
-        GvDownUnion704Kernel<2><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<2, false><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             y, k, plan);
         break;
       case 3:
-        GvDownUnion704Kernel<3><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<3, false><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             y, k, plan);
         break;
       case 4:
-        GvDownUnion704Kernel<4><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<4, false><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             y, k, plan);
         break;
       case 5:
-        GvDownUnion704Kernel<5><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<5, false><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             y, k, plan);
         break;
       case 6:
-        GvDownUnion704Kernel<6><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<6, false><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             y, k, plan);
         break;
       case 7:
-        GvDownUnion704Kernel<7><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<7, false><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             y, k, plan);
         break;
       default:
-        GvDownUnion704Kernel<8><<<grid, 704, 0, stream>>>(
+        GvDownUnion704Kernel<8, false><<<grid, 704, 0, stream>>>(
             qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd,
             y, k, plan);
         break;
@@ -1948,12 +2130,40 @@ Gemma4Status GeluVerifyDenseChunk(int qtype, const std::uint8_t* gate,
     }
   } else {
     constexpr int nwarps = 16;
-    GvDownUnionRowsKernel<<<static_cast<unsigned>(GvBlocks(npairs * k, nwarps)),
-                            nwarps * 32, 0, stream>>>(
+    GvDownUnionRowsKernel<false><<<static_cast<unsigned>(
+                                      GvBlocks(npairs * k, nwarps)),
+                                  nwarps * 32, 0, stream>>>(
         qtype, static_cast<const std::uint8_t*>(down), rb_ff, s.hq, s.hd, y,
         n_ff, k, npairs, plan);
     if (hipGetLastError() != hipSuccess) {
       return Gemma4Status::kLaunchFailed;
+    }
+  }
+  return Gemma4Status::kOk;
+}
+
+// The rows of one expert pass, up to 8 rows a launch. Five is the 5.25-bit
+// type (file type 141); the false form is the code of today, byte for byte.
+template <bool Five>
+Gemma4Status GeluVerifyRows(int qtype, const std::uint8_t* gate,
+                             const std::uint8_t* up, const void* down,
+                             const float* x, const int* ids,
+                             const float* weights, int rows, int n_used,
+                             int n_expert, int k, int n_ff, int expert_rows,
+                             float* y, hipStream_t stream) {
+  for (int base = 0; base < rows; base += 8) {
+    const int chunk = (rows - base < 8) ? (rows - base) : 8;
+    const Gemma4Status st = GeluVerifyChunk<Five>(
+        qtype, gate, up, down,
+        x + static_cast<std::size_t>(base) * static_cast<std::size_t>(k),
+        ids + static_cast<std::size_t>(base) * static_cast<std::size_t>(n_used),
+        weights +
+            static_cast<std::size_t>(base) * static_cast<std::size_t>(n_used),
+        chunk, n_used, n_expert, k, n_ff, expert_rows,
+        y + static_cast<std::size_t>(base) * static_cast<std::size_t>(k),
+        stream);
+    if (st != Gemma4Status::kOk) {
+      return st;
     }
   }
   return Gemma4Status::kOk;
@@ -1964,8 +2174,9 @@ Gemma4Status GeluVerifyImpl(Gemma4WeightType type, const void* gate,
                             const int* ids, const float* weights, int rows,
                             int n_used, int n_expert, int k, int n_ff,
                             int expert_rows, float* y, hipStream_t stream) {
-  if (!TypeOk(type) || gate == nullptr || up == nullptr || down == nullptr ||
-      x == nullptr || ids == nullptr || weights == nullptr || y == nullptr) {
+  if (!TypeOkExpert(type) || gate == nullptr || up == nullptr ||
+      down == nullptr || x == nullptr || ids == nullptr || weights == nullptr ||
+      y == nullptr) {
     return Gemma4Status::kBadArgument;
   }
   if (rows < 1 || rows > 16 || n_used < 1 || n_used > 8 || n_expert < 1 ||
@@ -1979,23 +2190,16 @@ Gemma4Status GeluVerifyImpl(Gemma4WeightType type, const void* gate,
       superroc_fp4_row_bytes(qtype, n_ff) == 0) {
     return Gemma4Status::kBadArgument;
   }
-  for (int base = 0; base < rows; base += 8) {
-    const int chunk = (rows - base < 8) ? (rows - base) : 8;
-    const Gemma4Status st = GeluVerifyChunk(
+  if (type == Gemma4WeightType::kQ5_0Rocmfp5) {
+    return GeluVerifyRows<true>(
         qtype, static_cast<const std::uint8_t*>(gate),
-        static_cast<const std::uint8_t*>(up), down,
-        x + static_cast<std::size_t>(base) * static_cast<std::size_t>(k),
-        ids + static_cast<std::size_t>(base) * static_cast<std::size_t>(n_used),
-        weights +
-            static_cast<std::size_t>(base) * static_cast<std::size_t>(n_used),
-        chunk, n_used, n_expert, k, n_ff, expert_rows,
-        y + static_cast<std::size_t>(base) * static_cast<std::size_t>(k),
-        stream);
-    if (st != Gemma4Status::kOk) {
-      return st;
-    }
+        static_cast<const std::uint8_t*>(up), down, x, ids, weights, rows,
+        n_used, n_expert, k, n_ff, expert_rows, y, stream);
   }
-  return Gemma4Status::kOk;
+  return GeluVerifyRows<false>(
+      qtype, static_cast<const std::uint8_t*>(gate),
+      static_cast<const std::uint8_t*>(up), down, x, ids, weights, rows,
+      n_used, n_expert, k, n_ff, expert_rows, y, stream);
 }
 
 }  // namespace
@@ -2026,6 +2230,11 @@ Gemma4Status Gemma4DenseGeluVerify(Gemma4WeightType type, const void* gate,
                                    const float* x, std::uint32_t n_rows,
                                    std::uint32_t k, std::uint32_t n_ff,
                                    float* y, hipStream_t stream) {
+  // The dense feed-forwards keep refusing the 5.25-bit type (file type 141):
+  // only the routed experts take it.
+  if (!TypeOk(type)) {
+    return Gemma4Status::kBadArgument;
+  }
   // The plan and combine read n_rows ids and weights (id 0, weight 1 in
   // chunk order); the fixed scratch holds 8 of each for one chunk, and
   // GeluVerifyImpl advances its ids/weights pointers per chunk, so pass

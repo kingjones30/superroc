@@ -6,6 +6,48 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.27.3] - 2026-12-29
+
+### Added
+
+- Qwen4 and Qwen3.8 Flash-Next read the layout of the new FAST and COHERENT files.
+- Replies report `multi_token_steps` and `multi_token_selections` in `timings` and in the usage metrics: the steps that
+  chose more than one token and what they chose, also when no draft was offered.
+- ROCmFP5 (5.25 bits a weight) for more models: dense matrices of Qwen3.8 27B, Muse Glimmer 1.0, Gemma 4, Flint and
+  NemoChonk, the linear attention's output of Qwen3.8 Flash-Next, and the routed experts of Gemma 4 26B and Inkling 2.
+- Inkling 2 reads routed experts of file type 136.
+- Documents: [which file runs where](docs/COMPATIBILITY.md), [prompt caching](docs/CACHING.md), [what the model counts
+  mean](docs/MODEL-COUNTS.md) and [field reports](docs/FIELD-REPORTS.md), with forms to add your own.
+- The preview archives for other AMD GPUs carry the Lemonade setup: `lemonade/setup.sh` in the unpacked folder.
+  `tools/lemonade/setup.sh --superroc` also takes the folder of an unpacked release or preview.
+- `SUPERROC_FP5_LANE=0` goes back to the older prompt kernel for 5.25-bit matrices; the results are the same.
+
+### Changed
+
+- A model and a drafter whose 4-bit weights need different step sets are still refused; the message now names both sets.
+- Prompts with 5.25-bit matrices: the weights stay in registers. Same bits; Qwen3.8 27B reads
+  prompts 7 % faster, Gemma 4 26B 3.5 %.
+- Drafters of Flint, Muse Glimmer, Gemma 4 and the dense Qwen3.8 27B keep 4-bit copies of their largest matrices. Every
+  word is still checked by the model itself; a round takes a little less time.
+- Inkling 2 with 8-bit experts or attention takes the fused prompt and reply kernels.
+- `--recipe tuned` reads a Q8_0 output head of Qwen4 and Flash-Next files in two stages (`SUPERROC_FN_SPLIT_HEAD_Q8=0` turns
+  it off): a small copy picks the candidates, the full head computes their values.
+
+### Fixed
+
+- Lemonade starts Inkling 2, NemoChonk, Gemma 4 and Raon 1 files through Super Roc, and its model list has them. A file of
+  these families whose weight types Super Roc does not read goes to Lemonade's own server, a DFlash2 drafter is used
+  without `--spec-type`, and a missing recipe file no longer stops the start
+  ([7](https://github.com/kingjones30/superroc/issues/7)).
+- Inkling 2 started without `--recipe tuned`: a chat of more than 65,536 tokens ended with "logit distribution contains no
+  finite values", or its attention was off by a growing amount before that. A split of the saved chat now never holds
+  more than the 512 tokens its kernel keeps scores for ([5](https://github.com/kingjones30/superroc/issues/5)).
+- Inkling 2 on a machine with a large VRAM share keeps its weights in VRAM when there is room, instead of a second copy in
+  the smaller system memory that the prompt cache needs ([6](https://github.com/kingjones30/superroc/issues/6)).
+- Drafters that write 16 tokens at a time read the 4-bit output head once a round again instead of twice; a check of 33
+  to 48 tokens (a long copy) no longer reads three matrices of Muse Glimmer row by row.
+- Qwen3.8 27B files with 5.25-bit layers read the 8-bit matrices beside them once for a whole check.
+
 ## [0.27.2] - 2026-12-28
 
 ### Added

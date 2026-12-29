@@ -87,6 +87,10 @@ if (ENGINE_ENABLE_HIP)
   set_tests_properties(raon1_engine_reference_test PROPERTIES
     LABELS "qwen27b;gpu;hip;raon1;external-model" SKIP_RETURN_CODE 77
     TIMEOUT 230)
+  # The levels of SUPERROC_DFLASH_BLOCK4 on a drafter of random weights.
+  add_qwen27b_test(qwen_dflash_block4_test dflash_block4_test.cpp
+    "gpu;hip;dflash;dflash2")
+  target_link_libraries(qwen_dflash_block4_test PRIVATE hip::host)
   add_qwen27b_test(qwen_dflash_noncausal_attention_ops_test attention_test.cpp
     "gpu;hip;dflash;dflash2;kernels")
   target_link_libraries(qwen_dflash_noncausal_attention_ops_test PRIVATE hip::host)

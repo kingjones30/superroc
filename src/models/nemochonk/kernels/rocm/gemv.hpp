@@ -1,9 +1,9 @@
 #pragma once
 
-// Single-token projection GEMVs for the NemoChonk decoder: a Q8_0 kernel and
-// a ROCmFP4 FAST (type 101) kernel specialized for the model's projection
-// shapes, plus a fused launcher that runs several independent projections of
-// one weight format in one launch.
+// Single-token projection GEMVs for the NemoChonk decoder: a Q8_0 kernel, a
+// ROCmFP4 FAST (type 101) kernel and a ROCmFP5 (type 141) kernel specialized
+// for the model's projection shapes, plus a fused launcher that runs several
+// independent projections of one weight format in one launch.
 //
 // Every output row is computed by one wave: the lanes stride the 32-element
 // weight blocks along K, each block is accumulated in f32 in the reference
@@ -34,6 +34,8 @@ namespace superroc::models::nemochonk::rocm {
 inline constexpr core::GgmlType kNcGgmlQ8_0 = static_cast<core::GgmlType>(8);
 inline constexpr core::GgmlType kNcGgmlRocmFp4Fast =
     static_cast<core::GgmlType>(101);
+inline constexpr core::GgmlType kNcGgmlRocmFp5 =
+    static_cast<core::GgmlType>(141);
 
 /// One projection y = A x in GGUF orientation: `weights` holds `rows` rows of
 /// `cols` contiguous elements in `type`, `x` is `cols` floats and `y` is
@@ -61,9 +63,9 @@ bool VerifyInputGroup(const NcGemvMatrix* m, unsigned n, unsigned tokens,
 inline constexpr std::uint32_t kNcGemvMaxMatrices = 8;
 
 /// True when the kernels handle this weight format and shape: kQ8_0 (34-byte
-/// blocks) or kQ4_0_ROCMFP4_FAST (17-byte blocks), with rows and cols in
-/// 1..UINT32_MAX and cols a multiple of 32. The launcher returns false,
-/// launching nothing, for anything else.
+/// blocks), kQ4_0_ROCMFP4_FAST (17-byte blocks) or kQ5_0_ROCMFP5 (21-byte
+/// blocks), with rows and cols in 1..UINT32_MAX and cols a multiple of 32.
+/// The launcher returns false, launching nothing, for anything else.
 bool NcGemvSupported(core::GgmlType type, std::uint64_t rows,
                      std::uint64_t cols);
 

@@ -5807,8 +5807,8 @@ __global__ void __launch_bounds__(kV4Threads)
 
 // S2 split geometry knobs (read once; unset or malformed = today's
 // 64 cells per split / 15-split cap). Cells clamp to [1, 1024], cap to
-// [1, kInkling2DattnMaxSplits]; the cap never exceeds kInkling2DattnMaxSplits
-// (= 128), so the partials buffer — sized by that constant in
+// [1, kInkling2DattnMinSplits]; the cap never exceeds kInkling2DattnMinSplits
+// (= 128), so the partials buffer — with room for at least that many in
 // inkling2_state.hpp (s.dattn_partials) via
 // Inkling2DattnV2PartialsElements — needs no growth for any allowed value.
 std::uint32_t DattnS2CellsPerSplit() {
@@ -5837,7 +5837,7 @@ std::uint32_t DattnS2SplitCap() {
     char* end = nullptr;
     const unsigned long v = std::strtoul(e, &end, 10);
     if (end == e || *end != '\0' || v < 1UL ||
-        v > models::inkling2::kInkling2DattnMaxSplits) {
+        v > models::inkling2::kInkling2DattnMinSplits) {
       return 15U;
     }
     return static_cast<std::uint32_t>(v);

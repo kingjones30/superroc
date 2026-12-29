@@ -1243,11 +1243,23 @@ constexpr FamilyRow kFamilyRows[] = {
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_ROWS_FUSED", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_FLINT_QKV_HEADS", "1", kExact}},
     {ModelFamilyId::kFlint, {"SUPERROC_DFLASH_SHORTLIST", "1", kTuned}},
+    // The drafter's feed-forward, fc, K, V, Q and output matrices as 4-bit
+    // copies (drafts only): generation 101.0 -> 105.9 tok/s, the same number
+    // of accepted words per round (2.21 and 2.20).
+    {ModelFamilyId::kFlint, {"SUPERROC_DFLASH_BLOCK4", "3", kTuned}},
+    // The drafter keeps fc, K and V in the 4-bit form of its file (drafts
+    // only): generation +2.2 %.
+    {ModelFamilyId::kMuseGlimmer, {"SUPERROC_DFLASH_BLOCK4", "2", kTuned}},
     // Qwen4 and Qwen3.8-Flash-Next (qwen4exp): the fused small-batch FP4
     // expert route, the n-gram reads started during drafting, the MoE
     // epilogue folded into the following combine and the Q/K/V attention
     // prep in one launch.
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_XPERT_FUSE", "1", kExact}},
+    // Two-stage output for files whose output matrix is Q8_0: screened rows,
+    // then the full rows of the candidates. Tuned, not exact: every logit that
+    // leaves it is the full product's, but the screen can lose a token (with a
+    // probability below 1.3e-14, see split_head.hpp).
+    {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_SPLIT_HEAD_Q8", "1", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_ROUND_OVERLAP", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE_MOE_COMBINE", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE_ATTN_PREP", "1", kExact}},
@@ -1710,6 +1722,44 @@ std::optional<std::string> ReadModelArchitecture(const std::string& model_path,
   return std::string(*arch);
 }
 
+namespace {
+// Flint: a file whose attention matrices are ROCmFP5 where a checked file has
+// Q8_0 runs the same family switches; those matrices take their own launches.
+// Returns the layout with those matrices counted as Q8_0.
+std::uint64_t RecipeLayoutId(
+    std::string_view arch,
+    const std::vector<std::pair<std::string, std::string>>& name_and_type,
+    std::uint64_t layout) {
+  const ::superroc::core::ModelFamily* family =
+      ::superroc::core::FindModelFamily(arch);
+  if (family == nullptr ||
+      family->id != ::superroc::core::ModelFamilyId::kFlint) {
+    return layout;
+  }
+  const std::string_view fp5 =
+      ::superroc::core::ToString(::superroc::core::GgmlType::kQ5_0_ROCMFP5);
+  std::vector<std::pair<std::string, std::string>> as_q8 = name_and_type;
+  bool any = false;
+  for (auto& [name, type] : as_q8) {
+    if (type != fp5 || !name.starts_with("blk.")) {
+      continue;
+    }
+    const std::size_t dot = name.find('.', 4);
+    if (dot == std::string::npos) {
+      continue;
+    }
+    const std::string_view role = std::string_view(name).substr(dot + 1);
+    if (role == "attn_q.weight" || role == "attn_k.weight" ||
+        role == "attn_v.weight" || role == "attn_output.weight") {
+      type = std::string(
+          ::superroc::core::ToString(::superroc::core::GgmlType::kQ8_0));
+      any = true;
+    }
+  }
+  return any ? StorageLayoutId(as_q8) : layout;
+}
+}  // namespace
+
 std::optional<ModelHeaderFacts> ReadModelHeaderFacts(
     const std::string& model_path, std::string* err) {
   std::string reason;
@@ -1743,6 +1793,8 @@ std::optional<ModelHeaderFacts> ReadModelHeaderFacts(
   facts.types.assign(types.begin(), types.end());
   facts.tensors = name_and_type.size();
   facts.layout_id = StorageLayoutId(name_and_type);
+  facts.recipe_layout_id =
+      RecipeLayoutId(facts.arch, name_and_type, facts.layout_id);
   facts.name = HeaderString(*reader, kModelNameKey);
   facts.base_name = HeaderString(*reader, kBaseNameKey);
   return facts;
@@ -1804,7 +1856,7 @@ std::optional<FamilyPrescan> RunFamilyRecipe(const std::string& model,
   // A header without tensors has no layout to check (and cannot be served).
   result.layout_checked = !has_exact || facts->tensors == 0 ||
                           std::find(checked.begin(), checked.end(),
-                                    facts->layout_id) != checked.end();
+                                    facts->recipe_layout_id) != checked.end();
   if (!result.layout_checked) {
     const std::string id = LayoutIdText(facts->layout_id);
     if (choice.by_default) {
@@ -1930,6 +1982,8 @@ int RunRecipe(std::span<const char* const> args) {
         std::string(::superroc::core::ToString(tensor.type)));
   }
   const std::uint64_t layout = StorageLayoutId(name_and_type);
+  const std::uint64_t recipe_layout =
+      RecipeLayoutId(arch, name_and_type, layout);
   json::Value exact = json::Value::object();
   json::Value tuned = json::Value::object();
   bool has_exact = false;
@@ -1942,7 +1996,7 @@ int RunRecipe(std::span<const char* const> args) {
   json::Value checked = json::Value::array();
   for (const std::uint64_t id : FamilyCheckedLayouts(arch)) {
     checked.push_back(LayoutIdText(id));
-    layout_checked = layout_checked || id == layout;
+    layout_checked = layout_checked || id == recipe_layout;
   }
   out["layout_id"] = LayoutIdText(layout);
   out["checked_layouts"] = std::move(checked);

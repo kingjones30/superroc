@@ -179,6 +179,7 @@ std::size_t QuantizedRowBytes(core::GgmlType type,
     case core::GgmlType::kQ4_0_ROCMFP4_STEPS2:
     case core::GgmlType::kQ4_0_ROCMFP4_STEPS3:
     case core::GgmlType::kQ4_0_ROCMFP4_STEPS4:
+    case core::GgmlType::kQ4_0_ROCMFP4_FINE:
       block_bytes = 18;
       break;
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
@@ -1142,6 +1143,16 @@ float RocmFp4Bits(std::uint32_t bits) noexcept {
   return cast.f;
 }
 
+// Fine scale byte: 3 exponent bits, 5 fraction bits. Byte 1 is 2^-16,
+// the largest 63 * 2^-10. All 256 bytes are valid.
+float RocmFp4FineScale(std::uint8_t e) noexcept {
+  const unsigned x = static_cast<unsigned>(e) >> 5;
+  const unsigned f = static_cast<unsigned>(e) & 31U;
+  const unsigned mant = x != 0U ? (32U | f) : f;
+  const int exp = (x != 0U ? static_cast<int>(x) : 1) - 17;
+  return std::ldexp(static_cast<float>(mant), exp);
+}
+
 // Unsigned E4M3 at half scale. e > 0x7e -> 0. lqw:dequant-impl
 float RocmFp4Ue4m3Half(std::uint8_t e) noexcept {
   if (e > 0x7e) {
@@ -1168,6 +1179,15 @@ float RocmFp4Element(bool fast, const std::uint8_t* blk, int local) noexcept {
          RocmFp4Ue4m3Half(blk[static_cast<std::size_t>(eoff)]);
 }
 
+float RocmFp4FineElement(const std::uint8_t* blk, int local) noexcept {
+  const int qs_i = local & 15;
+  const std::uint8_t byte = blk[static_cast<std::size_t>(qs_i)];
+  const unsigned nib = local < 16 ? (byte & 0x0FU) : (byte >> 4);
+  const int eoff = local >= 16 ? 17 : 16;
+  return static_cast<float>(core::Fp4StepOf(core::kFp4StepSets[3], nib)) *
+         RocmFp4FineScale(blk[static_cast<std::size_t>(eoff)]);
+}
+
 }  // namespace
 
 void DequantizeROCMFP4_Dual(const void* src, float* dst, std::size_t k) {
@@ -1190,6 +1210,18 @@ void DequantizeROCMFP4_Fast(const void* src, float* dst, std::size_t k) {
     float* y = dst + b * 32;
     for (int j = 0; j < 32; ++j) {
       y[j] = RocmFp4Element(true, blk, j);
+    }
+  }
+}
+
+void DequantizeROCMFP4_Fine(const void* src, float* dst, std::size_t k) {
+  const auto* bytes = static_cast<const std::uint8_t*>(src);
+  const std::size_t blocks = k / 32;
+  for (std::size_t b = 0; b < blocks; ++b) {
+    const std::uint8_t* blk = bytes + b * 18;
+    float* y = dst + b * 32;
+    for (int j = 0; j < 32; ++j) {
+      y[j] = RocmFp4FineElement(blk, j);
     }
   }
 }
@@ -1229,6 +1261,21 @@ float DotProductROCMFP4_Fast(const void* row, std::span<const float> vec,
     const float* v = vec.data() + (b * 32);
     for (int j = 0; j < 32; ++j) {
       sum += RocmFp4Element(true, blk, j) * v[j];
+    }
+  }
+  return sum;
+}
+
+float DotProductROCMFP4_Fine(const void* row, std::span<const float> vec,
+                             std::size_t k) {
+  const auto* bytes = static_cast<const std::uint8_t*>(row);
+  const std::size_t blocks = k / 32;
+  float sum = 0.0F;
+  for (std::size_t b = 0; b < blocks; ++b) {
+    const std::uint8_t* blk = bytes + b * 18;
+    const float* v = vec.data() + (b * 32);
+    for (int j = 0; j < 32; ++j) {
+      sum += RocmFp4FineElement(blk, j) * v[j];
     }
   }
   return sum;

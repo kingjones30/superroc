@@ -696,6 +696,29 @@ std::unique_ptr<QwenDFlashGpuExecutor> QwenDFlashGpuExecutor::Create(
   }
 }
 
+namespace {
+
+/// A block of more than eight rows reads a 4-bit output head once through the
+/// target's check kernel, whose working rows belong to a stream. A drafter
+/// without a set of its own is refused at every block (one line in the log,
+/// SUPERROC_FP4_SLOT_REFUSE) and reads the whole head twice.
+void AttachHeadRows(const core::ModelConfig& config,
+                    const models::QwenTensorRef& head, std::size_t block_size,
+                    hipStream_t stream) {
+  if (block_size <= kDFlashMaxSharedBatch ||
+      (head.type != core::GgmlType::kQ4_0_ROCMFP4 &&
+       head.type != core::GgmlType::kQ4_0_ROCMFP4_FAST)) {
+    return;
+  }
+  const std::size_t width =
+      (static_cast<std::size_t>(config.hidden_size) + 31) / 32 * 32;
+  (void)superroc_fp4_slot_stream_attach_grow(stream, __func__,
+                                             static_cast<long>(width));
+  (void)WarmupRocmFp4Slots(std::max(width, RocmFp4WarmedK()), stream);
+}
+
+}  // namespace
+
 void QwenDFlashGpuExecutor::Allocate() {
   const auto& cfg = model_->GetConfig();
   const auto& df_cfg = model_->GetDFlashConfig();
@@ -714,6 +737,7 @@ void QwenDFlashGpuExecutor::Allocate() {
   if (error != hipSuccess) {
     throw std::runtime_error("DFlash hipStreamCreate failed");
   }
+  AttachHeadRows(cfg, model_->GetWeights().output, block_size, stream_);
   // Batched context injection uses the BLAS BF16 GEMM for the projections no
   // exact grouped launcher covers, even when decode blocks stay within the
   // shared-batch width.
@@ -1198,6 +1222,7 @@ void QwenDFlashGpuExecutor::Free() noexcept {
     hipblas_handle_ = nullptr;
   }
   if (stream_ != nullptr) {
+    (void)superroc_fp4_slot_stream_detach(stream_);
     (void)hipStreamDestroy(stream_);
     stream_ = nullptr;
   }
@@ -1599,8 +1624,9 @@ bool QwenDFlashGpuExecutor::InjectDeviceRows(std::span<const float> features,
       const auto count = std::min(injection_capacity_, rows - i);
       const auto chunk =
           features.subspan(std::size_t{i} * width, std::size_t{count} * width);
-      ok = InjectTargetContextChunk(chunk, position + i, count, {},
-                                    chunk.data());
+      ok =
+          InjectTargetContextChunk(chunk, position + i, count, {}, chunk.data(),
+                                   rows < kDFlashBatchedInjectRows);
       i += count;
     }
   } catch (...) {
@@ -1652,7 +1678,8 @@ bool QwenDFlashGpuExecutor::InjectTargetContext(
                                   static_cast<std::size_t>(count) * width),
           position + offset, count, trace,
           d_feature_stage_ +
-              static_cast<std::size_t>(offset - first_chunk) * width);
+              static_cast<std::size_t>(offset - first_chunk) * width,
+          num_tokens < kDFlashBatchedInjectRows);
       offset += count;
     }
     return ok;
@@ -1662,7 +1689,8 @@ bool QwenDFlashGpuExecutor::InjectTargetContext(
     if (!InjectTargetContextChunk(
             target_features.subspan(static_cast<std::size_t>(offset) * width,
                                     static_cast<std::size_t>(count) * width),
-            position + offset, count, trace)) {
+            position + offset, count, trace, nullptr,
+            num_tokens < kDFlashBatchedInjectRows)) {
       return false;
     }
     offset += count;
@@ -1673,7 +1701,7 @@ bool QwenDFlashGpuExecutor::InjectTargetContext(
 bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
     std::span<const float> target_features, std::uint32_t position,
     std::uint32_t num_tokens, const DFlashTrace& trace,
-    const float* device_features) {
+    const float* device_features, bool short_injection) {
   skipped_history_.Forget();
   const auto& weights = model_->GetWeights();
   const auto& cfg = model_->GetConfig();
@@ -1700,9 +1728,34 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
     features = d_target_features_;
   }
 
+  // A short injection reads the 4-bit copies (SUPERROC_DFLASH_BLOCK4 level
+  // 2 or more) when those exist; every chunk of a longer one keeps BF16.
+  // A matrix kept in the file's Q4_K or Q6_K serves every injection below
+  // the prompt size and runs through the launcher of the block's Q.
+  const auto inject_gemm = [&](const models::QwenTensorRef& weight,
+                               const models::QwenTensorRef& copy,
+                               const float* input, float* output,
+                               std::size_t output_size,
+                               std::size_t input_size) {
+    if (short_injection && !copy.empty() && num_tokens != 0 &&
+        num_tokens < kDFlashBatchedInjectRows &&
+        (copy.type == core::GgmlType::kQ4_K ||
+         copy.type == core::GgmlType::kQ6_K)) {
+      LaunchBatchedQuantGEMMFp32(copy.type, copy.data, input, output,
+                                 num_tokens, output_size, input_size, stream_);
+      return;
+    }
+    const models::QwenTensorRef& chosen =
+        short_injection && num_tokens <= kDFlashMaxSharedBatch && !copy.empty()
+            ? copy
+            : weight;
+    RunInjectGemm(chosen, input, output, num_tokens, output_size, input_size,
+                  /*allow_batched=*/true);
+  };
+
   // FC Projection & Norm
-  RunInjectGemm(weights.fc_projection, features, d_fused_features_, num_tokens,
-                hidden_size, enc_in_dim, /*allow_batched=*/true);
+  inject_gemm(weights.fc_projection, weights.fc_projection_block4, features,
+              d_fused_features_, hidden_size, enc_in_dim);
 
   LaunchBatchedRMSNorm(d_fused_features_,
                        static_cast<const float*>(weights.fc_norm.data),
@@ -1716,12 +1769,13 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
 
   // Project and store K / V for each draft layer
   for (std::size_t i = 0; i < weights.layers.size(); ++i) {
-    const auto& layer = weights.layers[i].transformer;
+    const auto& dflash_layer = weights.layers[i];
+    const auto& layer = dflash_layer.transformer;
     if (layer.attn_k.data != nullptr && layer.attn_v.data != nullptr) {
-      RunInjectGemm(layer.attn_k, d_block_normed_, d_k_block_, num_tokens,
-                    kv_dim, hidden_size, /*allow_batched=*/true);
-      RunInjectGemm(layer.attn_v, d_block_normed_, d_v_block_, num_tokens,
-                    kv_dim, hidden_size, /*allow_batched=*/true);
+      inject_gemm(layer.attn_k, dflash_layer.attn_k_block4, d_block_normed_,
+                  d_k_block_, kv_dim, hidden_size);
+      inject_gemm(layer.attn_v, dflash_layer.attn_v_block4, d_block_normed_,
+                  d_v_block_, kv_dim, hidden_size);
     }
 
     if (layer.attn_k_norm.data != nullptr) {
@@ -1783,8 +1837,11 @@ void QwenDFlashGpuExecutor::EnableAsyncInjection() {
   HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
   HIP_CHECK(hipStreamSynchronize(stream_));
   HIPBLAS_CHECK(hipblasSetStream(hipblas_handle_, stream));
+  (void)superroc_fp4_slot_stream_detach(stream_);
   (void)hipStreamDestroy(stream_);
   stream_ = stream;
+  AttachHeadRows(model_->GetConfig(), model_->GetWeights().output,
+                 model_->GetDFlashConfig().block_size, stream_);
   feature_stage_rows_ = rows;
   spare_bytes_ =
       static_cast<std::size_t>(model_->GetDFlashConfig().num_layers) *
@@ -2214,14 +2271,29 @@ std::uint32_t QwenDFlashGpuExecutor::EnqueueBlockLaunched(
       attn_in = d_conv_hidden_;
     }
 
-    RunBlockGemm(layer.attn_q, attn_in, d_q_, block_count, q_dim, hidden_size);
+    // Attention copies (SUPERROC_DFLASH_BLOCK4 levels 2 and 3): each
+    // projection runs from its 4-bit copy when that exists.
+    const models::QwenTensorRef& attn_q_w = dflash_layer.attn_q_block4.empty()
+                                                ? layer.attn_q
+                                                : dflash_layer.attn_q_block4;
+    const models::QwenTensorRef& attn_k_w = dflash_layer.attn_k_block4.empty()
+                                                ? layer.attn_k
+                                                : dflash_layer.attn_k_block4;
+    const models::QwenTensorRef& attn_v_w = dflash_layer.attn_v_block4.empty()
+                                                ? layer.attn_v
+                                                : dflash_layer.attn_v_block4;
+    const models::QwenTensorRef& attn_output_w =
+        dflash_layer.attn_output_block4.empty()
+            ? layer.attn_output
+            : dflash_layer.attn_output_block4;
+    RunBlockGemm(attn_q_w, attn_in, d_q_, block_count, q_dim, hidden_size);
     if (captured) {
       // The K projection reads nothing the Q projection wrote.
       DirectOverlap();
     }
-    RunBlockGemm(layer.attn_k, attn_in, d_k_block_, block_count, kv_dim,
+    RunBlockGemm(attn_k_w, attn_in, d_k_block_, block_count, kv_dim,
                  hidden_size);
-    RunBlockGemm(layer.attn_v, attn_in, d_v_block_, block_count, kv_dim,
+    RunBlockGemm(attn_v_w, attn_in, d_v_block_, block_count, kv_dim,
                  hidden_size);
 
     if (captured) {
@@ -2300,7 +2372,7 @@ std::uint32_t QwenDFlashGpuExecutor::EnqueueBlockLaunched(
     }
     emit("attention", d_attn_out_, q_dim);
 
-    RunBlockGemm(layer.attn_output, d_attn_out_, d_fused_features_, block_count,
+    RunBlockGemm(attn_output_w, d_attn_out_, d_fused_features_, block_count,
                  hidden_size, q_dim);
     emit("attn_output", d_fused_features_, hidden_size);
     if (conv_fuse && layer.ffn_norm.data != nullptr) {
@@ -2351,7 +2423,7 @@ std::uint32_t QwenDFlashGpuExecutor::EnqueueBlockLaunched(
 
     // Part D copies (built at load under SUPERROC_DFLASH_BLOCK4):
     // the three feed-forward projections run from their 4-bit copies
-    // when those exist; every other projection keeps its weights.
+    // when those exist; the conv projections keep their weights.
     const models::QwenTensorRef& ffn_gate_w =
         dflash_layer.ffn_gate_block4.empty() ? layer.ffn_gate
                                              : dflash_layer.ffn_gate_block4;

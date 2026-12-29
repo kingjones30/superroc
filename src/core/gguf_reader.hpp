@@ -67,6 +67,10 @@ enum class GgmlType : std::uint16_t {
   /// The same with step set 4.
   kQ4_0_ROCMFP4_STEPS4 = 134,
   kQ4_0_ROCMFP4_FAST_STEPS4 = 135,
+  /// Dual 4-bit blocks with the fine scale byte (3 exponent, 5 fraction
+  /// bits). 18 bytes for 32 weights, like type 100. Only the routed experts
+  /// use it; the file still counts as step set 4.
+  kQ4_0_ROCMFP4_FINE = 136,
   /// ROCmFP5: 32 even steps and one scale for 32 weights
   /// (rocm_fp4/fp5_block.hpp). 21 bytes per 32 elements (5.25 BPW).
   kQ5_0_ROCMFP5 = 141,
@@ -138,6 +142,8 @@ enum class GgmlType : std::uint16_t {
       return "Q4_0_ROCMFP4_STEPS4";
     case GgmlType::kQ4_0_ROCMFP4_FAST_STEPS4:
       return "Q4_0_ROCMFP4_FAST_STEPS4";
+    case GgmlType::kQ4_0_ROCMFP4_FINE:
+      return "Q4_0_ROCMFP4_FINE";
     case GgmlType::kQ5_0_ROCMFP5:
       return "Q5_0_ROCMFP5";
   }

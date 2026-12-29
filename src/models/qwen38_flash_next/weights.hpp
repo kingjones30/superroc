@@ -109,10 +109,18 @@ struct LayerWeights {
   TensorRef ple_conv1d;      ///< [conv_kernel, hc_dim]
 
   // Mixture of experts.
-  TensorRef router;          ///< [hidden -> num_experts] F32
-  TensorRef ffn_gate_exps;   ///< [hidden -> expert_ff] x experts
-  TensorRef ffn_up_exps;     ///< [hidden -> expert_ff] x experts
-  TensorRef ffn_down_exps;   ///< [expert_ff -> hidden] x experts
+  TensorRef router;         ///< [hidden -> num_experts] F32
+  TensorRef ffn_gate_exps;  ///< [hidden -> expert_ff] x experts
+  TensorRef ffn_up_exps;    ///< [hidden -> expert_ff] x experts
+  TensorRef ffn_down_exps;  ///< [expert_ff -> hidden] x experts
+  // Two levels of experts: when ffn_exps_place is bound, ffn_*_exps is the
+  // high stack ([cols, rows, H], ROCmFP5) and the *_low tensors the low
+  // stack ([cols, rows, L], ROCmFP4_FAST). Empty without a place tensor.
+  TensorRef ffn_gate_low;    ///< [hidden -> expert_ff] x L
+  TensorRef ffn_up_low;      ///< [hidden -> expert_ff] x L
+  TensorRef ffn_down_low;    ///< [expert_ff -> hidden] x L
+  TensorRef ffn_exps_place;  ///< [experts] I32: >= 0 is the high-stack index,
+                             ///< < 0 is -1 minus the low-stack index
   TensorRef shexp_gate_inp;  ///< [hidden] -> scalar sigmoid gate
   TensorRef shexp_gate;      ///< [hidden -> shared_ff]
   TensorRef shexp_up;        ///< [hidden -> shared_ff]
@@ -124,6 +132,28 @@ struct LayerWeights {
   TensorRef nextn_eh_proj;  ///< GGUF rows: [fc_embedding | fc_hidden]
   HcMixer nextn_head;       ///< Output mixer of the draft block.
 };
+
+/// One block's two-level expert stacks: the high stack (ROCmFP5) under the
+/// old names, the low stack (ROCmFP4_FAST) under _low, and the I32 place map
+/// in the file's high-first order (place[e] is e below H, -1-(e-H) above).
+struct TwoLevelStacks {
+  TensorRef gate;      ///< [hidden -> expert_ff] x H, ROCmFP5
+  TensorRef up;        ///< [hidden -> expert_ff] x H, ROCmFP5
+  TensorRef down;      ///< [expert_ff -> hidden] x H, ROCmFP5
+  TensorRef gate_low;  ///< [hidden -> expert_ff] x L, ROCmFP4_FAST
+  TensorRef up_low;    ///< [hidden -> expert_ff] x L, ROCmFP4_FAST
+  TensorRef down_low;  ///< [expert_ff -> hidden] x L, ROCmFP4_FAST
+  TensorRef place;     ///< [experts] I32 high-first map
+};
+
+/// Binds and checks one block's two-level expert set from the reader alone:
+/// only the reader, the block number, the hidden size, the expert width and
+/// the expert count. Fails with a message naming blk.N when a tensor is
+/// missing, misshaped, mistyped, or the place table is not high-first.
+[[nodiscard]] std::optional<TwoLevelStacks> BindTwoLevelBlock(
+    const core::GgufReader& reader, std::uint32_t block,
+    std::uint64_t hidden_size, std::uint64_t expert_ff,
+    std::uint64_t num_experts, std::string* error_msg = nullptr);
 
 struct ModelWeights {
   Config config;

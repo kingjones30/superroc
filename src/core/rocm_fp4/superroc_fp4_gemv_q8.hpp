@@ -499,6 +499,20 @@ int superroc_fp4_expert_ffn_grouped(int qtype, const void* gate, const void* up,
                                     int k, int n_ff, float limit, float* y,
                                     const int8_t* xq, const float* xd,
                                     int group, hipStream_t stream);
+/// Two stacks of the grouped expert FFN. Each stack has its type and its
+/// place table: place[e] is the index in that stack, or SUPERROC_FP4_NO_EXPERT.
+/// Gate and up of the low stack run first, then the high stack; the high
+/// down stage adds onto y. Qwen4 shape, 4 to 64 tokens. The 2560 -> 640 ->
+/// 2560 shape with 512 experts and 6, 7, 8 or 10 slots takes 1 to 8 tokens
+/// and only the fused launches.
+int superroc_fp4_expert_ffn_placed(
+    int low_type, const void* gate_low, const void* up_low,
+    const void* down_low, const int* place_low, int high_type,
+    const void* gate_high, const void* up_high, const void* down_high,
+    const int* place_high, const float* x, const int* ids_d,
+    const float* weights_d, int n_tokens, int n_used, int n_expert, int k,
+    int n_ff, float limit, float* y, const int8_t* xq, const float* xd,
+    int group, int fused, hipStream_t stream);
 /// Moves a row-major FP4 tensor of `rows` rows to groups of `group` rows, in
 /// place: inside a group the blocks go from [row][block] to [block][row], so a
 /// wave's rows read contiguous bytes. rows counts every expert's rows and must
@@ -558,6 +572,10 @@ int superroc_fp4_moe_hs_peek(float* out, int n);
 
 /// Copy a slot's quantised activation back to the host (test-only diagnostic).
 int superroc_fp4_q8_peek(int slot, int8_t* qs_out, float* ds_out, int k);
+
+/// Test-only: the last small-m quantisation (qs_m / ds_m), which holds hq
+/// and hd after a grouped expert FFN.
+int superroc_fp4_q8m_peek(int8_t* qs_out, float* ds_out, int n);
 
 /// Pre-grow the small-m verify Q8 buffer (m * k floats). No-op once
 /// the capacity is enough. Not safe to call inside a captured graph.
@@ -633,6 +651,18 @@ struct superroc_fp4_verify_list_item {
 int superroc_fp4_gemv_verify_list_q(int count,
                                     const superroc_fp4_verify_list_item* items,
                                     int m, hipStream_t stream = nullptr);
+
+// Up to 6 Q8_0 rows-verify GEMVs in one launch (the five F2 input projections
+// of a rows pass when they are Q8_0). Per matrix: Q8_0 weights W with row
+// stride row_bytes (k/32 34-byte blocks: half scale, then 32 int8 codes),
+// the caller-held Q8_1 activation (xq/xd, [m][k] token-major like the fold
+// buffers), output y ([m][n] token-major at row stride y_stride), k inputs,
+// n outputs. Every row of every matrix keeps its own block with the Q8
+// verify body (same wave walk, same sums, same stores), so y is
+// bit-identical to one count-1 launch per matrix; only the launch is shared.
+int superroc_q8_gemv_verify_list_q(int count,
+                                   const superroc_fp4_verify_list_item* items,
+                                   int m, hipStream_t stream = nullptr);
 
 /// Exhaustively check the FP4 nibble -> int8 perm codebook against
 /// 2 * superroc_fp4_rocmfp4_code. Returns the number of disagreeing byte lanes
@@ -788,10 +818,11 @@ int superroc_fp4_moe_union_combine_only(const float* partial,
 
 // Wide routed-expert kernels (inkling2_moe_wide.hip) for 1..8 rows that read
 // each distinct expert's weights once. Fixed geometry: k = 2304, n_ff = 1152,
-// ROCmFP4 weights. The gate + up step writes each pair's Q8_1 hidden row
-// (hq [pairs][n_ff], hd [pairs][n_ff / 32]); the down step writes the
-// unweighted partials [pairs][k] in the plan's order. max_distinct sizes the
-// down grid; blocks beyond the plan's count return at once.
+// ROCmFP4 weights (rb 1296/648) or Q8_0 weights (rb 2448/1224, fused unless
+// SUPERROC_INK_Q8_FUSED=0). The gate + up step writes each pair's Q8_1
+// hidden row (hq [pairs][n_ff], hd [pairs][n_ff / 32]); the down step writes
+// the unweighted partials [pairs][k] in the plan's order. max_distinct sizes
+// the down grid; blocks beyond the plan's count return at once.
 int superroc_ink_moe_wide_gate(const void* gate_up, size_t rb_k,
                                const int* ids_d, int rows, const int8_t* xq,
                                const float* xd, int8_t* hq, float* hd, int n_ff,
@@ -807,7 +838,7 @@ int superroc_ink_moe_wide_gate_plan(const void* gate_up, size_t rb_k,
                                     const int* plan_d, int rows,
                                     const int8_t* xq, const float* xd,
                                     int8_t* hq, float* hd, int n_ff, int n_used,
-                                    int k, float beta, float lb,
+                                    int k, float beta, float lb, int qtype,
                                     hipStream_t stream);
 // The union plan (same layout and order as superroc_fp4_moe_union_plan_only)
 // built by one thread per pair.

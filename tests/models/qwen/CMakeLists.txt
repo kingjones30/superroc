@@ -219,6 +219,14 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(glimmer_qk_norm_rope_test
     tests/models/glimmer/hip/glimmer_qk_norm_rope_test.cpp
     "hip;gpu;kernels;glimmer;prefill")
+  # ROCmFP5 reply and prompt projections at the family's widths.
+  add_qwen_hip_test(glimmer_fp5_ops_test
+    tests/models/glimmer/hip/glimmer_fp5_ops_test.cpp
+    "hip;gpu;kernels;glimmer;gemm")
+  # ROCmFP5 reply and prompt projections at the Qwen3.8 27B widths.
+  add_qwen_hip_test(dense_fp5_ops_test
+    tests/models/qwen/hip/dense_fp5_ops_test.cpp
+    "hip;gpu;kernels;qwen;gemm")
   # Muse-Glimmer vision tower vs a plain-f32 numpy oracle of the same weights
   # (SKIP when SUPERROC_GLIMMER_VISION_MMPROJ/REF are unset or missing).
   add_qwen_hip_test(glimmer_vision_encoder_test

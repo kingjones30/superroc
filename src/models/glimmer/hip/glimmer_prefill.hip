@@ -22,6 +22,7 @@
 #include "src/models/glimmer/glimmer_profile.hpp"
 #include "src/models/glimmer/hip/glimmer_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"
+#include "src/models/glimmer/hip/glimmer_fp5.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/next_rows.hpp"
@@ -450,6 +451,13 @@ void Project(QwenGpuArena& arena, const models::QwenTensorRef& weight,
   if (m == 0 || k == 0 || batch == 0) {
     throw std::runtime_error("glimmer prefill projection is empty");
   }
+  if (IsGlimmerFp5(weight.type)) {
+    // Only the attention output of a one-row image chunk comes here.
+    GlimmerFp5Rows(weight.data, fp32, y, batch, m, k, arena.stream,
+                   "attn_output");
+    CheckGpu("glimmer prefill fp5 rows failed");
+    return;
+  }
   if (batch == 1) {
     LaunchGEMV(weight.data, weight.type, fp32, y, m, k, arena.stream);
     CheckGpu("glimmer prefill gemv failed");
@@ -496,9 +504,15 @@ namespace fp4w = ::superroc::models::qwen38_flash_next::rocm;
 
 void ProjectF16(QwenGpuArena& arena, const models::QwenTensorRef& weight,
                 const void* f16, float* y, std::size_t batch, std::size_t m,
-                std::size_t k) {
+                std::size_t k, const char* role = "matrix") {
   if (m == 0 || k == 0 || batch == 0 || f16 == nullptr) {
     throw std::runtime_error("glimmer prefill f16 projection is empty");
+  }
+  if (IsGlimmerFp5(weight.type)) {
+    GlimmerFp5Prompt(weight.data, static_cast<const __half*>(f16), y, batch,
+                     m, k, arena.stream, role);
+    CheckGpu("glimmer prefill f16 fp5 gemm failed");
+    return;
   }
   if (weight.type == core::GgmlType::kQ4_0_ROCMFP4 ||
       weight.type == core::GgmlType::kQ4_0_ROCMFP4_FAST) {
@@ -674,6 +688,9 @@ bool LaunchPostAddNorm(const float* x, const float* w_post, float* hidden,
          (rows <= 8 || !GlimmerVerifyNoChunk());
 }
 
+/// Rows one launch of superroc_fp4_gemv_verify_m takes.
+constexpr std::size_t kFp4RowsPerRead = 32;
+
 bool TryLaunchGlimmerChunkedVerifyM(core::GgmlType type, const void* weights,
                                     const float* input, float* output,
                                     std::size_t batch_size,
@@ -688,8 +705,10 @@ bool TryLaunchGlimmerChunkedVerifyM(core::GgmlType type, const void* weights,
                                   output + row * output_size, output_size,
                                   input_size, stream);
     }
-    const auto m =
-        static_cast<int>(std::min<std::size_t>(kGlimmerVerifyRows, left));
+    // Pieces of about the same length: 33 rows are 17 and 16, not 32 and one
+    // that reads the matrix alone.
+    const std::size_t pieces = (left + kFp4RowsPerRead - 1) / kFp4RowsPerRead;
+    const auto m = static_cast<int>((left + pieces - 1) / pieces);
     if (superroc_fp4_gemv_verify_m(RocmFp4Qtype(type), weights,
                                input + row * input_size,
                                output + row * output_size,
@@ -709,7 +728,7 @@ bool TryLaunchGlimmerVerifyInteger(const models::QwenTensorRef& weight,
                                    std::size_t output_size,
                                    std::size_t input_size,
                                    hipStream_t stream) {
-  if (GlimmerReadsOnceForAllRows(batch_size)) {
+  if (batch_size <= kFp4RowsPerRead && GlimmerReadsOnceForAllRows(batch_size)) {
     const int rc = superroc_fp4_gemv_verify_m(
         RocmFp4Qtype(weight.type), weight.data, input, output,
         static_cast<int>(input_size), static_cast<int>(output_size),
@@ -724,7 +743,7 @@ bool TryLaunchGlimmerVerifyInteger(const models::QwenTensorRef& weight,
                    "batch=%zu\n",
                    rc, output_size, input_size, RocmFp4WarmedK(), batch_size);
     }
-  } else if (batch_size > kGlimmerVerifyRows && !GlimmerVerifyNoChunk()) {
+  } else if (batch_size > kFp4RowsPerRead && !GlimmerVerifyNoChunk()) {
     if (TryLaunchGlimmerChunkedVerifyM(weight.type, weight.data, input, output,
                                        batch_size, output_size, input_size,
                                        stream)) {
@@ -768,7 +787,8 @@ bool TryLaunchGlimmerVerifyIntegerGroup(
     std::initializer_list<GlimmerVerifyGroupMember> members, const float* input,
     std::size_t batch_size, std::size_t input_size, hipStream_t stream,
     bool coded = false) {
-  if (GlimmerVerifyQ8ReuseOn() && GlimmerReadsOnceForAllRows(batch_size)) {
+  if (GlimmerVerifyQ8ReuseOn() && batch_size <= kFp4RowsPerRead &&
+      GlimmerReadsOnceForAllRows(batch_size)) {
     bool first = !coded;
     bool ok = true;
     for (const auto& member : members) {
@@ -815,7 +835,14 @@ void GlimmerVerifyProjection(const models::QwenTensorRef& weight,
                              const float* input, float* output,
                              std::size_t batch_size, std::size_t output_size,
                              std::size_t input_size, hipStream_t stream,
-                             bool coded = false) {
+                             bool coded = false,
+                             const char* role = "matrix") {
+  // This path keeps no F16 copy of its input: every length goes in pieces.
+  if (IsGlimmerFp5(weight.type)) {
+    GlimmerFp5Rows(weight.data, input, output, batch_size, output_size,
+                   input_size, stream, role);
+    return;
+  }
   if (IsRocmFp4(weight.type) && RocmFp4ShapeOk(output_size, input_size)) {
     if (coded &&
         superroc_fp4_gemv_verify_m_xq(
@@ -872,6 +899,28 @@ bool GlimmerVerifyFfn(const models::QwenLayerWeights& layer,
                               stream);
         return true;
       }
+    }
+    LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(),
+                                  scratch.ffn.up.data(),
+                                  scratch.ffn.activation.data(), nullptr,
+                                  batch_size * intermediate_size, stream);
+    return false;
+  }
+  // Decode runs such a layer one projection at a time.
+  if (IsGlimmerFp5(gate.type) || IsGlimmerFp5(up.type) ||
+      IsGlimmerFp5(layer.ffn_down.type)) {
+    const float* const x = scratch.decode.normed.data();
+    if (IsGlimmerFp5(gate.type) && IsGlimmerFp5(up.type)) {
+      GlimmerFp5Pair(gate.data, scratch.ffn.gate.data(), "ffn_gate", up.data,
+                     scratch.ffn.up.data(), "ffn_up", x, batch_size,
+                     intermediate_size, hidden_size, stream);
+    } else {
+      GlimmerVerifyProjection(gate, x, scratch.ffn.gate.data(), batch_size,
+                              intermediate_size, hidden_size, stream, coded,
+                              "ffn_gate");
+      GlimmerVerifyProjection(up, x, scratch.ffn.up.data(), batch_size,
+                              intermediate_size, hidden_size, stream, false,
+                              "ffn_up");
     }
     LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(),
                                   scratch.ffn.up.data(),
@@ -998,7 +1047,9 @@ detail::PromptPass QwenGpuExecutor::GlimmerPromptPass(
   void* act_f16 = paired && half_index == 0 ? d_glimmer_pair_rows_[1].get()
                                             : arena_.d_scratch_bf16;
   auto* bf16 = static_cast<hip_bfloat16*>(act_f16);
-  const bool f16 = UseF16ForChunk(batch);
+  // A file with ROCmFP5 matrices takes the F16 route at every length.
+  const bool f16 =
+      UseF16ForChunk(batch) || (F16PrefillOn() && GlimmerHasFp5(weights_));
   const bool w8 = !f16 && UseW8A8ForChunk(batch) &&
                   !weights_.layers.empty() &&
                   GlimmerAllProjectionsNative(weights_);
@@ -1362,7 +1413,7 @@ detail::PromptPass QwenGpuExecutor::GlimmerPromptPass(
                         arena_.stream);
       CheckGpu("glimmer prefill attn f16 cast failed");
       ProjectF16(arena_, layer.attn_output, act_f16, arena_.d_attn_out, batch,
-                 hidden, attention);
+                 hidden, attention, "attn_output");
       prof.End(prof.gemm);
     } else if (w8) {
       // Quantize the fp32 attention output. No bf16 cast.
@@ -1432,9 +1483,9 @@ detail::PromptPass QwenGpuExecutor::GlimmerPromptPass(
       // gate/up/down done; SwiGLU and the F16 cast are in the epilogue.
     } else if (f16) {
       ProjectF16(arena_, layer.ffn_gate, act_f16, arena_.d_ffn_gate, batch,
-                 intermediate, hidden);
+                 intermediate, hidden, "ffn_gate");
       ProjectF16(arena_, layer.ffn_up, act_f16, arena_.d_ffn_up, batch,
-                 intermediate, hidden);
+                 intermediate, hidden, "ffn_up");
       // SwiGLU stays F32, then the batched F16 cast ffn_down reads.
       LaunchBatchedSwiGLUActivation(arena_.d_ffn_gate, arena_.d_ffn_up,
                                     arena_.d_ffn_act, nullptr,
@@ -1444,7 +1495,7 @@ detail::PromptPass QwenGpuExecutor::GlimmerPromptPass(
                         arena_.stream);
       CheckGpu("glimmer prefill swiglu f16 cast failed");
       ProjectF16(arena_, layer.ffn_down, act_f16, arena_.d_ffn_out, batch,
-                 hidden, intermediate);
+                 hidden, intermediate, "ffn_down");
     } else if (w8) {
       LaunchQuantizeActivationQ8_1(bf16, arena_.d_scratch_q8_act, batch, hidden,
                                    arena_.stream);
@@ -2437,7 +2488,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
     } else {
       GlimmerVerifyProjection(layer.attn_output, scratch.ssm.out.data(),
                               scratch.attention.output.data(), rows, H, attn,
-                              arena_.stream, out_coded);
+                              arena_.stream, out_coded, "attn_output");
     }
     bool ffn_coded = false;
     if (!close(scratch.attention.output.data(), layer.attn_post_norm.data,
@@ -2459,7 +2510,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationChunk(
                                                arena_.stream, ffn_coded);
       GlimmerVerifyProjection(layer.ffn_down, scratch.ffn.activation.data(),
                               scratch.ffn.out.data(), rows, H, I,
-                              arena_.stream, down_coded);
+                              arena_.stream, down_coded, "ffn_down");
     }
     const bool more = l + 1 < config.num_layers;
     const auto* const next = more ? &weights_.layers[l + 1] : nullptr;
@@ -3332,7 +3383,7 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
     }
     GlimmerVerifyProjection(layer.attn_output, scratch.ssm.out.data(),
                             scratch.attention.output.data(), total, H, attn,
-                            stream);
+                            stream, false, "attn_output");
     LaunchBatchedRMSNorm(scratch.attention.output.data(),
                          static_cast<const float*>(layer.attn_post_norm.data),
                          scratch.decode.normed.data(), nullptr, total, H,
@@ -3345,7 +3396,8 @@ QwenGpuExecutor::ForwardGlimmerVerificationBatch(
                          config.norm_eps_pre, stream);
     GlimmerVerifyFfn(layer, scratch, total, I, H, stream);
     GlimmerVerifyProjection(layer.ffn_down, scratch.ffn.activation.data(),
-                            scratch.ffn.out.data(), total, H, I, stream);
+                            scratch.ffn.out.data(), total, H, I, stream,
+                            false, "ffn_down");
     LaunchBatchedRMSNorm(scratch.ffn.out.data(),
                          static_cast<const float*>(layer.ffn_post_norm.data),
                          scratch.decode.normed.data(), nullptr, total, H,

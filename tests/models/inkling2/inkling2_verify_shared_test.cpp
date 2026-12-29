@@ -188,7 +188,7 @@ void GateCase(std::mt19937& rng, const std::string& name, int rows,
                                       d_rc, nullptr);
     rc_b = superroc_ink_moe_wide_gate_plan(
         d_w, kRowBytes, d_plan, rows, d_xq, d_xd, d_hq_b, d_hd_b, kFf, kUsed,
-        kHidden, kBeta, kLinearBeta, nullptr);
+        kHidden, kBeta, kLinearBeta, SUPERROC_FP4_Q4_0_ROCMFP4, nullptr);
     ok = HipOk(hipDeviceSynchronize(), "sync gate");
   }
   std::size_t dq = 1, dd = 1;

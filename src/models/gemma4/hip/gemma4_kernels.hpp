@@ -34,6 +34,7 @@ enum class Gemma4WeightType : int {
   kQ8_0 = 8,
   kQ4_0Rocmfp4 = 100,
   kQ4_0Rocmfp4Fast = 101,
+  kQ5_0Rocmfp5 = 141,
 };
 
 /// One sliding block's ring: K and V planes, each [rows][kv_heads][head_dim]

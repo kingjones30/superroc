@@ -38,6 +38,23 @@ Lemonade adds sampler settings of its own for some architectures. Where
 model, that value is used, and the log names the ones left out. Values in a
 request always win over both.
 
+Super Roc runs these GGUF architectures: `qwen35`, `qwen35moe`, `qwen4exp`,
+`deepseek4`, `bailingmoe3`, `muse-glimmer`, `lfm2`, `lfm2moe`, `flint`,
+`llama`, `inkling2_loop`, `nemochonk`, `gemma4` and `raon1`. Image files
+(`--mmproj`) are read for `qwen35`, `qwen35moe`, `qwen4exp`,
+`bailingmoe3`, `muse-glimmer`, `inkling2_loop` and `nemochonk`. A K-quant
+file of `inkling2_loop`, `nemochonk`, `gemma4` or `raon1` that the engine
+cannot read runs on the stock server instead of failing.
+
+## Large VRAM share
+
+To let the server use most of the device memory for weights, set
+`SUPERROC_WEIGHT_MIB=auto` (with no `SUPERROC_GPU_LAYERS`). The server
+then keeps one quarter of free memory (at least 1 GiB) for cache and
+activations and loads the rest of the weights on the device
+(`src/core/hip/layer_placement.hpp`). Families without split placement
+load fully on the device.
+
 ## Requirements
 
 - AMD Strix Halo (gfx1151) machine with ROCm installed.
@@ -54,14 +71,18 @@ running:
 tools/lemonade/setup.sh
 ```
 
-1. Checks the machine: Linux x86-64, an AMD `gfx1151` GPU, the build tools.
-2. Builds Super Roc with the `release` preset (skipped with
-   `--superroc PATH_TO_BINARY`).
+1. Checks the machine: Linux x86-64, the AMD GPU the program is built for
+   (`gfx1151`, or the chip of a preview), the build tools.
+2. Builds Super Roc with the `release` preset (skipped with `--superroc PATH`,
+   a program or the folder of an unpacked release or preview).
 3. Installs it under `/opt/superroc` (`--prefix DIR` for another place); it
    uses sudo for this step only when that folder is not writable.
 4. Points the running Lemonade at the launcher and adds the Super Roc model
    list, keeping any model lists already configured.
 5. With `--model NAME`, downloads that model through Lemonade.
+
+A preview archive for another AMD GPU has the same script inside. Unpack it, start
+Lemonade and run `lemonade/setup.sh` in that folder.
 
 Every step is safe to repeat. Options:
 

@@ -1,0 +1,104 @@
+name: Benchmark result
+description: Share measured rates on Strix Halo hardware.
+title: "[bench]: "
+labels: [benchmark]
+body:
+  - type: markdown
+    attributes:
+      value: Short facts only. Leave out private paths and secrets. Bad results help as much as good ones.
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware
+      description: Strix Halo system and memory size.
+      placeholder: Strix Halo, 128 GB
+    validations:
+      required: true
+  - type: input
+    id: memory-split
+    attributes:
+      label: Memory split
+      description: VRAM set aside and system RAM left.
+      placeholder: 96 GB VRAM, 31 GB system RAM
+    validations:
+      required: false
+  - type: input
+    id: rocm
+    attributes:
+      label: ROCm version
+      description: Host ROCm version from the report tool.
+      placeholder: 7.2.4
+    validations:
+      required: true
+  - type: input
+    id: engine
+    attributes:
+      label: Engine version
+      description: Output of superroc --version.
+      placeholder: 0.27.1
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      description: Public file name and source page.
+      placeholder: Qwen4-35B-A3B-Q4_0-ROCmFP4 file
+    validations:
+      required: true
+  - type: input
+    id: sha256
+    attributes:
+      label: SHA256
+      description: sha256sum of the model file.
+      placeholder: paste 64 hex chars
+    validations:
+      required: false
+  - type: input
+    id: program
+    attributes:
+      label: Program that measured
+      description: Tool and exact benchmark command.
+      placeholder: lemonade bench with full flags
+    validations:
+      required: true
+  - type: input
+    id: prompt-len
+    attributes:
+      label: Prompt length
+      description: Prompt tokens per request.
+      placeholder: 2140
+    validations:
+      required: true
+  - type: input
+    id: reply-len
+    attributes:
+      label: Reply length
+      description: Generated tokens per request.
+      placeholder: 256
+    validations:
+      required: true
+  - type: input
+    id: repeats
+    attributes:
+      label: Repeats
+      description: Runs per size and how the mean was made.
+      placeholder: 2 runs, mean of both
+    validations:
+      required: false
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: Exact command that was run.
+      placeholder: paste full command
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Result
+      description: Prompt and generation rates with units.
+      placeholder: prompt tok/s, generation tok/s
+    validations:
+      required: true

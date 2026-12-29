@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/rocm_fp4/fp5_block.hpp"
 
 namespace superroc::models::nemochonk {
 namespace {
@@ -148,6 +149,27 @@ float DotMxfp4(const void* src, const float* x, std::size_t k) {
   return static_cast<float>(acc);
 }
 
+/// One ROCmFP5 row times a float vector, in double: each block contributes
+/// scale * sum(code * x), with the code the packed block holds.
+float DotFp5(const void* src, const float* x, std::size_t k) {
+  const auto* blocks = static_cast<const std::uint8_t*>(src);
+  const std::size_t nb = k / 32;
+  double acc = 0.0;
+  for (std::size_t b = 0; b < nb; ++b) {
+    const std::uint8_t* blk = blocks + b * core::kFp5BlockBytes;
+    const float scale = core::Fp5ScaleOf(blk[20]);
+    const float* xb = x + b * 32;
+    double sum = 0.0;
+    for (std::size_t j = 0; j < 32; ++j) {
+      sum += static_cast<double>(
+          static_cast<float>(core::Fp5CodeAt(blk, static_cast<int>(j))) *
+          xb[j]);
+    }
+    acc += static_cast<double>(scale) * sum;
+  }
+  return static_cast<float>(acc);
+}
+
 /// Decodes one row (`cols` floats) of `t` (expert `e`) into `out`.
 void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
                    float* out) {
@@ -170,6 +192,10 @@ void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
       break;
     case GgmlType::kQ4_0_ROCMFP4_FAST:
       quant::DequantizeROCMFP4_Fast(src, out, k);
+      break;
+    // The 5.25-bit dense matrices.
+    case GgmlType::kQ5_0_ROCMFP5:
+      quant::DequantizeROCMFP5(src, out, k);
       break;
     default:
       std::fill_n(out, k, 0.0F);
@@ -202,6 +228,8 @@ float DotRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
     case GgmlType::kQ4_0_ROCMFP4_FAST:
       return quant::DotProductROCMFP4_Fast(src, std::span<const float>(x, k),
                                            k);
+    case GgmlType::kQ5_0_ROCMFP5:
+      return DotFp5(src, x, k);
     default:
       return 0.0F;
   }

@@ -40,6 +40,7 @@
 #include "src/models/gemma4/hip/gemma4_ops.hpp"
 #include "src/models/gemma4/hip/gemma4_router.hpp"
 #include "src/models/gemma4/weights.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/norm_residual.hpp"
@@ -248,6 +249,8 @@ Gemma4WeightType KernelType(GgmlType t) {
       return Gemma4WeightType::kQ4_0Rocmfp4;
     case GgmlType::kQ4_0_ROCMFP4_FAST:
       return Gemma4WeightType::kQ4_0Rocmfp4Fast;
+    case GgmlType::kQ5_0_ROCMFP5:
+      return Gemma4WeightType::kQ5_0Rocmfp5;
     default:
       return Gemma4WeightType::kQ8_0;
   }
@@ -256,9 +259,12 @@ Gemma4WeightType KernelType(GgmlType t) {
 /// The K-quant types of other people's files. Their products run one after the
 /// other through the general GEMM and GEMV; the fused Gemma kernels take
 /// ROCmFP4 and Q8_0 only.
+/// ROCmFP5 (5.25 bits) matrices take the same separate products, through their
+/// own kernels.
 bool PlainQuant(GgmlType t) {
-  return superroc::hip::detail::IsNativeWmmaQuant(t) &&
-         !superroc::hip::IsRocmFp4(t);
+  return superroc::hip::IsDenseFp5(t) ||
+         (superroc::hip::detail::IsNativeWmmaQuant(t) &&
+          !superroc::hip::IsRocmFp4(t));
 }
 
 bool RingCopy(std::uint8_t* ring, std::uint8_t* host, std::uint32_t first,
@@ -985,6 +991,11 @@ struct Engine::Impl {
   }
 
   void Gemv(const DevTensor& t, const float* xin, float* y) {
+    if (superroc::hip::IsDenseFp5(t.type)) {
+      superroc::hip::DenseFp5Rows(t.p, xin, y, 1, t.rows, t.cols, stream,
+                                  "gemma4 projection");
+      return;
+    }
     superroc::hip::LaunchGEMV(t.p, t.type, xin, y, t.rows, t.cols, stream);
   }
 
@@ -1374,6 +1385,11 @@ struct Engine::Impl {
         superroc::hip::LaunchFloatToFp16(
             xin, pxh, static_cast<std::size_t>(n) * t.cols, stream);
         pxh_ready = true;
+      }
+      if (superroc::hip::IsDenseFp5(t.type)) {
+        superroc::hip::DenseFp5Prompt(t.p, pxh, y, n, t.rows, t.cols, stream,
+                                      "gemma4 prompt projection");
+        return true;
       }
       superroc::hip::LaunchBatchedQuantGEMMFp16(
           t.type, t.p, pxh, y, n, static_cast<std::size_t>(t.rows),
@@ -2247,6 +2263,11 @@ struct Engine::Impl {
             superroc::hip::RocmFp4Qtype(t.type), t.p, xin, y,
             static_cast<int>(t.cols), static_cast<int>(t.rows),
             static_cast<int>(n), stream) == SUPERROC_FP4_OK) {
+      return;
+    }
+    if (superroc::hip::IsDenseFp5(t.type)) {
+      superroc::hip::DenseFp5Rows(t.p, xin, y, n, t.rows, t.cols, stream,
+                                  "gemma4 projection");
       return;
     }
     if (n >= 2 && (t.type == GgmlType::kQ8_0 || PlainQuant(t.type))) {
@@ -3320,6 +3341,7 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
           &l.ffn_up, &l.ffn_down, &l.ffn_gate_up_exps, &l.ffn_down_exps}) {
       if (!t->empty() && t->type != GgmlType::kQ4_0_ROCMFP4 &&
           t->type != GgmlType::kQ4_0_ROCMFP4_FAST &&
+          t->type != GgmlType::kQ5_0_ROCMFP5 &&
           t->type != GgmlType::kQ8_0_ROCMFPX && t->type != GgmlType::kQ8_0 &&
           (!PlainQuant(t->type) || t == &l.ffn_gate_up_exps ||
            t == &l.ffn_down_exps)) {
@@ -3330,7 +3352,8 @@ std::unique_ptr<Engine> Engine::Load(const std::string& path,
   }
   // One storage type per operator group (the kernels take one type), and the
   // embedding / router types the shared kernels serve.
-  if (!PlainQuant(weights->token_embd.type) &&
+  if ((!PlainQuant(weights->token_embd.type) ||
+       superroc::hip::IsDenseFp5(weights->token_embd.type)) &&
       weights->token_embd.type != GgmlType::kQ8_0) {
     return fail("token_embd: storage type not served by the GPU path");
   }

@@ -145,8 +145,14 @@ int main() {
   const int repaired = writes;
   Check(core::SelectFp4Steps(2) && writes == repaired, "clean fast path", 2, 0);
   Check(core::ClaimFp4Steps(2, &error), "claim again", 2, 0);
-  Check(!core::ClaimFp4Steps(1, &error) && !error.empty(), "refuse", 1, 0);
-  Check(!core::ClaimFp4Steps(3, &error), "refuse", 3, 0);
+  Check(!core::ClaimFp4Steps(1, &error) &&
+            error.find("holds set 2") != std::string::npos &&
+            error.find("needs set 1") != std::string::npos,
+        "name both step sets", 1, 0);
+  Check(!core::ClaimFp4Steps(3, nullptr), "refuse without diagnostic", 3, 0);
+  Check(!core::ClaimFp4Steps(-1, &error) &&
+            error.find("Unknown") != std::string::npos,
+        "invalid set is not a conflict", -1, 0);
   Check(!core::SelectFp4Steps(3) && core::CurrentFp4Steps() == 2 &&
             writes == repaired,
         "direct selection respects claim", 3, 0);

@@ -1,6 +1,7 @@
 #include "src/models/qwen38_flash_next/weights.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <initializer_list>
 #include <string>
@@ -24,6 +25,7 @@ struct Format {
 [[nodiscard]] Format FormatOf(GgmlType type) noexcept {
   switch (type) {
     case GgmlType::kF32:
+    case GgmlType::kI32:
       return {1, 4};
     case GgmlType::kF16:
     case GgmlType::kBF16:
@@ -174,6 +176,33 @@ struct Binder {
     *b = Get(name_b, cols, rows_b, 1, types_b);
   }
 
+  /// Binds one stack of a two-level expert block. The file decides the
+  /// stack width: high stacks hold H experts in ROCmFP5, low stacks L
+  /// experts in ROCmFP4_FAST. Writes the file's width to `stack` and fails
+  /// with the tensor named when the first two dimensions disagree.
+  TensorRef GetStack(const std::string& name, std::uint64_t cols,
+                     std::uint64_t rows, GgmlType type, std::uint64_t* stack) {
+    *stack = 0;
+    const auto* info = reader.FindTensor(name);
+    if (info == nullptr) {
+      Fail("missing tensor " + name);
+      return TensorRef{};
+    }
+    const auto& d = info->dimensions;
+    if (d.size() != 3 || d[0] != cols || d[1] != rows) {
+      const std::uint64_t got_cols = d.size() > 0 ? d[0] : 1;
+      const std::uint64_t got_rows = d.size() > 1 ? d[1] : 1;
+      const std::uint64_t got_stack = d.size() > 2 ? d[2] : 1;
+      Fail("tensor " + name + " has shape [" + std::to_string(got_cols) + ", " +
+           std::to_string(got_rows) + ", " + std::to_string(got_stack) +
+           "], expected [" + std::to_string(cols) + ", " +
+           std::to_string(rows) + ", H]");
+      return TensorRef{};
+    }
+    *stack = d[2];
+    return Get(name, cols, rows, d[2], {type});
+  }
+
   TensorRef GetAny(const std::string& name, std::uint64_t cols,
                    std::uint64_t rows, std::uint64_t experts,
                    const std::vector<GgmlType>& types) {
@@ -260,7 +289,8 @@ struct Binder {
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_norm =
           Get(p + "ssm_norm.weight", c.ssm_head_dim, 1, 1, {GgmlType::kF32});
-      l.ssm_out = Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, dense);
+      l.ssm_out =
+          Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, attention);
     } else {
       l.attn_q =
           Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1, attention);
@@ -300,12 +330,31 @@ struct Binder {
 
     l.router = Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1,
                    {GgmlType::kF32, GgmlType::kQ8_0});
-    l.ffn_gate_exps = Get(p + "ffn_gate_exps.weight", hidden, c.expert_ff,
+    if (reader.FindTensor(p + "ffn_exps_place.weight") == nullptr) {
+      l.ffn_gate_exps = Get(p + "ffn_gate_exps.weight", hidden, c.expert_ff,
+                            c.num_experts, experts);
+      l.ffn_up_exps = Get(p + "ffn_up_exps.weight", hidden, c.expert_ff,
                           c.num_experts, experts);
-    l.ffn_up_exps = Get(p + "ffn_up_exps.weight", hidden, c.expert_ff,
-                        c.num_experts, experts);
-    l.ffn_down_exps = Get(p + "ffn_down_exps.weight", c.expert_ff, hidden,
-                          c.num_experts, experts);
+      l.ffn_down_exps = Get(p + "ffn_down_exps.weight", c.expert_ff, hidden,
+                            c.num_experts, experts);
+    } else {
+      // Two levels of experts: the per-block check below binds the high
+      // stacks under the old names, the low stacks under _low, and the
+      // high-first place tensor.
+      auto two = BindTwoLevelBlock(reader, il, hidden, c.expert_ff,
+                                   c.num_experts, error);
+      if (!two.has_value()) {
+        ok = false;
+        return l;
+      }
+      l.ffn_gate_exps = two->gate;
+      l.ffn_up_exps = two->up;
+      l.ffn_down_exps = two->down;
+      l.ffn_gate_low = two->gate_low;
+      l.ffn_up_low = two->up_low;
+      l.ffn_down_low = two->down_low;
+      l.ffn_exps_place = two->place;
+    }
     l.shexp_gate_inp = Get(p + "ffn_gate_inp_shexp.weight", hidden, 1, 1,
                            {GgmlType::kF32, GgmlType::kQ8_0});
     l.shexp_gate =
@@ -335,6 +384,106 @@ struct Binder {
 }  // namespace
 
 using core::GgmlType;
+
+std::optional<TwoLevelStacks> BindTwoLevelBlock(const core::GgufReader& reader,
+                                                std::uint32_t block,
+                                                std::uint64_t hidden_size,
+                                                std::uint64_t expert_ff,
+                                                std::uint64_t num_experts,
+                                                std::string* error_msg) {
+  Binder b{reader, error_msg};
+  TwoLevelStacks s;
+  const std::string p = "blk." + std::to_string(block) + ".";
+  const std::string gate_name = p + "ffn_gate_exps.weight";
+  const std::string up_name = p + "ffn_up_exps.weight";
+  const std::string down_name = p + "ffn_down_exps.weight";
+  std::uint64_t high_gate = 0, high_up = 0, high_down = 0;
+  std::uint64_t low_gate = 0, low_up = 0, low_down = 0;
+  s.gate = b.GetStack(gate_name, hidden_size, expert_ff,
+                      GgmlType::kQ5_0_ROCMFP5, &high_gate);
+  s.up = b.GetStack(up_name, hidden_size, expert_ff, GgmlType::kQ5_0_ROCMFP5,
+                    &high_up);
+  s.down = b.GetStack(down_name, expert_ff, hidden_size,
+                      GgmlType::kQ5_0_ROCMFP5, &high_down);
+  s.gate_low = b.GetStack(p + "ffn_gate_exps_low.weight", hidden_size,
+                          expert_ff, GgmlType::kQ4_0_ROCMFP4_FAST, &low_gate);
+  s.up_low = b.GetStack(p + "ffn_up_exps_low.weight", hidden_size, expert_ff,
+                        GgmlType::kQ4_0_ROCMFP4_FAST, &low_up);
+  s.down_low = b.GetStack(p + "ffn_down_exps_low.weight", expert_ff,
+                          hidden_size, GgmlType::kQ4_0_ROCMFP4_FAST, &low_down);
+  s.place =
+      b.Get(p + "ffn_exps_place.weight", num_experts, 1, 1, {GgmlType::kI32});
+  if (!b.ok) {
+    return std::nullopt;
+  }
+  // Every refusal below names the block through its tensor.
+  const std::string at = "two-level block " + std::to_string(block) + ": ";
+  if (high_gate != high_up || high_gate != high_down) {
+    b.Fail(at + up_name + " holds " + std::to_string(high_up) + " experts, " +
+           gate_name + " holds " + std::to_string(high_gate));
+    return std::nullopt;
+  }
+  if (low_gate != low_up || low_gate != low_down) {
+    b.Fail(at + p + "ffn_up_exps_low.weight holds " + std::to_string(low_up) +
+           " experts, " + p + "ffn_gate_exps_low.weight holds " +
+           std::to_string(low_gate));
+    return std::nullopt;
+  }
+  const std::uint64_t high = high_gate;
+  const std::uint64_t low = low_gate;
+  if (high < 1 || low < 1 || high + low != num_experts) {
+    b.Fail(at + "high (" + std::to_string(high) + ") + low (" +
+           std::to_string(low) + ") != " + std::to_string(num_experts) +
+           " experts (" + gate_name + ")");
+    return std::nullopt;
+  }
+  const auto* place = static_cast<const std::int32_t*>(s.place.data);
+  std::vector<char> seen_high(high, 0);
+  std::vector<char> seen_low(low, 0);
+  for (std::uint64_t e = 0; e < num_experts; ++e) {
+    const std::int64_t v = place[e];
+    if (v >= 0) {
+      if (static_cast<std::uint64_t>(v) >= high) {
+        b.Fail(at + p + "ffn_exps_place.weight value " + std::to_string(v) +
+               " is not a high index below " + std::to_string(high));
+        return std::nullopt;
+      }
+      if (seen_high[static_cast<std::size_t>(v)]) {
+        b.Fail(at + p + "ffn_exps_place.weight reuses high index " +
+               std::to_string(v));
+        return std::nullopt;
+      }
+      seen_high[static_cast<std::size_t>(v)] = 1;
+    } else {
+      // v is negative, so -(v + 1) cannot overflow.
+      const std::uint64_t j = static_cast<std::uint64_t>(-(v + 1));
+      if (j >= low) {
+        b.Fail(at + p + "ffn_exps_place.weight value " + std::to_string(v) +
+               " is not a low index below -" + std::to_string(low));
+        return std::nullopt;
+      }
+      if (seen_low[static_cast<std::size_t>(j)]) {
+        b.Fail(at + p + "ffn_exps_place.weight reuses low index -" +
+               std::to_string(j + 1));
+        return std::nullopt;
+      }
+      seen_low[static_cast<std::size_t>(j)] = 1;
+    }
+  }
+  // The file keeps its high experts first: expert e sits at stack slot e
+  // below H and at low slot e - H above. Any other order is refused.
+  for (std::uint64_t e = 0; e < num_experts; ++e) {
+    const std::int64_t want = e < high
+                                  ? static_cast<std::int64_t>(e)
+                                  : -1 - static_cast<std::int64_t>(e - high);
+    if (place[e] != want) {
+      b.Fail(at + p + "ffn_exps_place.weight puts expert " + std::to_string(e) +
+             " at " + std::to_string(place[e]) + ", high experts come first");
+      return std::nullopt;
+    }
+  }
+  return s;
+}
 
 std::size_t TensorRef::RowBytes() const noexcept {
   const Format f = FormatOf(type);

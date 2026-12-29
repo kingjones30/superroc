@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Two-stage Q6_K output head for gfx1151; see ../split_head.hpp.
+// Two-stage Q6_K and Q8_0 output head for gfx1151; see ../split_head.hpp.
 #include "../split_head.hpp"
 
 #include <vector>
@@ -86,11 +86,49 @@ struct Q6Row : split::PlainRow {
   }
 };
 
-template<int n = 1>
-bool CompareAll(const Q6Row& row, float* full, int* different, int rows, int k,
+// The Q8 vector path assigns four lanes to each block. Its scatter
+// reduction uses the same butterfly as warp_reduce_sum, in the same order.
+struct Q8Row : split::PlainRow {
+  const block_q8_0* head;
+  const block_q8_1* input;
+  int stride;
+  int nb;
+  template<int n>
+  __device__ __forceinline__ void Values(int row, float (&sum)[n]) const {
+    constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+    constexpr int lanes = QI8_0 / vdr;
+    static_assert(lanes == 4);
+    const int lane = threadIdx.x & 31;
+    const int offset = vdr * (lane % lanes);
+#pragma unroll
+    for (int t = 0; t < n; ++t)
+      sum[t] = 0.0F;
+    for (int b = lane / lanes; b < nb; b += 32 / lanes) {
+#pragma unroll
+      for (int t = 0; t < n; ++t)
+        sum[t] += vec_dot_q8_0_q8_1(head, input + t * stride + b,
+                                     row * nb + b, offset);
+    }
+#pragma unroll
+    for (int t = 0; t < n; ++t)
+      sum[t] = warp_reduce_sum<32>(sum[t]);
+  }
+};
+
+int Full(const Q6Row& row, float* full, int rows, int n, int k,
+         hipStream_t stream) {
+  return qfn_mmq_q6_K_dense_vec_preq(row.head, row.input, full, rows, n, k, stream);
+}
+int Full(const Q8Row& row, float* full, int rows, int n, int k,
+         hipStream_t stream) {
+  return qfn_mmq_q8_0_dense_vec_preq(row.head, nullptr, row.input, full,
+                                     rows, n, k, stream);
+}
+
+template<int n = 1, class Row>
+bool CompareAll(const Row& row, float* full, int* different, int rows, int k,
                 hipStream_t stream) {
-  if (qfn_mmq_q6_K_dense_vec_preq(row.head, row.input, full, rows, n, k,
-                                  stream) != 0 ||
+  if (Full(row, full, rows, n, k, stream) != 0 ||
       !split::LaunchCompare(row, full, n, rows, different, stream))
     return false;
   if constexpr (n < kSplitHeadInputs)
@@ -167,6 +205,14 @@ Q6Row RowOf(const void* head, const void* input, int k) {
           k / 256};
 }
 
+Q8Row Q8RowOf(const void* head, const void* input, int k) {
+  return {{},
+          static_cast<const block_q8_0*>(head),
+          static_cast<const block_q8_1*>(input),
+          InputStride(k),
+          k / QK8_0};
+}
+
 split::Input InputOf(const void* input, int k) {
   return {input, split::InputType::kQ8,
           static_cast<std::size_t>(InputStride(k))};
@@ -176,14 +222,15 @@ split::Input InputOf(const void* input, int k) {
 }  // namespace qfn_mmq
 
 bool SplitHeadBuild(const void* head, void* copy, int rows, int k,
-                    hipStream_t stream) {
-  constexpr auto kQ6 = static_cast<superroc::core::GgmlType>(14);  // Q6_K
+                    hipStream_t stream, bool q8_head) {
+  const auto type = static_cast<superroc::core::GgmlType>(
+      q8_head ? qfn_mmq::GGML_TYPE_Q8_0 : qfn_mmq::GGML_TYPE_Q6_K);
   return qfn_mmq::ValidShape(rows, k) &&
-         superroc::hip::split_head::Build(head, kQ6, copy, rows, k, stream);
+         superroc::hip::split_head::Build(head, type, copy, rows, k, stream);
 }
 
 bool SplitHeadMatchesFull(const void* head, int rows, int k,
-                          hipStream_t stream) {
+                          hipStream_t stream, bool q8_head) {
   using namespace qfn_mmq;
   if (!head || !ValidShape(rows, k))
     return false;
@@ -215,7 +262,8 @@ bool SplitHeadMatchesFull(const void* head, int rows, int k,
       hipMemcpyAsync(different, &count, sizeof(count), hipMemcpyHostToDevice,
                      stream) == hipSuccess &&
       qfn_mmq_quantize_q8_1(device_x, q8, kSplitHeadInputs, k, stream) == 0 &&
-      CompareAll(RowOf(head, q8, k), full, different, rows, k, stream) &&
+      (q8_head ? CompareAll(Q8RowOf(head, q8, k), full, different, rows, k, stream)
+               : CompareAll(RowOf(head, q8, k), full, different, rows, k, stream)) &&
       hipMemcpyAsync(&count, different, sizeof(count), hipMemcpyDeviceToHost,
                      stream) == hipSuccess;
   const bool drained = hipStreamSynchronize(stream) == hipSuccess;
@@ -226,7 +274,7 @@ bool SplitHeadMatchesFull(const void* head, int rows, int k,
 bool SplitHeadLogits(const void* head, const void* copy, const void* input,
                      int rows, int n, int k, const float* slack,
                      const std::int32_t* draw_top, void* scratch,
-                     SplitHeadTop* top, hipStream_t stream) {
+                     SplitHeadTop* top, hipStream_t stream, bool q8_head) {
   using namespace qfn_mmq;
   if (!head || !copy || !input || !slack || !scratch || !top ||
       !ValidShape(rows, k))
@@ -243,7 +291,8 @@ bool SplitHeadLogits(const void* head, const void* copy, const void* input,
   pass.stream = stream;
   return split::LaunchBounds(copy, InputOf(input, k), rows, n, k, scratch,
                              stream) &&
-         split::LaunchRows(RowOf(head, input, k), pass);
+         (q8_head ? split::LaunchRows(Q8RowOf(head, input, k), pass)
+                  : split::LaunchRows(RowOf(head, input, k), pass));
 }
 
 bool SplitHeadEstimate(const void* copy, const void* input, float* logits,

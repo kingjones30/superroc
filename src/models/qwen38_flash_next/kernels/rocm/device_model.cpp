@@ -6,6 +6,7 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -443,6 +444,68 @@ struct Uploader {
     return d;
   }
 
+  /// Two levels of experts: expands the file's place array into one int32
+  /// stack slot per model expert for each stack (SUPERROC_FP4_NO_EXPERT for
+  /// an expert of the other stack) and stages both tables beside the low
+  /// stacks. Null tables stay null: without a place tensor the layer loads
+  /// exactly as before.
+  void UploadPlaceTables(const LayerWeights& l, DeviceLayer& d) {
+    if (l.ffn_exps_place.empty() || !ok) {
+      return;
+    }
+    const std::size_t experts = static_cast<std::size_t>(l.ffn_exps_place.cols);
+    const std::size_t table_bytes = experts * sizeof(std::int32_t);
+    void* high_ptr = nullptr;
+    void* low_ptr = nullptr;
+    if (Allocate(&high_ptr, table_bytes + kTailMargin) != hipSuccess ||
+        Allocate(&low_ptr, table_bytes + kTailMargin) != hipSuccess) {
+      Fail("device allocation failed for " +
+           std::string(l.ffn_exps_place.name) + " tables");
+      return;
+    }
+    if (Measuring()) {
+      return;
+    }
+    allocations.push_back(high_ptr);
+    bytes += table_bytes + kTailMargin;
+    allocations.push_back(low_ptr);
+    bytes += table_bytes + kTailMargin;
+    const auto* place = static_cast<const std::int32_t*>(l.ffn_exps_place.data);
+    std::vector<std::int32_t> high(experts);
+    std::vector<std::int32_t> low(experts);
+    for (std::size_t e = 0; e < experts; ++e) {
+      const std::int32_t v = place[e];
+      high[e] = v >= 0 ? v : SUPERROC_FP4_NO_EXPERT;
+      low[e] = v >= 0 ? SUPERROC_FP4_NO_EXPERT : -1 - v;
+    }
+    if (!stager.Build(
+            table_bytes, high_ptr,
+            [high = std::move(high)](std::uint8_t* out) {
+              std::memcpy(out, high.data(), high.size() * sizeof(std::int32_t));
+              return std::string();
+            },
+            error)) {
+      UploadFailed(std::string(l.ffn_exps_place.name) + " high table");
+      return;
+    }
+    if (!stager.Build(
+            table_bytes, low_ptr,
+            [low = std::move(low)](std::uint8_t* out) {
+              std::memcpy(out, low.data(), low.size() * sizeof(std::int32_t));
+              return std::string();
+            },
+            error)) {
+      UploadFailed(std::string(l.ffn_exps_place.name) + " low table");
+      return;
+    }
+    (void)hipMemsetAsync(static_cast<std::uint8_t*>(high_ptr) + table_bytes, 0,
+                         kTailMargin, nullptr);
+    (void)hipMemsetAsync(static_cast<std::uint8_t*>(low_ptr) + table_bytes, 0,
+                         kTailMargin, nullptr);
+    d.exps_place_high = static_cast<std::int32_t*>(high_ptr);
+    d.exps_place_low = static_cast<std::int32_t*>(low_ptr);
+  }
+
   /// Rows the host converts, `row_bytes` each on the device, in an allocation
   /// of their own: the measure pass plans no pool bytes for them. Same contract
   /// as Copy: the tail margin keeps the 256-wide GEMM tier's row over-read
@@ -737,14 +800,17 @@ struct Uploader {
   unsigned hc48_count = 0;
   unsigned q4up62_count = 0;
   unsigned q4inject85_count = 0;
-  DeviceMixer Mixer(const HcMixer& m) {
+  // Two levels of experts pass split_experts for the trunk and draft
+  // layers, whose packed mixer views stay off with a split stack; the head
+  // keeps the default.
+  DeviceMixer Mixer(const HcMixer& m, bool split_experts = false) {
     DeviceMixer d{
         Copy(m.norm), MixerProjection(m.down), MixerProjection(m.up), {}};
     const int mode = hc48::Mode();
     const bool pack56 = hc56::Mode() && !mode && !m.inject.empty() &&
                         m.inject.type == core::GgmlType::kF32 &&
                         m.inject.rows == 4 && m.inject.cols == 10240;
-    if (ok && (mode || pack56) && shard_base == 0 &&
+    if (ok && !split_experts && (mode || pack56) && shard_base == 0 &&
         hc48_count < hc48::kLimit && !m.down.empty() && !m.up.empty() &&
         m.down.type == core::GgmlType::kQ8_0 && m.up.type == m.down.type &&
         m.down.experts == 1 && m.up.experts == 1 && m.down.rows == 320 &&
@@ -769,13 +835,13 @@ struct Uploader {
         upload(m.up, d.up56);
     }
     static const bool enable85 = hc85::Mode('m') || hc85::Mode('v');
-    if (ok && enable85 && shard_base == 0 && q4inject85_count < 80 &&
-        !m.down.empty() && !m.up.empty() && !m.inject.empty() &&
-        m.down.type == core::GgmlType::kQ8_0 && m.up.type == m.down.type &&
-        m.inject.type == m.down.type && m.down.experts == 1 &&
-        m.up.experts == 1 && m.inject.experts == 1 && m.down.rows == 256 &&
-        m.down.cols == 8192 && m.up.rows == 8192 && m.up.cols == 256 &&
-        m.inject.rows == 4 && m.inject.cols == 8192 &&
+    if (ok && !split_experts && enable85 && shard_base == 0 &&
+        q4inject85_count < 80 && !m.down.empty() && !m.up.empty() &&
+        !m.inject.empty() && m.down.type == core::GgmlType::kQ8_0 &&
+        m.up.type == m.down.type && m.inject.type == m.down.type &&
+        m.down.experts == 1 && m.up.experts == 1 && m.inject.experts == 1 &&
+        m.down.rows == 256 && m.down.cols == 8192 && m.up.rows == 8192 &&
+        m.up.cols == 256 && m.inject.rows == 4 && m.inject.cols == 8192 &&
         m.inject.SizeBytes() == hc85::kBytes) {
       ++q4inject85_count;
       d.inject85 = View(
@@ -786,13 +852,14 @@ struct Uploader {
     }
     // Native Qwen4 stores the last four rows of the down tensor as
     // Q8_0 inject rows. Keep the original F32 expansion below.
-    if (ok && (q4mix62::Mode() & 1) && shard_base == 0 && q4up62_count < 80 &&
-        !m.down.empty() && !m.up.empty() && !m.inject.empty() &&
-        m.down.type == core::GgmlType::kQ8_0 && m.up.type == m.down.type &&
-        m.inject.type == m.down.type && m.down.experts == 1 &&
-        m.up.experts == 1 && m.down.cols == 8192 && m.down.rows == 256 &&
-        m.up.cols == 256 && m.up.rows == 8192 && m.inject.rows == 4 &&
-        m.inject.cols == 8192 && m.up.SizeBytes() == q4mix62::kBytes) {
+    if (ok && !split_experts && (q4mix62::Mode() & 1) && shard_base == 0 &&
+        q4up62_count < 80 && !m.down.empty() && !m.up.empty() &&
+        !m.inject.empty() && m.down.type == core::GgmlType::kQ8_0 &&
+        m.up.type == m.down.type && m.inject.type == m.down.type &&
+        m.down.experts == 1 && m.up.experts == 1 && m.down.cols == 8192 &&
+        m.down.rows == 256 && m.up.cols == 256 && m.up.rows == 8192 &&
+        m.inject.rows == 4 && m.inject.cols == 8192 &&
+        m.up.SizeBytes() == q4mix62::kBytes) {
       ++q4up62_count;
       d.up62 = View(
           "Q4MIX62", q4mix62::kBytes,
@@ -820,8 +887,9 @@ struct Uploader {
                     unsigned mode69 = 0) {
     DeviceLayer d;
     d.linear = l.linear;
-    d.hc_attn = Mixer(l.hc_attn);
-    d.hc_ffn = Mixer(l.hc_ffn);
+    const bool split_experts = !l.ffn_exps_place.empty();
+    d.hc_attn = Mixer(l.hc_attn, split_experts);
+    d.hc_ffn = Mixer(l.hc_ffn, split_experts);
     // Projections of one input are stacked into one Q8_0 or ROCmFP5 GEMV where
     // the quantization allows; otherwise they stay separate.
     const auto stackable = [](std::initializer_list<const TensorRef*> parts) {
@@ -1004,6 +1072,10 @@ struct Uploader {
     d.ffn_gate_exps = Copy(l.ffn_gate_exps);
     d.ffn_up_exps = Copy(l.ffn_up_exps);
     d.ffn_down_exps = Copy(l.ffn_down_exps);
+    d.ffn_gate_low = Copy(l.ffn_gate_low);
+    d.ffn_up_low = Copy(l.ffn_up_low);
+    d.ffn_down_low = Copy(l.ffn_down_low);
+    UploadPlaceTables(l, d);
     d.shexp_gate = Copy(l.shexp_gate);
     d.shexp_up = Copy(l.shexp_up);
     d.shexp_down = Copy(l.shexp_down);
@@ -1011,7 +1083,7 @@ struct Uploader {
     d.nextn_hnorm = Copy(l.nextn_hnorm);
     SplitMtpProjection(l.nextn_eh_proj, d.nextn_fc_embedding,
                        d.nextn_fc_hidden);
-    d.nextn_head = Mixer(l.nextn_head);
+    d.nextn_head = Mixer(l.nextn_head, split_experts);
     return d;
   }
 
@@ -1098,7 +1170,9 @@ struct Uploader {
         w.config.expert_ff == 512 && w.config.num_experts_used == 8 &&
         w.config.num_experts_file >= 8 &&
         std::all_of(w.layers.begin(), w.layers.end(), [&](const auto& l) {
-          return eligible129(l.ffn_gate_exps, 512, 2048) &&
+          // Two levels of experts: no packed view covers a split stack.
+          return l.ffn_exps_place.empty() &&
+                 eligible129(l.ffn_gate_exps, 512, 2048) &&
                  eligible129(l.ffn_up_exps, 512, 2048) &&
                  eligible129(l.ffn_down_exps, 2048, 512);
         });
@@ -1186,11 +1260,15 @@ struct Uploader {
     u.layers.reserve(w.layers.size());
     for (const auto& l : w.layers) {
       u.layers.push_back(Layer(l, mask48, mode69));
-      if ((mask91 & 1u) && l.linear)
+      // Two levels of experts: a split stack takes no packed view. The
+      // host-side place tensor decides (the device tables stay null in the
+      // measure pass, so they cannot gate the measured bytes).
+      const bool split_experts = !l.ffn_exps_place.empty();
+      if ((mask91 & 1u) && l.linear && !split_experts)
         Upload91(l.ssm_out, u.layers.back().down91, false);
-      if ((mask91 & 1u) && !l.linear && AttnOut91())
+      if ((mask91 & 1u) && !l.linear && AttnOut91() && !split_experts)
         Upload91(l.attn_out, u.layers.back().down91, false);
-      if (mask91 & 2u) {
+      if ((mask91 & 2u) && !split_experts) {
         Upload91(l.hc_attn.down, u.layers.back().hc_attn.down91, true);
         Upload91(l.hc_ffn.down, u.layers.back().hc_ffn.down91, true);
       }
@@ -1220,19 +1298,19 @@ struct Uploader {
       const auto& g = l.ffn_gate_exps;
       const auto& up = l.ffn_up_exps;
       const auto& down = l.ffn_down_exps;
-      if (panel129) {
+      if (panel129 && !split_experts) {
         auto& layer = u.layers.back();
         upload129(g, layer.gate129);
         upload129(up, layer.up129);
         upload129(down, layer.down129);
       }
-      if (ok && mode74 && !g.empty() && !up.empty() && !down.empty() &&
-          g.type == core::GgmlType::kQ4_0_ROCMFP4_FAST && g.type == up.type &&
-          down.type == g.type && g.experts == 256 && up.experts == 256 &&
-          down.experts == 256 && g.rows == 512 && up.rows == 512 &&
-          down.rows == 2048 && g.cols == 2048 && up.cols == 2048 &&
-          down.cols == 512 && g.SizeBytes() == route74::kOne &&
-          up.SizeBytes() == route74::kOne &&
+      if (ok && mode74 && !split_experts && !g.empty() && !up.empty() &&
+          !down.empty() && g.type == core::GgmlType::kQ4_0_ROCMFP4_FAST &&
+          g.type == up.type && down.type == g.type && g.experts == 256 &&
+          up.experts == 256 && down.experts == 256 && g.rows == 512 &&
+          up.rows == 512 && down.rows == 2048 && g.cols == 2048 &&
+          up.cols == 2048 && down.cols == 512 &&
+          g.SizeBytes() == route74::kOne && up.SizeBytes() == route74::kOne &&
           down.SizeBytes() == route74::kOne) {
         const auto allocate74 = [&](void*& dst, std::size_t size) {
           void* ptr = nullptr;
@@ -1251,13 +1329,13 @@ struct Uploader {
         if (mode74 & 2)
           allocate74(u.layers.back().down74, route74::kOne);
       }
-      if (ok && expert48 && views < max_views && !g.empty() && !up.empty() &&
-          !down.empty() && g.type == core::GgmlType::kQ4_0_ROCMFP4_FAST &&
-          up.type == g.type && down.type == g.type && g.experts == 512 &&
-          up.experts == 512 && down.experts == 512 && g.rows == 640 &&
-          up.rows == 640 && down.rows == 2560 && g.cols == 2560 &&
-          up.cols == 2560 && down.cols == 640 && g.RowBytes() == 1360 &&
-          up.RowBytes() == 1360) {
+      if (ok && expert48 && views < max_views && !split_experts && !g.empty() &&
+          !up.empty() && !down.empty() &&
+          g.type == core::GgmlType::kQ4_0_ROCMFP4_FAST && up.type == g.type &&
+          down.type == g.type && g.experts == 512 && up.experts == 512 &&
+          down.experts == 512 && g.rows == 640 && up.rows == 640 &&
+          down.rows == 2560 && g.cols == 2560 && up.cols == 2560 &&
+          down.cols == 640 && g.RowBytes() == 1360 && up.RowBytes() == 1360) {
         void* ptr = nullptr;
         if (Allocate(&ptr, view_bytes) != hipSuccess) {
           Fail("EXPERT48 gate and up allocation failed");
@@ -1358,7 +1436,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   };
   const auto layer_supported = [&](const LayerWeights& l) {
     return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps) &&
-           supported(l.ffn_down_exps);
+           supported(l.ffn_down_exps) && supported(l.ffn_gate_low) &&
+           supported(l.ffn_up_low) && supported(l.ffn_down_low);
   };
   if (!std::all_of(w.layers.begin(), w.layers.end(), layer_supported) ||
       (mtp != nullptr && !layer_supported(mtp->block))) {
@@ -1525,6 +1604,10 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const auto t0 = std::chrono::steady_clock::now();
     std::size_t moved = 0;
     for (auto& l : m->layers_) {
+      // Two levels of experts: every pack step below stays off for a layer
+      // with a place table (l.exps_place_high != nullptr); only the row
+      // grouping runs, on both stacks.
+      const bool split_experts = l.exps_place_high != nullptr;
       DeviceTensor* parts[] = {&l.ffn_gate_exps, &l.ffn_up_exps,
                                &l.ffn_down_exps};
       bool groupable = true;
@@ -1552,15 +1635,45 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
         t->row_group = group;
         ++moved;
       }
-      if ((l.pair74 && !Q4Pack74(l.ffn_gate_exps.data, l.ffn_up_exps.data,
-                                 l.pair74, nullptr)) ||
-          (l.down74 &&
-           !Q4Pack74(l.ffn_down_exps.data, nullptr, l.down74, nullptr))) {
+      if (split_experts) {
+        // The low stacks group with the same group; rows * experts uses
+        // the low stack's own number of experts.
+        DeviceTensor* low_parts[] = {&l.ffn_gate_low, &l.ffn_up_low,
+                                     &l.ffn_down_low};
+        bool low_groupable = true;
+        for (const DeviceTensor* t : low_parts) {
+          low_groupable = low_groupable && !t->empty() &&
+                          t->type == l.ffn_gate_low.type && t->experts > 1 &&
+                          t->rows % group == 0 && t->cols % 64 == 0;
+        }
+        if (low_groupable) {
+          for (DeviceTensor* t : low_parts) {
+            const std::size_t rows =
+                static_cast<std::size_t>(t->rows) * t->experts;
+            if (superroc_fp4_group_rows(t->data, static_cast<int>(t->type),
+                                        rows, static_cast<int>(t->cols),
+                                        static_cast<int>(group),
+                                        nullptr) != SUPERROC_FP4_OK) {
+              if (error_msg != nullptr) {
+                *error_msg = "row grouping of routed FP4 experts failed";
+              }
+              return nullptr;
+            }
+            t->row_group = group;
+            ++moved;
+          }
+        }
+      }
+      if (!split_experts &&
+          ((l.pair74 && !Q4Pack74(l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                                  l.pair74, nullptr)) ||
+           (l.down74 &&
+            !Q4Pack74(l.ffn_down_exps.data, nullptr, l.down74, nullptr)))) {
         if (error_msg)
           *error_msg = "Q4_ROUTE74 prefill tile packing failed";
         return nullptr;
       }
-      if (l.gu48 &&
+      if (!split_experts && l.gu48 &&
           superroc_xpert_pack48(l.ffn_gate_exps.data, l.ffn_up_exps.data,
                                 l.gu48, 512, nullptr) != 0) {
         if (error_msg)
@@ -1585,6 +1698,13 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
       for (std::size_t i : {std::size_t{0}, m->layers_.size() - 1}) {
         const auto& d = m->layers_[i];
         const auto& t = w.layers[i];
+        // Two levels of experts: the packed-view check stays off for a
+        // layer with a place table.
+        if (d.exps_place_high != nullptr) {
+          std::fprintf(
+              stderr, "LFN_MOE_R_CHECK layer %zu skips a two-level block\n", i);
+          continue;
+        }
         if (!RowGroupMatches(d.ffn_gate_exps, t.ffn_gate_exps) ||
             !RowGroupMatches(d.ffn_up_exps, t.ffn_up_exps) ||
             !RowGroupMatches(d.ffn_down_exps, t.ffn_down_exps)) {

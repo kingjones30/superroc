@@ -28,6 +28,7 @@
 #include "src/models/qwen/hip/detail/cpu_prefix.hpp"
 #include "src/models/qwen/hip/detail/int4_plan.hpp"
 #include "src/models/qwen/hip/detail/kv_q8_store.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
@@ -937,23 +938,29 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
   const int fp4_mode = QwenFp4F16PrefillMode();
   std::vector<models::qwen::QwenFp4F16LayerTypes> fp4_mix;
   fp4_mix.reserve(weights.layers.size());
+  // A ROCmFP5 matrix counts as FP4 for the route decision: the file takes
+  // the F16 route, and the launchers below serve 141 with the separate
+  // helper, never the fused epilogues the gate guards.
+  const auto fp4_or_fp5 = [](core::GgmlType t) {
+    return IsDenseFp5(t) ? core::GgmlType::kQ4_0_ROCMFP4_FAST : t;
+  };
   for (const auto& layer : weights.layers) {
     models::qwen::QwenFp4F16LayerTypes mix;
     mix.is_full_attention = layer.is_full_attention;
     if (!layer.is_moe) {
-      mix.ffn_gate = layer.ffn_gate.type;
-      mix.ffn_up = layer.ffn_up.type;
-      mix.ffn_down = layer.ffn_down.type;
+      mix.ffn_gate = fp4_or_fp5(layer.ffn_gate.type);
+      mix.ffn_up = fp4_or_fp5(layer.ffn_up.type);
+      mix.ffn_down = fp4_or_fp5(layer.ffn_down.type);
     }
-    mix.attn_q = layer.attn_q.type;
-    mix.attn_k = layer.attn_k.type;
-    mix.attn_v = layer.attn_v.type;
-    mix.attn_output = layer.attn_output.type;
-    mix.attn_qkv = layer.attn_qkv.type;
-    mix.attn_gate = layer.attn_gate.type;
-    mix.ssm_alpha = layer.ssm_alpha.type;
-    mix.ssm_beta = layer.ssm_beta.type;
-    mix.ssm_out = layer.ssm_out.type;
+    mix.attn_q = fp4_or_fp5(layer.attn_q.type);
+    mix.attn_k = fp4_or_fp5(layer.attn_k.type);
+    mix.attn_v = fp4_or_fp5(layer.attn_v.type);
+    mix.attn_output = fp4_or_fp5(layer.attn_output.type);
+    mix.attn_qkv = fp4_or_fp5(layer.attn_qkv.type);
+    mix.attn_gate = fp4_or_fp5(layer.attn_gate.type);
+    mix.ssm_alpha = fp4_or_fp5(layer.ssm_alpha.type);
+    mix.ssm_beta = fp4_or_fp5(layer.ssm_beta.type);
+    mix.ssm_out = fp4_or_fp5(layer.ssm_out.type);
     fp4_mix.push_back(mix);
   }
   const models::qwen::QwenFp4F16Decision fp4_gate =
@@ -1022,7 +1029,8 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
     for (const auto* t : ffn) {
       if (layer.is_moe)
         break;
-      if (IsQwenFp4(t->type))
+      // A ROCmFP5 matrix takes the separate helper on the F16 route.
+      if (IsQwenFp4(t->type) || IsDenseFp5(t->type))
         continue;
       if (!supported(*t) || !non_fp4_ok)
         return false;
@@ -1031,7 +1039,7 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
       const models::QwenTensorRef* ts[] = {&layer.attn_q, &layer.attn_k,
                                            &layer.attn_v, &layer.attn_output};
       for (const auto* t : ts) {
-        if (IsQwenFp4(t->type))
+        if (IsQwenFp4(t->type) || IsDenseFp5(t->type))
           continue;
         if (!supported(*t) || !non_fp4_ok)
           return false;
@@ -1041,7 +1049,7 @@ bool UseQwen27bFp16Prefill(const models::QwenModelWeights& weights,
                                            &layer.ssm_alpha, &layer.ssm_beta,
                                            &layer.ssm_out};
       for (const auto* t : ts) {
-        if (IsQwenFp4(t->type))
+        if (IsQwenFp4(t->type) || IsDenseFp5(t->type))
           continue;
         if (!supported(*t) || !non_fp4_ok)
           return false;
@@ -1346,11 +1354,25 @@ detail::PromptPass QwenGpuExecutor::QwenPromptPass(
   vision_input_.Inject(scratch.decode.hidden.data(), start_pos, batch_size,
                        hidden_size, 1, arena_.stream);
 
-  const bool half_prefill = UseQwen27bFp16Prefill(weights_, batch_size);
+  // A file with a ROCmFP5 matrix always takes the F16 prompt route; the
+  // load refuses such a file when that route is off.
+  const bool half_prefill =
+      UseQwen27bFp16Prefill(weights_, batch_size) || DenseHasFp5(weights_);
   const auto gemm_weight = [&](const models::QwenTensorRef& w,
                                const void* bf16_input, const float* fp32_input,
                                float* output, std::size_t m, std::size_t k,
                                const void* q8_act = nullptr) {
+    if (IsDenseFp5(w.type)) {
+      // A joint prompt kernel that expects 4-bit blocks must not be reached
+      // for such a matrix: the F16 input goes to the separate helper.
+      if (!half_prefill || bf16_input == nullptr) {
+        throw std::runtime_error(
+            "ROCmFP5 prompt projection needs the F16 prompt route");
+      }
+      DenseFp5Prompt(w.data, static_cast<const __half*>(bf16_input), output,
+                     batch_size, m, k, arena_.stream, "prompt projection");
+      return;
+    }
     if (half_prefill) {
       if (IsQwenFp4(w.type) && QwenFp4PortedOn()) {
         // ROC FP4 prefill on the promoted F16 WMMA kernels. bf16_input
@@ -1719,11 +1741,14 @@ detail::PromptPass QwenGpuExecutor::QwenPromptPass(
                                      attention_size, arena_.stream);
       }
       if (half_prefill) {
-        if (IsQwenFp4(layer.attn_output.type) && QwenFp4PortedOn()) {
+        if ((IsQwenFp4(layer.attn_output.type) && QwenFp4PortedOn()) ||
+            IsDenseFp5(layer.attn_output.type)) {
           // ported GEMM into the attention-output buffer, then the
           // residual add the non-half path does (d_attn_out is dead in
           // half mode otherwise). F16 path takes the fused Residual
-          // epilogue in the else arm (DirectGemm FP4 cases).
+          // epilogue in the else arm (DirectGemm FP4 cases). A ROCmFP5
+          // matrix takes gemm_weight's separate helper, never the fused
+          // epilogue below.
           gemm_weight(layer.attn_output, arena_.d_scratch_bf16, nullptr,
                       arena_.d_attn_out, hidden_size, attention_size);
           LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_attn_out,
@@ -1863,11 +1888,14 @@ detail::PromptPass QwenGpuExecutor::QwenPromptPass(
                                      ssm_inner_size, arena_.stream);
       }
       if (half_prefill) {
-        if (IsQwenFp4(layer.ssm_out.type) && QwenFp4PortedOn()) {
+        if ((IsQwenFp4(layer.ssm_out.type) && QwenFp4PortedOn()) ||
+            IsDenseFp5(layer.ssm_out.type)) {
           // ported GEMM into the attention-output buffer, then the
           // residual add the non-half path does (d_attn_out is dead in
           // half mode otherwise). F16 path takes the fused Residual
-          // epilogue in the else arm (DirectGemm FP4 cases).
+          // epilogue in the else arm (DirectGemm FP4 cases). A ROCmFP5
+          // matrix takes gemm_weight's separate helper, never the fused
+          // epilogue below.
           gemm_weight(layer.ssm_out, arena_.d_scratch_bf16, nullptr,
                       arena_.d_attn_out, hidden_size, ssm_inner_size);
           LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_attn_out,
@@ -2294,9 +2322,11 @@ detail::PromptPass QwenGpuExecutor::QwenPromptPass(
                              intermediate_size, int4_ffn->k_out, arena_.stream,
                              column_limit);
         } else if (half_prefill) {
-          if ((IsQwenFp4(layer.ffn_gate.type) ||
-               IsQwenFp4(layer.ffn_up.type)) &&
-              QwenFp4PortedOn()) {
+          if (((IsQwenFp4(layer.ffn_gate.type) ||
+                IsQwenFp4(layer.ffn_up.type)) &&
+               QwenFp4PortedOn()) ||
+              IsDenseFp5(layer.ffn_gate.type) ||
+              IsDenseFp5(layer.ffn_up.type)) {
             // the dual-FP16 path cannot consume FP4 weights: run both
             // projections through the ported kernels (F32 out), then SwiGLU
             // (F32) and narrow to F16. d_scratch_bf16's norm input is dead
@@ -2306,6 +2336,8 @@ detail::PromptPass QwenGpuExecutor::QwenPromptPass(
             // would save the F32 round trip; follow-up, not this change.)
             // ported only when SUPERROC_QWEN_FP4_PORTED=1; otherwise the
             // else arm runs (dual declines FP4, singles + SwiGLU epilogue).
+            // A ROCmFP5 matrix takes gemm_weight's separate helper, never
+            // the joint kernels below.
             gemm_weight(layer.ffn_gate, ffn_input, nullptr, arena_.d_ffn_gate,
                         intermediate_size, hidden_size);
             gemm_weight(layer.ffn_up, ffn_input, nullptr, arena_.d_ffn_up,
@@ -2427,11 +2459,13 @@ detail::PromptPass QwenGpuExecutor::QwenPromptPass(
                                       arena_.d_hidden, batch_size, hidden_size,
                                       in.k_out, arena_.stream);
         } else if (half_prefill) {
-          if (IsQwenFp4(layer.ffn_down.type) && QwenFp4PortedOn()) {
+          if ((IsQwenFp4(layer.ffn_down.type) && QwenFp4PortedOn()) ||
+              IsDenseFp5(layer.ffn_down.type)) {
             // ported GEMM into the FFN-output buffer, then the residual
             // add the non-half path does (d_ffn_out is dead in half mode
             // otherwise). F16 path takes the fused Residual epilogue in
-            // the else arm (DirectGemm FP4 cases).
+            // the else arm (DirectGemm FP4 cases). A ROCmFP5 matrix takes
+            // gemm_weight's separate helper, never the fused epilogue.
             gemm_weight(layer.ffn_down, ffn_down_input, nullptr,
                         arena_.d_ffn_out, hidden_size, intermediate_size);
             LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,
@@ -2452,11 +2486,13 @@ detail::PromptPass QwenGpuExecutor::QwenPromptPass(
                                    arena_.stream);
         }
       } else if (half_prefill) {
-        if (IsQwenFp4(layer.ffn_down.type) && QwenFp4PortedOn()) {
+        if ((IsQwenFp4(layer.ffn_down.type) && QwenFp4PortedOn()) ||
+            IsDenseFp5(layer.ffn_down.type)) {
           // ported GEMM into the FFN-output buffer, then the residual
           // add the non-half path does (d_ffn_out is dead in half mode
           // otherwise). F16 path takes the fused Residual epilogue in
-          // the else arm (DirectGemm FP4 cases).
+          // the else arm (DirectGemm FP4 cases). A ROCmFP5 matrix takes
+          // gemm_weight's separate helper, never the fused epilogue.
           gemm_weight(layer.ffn_down, ffn_down_input, nullptr, arena_.d_ffn_out,
                       hidden_size, intermediate_size);
           LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,

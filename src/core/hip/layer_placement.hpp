@@ -75,6 +75,28 @@ inline std::size_t Budget(std::string_view mib, std::size_t free) {
     throw std::overflow_error("weight budget overflow");
   return v * MiB;
 }
+// A carved-out device heap can be larger than all RAM visible to Linux.
+// Keep at least the host's size and the usual auto reserve free on it.
+// Count file mappings only. Reader-owned repacks are registered in place.
+template<typename Regions>
+inline bool PreferDeviceCopies(const Regions& regions, std::size_t host,
+                               std::size_t free) {
+  if (!host || free <= host)
+    return false;
+  auto left = free - host;
+  if (const auto cap = Budget("auto", free); left > cap)
+    left = cap;
+  bool any = false;
+  for (const auto& region : regions) {
+    if (region.anonymous)
+      continue;
+    if (!region.size || region.size > left)
+      return false;
+    left -= region.size;
+    any = true;
+  }
+  return any;
+}
 struct Plan {
   std::size_t first_gpu;
   bool shared_on_gpu;

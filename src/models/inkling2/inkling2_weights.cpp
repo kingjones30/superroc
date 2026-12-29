@@ -83,8 +83,8 @@ public:
 
   /// Expert tensors: the file's own quantization per layer, so the accepted
   /// set is the formats this family ships in. The packed paths run Q8_0 and
-  /// the two ROCmFP4 expert types (100/101); a stock file's NVFP4 and Q5_K
-  /// experts run through the stock helper.
+  /// the three ROCmFP4 expert types (100/101/136) plus ROCmFP5 (141); a stock
+  /// file's NVFP4 and Q5_K experts run through the stock helper.
   bool OkExpert(const QwenTensorRef& ref,
                 std::initializer_list<std::uint64_t> dims,
                 std::string_view name) {
@@ -92,12 +92,14 @@ public:
         ref.type != core::GgmlType::kQ8_0 &&
         ref.type != core::GgmlType::kQ4_0_ROCMFP4 &&
         ref.type != core::GgmlType::kQ4_0_ROCMFP4_FAST &&
+        ref.type != core::GgmlType::kQ4_0_ROCMFP4_FINE &&
+        ref.type != core::GgmlType::kQ5_0_ROCMFP5 &&
         ref.type != core::GgmlType::kNVFP4 &&
         ref.type != core::GgmlType::kQ5_K) {
       return Fail("expert tensor " + std::string(name) + " is " +
                   std::string(core::ToString(ref.type)) +
-                  "; inkling2 experts run as IQ4_NL, Q8_0, ROCmFP4, NVFP4 "
-                  "or Q5_K");
+                  "; inkling2 experts run as IQ4_NL, Q8_0, ROCmFP4, ROCmFP5, "
+                  "NVFP4 or Q5_K");
     }
     return Ok(ref, ref.type, dims, name);
   }
@@ -109,7 +111,9 @@ public:
                     const std::string& prefix) {
     const auto fp4 = [](core::GgmlType t) {
       return t == core::GgmlType::kQ4_0_ROCMFP4 ||
-             t == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+             t == core::GgmlType::kQ4_0_ROCMFP4_FAST ||
+             t == core::GgmlType::kQ4_0_ROCMFP4_FINE ||
+             t == core::GgmlType::kQ5_0_ROCMFP5;
     };
     if (gate_up.type != down.type && (gate_up.type == core::GgmlType::kQ8_0 ||
                                       fp4(gate_up.type) || fp4(down.type))) {

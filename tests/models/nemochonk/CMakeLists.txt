@@ -156,6 +156,16 @@ if (ENGINE_ENABLE_HIP)
     target_link_libraries(nemochonk_${name}_bench
       PRIVATE superroc_nemochonk_kernels hip::host)
   endforeach()
+  # The 5.25-bit dense matrices: the new GEMV kernels against a host
+  # reference in double, the Q8_0 kernels fed with the same weights, the
+  # group launches and the dense FP5 GEMM of the prompt path.
+  add_executable(nemochonk_fp5_kernels_test fp5_kernels_test.cpp)
+  target_link_libraries(nemochonk_fp5_kernels_test
+    PRIVATE superroc_nemochonk_kernels hip::host)
+  add_test(NAME nemochonk.fp5_kernels
+    COMMAND nemochonk_fp5_kernels_test)
+  set_tests_properties(nemochonk.fp5_kernels PROPERTIES
+    LABELS "nemochonk;gpu;hip;gfx1151" TIMEOUT 900 SKIP_RETURN_CODE 77)
   # The unpacked dense panels at row counts that are no multiple of a tile.
   add_executable(nemochonk_dense_panel_kernels_test dense_panel_kernels_test.cpp)
   target_link_libraries(nemochonk_dense_panel_kernels_test

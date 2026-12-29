@@ -584,6 +584,9 @@ bool TimeCase(std::mt19937& rng, double* single_ms, double* rows_ms) {
 }  // namespace
 
 int main() {
+  // This compares the rows kernels with the one-row kernels they came from;
+  // inkling2_full_attention_test has the one-pass form that serves a row now.
+  (void)::setenv("SUPERROC_INK_WINDOW_ONEPASS", "0", 0);
   std::mt19937 rng(0x1E55u);
   const std::uint32_t kPos0[] = {0, 700, 1023, 1024, 3000};
   for (int pk = 0; pk < 2; ++pk) {

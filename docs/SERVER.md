@@ -1615,6 +1615,15 @@ ordinary continuation.
   and invalid declarations return 400 before generation.
 - shared top-k, min-p, repeat, frequency and presence sampling controls
 
+A reply counts its prompt in `usage.prompt_tokens` and repeats the part of it
+that came from the prompt cache in `usage.cached_tokens` and in
+`usage.prompt_tokens_details.cached_tokens`, the field OpenAI clients read.
+The Responses API reports the same two numbers as `usage.input_tokens` and
+`usage.input_tokens_details.cached_tokens`. `/v1/messages` follows Anthropic:
+`usage.input_tokens` counts only the new prompt and
+`usage.cache_read_input_tokens` the rest. These fields come with the last
+chunk of a stream when `stream_options.include_usage` is set.
+
 Streaming objects use `chat.completion.chunk` and end with the compatibility
 sentinel expected by common clients.
 

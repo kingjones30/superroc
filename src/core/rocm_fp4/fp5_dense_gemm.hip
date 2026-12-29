@@ -4,8 +4,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "src/core/amd/wmma.hpp"
+#include "src/core/env.hpp"
 #include "src/core/rocm_fp4/fp5_block.hpp"
 #include "src/core/rocm_fp4/fp5_dense.hpp"
 #include "src/core/rocm_fp4/grid_tile.hpp"
@@ -353,12 +355,14 @@ __launch_bounds__(256) __global__
   }
 }
 
+#include "src/core/rocm_fp4/fp5_lane_gemm.inc"
+
 }  // namespace
 
-bool Fp5DenseGemm(const void* w, const __half* x, float* out, float* gate,
-                  std::size_t batch, std::size_t m, std::size_t k,
-                  std::size_t x_stride, std::uint32_t order,
-                  hipStream_t stream) {
+bool Fp5DenseGemmWith(bool lane, const void* w, const __half* x, float* out,
+                      float* gate, std::size_t batch, std::size_t m,
+                      std::size_t k, std::size_t x_stride, std::uint32_t order,
+                      hipStream_t stream) {
   if (w == nullptr || x == nullptr || out == nullptr) {
     return false;
   }
@@ -374,10 +378,28 @@ bool Fp5DenseGemm(const void* w, const __half* x, float* out, float* gate,
   if (gate != nullptr && (m % 512) != 0) {
     return false;
   }
-  const dim3 grid(static_cast<unsigned>((batch + 127) / 128),
-                  static_cast<unsigned>((m + 255) / 256));
+  if (lane && !Fp5LaneTakes(batch, m, k)) {
+    return false;
+  }
   const auto* w_bytes = static_cast<const std::uint8_t*>(w);
   const auto stride32 = static_cast<std::uint32_t>(x_stride);
+  const auto batch32 = static_cast<std::uint32_t>(batch);
+  const auto m32 = static_cast<std::uint32_t>(m);
+  const auto k32 = static_cast<std::uint32_t>(k);
+  if (lane) {
+    const dim3 grid(static_cast<unsigned>((batch + 127) / 128),
+                    static_cast<unsigned>(m / 256));
+    if (gate == nullptr) {
+      Fp5LaneGemmKernel<true><<<grid, 256, 0, stream>>>(
+          w_bytes, x, out, gate, batch32, m32, k32, order, stride32);
+    } else {
+      Fp5LaneGemmKernel<false><<<grid, 256, 0, stream>>>(
+          w_bytes, x, out, gate, batch32, m32, k32, order, stride32);
+    }
+    return true;
+  }
+  const dim3 grid(static_cast<unsigned>((batch + 127) / 128),
+                  static_cast<unsigned>((m + 255) / 256));
   if (gate == nullptr) {
     Fp5DenseGemmKernel<true><<<grid, 256, 0, stream>>>(
         w_bytes, x, out, gate, batch, m, k, order, stride32);
@@ -386,6 +408,14 @@ bool Fp5DenseGemm(const void* w, const __half* x, float* out, float* gate,
         w_bytes, x, out, gate, batch, m, k, order, stride32);
   }
   return true;
+}
+
+bool Fp5DenseGemm(const void* w, const __half* x, float* out, float* gate,
+                  std::size_t batch, std::size_t m, std::size_t k,
+                  std::size_t x_stride, std::uint32_t order,
+                  hipStream_t stream) {
+  return Fp5DenseGemmWith(Fp5LaneTakes(batch, m, k), w, x, out, gate, batch, m,
+                          k, x_stride, order, stream);
 }
 
 }  // namespace superroc::core

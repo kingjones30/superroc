@@ -109,7 +109,7 @@ void RunCase(std::mt19937& rng, const std::string& name, std::uint32_t pos,
       static_cast<std::size_t>(kExtent + 1) * kHeads;
   const std::size_t scores_elems = static_cast<std::size_t>(kHeads) * n_cells;
   const std::size_t partials_elems =
-      superroc::hip::Inkling2DattnV2PartialsElements(kHeads, kHeadDim);
+      superroc::hip::Inkling2DattnV2PartialsElements(kHeads, kHeadDim, n_cells);
 
   std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
   std::vector<float> q(q_elems), table(table_elems);
@@ -165,7 +165,7 @@ void RunCase(std::mt19937& rng, const std::string& name, std::uint32_t pos,
     (void)hipFree(d_vh);
     if (soft) {
       std::cout << "SKIP " << name
-                << ": device memory for 65536-cell planes unavailable\n";
+                << ": device memory for the planes unavailable\n";
       return;
     }
     return;
@@ -1025,7 +1025,7 @@ void BenchOnePath(std::mt19937& rng, const std::string& name, std::uint32_t pos,
     (void)hipFree(d_vh);
     if (soft) {
       std::cout << "SKIP bench " << name
-                << ": device memory for 65536-cell planes unavailable\n";
+                << ": device memory for the planes unavailable\n";
     }
     return;
   }
@@ -1259,6 +1259,12 @@ int main(int argc, char** argv) {
     RunCase(rng, "full pos=" + std::to_string(pos), pos, 0U, 32768U);
   }
   RunCase(rng, "full pos=65535", 65535U, 0U, 65536U, true);
+  // Past 65,536 cells: a split may still hold at most 512 of them, because the
+  // kernels keep one score list of that size (a 68,840-token chat gave no
+  // finite word scores while 128 splits were the most).
+  for (std::uint32_t pos : {65536U, 70000U, 131071U}) {
+    RunCase(rng, "full pos=" + std::to_string(pos), pos, 0U, 131072U, true);
+  }
   for (std::uint32_t pos : {0U, 26U, 1023U, 1024U, 4095U, 32767U}) {
     RunCase(rng, "local pos=" + std::to_string(pos), pos, 1U, 1024U);
   }

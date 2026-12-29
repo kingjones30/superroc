@@ -9430,12 +9430,13 @@ constexpr std::size_t kQ5KBlockBytes = 176;
 
 template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
-  // FP4 blocks are 32 elements in 17 (type 101) or 18 (type 100) bytes.
+  // FP4 blocks are 32 elements in 17 (type 101) or 18 (types 100, 136) bytes.
   // Type 141 packs the same 32 weights in 21 bytes.
-  return kType == WeightType::kQ4_K           ? (k / 256) * sizeof(Q4KBlock)
-         : kType == WeightType::kQ5_K         ? (k / 256) * kQ5KBlockBytes
-         : kType == WeightType::kQ5_1         ? (k / 32) * sizeof(Q5_1Block)
-         : kType == WeightType::kQ4_0_ROCMFP4 ? (k / 32) * 18
+  return kType == WeightType::kQ4_K   ? (k / 256) * sizeof(Q4KBlock)
+         : kType == WeightType::kQ5_K ? (k / 256) * kQ5KBlockBytes
+         : kType == WeightType::kQ5_1 ? (k / 32) * sizeof(Q5_1Block)
+         : kType == WeightType::kQ4_0_ROCMFP4_FINE ? (k / 32) * 18
+         : kType == WeightType::kQ4_0_ROCMFP4      ? (k / 32) * 18
          : kType == WeightType::kQ4_0_ROCMFP4_FAST ? (k / 32) * 17
          : kType == WeightType::kQ5_0_ROCMFP5      ? (k / 32) * 21
                                               : (k / 32) * sizeof(Q8_0Block);
@@ -9502,6 +9503,7 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
   static_assert(BM == 128 || BM == 256, "eight waves, 16-row tiles");
   static_assert(!kPair || BM == 128 || kType == WeightType::kQ4_0_ROCMFP4 ||
                 kType == WeightType::kQ4_0_ROCMFP4_FAST ||
+                kType == WeightType::kQ4_0_ROCMFP4_FINE ||
                 kType == WeightType::kQ5_0_ROCMFP5);
   static_assert(
       kEpilogue == RoutedF16Epilogue::SwiGLU || kPair || kSituRemap,
@@ -9523,12 +9525,15 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
   constexpr bool kQ8 = kType == WeightType::kQ8_0;
   constexpr bool kKQuant = kType == WeightType::kQ4_K || kQ5K;
   constexpr bool kFP5 = kType == WeightType::kQ5_0_ROCMFP5;
-  // ROCmFP4 pair (GGUF types 100/101). One stage is two 32-element
+  // ROCmFP4 pair (GGUF types 100/101/136). One stage is two 32-element
   // blocks -- two code chunks plus their scale bytes -- so BK stays 2 and
   // the LDS plan below is unchanged (kChunks = BK, no high bytes).
   // Type 141 shares that 32-weight block, the stage layout and the fetch.
+  // Type 136 shares the dual layout with fine scales.
+  constexpr bool kFine = kType == WeightType::kQ4_0_ROCMFP4_FINE;
   constexpr bool kFP4 = kType == WeightType::kQ4_0_ROCMFP4 ||
-                        kType == WeightType::kQ4_0_ROCMFP4_FAST || kFP5;
+                        kType == WeightType::kQ4_0_ROCMFP4_FAST || kFine ||
+                        kFP5;
   constexpr bool kFP4Fast = kType == WeightType::kQ4_0_ROCMFP4_FAST || kFP5;
   static_assert(BK == 2 || (kFP4 && !kPair),
                 "BK 4 is only for the FP4 non-pair path");
@@ -9791,7 +9796,9 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
       f_ptr[u] = weights +
                  static_cast<std::size_t>(f_row & -row_group) * row_bytes +
                  static_cast<std::size_t>(f_row & (row_group - 1)) *
-                     (kFP5 ? 21 : (kFP4Fast ? 17 : 18));
+                     (kQ8    ? 34
+                      : kFP5 ? 21
+                             : (kFP4Fast ? 17 : 18));
     }
     f_header[u] = make_uint4(0u, 0u, 0u, 0u);
   }
@@ -10027,8 +10034,12 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
         const std::uint32_t scl = f_live[u] ? f_scl[u] : 0U;
         const std::uint32_t s1 = scl >> 24;
         const std::uint32_t s0 = kFP4Fast ? s1 : ((scl >> 16) & 0xFFU);
-        const std::uint32_t sb_bits = fp4_f16::Fp4ScaleHalfBits(s0) |
-                                      (fp4_f16::Fp4ScaleHalfBits(s1) << 16);
+        const std::uint32_t sb_bits =
+            (kFine ? fp4_f16::Fp4FineScaleHalfBits(s0)
+                   : fp4_f16::Fp4ScaleHalfBits(s0)) |
+            ((kFine ? fp4_f16::Fp4FineScaleHalfBits(s1)
+                    : fp4_f16::Fp4ScaleHalfBits(s1))
+             << 16);
         const __half2 sb = __builtin_bit_cast(__half2, sb_bits);
         const __half2 scale2 = __low2half2(sb);
         const __half2 bias2 = __high2half2(sb);
@@ -10113,16 +10124,22 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
           const std::uint32_t scl = f_live[u] ? f_scl[u] : 0U;
           const std::uint32_t s1 = kRoute74 ? scl : scl >> 24;
           const std::uint32_t s0 = kFP4Fast ? s1 : ((scl >> 16) & 0xFFU);
-          scale_bias = fp4_f16::Fp4ScaleHalfBits(s0) |
-                       (fp4_f16::Fp4ScaleHalfBits(s1) << 16);
+          scale_bias = (kFine ? fp4_f16::Fp4FineScaleHalfBits(s0)
+                              : fp4_f16::Fp4ScaleHalfBits(s0)) |
+                       ((kFine ? fp4_f16::Fp4FineScaleHalfBits(s1)
+                               : fp4_f16::Fp4ScaleHalfBits(s1))
+                        << 16);
           // BK 4 stages the second block pair's scales the same way.
           if constexpr (BK == 4) {
             const std::uint32_t scl_b = f_live[u] ? f_scl_b[u] : 0U;
             const std::uint32_t s1_b = scl_b >> 24;
             const std::uint32_t s0_b =
                 kFP4Fast ? s1_b : ((scl_b >> 16) & 0xFFU);
-            scale_bias_b = fp4_f16::Fp4ScaleHalfBits(s0_b) |
-                           (fp4_f16::Fp4ScaleHalfBits(s1_b) << 16);
+            scale_bias_b = (kFine ? fp4_f16::Fp4FineScaleHalfBits(s0_b)
+                                  : fp4_f16::Fp4ScaleHalfBits(s0_b)) |
+                           ((kFine ? fp4_f16::Fp4FineScaleHalfBits(s1_b)
+                                   : fp4_f16::Fp4ScaleHalfBits(s1_b))
+                            << 16);
           }
         }
       } else {
@@ -12165,6 +12182,7 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
   if constexpr (kBM != 128) {
     if (type != WeightType::kQ4_0_ROCMFP4 &&
         type != WeightType::kQ4_0_ROCMFP4_FAST &&
+        type != WeightType::kQ4_0_ROCMFP4_FINE &&
         type != WeightType::kQ5_0_ROCMFP5) {
       return false;
     }
@@ -12232,6 +12250,23 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
           dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in, rows_out,
           swiglu_gate, out, out_half, m, k, nullptr, row_group, 0.0f, 0.0f, 0);
       return true;
+    case WeightType::kQ4_0_ROCMFP4_FINE:
+      if (RoutedF16DecodeCommitOn()) {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FINE, kBM, BN, kBK,
+                                 false, false, false, RoutedF16Epilogue::SwiGLU,
+                                 false, true>),
+            grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+            rows_out, swiglu_gate, out, out_half, m, k, nullptr, row_group,
+            0.0f, 0.0f, 0);
+        return true;
+      }
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FINE, kBM, BN, kBK>),
+          grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+          rows_out, swiglu_gate, out, out_half, m, k, nullptr, row_group, 0.0f,
+          0.0f, 0);
+      return true;
     case WeightType::kQ4_0_ROCMFP4_FAST:
       if (RoutedF16DecodeCommitOn()) {
         hipLaunchKernelGGL(
@@ -12279,6 +12314,14 @@ bool LaunchRoutedF16RegDown(const void* w, WeightType type, const __half* x,
                          grid, dim3(kThreads), 0, stream, w, x, tiles,
                          pad_bounds, rows_in, rows_out, swiglu_gate, out,
                          out_half, m, k, nullptr, row_group, 0.0f, 0.0f, 0);
+      return true;
+    case WeightType::kQ4_0_ROCMFP4_FINE:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FINE, kBM, BN, kBK,
+                               false, false, true>),
+          grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+          rows_out, swiglu_gate, out, out_half, m, k, nullptr, row_group, 0.0f,
+          0.0f, 0);
       return true;
     case WeightType::kQ4_0_ROCMFP4_FAST:
     case WeightType::kQ5_0_ROCMFP5: {
@@ -12379,6 +12422,7 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
     return false;
   const bool fp4 = (type == WeightType::kQ4_0_ROCMFP4 ||
                     type == WeightType::kQ4_0_ROCMFP4_FAST ||
+                    type == WeightType::kQ4_0_ROCMFP4_FINE ||
                     type == WeightType::kQ5_0_ROCMFP5);
   if (bm == 256 && !fp4)
     return false;
@@ -13280,6 +13324,26 @@ bool LaunchRoutedGatedF16(const void* gate, const void* up, WeightType type,
           rows_out, nullptr, nullptr, out, m, k, up, row_group, situ_beta,
           situ_lb, w_expert_rows, x_pitch);
       return true;
+    case WeightType::kQ4_0_ROCMFP4_FINE:
+      if constexpr (kEpilogue == RoutedF16Epilogue::InkSitu && BN == 128) {
+        if (RoutedPairLdsF16On()) {
+          hipLaunchKernelGGL(
+              (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FINE, 128, BN, kBK,
+                                   true, false, false, kEpilogue, false, false,
+                                   false, 0, true>),
+              grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds,
+              rows_in, rows_out, nullptr, nullptr, out, m, k, up, row_group,
+              situ_beta, situ_lb, w_expert_rows);
+          return true;
+        }
+      }
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FINE, 128, BN, kBK,
+                               true, false, false, kEpilogue>),
+          grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
+          rows_out, nullptr, nullptr, out, m, k, up, row_group, situ_beta,
+          situ_lb, w_expert_rows, x_pitch);
+      return true;
     case WeightType::kQ4_0_ROCMFP4_FAST:
       if constexpr (kEpilogue == RoutedF16Epilogue::InkSitu && BN == 128) {
         if (RoutedPairLdsF16On()) {
@@ -13354,6 +13418,14 @@ bool LaunchRoutedGatedF16InkSitu256(
           rows_out, nullptr, nullptr, out, m, k, up, row_group, situ_beta,
           situ_lb, w_expert_rows);
       return true;
+    case WeightType::kQ4_0_ROCMFP4_FINE:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FINE, 256, BN, kBK,
+                               true, false, false, RoutedF16Epilogue::InkSitu>),
+          grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
+          rows_out, nullptr, nullptr, out, m, k, up, row_group, situ_beta,
+          situ_lb, w_expert_rows);
+      return true;
     case WeightType::kQ4_0_ROCMFP4_FAST:
     case WeightType::kQ5_0_ROCMFP5: {
       const auto launch = [&]<WeightType kType>() {
@@ -13408,6 +13480,7 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
   // The Inkling SITU epilogue runs at the caller's tile width; FP4 only.
   if (type != WeightType::kQ4_0_ROCMFP4 &&
       type != WeightType::kQ4_0_ROCMFP4_FAST &&
+      type != WeightType::kQ4_0_ROCMFP4_FINE &&
       type != WeightType::kQ5_0_ROCMFP5) {
     return false;
   }
@@ -13461,6 +13534,14 @@ bool LaunchRoutedF16SituRemap(const void* w, WeightType type, const __half* x,
   // One block covers 64 output rows (64 gate + 64 up fused to 64 SITU rows).
   const dim3 grid(static_cast<unsigned int>((m + 63) / 64), n_tiles);
   switch (type) {
+    case WeightType::kQ8_0:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ8_0, kBM, BN, kBK, false, false,
+                               false, RoutedF16Epilogue::InkSitu, true>),
+          grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+          rows_out, nullptr, nullptr, out_half, m, k, nullptr, row_group,
+          situ_beta, situ_lb, w_expert_rows);
+      return true;
     case WeightType::kQ4_0_ROCMFP4:
       hipLaunchKernelGGL(
           (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4, kBM, BN, kBK, false,

@@ -1214,6 +1214,11 @@ if (BUILD_TESTING)
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_docs_test.py)
   set_tests_properties(check_docs_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
 
+  add_test(NAME check_compatibility_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_check_compatibility.py)
+  set_tests_properties(check_compatibility_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
+
   add_test(NAME check_dependencies_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_dependencies_test.py)
@@ -1224,6 +1229,11 @@ if (BUILD_TESTING)
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_pr_title_test.py)
   set_tests_properties(check_pr_title_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
+
+  add_test(NAME model_counts_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_model_counts.py)
+  set_tests_properties(model_counts_test PROPERTIES LABELS "cpu;docs;tools" TIMEOUT 60)
 
   add_test(NAME quality_alloc_test
     COMMAND ${Python3_EXECUTABLE}
@@ -2072,6 +2082,17 @@ if (BUILD_TESTING)
       PROPERTIES LANGUAGE HIP)
     add_test(NAME fp4_verify_xq_test COMMAND fp4_verify_xq_test)
     set_tests_properties(fp4_verify_xq_test PROPERTIES LABELS "gpu;core;rocm_fp4")
+
+    # Super Roc Q8 list: the five F2 input projections (and attn_output) in
+    # one launch when they are Q8_0, against a host double reference.
+    add_executable(q8_verify_list_test tests/core/rocm_fp4/q8_verify_list_test.cpp)
+    target_link_libraries(q8_verify_list_test PRIVATE superroc_core)
+    set_source_files_properties(
+      tests/core/rocm_fp4/q8_verify_list_test.cpp
+      TARGET_DIRECTORY q8_verify_list_test
+      PROPERTIES LANGUAGE HIP)
+    add_test(NAME q8_verify_list_test COMMAND q8_verify_list_test)
+    set_tests_properties(q8_verify_list_test PROPERTIES LABELS "gpu;core;rocm_fp4")
 
     # The alias wiring through the real serve path (one
     # KAT+MTP request). The script SKIPs (77) unless SUPERROC_FP4_TEST_KAT_MODEL

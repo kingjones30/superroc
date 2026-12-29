@@ -24,19 +24,40 @@ import struct
 import sys
 
 # Not qwen2 or qwen3: superroc refuses them at load, its Qwen layers are the
-# hybrid ones of qwen35 and later.
+# hybrid ones of qwen35 and later. inkling2_loop, nemochonk, gemma4 and raon1
+# are the families src/core/model_family.hpp lists with their own packages;
+# src/cli/serve/inference_backend.cpp serves each of them.
 FAMILIES = {
     "qwen35", "qwen35moe", "qwen4exp",
     "lfm2", "lfm2moe", "bailingmoe3", "flint", "llama",
     "muse-glimmer", "deepseek4",
+    "inkling2_loop", "nemochonk", "gemma4", "raon1",
 }
 
 # The families that read images; where the image file has to match the model's
 # width, the widths superroc serve accepts. The 2048-wide dense model has a
-# smaller image tower that superroc does not read.
+# smaller image tower that superroc does not read. An empty tuple means any
+# width: the server checks the image file against the model at load.
+# gemma4 and raon1 read no images (their model_family rows refuse --mmproj),
+# so they stay out: a model with an image file goes to the stock server.
 IMAGE_WIDTHS = {
     "qwen35": (4096, 5120), "qwen35moe": (2048, 3072),
     "qwen4exp": (), "bailingmoe3": (), "muse-glimmer": (),
+    "inkling2_loop": (), "nemochonk": (),
+}
+
+# Tensor storage types the engine reads, per new family, from the loader's
+# accept function: inkling2 (src/models/inkling2/inkling2_weights.cpp OkMat,
+# OkSinkConv, OkExpert), nemochonk (src/models/nemochonk/weights.cpp
+# IsSupportedType, IsExpertType), gemma4 (src/models/gemma4/weights.cpp
+# IsSupportedType), raon1 (src/models/raon1/weights.cpp IsSupportedType).
+# GGML type ids, from src/core/gguf_reader.hpp.
+ACCEPTED_TYPES = {
+    "inkling2_loop": {0, 8, 13, 20, 30, 40, 100, 101, 136, 141},
+    "nemochonk": {0, 2, 3, 6, 7, 8, 12, 13, 14, 20, 23, 39, 40,
+                  100, 101, 141},
+    "gemma4": {0, 1, 8, 12, 13, 14, 20, 23, 100, 101, 103, 141},
+    "raon1": {0, 6, 8, 12, 14, 30},
 }
 
 # Flags read here, or that only tune how the stock server runs a model
@@ -308,6 +329,43 @@ def read_header(path, wanted):
     return None
 
 
+def read_tensor_types(path):
+    """The set of GGUF tensor storage type ids, or None when unreadable.
+
+    Parses the tensor info section only (no weights are read). A header the
+    caps reject, or a short file, reads as None: the model goes to the
+    stock server.
+    """
+    try:
+        with open(path, "rb") as fh:
+            if _read_exact(fh, 4) != b"GGUF":
+                return None
+            (version,) = struct.unpack("<I", _read_exact(fh, 4))
+            if version != 3:
+                return None
+            (_tensors,) = struct.unpack("<Q", _read_exact(fh, 8))
+            (kv_count,) = struct.unpack("<Q", _read_exact(fh, 8))
+            if kv_count > _MAX_KV_COUNT:
+                return None
+            for _ in range(kv_count):
+                _read_string(fh)
+                (vtype,) = struct.unpack("<I", _read_exact(fh, 4))
+                _skip_value(fh, vtype)
+            types = set()
+            for _ in range(_tensors):
+                _read_string(fh)  # tensor name
+                (ndims,) = struct.unpack("<I", _read_exact(fh, 4))
+                if ndims > 8:
+                    return None
+                _read_exact(fh, 8 * ndims)  # dimensions
+                (ttype,) = struct.unpack("<I", _read_exact(fh, 4))
+                _read_exact(fh, 8)  # data offset
+                types.add(ttype)
+    except (OSError, ValueError, struct.error):
+        return None
+    return types
+
+
 def shim_path():
     return os.path.realpath(__file__)
 
@@ -386,6 +444,55 @@ def per_model_args(model_path):
     if not isinstance(args, list):
         return []
     return sanitize_extra([str(a) for a in args], "superroc-models.json")
+
+
+def drop_missing_recipe(args, model):
+    """Drop a --recipe whose file is missing beside the model.
+
+    The engine stops the load when the recipe file cannot be read
+    (src/cli/serve/serve.cpp refuses a missing --recipe auto path, and
+    SettleAutoRecipe in src/cli/serve/recipe.cpp only keeps auto when a
+    stored tune result exists). A launcher entry naming one is dropped
+    here with one note, so the model still loads.
+    """
+    folder = os.path.dirname(os.path.abspath(model))
+    out = []
+    i = 0
+    dropped = None
+    while i < len(args):
+        name, eq, inline = args[i].partition("=")
+        if name == "--recipe":
+            if eq:
+                value, step = inline, 1
+            elif i + 1 < len(args):
+                value, step = args[i + 1], 2
+            else:
+                value, step = None, 1
+            if value in ("family", "tuned", "off"):
+                found = True
+            elif value == "auto":
+                found = os.path.isfile(
+                    os.path.join(folder, "superroc-recipe.json"))
+            elif value:
+                found = (os.path.isfile(value) or os.path.isfile(
+                    os.path.join(folder, value)))
+            else:
+                found = False
+            if not found:
+                dropped = "--recipe" if value is None else "--recipe " + value
+                i += step
+                continue
+            out.append(args[i])
+            if step == 2:
+                out.append(args[i + 1])
+            i += step
+        else:
+            out.append(args[i])
+            i += 1
+    if dropped is not None:
+        note("dropped %s: no recipe file beside the model, "
+             "starting without it" % dropped)
+    return out
 
 
 def session_context(values, sessions):
@@ -479,14 +586,25 @@ def build_superroc_argv(values, binary):
     elif spec is not None:
         raise Fallback("unsupported --spec-type %s" % spec)
     elif values.get("draft"):
-        note("--model-draft %s is not used: no --spec-type names its kind"
-             % os.path.basename(values["draft"]))
+        # Lemonade passes --model-draft without --spec-type for a DFlash2
+        # drafter. The drafter's own header names the kind: a dflash drafter
+        # (general.architecture "dflash", or a stock "<base>_dflash2" file,
+        # the same suffixes src/cli/serve/bundle.cpp strips) drafts with
+        # --speculative dflash2.
+        draft_arch = read_architecture(values["draft"])
+        if draft_arch == "dflash" or (draft_arch or "").endswith("dflash2"):
+            argv += ["--speculative", "dflash2",
+                     "--dflash-model", values["draft"]]
+        else:
+            note("--model-draft %s is not used: no --spec-type names its kind"
+                 % os.path.basename(values["draft"]))
     if values.get("spec_n_max") is not None:
         argv += ["-d", values["spec_n_max"]]
     own = per_model_args(model)
     extra = os.environ.get("SUPERROC_EXTRA_ARGS")
     if extra:
         own += sanitize_extra(shlex.split(extra), "SUPERROC_EXTRA_ARGS")
+    own = drop_missing_recipe(own, model)
     defaults = dict(values.get("defaults", {}))
     defaults.update(template_options(values.get("template", {})))
     return argv + merge_defaults(defaults, own) + own
@@ -509,6 +627,17 @@ def decide(values, bools):
         raise Fallback("cannot read GGUF header")
     if arch not in FAMILIES:
         raise Fallback("architecture %s not a Super Roc family" % arch)
+    if arch in ACCEPTED_TYPES:
+        types = read_tensor_types(values["model"])
+        if types is None:
+            raise Fallback("cannot read tensor types")
+        bad = sorted(t for t in types if t not in ACCEPTED_TYPES[arch])
+        # A type the loader never accepts is a stock quantization (a K-quant
+        # file the stock server reads): it goes to the stock server. When
+        # the file also holds a type 100 or higher it is one of ours, so it
+        # stays: the engine then names the tensor it cannot read.
+        if bad and not any(t >= 100 for t in types):
+            raise Fallback("tensor type %d is not read by Super Roc" % bad[0])
     if values.get("mmproj") and not reads_images(values["model"], arch):
         raise Fallback("Super Roc does not read images for this model")
     return arch

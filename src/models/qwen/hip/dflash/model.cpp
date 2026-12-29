@@ -224,15 +224,22 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
   };
 }
 
-/// SUPERROC_DFLASH_BLOCK4=1 (read once): also build 4-bit copies of
-/// the block's feed-forward weights at load.
-[[nodiscard]] bool Block4Enabled() {
-  static const bool enabled = [] {
+/// SUPERROC_DFLASH_BLOCK4 (read once): which 4-bit copies are built at
+/// load. 1 (or any other enabled value) is the block's feed-forward
+/// weights, 2 adds fc, K and V, 3 adds Q and the output projection.
+[[nodiscard]] int Block4Level() {
+  static const int level = [] {
     const char* value = core::GetEnv("SUPERROC_DFLASH_BLOCK4");
-    return value != nullptr && value[0] != '\0' &&
-           !(value[0] == '0' && value[1] == '\0');
+    if (value == nullptr || value[0] == '\0' ||
+        (value[0] == '0' && value[1] == '\0')) {
+      return 0;
+    }
+    if (value[1] == '\0' && (value[0] == '2' || value[0] == '3')) {
+      return value[0] - '0';
+    }
+    return 1;
   }();
-  return enabled;
+  return level;
 }
 
 /// Builds the draft-only Q4_0_ROCMFP4_FAST copy of one packed Q8_0
@@ -260,6 +267,73 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
       .num_elements = rows * columns,
   };
 }
+
+/// The 4-bit copies of one load, with their bytes and build time.
+struct Block4Copies {
+  std::vector<void*>& allocations;
+  std::size_t& packed_bytes;
+  std::size_t bytes{0};
+  std::chrono::steady_clock::duration time{};
+  std::size_t kept{0};
+  std::size_t kept_bytes{0};
+
+  /// The copy of a Q8_0 matrix that is already on the device.
+  [[nodiscard]] models::QwenTensorRef Build(const models::QwenTensorRef& source,
+                                            std::size_t rows,
+                                            std::size_t columns) {
+    const auto start = std::chrono::steady_clock::now();
+    const std::size_t before = packed_bytes;
+    const auto copy =
+        BuildBlock4Copy(source, rows, columns, allocations, packed_bytes);
+    bytes += packed_bytes - before;
+    time += std::chrono::steady_clock::now() - start;
+    return copy;
+  }
+
+  /// The copy of a Q8_0 matrix of the file, staged on the device only
+  /// while the copy is built. A Q4_K or Q6_K matrix of the file is kept
+  /// on the device in its own format.
+  [[nodiscard]] models::QwenTensorRef BuildStaged(
+      const models::QwenTensorRef& source, std::size_t rows,
+      std::size_t columns) {
+    if (!source.empty() && (source.type == core::GgmlType::kQ4_K ||
+                            source.type == core::GgmlType::kQ6_K)) {
+      const std::size_t before = packed_bytes;
+      const auto copy =
+          PackBlockMatrix(source, rows, columns, allocations, packed_bytes);
+      if (!copy.empty()) {
+        ++kept;
+        kept_bytes += packed_bytes - before;
+      }
+      return copy;
+    }
+    if (source.empty() || source.type != core::GgmlType::kQ8_0) {
+      return {};
+    }
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<void*> staging;
+    std::size_t staged_bytes = 0;
+    const auto release = [&staging] {
+      for (void* pointer : staging) {
+        (void)hipFree(pointer);
+      }
+    };
+    try {
+      const auto staged =
+          PackBlockMatrix(source, rows, columns, staging, staged_bytes);
+      const std::size_t before = packed_bytes;
+      const auto copy =
+          BuildBlock4Copy(staged, rows, columns, allocations, packed_bytes);
+      bytes += packed_bytes - before;
+      release();
+      time += std::chrono::steady_clock::now() - start;
+      return copy;
+    } catch (...) {
+      release();
+      throw;
+    }
+  }
+};
 
 /// SUPERROC_DFLASH_SHORTLIST builds the draft-only low-precision head
 /// copy the shortlist selector ranks with (read once per model load):
@@ -331,10 +405,16 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
   const std::size_t kv =
       static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
   const std::size_t enc_in_dim = df_cfg.EncoderInputWidth(hidden);
+  const int block4 = Block4Level();
+  Block4Copies copies{allocations, packed_bytes};
 
   // Feature Fusion Encoder
   weights.fc_norm =
       CopyVectorF32(weights.fc_norm, hidden, allocations, packed_bytes);
+  if (block4 >= 2) {
+    weights.fc_projection_block4 =
+        copies.BuildStaged(weights.fc_projection, hidden, enc_in_dim);
+  }
   weights.fc_projection = PackMatrixBf16(weights.fc_projection, hidden,
                                          enc_in_dim, allocations, packed_bytes);
 
@@ -385,6 +465,10 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
     // Prompt target-feature injection projects a full context through K/V
     // with the dense batched GEMM path, so these two matrices retain BF16
     // storage even when the draft artifact is Q8_0.
+    if (block4 >= 2) {
+      layer.attn_k_block4 = copies.BuildStaged(transformer.attn_k, kv, hidden);
+      layer.attn_v_block4 = copies.BuildStaged(transformer.attn_v, kv, hidden);
+    }
     transformer.attn_k = PackMatrixBf16(transformer.attn_k, kv, hidden,
                                         allocations, packed_bytes);
     transformer.attn_v = PackMatrixBf16(transformer.attn_v, kv, hidden,
@@ -403,15 +487,18 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
                                          hidden, allocations, packed_bytes);
     transformer.ffn_down = PackBlockMatrix(
         transformer.ffn_down, hidden, intermediate, allocations, packed_bytes);
-    if (Block4Enabled()) {
+    if (block4 >= 1) {
       layer.ffn_gate_block4 =
-          BuildBlock4Copy(transformer.ffn_gate, intermediate, hidden,
-                          allocations, packed_bytes);
-      layer.ffn_up_block4 = BuildBlock4Copy(transformer.ffn_up, intermediate,
-                                            hidden, allocations, packed_bytes);
+          copies.Build(transformer.ffn_gate, intermediate, hidden);
+      layer.ffn_up_block4 =
+          copies.Build(transformer.ffn_up, intermediate, hidden);
       layer.ffn_down_block4 =
-          BuildBlock4Copy(transformer.ffn_down, hidden, intermediate,
-                          allocations, packed_bytes);
+          copies.Build(transformer.ffn_down, hidden, intermediate);
+    }
+    if (block4 >= 3) {
+      layer.attn_q_block4 = copies.Build(transformer.attn_q, attention, hidden);
+      layer.attn_output_block4 =
+          copies.Build(transformer.attn_output, hidden, attention);
     }
 
     if (df_cfg.has_dynamic_conv) {
@@ -429,6 +516,21 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
           PackBlockMatrix(layer.ffn_conv_projection, dynamic_size, hidden,
                           allocations, packed_bytes);
     }
+  }
+  if (block4 >= 2 && copies.kept > 0) {
+    std::fprintf(stderr,
+                 "dflash loader 4-bit copies: level %d, %zu bytes, built in "
+                 "%.1f ms; kept %zu Q4_K/Q6_K matrices, %zu bytes\n",
+                 block4, copies.bytes,
+                 std::chrono::duration<double, std::milli>(copies.time).count(),
+                 copies.kept, copies.kept_bytes);
+  } else if (block4 >= 1) {
+    std::fprintf(
+        stderr,
+        "dflash loader 4-bit copies: level %d, %zu bytes, built in "
+        "%.1f ms\n",
+        block4, copies.bytes,
+        std::chrono::duration<double, std::milli>(copies.time).count());
   }
 }
 

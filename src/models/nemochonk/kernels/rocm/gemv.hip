@@ -1,4 +1,5 @@
-// Single-token projection GEMVs: Q8_0 and single-scale ROCmFP4 (type 101).
+// Single-token projection GEMVs: Q8_0, single-scale ROCmFP4 (type 101) and
+// ROCmFP5 (type 141).
 // A wave is split into subwarps of L lanes; each subwarp owns one output row
 // and its lanes stride the 32-element blocks of that row. L is the largest
 // of 32, 16, 8 that divides the row's block count, so all lanes stay active
@@ -19,6 +20,7 @@
 #include <memory>
 
 #include "src/core/hip/split_head_rows.hpp"
+#include "src/core/rocm_fp4/fp5_block.hpp"
 #include "src/models/qwen/hip/kernels/fp4_decode.hpp"
 
 namespace superroc::models::nemochonk::rocm {
@@ -29,6 +31,8 @@ constexpr std::uint32_t kWarpsPerBlock = 4;
 constexpr std::uint32_t kThreadsPerBlock = kWaveSize * kWarpsPerBlock;
 constexpr std::uint32_t kQ8BlockElems = 32;
 constexpr std::size_t kFp4BlockBytes = 17;
+constexpr std::size_t kFp5BlockBytes =
+    static_cast<std::size_t>(superroc::core::kFp5BlockBytes);
 
 struct Q8Block {
   __half d;
@@ -142,6 +146,48 @@ __device__ __forceinline__ float Fp4BlockDot(const std::uint8_t* blk,
   return scale * ((d0 + d1) + (d2 + d3));
 }
 
+// One 21-byte type-141 block: 16 packed nibble bytes (the low nibble of byte
+// j is element j, the high nibble is element j + 16), the fifth bits of the
+// 32 elements in four little-endian bytes, and the shared scale byte. The
+// order of the operations is Fp4BlockDot's; only the decode differs.
+__device__ __forceinline__ float Fp5BlockDot(const std::uint8_t* blk,
+                                             const float* xb) {
+  std::uint32_t packed[4];
+  __builtin_memcpy(packed, blk, 16);
+  std::uint32_t high;
+  __builtin_memcpy(&high, blk + 16, 4);
+  const float scale = superroc::core::Fp5ScaleOf(blk[20]);
+  float d0 = 0.0F;
+  float d1 = 0.0F;
+  float d2 = 0.0F;
+  float d3 = 0.0F;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::uint32_t locodes = superroc::core::Fp5Codes(
+        superroc::core::Fp5Levels(packed[i], high >> (4 * i)));
+    const std::uint32_t hicodes = superroc::core::Fp5Codes(
+        superroc::core::Fp5Levels(packed[i] >> 4, high >> (16 + 4 * i)));
+    const float* xl = xb + i * 4;
+    const float* xh = xb + 16 + i * 4;
+    const float lo0 = Fp4CodeByte(locodes, 0);
+    const float lo1 = Fp4CodeByte(locodes, 8);
+    const float lo2 = Fp4CodeByte(locodes, 16);
+    const float lo3 = Fp4CodeByte(locodes, 24);
+    const float hi0 = Fp4CodeByte(hicodes, 0);
+    const float hi1 = Fp4CodeByte(hicodes, 8);
+    const float hi2 = Fp4CodeByte(hicodes, 16);
+    const float hi3 = Fp4CodeByte(hicodes, 24);
+    if ((i & 1) == 0) {
+      d0 += (lo0 * xl[0] + lo1 * xl[1]) + (lo2 * xl[2] + lo3 * xl[3]);
+      d2 += (hi0 * xh[0] + hi1 * xh[1]) + (hi2 * xh[2] + hi3 * xh[3]);
+    } else {
+      d1 += (lo0 * xl[0] + lo1 * xl[1]) + (lo2 * xl[2] + lo3 * xl[3]);
+      d3 += (hi0 * xh[0] + hi1 * xh[1]) + (hi2 * xh[2] + hi3 * xh[3]);
+    }
+  }
+  return scale * ((d0 + d1) + (d2 + d3));
+}
+
 // Kahan-compensated f32 row sum update: keeps the per-lane sum's rounding
 // error near one ulp while staying in f32.
 __device__ __forceinline__ void AddCompensated(float* sum, float* comp,
@@ -217,6 +263,46 @@ __global__ __launch_bounds__(kThreadsPerBlock) void NcGemvFp4Kernel(
     const std::uint8_t* blk =
         row_ptr + static_cast<std::size_t>(b) * kFp4BlockBytes;
     sum += Fp4BlockDot(blk, xb);
+  }
+#pragma unroll
+  for (int off = static_cast<int>(L / 2); off > 0; off >>= 1) {
+    sum += __shfl_xor(sum, off);
+  }
+  if (sub_lane == 0) {
+    seg.y[row] = sum;
+  }
+}
+
+// The type-141 kernel: the same grid, the same block order and the same
+// reduction as NcGemvFp4Kernel, with the 21-byte blocks of ROCmFP5.
+template <std::uint32_t L>
+__global__ __launch_bounds__(kThreadsPerBlock) void NcGemvFp5Kernel(
+    GemvArgs args) {
+  constexpr std::uint32_t kRowsPerWarp = kWaveSize / L;
+  const std::uint32_t wave = threadIdx.x / kWaveSize;
+  const std::uint32_t lane = threadIdx.x % kWaveSize;
+  GemvSegment seg;
+  std::uint32_t local = 0;
+  if (!ResolveSegment(args, blockIdx.x, &seg, &local)) {
+    return;
+  }
+  const std::uint32_t sub = lane / L;
+  const std::uint32_t sub_lane = lane % L;
+  const std::uint32_t row =
+      (local * kWarpsPerBlock + wave) * kRowsPerWarp + sub;
+  if (row >= seg.rows) {
+    return;
+  }
+  const std::uint32_t num_blocks = seg.cols / kQ8BlockElems;
+  const std::uint8_t* row_ptr =
+      static_cast<const std::uint8_t*>(seg.a) +
+      static_cast<std::size_t>(row) * num_blocks * kFp5BlockBytes;
+  float sum = 0.0F;
+  for (std::uint32_t b = sub_lane; b < num_blocks; b += L) {
+    const float* xb = seg.x + static_cast<std::size_t>(b) * kQ8BlockElems;
+    const std::uint8_t* blk =
+        row_ptr + static_cast<std::size_t>(b) * kFp5BlockBytes;
+    sum += Fp5BlockDot(blk, xb);
   }
 #pragma unroll
   for (int off = static_cast<int>(L / 2); off > 0; off >>= 1) {
@@ -380,6 +466,100 @@ __global__ __launch_bounds__(kThreadsPerBlock) void NcGemvVerifyFp4Kernel(
   }
 }
 
+// The type-141 multi-row verify kernel: the same grid, the same block order
+// and the same reduction as NcGemvVerifyFp4Kernel, with the 21-byte blocks of
+// ROCmFP5. The weight block is decoded once for all the token rows.
+template <std::uint32_t L, std::uint32_t M>
+__global__ __launch_bounds__(kThreadsPerBlock) void NcGemvVerifyFp5Kernel(
+    const void* a, const float* x, float* y, std::uint32_t rows,
+    std::uint32_t cols) {
+  constexpr std::uint32_t kRowsPerWarp = kWaveSize / L;
+  const std::uint32_t wave = threadIdx.x / kWaveSize;
+  const std::uint32_t lane = threadIdx.x % kWaveSize;
+  const std::uint32_t sub = lane / L;
+  const std::uint32_t sub_lane = lane % L;
+  const std::uint32_t row =
+      (blockIdx.x * kWarpsPerBlock + wave) * kRowsPerWarp + sub;
+  if (row >= rows) {
+    return;
+  }
+  const std::uint32_t num_blocks = cols / kQ8BlockElems;
+  const std::uint8_t* row_ptr =
+      static_cast<const std::uint8_t*>(a) +
+      static_cast<std::size_t>(row) * num_blocks * kFp5BlockBytes;
+  float sum[M];
+#pragma unroll
+  for (std::uint32_t t = 0; t < M; ++t) {
+    sum[t] = 0.0F;
+  }
+  for (std::uint32_t b = sub_lane; b < num_blocks; b += L) {
+    const std::uint8_t* blk =
+        row_ptr + static_cast<std::size_t>(b) * kFp5BlockBytes;
+    const float* xb = x + static_cast<std::size_t>(b) * kQ8BlockElems;
+    const float scale = superroc::core::Fp5ScaleOf(blk[20]);
+    std::uint32_t packed[4];
+    __builtin_memcpy(packed, blk, 16);
+    std::uint32_t high;
+    __builtin_memcpy(&high, blk + 16, 4);
+    // The codes of the block, decoded once for all the token rows.
+    std::uint32_t locodes[4];
+    std::uint32_t hicodes[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      locodes[i] = superroc::core::Fp5Codes(
+          superroc::core::Fp5Levels(packed[i], high >> (4 * i)));
+      hicodes[i] = superroc::core::Fp5Codes(
+          superroc::core::Fp5Levels(packed[i] >> 4, high >> (16 + 4 * i)));
+    }
+    // The per-block dot, unrolled exactly as Fp5BlockDot over each token's
+    // activation row in turn; the weight block is decoded once.
+    float dot[M];
+#pragma unroll
+    for (std::uint32_t t = 0; t < M; ++t) {
+      float d0 = 0.0F;
+      float d1 = 0.0F;
+      float d2 = 0.0F;
+      float d3 = 0.0F;
+      const float* xbt = xb + static_cast<std::size_t>(t) * cols;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float* xl = xbt + i * 4;
+        const float* xh = xbt + 16 + i * 4;
+        const float lo0 = Fp4CodeByte(locodes[i], 0);
+        const float lo1 = Fp4CodeByte(locodes[i], 8);
+        const float lo2 = Fp4CodeByte(locodes[i], 16);
+        const float lo3 = Fp4CodeByte(locodes[i], 24);
+        const float hi0 = Fp4CodeByte(hicodes[i], 0);
+        const float hi1 = Fp4CodeByte(hicodes[i], 8);
+        const float hi2 = Fp4CodeByte(hicodes[i], 16);
+        const float hi3 = Fp4CodeByte(hicodes[i], 24);
+        if ((i & 1) == 0) {
+          d0 += (lo0 * xl[0] + lo1 * xl[1]) + (lo2 * xl[2] + lo3 * xl[3]);
+          d2 += (hi0 * xh[0] + hi1 * xh[1]) + (hi2 * xh[2] + hi3 * xh[3]);
+        } else {
+          d1 += (lo0 * xl[0] + lo1 * xl[1]) + (lo2 * xl[2] + lo3 * xl[3]);
+          d3 += (hi0 * xh[0] + hi1 * xh[1]) + (hi2 * xh[2] + hi3 * xh[3]);
+        }
+      }
+      dot[t] = scale * ((d0 + d1) + (d2 + d3));
+    }
+#pragma unroll
+    for (std::uint32_t t = 0; t < M; ++t) {
+      sum[t] += dot[t];
+    }
+  }
+#pragma unroll
+  for (std::uint32_t t = 0; t < M; ++t) {
+#pragma unroll
+    for (int off = static_cast<int>(L / 2); off > 0; off >>= 1) {
+      sum[t] += __shfl_xor(sum[t], off);
+    }
+    if (sub_lane == 0) {
+      y[static_cast<std::size_t>(t) * rows + row] = sum[t];
+    }
+  }
+}
+
 // Reuse each activation load for adjacent outputs. Each accumulator
 // keeps its own FP32 order, including the final wave reduction.
 template<unsigned M, unsigned C, unsigned W>
@@ -452,6 +632,87 @@ void NcVerifyPair(
   PairBody<M,C,W>(blockIdx.x, w, x, y, rows, cols);
 }
 
+// The type-141 body: the same rows, the same block order and the same
+// reduction as PairBody, with the 21-byte blocks of ROCmFP5. Each weight
+// block is decoded once for all the token rows.
+template<unsigned M, unsigned C, unsigned W>
+__device__ __forceinline__ void PairBodyFp5(unsigned block,
+    const unsigned char* w, const float* x, float* y, unsigned rows, unsigned cols) {
+  const unsigned lane = threadIdx.x & 31;
+  const unsigned row = (block * W + threadIdx.x / 32) * C;
+  const unsigned nb = cols / 32;
+  float sum[C][M] = {};
+  for (unsigned b = lane; b < nb; b += 32) {
+    unsigned loc[C][4];
+    unsigned hic[C][4];
+    float scale[C];
+#pragma unroll
+    for (unsigned c = 0; c < C; ++c) {
+      const auto* blk = w + ((row + c) * nb + b) * kFp5BlockBytes;
+      unsigned packed[4];
+      __builtin_memcpy(packed, blk, 16);
+      unsigned high;
+      __builtin_memcpy(&high, blk + 16, 4);
+      scale[c] = superroc::core::Fp5ScaleOf(blk[20]);
+#pragma unroll
+      for (unsigned i = 0; i < 4; ++i) {
+        loc[c][i] = superroc::core::Fp5Codes(
+            superroc::core::Fp5Levels(packed[i], high >> (4 * i)));
+        hic[c][i] = superroc::core::Fp5Codes(
+            superroc::core::Fp5Levels(packed[i] >> 4, high >> (16 + 4 * i)));
+      }
+    }
+#pragma unroll
+    for (unsigned t = 0; t < M; ++t) {
+      const float* xb = x + t * cols + b * 32;
+      float d0[C]={}, d1[C]={}, d2[C]={}, d3[C]={};
+#pragma unroll
+      for (unsigned i = 0; i < 4; ++i) {
+        const float* xl = xb + i * 4;
+        const float* xh = xl + 16;
+#pragma unroll
+        for (unsigned c = 0; c < C; ++c) {
+          const float lo0 = Fp4CodeByte(loc[c][i], 0);
+          const float lo1 = Fp4CodeByte(loc[c][i], 8);
+          const float lo2 = Fp4CodeByte(loc[c][i], 16);
+          const float lo3 = Fp4CodeByte(loc[c][i], 24);
+          const float hi0 = Fp4CodeByte(hic[c][i], 0);
+          const float hi1 = Fp4CodeByte(hic[c][i], 8);
+          const float hi2 = Fp4CodeByte(hic[c][i], 16);
+          const float hi3 = Fp4CodeByte(hic[c][i], 24);
+          if ((i & 1) == 0) {
+            d0[c] += (lo0 * xl[0] + lo1 * xl[1]) + (lo2 * xl[2] + lo3 * xl[3]);
+            d2[c] += (hi0 * xh[0] + hi1 * xh[1]) + (hi2 * xh[2] + hi3 * xh[3]);
+          } else {
+            d1[c] += (lo0 * xl[0] + lo1 * xl[1]) + (lo2 * xl[2] + lo3 * xl[3]);
+            d3[c] += (hi0 * xh[0] + hi1 * xh[1]) + (hi2 * xh[2] + hi3 * xh[3]);
+          }
+        }
+      }
+#pragma unroll
+      for (unsigned c=0; c < C; ++c)
+        sum[c][t] += scale[c] * ((d0[c]+d1[c]) + (d2[c]+d3[c]));
+    }
+  }
+#pragma unroll
+  for (unsigned c=0; c < C; ++c) {
+#pragma unroll
+    for (unsigned t=0; t < M; ++t) {
+      float s = sum[c][t];
+#pragma unroll
+      for (int j=16; j; j >>= 1) s += __shfl_xor(s,j);
+      if (!lane) y[t*rows+row+c] = s;
+    }
+  }
+}
+
+template<unsigned M, unsigned C=2, unsigned W=4>
+__global__ __launch_bounds__(32 * W, M == 4 && C == 2 && W == 4 ? 12 : 1)
+void NcVerifyPairFp5(
+    const unsigned char* w, const float* x, float* y, unsigned rows, unsigned cols) {
+  PairBodyFp5<M,C,W>(blockIdx.x, w, x, y, rows, cols);
+}
+
 // Six disjoint destinations, one activation matrix. Preserve the 32-lane
 // arithmetic of the independent kernels; only the block mapping changes.
 struct GdpSix {
@@ -467,6 +728,22 @@ __global__ __launch_bounds__(128) void GdpVerifySix(GdpSix args, const float* x)
   for (unsigned i = 0; i < 6; ++i) {
     if (b < tiles[i]) {
       PairBody<M,2,4>(b, args.w[i], x, args.y[i], tiles[i]*8, 3072);
+      return;
+    }
+    b -= tiles[i];
+  }
+}
+
+// The type-141 group of six: the same tiles and the same body as
+// GdpVerifySix, with the 21-byte blocks of ROCmFP5.
+template<unsigned M>
+__global__ __launch_bounds__(128) void GdpVerifySixFp5(GdpSix args, const float* x) {
+  unsigned b = blockIdx.x;
+  constexpr unsigned tiles[] = {384, 1152, 576, 3, 9, 192};
+#pragma unroll
+  for (unsigned i = 0; i < 6; ++i) {
+    if (b < tiles[i]) {
+      PairBodyFp5<M,2,4>(b, args.w[i], x, args.y[i], tiles[i]*8, 3072);
       return;
     }
     b -= tiles[i];
@@ -498,6 +775,27 @@ __global__ __launch_bounds__(128) void VerifyInputs(PairedMatrices m) {
     PairBody<M,2,4>(b,m.w[0],m.x[0],m.y[0],768,3072);
   } else {
     PairBody<M,2,4>(b-96,m.w[1],m.x[1],m.y[1],4096,3072);
+  }
+}
+
+// The type-141 input groups: the same scheduling as VerifyInputs, with the
+// 21-byte blocks of ROCmFP5.
+template<bool Attention, unsigned M>
+__global__ __launch_bounds__(128) void VerifyInputsFp5(PairedMatrices m) {
+  unsigned b = blockIdx.x;
+  if constexpr (Attention) {
+    if (b < 512)
+      PairBodyFp5<M,2,4>(b,m.w[0],m.x[0],m.y[0],4096,3072);
+    else if (b < 544)
+      PairBodyFp5<M,2,4>(b-512,m.w[1],m.x[1],m.y[1],256,3072);
+    else if (b < 576)
+      PairBodyFp5<M,2,4>(b-544,m.w[2],m.x[2],m.y[2],256,3072);
+    else
+      PairBodyFp5<M,2,4>(b-576,m.w[3],m.x[3],m.y[3],128,3072);
+  } else if (b < 96) {
+    PairBodyFp5<M,2,4>(b,m.w[0],m.x[0],m.y[0],768,3072);
+  } else {
+    PairBodyFp5<M,2,4>(b-96,m.w[1],m.x[1],m.y[1],4096,3072);
   }
 }
 
@@ -912,17 +1210,28 @@ bool GdpVerifyGroup(const NcGemvMatrix (&m)[6], unsigned tokens,
                     hipStream_t stream) {
   if (tokens < 2 || tokens > 4) return false;
   constexpr unsigned rows[] = {3072,9216,4608,24,72,1536};
+  // The six matrices share one weight format: the 4-bit set or the 5.25-bit
+  // set. A mix of the two has no group kernel and is refused.
+  const bool fp5 = m[0].type == kNcGgmlRocmFp5;
+  const core::GgmlType type = fp5 ? kNcGgmlRocmFp5 : kNcGgmlRocmFp4Fast;
   GdpSix args{};
   unsigned blocks = 0;
   for (unsigned i=0; i<6; ++i) {
-    if (m[i].type != kNcGgmlRocmFp4Fast || m[i].cols != 3072 ||
+    if (m[i].type != type || m[i].cols != 3072 ||
         m[i].rows != rows[i] || !m[i].weights || !m[i].y || !m[i].x ||
         m[i].x != m[0].x) return false;
     args.w[i] = static_cast<const unsigned char*>(m[i].weights);
     args.y[i] = m[i].y;
     blocks += rows[i]/8;
   }
-  if (tokens == 4)
+  if (fp5) {
+    if (tokens == 4)
+      GdpVerifySixFp5<4><<<blocks,128,0,stream>>>(args,m[0].x);
+    else if (tokens == 3)
+      GdpVerifySixFp5<3><<<blocks,128,0,stream>>>(args,m[0].x);
+    else
+      GdpVerifySixFp5<2><<<blocks,128,0,stream>>>(args,m[0].x);
+  } else if (tokens == 4)
     GdpVerifySix<4><<<blocks,128,0,stream>>>(args,m[0].x);
   else if (tokens == 3)
     GdpVerifySix<3><<<blocks,128,0,stream>>>(args,m[0].x);
@@ -937,16 +1246,30 @@ bool VerifyInputGroup(const NcGemvMatrix* m, unsigned n, unsigned tokens,
   if (!m || (n != 2 && n != 4)) return false;
   constexpr unsigned attn[4] = {4096,256,256,128};
   constexpr unsigned shared[2] = {768,4096};
+  // The group shares one weight format: the 4-bit set or the 5.25-bit set.
+  const bool fp5 = m[0].type == kNcGgmlRocmFp5;
+  const core::GgmlType type = fp5 ? kNcGgmlRocmFp5 : kNcGgmlRocmFp4Fast;
   PairedMatrices a{};
   for (unsigned i=0; i<n; ++i) {
-    if (m[i].type != kNcGgmlRocmFp4Fast || m[i].cols != 3072 ||
+    if (m[i].type != type || m[i].cols != 3072 ||
         m[i].rows != (n==4 ? attn[i] : shared[i]) ||
         !m[i].weights || !m[i].y || !m[i].x) return false;
     a.w[i] = static_cast<const unsigned char*>(m[i].weights);
     a.x[i] = m[i].x;
     a.y[i] = m[i].y;
   }
-  if (tokens == 4) {
+  if (fp5) {
+    if (tokens == 4) {
+      if (n == 4) VerifyInputsFp5<true,4><<<592,128,0,stream>>>(a);
+      else VerifyInputsFp5<false,4><<<608,128,0,stream>>>(a);
+    } else if (tokens == 3) {
+      if (n == 4) VerifyInputsFp5<true,3><<<592,128,0,stream>>>(a);
+      else VerifyInputsFp5<false,3><<<608,128,0,stream>>>(a);
+    } else {
+      if (n == 4) VerifyInputsFp5<true,2><<<592,128,0,stream>>>(a);
+      else VerifyInputsFp5<false,2><<<608,128,0,stream>>>(a);
+    }
+  } else if (tokens == 4) {
     if (n == 4) VerifyInputs<true,4><<<592,128,0,stream>>>(a);
     else VerifyInputs<false,4><<<608,128,0,stream>>>(a);
   } else if (tokens == 3) {
@@ -969,7 +1292,8 @@ bool NcGemvSupported(core::GgmlType type, std::uint64_t rows,
     return false;
   }
   return type == kNcGgmlQ8_0 ||
-         type == kNcGgmlRocmFp4Fast;
+         type == kNcGgmlRocmFp4Fast ||
+         type == kNcGgmlRocmFp5;
 }
 
 bool NcGemvCanFuse(const NcGemvMatrix* matrices, std::uint32_t count) {
@@ -1023,6 +1347,7 @@ bool NcGemvLaunch(const NcGemvMatrix* matrices, std::uint32_t count,
   }
   const std::uint32_t grid = static_cast<std::uint32_t>(total_blocks);
   const bool q8 = matrices[0].type == kNcGgmlQ8_0;
+  const bool fp5 = matrices[0].type == kNcGgmlRocmFp5;
   if (q8) {
     if (lanes_per_row == 8) {
       NcGemvQ8Kernel<8><<<grid, kThreadsPerBlock, 0, stream>>>(args);
@@ -1030,6 +1355,14 @@ bool NcGemvLaunch(const NcGemvMatrix* matrices, std::uint32_t count,
       NcGemvQ8Kernel<16><<<grid, kThreadsPerBlock, 0, stream>>>(args);
     } else {
       NcGemvQ8Kernel<32><<<grid, kThreadsPerBlock, 0, stream>>>(args);
+    }
+  } else if (fp5) {
+    if (lanes_per_row == 8) {
+      NcGemvFp5Kernel<8><<<grid, kThreadsPerBlock, 0, stream>>>(args);
+    } else if (lanes_per_row == 16) {
+      NcGemvFp5Kernel<16><<<grid, kThreadsPerBlock, 0, stream>>>(args);
+    } else {
+      NcGemvFp5Kernel<32><<<grid, kThreadsPerBlock, 0, stream>>>(args);
     }
   } else {
     if (lanes_per_row == 8) {
@@ -1045,12 +1378,19 @@ bool NcGemvLaunch(const NcGemvMatrix* matrices, std::uint32_t count,
 
 namespace {
 
+// The weight formats the multi-row verify path reads.
+enum class NcVerifyFormat { kQ8, kFp4, kFp5 };
+
 template <std::uint32_t L, std::uint32_t M>
-void LaunchNcGemvVerifyM(bool q8, const void* weights, const float* x,
-                         float* y, std::uint32_t rows, std::uint32_t cols,
-                         std::uint32_t grid, hipStream_t stream) {
-  if (q8) {
+void LaunchNcGemvVerifyM(NcVerifyFormat format, const void* weights,
+                         const float* x, float* y, std::uint32_t rows,
+                         std::uint32_t cols, std::uint32_t grid,
+                         hipStream_t stream) {
+  if (format == NcVerifyFormat::kQ8) {
     NcGemvVerifyQ8Kernel<L, M>
+        <<<grid, kThreadsPerBlock, 0, stream>>>(weights, x, y, rows, cols);
+  } else if (format == NcVerifyFormat::kFp5) {
+    NcGemvVerifyFp5Kernel<L, M>
         <<<grid, kThreadsPerBlock, 0, stream>>>(weights, x, y, rows, cols);
   } else {
     NcGemvVerifyFp4Kernel<L, M>
@@ -1059,16 +1399,16 @@ void LaunchNcGemvVerifyM(bool q8, const void* weights, const float* x,
 }
 
 template <std::uint32_t M>
-void LaunchNcGemvVerifyMLanes(bool q8, std::uint32_t lanes,
+void LaunchNcGemvVerifyMLanes(NcVerifyFormat format, std::uint32_t lanes,
                               const void* weights, const float* x, float* y,
                               std::uint32_t rows, std::uint32_t cols,
                               std::uint32_t grid, hipStream_t stream) {
   if (lanes == 8) {
-    LaunchNcGemvVerifyM<8, M>(q8, weights, x, y, rows, cols, grid, stream);
+    LaunchNcGemvVerifyM<8, M>(format, weights, x, y, rows, cols, grid, stream);
   } else if (lanes == 16) {
-    LaunchNcGemvVerifyM<16, M>(q8, weights, x, y, rows, cols, grid, stream);
+    LaunchNcGemvVerifyM<16, M>(format, weights, x, y, rows, cols, grid, stream);
   } else {
-    LaunchNcGemvVerifyM<32, M>(q8, weights, x, y, rows, cols, grid, stream);
+    LaunchNcGemvVerifyM<32, M>(format, weights, x, y, rows, cols, grid, stream);
   }
 }
 
@@ -1225,6 +1565,9 @@ bool NcGemvVerifyM(const void* weights, core::GgmlType type, const float* x,
   const std::uint32_t c = static_cast<std::uint32_t>(cols);
   const std::uint32_t grid = static_cast<std::uint32_t>(grid64);
   const bool q8 = type == kNcGgmlQ8_0;
+  const NcVerifyFormat format = q8 ? NcVerifyFormat::kQ8
+      : (type == kNcGgmlRocmFp5 ? NcVerifyFormat::kFp5
+                                : NcVerifyFormat::kFp4);
   static const bool four = [] {
     const char* flag = std::getenv("SUPERROC_NEMO_VERIFY4");
     return flag && flag[0] == '1' && !flag[1];
@@ -1234,6 +1577,19 @@ bool NcGemvVerifyM(const void* weights, core::GgmlType type, const float* x,
     const auto* w = static_cast<const unsigned char*>(weights);
     // Narrow outputs need more waves. Long reductions amortize four
     // neighboring outputs. Neither case changes the lane reduction.
+    if (format == NcVerifyFormat::kFp5) {
+      if (tokens == 2 && r == 3072 && c == 12288)
+        NcVerifyPairFp5<2,4,4><<<r / 16, 128, 0, stream>>>(w,x,y,r,c);
+      else if (tokens == 2 && (r == 128 || r == 256) && c == 3072)
+        NcVerifyPairFp5<2,1,8><<<r / 8, 256, 0, stream>>>(w,x,y,r,c);
+      else if (tokens == 2)
+        NcVerifyPairFp5<2><<<r / 8, 128, 0, stream>>>(w,x,y,r,c);
+      else if (tokens == 4)
+        NcVerifyPairFp5<4><<<r / 8, 128, 0, stream>>>(w,x,y,r,c);
+      else
+        NcVerifyPairFp5<3><<<r / 8, 128, 0, stream>>>(w,x,y,r,c);
+      return hipGetLastError() == hipSuccess;
+    }
     if (tokens == 2 && r == 3072 && c == 12288)
       NcVerifyPair<2,4,4><<<r / 16, 128, 0, stream>>>(w,x,y,r,c);
     else if (tokens == 2 && (r == 128 || r == 256) && c == 3072)
@@ -1248,31 +1604,31 @@ bool NcGemvVerifyM(const void* weights, core::GgmlType type, const float* x,
   }
   switch (tokens) {
     case 2:
-      LaunchNcGemvVerifyMLanes<2>(q8, lanes, weights, x, y, r, c, grid,
+      LaunchNcGemvVerifyMLanes<2>(format, lanes, weights, x, y, r, c, grid,
                                   stream);
       break;
     case 3:
-      LaunchNcGemvVerifyMLanes<3>(q8, lanes, weights, x, y, r, c, grid,
+      LaunchNcGemvVerifyMLanes<3>(format, lanes, weights, x, y, r, c, grid,
                                   stream);
       break;
     case 4:
-      LaunchNcGemvVerifyMLanes<4>(q8, lanes, weights, x, y, r, c, grid,
+      LaunchNcGemvVerifyMLanes<4>(format, lanes, weights, x, y, r, c, grid,
                                   stream);
       break;
     case 5:
-      LaunchNcGemvVerifyMLanes<5>(q8, lanes, weights, x, y, r, c, grid,
+      LaunchNcGemvVerifyMLanes<5>(format, lanes, weights, x, y, r, c, grid,
                                   stream);
       break;
     case 6:
-      LaunchNcGemvVerifyMLanes<6>(q8, lanes, weights, x, y, r, c, grid,
+      LaunchNcGemvVerifyMLanes<6>(format, lanes, weights, x, y, r, c, grid,
                                   stream);
       break;
     case 7:
-      LaunchNcGemvVerifyMLanes<7>(q8, lanes, weights, x, y, r, c, grid,
+      LaunchNcGemvVerifyMLanes<7>(format, lanes, weights, x, y, r, c, grid,
                                   stream);
       break;
     default:
-      LaunchNcGemvVerifyMLanes<8>(q8, lanes, weights, x, y, r, c, grid,
+      LaunchNcGemvVerifyMLanes<8>(format, lanes, weights, x, y, r, c, grid,
                                   stream);
       break;
   }

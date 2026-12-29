@@ -1316,6 +1316,22 @@ void TestGenerationTraceRecordsPromptAndOutput() {
          "a failed request still records its prompt and the failure");
 }
 
+void TestMultiTokenStepsWithoutDrafts() {
+  for (const bool multi : {false, true}) {
+    auto control = std::make_shared<FakeControl>();
+    control->multi_token_decode = multi;
+    control->silent_drafter = true;
+    control->decode_step_tokens = 3;
+    auto scheduler = MakeScheduler(control, 1);
+    const auto result = scheduler->Submit({7}, 8, 0.0F).Wait();
+    Expect(result.tokens == ExpectedTokens(7, 8) && result.draft_rounds == 0,
+           "silent drafter preserves output and reports no verification");
+    Expect(result.multi_token_steps == (multi ? 3U : 0U) &&
+               result.multi_token_selections == (multi ? 8U : 0U),
+           "only multi-token runner calls count, even without drafts");
+  }
+}
+
 void TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse() {
   auto control = std::make_shared<FakeControl>();
   control->incremental_prefill = false;
@@ -1326,6 +1342,8 @@ void TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse() {
   const auto first = scheduler->Submit({7}, 5, 0.0F).Wait();
   Expect(first.tokens == ExpectedTokens(7, 5),
          "multi-token decode preserves the generated trajectory");
+  Expect(first.multi_token_steps == 2 && first.multi_token_selections == 5,
+         "a final short step counts once");
   Expect(first.draft_rounds == 2 && first.draft_tokens == 7 &&
              first.draft_accepted_tokens == 5 && first.lookup_tokens == 5 &&
              first.lookup_accepted_tokens == 3,
@@ -1335,6 +1353,8 @@ void TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse() {
   control->WaitForInvalidations(1);
 
   const auto second = scheduler->Submit({7, 70}, 2, 0.0F).Wait();
+  Expect(second.multi_token_steps == 1 && second.multi_token_selections == 2,
+         "the next request starts with fresh step counts");
   Expect(!second.cache_hit,
          "runner-disabled prefix reuse cannot retain speculative state");
 }
@@ -3987,10 +4007,15 @@ void TestFirstTokenPrecedesSnapshotAndPreservesBudget() {
     std::vector<TextGenerationScheduler::Request> requests;
     for (TextRunnerToken label = 1; label <= 4; ++label)
       requests.push_back(scheduler->Submit({label, 10}, limit, 0.0F));
-    for (std::size_t index = 0; index < requests.size(); ++index)
-      Expect(requests[index].Wait().tokens ==
+    for (std::size_t index = 0; index < requests.size(); ++index) {
+      const auto result = requests[index].Wait();
+      Expect(result.tokens ==
                  ExpectedTokens(static_cast<TextRunnerToken>(index + 1), limit),
              "batched previews retain independent token limits");
+      Expect(result.multi_token_steps == result.draft_rounds &&
+                 result.multi_token_selections == result.draft_accepted_tokens,
+             "each request counts only its own work, excluding the preview");
+    }
   }
 }
 
@@ -5354,6 +5379,7 @@ int main() {
   TestStepReachesTheReaderAtOnce();
   TestDrainedCallbackEndsTheRequest();
   TestGenerationTraceRecordsPromptAndOutput();
+  TestMultiTokenStepsWithoutDrafts();
   TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse();
   TestGrammarTextIsConfirmedWithTheAdvance();
   TestRequestTotalsDoNotNeedAConsumer();

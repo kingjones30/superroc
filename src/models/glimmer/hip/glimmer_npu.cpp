@@ -70,6 +70,9 @@ std::unique_ptr<GlimmerNpu> GlimmerNpu::Create(
         return refuse("not prepared for this file's weight types");
       }
     }
+    if (layer.attn_output.type == core::GgmlType::kQ5_0_ROCMFP5) {
+      return refuse("not prepared for this file's weight types");
+    }
   }
   // Half of the channels is what the NPU gets done at most while the GPU
   // computes the others.
@@ -373,6 +376,9 @@ std::size_t GlimmerNpuWeightCopyCeilingBytes(
       if (tensor->empty() || !::superroc::npu::HasLevelBlocks(tensor->type)) {
         return 0;
       }
+    }
+    if (layer.attn_output.type == core::GgmlType::kQ5_0_ROCMFP5) {
+      return 0;
     }
   }
   std::string why;

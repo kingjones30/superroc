@@ -19,6 +19,7 @@
 
 #include "src/core/hip/hip_utils.hpp"  // (HIPBLAS_CHECK)
 #include "src/models/flint/hip/flint_attention.hpp"
+#include "src/models/flint/hip/flint_fp5.hpp"
 #include "src/models/glimmer/hip/glimmer_attention.hpp"
 #include "src/models/glimmer/hip/glimmer_decode.hpp"  // LFM2 (fp32 KV + attention)
 #include "src/models/lfm2/hip/lfm2_kernels.hpp"  // LFM2
@@ -354,13 +355,15 @@ void FlintProject(QwenGpuArena& arena, const models::QwenTensorRef& weight,  // 
   if (m == 0 || k == 0 || batch == 0) {  // LFM2
     throw std::runtime_error("flint prefill projection is empty");  // LFM2
   }  // LFM2
-  if (batch == 1) {  // LFM2
+  // ROCmFP5 reads F16 rows at every batch length.
+  const bool fp5 = IsFlintFp5(weight.type);
+  if (batch == 1 && !fp5) {  // LFM2
     FlintCastOnceInvalidate(arena);  // keeps the cast-once cache sound
     LaunchGEMV(weight.data, weight.type, fp32, y, m, k, stream);  // LFM2
     FlintCheckGpu("flint prefill gemv failed");  // LFM2
     return;  // LFM2
   }  // LFM2
-  if (allow_f16 && FlintTrafficF16Projected(weight, batch)) {
+  if (fp5 || (allow_f16 && FlintTrafficF16Projected(weight, batch))) {
     const std::size_t elems = batch * k;
     const bool cast_hit =
         !FlintCastOnceOff() && arena.flint_cast_valid &&
@@ -378,8 +381,13 @@ void FlintProject(QwenGpuArena& arena, const models::QwenTensorRef& weight,  // 
         arena.flint_cast_valid = true;
       }
     }
-    LaunchBatchedQuantGEMMFp16(weight.type, weight.data, f16, y, batch, m, k,
-                               stream);
+    if (fp5) {
+      FlintFp5Prompt(weight.data, static_cast<const __half*>(f16), y, batch, m,
+                     k, stream, "attention");
+    } else {
+      LaunchBatchedQuantGEMMFp16(weight.type, weight.data, f16, y, batch, m, k,
+                                 stream);
+    }
     FlintCheckGpu("flint prefill f16 gemm failed");
     return;
   }
@@ -614,8 +622,10 @@ hipEvent_t FlintSideEvent(QwenGpuArena& arena, int i) {
   }
   return arena.flint_side_event[i];
 }
+// ROCmFP5 has its own F16 product (FlintFp5Prompt).
 bool FlintF16RouteCapable(core::GgmlType t) {
-  return t == core::GgmlType::kQ8_0 || detail::IsNativeWmmaQuant(t);
+  return t == core::GgmlType::kQ8_0 || detail::IsNativeWmmaQuant(t) ||
+         IsFlintFp5(t);
 }
 
 // SUPERROC_FLINT_TRAFFIC=1 (read once; one of the family's exact switches):
@@ -684,8 +694,13 @@ void FlintSideCheck(hipError_t err, const char* what) {
 void FlintGemmFromF16(const models::QwenTensorRef& weight, const void* f16,
                       float* y, std::size_t batch, std::size_t m,
                       std::size_t k, hipStream_t stream) {
-  LaunchBatchedQuantGEMMFp16(weight.type, weight.data, f16, y, batch, m, k,
-                             stream);
+  if (IsFlintFp5(weight.type)) {
+    FlintFp5Prompt(weight.data, static_cast<const __half*>(f16), y, batch, m,
+                   k, stream, "attention");
+  } else {
+    LaunchBatchedQuantGEMMFp16(weight.type, weight.data, f16, y, batch, m, k,
+                               stream);
+  }
   FlintCheckGpu("flint prefill side f16 gemm failed");
 }
 

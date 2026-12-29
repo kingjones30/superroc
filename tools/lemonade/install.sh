@@ -3,7 +3,8 @@
 #
 #   install.sh --superroc PATH_TO_BINARY [--prefix /opt/superroc] [--no-hints]
 #
-# Copies the binary to PREFIX/bin/superroc and the llama-server shim to
+# Copies the binary to PREFIX/bin/superroc (with the libraries packed beside it
+# in a release or preview archive) and the llama-server shim to
 # PREFIX/lemonade/, then prints the two Lemonade commands to run (not with
 # --no-hints; tools/lemonade/setup.sh runs them itself).
 # No sudo: run it as a user who can write to PREFIX.
@@ -35,6 +36,14 @@ mkdir -p "$PREFIX/bin" "$PREFIX/lemonade"
 # Re-running with the installed binary itself keeps it in place.
 if [ ! "$SUPERROC" -ef "$PREFIX/bin/superroc" ]; then
     install -m 0755 "$SUPERROC" "$PREFIX/bin/superroc"
+    # A packaged program takes its ICU and image libraries from ../lib.
+    package="$(cd "$(dirname "$SUPERROC")/.." && pwd)"
+    if [ -d "$package/share/superroc" ] && [ -f "$package/lib/libicuuc.so.74" ]; then
+        case "$package" in
+            /|/usr|/usr/local) ;;
+            *) mkdir -p "$PREFIX/lib"; install -m 0644 "$package"/lib/lib*.so* "$PREFIX/lib/" ;;
+        esac
+    fi
 fi
 install -m 0755 "$HERE/llama-server" "$PREFIX/lemonade/llama-server"
 install -m 0644 "$HERE/superroc-models.json" "$PREFIX/lemonade/superroc-models.json"

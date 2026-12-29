@@ -53,6 +53,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/flint/hip/flint_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/flint/hip/flint_matrix_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/flint/hip/flint_prefill.hip
+    ${PROJECT_SOURCE_DIR}/src/models/flint/hip/flint_fp5.hip
     ${PROJECT_SOURCE_DIR}/src/models/llama/hip/llama_rope.hip
     ${PROJECT_SOURCE_DIR}/src/models/llama/hip/llama_decode.hip
     ${PROJECT_SOURCE_DIR}/src/models/llama/hip/llama_prefill.hip
@@ -61,6 +62,8 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_prompt_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/lfm2/hip/lfm2_attention.hip  # LFM2
     ${PROJECT_SOURCE_DIR}/src/models/glimmer/hip/glimmer_prefill.hip  # GLIMMER
+    ${PROJECT_SOURCE_DIR}/src/models/glimmer/hip/glimmer_fp5.hip  # GLIMMER
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/dense_fp5.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/batched_ssm.hip
     ${PROJECT_SOURCE_DIR}/src/models/glimmer/hip/glimmer_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_embed.hip
@@ -154,6 +157,8 @@ if (ENGINE_ENABLE_HIP)
   # Renamed Ling FP4 kernels. wmma stays wave64; the others stay wave32.
   target_sources(superroc_core PRIVATE
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemv_q8.hip
+    ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemv_placed.hip
+    ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemv_placed_fn.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_wmma.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp4_f16_prefill.hip
@@ -167,6 +172,8 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_moe_prefill_situ.hip)  # INKFP4:
   set_source_files_properties(
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemv_q8.hip
+    ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemv_placed.hip
+    ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemv_placed_fn.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp5_dense_rows.hip
     ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/superroc_fp4_moe_group.hip

@@ -89,6 +89,10 @@ int PrefillMoeQtype(core::GgmlType type) {
       return SUPERROC_FP4_Q4_0_ROCMFP4;
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
       return SUPERROC_FP4_Q4_0_ROCMFP4_FAST;
+    case core::GgmlType::kQ4_0_ROCMFP4_FINE:
+      return SUPERROC_FP4_Q4_0_ROCMFP4_FINE;
+    case core::GgmlType::kQ5_0_ROCMFP5:
+      return SUPERROC_FP4_Q5_0_ROCMFP5;
     default:
       return -1;
   }
@@ -4877,6 +4881,16 @@ const InkPackedExperts* InkGetPackedExperts(
 
 }  // namespace
 
+// SUPERROC_INK_Q8_FUSED=0 restores the old Q8_0 expert routes (the unfused
+// F16 GEMM on prompts, the non-wide decode path on replies). Default on.
+bool InkQ8FusedOn() {
+  static const bool on = [] {
+    const char* e = std::getenv("SUPERROC_INK_Q8_FUSED");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
 // SUPERROC_INK_MOE_SITU_FUSED=2 selects the exact gate/up remap (the
 // non-paired kernel with the gate/up row remap); =1 keeps the paired
 // kernel. Default off (unset or "0").
@@ -4913,10 +4927,13 @@ bool InkMoeSituFusedReady(const InkMoeF16Ctx* c) {
 }
 
 // The remap path runs the exact non-paired SITU remap kernel at the
-// call's tile width; same readiness shape as the paired path.
+// call's tile width; same readiness shape as the paired path. Q8_0 rides
+// the same kernel (a row is k/32 34-byte blocks); SUPERROC_INK_Q8_FUSED=0
+// keeps Q8_0 on the unfused route.
 bool InkMoeSituRemapReady(const InkMoeF16Ctx* c) {
   namespace f16 = ::superroc::models::qwen38_flash_next::rocm;
   if (c == nullptr || InkMoeSituFusedMode() != 2) return false;
+  if (c->type == f16::WeightType::kQ8_0) return InkQ8FusedOn();
   if (c->type != f16::WeightType::kQ4_0_ROCMFP4 &&
       c->type != f16::WeightType::kQ4_0_ROCMFP4_FAST) {
     return false;
@@ -4976,8 +4993,10 @@ int InkMoeGateUpSituRemap(const InkMoeF16Ctx* c, const __half* x16,
       h16 == nullptr || k <= 0 || n_ff <= 0 || n_tiles == 0) {
     return SUPERROC_FP4_ERR_ARG;
   }
-  if (c->type != f16::WeightType::kQ4_0_ROCMFP4 &&
-      c->type != f16::WeightType::kQ4_0_ROCMFP4_FAST) {
+  if (c->type == f16::WeightType::kQ8_0) {
+    if (!InkQ8FusedOn()) return SUPERROC_FP4_ERR_ARG;
+  } else if (c->type != f16::WeightType::kQ4_0_ROCMFP4 &&
+             c->type != f16::WeightType::kQ4_0_ROCMFP4_FAST) {
     return SUPERROC_FP4_ERR_ARG;
   }
   // The merged stack packs gate rows 0..n_ff-1 then up rows n_ff..2*n_ff-1
@@ -5238,7 +5257,12 @@ int InkMoeF16Pipeline(
     packed = InkGetPackedExperts(gate_up, down, type, n_expert, k, n_ff,
                                  stream);
   }
-  const std::uint32_t tr = packed != nullptr ? 128u : InkMoeF16TileRows();
+  // The 8-bit routed kernels stop at 64-row tiles (more weight bytes a tile).
+  const bool q8 = type == f16::WeightType::kQ8_0;
+  const std::uint32_t tr =
+      packed != nullptr ? 128u
+      : q8              ? std::min<std::uint32_t>(InkMoeF16TileRows(), 64u)
+                        : InkMoeF16TileRows();
   if (tr != 16 && tr != 48 && tr != 64 && tr != 128)
     return SUPERROC_FP4_ERR_ARG;
   const std::uint32_t nn = static_cast<std::uint32_t>(n);
@@ -5291,7 +5315,9 @@ int InkMoeF16Pipeline(
   const bool situ_fused_pipe =
       InkMoeSituFusedMode() == 1 &&
       (type == f16::WeightType::kQ4_0_ROCMFP4 ||
-       type == f16::WeightType::kQ4_0_ROCMFP4_FAST) &&
+       type == f16::WeightType::kQ4_0_ROCMFP4_FAST ||
+       type == f16::WeightType::kQ4_0_ROCMFP4_FINE ||
+       type == f16::WeightType::kQ5_0_ROCMFP5) &&
       (tr == 16 || tr == 48 || tr == 64 || tr == 128) &&
       InkMoeF16BM() == 128 && beta > 0;
   if (packed != nullptr) {
@@ -5303,10 +5329,14 @@ int InkMoeF16Pipeline(
       return SUPERROC_FP4_ERR_ARG;
     }
   } else if (situ_fused_pipe) {
+    // The row bytes of the type: the fine type keeps the 18-byte block of the
+    // plain FP4, ROCmFP5 its own 21-byte block.
     const int qtype =
         (type == f16::WeightType::kQ4_0_ROCMFP4_FAST)
             ? SUPERROC_FP4_Q4_0_ROCMFP4_FAST
-            : SUPERROC_FP4_Q4_0_ROCMFP4;
+            : (type == f16::WeightType::kQ5_0_ROCMFP5)
+                ? SUPERROC_FP4_Q5_0_ROCMFP5
+                : SUPERROC_FP4_Q4_0_ROCMFP4;
     const std::size_t rb =
         superroc_fp4_row_bytes(qtype, static_cast<int>(k));
     if (rb == 0) {
@@ -5321,6 +5351,17 @@ int InkMoeF16Pipeline(
             stream, 1, static_cast<int>(tr), true, beta, lb,
             2 * static_cast<std::size_t>(n_ff),
             InkMoeGate256On() && tr == 128 ? 256 : 128)) {
+      return SUPERROC_FP4_ERR_ARG;
+    }
+  } else if (q8 && InkMoeSituFusedMode() == 1 && InkMoeF16BM() == 128 &&
+             beta > 0) {
+    // Gate, up and SITU in one launch over the merged stack; the rows land
+    // in slot order, as the paired kernel writes them.
+    if (!f16::RoutedF16SituRemapGemm(
+            gate_up, type, x16, s.tiles, n_tiles, tr, s.pad_bounds,
+            s.rows_token, s.rows_slot, s.h16, static_cast<std::size_t>(n_ff),
+            static_cast<std::size_t>(k), stream, 1, beta, lb,
+            2 * static_cast<std::size_t>(n_ff))) {
       return SUPERROC_FP4_ERR_ARG;
     }
   } else {
@@ -5351,7 +5392,9 @@ int InkMoeF16Pipeline(
   const bool down_reg =
       InkMoeDownRegOn() && tr == 128 &&
       (type == f16::WeightType::kQ4_0_ROCMFP4 ||
-       type == f16::WeightType::kQ4_0_ROCMFP4_FAST);
+       type == f16::WeightType::kQ4_0_ROCMFP4_FAST ||
+       type == f16::WeightType::kQ4_0_ROCMFP4_FINE ||
+       type == f16::WeightType::kQ5_0_ROCMFP5);
   __half* down_h16 = down16 ? reinterpret_cast<__half*>(s.down_slot) : nullptr;
   const bool down_ok =
       packed != nullptr
@@ -6994,7 +7037,9 @@ void Inkling2PromptPass(QwenGpuArena& arena,
           InkFfnNormF16On() && (!f4_ffn_done || InkRouterF16On()) &&
           InkMoeF16On() && InkMoeF16DownOn() && InkMoeF16PipeOn() &&
           (layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4 ||
-           layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+           layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST ||
+           layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FINE ||
+           layer.ffn_gate_up_exps.type == core::GgmlType::kQ5_0_ROCMFP5);
       if (ffn_pipe) {
         const std::size_t halves = static_cast<std::size_t>(n) * hidden;
         if (d_f16_wide != nullptr) {
@@ -7099,13 +7144,15 @@ void Inkling2PromptPass(QwenGpuArena& arena,
       // convolution. Clear them for every layer: a layer of another type
       // would convolve those of the layer before.
       InkPipeTailGet() = InkPipeTail{};
-      // The packed paths run Q8_0 and the two ROCmFP4 types, one type for
+      // The packed paths run Q8_0 and the four ROCm types, one type for
       // both stacks; a stock NVFP4 / Q5_K / Q8_0 mix runs through the stock
       // helper instead.
       const auto packed = [](core::GgmlType type) {
         return type == core::GgmlType::kQ8_0 ||
                type == core::GgmlType::kQ4_0_ROCMFP4 ||
-               type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+               type == core::GgmlType::kQ4_0_ROCMFP4_FAST ||
+               type == core::GgmlType::kQ4_0_ROCMFP4_FINE ||
+               type == core::GgmlType::kQ5_0_ROCMFP5;
       };
       const bool scaled = !layer.ffn_gate_up_exps_scale.empty() ||
                           !layer.ffn_down_exps_scale.empty();
@@ -7198,20 +7245,35 @@ void Inkling2PromptPass(QwenGpuArena& arena,
         }
         // the F16 routed path (plain RoutedF16Gemm over the merged
         // stack) is the default for ROCmFP4 experts (=0 restores W8A8);
-        // everything else keeps today's call.
+        // Q8_0 experts ride it too (SUPERROC_INK_Q8_FUSED=0 keeps the old
+        // route); everything else keeps today's call.
+        const bool is_q8 =
+            layer.ffn_gate_up_exps.type == core::GgmlType::kQ8_0;
         const bool use_moe_f16 =
             InkMoeF16On() &&
-            (layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4 ||
-             layer.ffn_gate_up_exps.type ==
-                 core::GgmlType::kQ4_0_ROCMFP4_FAST);
+            ((layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4 ||
+              layer.ffn_gate_up_exps.type ==
+                  core::GgmlType::kQ4_0_ROCMFP4_FAST ||
+              layer.ffn_gate_up_exps.type ==
+                  core::GgmlType::kQ4_0_ROCMFP4_FINE ||
+              layer.ffn_gate_up_exps.type == core::GgmlType::kQ5_0_ROCMFP5) ||
+             (is_q8 && InkQ8FusedOn()));
         int rc = 0;
         if (use_moe_f16) {
           InkMoeF16Ctx f16ctx;
           f16ctx.w = layer.ffn_gate_up_exps.data;
           f16ctx.type =
-              layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST
+              is_q8 ? ::superroc::models::qwen38_flash_next::rocm::WeightType::
+                          kQ8_0
+              : layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FAST
                   ? ::superroc::models::qwen38_flash_next::rocm::WeightType::
                         kQ4_0_ROCMFP4_FAST
+              : layer.ffn_gate_up_exps.type == core::GgmlType::kQ4_0_ROCMFP4_FINE
+                  ? ::superroc::models::qwen38_flash_next::rocm::WeightType::
+                        kQ4_0_ROCMFP4_FINE
+              : layer.ffn_gate_up_exps.type == core::GgmlType::kQ5_0_ROCMFP5
+                  ? ::superroc::models::qwen38_flash_next::rocm::WeightType::
+                        kQ5_0_ROCMFP5
                   : ::superroc::models::qwen38_flash_next::rocm::WeightType::
                         kQ4_0_ROCMFP4;
           f16ctx.tile_rows = InkMoeF16TileRows();

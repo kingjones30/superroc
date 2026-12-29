@@ -63,4 +63,20 @@ int superroc_xpert_moe50(const void* gate, const void* up, const void* down,
 int superroc_xpert_moe_supported(int qtype, int n_tokens, int n_used, int k,
                                  int n_ff, int group);
 
+/// Two stacks of experts, each with its place table. place_low[e] is the
+/// index of expert e in the low stack, or SUPERROC_FP4_NO_EXPERT when the
+/// expert lives in the high stack; place_high is the twin. Only the Qwen4
+/// narrow shape is served: k 2048, n_ff 512, n_used 8, 256 experts, group 2,
+/// 1 to 3 tokens. fused 1 runs one gate/up and one down launch across
+/// both stacks; 0 runs the four launches of today. Returns 0 when staged,
+/// otherwise 1.
+int superroc_xpert_moe_placed(
+    int low_type, const void* gate_low, const void* up_low,
+    const void* down_low, const int* place_low, int high_type,
+    const void* gate_high, const void* up_high, const void* down_high,
+    const int* place_high, const int8_t* xq, const float* xd, const int* ids_d,
+    const float* weights_d, int n_tokens, int n_used, int n_expert, int k,
+    int n_ff, float limit, float* y, int8_t* hq, float* hd, int* rc, int group,
+    int fused, hipStream_t stream);
+
 }  // extern "C"

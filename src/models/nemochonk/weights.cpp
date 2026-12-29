@@ -16,13 +16,15 @@ using core::GgmlType;
 constexpr std::uint64_t kGdpSubSteps = 3;
 
 /// Storage types the engine reads: F32 for the norms and the routers, Q8_0 for
-/// the dense matrices of the Q8_0 artifact, MXFP4 for the routed experts, and
-/// the two ROCmFP4 chassis types the 4-bit artifact stores its projections in
-/// (the device kernels decode every one of them from the packed blocks).
+/// the dense matrices of the Q8_0 artifact, MXFP4 for the routed experts, the
+/// two ROCmFP4 chassis types the 4-bit artifact stores its projections in and
+/// ROCmFP5 for the 5.25-bit dense matrices (the device kernels decode every
+/// one of them from the packed blocks).
 bool IsSupportedType(GgmlType type) {
   return type == GgmlType::kF32 || type == GgmlType::kQ8_0 ||
          type == GgmlType::kMXFP4 || type == GgmlType::kQ4_0_ROCMFP4 ||
-         type == GgmlType::kQ4_0_ROCMFP4_FAST;
+         type == GgmlType::kQ4_0_ROCMFP4_FAST ||
+         type == GgmlType::kQ5_0_ROCMFP5;
 }
 
 /// Storage types the routed experts run as: MXFP4 pairs on this family's own
@@ -220,6 +222,12 @@ std::optional<Weights> Weights::Bind(const core::GgufReader& gguf,
   w.config = c;
   w.token_embd = b.Get("token_embd.weight", {H, V});
   w.output = b.Get("output.weight", {H, V});
+  // The output head reads Q8_0 rows; it has no 5.25-bit kernel.
+  if (w.output.type == GgmlType::kQ5_0_ROCMFP5) {
+    b.Fail(
+        "the output matrix stores ROCmFP5 weights, which the output head "
+        "does not read");
+  }
   w.output_norm = b.Vec("output_norm.weight", H);
   w.hc_head_read = b.Vec("hc_head_read.weight", S);
 
