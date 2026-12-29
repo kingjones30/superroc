@@ -7,10 +7,10 @@
 #include "src/core/hip/split_head.hpp"
 
 // The two-stage output head (src/core/hip/split_head.hpp: the copy, the bound
-// and its proof) over Q6_K or Q8_0 rows of K = 2048 or 2560 values that this family's
-// dense vector kernels read with a quantized input. Both stages read the very
-// same input bytes, and the second stage has the arithmetic of the full
-// head's kernels.
+// and its proof) over Q6_K or Q8_0 rows of K = 2048 or 2560 values that this
+// family's dense vector kernels read with a quantized input. Both stages read
+// the very same input bytes, and the second stage has the arithmetic of the
+// full head's kernels.
 
 inline constexpr float kSplitHeadSigmas = superroc::hip::split_head::kSigmas;
 /// Rows of logits per pass, and tokens kept per input.
@@ -19,14 +19,16 @@ inline constexpr int kSplitHeadTop = superroc::hip::split_head::kTop;
 using SplitHeadTop = superroc::hip::split_head::Top;
 using SplitHeadMemory = superroc::hip::split_head::Memory;
 
-/// Derives the copy from the head's own rows. Use the same type for every stage.
+/// Derives the copy from the head's own rows. Use the same type for every
+/// stage.
 [[nodiscard]] bool SplitHeadBuild(const void* head, void* copy, int rows, int k,
                                   hipStream_t stream, bool q8_head = false);
 
 /// Whether the second stage's row code gives the full head's values bit for
 /// bit, on the supplied rows for every number of inputs. Drains the stream.
 [[nodiscard]] bool SplitHeadMatchesFull(const void* head, int rows, int k,
-                                        hipStream_t stream, bool q8_head = false);
+                                        hipStream_t stream,
+                                        bool q8_head = false);
 
 /// `n` = 1..8 Q8 inputs (qfn_mmq_quantize_q8_1): keeps in `top` every token
 /// whose logit is at least the input's floor, with the value the full head
@@ -37,7 +39,8 @@ using SplitHeadMemory = superroc::hip::split_head::Memory;
                                    const void* input, int rows, int n, int k,
                                    const float* slack,
                                    const std::int32_t* draw_top, void* scratch,
-                                   SplitHeadTop* top, hipStream_t stream, bool q8_head = false);
+                                   SplitHeadTop* top, hipStream_t stream,
+                                   bool q8_head = false);
 
 /// One input's estimates over the first `rows` rows.
 [[nodiscard]] bool SplitHeadEstimate(const void* copy, const void* input,

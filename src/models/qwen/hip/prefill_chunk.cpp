@@ -24,11 +24,11 @@
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"  // KAT:
 #include "src/core/rocm_fp4/superroc_fp4_quant.hpp"    // KAT:
 #include "src/models/qwen/gemm_route.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/cpu_prefix.hpp"
 #include "src/models/qwen/hip/detail/int4_plan.hpp"
 #include "src/models/qwen/hip/detail/kv_q8_store.hpp"
-#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"

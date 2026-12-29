@@ -157,11 +157,11 @@ struct Fixture {
                             slack.data(), best != 0 ? draw_top.data() : nullptr,
                             scratch.data(), top.data(), nullptr, q8_head),
             "two-stage launch");
-    int rc = q8_head
-        ? qfn_mmq_q8_0_dense_vec_preq(head.data(), nullptr, q8.data(),
-                                      full.data(), rows, n, k, nullptr)
-        : qfn_mmq_q6_K_dense_vec_preq(head.data(), q8.data(), full.data(),
-                                      rows, n, k, nullptr);
+    int rc =
+        q8_head ? qfn_mmq_q8_0_dense_vec_preq(head.data(), nullptr, q8.data(),
+                                              full.data(), rows, n, k, nullptr)
+                : qfn_mmq_q6_K_dense_vec_preq(head.data(), q8.data(),
+                                              full.data(), rows, n, k, nullptr);
     Require(rc == 0, "full launch");
   }
 };
@@ -500,8 +500,8 @@ void CheckQ8Heads() {
         const int row = j == 0 ? 4 : rows - j;
         for (int c = 0; c < k; ++c) {
           const auto code = weights[row * pitch + (c / 32) * 34 + 2 + c % 32];
-          input[j * k + c] = static_cast<std::int8_t>(code) / 256.f +
-                             0.1f * random.Normal();
+          input[j * k + c] =
+              static_cast<std::int8_t>(code) / 256.f + 0.1f * random.Normal();
         }
       }
       f.Input(input);

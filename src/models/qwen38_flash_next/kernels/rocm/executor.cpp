@@ -7150,12 +7150,10 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   bool shared20 = false;
   // Experts of two widths change nothing here: the router and the shared
   // expert are the file's own, and leave_out below stays false for them.
-  static const bool two_shared31 =
-      LfnEnvDefaultOn("SUPERROC_FN_TWO_SHARED31");
+  static const bool two_shared31 = LfnEnvDefaultOn("SUPERROC_FN_TWO_SHARED31");
   if (enable_shared31 && (!two_levels || two_shared31) && !last_only &&
-      !MatrixRows(n_tokens) &&
-      !ExpertMatrixRows(n_tokens) && n_tokens >= 1 && n_tokens <= 8 &&
-      c.hidden_size == 2560 && c.num_experts == 512 &&
+      !MatrixRows(n_tokens) && !ExpertMatrixRows(n_tokens) && n_tokens >= 1 &&
+      n_tokens <= 8 && c.hidden_size == 2560 && c.num_experts == 512 &&
       (used == 6 || used == 7 || used == 8 || used == 10) &&
       (two_levels || l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST) &&
       l.router.type == GgmlType::kQ8_0 && l.router.rows == 513 &&
@@ -9843,12 +9841,11 @@ bool Executor::ForwardBody(
                             split_.slack, split_reach_host_, sizeof(SplitReach),
                             hipMemcpyHostToDevice, stream_),
                         "two-stage head slack upload", error_msg) &&
-                  SplitHeadLogits(out_head.data, split_.copy, q.data,
-                                  static_cast<int>(out_head.rows), rows, cols,
-                                  split_.slack,
-                                  split_raise_ ? split_.draw_top : nullptr,
-                                  split_.scratch, split_.top, stream_,
-                                  out_head.type == GgmlType::kQ8_0) &&
+                  SplitHeadLogits(
+                      out_head.data, split_.copy, q.data,
+                      static_cast<int>(out_head.rows), rows, cols, split_.slack,
+                      split_raise_ ? split_.draw_top : nullptr, split_.scratch,
+                      split_.top, stream_, out_head.type == GgmlType::kQ8_0) &&
                   Check(superroc::hip::DirectMemcpyAsync(
                             split_top_host_, split_.top,
                             offsetof(SplitHeadTop, entries) +
@@ -10827,11 +10824,13 @@ bool Executor::RecomputeSplitHead(const Session& session, std::uint32_t row,
   const auto rows = static_cast<int>(head.rows);
   const auto count = static_cast<int>(session.split_rows_);
   const auto cols = static_cast<int>(head.cols);
-  const int rc = head.type == GgmlType::kQ8_0
-      ? qfn_mmq_q8_0_dense_vec_preq(head.data, nullptr, session.split_input_,
-                                    s_.logits, rows, count, cols, stream_)
-      : qfn_mmq_q6_K_dense_vec_preq(head.data, session.split_input_, s_.logits,
-                                    rows, count, cols, stream_);
+  const int rc =
+      head.type == GgmlType::kQ8_0
+          ? qfn_mmq_q8_0_dense_vec_preq(head.data, nullptr,
+                                        session.split_input_, s_.logits, rows,
+                                        count, cols, stream_)
+          : qfn_mmq_q6_K_dense_vec_preq(head.data, session.split_input_,
+                                        s_.logits, rows, count, cols, stream_);
   if (rc != 0) {
     AssignError(error_msg, "full head pass failed");
     return false;

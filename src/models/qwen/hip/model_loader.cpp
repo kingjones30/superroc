@@ -20,15 +20,15 @@
 #include "src/models/flint/hip/flint_fp5.hpp"
 #include "src/models/glimmer/glimmer_profile.hpp"
 #include "src/models/glimmer/hip/glimmer_fp5.hpp"
-#include "src/models/qwen/hip/dense_fp5.hpp"
-#include "src/models/qwen/qwen_fp4_f16_gate.hpp"
 #include "src/models/llama/spm_tokenizer.hpp"
 #include "src/models/qwen/chat_template.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/detail/plan_weights.hpp"
 #include "src/models/qwen/hip/detail/split_weights.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/fp4_launch.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen/qwen_fp4_f16_gate.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 
 namespace superroc::hip {

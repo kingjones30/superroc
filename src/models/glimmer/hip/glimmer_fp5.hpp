@@ -40,11 +40,10 @@ inline void GlimmerFp5Rows(const void* weight, const float* input,
 /// GLIMMER: GlimmerFp5Rows of two matrices of one shape on one input, which
 /// is coded once a piece.
 inline void GlimmerFp5Pair(const void* first, float* first_output,
-                            const char* first_role, const void* second,
-                            float* second_output, const char* second_role,
-                            const float* input, std::size_t rows,
-                            std::size_t m, std::size_t k,
-                            hipStream_t stream) {
+                           const char* first_role, const void* second,
+                           float* second_output, const char* second_role,
+                           const float* input, std::size_t rows, std::size_t m,
+                           std::size_t k, hipStream_t stream) {
   DenseFp5Pair(first, first_output, first_role, second, second_output,
                second_role, input, rows, m, k, stream);
 }

@@ -66,8 +66,8 @@ static void DeviceGate() {
 static void CarvedDeviceHeap() {
   using superroc::core::GgufMappedRegion;
   constexpr auto GiB = 1024 * MiB;
-  std::array<GgufMappedRegion, 2> regions{
-      GgufMappedRegion{.size = 10 * GiB}, GgufMappedRegion{.size = 5 * GiB}};
+  std::array<GgufMappedRegion, 2> regions{GgufMappedRegion{.size = 10 * GiB},
+                                          GgufMappedRegion{.size = 5 * GiB}};
   auto prefer = [&](std::size_t host, std::size_t free) {
     return PreferDeviceCopies(regions, host, free);
   };

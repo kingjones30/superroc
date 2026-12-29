@@ -1,4 +1,5 @@
 #include "src/models/qwen/hip/qw_npu.hpp"
+
 #include "src/models/qwen/hip/dense_fp5.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
