@@ -491,6 +491,10 @@ These apply to every modality, before or after the subcommand:
 
 ## Commands
 
+Every command takes `--runtime hip|hrx`: the GPU runtime. `hip` is the default;
+`hrx` is AMD's newer, experimental one ([HRX.md](HRX.md)). `SUPERROC_RUNTIME`
+sets the same.
+
 ```text
 superroc serve
 superroc chat

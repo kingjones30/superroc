@@ -11,12 +11,14 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "src/cli/banner.hpp"
 #include "src/cli/bench/bench.hpp"
 #include "src/cli/device_gate.hpp"
 #include "src/cli/diagnose/diagnose.h"
 #include "src/cli/eval/eval.hpp"
+#include "src/cli/gpu_runtime.hpp"
 #include "src/cli/logits/logits.hpp"
 #include "src/cli/prompt/prompt.hpp"
 #include "src/cli/serve/recipe.hpp"
@@ -287,7 +289,17 @@ void ApplyHipSpinFlag() {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  const std::span<const char* const> args(argv, static_cast<std::size_t>(argc));
+  // HIP or HRX, before the first GPU call. With HRX the program starts once
+  // more, and this returns in the second start.
+  std::vector<std::string> kept;
+  if (const int failed = superroc::cli::ApplyGpuRuntime(
+          {argv, static_cast<std::size_t>(argc)}, &kept);
+      failed != 0)
+    return failed;
+  std::vector<const char*> words;
+  for (const std::string& word : kept)
+    words.push_back(word.c_str());
+  const std::span<const char* const> args(words);
   // Before anything can start the GPU runtime: it reads these once.
   if constexpr (superroc::amd::kIntegrated)
     superroc::core::ApplyGpuRuntimeDefaults();

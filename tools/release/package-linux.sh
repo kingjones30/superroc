@@ -48,6 +48,14 @@ for lib in $packed; do
   [ -e "$syslib/$lib" ] || { echo "no $syslib/$lib to copy into lib/" >&2; exit 1; }
   cp -L "$syslib/$lib" "$tmp/$name/lib/$lib"
 done
+# AMD's HRX runtime for --runtime hrx, built by tools/hrx/build.sh. It answers
+# only when it is asked for, so it stays out of the run path.
+if [ -n "${SUPERROC_HRX_DIR:-}" ]; then
+  [ -f "$SUPERROC_HRX_DIR/libamdhip64.so.7" ] || { echo "no HRX library in $SUPERROC_HRX_DIR" >&2; exit 1; }
+  mkdir -p "$tmp/$name/lib/hrx"
+  cp -a "$SUPERROC_HRX_DIR/." "$tmp/$name/lib/hrx/"
+  "$tmp/$name/bin/superroc" --runtime hrx --version > /dev/null
+fi
 pick=$(printf '%s\n' $packed | sed 's/^/ -e /' | tr -d '\n')
 missing=$(env -u LD_LIBRARY_PATH ldd "$tmp/$name/bin/superroc" | awk '/not found/ {print $1}')
 if [ -n "$missing" ]; then

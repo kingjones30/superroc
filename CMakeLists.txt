@@ -464,6 +464,7 @@ endif()
 
 add_executable(superroc
   src/cli/main.cpp
+  src/cli/gpu_runtime.cpp
   src/cli/bench/served_model.cpp
   src/cli/quality_capture.cpp
   src/cli/logits/ids.cpp
@@ -688,6 +689,13 @@ if (BUILD_TESTING)
   target_link_libraries(arg_parser_test PRIVATE superroc_core)
   add_test(NAME arg_parser_test COMMAND arg_parser_test)
   set_tests_properties(arg_parser_test PROPERTIES LABELS "cpu;cli")
+
+  add_executable(gpu_runtime_test
+    tests/cli/gpu_runtime_test.cpp
+    src/cli/gpu_runtime.cpp)
+  target_link_libraries(gpu_runtime_test PRIVATE superroc_core ${CMAKE_DL_LIBS})
+  add_test(NAME gpu_runtime_test COMMAND gpu_runtime_test)
+  set_tests_properties(gpu_runtime_test PROPERTIES LABELS "cpu;cli")
 
   add_executable(recipe_test tests/cli/recipe_test.cpp)
   target_link_libraries(recipe_test PRIVATE superroc_recipe)

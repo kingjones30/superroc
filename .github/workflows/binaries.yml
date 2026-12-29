@@ -111,8 +111,17 @@ jobs:
           JOBS: '4'
         run: tools/release/build-linux.sh . "$RUNNER_TEMP/build" "$RUNNER_TEMP/stage" ${{ steps.select.outputs.version }}
 
+      - name: Build the HRX runtime
+        if: steps.select.outputs.build == 'yes'
+        env:
+          HRX_WORK: ${{ runner.temp }}/hrx-source
+          JOBS: '4'
+        run: tools/hrx/build.sh "$RUNNER_TEMP/hrx"
+
       - name: Package
         if: steps.select.outputs.build == 'yes'
+        env:
+          SUPERROC_HRX_DIR: ${{ runner.temp }}/hrx
         run: |
           tools/release/package-linux.sh "$RUNNER_TEMP/stage" "$RUNNER_TEMP/out" \
             "${{ steps.select.outputs.expect }}" "${{ steps.select.outputs.label }}"

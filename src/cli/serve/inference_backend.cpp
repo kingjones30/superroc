@@ -8344,6 +8344,10 @@ bool InferenceBackend::load(
                                  inkling_vision != nullptr;
     if (model->GetConfig().inkling2)
       new_state->long_warmup = {2048};
+    // The DFlash2 drafter reads a prompt with library kernels that take 0.17 s
+    // to load, which the first long prompt would wait for.
+    else if (speculative_config.backend == TextSpeculativeBackend::kDFlash)
+      new_state->long_warmup = {700};
     const auto make_runner = [&](std::uint32_t context,
                                  std::uint32_t prompt_batch) {
       return std::make_shared<QwenTextRunner>(

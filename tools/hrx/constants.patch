@@ -1,0 +1,24 @@
+diff --git a/runtime/src/iree/hal/driver/amd/gpu/executable.c b/runtime/src/iree/hal/driver/amd/gpu/executable.c
+index 28575236..40e13116 100644
+--- a/runtime/src/iree/hal/driver/amd/gpu/executable.c
++++ b/runtime/src/iree/hal/driver/amd/gpu/executable.c
+@@ -438,12 +438,13 @@ static iree_hal_memory_access_t iree_hal_amd_gpu_executable_global_access(
+       symbol->address.kind != IREE_HAL_AMD_GPU_IMAGE_ADDRESS_IMAGE) {
+     return IREE_HAL_MEMORY_ACCESS_NONE;
+   }
+-  return (iree_any_bit_set(symbol->access, IREE_HAL_AMD_GPU_IMAGE_ACCESS_READ)
+-              ? IREE_HAL_MEMORY_ACCESS_READ
+-              : 0) |
+-         (iree_any_bit_set(symbol->access, IREE_HAL_AMD_GPU_IMAGE_ACCESS_WRITE)
+-              ? IREE_HAL_MEMORY_ACCESS_WRITE
+-              : 0);
++  // A HIP program may write its __constant__ variables between launches
++  // (hipMemcpyToSymbol). They stand in a read-only segment of the image, but
++  // the image itself is mapped for reading and writing.
++  return iree_any_bit_set(symbol->access, IREE_HAL_AMD_GPU_IMAGE_ACCESS_READ |
++                                              IREE_HAL_AMD_GPU_IMAGE_ACCESS_WRITE)
++             ? IREE_HAL_MEMORY_ACCESS_READ | IREE_HAL_MEMORY_ACCESS_WRITE
++             : IREE_HAL_MEMORY_ACCESS_NONE;
+ }
+ 
+ typedef struct iree_hal_amd_gpu_executable_transition_query_t {

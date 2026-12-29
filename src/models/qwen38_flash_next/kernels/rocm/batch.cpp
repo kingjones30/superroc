@@ -673,6 +673,9 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       for (std::size_t i = 0; i < items.size(); ++i) {
         const auto r = final_rows[i];
         const auto copy = [&](float* dst, const float* src, std::size_t width) {
+          // The first rows often stand in their place already.
+          if (dst == src && r == i)
+            return true;
           return Check(hipMemcpyAsync(dst + i * width, src + r * width,
                                       width * sizeof(float),
                                       hipMemcpyDeviceToDevice, stream_),

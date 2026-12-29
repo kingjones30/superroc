@@ -13,6 +13,7 @@ Non-Nix builds must retain the notices of the versions they actually distribute.
 | Component Name | Relationship | License (SPDX) | Pinned Revision / Version | Upstream Source / Location |
 | --- | --- | --- | --- | --- |
 | ROCm / HIP | Linked runtime | `MIT` | ROCm 7.2.3; flake.lock | [ROCm/clr](https://github.com/ROCm/clr) |
+| AMD HRX (libhrx) | Optional runtime library, `lib/hrx` in the Linux archive; built with the two patches in `tools/hrx` | `Apache-2.0` | `ca2bea57ff07ab64cc8ec3b6ce21e08dd39e349b` | [ROCm/hrx-system](https://github.com/ROCm/hrx-system) |
 | hipBLAS | Linked | `MIT` | ROCm 7.2.3; flake.lock | [ROCm/hipBLAS](https://github.com/ROCm/hipBLAS) |
 | hipBLASLt | Linked | `MIT` | ROCm 7.2.3; flake.lock | [ROCm/hipBLASLt](https://github.com/ROCm/hipBLASLt) |
 | rocBLAS | Linked | `MIT` | ROCm 7.2.3; flake.lock | [ROCm/rocBLAS](https://github.com/ROCm/rocBLAS) |

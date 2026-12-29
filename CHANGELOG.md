@@ -6,9 +6,22 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-29
+
+### Added
+
+- `--runtime hrx` (experimental) runs the engine on AMD's HRX runtime instead of HIP, with the same model files and
+  recipes. HIP stays the default. The Linux archive brings the library ([docs/HRX.md](docs/HRX.md)). It reads a
+  27B prompt about 7 % faster on a chip held at 85 W; with more power HIP is as fast or faster.
+
+### Changed
+
+- Models with a DFlash2 drafter load its prompt kernels while the server warms up. The first long prompt no longer waits
+  0.17 s for them (Qwen3.8-27B).
+
 ### Fixed
 
-- The build without a GPU (`-DENGINE_ENABLE_HIP=OFF`) compiles again; 0.27.4 broke it. The published programs are not
+- The build without a GPU (`-DENGINE_ENABLE_HIP=OFF`) compiles again; 0.27.4 broke it. The published programs were not
   affected.
 
 ## [0.27.4] - 2026-12-29

@@ -1,0 +1,14 @@
+--- a/runtime/src/iree/hal/driver/amd/gpu/device.c
++++ b/runtime/src/iree/hal/driver/amd/gpu/device.c
+@@ -247,7 +247,10 @@ void iree_hal_amd_gpu_device_options_initialize(
+       .queue_family_ordinal = UINT32_MAX,
+       .maximum_queue_count = 4,
+       .host_numa_node = UINT32_MAX,
+-      .completion_spin_ns = 1000000000,
++      // Super Roc: one second of reading completion words kept a processor core
++      // busy through every prompt pass; after 50 us the worker waits for the
++      // kernel's event.
++      .completion_spin_ns = 50000,
+       .code_publication_timeout_ms = 60000,
+       .failure_timeout_ms = 30000,
+       .queue = {.ring_byte_length = 0,
