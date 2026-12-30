@@ -838,9 +838,10 @@ SsmControls LaunchSsmControls(const models::QwenLayerWeights& layer,
     }
   }
   if (alpha.type == core::GgmlType::kF32 && beta.type == alpha.type) {
-    LaunchSsmControlRows(alpha.data, beta.data, scratch.decode.normed.data(),
-                         scratch.ssm.alpha.data(), scratch.ssm.beta.data(),
-                         batch_size, hidden_size, time_step_rank, stream);
+    LaunchSsmControlRows(alpha.data, alpha.type, beta.data, beta.type,
+                         scratch.decode.normed.data(), scratch.ssm.alpha.data(),
+                         scratch.ssm.beta.data(), batch_size, hidden_size,
+                         time_step_rank, stream);
     return {scratch.ssm.alpha.data(), scratch.ssm.beta.data(), time_step_rank};
   }
   LaunchVerifyProjection(alpha, scratch.decode.normed.data(),

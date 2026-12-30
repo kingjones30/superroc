@@ -22,7 +22,7 @@
       "description": "Production gfx1151 build; same optimization as the Nix package",
       "inherits": "base",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_BUILD_TYPE": "Release",
         "BUILD_TESTING": "OFF",
         "ENGINE_ENABLE_HIP": "ON"
       }

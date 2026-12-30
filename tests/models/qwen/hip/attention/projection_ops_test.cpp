@@ -7,6 +7,7 @@
 #include <iostream>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -205,9 +206,22 @@ void TestControlRowsMatchOneRow(std::size_t hidden_size) {
           general[c] + row * kControls, kControls, hidden_size);
     }
   }
-  superroc::hip::LaunchSsmControlRows(control_w[0], control_w[1], x,
-                                      together[0], together[1], kRows,
-                                      hidden_size, kControls);
+  superroc::hip::LaunchSsmControlRows(
+      control_w[0], GgmlType::kF32, control_w[1], GgmlType::kF32, x,
+      together[0], together[1], kRows, hidden_size, kControls);
+  // Controls in blocks are refused, not read as floats.
+  bool refused = false;
+  try {
+    superroc::hip::LaunchSsmControlRows(
+        control_w[0], GgmlType::kF32, control_w[1], GgmlType::kQ8_0, x,
+        together[0], together[1], kRows, hidden_size, kControls);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  if (!refused) {
+    std::cerr << "controls in blocks were taken as floats\n";
+    std::exit(1);
+  }
   HIP_CHECK(hipDeviceSynchronize());
   const auto download = [&](const float* device) {
     std::vector<float> values(kRows * kControls);

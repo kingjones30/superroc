@@ -386,8 +386,7 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
 
       if (IsDenseFp5(layer.attn_qkv.type) || IsDenseFp5(layer.attn_gate.type)) {
         // The fused launches do not read ROCmFP5: one projection at a time.
-        // The controls are F32, as the binder requires. Both 141 share one
-        // input coding, as in the check pass.
+        // Both 141 share one input coding, as in the check pass.
         if (IsDenseFp5(layer.attn_qkv.type) &&
             IsDenseFp5(layer.attn_gate.type)) {
           DenseFp5Group({{layer.attn_qkv.data, ssm_scratch.qkv.data(),
@@ -406,10 +405,24 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                                   ssm_scratch.gate.data(), ssm_inner_size,
                                   hidden_size, arena.stream, "attn_gate");
         }
-        LaunchSsmControlRows(layer.ssm_alpha.data, layer.ssm_beta.data,
-                             decode_scratch.normed.data(),
-                             ssm_scratch.alpha.data(), ssm_scratch.beta.data(),
-                             1, hidden_size, time_step_rank, arena.stream);
+        // The controls come as F32 or in blocks like any other projection.
+        if (layer.ssm_alpha.type == core::GgmlType::kF32 &&
+            layer.ssm_beta.type == core::GgmlType::kF32) {
+          LaunchSsmControlRows(
+              layer.ssm_alpha.data, layer.ssm_alpha.type, layer.ssm_beta.data,
+              layer.ssm_beta.type, decode_scratch.normed.data(),
+              ssm_scratch.alpha.data(), ssm_scratch.beta.data(), 1, hidden_size,
+              time_step_rank, arena.stream);
+        } else {
+          LaunchDenseDecodeMember(layer.ssm_alpha.data, layer.ssm_alpha.type,
+                                  decode_scratch.normed.data(),
+                                  ssm_scratch.alpha.data(), time_step_rank,
+                                  hidden_size, arena.stream, "ssm_alpha");
+          LaunchDenseDecodeMember(layer.ssm_beta.data, layer.ssm_beta.type,
+                                  decode_scratch.normed.data(),
+                                  ssm_scratch.beta.data(), time_step_rank,
+                                  hidden_size, arena.stream, "ssm_beta");
+        }
       } else {
         LaunchFusedSSMInputProjections(
             layer.attn_qkv.data, layer.attn_qkv.type, layer.attn_gate.data,

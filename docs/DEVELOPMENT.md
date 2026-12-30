@@ -60,7 +60,7 @@ are not launched through the cache.
 
 | Configure preset | Build type | Contents |
 | --- | --- | --- |
-| `release` | RelWithDebInfo | Production inference with HIP; no tests, no tools |
+| `release` | Release | Production inference with HIP; no tests, no tools |
 | `gpu-test` | RelWithDebInfo + assertions | HIP, tests and development tools |
 | `cpu-test` | RelWithDebInfo | Host-only tests, no HIP |
 | `cpu-sanitizer` | Debug + ASan/UBSan | Host memory and undefined-behavior diagnostics |

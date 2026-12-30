@@ -6,6 +6,24 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-30
+
+### Added
+
+- DFlash2 drafters that read up to eight layers of the model work, for example those for Ornith 1.5 9B and Qwen3.5 9B
+  (Ornith 1.5 9B, three programming jobs on Strix Halo at 85 W: 134 instead of 45 tok/s). Six were the limit.
+
+### Fixed
+
+- Files of the dense Qwen3.5 and Qwen3.8 family with ROCmFP5 attention matrices, such as Qwen3.8 27B COHERENT: passes of
+  one word (no drafter, or none of its words left to check) read two small control matrices in the wrong format, and the
+  answer went wrong from there. Passes of two and more words were right.
+- The Linux archive is compiled with full optimization (`-O3`). The archives before it were compiled with `-O2` and
+  debug data: Qwen4 35B-A3B FAST wrote tool calls 12 to 16 % slower with the 0.28.0 archive than with this one (the same
+  requests on Strix Halo at 85 W), and the program was 330 MB instead of 122 MB.
+- A drafter that reads more layers than the engine keeps is refused when the server starts. Before, the server started and
+  every request failed.
+
 ## [0.28.0] - 2026-12-29
 
 ### Added

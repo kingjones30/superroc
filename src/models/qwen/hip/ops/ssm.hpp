@@ -88,8 +88,10 @@ void LaunchFusedSSMInputProjections(
 /// The F32 alpha and beta products of `rows` rows in one launch. They add
 /// in the order of LaunchFusedSSMInputProjections, so a row gets the bits it
 /// gets when it is decoded alone; the general F32 product adds in another order
-/// and differs in the last bit.
-void LaunchSsmControlRows(const void* alpha_w, const void* beta_w,
+/// and differs in the last bit. Throws std::invalid_argument for other types:
+/// a file may hold the controls in blocks, which are not read here.
+void LaunchSsmControlRows(const void* alpha_w, core::GgmlType alpha_type,
+                          const void* beta_w, core::GgmlType beta_type,
                           const float* x, float* alpha_out, float* beta_out,
                           std::size_t rows, std::size_t hidden_size,
                           std::size_t time_step_rank,

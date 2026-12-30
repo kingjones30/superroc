@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
@@ -361,10 +362,14 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
 
 }  // namespace
 
-void LaunchSsmControlRows(const void* alpha_w, const void* beta_w,
+void LaunchSsmControlRows(const void* alpha_w, core::GgmlType alpha_type,
+                          const void* beta_w, core::GgmlType beta_type,
                           const float* x, float* alpha_out, float* beta_out,
                           std::size_t rows, std::size_t hidden_size,
                           std::size_t time_step_rank, hipStream_t stream) {
+  if (alpha_type != core::GgmlType::kF32 || beta_type != alpha_type) {
+    throw std::invalid_argument("the recurrence controls are not F32");
+  }
   if (rows == 0) {
     return;
   }

@@ -602,6 +602,18 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
     }
     return nullptr;
   }
+  // One place stays free for the final layer that an MTP head reads.
+  if (raw_weights->dflash_config.target_layer_ids.size() >=
+      QwenGpuArena::kMaxTargetLayerTaps) {
+    if (error_msg != nullptr) {
+      const auto taps = raw_weights->dflash_config.target_layer_ids.size();
+      *error_msg = "the drafter reads " + std::to_string(taps) +
+                   " layers of the model, more than the " +
+                   std::to_string(QwenGpuArena::kMaxTargetLayerTaps - 1) +
+                   " this version keeps";
+    }
+    return nullptr;
+  }
 
   std::vector<void*> allocations;
   std::size_t packed_bytes = 0;

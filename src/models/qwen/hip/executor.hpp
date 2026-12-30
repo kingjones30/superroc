@@ -563,8 +563,9 @@ template<typename T>
 /// Preallocated, zero-allocation GPU execution arena on gfx1151.
 class QwenGpuArena {
 public:
-  // Five DFlash2 taps plus the final MTP layer when both stay current.
-  static constexpr std::size_t kMaxTargetLayerTaps = 6;
+  // Eight DFlash2 taps (the 9B drafters) plus the final MTP layer when both
+  // stay current.
+  static constexpr std::size_t kMaxTargetLayerTaps = 9;
   /// Rows whose K-quant expert buffers a session holds at once.
   static constexpr std::size_t kMoeSlotRows = 512;
 

@@ -3643,7 +3643,7 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIP_CHECK(hipMalloc(&d_logits, vocab_size * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_prompt_tokens, std::max<std::size_t>(batch, 2) *
                                               sizeof(std::uint32_t)));
-    // The paired chooser captures five draft taps plus the final MTP row.
+    // The paired chooser captures the draft taps plus the final MTP row.
     // Match SetTargetLayerCapture and the arena memory estimate.
     HIP_CHECK(hipMalloc(&d_target_layer_features,
                         kMaxTargetLayerTaps * hidden_size * sizeof(float)));

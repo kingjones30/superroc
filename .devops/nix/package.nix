@@ -87,7 +87,7 @@ stdenv.mkDerivation {
   ];
 
   cmakeFlags = [
-    "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
+    "-DCMAKE_BUILD_TYPE=Release"
     "-DBUILD_TESTING=OFF"
     "-DSUPERROC_RELEASE_VERSION=${versionLabel}"
     "-DSUPERROC_REVISION=${revision}"
