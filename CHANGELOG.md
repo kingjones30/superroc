@@ -6,6 +6,13 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Fixed
+
+- Lemonade catalog: the six models whose file comes in several parts can be pulled again (NemoChonk Nano 95B,
+  Ornith 1.5 122B, Ling 3.0 Flash, and Qwen3.8 Flash-Next in three versions). Lemonade names such a file after its
+  quantization, our catalog used the file name. `tools/lemonade/check_catalog.py` now looks for the files of every entry
+  the way Lemonade does.
+
 ## [0.28.1] - 2026-12-30
 
 ### Added

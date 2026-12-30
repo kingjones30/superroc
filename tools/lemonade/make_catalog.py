@@ -4,6 +4,7 @@
 Input:  docs/lemonade/library.json
         list of {name, repo, file, mmproj, draft, labels, size_gb,
         superroc_args}; mmproj/draft are "REPO:FILE" strings or null.
+        A split file also has "variant", Lemonade's name for its parts.
 Output: docs/lemonade/catalog.json
         {name: {"checkpoints": {"main": "repo:file", ...},
                 "recipe": "llamacpp", "labels": [...], "size": size_gb}}
@@ -26,13 +27,20 @@ FIELDS = ("name", "repo", "file", "mmproj", "draft", "labels",
 
 
 # Lemonade merges a split GGUF (NAME-00001-of-00002.gguf, ...) into one
-# variant named NAME, and downloads every part of it.
+# variant and downloads every part of it. It names that variant after the
+# quantization in the file name ("Q4_0"), not after the file, as long as no
+# other GGUF of the page has the same one. The library entry says which name
+# it is ("variant"); check_catalog.py compares it with the page.
 _SHARD = re.compile(r"^(.+)[-._]\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 
 
-def lemonade_variant(file_name):
-    match = _SHARD.match(file_name)
-    return match.group(1) if match else file_name
+def lemonade_variant(entry):
+    if not _SHARD.match(entry["file"]):
+        return entry["file"]
+    if not entry.get("variant"):
+        raise SystemExit("split file without a \"variant\" in the library: %s"
+                         % entry["file"])
+    return entry["variant"]
 
 
 def build(library):
@@ -43,7 +51,7 @@ def build(library):
             if field not in entry:
                 raise SystemExit("library entry missing %r: %r" % (field, entry))
         checkpoints = {"main": "%s:%s" % (entry["repo"],
-                                           lemonade_variant(entry["file"]))}
+                                           lemonade_variant(entry))}
         if entry["mmproj"]:
             checkpoints["mmproj"] = entry["mmproj"]
         if entry["draft"]:
