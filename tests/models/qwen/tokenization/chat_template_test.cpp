@@ -241,6 +241,45 @@ void TestMakerOfAFile() {
          "A template without levels");
   Expect(maker("Qwen3.5-9B", "qwen35", "") == MakerModel::kUnspecified,
          "No template, no levels");
+  // Whether thoughts of earlier questions stay is the maker's choice too.
+  Expect(maker("Qwen3.5-9B", "qwen35",
+               "{%- if loop.index0 > ns.last_query_index %}<think>") ==
+             MakerModel::kQwen35,
+         "The rule of the Qwen3.5 template");
+  Expect(maker("Qwen3.6-27B", "qwen35",
+               "{%- if (preserve_thinking is defined and preserve_thinking is "
+               "true) or (loop.index0 > ns.last_query_index) %}<think>") ==
+             MakerModel::kQwen35,
+         "The rule of the Qwen3.6 template");
+  Expect(maker("Qwen3.8-distill", "qwen35",
+               "{%- if preserve_thinking is undefined or preserve_thinking is "
+               "true or loop.index0 > ns.last_query_index %}<think>") ==
+             MakerModel::kUnspecified,
+         "The rule of the Qwen3.8 template keeps them");
+  {
+    using superroc::tokenization::ChatRole;
+    const std::vector<superroc::tokenization::ChatMessage> talk = {
+        {ChatRole::kUser, "One"},
+        {ChatRole::kAssistant, "First", "", "OLD"},
+        {ChatRole::kUser, "Two"}};
+    const auto render = [&](MakerModel model, std::optional<bool> preserve) {
+      return superroc::tokenization::QwenChatTemplate::Render(
+                 talk, superroc::tokenization::ResolveChatOptions(
+                           superroc::MakerProfileOf(model),
+                           {.preserve_thinking = preserve}))
+          .value_or("");
+    };
+    Expect(render(MakerModel::kQwen35, {})
+                   .find("<|im_start|>assistant\nFirst<|im_end|>") !=
+               std::string::npos,
+           "Qwen3.5 leaves an earlier thought and its frame out");
+    Expect(render(MakerModel::kQwen35, true).find("<think>\nOLD\n</think>") !=
+               std::string::npos,
+           "A request keeps it");
+    Expect(
+        render(MakerModel::kUnspecified, {}).find("OLD") != std::string::npos,
+        "Other files keep it");
+  }
   // Without levels the prompt says nothing about one.
   using superroc::tokenization::ChatRole;
   const std::vector<superroc::tokenization::ChatMessage> hello = {

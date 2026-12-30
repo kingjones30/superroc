@@ -1,0 +1,78 @@
+{
+ "schema_version": 1,
+ "services": {
+  "vision-chat": {
+   "kind": "text"
+  }
+ },
+ "variants": {
+  "ud-q4-k-xl-vision-mtp": {
+   "services": {
+    "vision-chat": {
+     "parameters": {
+      "model": {
+       "files": [
+        {
+         "path": "parameter/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+         "format": "gguf",
+         "origin": "@quantized/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
+        },
+        {
+         "path": "parameter/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf",
+         "format": "gguf",
+         "origin": "@quantized/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf"
+        },
+        {
+         "path": "parameter/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf",
+         "format": "gguf",
+         "origin": "@quantized/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf"
+        },
+        {
+         "path": "parameter/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf",
+         "format": "gguf",
+         "origin": "@quantized/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf"
+        }
+       ]
+      },
+      "draft": {
+       "files": [
+        {
+         "path": "parameter/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+         "format": "gguf",
+         "origin": "@quantized/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+        }
+       ]
+      },
+      "vision": {
+       "files": [
+        {
+         "path": "parameter/mmproj-BF16.gguf",
+         "format": "gguf",
+         "origin": "@quantized/mmproj-BF16.gguf"
+        }
+       ]
+      }
+     }
+    }
+   }
+  }
+ },
+ "origins": {
+  "checkpoint": {
+   "kind": "hf",
+   "repository": "Qwen/Qwen3.8-Flash-Next",
+   "revision": "de4b8e4d43b917e7706784d8bb445c9af86a3540"
+  },
+  "quantized": {
+   "kind": "hf",
+   "repository": "unsloth/Qwen3.8-Flash-Next-GGUF",
+   "revision": "d96201194f103c906994f283f504209dc8d2a10c"
+  }
+ },
+ "presets": {
+  "vision-mtp": {
+   "service": "vision-chat",
+   "variant": "ud-q4-k-xl-vision-mtp"
+  }
+ }
+}

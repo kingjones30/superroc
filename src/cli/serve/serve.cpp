@@ -1866,7 +1866,7 @@ int RunServe(std::span<const char* const> args) {
         std::string find_err;
         Bundle bundle = FindBundle(*bundle_model, &find_err);
         if (!find_err.empty()) {
-          std::cerr << "[bundle] " << find_err << "\n";
+          std::cerr << "[bundle] " << BundleCleanText(find_err) << "\n";
         } else {
           const bool has_drafter = ScanRawPresent(
               brow, {"--speculative", "--dflash-model", "--dspark-model",
@@ -1876,31 +1876,41 @@ int RunServe(std::span<const char* const> args) {
           FilterBundleForUserFlags(&bundle, has_drafter, has_tower);
           if (!bundle_auto) {
             if (!has_drafter &&
-                (!full.mtp_model.empty() || !full.dflash_model.empty())) {
+                (!full.mtp_model.empty() || !full.dflash_model.empty() ||
+                 !full.dspark_model.empty())) {
               const std::string hint = BundleHint(full);
               if (!hint.empty())
-                std::cerr << "[bundle] " << hint << "\n";
+                std::cerr << "[bundle] " << BundleCleanText(hint) << "\n";
             }
           } else {
             std::string target_path = BundleTargetPath(*bundle_model);
             if (target_path.empty())
               target_path = *bundle_model;
-            std::cerr << "[bundle] target " << target_path << "\n";
+            std::cerr << "[bundle] target " << BundleCleanText(target_path)
+                      << "\n";
             if (!bundle.mtp_model.empty() && !bundle.dflash_model.empty()) {
-              std::cerr << "[bundle] drafter " << bundle.dflash_model << "\n";
-              std::cerr << "[bundle] drafter " << bundle.mtp_model << "\n";
+              std::cerr << "[bundle] drafter "
+                        << BundleCleanText(bundle.dflash_model) << "\n";
+              std::cerr << "[bundle] drafter "
+                        << BundleCleanText(bundle.mtp_model) << "\n";
             } else if (!bundle.mtp_model.empty())
-              std::cerr << "[bundle] drafter " << bundle.mtp_model << "\n";
+              std::cerr << "[bundle] drafter "
+                        << BundleCleanText(bundle.mtp_model) << "\n";
             else if (!bundle.dflash_model.empty())
-              std::cerr << "[bundle] drafter " << bundle.dflash_model << "\n";
+              std::cerr << "[bundle] drafter "
+                        << BundleCleanText(bundle.dflash_model) << "\n";
+            else if (!bundle.dspark_model.empty())
+              std::cerr << "[bundle] drafter "
+                        << BundleCleanText(bundle.dspark_model) << "\n";
             else
               std::cerr << "[bundle] drafter none\n";
             if (!bundle.mmproj.empty())
-              std::cerr << "[bundle] tower " << bundle.mmproj << "\n";
+              std::cerr << "[bundle] tower " << BundleCleanText(bundle.mmproj)
+                        << "\n";
             else
               std::cerr << "[bundle] tower none\n";
             for (const std::string& note : bundle.notes) {
-              std::cerr << "[bundle] " << note << "\n";
+              std::cerr << "[bundle] " << BundleCleanText(note) << "\n";
             }
             if (!bundle.mtp_model.empty() && !bundle.dflash_model.empty()) {
               bundle_owned.push_back("--speculative");
@@ -1919,6 +1929,11 @@ int RunServe(std::span<const char* const> args) {
               bundle_owned.push_back("dflash2");
               bundle_owned.push_back("--dflash-model");
               bundle_owned.push_back(bundle.dflash_model);
+            } else if (!bundle.dspark_model.empty()) {
+              bundle_owned.push_back("--speculative");
+              bundle_owned.push_back("dspark");
+              bundle_owned.push_back("--dspark-model");
+              bundle_owned.push_back(bundle.dspark_model);
             }
             if (!bundle.mmproj.empty()) {
               bundle_owned.push_back("--mmproj");

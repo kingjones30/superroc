@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -18,6 +19,8 @@
 #include "src/cli/device_gate.hpp"
 #include "src/cli/diagnose/diagnose.h"
 #include "src/cli/eval/eval.hpp"
+#include "src/cli/fetch/fetch.hpp"
+#include "src/cli/fetch/fetch_plan.hpp"
 #include "src/cli/gpu_runtime.hpp"
 #include "src/cli/logits/logits.hpp"
 #include "src/cli/prompt/prompt.hpp"
@@ -86,6 +89,7 @@ void print_help(std::string_view program_name) {
       << "  serve          Start the OpenAI-compatible HTTP server\n"
       << "  prompt         Execute one prompt request and exit\n"
       << "  chat           Start an interactive terminal conversation\n"
+      << "  fetch          Download a Loom page for local use\n"
       << "  quality-capture  Capture Qwen4 probabilities for v2 scoring\n"
       << "  logits         Write every logit row of every text\n"
       << "  bench          Benchmark prompt processing and token generation\n"
@@ -101,6 +105,85 @@ void print_help(std::string_view program_name) {
       << "Options:\n"
       << "  -h, --help     Print help\n"
       << "  -v, --version  Print version\n";
+}
+
+bool IsLoomPage(const std::string& value) {
+  return value.size() > 5 && value.compare(0, 5, "loom:") == 0;
+}
+
+// `-m loom:OWNER/PAGE[#PRESET]` names a page `superroc fetch` put on disk:
+// rewrite it to the loom-gguf: spec of that folder, or say the one command
+// that fetches it. Returns the process exit code; 0 leaves every model spec
+// ready for the command line.
+int ResolveLoomModels(std::vector<std::string>* words) {
+  if (words->size() < 2 || (*words)[1] == "fetch")
+    return 0;
+  // recipe and bench also take the model as a bare argument, as they take
+  // `loom-gguf:PACKAGE` there.
+  const bool positional_model =
+      (*words)[1] == "recipe" || (*words)[1] == "bench";
+  constexpr std::string_view kInline = "--model=";
+  // The loom-gguf spec of a fetched page, or the fetch command to run.
+  const auto rewrite = [](const std::string& value,
+                          std::string* rewritten) -> int {
+    superroc::cli::fetch::PageSpec spec;
+    std::string err;
+    if (!superroc::cli::fetch::ParseModelSpec(value, &spec, &err)) {
+      std::cerr << "Error: " << err << "\n";
+      return 2;
+    }
+    const std::filesystem::path dir = superroc::cli::fetch::PageDir(spec);
+    if (!std::filesystem::is_regular_file(dir / "model.json")) {
+      std::cerr << "Error: loom:" << spec.id()
+                << " is not fetched yet. Fetch it with:\n  "
+                << spec.fetch_command() << "\n";
+      return 2;
+    }
+    const std::string preset =
+        spec.has_preset ? spec.preset
+                        : superroc::cli::fetch::ReadFetchedPreset(dir);
+    *rewritten = "loom-gguf:" + dir.string();
+    if (!preset.empty())
+      *rewritten += "#" + preset;
+    return 0;
+  };
+  std::vector<std::string> out;
+  out.reserve(words->size());
+  for (std::size_t i = 0; i < words->size(); ++i) {
+    const std::string& word = (*words)[i];
+    const bool split = word == "-m" || word == "--model";
+    const bool inline_form = !split && word.starts_with(kInline);
+    if (!split && !inline_form) {
+      if (positional_model && i > 0 && IsLoomPage(word)) {
+        std::string rewritten;
+        if (const int failed = rewrite(word, &rewritten); failed != 0)
+          return failed;
+        out.push_back(std::move(rewritten));
+        continue;
+      }
+      out.push_back(word);
+      continue;
+    }
+    if (split && i + 1 >= words->size()) {
+      out.push_back(word);
+      continue;
+    }
+    const std::string value =
+        split ? (*words)[i + 1] : word.substr(kInline.size());
+    if (!IsLoomPage(value)) {
+      out.push_back(word);
+      continue;
+    }
+    std::string rewritten;
+    if (const int failed = rewrite(value, &rewritten); failed != 0)
+      return failed;
+    out.emplace_back("--model");
+    out.push_back(std::move(rewritten));
+    if (split)
+      ++i;
+  }
+  *words = std::move(out);
+  return 0;
 }
 
 int run(std::span<const char* const> args) {
@@ -139,6 +222,9 @@ int run(std::span<const char* const> args) {
     }
     const std::string_view sub = options[1];
     const std::array<const char*, 1> help_flag = {"--help"};
+    if (sub == "fetch") {
+      return superroc::cli::RunFetch(help_flag);
+    }
     if (sub == "serve") {
       if (options.size() > 2) {
         const std::array<const char*, 2> serve_help_flags = {options[2],
@@ -205,6 +291,10 @@ int run(std::span<const char* const> args) {
   }
 #endif
   superroc::cli::PrintStartupBanner(kSuperROCReleaseVersion, options);
+
+  if (first_arg == "fetch") {
+    return superroc::cli::RunFetch(options.subspan(1));
+  }
 
   if (first_arg == "probe") {
     return superroc::cli::RunProbe(options.subspan(1));
@@ -295,6 +385,10 @@ int main(int argc, char* argv[]) {
   if (const int failed = superroc::cli::ApplyGpuRuntime(
           {argv, static_cast<std::size_t>(argc)}, &kept);
       failed != 0)
+    return failed;
+  // `-m loom:OWNER/PAGE[#PRESET]` resolves before the recipe pre-scan, which
+  // reads the model's switches from the fetched package.
+  if (const int failed = ResolveLoomModels(&kept); failed != 0)
     return failed;
   std::vector<const char*> words;
   for (const std::string& word : kept)

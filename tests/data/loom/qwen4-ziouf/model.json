@@ -1,0 +1,59 @@
+{
+ "schema_version": 1,
+ "services": {
+  "chat": {
+   "kind": "text"
+  }
+ },
+ "variants": {
+  "gguf": {
+   "services": {
+    "chat": {
+     "parameters": {
+      "model": {
+       "files": [
+        {
+         "path": "parameter/Qwen4-35B-A3B-Q4_K_M.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/Qwen4-35B-A3B-Q4_K_M.gguf"
+        },
+        {
+         "path": "parameter/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+         "format": "gguf",
+         "origin": "@quantized/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+        }
+       ]
+      },
+      "vision": {
+       "files": [
+        {
+         "path": "parameter/mmproj-Qwen4-35B-A3B-BF16.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/mmproj-Qwen4-35B-A3B-BF16.gguf"
+        }
+       ]
+      }
+     }
+    }
+   }
+  }
+ },
+ "origins": {
+  "checkpoint": {
+   "kind": "hf",
+   "repository": "loom-fun/Qwen4-35B-A3B-GGUF",
+   "revision": "900d704785a9c33062361bf7d773655f99d30fe6"
+  },
+  "quantized": {
+   "kind": "hf",
+   "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+  }
+ },
+ "presets": {
+  "chat": {
+   "service": "chat",
+   "variant": "gguf"
+  }
+ }
+}

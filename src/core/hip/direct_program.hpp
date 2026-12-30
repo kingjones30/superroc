@@ -92,6 +92,25 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+/// Launches and groups of a pass whose graph has its real dependencies.
+struct GraphGroups {
+  std::size_t launches{0};
+  std::size_t groups{0};
+};
+
+/// True where passes run as graphs with their real dependencies: on AMD's HRX
+/// runtime, unless SUPERROC_GRAPH_GROUPS=0 or SUPERROC_DIRECT_QUEUE is 0 or 1.
+[[nodiscard]] bool GroupsGraphs();
+
+/// Replaces the one chain of a captured `graph` by the dependencies its
+/// launches really have, with the rule DirectProgram uses. The runtime then
+/// runs launches of one group side by side. Call it before the graph is
+/// instantiated. On false `why` says why; the graph is unchanged when
+/// `out->launches` is 0 and must not run otherwise.
+[[nodiscard]] bool GroupGraph(hipGraph_t graph, const DirectNotes& notes,
+                              hipStream_t stream, GraphGroups* out,
+                              std::string* why);
+
 }  // namespace superroc::hip
 #endif  // ENGINE_ENABLE_HIP
 

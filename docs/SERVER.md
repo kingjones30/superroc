@@ -731,6 +731,8 @@ levels are the ones that the maker's own chat template knows, weakest first.
 | Agent Venus 35B | low, high, xhigh | xhigh | yes |
 | Qwen3.8 27B, Flash-Next | low, medium, xhigh | xhigh | yes |
 | Qwen3.8 files whose template has no levels | - | on | yes |
+| Qwen3.5, Qwen3.6 | - | on | yes |
+| Qwen3.5 27B, Qwen3.6 27B | - | on | yes |
 | Gemma 4 | - | off | yes |
 | Muse Glimmer 1.5 | low, medium, high, xhigh | low (maker: xhigh) | no |
 | Muse Glimmer 1.0 | low, medium, high, xhigh | low (maker: high) | no |

@@ -23,13 +23,18 @@ MakerModel QwenModel(const core::GgufReader& reader,
   // that has the setting, pinned or reworded, says that the model was.
   if (text.find("reasoning_effort") != std::string_view::npos)
     return MakerModel::kQwen38;
-  if (core::IsModelFamily(architecture, core::ModelFamilyId::kQwen4Exp))
-    return MakerModel::kQwen38NoLevels;
+  // Qwen3.5 and Qwen3.6 write a thought only behind the last question. The
+  // Qwen3.8 template keeps the old ones unless a request says otherwise.
+  const bool drops_old_thoughts =
+      text.find("last_query_index") != std::string_view::npos &&
+      text.find("preserve_thinking is undefined") == std::string_view::npos;
   const auto config = reader.ExtractModelConfig();
-  return config && config->num_layers == 64 && config->hidden_size == 5120 &&
-                 config->vocab_size == 248320
-             ? MakerModel::kQwen38NoLevels
-             : MakerModel::kUnspecified;
+  if (core::IsModelFamily(architecture, core::ModelFamilyId::kQwen4Exp) ||
+      (config && config->num_layers == 64 && config->hidden_size == 5120 &&
+       config->vocab_size == 248320))
+    return drops_old_thoughts ? MakerModel::kQwen35Size27B
+                              : MakerModel::kQwen38NoLevels;
+  return drops_old_thoughts ? MakerModel::kQwen35 : MakerModel::kUnspecified;
 }
 
 }  // namespace

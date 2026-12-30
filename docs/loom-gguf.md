@@ -2,6 +2,21 @@
 
 Use the explicit `loom-gguf:` prefix to select **Super Roc native inference** on a Loom package's text target. This mode never executes a Loom source program or compiled artifact. It uses the GGUF's metadata, tokenizer and weights plus Super Roc's own architecture implementation. Responses, features and performance may differ from the package's Loom implementation.
 
+## Run a Loom page
+
+One fetch, then one command:
+
+```sh
+superroc fetch loom:OWNER/PAGE
+superroc serve llm -m loom:OWNER/PAGE
+```
+
+`fetch` reads the page's `model.json` and its `tokenizer.json` when there is one; it never takes the program or any other `*.loom` file. It chooses the page's text preset (`--preset NAME` when the card has several) and downloads that preset's weights, drafters and picture from the origins the card names, from huggingface.co only. It lists the files with their size and origin, the total and the free space, and asks `Download? [y/N]` unless `--yes` is given; it stops when the free space minus the total would fall below 5 GB. Files are written as `FILE.part`, resumed with a range request, checked by size and sha256, and only then renamed. The folder is `${SUPERROC_MODEL_DIR:-~/.local/share/superroc/models}/loom/OWNER--PAGE` unless `--dir` names another one, and its `superroc-fetch.json` records the page, the commit, the preset and every file's digest. Set `HF_TOKEN` to send a token; it goes to huggingface.co only and is never printed.
+
+`-m loom:OWNER/PAGE` (add `#PRESET` to choose another preset) is accepted wherever `-m loom-gguf:` is, and `recipe` and `bench` take it as their bare model argument, as they take `loom-gguf:`. It means `loom-gguf:` on the fetched folder with the preset recorded there, and makes no network request. When the page is not fetched yet, the command prints the exact `superroc fetch` line to run.
+
+From the card the server takes the preset's target files, a declared `mtp-*.gguf` sidecar, its drafter and its picture, and loads the drafters and towers the engine knows beside the model. It does not run the page's program, and it does not apply the card's sampling, context, tokenizer or service settings: the engine's defaults and flags apply. `--speculative`, `--mtp-model`, `--dflash-model`, `--dspark-model` and `--mmproj` still win over what the card contributes.
+
 ## Usage
 
 Point the prefix at the package directory or its `model.json`. Install or stage the publisher's target weights under the paths declared in the card first. The adapter reads files locally. It makes no network requests and does not materialize another copy.
@@ -30,3 +45,5 @@ The importer itself applies no Loom sampling, context, chat template, tokenizer,
 ## Test
 
 The existing CPU target `gguf_reader_test` covers synthetic ordinary and split GGUFs, disambiguation, target and sidecar separation, path boundaries, malformed cards and unchanged ordinary loading. In a configured test build run `ctest -R '^gguf_reader_test$' --output-on-failure`.
+
+`loom_fetch_test` runs the fetch plan on cut-down copies of real cards: preset choice, file lists with origins, path and name refusals, digest and resume decisions, and the declared MTP sidecar. It needs no network. `bundle_test` covers the declared MTP companion beside the model. Run `ctest -R '^(loom_fetch_test|bundle_test)$' --output-on-failure`.

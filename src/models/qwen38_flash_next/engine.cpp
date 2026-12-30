@@ -350,12 +350,12 @@ void LfnTraceDraft(std::int32_t token, const MtpCandidateLogits& candidates,
     return;
   }
   static int shown = 0;
-  if (shown >= 32) {
+  if (shown >= 100000) {
     return;
   }
   ++shown;
   const std::size_t k = std::min<std::size_t>(10, candidates.size);
-  std::fprintf(stderr, "LFN_DRAFT step=%d token=%d p10=%.4f %s", shown, token,
+  std::fprintf(stderr, "LFN_DRAFT step=%d token=%d p10=%.6f %s", shown, token,
                top_p, skip ? "skip" : "keep");
   if (k > 0) {
     const float max_l = candidates.logits[0];

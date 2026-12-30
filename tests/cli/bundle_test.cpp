@@ -575,6 +575,42 @@ void TestNemochonkTowerType() {
   }
 }
 
+void TestDeclaredMtpSidecar() {
+  // A card that lists a normal model file and then an mtp-*.gguf: the first
+  // is the model, the second is its MTP companion even when the directory scan
+  // would not take it (here its embedding width does not match the target).
+  const fs::path dir = MakeTempDir("pkg-mtp-sidecar");
+  MakeTarget(dir / "Qwen4-35B-A3B-Q4_K_M.gguf");
+  MakeMtp(dir / "mtp-Qwen4-35B-A3B-Q8_0.gguf", 1024);
+  WriteCard(
+      dir,
+      SvcCard("[{\"path\":\"Qwen4-35B-A3B-Q4_K_M.gguf\",\"format\":\"gguf\"},"
+              "{\"path\":\"mtp-Qwen4-35B-A3B-Q8_0.gguf\",\"format\":"
+              "\"gguf\"}]",
+              ""));
+  std::string err;
+  const auto package =
+      superroc::core::loom_gguf::ResolvePackage("loom-gguf:" + dir.string());
+  Expect(package.target.size() == 1 &&
+             package.target.front() == dir / "Qwen4-35B-A3B-Q4_K_M.gguf",
+         "the model file stays the only target");
+  Expect(package.mtp.size() == 1 &&
+             package.mtp.front() == dir / "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+         "the trailing mtp-*.gguf is the declared MTP sidecar");
+  superroc::cli::Bundle bundle =
+      superroc::cli::FindBundle("loom-gguf:" + dir.string(), &err);
+  Expect(err.empty(), "declared sidecar bundle reads: " + err);
+  Expect(bundle.mtp_model == (dir / "mtp-Qwen4-35B-A3B-Q8_0.gguf").string(),
+         "FindBundle takes the declared MTP companion");
+  Expect(bundle.dflash_model.empty() && bundle.dspark_model.empty(),
+         "no other drafter chosen");
+  Expect(superroc::cli::BundleTargetPath("loom-gguf:" + dir.string()) ==
+             (dir / "Qwen4-35B-A3B-Q4_K_M.gguf").string(),
+         "the model is the first declared file");
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 int main() {
   TestPackageMtpTowerChosen();
   TestPackageMissingDrafter();
@@ -592,6 +628,7 @@ int main() {
   TestQwen4ExpPairBoth();
   TestQwen3PairMtpOnly();
   TestResolveUnchanged();
+  TestDeclaredMtpSidecar();
   if (g_failures == 0) {
     std::cout << "All bundle tests passed (" << g_checks << " checks)\n";
     return 0;

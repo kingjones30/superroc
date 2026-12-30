@@ -8560,10 +8560,31 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
         return false;
       }
       RecordedPass recorded;
+      const bool grouped = superroc::hip::GroupsGraphs();
+      if (grouped) {
+        std::string why;
+        superroc::hip::GraphGroups found;
+        const bool done =
+            superroc::hip::GroupGraph(captured, notes, stream_, &found, &why);
+        if (!done && found.launches != 0) {
+          (void)hipGraphDestroy(captured);
+          *error_msg = "graph groups: " + why;
+          return false;
+        }
+        if (!done)
+          std::fprintf(stderr, "GRAPH_GROUPS key=%llx stays a chain: %s\n",
+                       static_cast<unsigned long long>(key), why.c_str());
+        else if (core::GetEnv("SUPERROC_DIRECT_QUEUE_TRACE") != nullptr)
+          std::fprintf(stderr,
+                       "GRAPH_GROUPS key=%llx launches=%zu groups=%zu\n",
+                       static_cast<unsigned long long>(key), found.launches,
+                       found.groups);
+      }
       const bool instantiated = Check(
           hipGraphInstantiate(&recorded.exec, captured, nullptr, nullptr, 0),
           "graph instantiate", error_msg);
-      if (instantiated && superroc::hip::DirectProgram::Mode() != 0) {
+      if (instantiated && !grouped &&
+          superroc::hip::DirectProgram::Mode() != 0) {
         std::string why;
         recorded.direct =
             superroc::hip::DirectProgram::Build(captured, notes, stream_, &why);

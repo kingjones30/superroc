@@ -1,0 +1,36 @@
+{
+ "schema_version": 1,
+ "services": {
+  "chat": {
+   "kind": "text"
+  }
+ },
+ "variants": {
+  "gguf": {
+   "services": {
+    "chat": {
+     "parameters": {
+      "model": {
+       "files": [
+        {
+         "path": "parameter/granite-4.0-h-tiny-Q4_K_M.gguf",
+         "format": "gguf"
+        }
+       ]
+      }
+     }
+    }
+   }
+  }
+ },
+ "presets": {
+  "chat": {
+   "service": "chat",
+   "variant": "gguf"
+  },
+  "chat-8gb": {
+   "service": "chat",
+   "variant": "gguf"
+  }
+ }
+}

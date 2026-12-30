@@ -1,0 +1,79 @@
+{
+ "schema_version": 1,
+ "services": {
+  "chat": {
+   "kind": "text"
+  },
+  "chat-r9700": {
+   "kind": "text"
+  }
+ },
+ "variants": {
+  "gguf": {
+   "services": {
+    "chat": {
+     "parameters": {
+      "model": {
+       "files": [
+        {
+         "path": "parameter/Qwen4-35B-A3B-Q4_K_M.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/Qwen4-35B-A3B-Q4_K_M.gguf"
+        },
+        {
+         "path": "parameter/mtp-Qwen4-35B-A3B-Q4_K_M.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/mtp-Qwen4-35B-A3B-Q4_K_M.gguf"
+        }
+       ]
+      },
+      "vision": {
+       "files": [
+        {
+         "path": "parameter/mmproj-Qwen4-35B-A3B-BF16.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/mmproj-Qwen4-35B-A3B-BF16.gguf"
+        }
+       ]
+      }
+     }
+    },
+    "chat-r9700": {
+     "parameters": {
+      "model": {
+       "files": [
+        {
+         "path": "parameter/Qwen4-35B-A3B-Q4_K_M.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/Qwen4-35B-A3B-Q4_K_M.gguf"
+        },
+        {
+         "path": "parameter/mtp-Qwen4-35B-A3B-Q4_K_M.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/mtp-Qwen4-35B-A3B-Q4_K_M.gguf"
+        }
+       ]
+      }
+     }
+    }
+   }
+  }
+ },
+ "origins": {
+  "checkpoint": {
+   "kind": "hf",
+   "repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+   "revision": "139730111990ae9f6dee8c4660d15a3b7a127c95"
+  }
+ },
+ "presets": {
+  "chat": {
+   "service": "chat",
+   "variant": "gguf"
+  },
+  "chat-r9700": {
+   "service": "chat-r9700",
+   "variant": "gguf"
+  }
+ }
+}

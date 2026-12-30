@@ -647,7 +647,7 @@ bool NoAnswerReserve(std::size_t reply_tokens,
                      const ReasoningOptions& options) {
   if (reply_tokens == 0 || reply_tokens >= kLeastReply ||
       options.budget_tokens.value_or(reply_tokens) < reply_tokens ||
-      !options.maker || options.maker->model == MakerModel::kUnspecified ||
+      !options.maker || IsUnnamedMaker(options.maker->model) ||
       options.maker->model == MakerModel::kNeverThinks)
     return false;
   return !ApplyThinking(*options.maker, options).off;

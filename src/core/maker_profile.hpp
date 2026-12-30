@@ -25,6 +25,10 @@ enum class MakerModel : std::uint8_t {
   kQwen38,
   /// A Qwen3.8 or Flash-Next file whose own template has no levels.
   kQwen38NoLevels,
+  /// Files with the template of Qwen3.5 or Qwen3.6, which leaves the thoughts
+  /// of earlier questions out: any size, and the size of the 27B.
+  kQwen35,
+  kQwen35Size27B,
   kGemma4,
   kGlimmer15,
   kGlimmer1,
@@ -81,6 +85,9 @@ struct MakerProfile {
   std::optional<MakerSampling> sampling_off{};
   /// These values win over the ones in the model file.
   bool sampling_over_file{false};
+  /// The template leaves the thoughts of earlier questions out unless a
+  /// request says `preserve_thinking`.
+  bool drops_old_thoughts{false};
 
   [[nodiscard]] std::span<const MakerLevel> Levels() const noexcept;
   /// Null for a word that is none of the levels.
@@ -89,6 +96,11 @@ struct MakerProfile {
   /// empty; a word that is no level comes back as it is.
   [[nodiscard]] std::string_view Written(std::string_view word) const noexcept;
 };
+
+/// The table says nothing about this model beyond its template.
+[[nodiscard]] constexpr bool IsUnnamedMaker(MakerModel model) noexcept {
+  return model == MakerModel::kUnspecified || model == MakerModel::kQwen35;
+}
 
 [[nodiscard]] std::span<const MakerProfile> MakerProfiles() noexcept;
 [[nodiscard]] const MakerProfile& MakerProfileOf(MakerModel model) noexcept;

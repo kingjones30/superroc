@@ -14,6 +14,7 @@ namespace superroc::hip {
 struct LaunchAccess {
   std::uintptr_t region;
   bool writes;
+  std::uintptr_t address{0};  // inside the region, for traces
 };
 
 /// What the order of a launch depends on.

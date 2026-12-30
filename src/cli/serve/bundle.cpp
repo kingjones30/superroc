@@ -8,6 +8,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/loom_gguf.hpp"
+#include "src/core/speculative/draft_capabilities.hpp"
 
 namespace superroc::cli {
 namespace {
@@ -104,12 +105,14 @@ void FilterBundleForUserFlags(Bundle* bundle, bool has_drafter_flag,
   if (bundle == nullptr)
     return;
   if (has_drafter_flag &&
-      (!bundle->mtp_model.empty() || !bundle->dflash_model.empty())) {
+      (!bundle->mtp_model.empty() || !bundle->dflash_model.empty() ||
+       !bundle->dspark_model.empty())) {
     bundle->notes.push_back(
         "drafter not added: --speculative/--dflash-model/--dspark-model/"
         "--mtp-model/--draft-tokens present");
     bundle->mtp_model.clear();
     bundle->dflash_model.clear();
+    bundle->dspark_model.clear();
   }
   if (has_tower_flag && !bundle->mmproj.empty()) {
     bundle->notes.push_back("tower not added: --mmproj present");
@@ -123,6 +126,8 @@ std::string BundleHint(const Bundle& bundle) {
     path = bundle.mtp_model;
   else if (!bundle.dflash_model.empty())
     path = bundle.dflash_model;
+  else if (!bundle.dspark_model.empty())
+    path = bundle.dspark_model;
   else
     return {};
   const std::string name = fs::path(path).filename().string();
@@ -152,6 +157,7 @@ Bundle FindBundle(const std::string& model_spec, std::string* error) {
     return out;
   }
   std::vector<fs::path> candidates;
+  std::string declared_mtp;
   if (IsLoomSpec(model_spec)) {
     core::loom_gguf::Package package;
     try {
@@ -162,6 +168,8 @@ Bundle FindBundle(const std::string& model_spec, std::string* error) {
       return out;
     }
     candidates = package.companions;
+    if (!package.mtp.empty())
+      declared_mtp = package.mtp.front().string();
   } else {
     const fs::path model_path(model_spec);
     fs::path dir;
@@ -273,6 +281,7 @@ Bundle FindBundle(const std::string& model_spec, std::string* error) {
 
   std::vector<Pick> mtp_cands;
   std::vector<Pick> dflash_cands;
+  std::vector<Pick> dspark_cands;
   std::vector<Pick> tower_cands;
   for (const fs::path& cand_path : candidates) {
     const std::string cand_str = cand_path.string();
@@ -310,10 +319,29 @@ Bundle FindBundle(const std::string& model_spec, std::string* error) {
       tower_cands.push_back(pick);
       continue;
     }
-    if (EndsWith(arch, "dflash2")) {
-      const std::string prefix = StripDflashSuffix(arch);
+    // The drafters the DFlash-2 and DSpark loaders read: `qwen3_dflash2`
+    // (stock) and `dflash` (the publisher's own DFlash-2, and the Inkling
+    // DSpark sidecar). Neither needs new drafter code, only the bundle entry.
+    const bool stock_dflash2 = EndsWith(arch, "dflash2");
+    if (stock_dflash2 || arch == "dflash") {
+      const std::string prefix =
+          stock_dflash2 ? StripDflashSuffix(arch) : std::string("dflash");
       if (prefix.empty()) {
         out.notes.push_back("skipped " + cand_file + ": bad dflash2 arch");
+        continue;
+      }
+      const bool is_dspark =
+          arch == "dflash" &&
+          (reader->GetMetadataBool("dflash.has_markov_context")
+               .value_or(false) ||
+           reader->HasTensor("dspark_fuse.weight"));
+      if (is_dspark) {
+        if (!speculative::DraftCapabilitiesFor(target_arch).dspark) {
+          out.notes.push_back("skipped " + cand_file +
+                              ": target has no DSpark drafting");
+          continue;
+        }
+        dspark_cands.push_back(pick);
         continue;
       }
       const auto cand_embed = MetaU64(*reader, prefix + ".embedding_length");
@@ -384,8 +412,30 @@ Bundle FindBundle(const std::string& model_spec, std::string* error) {
   Pick* tower = choose(tower_cands, "towers");
   Pick* mtp = choose(mtp_cands, "drafters");
   Pick* dflash = choose(dflash_cands, "drafters");
+  Pick* dspark = choose(dspark_cands, "drafters");
   if (tower != nullptr)
     out.mmproj = tower->path;
+  if (!declared_mtp.empty()) {
+    // The card names this file as the MTP drafter of the target. It wins over
+    // a sidecar the directory scan found, and a DFlash-2 drafter stays beside
+    // it only on qwen4exp, which drafts with both.
+    out.mtp_model = declared_mtp;
+    if (mtp != nullptr && mtp->path != declared_mtp)
+      out.notes.push_back("chose declared MTP sidecar " +
+                          fs::path(declared_mtp).filename().string());
+    if (dflash != nullptr) {
+      if (target_arch == "qwen4exp") {
+        out.dflash_model = dflash->path;
+      } else {
+        out.notes.push_back("skipped " + dflash->file +
+                            ": MTP drafter preferred");
+      }
+    }
+    if (dspark != nullptr)
+      out.notes.push_back("skipped " + dspark->file +
+                          ": MTP drafter preferred");
+    return out;
+  }
   // A qwen4exp target with both sidecars drafts with both
   // (--speculative dflash2+mtp); every other family keeps the MTP-preferred
   // rule.
@@ -396,8 +446,14 @@ Bundle FindBundle(const std::string& model_spec, std::string* error) {
     out.mtp_model = mtp->path;
     for (const Pick& p : dflash_cands)
       out.notes.push_back("skipped " + p.file + ": MTP drafter preferred");
+    for (const Pick& p : dspark_cands)
+      out.notes.push_back("skipped " + p.file + ": MTP drafter preferred");
   } else if (dflash != nullptr) {
     out.dflash_model = dflash->path;
+    for (const Pick& p : dspark_cands)
+      out.notes.push_back("skipped " + p.file + ": DFlash-2 drafter preferred");
+  } else if (dspark != nullptr) {
+    out.dspark_model = dspark->path;
   }
   return out;
 }

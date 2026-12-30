@@ -64,7 +64,8 @@ void FindAccesses(Command* command,
         continue;
       const auto base = allocation(address);
       if (base != 0)
-        command->needs.accesses.push_back({base, !pointer || argument.writes});
+        command->needs.accesses.push_back(
+            {base, !pointer || argument.writes, address});
       else if (pointer)
         command->needs.unknown = true;
     }
@@ -101,9 +102,13 @@ std::size_t Schedule(std::vector<Command>* commands) {
       at += command.overlap ? 0 : 1;
       std::string text = command.needs.unknown ? " unknown" : "";
       for (const auto& access : command.needs.accesses) {
-        char word[32];
-        std::snprintf(word, sizeof(word), " %c%llx", access.writes ? 'w' : 'r',
-                      static_cast<unsigned long long>(access.region));
+        char word[56];
+        std::snprintf(word, sizeof(word), " %c%llx+%llx",
+                      access.writes ? 'w' : 'r',
+                      static_cast<unsigned long long>(access.region),
+                      static_cast<unsigned long long>(
+                          access.address != 0 ? access.address - access.region
+                                              : 0));
         text += word;
       }
       std::fprintf(stderr, "DIRECT_TRACE %zu %s%s\n", at,
@@ -431,6 +436,166 @@ bool DirectProgram::Wait(std::string* error) {
     return false;
   }
   impl_->running = false;
+  return true;
+}
+
+bool GroupsGraphs() {
+  static const bool on = [] {
+    const char* text = core::GetEnv("SUPERROC_GRAPH_GROUPS");
+    const bool off = text != nullptr && std::string_view(text) == "0";
+    return !off && DirectProgram::Mode() == 2 && detail::OnHrx();
+  }();
+  return on;
+}
+
+namespace {
+
+/// The kernel arguments of a graph node as the runtime keeps them: one packed
+/// buffer. An array of pointers, as HIP gives it, is filled in by hand.
+bool ReadArguments(const hipKernelNodeParams& params, Command* command,
+                   std::string* why) {
+  if (params.kernelParams != nullptr)
+    return detail::FillArguments(command, params.kernelParams, why);
+  const void* buffer = nullptr;
+  std::size_t bytes = 0;
+  for (void* const* at = params.extra;
+       at != nullptr && *at != HIP_LAUNCH_PARAM_END; at += 2) {
+    if (*at == HIP_LAUNCH_PARAM_BUFFER_POINTER)
+      buffer = at[1];
+    else if (*at == HIP_LAUNCH_PARAM_BUFFER_SIZE)
+      bytes = *static_cast<const std::size_t*>(at[1]);
+    else
+      break;
+  }
+  std::size_t needed = 0;
+  for (const auto& argument : command->kernel->arguments) {
+    if (!argument.kind.starts_with("hidden_"))
+      needed = std::max<std::size_t>(needed, argument.offset + argument.size);
+  }
+  if (needed != 0 && (buffer == nullptr || bytes < needed)) {
+    *why = "a kernel node has no readable arguments";
+    return false;
+  }
+  command->arguments.assign(
+      std::max<std::size_t>(command->kernel->kernarg, needed), 0);
+  if (needed != 0)
+    std::memcpy(command->arguments.data(), buffer, needed);
+  return true;
+}
+
+}  // namespace
+
+bool GroupGraph(hipGraph_t graph, const DirectNotes& notes, hipStream_t stream,
+                GraphGroups* out, std::string* why) {
+  std::size_t count = 0;
+  if (hipGraphGetNodes(graph, nullptr, &count) != hipSuccess || count == 0) {
+    *why = "the graph has no readable nodes";
+    return false;
+  }
+  std::vector<hipGraphNode_t> nodes(count);
+  if (hipGraphGetNodes(graph, nodes.data(), &count) != hipSuccess ||
+      count != nodes.size()) {
+    *why = "the graph's nodes cannot be read";
+    return false;
+  }
+  std::deque<Kernel> kernels;
+  std::unordered_map<const void*, const Kernel*> by_function;
+  std::unordered_map<std::uintptr_t, std::uintptr_t> known;
+  std::vector<LaunchNeeds> needs(count);
+  auto copy = notes.copies().begin();
+  for (std::size_t i = 0; i < count; ++i) {
+    hipGraphNode_t before[2]{};
+    std::size_t depends = 2;
+    if (hipGraphNodeGetDependencies(nodes[i], before, &depends) != hipSuccess ||
+        depends != (i == 0 ? 0U : 1U) || (i != 0 && before[0] != nodes[i - 1])) {
+      *why = "the graph is not one chain at node " + std::to_string(i);
+      return false;
+    }
+    hipGraphNodeType type{};
+    if (hipGraphNodeGetType(nodes[i], &type) != hipSuccess) {
+      *why = "a node has no type";
+      return false;
+    }
+    if (type == hipGraphNodeTypeKernel) {
+      hipKernelNodeParams params{};
+      if (hipGraphKernelNodeGetParams(nodes[i], &params) != hipSuccess ||
+          params.func == nullptr) {
+        *why = "a kernel node cannot be read";
+        return false;
+      }
+      auto& kernel = by_function[params.func];
+      if (kernel == nullptr) {
+        const auto symbol = detail::KernelSymbol(params.func, stream);
+        if (symbol.empty()) {
+          *why = "a kernel has no name";
+          return false;
+        }
+        kernels.emplace_back();
+        if (!detail::CopyKernel(symbol, &kernels.back(), why)) return false;
+        kernel = &kernels.back();
+      }
+      Command command;
+      command.kernel = kernel;
+      command.blocks = params.gridDim;
+      command.block = params.blockDim;
+      command.shared = params.sharedMemBytes;
+      if (!ReadArguments(params, &command, why)) {
+        *why += " (node " + std::to_string(i) + ")";
+        return false;
+      }
+      FindAccesses(&command, &known);
+      needs[i] = std::move(command.needs);
+    } else if (copy != notes.copies().end() && copy->node == i) {
+      const auto region = [&](const void* address) {
+        const auto at = reinterpret_cast<std::uintptr_t>(address);
+        const auto base = AllocationOf(at);
+        return base != 0 ? base : at;
+      };
+      needs[i].accesses.push_back({region(copy->dst), true});
+      needs[i].accesses.push_back({region(copy->src), false});
+      ++copy;
+    } else {
+      needs[i].unknown = true;
+    }
+  }
+  if (copy != notes.copies().end()) {
+    *why = "a noted copy is not in the graph";
+    return false;
+  }
+  for (const auto node : notes.overlaps()) {
+    if (node == 0 || node >= count) {
+      *why = "an overlap note is outside the graph";
+      return false;
+    }
+    needs[node].beside_previous = true;
+  }
+  // Asking about an address HIP does not know leaves an error behind that the
+  // next checked launch would take for its own.
+  (void)hipGetLastError();
+  const auto group = ScheduleLaunches(needs);
+  const std::size_t groups = *std::ranges::max_element(group) + 1;
+  std::vector<std::vector<hipGraphNode_t>> members(groups);
+  for (std::size_t i = 0; i < count; ++i) members[group[i]].push_back(nodes[i]);
+  std::vector<hipGraphNode_t> from;
+  std::vector<hipGraphNode_t> to;
+  for (std::size_t at = 1; at < groups; ++at) {
+    for (auto* const node : members[at]) {
+      for (auto* const earlier : members[at - 1]) {
+        from.push_back(earlier);
+        to.push_back(node);
+      }
+    }
+  }
+  *out = {count, groups};
+  if (count == 1 || groups == count) return true;  // the chain is the order
+  if (hipGraphRemoveDependencies(graph, nodes.data(), nodes.data() + 1,
+                                 count - 1) != hipSuccess ||
+      (!from.empty() && hipGraphAddDependencies(graph, from.data(), to.data(),
+                                                from.size()) != hipSuccess)) {
+    // Half a graph has no order at all: the caller must not run it.
+    *why = "the graph's dependencies cannot be changed";
+    return false;
+  }
   return true;
 }
 

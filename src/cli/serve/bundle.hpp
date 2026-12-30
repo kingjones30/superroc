@@ -2,13 +2,17 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#include "src/core/loom_gguf.hpp"
 
 namespace superroc::cli {
 
 struct Bundle {
   std::string mtp_model;
   std::string dflash_model;
+  std::string dspark_model;
   std::string mmproj;
   std::vector<std::string> notes;
 };
@@ -37,5 +41,12 @@ std::string BundleHint(const Bundle& bundle);
 
 // First target path for display. Empty when it cannot be resolved.
 std::string BundleTargetPath(const std::string& model_spec);
+
+// Bundle text on the way to the screen. File names may come from a card
+// someone else wrote, so anything outside plain printable writing is shown
+// as \xNN and no escape order reaches the screen.
+[[nodiscard]] inline std::string BundleCleanText(std::string_view text) {
+  return core::loom_gguf::EscapeForTerminal(text);
+}
 
 }  // namespace superroc::cli

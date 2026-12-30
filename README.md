@@ -442,10 +442,11 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
   server warms up before the port opens.
 - **Sub-agent endpoint** (0.26.0): `POST /v1/subagents` runs a bounded batch of tasks over one shared context; opt-in
   with `--enable-subagents` until 0.27.0, which serves it by default ([docs/API-SUBAGENTS.md](docs/API-SUBAGENTS.md)).
-- **AMD HRX runtime** (0.28.0, experimental): `--runtime hrx` runs the same models on AMD's new GPU runtime instead of HIP
-  ([docs/HRX.md](docs/HRX.md)).
-- **AMD Loom packages** (0.26.0, experimental): `superroc serve loom` ([docs/LOOM.md](docs/LOOM.md)) and `loom-gguf:`
-  model paths ([docs/loom-gguf.md](docs/loom-gguf.md)).
+- **AMD HRX runtime** (0.28.0, experimental): `--runtime hrx` runs the same models on AMD's new GPU runtime instead of HIP,
+  since 0.28.2 with faster replies on eight of our ten main models ([docs/HRX.md](docs/HRX.md)).
+- **AMD Loom packages** (0.26.0, experimental): `superroc fetch loom:OWNER/PAGE` and `-m loom:OWNER/PAGE` run a page's
+  weights on Super Roc's own kernels ([docs/loom-gguf.md](docs/loom-gguf.md)); `superroc serve loom` runs the page's
+  own program ([docs/LOOM.md](docs/LOOM.md)).
 - **North Mini Code 1.0 and MiniCPM5 MoE** (0.25.0): two new families on the Flint chassis
   ([North card](docs/models/north-mini-code/README.md)).
 - **Inkling 2 Mini keeps drafting after a prompt-cache hit** (0.25.0): the second turn of a chat generates at the speed
@@ -455,8 +456,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.28.1-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.28.1 release](https://github.com/kingjones30/superroc/releases/tag/v0.28.1) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.28.2-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.28.2 release](https://github.com/kingjones30/superroc/releases/tag/v0.28.2) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 

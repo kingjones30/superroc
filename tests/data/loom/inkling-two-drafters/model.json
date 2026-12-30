@@ -1,0 +1,72 @@
+{
+ "schema_version": 1,
+ "services": {
+  "chat": {
+   "kind": "text"
+  }
+ },
+ "variants": {
+  "gguf": {
+   "services": {
+    "chat": {
+     "parameters": {
+      "model": {
+       "files": [
+        {
+         "path": "parameter/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+        }
+       ]
+      },
+      "draft": {
+       "files": [
+        {
+         "path": "parameter/dspark-Inkling-2-Mini-Q8_0.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/dspark-Inkling-2-Mini-Q8_0.gguf"
+        }
+       ]
+      },
+      "draft2": {
+       "files": [
+        {
+         "path": "parameter/dflash2-inco-Q8_0.gguf",
+         "format": "gguf",
+         "origin": "@draft2/dflash2-inco-Q8_0.gguf"
+        }
+       ]
+      },
+      "vision": {
+       "files": [
+        {
+         "path": "parameter/mmproj-F16.gguf",
+         "format": "gguf",
+         "origin": "@checkpoint/mmproj-F16.gguf"
+        }
+       ]
+      }
+     }
+    }
+   }
+  }
+ },
+ "origins": {
+  "checkpoint": {
+   "kind": "hf",
+   "repository": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1"
+  },
+  "draft2": {
+   "kind": "hf",
+   "repository": "loom-fun/Inkling-2-Mini-inco-dflash2-GGUF",
+   "revision": "d98614b0a05fd659af837454bb36abd2cf92eff4"
+  }
+ },
+ "presets": {
+  "chat": {
+   "service": "chat",
+   "variant": "gguf"
+  }
+ }
+}

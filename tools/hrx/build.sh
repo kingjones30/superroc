@@ -30,10 +30,11 @@ fi
 git -C src fetch -q --depth 1 origin "$commit"
 git -C src checkout -q --force FETCH_HEAD
 [ "$(git -C src rev-parse HEAD)" = "$commit" ]
-# Our two changes: a program may write its kernels' constants, as in HIP, and
-# the worker that waits for the GPU sleeps instead of keeping a core busy.
+# Our three changes: a program may write its kernels' constants, as in HIP; the
+# worker that waits for the GPU sleeps instead of keeping a core busy; launches
+# go to the GPU in recordings instead of one by one.
 git -C src apply "$here/tools/hrx/constants.patch" \
-  "$here/tools/hrx/completion.patch"
+  "$here/tools/hrx/completion.patch" "$here/tools/hrx/launches.patch"
 
 # HRX's own checks run Python tools; they stay in a folder of their own.
 [ -x venv/bin/python3 ] || python3 -m venv venv
@@ -53,7 +54,7 @@ cmake --install "$work/build" --prefix "$work/install" \
   --component HrxPublicDist > /dev/null
 cp -a "$work"/install/lib/libamdhip64.so* "$prefix/"
 cp LICENSE "$prefix/LICENSE-HRX"
-echo "$commit + constants.patch + completion.patch" > "$prefix/COMMIT"
+echo "$commit + constants.patch + completion.patch + launches.patch" > "$prefix/COMMIT"
 cp "$here"/tools/hrx/*.patch "$prefix/"
 echo "HRX is in $prefix"
 echo "Use it: SUPERROC_HRX_LIBRARY=$prefix/libamdhip64.so.7 superroc serve --runtime hrx ..."

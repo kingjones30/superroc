@@ -55,6 +55,10 @@ struct Command {
   LaunchNeeds needs;  ///< one region per allocation it touches
 };
 
+/// The HIP calls of this process go to AMD's HRX runtime. It has no HSA
+/// queues; there a pass runs as a graph with its real dependencies.
+[[nodiscard]] bool OnHrx();
+
 /// Why the own GPU queue cannot be used, empty when it can.
 [[nodiscard]] bool QueueAvailable(std::string* why);
 [[nodiscard]] bool QueueBroken();

@@ -476,7 +476,7 @@ inline bool SameProgramFailedTwice(
 inline bool Supported(const MakerProfile* maker) {
   return maker && maker->can_turn_off &&
          maker->model != MakerModel::kNeverThinks &&
-         maker->model != MakerModel::kUnspecified;
+         !IsUnnamedMaker(maker->model);
 }
 
 inline bool Configure(std::string_view level, ReasoningOptions* defaults,

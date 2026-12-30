@@ -765,6 +765,20 @@ bool ParseRecipeFile(const std::string& path, RecipeSpec* spec,
 }
 
 std::string AutoRecipePathFor(const std::string& model_path) {
+  // A loom-gguf: spec names the package, not a file: the recipe a publisher
+  // ships sits beside the card, inside the package folder.
+  static constexpr std::string_view kLoomPrefix = "loom-gguf:";
+  if (model_path.starts_with(kLoomPrefix)) {
+    std::string package = model_path.substr(kLoomPrefix.size());
+    if (const auto hash = package.find('#'); hash != std::string::npos)
+      package.resize(hash);
+    std::error_code code;
+    std::filesystem::path dir(package);
+    if (!std::filesystem::is_directory(dir, code))
+      dir = dir.parent_path();
+    if (!dir.empty())
+      return (dir / kAutoFileName).string();
+  }
   const std::filesystem::path beside =
       std::filesystem::path(model_path).parent_path() / kAutoFileName;
   for (const std::filesystem::path& hop : LinkChain(model_path)) {
@@ -2015,10 +2029,11 @@ int RunRecipe(std::span<const char* const> args) {
     std::string target_path = BundleTargetPath(model);
     if (target_path.empty())
       target_path = model;
-    const std::string drafter = !bundle.mtp_model.empty() ? bundle.mtp_model
-                                : !bundle.dflash_model.empty()
-                                    ? bundle.dflash_model
-                                    : std::string{};
+    const std::string drafter =
+        !bundle.mtp_model.empty()      ? bundle.mtp_model
+        : !bundle.dflash_model.empty() ? bundle.dflash_model
+        : !bundle.dspark_model.empty() ? bundle.dspark_model
+                                       : std::string{};
     section["target"] = target_path;
     section["drafter"] = drafter;
     section["tower"] = bundle.mmproj;
@@ -2029,11 +2044,12 @@ int RunRecipe(std::span<const char* const> args) {
       notes.push_back(note);
     section["notes"] = std::move(notes);
     out["bundle"] = std::move(section);
-    std::cerr << "[bundle] target " << target_path << "\n";
-    std::cerr << "[bundle] drafter " << (drafter.empty() ? "none" : drafter)
-              << "\n";
-    std::cerr << "[bundle] tower "
-              << (bundle.mmproj.empty() ? "none" : bundle.mmproj) << "\n";
+    const std::string tower =
+        bundle.mmproj.empty() ? "none" : BundleCleanText(bundle.mmproj);
+    std::cerr << "[bundle] target " << BundleCleanText(target_path) << "\n";
+    std::cerr << "[bundle] drafter "
+              << (drafter.empty() ? "none" : BundleCleanText(drafter)) << "\n";
+    std::cerr << "[bundle] tower " << tower << "\n";
   }
   std::cout << out.dump() << "\n";
   return 0;

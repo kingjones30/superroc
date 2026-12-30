@@ -6,8 +6,33 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.28.2] - 2026-12-30
+
+### Added
+
+- `superroc fetch loom:OWNER/PAGE [@REVISION] [--preset NAME] [--dir DIR] [--yes]` downloads a Loom page's card and the
+  weights, drafters and picture of one text preset from the origins the card names, from huggingface.co only. It shows
+  the files, the total and the free space, asks before downloading, resumes interrupted files with a range request,
+  checks size and sha256, and records the commit and the digests in `superroc-fetch.json`.
+- `-m loom:OWNER/PAGE[#PRESET]` is accepted wherever `-m loom-gguf:` is and serves the fetched folder with the preset
+  recorded there, without a network request. When the page is not fetched yet it prints the `superroc fetch` line to run.
+- A Loom card that lists its model file and then an `mtp-*.gguf` now loads the first as the model and the second as its
+  MTP drafter, instead of refusing the card as a bad split.
+- DFlash and DSpark drafter files that the card or the folder beside the weights names are loaded when the target
+  supports them, including the DSpark sidecars of the Inkling pages and the DFlash drafter of the Muse page.
+
+### Changed
+
+- The HRX runtime that comes with the Linux archive sends the GPU a list of recorded kernel launches instead of one
+  launch at a time (`tools/hrx/launches.patch`). Replies of mixture models are faster with it and the processor does
+  less work; speeds of both runtimes are in [docs/HRX.md](docs/HRX.md). HIP stays the default.
+
 ### Fixed
 
+- Qwen3.5 and Qwen3.6 models no longer get the thoughts of earlier questions back in the prompt. Their own chat
+  templates leave them out; the server kept them, as Qwen3.8 does. `preserve_thinking` in a request still brings them
+  back.
+- `superroc logits` works on 27B files whose chat template is not one of the known ones.
 - Lemonade catalog: the six models whose file comes in several parts can be pulled again (NemoChonk Nano 95B,
   Ornith 1.5 122B, Ling 3.0 Flash, and Qwen3.8 Flash-Next in three versions). Lemonade names such a file after its
   quantization, our catalog used the file name. `tools/lemonade/check_catalog.py` now looks for the files of every entry

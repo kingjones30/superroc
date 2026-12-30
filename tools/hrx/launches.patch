@@ -1,0 +1,320 @@
+diff --git a/libhrx/src/binding/common/registry.c b/libhrx/src/binding/common/registry.c
+index 0db94c50..41283aa0 100644
+--- a/libhrx/src/binding/common/registry.c
++++ b/libhrx/src/binding/common/registry.c
+@@ -409,6 +409,28 @@ iree_status_t iree_hal_streaming_global_symbol_registry_insert_function(
+   return status;
+ }
+ 
++const char* iree_hal_streaming_global_symbol_registry_function_name(
++    iree_hal_streaming_global_symbol_registry_t* registry,
++    const void* host_function) {
++  const char* name = NULL;
++  iree_slim_mutex_lock(&registry->mutex);
++  for (iree_host_size_t i = 0; i < registry->module_count && !name; ++i) {
++    const iree_hal_streaming_module_registration_t* module =
++        registry->modules[i];
++    for (iree_host_size_t j = 0; j < module->symbol_count; ++j) {
++      const iree_hal_streaming_symbol_registration_t* symbol =
++          &module->symbols[j];
++      if (symbol->host_pointer == host_function &&
++          symbol->type == IREE_HAL_STREAMING_SYMBOL_TYPE_FUNCTION) {
++        name = symbol->device_name;
++        break;
++      }
++    }
++  }
++  iree_slim_mutex_unlock(&registry->mutex);
++  return name;
++}
++
+ static iree_status_t
+ iree_hal_streaming_global_symbol_registry_insert_variable_with_type(
+     iree_hal_streaming_global_symbol_registry_t* registry,
+diff --git a/libhrx/src/binding/common/registry.h b/libhrx/src/binding/common/registry.h
+index 6729b9b3..5eb9d5f2 100644
+--- a/libhrx/src/binding/common/registry.h
++++ b/libhrx/src/binding/common/registry.h
+@@ -116,6 +116,12 @@ iree_status_t iree_hal_streaming_global_symbol_registry_allocate(
+     iree_allocator_t host_allocator,
+     iree_hal_streaming_global_symbol_registry_t** out_registry);
+ 
++// Super Roc: device name of the compiler-registered function |host_function|,
++// or NULL. The string lives as long as the program that registered it.
++const char* iree_hal_streaming_global_symbol_registry_function_name(
++    iree_hal_streaming_global_symbol_registry_t* registry,
++    const void* host_function);
++
+ // Frees a global symbol registry.
+ void iree_hal_streaming_global_symbol_registry_free(
+     iree_hal_streaming_global_symbol_registry_t* registry);
+diff --git a/libhrx/src/binding/common/stream.c b/libhrx/src/binding/common/stream.c
+index f9697c97..8e55e2df 100644
+--- a/libhrx/src/binding/common/stream.c
++++ b/libhrx/src/binding/common/stream.c
+@@ -1140,6 +1140,21 @@ static iree_status_t iree_hal_streaming_prepare_launch_arguments(
+                           "kernel launch missing parameter storage");
+ }
+ 
++// Super Roc: every launch used to be a submission of its own, with a release to
++// the host, a completion and a retirement each. A pass of 1,300 launches now
++// goes into a few recordings; hrx_stream_dispatch submits the first part at
++// once. SUPERHRX_RECORD=0 submits every launch as before.
++static bool iree_hal_streaming_records_launches(void) {
++  static iree_atomic_int32_t cached = IREE_ATOMIC_VAR_INIT(-1);
++  int32_t records = iree_atomic_load(&cached, iree_memory_order_relaxed);
++  if (records < 0) {
++    const char* text = getenv("SUPERHRX_RECORD");
++    records = !(text && text[0] == '0');
++    iree_atomic_store(&cached, records, iree_memory_order_relaxed);
++  }
++  return records != 0;
++}
++
+ iree_status_t iree_hal_streaming_launch_kernel(
+     iree_hal_streaming_symbol_t* symbol,
+     const iree_hal_streaming_dispatch_params_t* params,
+@@ -1350,7 +1365,13 @@ iree_status_t iree_hal_streaming_launch_kernel(
+             selection = hrx_stream_queue_exact(dispatch_queue);
+           }
+         }
+-        if (iree_status_is_ok(status)) {
++        if (iree_status_is_ok(status) && !cooperative_dispatch &&
++            iree_hal_streaming_records_launches()) {
++          status = HRX_CALL(hrx_stream_dispatch(
++              stream->hrx_stream, symbol->executable, symbol->export_ordinal,
++              &config, arguments.constants, arguments.constants_size,
++              arguments.bindings, arguments.binding_count, flags));
++        } else if (iree_status_is_ok(status)) {
+           status = HRX_CALL(hrx_stream_submit_dispatch(
+               stream->hrx_stream, selection, symbol->executable,
+               symbol->export_ordinal, &config, arguments.constants,
+diff --git a/libhrx/src/binding/hip/api.c b/libhrx/src/binding/hip/api.c
+index 77f23096..7b13a707 100644
+--- a/libhrx/src/binding/hip/api.c
++++ b/libhrx/src/binding/hip/api.c
+@@ -7024,6 +7024,21 @@ static iree_status_t iree_hip_join_memory_owner(
+   return iree_hal_streaming_stream_synchronize_flushed(owner->default_stream);
+ }
+ 
++// Super Roc: a copy inside device memory waits in the recording for the next
++// flush, as a kernel launch does. A pass with a small copy after every layer
++// was cut into as many submissions, each with its own cache release and
++// completion. SUPERHRX_RECORD=0 submits after every copy as before.
++static bool iree_hip_gathers_device_copies(void) {
++  static iree_atomic_int32_t cached = IREE_ATOMIC_VAR_INIT(-1);
++  int32_t gathers = iree_atomic_load(&cached, iree_memory_order_relaxed);
++  if (gathers < 0) {
++    const char* text = getenv("SUPERHRX_RECORD");
++    gathers = !(text && text[0] == '0');
++    iree_atomic_store(&cached, gathers, iree_memory_order_relaxed);
++  }
++  return gathers != 0;
++}
++
+ // Every immediate copy belongs to a real stream, including host copies.
+ static hipError_t iree_hip_submit_memcpy(
+     const iree_hip_resolved_stream_t* execution,
+@@ -7051,7 +7066,9 @@ static hipError_t iree_hip_submit_memcpy(
+ 
+   iree_status_t status = iree_hip_memcpy_execute(
+       execution->context, endpoints, dst, src, region, execution->stream, wait);
+-  if (!wait && iree_status_is_ok(status)) {
++  if (!wait && iree_status_is_ok(status) &&
++      !(endpoints->kind == hipMemcpyDeviceToDevice &&
++        iree_hip_gathers_device_copies())) {
+     status = iree_hal_streaming_memory_flush(execution->stream);
+   }
+   return iree_status_to_hip_result(status);
+@@ -13223,14 +13240,20 @@ HIPAPI const char* hipKernelNameRef(const hipFunction_t f) {
+ }
+ 
+ // Returns the name of a kernel function by host pointer.
+-// Returns a placeholder since we don't track kernel names.
++// Returns a placeholder for functions no program registered.
+ HIPAPI const char* hipKernelNameRefByPtr(const void* hostFunction,
+                                          hipStream_t stream) {
+   if (!hostFunction) {
+     return NULL;
+   }
+   (void)stream;
+-  return "<unknown kernel>";
++  iree_hal_streaming_global_symbol_registry_t* registry =
++      iree_hal_streaming_global_symbol_registry();
++  const char* name =
++      registry ? iree_hal_streaming_global_symbol_registry_function_name(
++                     registry, hostFunction)
++               : NULL;
++  return name ? name : "<unknown kernel>";
+ }
+ 
+ //===----------------------------------------------------------------------===//
+diff --git a/libhrx/src/libhrx/stream.c b/libhrx/src/libhrx/stream.c
+index 1108ced3..ff9bb8df 100644
+--- a/libhrx/src/libhrx/stream.c
++++ b/libhrx/src/libhrx/stream.c
+@@ -60,6 +60,24 @@ static iree_status_t hrx_stream_record_ordering_barrier(
+   return iree_hal_command_buffer_barrier(command_buffer, &barrier);
+ }
+ 
++// Super Roc: a stream gathers dispatches until someone waits, so the GPU idles
++// while the host still records a pass of hundreds. The first few after a wait
++// are submitted at once and the rest in larger parts behind them.
++// SUPERHRX_EARLY: 0 gathers as before, a number is the size of the first part.
++enum { HRX_STREAM_LATER_DISPATCH_COUNT = 128 };
++
++static uint32_t hrx_stream_first_dispatch_count(void) {
++  static iree_atomic_int32_t cached = IREE_ATOMIC_VAR_INIT(-1);
++  int32_t count = iree_atomic_load(&cached, iree_memory_order_relaxed);
++  if (count < 0) {
++    const char* text = getenv("SUPERHRX_EARLY");
++    const long asked = text ? strtol(text, NULL, 10) : 16;
++    count = asked < 0 || asked > 4096 ? 0 : (int32_t)asked;
++    iree_atomic_store(&cached, count, iree_memory_order_relaxed);
++  }
++  return (uint32_t)count;
++}
++
+ // A new recording belongs to the pending batch only once its first command
+ // succeeds. Until then the caller owns it and any leading barrier stays
+ // pending.
+@@ -281,6 +299,8 @@ hrx_status_t hrx_stream_create(hrx_queue_t queue, uint32_t flags,
+       hrx_queue_family_command_categories(iree_hal_queue_family(s->hal_queue)) &
+       (IREE_HAL_COMMAND_CATEGORY_DISPATCH | IREE_HAL_COMMAND_CATEGORY_TRANSFER);
+   s->flags = flags;
++  s->pending_dispatch_count = 0;
++  s->early_dispatch_count = hrx_stream_first_dispatch_count();
+ 
+   // Create the stream's timeline semaphore.
+   iree_status_t status = hrx_semaphore_initialize(
+@@ -502,6 +522,8 @@ hrx_status_t hrx_stream_flush(hrx_stream_t stream) {
+   }
+   IREE_TRACE_ZONE_APPEND_VALUE_I64(
+       z0, stream->pending_cb || stream->pending_full_barrier);
++  stream->pending_dispatch_count = 0;
++  stream->early_dispatch_count = hrx_stream_first_dispatch_count();
+   HRX_RETURN_AND_END_ZONE(z0, hrx_status_from_iree(hrx_stream_flush_pending(
+                                   stream, /*terminal=*/NULL)));
+ }
+@@ -1058,6 +1080,16 @@ hrx_status_t hrx_stream_update_buffer_linear(hrx_stream_t stream,
+                                   dst_offset, &region);
+ }
+ 
++static iree_status_t hrx_stream_submit_early(hrx_stream_t stream) {
++  if (!hrx_stream_first_dispatch_count() ||
++      ++stream->pending_dispatch_count < stream->early_dispatch_count) {
++    return iree_ok_status();
++  }
++  stream->pending_dispatch_count = 0;
++  stream->early_dispatch_count = HRX_STREAM_LATER_DISPATCH_COUNT;
++  return hrx_stream_flush_pending(stream, /*terminal=*/NULL);
++}
++
+ hrx_status_t hrx_stream_dispatch(hrx_stream_t stream,
+                                  hrx_executable_t executable,
+                                  uint32_t export_ordinal,
+@@ -1097,6 +1129,9 @@ hrx_status_t hrx_stream_dispatch(hrx_stream_t stream,
+     hrx_stream_finish_command(stream, command_buffer,
+                               iree_status_is_ok(iree_status));
+   }
++  if (iree_status_is_ok(iree_status)) {
++    iree_status = hrx_stream_submit_early(stream);
++  }
+   HRX_RETURN_AND_END_ZONE(z0, hrx_status_from_iree(iree_status));
+ }
+ 
+diff --git a/libhrx/src/libhrx/stream.h b/libhrx/src/libhrx/stream.h
+index 859aa19a..b118313c 100644
+--- a/libhrx/src/libhrx/stream.h
++++ b/libhrx/src/libhrx/stream.h
+@@ -40,6 +40,10 @@ typedef struct hrx_stream_s {
+   bool pending_full_barrier;
+   // Creation flags supplied by the caller.
+   uint32_t flags;
++  // Super Roc: dispatches recorded since the last submission, and how many may
++  // gather before they are submitted without being asked for.
++  uint32_t pending_dispatch_count;
++  uint32_t early_dispatch_count;
+ } hrx_stream_s;
+ 
+ // Conservative progress information for dependents. Concurrent lane pressure
+diff --git a/runtime/src/iree/hal/driver/amd/gpu/queue/semaphore.c b/runtime/src/iree/hal/driver/amd/gpu/queue/semaphore.c
+index 8f141be8..f080b208 100644
+--- a/runtime/src/iree/hal/driver/amd/gpu/queue/semaphore.c
++++ b/runtime/src/iree/hal/driver/amd/gpu/queue/semaphore.c
+@@ -6,6 +6,8 @@
+ 
+ #include "iree/hal/driver/amd/gpu/queue/semaphore.h"
+ 
++#include <stdlib.h>
++
+ #include "iree/base/threading/processor.h"
+ 
+ typedef struct iree_hal_amd_gpu_submission_semaphore_t {
+@@ -439,6 +441,55 @@ static void iree_hal_amd_gpu_semaphore_on_fail(
+   }
+ }
+ 
++// Super Roc: waits for a write to |word| with the processor core asleep.
++// The GPU and the processor share one power budget on an APU, so a core that
++// polls through a whole pass takes clock from the GPU. MONITORX/MWAITX wakes
++// on the write itself; the timer bounds a wake that never comes.
++// SUPERHRX_WAIT: 0 polls as before, 1 (default) sleeps where the processor
++// can, any larger number is the longest sleep in TSC cycles.
++#if defined(__x86_64__)
++static uint32_t iree_hal_amd_gpu_semaphore_sleep_cycles(void) {
++  static iree_atomic_int32_t cached = IREE_ATOMIC_VAR_INIT(-1);
++  int32_t cycles = iree_atomic_load(&cached, iree_memory_order_relaxed);
++  if (cycles < 0) {
++    uint32_t eax = 0x80000001u, ebx = 0, ecx = 0, edx = 0;
++    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
++    const char* text = getenv("SUPERHRX_WAIT");
++    const long asked = text ? strtol(text, NULL, 0) : 1;
++    cycles = !(ecx & (1u << 29)) || asked <= 0 ? 0
++             : asked == 1                      ? 60000
++                                               : (int32_t)asked;
++    iree_atomic_store(&cached, cycles, iree_memory_order_relaxed);
++  }
++  return (uint32_t)cycles;
++}
++
++static void iree_hal_amd_gpu_semaphore_relax(const iree_atomic_int64_t* word,
++                                             uint64_t pending) {
++  const uint32_t cycles = iree_hal_amd_gpu_semaphore_sleep_cycles();
++  if (!cycles) {
++    iree_processor_yield();
++    return;
++  }
++  __asm__ volatile(".byte 0x0f, 0x01, 0xfa"  // monitorx
++                   :
++                   : "a"(word), "c"(0), "d"(0)
++                   : "memory");
++  if ((uint64_t)iree_atomic_load(word, iree_memory_order_acquire) != pending) {
++    return;
++  }
++  __asm__ volatile(".byte 0x0f, 0x01, 0xfb"  // mwaitx, timer on
++                   :
++                   : "a"(0), "b"(cycles), "c"(2)
++                   : "memory");
++}
++#else
++static void iree_hal_amd_gpu_semaphore_relax(const iree_atomic_int64_t* word,
++                                             uint64_t pending) {
++  iree_processor_yield();
++}
++#endif  // __x86_64__
++
+ // A later producer may require host work performed after this wait.
+ // Only the exact requested value can accelerate a synchronous host wait.
+ static iree_hal_amd_gpu_signal_t*
+@@ -493,7 +544,9 @@ static iree_status_t iree_hal_amd_gpu_semaphore_wait(
+             iree_time_now() >= observe_deadline) {
+           break;
+         }
+-        iree_processor_yield();
++        iree_hal_amd_gpu_semaphore_relax(
++            (const iree_atomic_int64_t*)signal->host_value,
++            context->pending_value);
+       }
+       iree_hal_amd_gpu_signal_release(signal);
+     }

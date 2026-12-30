@@ -15,6 +15,7 @@ set(superroc_pr_targets
   cache_retention_test
   arg_parser_test json_test model_family_test json_constraint_test grammar_draft_test gguf_reader_test gguf_identity_test
   recipe_test logprobs_json_test int4_route_file_test int4_down_route_file_test
+  loom_fetch_test bundle_test
   heap_placement_test
   logit_sampler_test ggml_dequant_test
   quote_tracker_test reply_spans_test cancellable_gate_test

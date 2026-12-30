@@ -47,7 +47,7 @@ ChatTemplateOptions ResolveChatOptions(const MakerProfile& maker,
   if (!applied.off)
     options.reasoning_strength = applied.level;
   options.preserve_thinking =
-      reasoning.preserve_thinking.value_or(options.preserve_thinking);
+      reasoning.preserve_thinking.value_or(!maker.drops_old_thoughts);
   return options;
 }
 

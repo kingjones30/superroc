@@ -205,6 +205,8 @@ std::unique_ptr<RowSource> OpenQwen35(const std::string& model,
   if (executor == nullptr) {
     return nullptr;
   }
+  // A loaded model may leave a notice here, such as an unknown chat template.
+  error->clear();
   const std::size_t window = executor->GetMaxPromptBatch();
   auto head = std::make_unique<PromptHead>(*executor, window, error);
   if (!error->empty()) {

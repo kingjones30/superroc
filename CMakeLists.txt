@@ -129,7 +129,8 @@ if (ENGINE_ENABLE_HIP)
   add_library(superroc_hip_host STATIC src/core/hip/host_allocations.cpp)
   target_link_libraries(superroc_hip_host PUBLIC hip::host)
   target_include_directories(superroc_hip_host PUBLIC ${PROJECT_SOURCE_DIR})
-  add_library(superroc_direct_queue STATIC src/core/hip/detail/direct_queue.hip)
+  add_library(superroc_direct_queue STATIC src/core/hip/detail/direct_queue.hip
+    src/core/hip/detail/fat_binary.cpp)
   target_link_libraries(superroc_direct_queue PUBLIC hip::host PRIVATE ${CMAKE_DL_LIBS})
   target_include_directories(superroc_direct_queue PUBLIC ${PROJECT_SOURCE_DIR})
   target_compile_definitions(superroc_direct_queue PUBLIC ENGINE_ENABLE_HIP=1)
@@ -359,6 +360,11 @@ add_library(superroc_recipe STATIC src/cli/serve/recipe.cpp
                                    src/cli/tune/tune_result.cpp)
 target_link_libraries(superroc_recipe PUBLIC superroc_core)
 
+# `superroc fetch loom:...`: the pure download plan, shared with its offline
+# unit test. The network side lives in the executable.
+add_library(superroc_fetch STATIC src/cli/fetch/fetch_plan.cpp)
+target_link_libraries(superroc_fetch PUBLIC superroc_core)
+
 # The imported DeepSeek V4 Flash runtime routes its informational messages
 # through the shared logger instead of writing to stderr directly, so it needs
 # the threshold that `--log-level` arms.
@@ -472,6 +478,7 @@ add_executable(superroc
   src/cli/logits/logits.cpp
   src/cli/banner.cpp
   src/cli/eval/eval.cpp
+  src/cli/fetch/fetch.cpp
   src/cli/transcribe/transcribe.cpp
   src/cli/tune/tune.cpp
   src/cli/video/video.cpp
@@ -491,7 +498,7 @@ add_executable(superroc
   ${SUPERROC_NEMOCHONK_TEXT_RUNNER_SOURCE}
   src/eval/http_client.cpp
 )
-target_link_libraries(superroc PRIVATE superroc_cache superroc_diagnostics superroc_core superroc_llm_cli superroc_http superroc_recipe CURL::libcurl)
+target_link_libraries(superroc PRIVATE superroc_cache superroc_diagnostics superroc_core superroc_llm_cli superroc_http superroc_recipe superroc_fetch CURL::libcurl)
 # Loaded at run time from the server's directory, never linked.
 if (TARGET superroc_npu)
   add_dependencies(superroc superroc_npu)
@@ -713,6 +720,13 @@ if (BUILD_TESTING)
   target_link_libraries(bundle_test PRIVATE superroc_recipe)
   add_test(NAME bundle_test COMMAND bundle_test)
   set_tests_properties(bundle_test PROPERTIES LABELS "cpu;cli")
+
+  add_executable(loom_fetch_test tests/cli/loom_fetch_test.cpp)
+  target_link_libraries(loom_fetch_test PRIVATE superroc_fetch)
+  # The argument: the cut-down real Loom cards the plan is built from.
+  add_test(NAME loom_fetch_test
+    COMMAND loom_fetch_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/loom)
+  set_tests_properties(loom_fetch_test PROPERTIES LABELS "cpu;cli")
 
   add_executable(cache_disk_auto_test
     tests/cli/cache_disk_auto_test.cpp
@@ -2524,6 +2538,12 @@ if (BUILD_TESTING)
       superroc_direct_program hip::host)
     add_test(NAME direct_pm4_test COMMAND direct_pm4_test)
     set_tests_properties(direct_pm4_test PROPERTIES
+      LABELS "gpu;hip;gfx1151" SKIP_RETURN_CODE 77 TIMEOUT 120)
+    add_executable(graph_groups_test tests/core/graph_groups_test.hip)
+    target_link_libraries(graph_groups_test PRIVATE
+      superroc_direct_program hip::host)
+    add_test(NAME graph_groups_test COMMAND graph_groups_test)
+    set_tests_properties(graph_groups_test PROPERTIES
       LABELS "gpu;hip;gfx1151" SKIP_RETURN_CODE 77 TIMEOUT 120)
 
     add_executable(direct_step_test tests/core/direct_step_test.hip)

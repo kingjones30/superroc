@@ -17,6 +17,9 @@
 #include <unordered_set>
 #include <utility>
 
+#include "src/core/env.hpp"
+#include "src/core/hip/detail/fat_binary.hpp"
+
 namespace superroc::hip::detail {
 namespace {
 
@@ -251,7 +254,10 @@ public:
   const Kernel* Find(const std::string& symbol, std::string* why) {
     if (const auto it = kernels_.find(symbol); it != kernels_.end())
       return &it->second;
-    Scan();
+    if (OnHrx())
+      ScanOwn();
+    else
+      Scan();
     const auto it = kernels_.find(symbol);
     if (it == kernels_.end()) {
       *why = "kernel " + symbol + " is not in a readable code object";
@@ -261,6 +267,21 @@ public:
   }
 
 private:
+  /// The code objects linked into this program, read where no HSA loader
+  /// lists them. Their kernels have no address here.
+  void ScanOwn() {
+    if (std::exchange(own_read_, true)) return;
+    hipDevice_t device = 0;
+    hipDeviceProp_t props{};
+    if (hipGetDevice(&device) != hipSuccess ||
+        hipGetDeviceProperties(&props, device) != hipSuccess)
+      return;
+    const std::string_view name = props.gcnArchName;
+    (void)ForEachCodeObject(
+        OwnFatBinary(), name.substr(0, name.find(':')),
+        [this](std::span<const std::uint8_t> file) { ReadFile(file, nullptr); });
+  }
+
   void Scan() {
     (void)Runtime().loader.hsa_ven_amd_loader_iterate_executables(
         [](hsa_executable_t executable, void* data) {
@@ -343,9 +364,15 @@ private:
             &size) != HSA_STATUS_SUCCESS ||
         base == 0 || size < sizeof(Elf64_Ehdr))
       return;
-    const std::span<const std::uint8_t> file(
-        reinterpret_cast<const std::uint8_t*>(base), size);
+    ReadFile({reinterpret_cast<const std::uint8_t*>(base), size}, &executable);
+  }
+
+  /// `executable` is null for a file the HSA loader does not know.
+  void ReadFile(std::span<const std::uint8_t> file,
+                const hsa_executable_t* executable) {
+    const std::uint64_t size = file.size();
     Elf64_Ehdr head;
+    if (size < sizeof(head)) return;
     std::memcpy(&head, file.data(), sizeof(head));
     if (std::memcmp(head.e_ident, ELFMAG, SELFMAG) != 0)
       return;
@@ -379,7 +406,7 @@ private:
     }
   }
 
-  void ReadMetadata(hsa_executable_t executable,
+  void ReadMetadata(const hsa_executable_t* executable,
                     std::span<const std::uint8_t> bytes) {
     Pack pack(bytes);
     for (auto fields = pack.Map(); pack.ok() && fields != 0; --fields) {
@@ -392,7 +419,7 @@ private:
     }
   }
 
-  void ReadKernel(hsa_executable_t executable, Pack* pack) {
+  void ReadKernel(const hsa_executable_t* executable, Pack* pack) {
     Kernel kernel;
     std::string symbol;
     for (auto fields = pack->Map(); pack->ok() && fields != 0; --fields) {
@@ -420,14 +447,23 @@ private:
           }
           kernel.arguments.push_back(std::move(argument));
         }
+      } else if (executable == nullptr && key == ".kernarg_segment_size") {
+        kernel.kernarg = static_cast<std::uint32_t>(pack->Number());
       } else {
         pack->Skip();
       }
     }
+    if (executable == nullptr) {
+      if (!pack->ok() || symbol.empty()) return;
+      kernel.symbol = symbol;
+      kernel.described = true;
+      kernels_.emplace(std::move(symbol), std::move(kernel));
+      return;
+    }
     const auto& hsa = Runtime();
     hsa_executable_symbol_t found{};
     if (!pack->ok() || symbol.empty() ||
-        hsa.hsa_executable_get_symbol_by_name(executable, symbol.c_str(),
+        hsa.hsa_executable_get_symbol_by_name(*executable, symbol.c_str(),
                                               &hsa.gpu,
                                               &found) != HSA_STATUS_SUCCESS)
       return;
@@ -449,6 +485,7 @@ private:
 
   std::unordered_set<std::uint64_t> seen_;
   std::unordered_map<std::string, Kernel> kernels_;
+  bool own_read_{false};
 };
 
 /// The process's own GPU queue. Programs run on it one after another.
@@ -682,6 +719,20 @@ bool Listable(const Command& command, std::uint64_t kernarg,
   if (users != 0) writer->Regs(kRegUserData0, user, users);
   writer->Dispatch(command, (kernel.props & (1u << 10)) != 0);
   return true;
+}
+
+bool OnHrx() {
+  static const bool hrx = [] {
+    const char* choice = core::GetEnv("SUPERROC_RUNTIME");
+    if (choice != nullptr && std::string_view(choice) == "hrx") return true;
+    Dl_info info{};
+    void* const call = dlsym(RTLD_DEFAULT, "hipGetDeviceCount");
+    return call != nullptr && dladdr(call, &info) != 0 &&
+           info.dli_fname != nullptr &&
+           std::string_view(info.dli_fname).find("hrx") !=
+               std::string_view::npos;
+  }();
+  return hrx;
 }
 
 std::string KernelSymbol(const void* function, hipStream_t stream) {

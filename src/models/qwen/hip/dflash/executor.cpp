@@ -2899,10 +2899,18 @@ std::uint32_t QwenDFlashGpuExecutor::EnqueueBlock(
     if (captured_ok && graph != nullptr) {
       DraftProgram program;
       program.draft_count = captured_count;
-      if (hipGraphInstantiate(&program.exec, graph, nullptr, nullptr, 0) !=
-          hipSuccess) {
+      const bool grouped = GroupsGraphs();
+      GraphGroups found;
+      std::string why_not;
+      if (grouped && !GroupGraph(graph, notes, stream_, &found, &why_not)) {
+        std::fprintf(stderr, "GRAPH_GROUPS draft stays a chain: %s\n",
+                     why_not.c_str());
+        captured_ok = found.launches == 0;
+      }
+      if (!captured_ok || hipGraphInstantiate(&program.exec, graph, nullptr,
+                                              nullptr, 0) != hipSuccess) {
         captured_ok = false;
-      } else {
+      } else if (!grouped) {
         std::string why;
         program.direct = DirectProgram::Build(graph, notes, stream_, &why);
         if (program.direct == nullptr) {
