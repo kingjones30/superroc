@@ -34,24 +34,21 @@ Super Roc is its own engine project. Issues, pull requests and forks are welcome
 
 Our ten newest models on one Ryzen AI Max+ 395 (128 GB). *Up to* is the best speed we measured on public texts, on programming
 tasks or in Lemonade; every model page shows all texts, the files, the start command and the setup. *Same next word* is how
-often our closest file picks the same next word as the full-precision model. *Lead* compares averages with averages: our mean
-over four public texts against the fastest numbers other engines posted for the same model on this chip, read up to
-2026-12-29. For Qwen4, Muse Glimmer 1.5 and NemoChonk the other numbers were made on the same texts, for the rest on texts of
-their own. The test machine runs the "performance" power profile, about 140 W for the whole chip; with a lower power limit it
-is slower.
+often our closest file picks the same next word as the full-precision model. The test machine runs the "performance" power
+profile, about 140 W for the whole chip; with a lower power limit it is slower.
 
-| | Model | Prompt tok/s, up to | Generation tok/s, up to | Same next word | Lead over the best other number |
-|---|---|---:|---:|---:|---|
-| [<img src="docs/media/newest/qwen4-35b-a3b.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | **[Qwen4 35B-A3B](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF)**<br>35B-A3B MoE, vision | 4,688 | 203 | 92.4 % | first in both, by less than 1 % |
-| [<img src="docs/media/newest/muse-glimmer-1.5-30b.png" width="300" alt="">](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF) | **[Muse Glimmer 1.5 30B](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF)**<br>30B dense, vision<br>[Uncensored](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-Uncensored-ROCmFP4-GGUF) | 704 | 159.4 | 93.1 % | **1.12×** generation |
-|  | **[Gemma 4 26B-A4B](https://huggingface.co/kingjones777/Gemma-4-26B-A4B-it-ROCmFP4-GGUF)**<br>26B-A4B MoE | 4,027 | 166 | 96.4 % | **1.74×** prompt, **1.12×** generation |
-|  | **[Gemma 4 31B](https://huggingface.co/kingjones777/Gemma-4-31B-it-ROCmFP4-GGUF)**<br>31B dense | 563 | 55 | 96.1 % | **1.42×** prompt, **1.52×** generation |
-| [<img src="docs/media/newest/muse-glimmer-30b.png" width="300" alt="">](https://huggingface.co/kingjones777/Muse-Glimmer-30B-ROCmFP4-Strix-Halo-DFlash-GGUF) | **[Muse Glimmer 30B](https://huggingface.co/kingjones777/Muse-Glimmer-30B-ROCmFP4-Strix-Halo-DFlash-GGUF)**<br>30B dense, vision<br>[Uncensored](https://huggingface.co/kingjones777/Muse-Glimmer-30B-Uncensored-ROCmFP4-GGUF) | 712 | 121.2 | 96.3 % | **1.3×** prompt, **3.5×** generation |
-| [<img src="docs/media/newest/flint-1.1-40b-a2.5b.png" width="300" alt="">](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | **[Flint 1.1 40B-A2.5B](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF)**<br>40B-A2.5B MoE<br>[Uncensored](https://huggingface.co/kingjones777/Flint-1.1-Uncensored-40B-A2.5B-ROCmFP4-GGUF) | 4,273 | 140.0 | 94.7 % | **1.05×** prompt |
-| [<img src="docs/media/newest/qwen3.8-27b.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF) | **[Qwen3.8 27B](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF)**<br>27B dense, vision<br>[Uncensored](https://huggingface.co/kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF) | 753 | 78.9 | 96.5 % | **1.07×** prompt |
-| [<img src="docs/media/newest/inkling-2-mini.png" width="300" alt="">](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | **[Inkling 2 Mini](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF)**<br>26.4B-A3.4B MoE, vision | 2,651 | 107 | 98.0 % | **1.02×** prompt |
-| [<img src="docs/media/newest/nemochonk-nano-95b-a7b.png" width="300" alt="">](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF) | **[NemoChonk Nano 95B-A7B](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF)**<br>95B-A7B MoE, vision<br>[Uncensored](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Uncensored-ROCmFP4-GGUF) | 2,799 | 95.9 | 96.8 % | **1.10×** generation |
-| [<img src="docs/media/newest/qwen3.8-flash-next.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF) | **[Qwen3.8 Flash-Next](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF)**<br>177B MoE, frontier<br>[Uncensored](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-Uncensored-ROCmFP4-STRIX_LEAN-imatrix-GGUF) | 2,263 | 113 | 94.4 % | **1.06×** prompt |
+| | Model | Prompt tok/s, up to | Generation tok/s, up to | Same next word |
+|---|---|---:|---:|---:|
+| [<img src="docs/media/newest/qwen4-35b-a3b.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF) | **[Qwen4 35B-A3B](https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF)**<br>35B-A3B MoE, vision | 4,688 | 203 | 92.4 % |
+| [<img src="docs/media/newest/muse-glimmer-1.5-30b.png" width="300" alt="">](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF) | **[Muse Glimmer 1.5 30B](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-ROCmFP4-GGUF)**<br>30B dense, vision<br>[Uncensored](https://huggingface.co/kingjones777/Muse-Glimmer-1.5-30B-Uncensored-ROCmFP4-GGUF) | 704 | 159.4 | 93.1 % |
+|  | **[Gemma 4 26B-A4B](https://huggingface.co/kingjones777/Gemma-4-26B-A4B-it-ROCmFP4-GGUF)**<br>26B-A4B MoE | 4,027 | 166 | 96.4 % |
+|  | **[Gemma 4 31B](https://huggingface.co/kingjones777/Gemma-4-31B-it-ROCmFP4-GGUF)**<br>31B dense | 563 | 55 | 96.1 % |
+| [<img src="docs/media/newest/muse-glimmer-30b.png" width="300" alt="">](https://huggingface.co/kingjones777/Muse-Glimmer-30B-ROCmFP4-Strix-Halo-DFlash-GGUF) | **[Muse Glimmer 30B](https://huggingface.co/kingjones777/Muse-Glimmer-30B-ROCmFP4-Strix-Halo-DFlash-GGUF)**<br>30B dense, vision<br>[Uncensored](https://huggingface.co/kingjones777/Muse-Glimmer-30B-Uncensored-ROCmFP4-GGUF) | 712 | 121.2 | 96.3 % |
+| [<img src="docs/media/newest/flint-1.1-40b-a2.5b.png" width="300" alt="">](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF) | **[Flint 1.1 40B-A2.5B](https://huggingface.co/kingjones777/Flint-1.1-40B-A2.5B-ROCmFP4-GGUF)**<br>40B-A2.5B MoE<br>[Uncensored](https://huggingface.co/kingjones777/Flint-1.1-Uncensored-40B-A2.5B-ROCmFP4-GGUF) | 4,273 | 140.0 | 94.7 % |
+| [<img src="docs/media/newest/qwen3.8-27b.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF) | **[Qwen3.8 27B](https://huggingface.co/kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF)**<br>27B dense, vision<br>[Uncensored](https://huggingface.co/kingjones777/Qwen3.8-27B-Uncensored-ROCmFP4-STRIX-MTP-GGUF) | 753 | 78.9 | 96.5 % |
+| [<img src="docs/media/newest/inkling-2-mini.png" width="300" alt="">](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF) | **[Inkling 2 Mini](https://huggingface.co/kingjones777/Inkling-2-Mini-ROCmFP4-GGUF)**<br>26.4B-A3.4B MoE, vision | 2,651 | 107 | 98.0 % |
+| [<img src="docs/media/newest/nemochonk-nano-95b-a7b.png" width="300" alt="">](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF) | **[NemoChonk Nano 95B-A7B](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF)**<br>95B-A7B MoE, vision<br>[Uncensored](https://huggingface.co/kingjones777/NemoChonk-Nano-95B-A7B-Uncensored-ROCmFP4-GGUF) | 2,799 | 95.9 | 96.8 % |
+| [<img src="docs/media/newest/qwen3.8-flash-next.png" width="300" alt="">](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF) | **[Qwen3.8 Flash-Next](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF)**<br>177B MoE, frontier<br>[Uncensored](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-Uncensored-ROCmFP4-STRIX_LEAN-imatrix-GGUF) | 2,263 | 113 | 94.4 % |
 
 ## Quick start
 
@@ -240,31 +237,8 @@ and date.
 
 ### Earlier: through Lemonade's benchmark (release 0.20.0)
 
-Models where Super Roc measured fastest among the engines we ran on the same machine. Measured with `lemonade bench`, the public
-benchmark harness of AMD's [Lemonade](https://github.com/lemonade-sdk/lemonade), which drives every engine through Lemonade with
-the same requests (greedy decoding; a fresh model load before each run, mean of two runs) on a Ryzen AI Max+ 395 with
-128 GB. *4K* and *32K* are the harness's long-context scenarios (about 3,250 and 24,800 prompt tokens). Each engine runs with
-the speculative decoding it turns on by default for the model.
-
-Each cell reads *Super Roc* vs *the fastest other engine*, in tokens per second; only the tests where Super Roc
-measured fastest are listed.
-
-| Model | Category | Prompt, 4K | Prompt, 32K | Generation, 4K | Generation, 32K |
-|---|---|---:|---:|---:|---:|
-| Qwen3.8-27B ¹ | 27B dense | **664.9** vs 377.6 | **593.9** vs 329.9 | **33.8** vs 26.8 | **43.4** vs 29.4 ² |
-| Qwen3.8-Flash-Next ³ | 177B MoE | | | **61.9** vs 40.3 | **58.1** vs 39.2 |
-
-¹ [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF), the same file for every engine.
-
-² With the DFlash2 drafter and prompt lookup; with the defaults, 30.3 vs 29.4.
-
-³ Super Roc on a later ROCmFP4 STRIX_LEAN build of this model (imatrix, 8-bit hyper-connection tensors; not published
-yet) with 7 routed experts and its shared MTP head; the public
-[STRIX_LEAN repository](https://huggingface.co/kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX_LEAN-GGUF) holds the earlier
-three-part build, which has no Super Roc measurement. The other engines on their own files for this model.
-
-Qwen3.8-27B was measured with the 0.20.0 release on 2026-11-23, Qwen3.8-Flash-Next with the build of 2026-11-20 that
-became 0.20.0. Every scenario and setup of both runs, including the tests where another engine is faster, is in
+Release 0.20.0 was also measured with `lemonade bench`, the public benchmark harness of AMD's
+[Lemonade](https://github.com/lemonade-sdk/lemonade). Every scenario, setup and result of those runs is in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#results-through-lemonades-benchmark-strix-halo).
 
 ## Models
