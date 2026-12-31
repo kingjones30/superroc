@@ -393,7 +393,9 @@ std::uint32_t NemochonkTextRunner::VocabularySize() const {
 
 std::vector<TextRunnerToken> NemochonkTextRunner::Tokenize(
     std::string_view text) const {
-  const auto ids = tokenizer_->Encode(text);
+  // A raw prompt carries the template's marks as letters; the ids are put in
+  // here, the way the chat path writes them itself.
+  const auto ids = tokenization::NemoChonkTokenizeMarks(text, *tokenizer_);
   return std::vector<TextRunnerToken>(ids.begin(), ids.end());
 }
 

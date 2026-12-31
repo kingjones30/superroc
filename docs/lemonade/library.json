@@ -625,6 +625,17 @@
     "superroc_args": ["-t", "0", "--presence-penalty", "0", "--think", "off"]
   },
   {
+    "name": "Qwen3.8-Flash-Next-Uncensored-ROCmFP4-STRIX_LEAN-imatrix",
+    "repo": "kingjones777/Qwen3.8-Flash-Next-Uncensored-ROCmFP4-STRIX_LEAN-imatrix-GGUF",
+    "file": "Qwen3.8-Flash-Next-Uncensored-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32-00001-of-00003.gguf",
+    "variant": "Qwen3.8-Flash-Next-Uncensored-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32-00001-of-00003",
+    "mmproj": "kingjones777/Qwen3.8-Flash-Next-Uncensored-ROCmFP4-STRIX_LEAN-imatrix-GGUF:mmproj-Qwen3.8-Flash-Next-Uncensored-BF16.gguf",
+    "draft": null,
+    "labels": ["chat", "tool-calling", "vision"],
+    "size_gb": 106.14,
+    "superroc_args": ["-t", "0", "--presence-penalty", "0", "--think", "off"]
+  },
+  {
     "name": "Qwen3.5-9B-Post-Reasoning",
     "repo": "kingjones777/Qwen3.5-9B-Post-Reasoning-SuperRoc-GGUF",
     "file": "Qwen3.5-9B-Post-Reasoning-Q4_0-ROCmFP4-FAST-imatrix.gguf",
@@ -755,6 +766,16 @@
     "superroc_args": ["--draft-tokens", "2"]
   },
   {
+    "name": "Qwen4-35B-A3B-Cyber",
+    "repo": "kingjones777/Qwen4-35B-A3B-Cyber-ROCmFP4-GGUF",
+    "file": "Qwen4-35B-A3B-Cyber-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf",
+    "mmproj": "kingjones777/Qwen4-35B-A3B-Cyber-ROCmFP4-GGUF:mmproj-Qwen4-35B-A3B-BF16.gguf",
+    "draft": "ggml-org/Qwen4-35B-A3B-GGUF:mtp-Qwen4-35B-A3B-Q8_0.gguf",
+    "labels": ["chat", "reasoning", "tool-calling", "vision", "mtp"],
+    "size_gb": 34.51,
+    "superroc_args": ["--draft-tokens", "2"]
+  },
+  {
     "name": "Flint-1.1-40B-A2.5B",
     "repo": "kingjones777/Flint-40B-A2.5B-ROCmFP4-GGUF",
     "file": "Flint-1.1-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf",
@@ -783,6 +804,17 @@
     "draft": null,
     "labels": ["chat", "tool-calling", "vision", "mtp"],
     "size_gb": 53.37,
+    "superroc_args": ["--speculative", "mtp", "-d", "3"]
+  },
+  {
+    "name": "NemoChonk-Nano-95B-A7B-Uncensored",
+    "repo": "kingjones777/NemoChonk-Nano-95B-A7B-Uncensored-ROCmFP4-GGUF",
+    "file": "NemoChonk-Nano-95B-A7B-Uncensored-Q4_ROCMFP4_FAST-MXFP4-00001-of-00002.gguf",
+    "variant": "Q4",
+    "mmproj": "kingjones777/NemoChonk-Nano-95B-A7B-Preview-ROCmFP4-GGUF:vision/mmproj-nemochonk-bf16.gguf",
+    "draft": null,
+    "labels": ["chat", "tool-calling", "vision", "mtp"],
+    "size_gb": 53.36,
     "superroc_args": ["--speculative", "mtp", "-d", "3"]
   },
   {

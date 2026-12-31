@@ -36,12 +36,12 @@ mkdir -p "$PREFIX/bin" "$PREFIX/lemonade"
 # Re-running with the installed binary itself keeps it in place.
 if [ ! "$SUPERROC" -ef "$PREFIX/bin/superroc" ]; then
     install -m 0755 "$SUPERROC" "$PREFIX/bin/superroc"
-    # A packaged program takes its ICU and image libraries from ../lib.
+    # A packaged program takes its libraries from ../lib, AMD's ROCm among them.
     package="$(cd "$(dirname "$SUPERROC")/.." && pwd)"
     if [ -d "$package/share/superroc" ] && [ -f "$package/lib/libicuuc.so.74" ]; then
         case "$package" in
             /|/usr|/usr/local) ;;
-            *) mkdir -p "$PREFIX/lib"; install -m 0644 "$package"/lib/lib*.so* "$PREFIX/lib/" ;;
+            *) mkdir -p "$PREFIX/lib"; cp -R "$package/lib/." "$PREFIX/lib/" ;;
         esac
     fi
 fi

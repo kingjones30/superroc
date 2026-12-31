@@ -546,6 +546,14 @@
     "--think",
     "off"
   ],
+  "Qwen3.8-Flash-Next-Uncensored-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32-00001-of-00003.gguf": [
+    "-t",
+    "0",
+    "--presence-penalty",
+    "0",
+    "--think",
+    "off"
+  ],
   "Qwen3.5-9B-Post-Reasoning-Q4_0-ROCmFP4-FAST-imatrix.gguf": [
     "-t",
     "0",
@@ -665,6 +673,10 @@
     "--draft-tokens",
     "2"
   ],
+  "Qwen4-35B-A3B-Cyber-Q4_0-ROCmFP4-STRIX_LEAN-imatrix-hcq8-ssmf32.gguf": [
+    "--draft-tokens",
+    "2"
+  ],
   "Flint-1.1-40B-A2.5B-Q4_0-ROCmFP4-COHERENT-PAS.gguf": [
     "--recipe",
     "tuned"
@@ -674,6 +686,12 @@
     "tuned"
   ],
   "NemoChonk-Nano-95B-A7B-Q4_ROCMFP4_FAST-MXFP4-00001-of-00002.gguf": [
+    "--speculative",
+    "mtp",
+    "-d",
+    "3"
+  ],
+  "NemoChonk-Nano-95B-A7B-Uncensored-Q4_ROCMFP4_FAST-MXFP4-00001-of-00002.gguf": [
     "--speculative",
     "mtp",
     "-d",

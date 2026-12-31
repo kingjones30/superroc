@@ -13,6 +13,7 @@
 #include "src/cli/serve/copy_drafts.hpp"
 #include "src/cli/serve/gemma4_draft_auto.hpp"
 #include "src/cli/serve/gemma4_draft_context.hpp"
+#include "src/cli/serve/gemma_thought_form.hpp"
 #include "src/cli/serve/reasoning_tags.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/models/gemma4/hip/gemma4_engine.hpp"
@@ -69,6 +70,21 @@ public:
   [[nodiscard]] const sampling::PartialLogitRow& kept() const noexcept {
     return kept_;
   }
+  /// False while `logits` belongs to an earlier position: a drafted cycle
+  /// leaves its rows with the engine and its next token in `pending`. Whoever
+  /// needs the row calls CurrentLogits.
+  [[nodiscard]] bool logits_current() const noexcept { return logits_current_; }
+  void set_logits_current(bool current) noexcept {
+    logits_current_ = current;
+    frontier_row_.reset();
+  }
+  /// The verify row of the last committed token, as long as it is one.
+  [[nodiscard]] std::optional<std::uint32_t> frontier_row() const noexcept {
+    return frontier_row_;
+  }
+  void set_frontier_row(std::optional<std::uint32_t> row) noexcept {
+    frontier_row_ = row;
+  }
   /// Per-row verify logits (Engine::kVerifyRows rows of the vocabulary),
   /// valid only while a drafter is loaded.
   [[nodiscard]] std::span<float> verify_logits() noexcept {
@@ -119,6 +135,30 @@ public:
   [[nodiscard]] Gemma4DraftAutoSwitch& draft_auto() noexcept {
     return draft_auto_;
   }
+  /// The last committed tokens. The thought form looks at two of them to keep
+  /// the line break behind `<|channel>thought`; a row that has to be computed
+  /// again needs the last one. 0 = not known.
+  [[nodiscard]] TextRunnerToken tail_before() const noexcept {
+    return tail_.size() < 2 ? TextRunnerToken{0} : tail_[tail_.size() - 2];
+  }
+  [[nodiscard]] TextRunnerToken tail_last() const noexcept {
+    return tail_.empty() ? TextRunnerToken{0} : tail_.back();
+  }
+  void Commit(TextRunnerToken token) {
+    if (tail_.size() == 2 * kTail) {
+      tail_.erase(tail_.begin(), tail_.begin() + kTail);
+    }
+    tail_.push_back(token);
+  }
+  void SetTail(std::span<const TextRunnerToken> prompt) {
+    const auto from = prompt.size() > kTail ? prompt.size() - kTail : 0;
+    tail_.assign(prompt.begin() + static_cast<std::ptrdiff_t>(from),
+                 prompt.end());
+  }
+  /// The last `tokens` tokens are no longer part of the state.
+  void DropTail(std::size_t tokens) noexcept {
+    tail_.resize(tail_.size() - std::min(tail_.size(), tokens));
+  }
 
   /// Drafts copied out of the conversation; null when they are off. Request
   /// state, not snapshot payload: a restored prompt is read in again.
@@ -142,6 +182,8 @@ private:
   std::shared_ptr<models::gemma4::gpu::Engine> engine_;
   std::vector<float> logits_;
   std::vector<float> verify_logits_;
+  bool logits_current_{true};
+  std::optional<std::uint32_t> frontier_row_;
   sampling::PartialLogitRow kept_;
   std::uint32_t position_{0};
   PendingFrontier pending_;
@@ -150,6 +192,8 @@ private:
   bool reply_begins_{false};
   bool repeatable_{false};
   std::unique_ptr<CopyDrafts> copies_;
+  static constexpr std::size_t kTail = 256;
+  std::vector<TextRunnerToken> tail_;
 };
 
 /// Immutable continuation: the engine snapshot at `position` (K/V ring rows
@@ -342,6 +386,9 @@ public:
   [[nodiscard]] std::string CallOpening(std::string_view name) const override;
   [[nodiscard]] bool TakeBack(TextRunnerState& state,
                               std::size_t tokens) const override;
+  /// Brings the state's logits to its position when a drafted cycle left them
+  /// behind: the engine still has that row, or the last token is read again.
+  void CurrentLogits(Gemma4RunnerState& state) const;
   /// Advance for a reader that takes a row within `slack` of its best logit.
   void Step(TextRunnerState& state, TextRunnerToken token,
             std::optional<float> slack) const;
@@ -423,6 +470,10 @@ private:
   /// once at load (nullopt when the vocabulary has no single token for it:
   /// IsStop then compares the piece text).
   std::optional<TextRunnerToken> tool_response_token_;
+  /// The three tokens that open a thought, resolved once at load (empty when
+  /// the vocabulary has no such three tokens, or
+  /// SUPERROC_GEMMA4_THOUGHT_FORM=0).
+  std::optional<GemmaThoughtForm> thought_form_;
   /// The committed tokens the DFlash backend reads its draft anchor from, and
   /// the prompt's last captured taps ([row][tap][hidden] F32). Set with
   /// dflash_.

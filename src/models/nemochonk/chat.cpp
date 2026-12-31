@@ -973,6 +973,53 @@ std::optional<TokenId> NemoChonkControlTokenId(std::string_view text) noexcept {
   return std::nullopt;
 }
 
+std::vector<TokenId> NemoChonkTokenizeMarks(std::string_view text,
+                                            const QwenTokenizer& tokenizer) {
+  std::vector<TokenId> tokens;
+  std::size_t position = 0;
+  std::size_t part_begin = 0;
+  const auto flush = [&](std::size_t end) {
+    if (end <= part_begin) {
+      return;
+    }
+    const auto encoded =
+        tokenizer.Encode(text.substr(part_begin, end - part_begin));
+    tokens.insert(tokens.end(), encoded.begin(), encoded.end());
+  };
+  while (position < text.size()) {
+    // A mark begins with a bracket, or with the angle of the start and the
+    // end of text.
+    if (text[position] != '[' && text[position] != '<') {
+      ++position;
+      continue;
+    }
+    // The longest mark of the table that stands here. The picture mark is
+    // none: it stands for a picture, and a raw prompt brings no picture.
+    const NemoChonkControlToken* mark = nullptr;
+    for (const auto& entry : kNemoChonkControlTokens) {
+      if (entry.text == kNemoChonkImageMark) {
+        continue;
+      }
+      if (text.compare(position, entry.text.size(), entry.text) != 0) {
+        continue;
+      }
+      if (mark == nullptr || entry.text.size() > mark->text.size()) {
+        mark = &entry;
+      }
+    }
+    if (mark == nullptr) {
+      ++position;
+      continue;
+    }
+    flush(position);
+    tokens.push_back(mark->id);
+    position += mark->text.size();
+    part_begin = position;
+  }
+  flush(text.size());
+  return tokens;
+}
+
 std::span<const TokenId> NemoChonkEmptyThinkPrefill() noexcept {
   static constexpr TokenId kPrefill[] = {kNemoChonkThinkOpenId,
                                          kNemoChonkThinkCloseId};

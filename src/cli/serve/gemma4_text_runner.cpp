@@ -22,6 +22,7 @@
 
 #include "src/cli/serve/gemma4_messages.hpp"
 #include "src/cli/serve/gemma4_snapshot_size.hpp"
+#include "src/cli/serve/gemma_thought_form.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/shared_prefix.hpp"
 #include "src/core/canonical.hpp"
@@ -190,6 +191,7 @@ void Gemma4RunnerState::Invalidate() noexcept {
   // The reset cleared the verify hidden rows the drafted chain reads.
   pending_ = PendingFrontier{};
   kept_ = {};
+  set_logits_current(true);
   cycle_start_ = std::nullopt;
 }
 
@@ -275,6 +277,21 @@ Gemma4TextRunner::Gemma4TextRunner(
   } else if (const auto plain =
                  tokenizer_->FindVocabToken(kGemma4ToolResponseMarker)) {
     tool_response_token_ = static_cast<TextRunnerToken>(*plain);
+  }
+  // The thought opens with three tokens: the channel mark, the word and the
+  // line break. Behind the word only the break may stand.
+  if (const char* form_env = core::GetEnv("SUPERROC_GEMMA4_THOUGHT_FORM");
+      form_env == nullptr || std::string_view(form_env) != "0") {
+    tokenization::TokenizerOptions form_options;
+    form_options.parse_special_tokens = true;
+    const auto form_ids = tokenizer_->Encode(
+        std::string("<|channel>thought") + "\n", form_options);
+    if (form_ids.size() == 3) {
+      thought_form_ =
+          GemmaThoughtForm{static_cast<TextRunnerToken>(form_ids[0]),
+                           static_cast<TextRunnerToken>(form_ids[1]),
+                           static_cast<TextRunnerToken>(form_ids[2])};
+    }
   }
   if (!artifact_fingerprint.empty()) {
     // The MTP drafter's window is request-scoped (ResetDraftMode at every
@@ -668,6 +685,10 @@ TextPrefillStep Gemma4TextRunner::Prefill(
                                 });
     }
     s.set_position(engine.Position());
+    s.set_logits_current(frontier);
+    if (frontier) {
+      s.SetTail(std::span<const TextRunnerToken>(prompt).first(end));
+    }
     if (frontier && s.copies() != nullptr) {
       s.copies()->Start(prompt);
     }
@@ -692,6 +713,7 @@ TextPrefillStep Gemma4TextRunner::Prefill(
 TextDecodeSelection Gemma4TextRunner::SelectNext(
     TextRunnerState& state, sampling::SamplerState& sampler) const {
   Gemma4RunnerState& s = RequireGemma4State(state);
+  CurrentLogits(s);
   const auto logits = s.logits();
   if (logits.empty()) {
     throw std::runtime_error("gemma4: SelectNext with no logits");
@@ -709,8 +731,12 @@ TextDecodeSelection Gemma4TextRunner::SelectNext(
       s.kept() = {};
     }
   }
-  const auto token =
+  auto token =
       static_cast<TextRunnerToken>(decided ? *decided : sampler.Sample(logits));
+  if (!sampler.NeedsConstraintMask()) {
+    token =
+        KeepThoughtForm(thought_form_, s.tail_before(), s.tail_last(), token);
+  }
   if (IsStop(s, token)) {
     return TextDecodeSelection{true, 0, {}};
   }
@@ -841,11 +867,16 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
     // in the thought's phase, as plain serving would.
     working.Accept(frontier);
   } else {
+    CurrentLogits(s);
     const auto logits = s.logits();
     if (logits.empty()) {
       throw std::runtime_error("gemma4: DecodeStep with no logits");
     }
     frontier = static_cast<TextRunnerToken>(working.Sample(logits));
+    if (!working.NeedsConstraintMask()) {
+      frontier = KeepThoughtForm(thought_form_, s.tail_before(), s.tail_last(),
+                                 frontier);
+    }
     if (IsStop(s, frontier)) {
       // Plain-serving semantics: the stop token is published by no
       // selection and committed by no row.
@@ -866,6 +897,8 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
       chain_hidden = s.engine().PromptHidden();
     }
   }
+  const TextRunnerToken tail_last_before = s.tail_last();
+  s.Commit(frontier);
 
   // 2) Draft the proposals for the rows after the frontier. Where the reply
   // repeats the conversation they are copied from there, which costs nothing
@@ -1039,6 +1072,7 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
                          working.logprobs_enabled() || (computes && !slack);
   std::string verify_error;
   s.set_cycle_start(s.engine().Position());
+  s.set_logits_current(false);
   if (!s.engine().Verify(rows_in, depth + 1, argmax,
                          host_rows ? row_logits : nullptr, &verify_error, slack,
                          computes ? &kept_rows : nullptr)) {
@@ -1131,6 +1165,18 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
     } else {
       token = token_of(walked);
     }
+    if (!constrained) {
+      const auto last = static_cast<TextRunnerToken>(rows_in[walked]);
+      const auto before =
+          walked == 0 ? tail_last_before
+                      : static_cast<TextRunnerToken>(rows_in[walked - 1]);
+      const auto formed = KeepThoughtForm(thought_form_, before, last, token);
+      if (formed != token &&
+          formed != static_cast<TextRunnerToken>(drafts[walked])) {
+        draw_accepted = false;
+      }
+      token = formed;
+    }
     if (IsStop(s, token)) {
       // The stop token is published by no selection and committed by no row:
       // rows 0..walked stay (their inputs are the published tokens), the
@@ -1156,6 +1202,7 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
       // input by keeping that row.
       step.selections.push_back(make_selection(row, token, std::nullopt));
       working.Accept(token);
+      s.Commit(token);
       ++confirmed;
       kept = walked + 2;
       observed[observed_count++] = static_cast<std::int32_t>(token);
@@ -1171,7 +1218,14 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
   if (!stopped && !pending.valid && walked == depth) {
     // Every proposal confirmed: row depth's own token is the next frontier.
     const std::span<const float> row = logits_of(depth);
-    const auto token = token_of(depth);
+    auto token = token_of(depth);
+    if (!constrained) {
+      const auto last = static_cast<TextRunnerToken>(rows_in[depth]);
+      const auto before =
+          depth == 0 ? tail_last_before
+                     : static_cast<TextRunnerToken>(rows_in[depth - 1]);
+      token = KeepThoughtForm(thought_form_, before, last, token);
+    }
     if (IsStop(s, token)) {
       // The row's own token is the stop: like the walk's stop case, publish
       // and commit nothing more (the committed rows end at the published
@@ -1192,6 +1246,7 @@ TextDecodeStep Gemma4TextRunner::DecodeStep(
     step.stop = true;
   }
   s.set_position(s.engine().Position());
+  s.set_frontier_row(kept - 1);
   // Only the MTP drafter's own cycles feed its list/full window (AUTO: the
   // DFlash2 phase leaves it idle; the window only steers the shortlist
   // fallback, never the proposals, and the chain restarts from the live
@@ -1276,6 +1331,8 @@ void Gemma4TextRunner::PrepareCancellation(TextRunnerState& state) const {
   const auto start = s.cycle_start();
   const auto position = s.engine().Position();
   if (start.has_value() && position > *start) {
+    s.DropTail(position - *start);
+    s.set_frontier_row(std::nullopt);
     if (!s.engine().Rollback(position - *start)) {
       // The retained state would run ahead of the published tokens: drop it,
       // so the next request rebuilds its prompt state instead of reusing it.
@@ -1285,6 +1342,26 @@ void Gemma4TextRunner::PrepareCancellation(TextRunnerState& state) const {
     s.set_position(s.engine().Position());
   }
   s.ClearPending();
+}
+
+void Gemma4TextRunner::CurrentLogits(Gemma4RunnerState& s) const {
+  if (s.logits_current()) {
+    return;
+  }
+  std::string error = "no token to read again";
+  const auto row = s.frontier_row();
+  if (!row.has_value() ||
+      !s.engine().CopyVerifyLogits(*row, s.logits().data(), &error)) {
+    // The last committed token is read once more: its row is the frontier's.
+    const auto last = static_cast<std::int32_t>(s.tail_last());
+    if (last == 0 || !s.engine().Rollback(1) ||
+        !s.engine().Prefill(&last, 1, s.logits().data(), &error)) {
+      throw std::runtime_error("gemma4 frontier row failed: " + error);
+    }
+  }
+  s.kept() = {};
+  s.set_logits_current(true);
+  s.set_position(s.engine().Position());
 }
 
 void Gemma4TextRunner::Advance(TextRunnerState& state,
@@ -1300,7 +1377,9 @@ void Gemma4TextRunner::Step(TextRunnerState& state, TextRunnerToken token,
                              s.logits().data(), &error, slack, &s.kept())) {
     throw std::runtime_error("gemma4 advance failed: " + error);
   }
+  s.set_logits_current(true);
   s.set_position(s.engine().Position());
+  s.Commit(token);
   if (s.copies() != nullptr)
     s.copies()->Commit(token, std::span<const std::int32_t>{}, 0);
   if (dflash_ != nullptr) {
@@ -1328,6 +1407,8 @@ bool Gemma4TextRunner::TakeBack(TextRunnerState& state,
   s.set_position(s.engine().Position());
   s.ClearPending();
   s.set_cycle_start(std::nullopt);
+  s.DropTail(tokens);
+  s.set_logits_current(false);
   s.kept() = {};
   if (s.copies() != nullptr)
     s.copies()->TakeBack(tokens);
@@ -1356,7 +1437,10 @@ std::optional<std::size_t> Gemma4TextRunner::SavedConversationBytes(
 
 std::unique_ptr<TextRunnerSnapshot> Gemma4TextRunner::Snapshot(
     const TextRunnerState& state) const {
-  auto& s = RequireGemma4State(state);
+  // The logits are a cache of the state's position: bringing them up to date
+  // changes nothing the state stands for.
+  auto& s = const_cast<Gemma4RunnerState&>(RequireGemma4State(state));
+  CurrentLogits(s);
   auto& engine = s.engine();
   std::string error;
   // A step through the two-stage head left the whole row to its readers, and
@@ -1407,6 +1491,7 @@ void Gemma4TextRunner::RestoreOrFork(TextRunnerState& state,
   // at the prompt frontier they are exact.
   const auto& logits = gemma_snapshot->logits;
   std::copy(logits.begin(), logits.end(), restored.logits().begin());
+  restored.set_logits_current(true);
   restored.kept() = {};
   // A restored engine has no verify hidden rows, so the drafted chain
   // restarts undrafted from this request's first decode step; the drafter's
@@ -1424,7 +1509,12 @@ void Gemma4TextRunner::RestoreOrFork(TextRunnerState& state,
 
 void Gemma4TextRunner::PreparePrefixReuse(
     TextRunnerState& state, std::span<const TextRunnerToken> prefix) const {
-  RequireGemma4State(state).set_reply_begins(true);
+  auto& reused = RequireGemma4State(state);
+  // The token the last request had waiting was drawn by its own sampler: this
+  // request draws from the row itself.
+  reused.ClearPending();
+  reused.set_reply_begins(true);
+  reused.SetTail(prefix);
   if (drafter_ != nullptr) {
     drafter_->BeginContext();
     drafter_->NoteContext(

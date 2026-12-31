@@ -7,7 +7,10 @@ Input:  docs/lemonade/library.json
         A split file also has "variant", Lemonade's name for its parts.
 Output: docs/lemonade/catalog.json
         {name: {"checkpoints": {"main": "repo:file", ...},
-                "recipe": "llamacpp", "labels": [...], "size": size_gb}}
+                "recipe": "llamacpp", "suggested": true,
+                "labels": [...], "size": size_gb}}
+        Lemonade's Models page hides an entry without "suggested" until it
+        is downloaded.
         tools/lemonade/superroc-models.json
         {file: superroc_args} for the llama-server shim.
 """
@@ -59,6 +62,7 @@ def build(library):
         catalog[entry["name"]] = {
             "checkpoints": checkpoints,
             "recipe": "llamacpp",
+            "suggested": True,
             "labels": entry["labels"],
             "size": entry["size_gb"],
         }

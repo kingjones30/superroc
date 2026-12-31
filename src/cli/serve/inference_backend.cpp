@@ -1144,6 +1144,7 @@ public:
     ink_route_latched_ = false;
     executor_->Reset();
     sequence_.clear();
+    plain_reply_.clear();
     position_ = 0;
     frontier_.reset();
     frontier_row_.clear();
@@ -1531,6 +1532,8 @@ public:
         frontier_ = greedy.Sample(frontier_row_.Logits(*executor_));
       }
     }
+    // A prompt that came whole from the cache has no prompt pass.
+    StartPlainReply(prefix);
     frontier_published_ = false;
     rollback_position_.reset();
   }
@@ -1630,6 +1633,24 @@ public:
                                          sampler);
   }
 
+  /// The plain path keeps its own short history for the thought rule: the
+  /// last prompt tokens, then each token the reply publishes.
+  void StartPlainReply(std::span<const TextRunnerToken> prompt) {
+    if (!thought_end_.has_value() || verifier_ != nullptr) {
+      plain_reply_.clear();
+      return;
+    }
+    const std::size_t keep = std::min<std::size_t>(prompt.size(), 24);
+    plain_reply_.assign(prompt.end() - keep, prompt.end());
+  }
+
+  /// Records a token the plain path publishes.
+  void NotePlainToken(TextRunnerToken token) {
+    if (!thought_end_.has_value() || verifier_ != nullptr)
+      return;
+    plain_reply_.push_back(token);
+  }
+
   /// A turn that ends right behind its first thought goes on: the reply
   /// writes its answer or its call after the thought. The token becomes the
   /// end of a message, and everything that holds the token holds the new
@@ -1642,7 +1663,10 @@ public:
     // choose where its turn ends.
     if (sampler.config().constraint != nullptr)
       return token;
-    return GoOnAfterThought(*thought_end_, token, sequence_,
+    const std::span<const TextRunnerToken> history =
+        verifier_ != nullptr ? std::span<const TextRunnerToken>(sequence_)
+                             : std::span<const TextRunnerToken>(plain_reply_);
+    return GoOnAfterThought(*thought_end_, token, history,
                             [this](TextRunnerToken mark) {
                               return model_->GetTokenizer().DecodeToken(mark);
                             });
@@ -2129,6 +2153,8 @@ private:
   /// The control tokens of a Muse Glimmer reply, when a turn that ends
   /// behind its first thought goes on.
   std::optional<GlimmerThoughtEnd> thought_end_;
+  /// The plain path history for the thought rule, without a drafter.
+  std::vector<TextRunnerToken> plain_reply_;
   std::size_t position_{0};
   std::optional<TextRunnerToken> frontier_;
   /// One target row: its logits or, until somebody reads them, what the
@@ -3758,6 +3784,7 @@ public:
     qwen.set_position(offset + consumed);
     if (decode_ready) {
       qwen.set_frontier(frontier);
+      qwen.StartPlainReply(prompt);
     }
     return {
         .consumed_tokens = consumed,
@@ -3824,6 +3851,8 @@ public:
     qwen.PrefillStandingAt(prompt.subspan(offset, consumed), decode_ready,
                            static_cast<std::uint32_t>(prompt.size()),
                            state.prompt_logits_hook(), rows, capture);
+    if (decode_ready)
+      qwen.StartPlainReply(prompt);
     return {.consumed_tokens = consumed, .decode_ready = decode_ready};
   }
 
@@ -3881,6 +3910,8 @@ public:
       *checkpoint = std::make_unique<QwenTextRunnerSnapshot>(
           model_, std::move(target), boundary, frontier, std::move(logits),
           std::vector<TextRunnerToken>{}, std::move(verifier));
+    if (offset + consumed == prompt.size())
+      qwen.StartPlainReply(prompt);
     return {
         .consumed_tokens = consumed,
         .decode_ready = offset + consumed == prompt.size(),
@@ -3959,6 +3990,9 @@ public:
         token, static_cast<std::uint32_t>(qwen.position()));
     qwen.set_position(qwen.position() + 1);
     qwen.set_frontier(frontier);
+    // The first-token preview selects the same token Selection selects
+    // next: noting here keeps each published token once.
+    qwen.NotePlainToken(token);
   }
 
   [[nodiscard]] TextDecodeStep AdvanceThroughGrammar(
@@ -4186,6 +4220,7 @@ public:
     for (std::size_t index = 0; index < states.size(); ++index) {
       states[index]->set_position(states[index]->position() + 1);
       states[index]->set_frontier(frontiers[index]);
+      states[index]->NotePlainToken(advances[index].token);
     }
   }
 

@@ -329,6 +329,13 @@ public:
     return "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f";
   }
 
+  // Its older form (11,373 chars): same text for every request, only the way it
+  // writes the empty thought and a comment differ.
+  [[nodiscard]] static constexpr std::string_view
+  Qwen4TemplateSha256Older() noexcept {
+    return "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78";
+  }
+
   // GLIMMER: both muse-glimmer GGUFs carry this template.
   [[nodiscard]] static constexpr std::string_view
   MuseGlimmerTemplateSha256() noexcept {

@@ -1196,6 +1196,14 @@ if (BUILD_TESTING)
       ${Python3_EXECUTABLE})
   set_tests_properties(orchestrator_examples_test PROPERTIES
     LABELS "cpu;server;api;subagents" TIMEOUT 60)
+  # The line a refused start prints, and the rules for one warm-up retry.
+  add_executable(warmup_refusal_test tests/cli/serve/warmup_refusal_test.cpp)
+  add_test(NAME warmup_refusal_test COMMAND warmup_refusal_test)
+  set_tests_properties(warmup_refusal_test PROPERTIES LABELS "cpu;server;loader")
+  add_executable(gemma_thought_form_test tests/cli/serve/gemma_thought_form_test.cpp)
+  target_link_libraries(gemma_thought_form_test PRIVATE superroc_core)
+  add_test(NAME gemma_thought_form_test COMMAND gemma_thought_form_test)
+  set_tests_properties(gemma_thought_form_test PROPERTIES LABELS "cpu;server;loader")
   # LFM2: pythonic tool-call parser unit test.
   add_executable(lfm2_tool_parse_test tests/cli/lfm2_tool_parse_test.cpp src/cli/serve/lfm2_tool_parse.cpp)
   target_link_libraries(lfm2_tool_parse_test PRIVATE superroc_core)

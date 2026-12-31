@@ -456,8 +456,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.28.4-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.28.4 release](https://github.com/kingjones30/superroc/releases/tag/v0.28.4) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.28.5-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.28.5 release](https://github.com/kingjones30/superroc/releases/tag/v0.28.5) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 

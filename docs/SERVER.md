@@ -287,7 +287,8 @@ log). The first real request then does not pay the first-use costs: kernel
 code, decode graphs, draft buffers and fresh scratch pages. The warm-up is a
 raw-text prompt, so a chat request shares none of it and starts like any new
 conversation; its state is dropped when it finishes, and it does not appear in
-the request metrics. `--no-warmup` skips it.
+the request metrics. `--no-warmup` skips it; without it, a model that cannot
+answer is refused at the start, with the reason.
 
 A dense Qwen file that carries its own MTP block (the `nextn` block of
 Qwen3.8-27B GGUFs) needs no `--mtp-model`: `--speculative mtp` binds the

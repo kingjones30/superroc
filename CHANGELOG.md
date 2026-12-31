@@ -4,7 +4,22 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 [Semantic Versioning](https://semver.org/) under the compatibility policy in
 [the release guide](docs/RELEASING.md).
 
-## [Unreleased]
+## [0.28.5] - 2026-12-31
+
+### Improved
+
+- Gemma 4 in coding programs: a reply that opens a thought keeps the template's form, so the work goes on behind a tool
+  result.
+- Gemma 4: a prompt that is exactly an earlier prompt with its reply goes on from the word behind it, also with a drafter.
+- Muse Glimmer: replies 1 to 2 % faster; a DFlash drafter in Q4_K or Q6_K is read in its own format for every round.
+- Muse Glimmer: a reply that starts with a thought goes on until there is an answer or a call, also without a drafter.
+- NemoChonk: a raw prompt in `/v1/completions` that carries the template's marks is read as the template means it.
+- A model file the engine cannot run is refused at the start with the reason, instead of failing at the first request;
+  `--no-warmup` starts it anyway.
+- Qwen4 files with the older chat template start without a warning about it.
+- `tools/lemonade/install.sh` copies every library of the package, also those in folders below `lib`.
+- Lemonade: every catalog model that fits the machine is on the Models page right away, not only after its download
+  (#8). New in the catalog: Qwen4 35B Cyber, NemoChonk Uncensored and Qwen3.8 Flash-Next Uncensored STRIX_LEAN.
 
 ## [0.28.4] - 2026-12-31
 

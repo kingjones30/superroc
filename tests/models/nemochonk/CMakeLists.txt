@@ -60,6 +60,14 @@ if (NOT EXISTS "${SUPERROC_NEMOCHONK_MODEL}")
   set_target_properties(nemochonk_chat_test PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()
 
+# The marks of the template read as marks in a raw prompt. The tokenizer is a
+# small one of its own, so the test needs no model file.
+add_executable(nemochonk_marks_test marks_test.cpp)
+target_link_libraries(nemochonk_marks_test PRIVATE superroc_nemochonk superroc_core)
+add_test(NAME nemochonk_marks_test
+  COMMAND nemochonk_marks_test "${CMAKE_CURRENT_SOURCE_DIR}/chat_golden.json")
+set_tests_properties(nemochonk_marks_test PROPERTIES LABELS "nemochonk;cpu")
+
 # The model-file tests register only where the model file exists.
 if (EXISTS "${SUPERROC_NEMOCHONK_MODEL}")
   add_executable(nemochonk_tokenizer_test tokenizer_test.cpp)

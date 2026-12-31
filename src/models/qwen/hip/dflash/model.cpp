@@ -242,6 +242,18 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
   return level;
 }
 
+/// A fc, K or V matrix that the drafter file itself holds in Q4_K or Q6_K also
+/// stays in that format for short injections, so a round reads it once at its
+/// own size and not unpacked to BF16. SUPERROC_DFLASH_BLOCK4=0 turns it off.
+[[nodiscard]] bool KeepsOwnFormat(const models::QwenTensorRef& source) {
+  static const bool unset = [] {
+    const char* value = core::GetEnv("SUPERROC_DFLASH_BLOCK4");
+    return value == nullptr || value[0] == '\0';
+  }();
+  return unset && (source.type == core::GgmlType::kQ4_K ||
+                   source.type == core::GgmlType::kQ6_K);
+}
+
 /// Builds the draft-only Q4_0_ROCMFP4_FAST copy of one packed Q8_0
 /// block matrix on the device. Returns an empty ref when the source is
 /// not Q8_0 or its rows are not whole 32-value blocks; the executor
@@ -411,7 +423,7 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
   // Feature Fusion Encoder
   weights.fc_norm =
       CopyVectorF32(weights.fc_norm, hidden, allocations, packed_bytes);
-  if (block4 >= 2) {
+  if (block4 >= 2 || KeepsOwnFormat(weights.fc_projection)) {
     weights.fc_projection_block4 =
         copies.BuildStaged(weights.fc_projection, hidden, enc_in_dim);
   }
@@ -465,8 +477,10 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
     // Prompt target-feature injection projects a full context through K/V
     // with the dense batched GEMM path, so these two matrices retain BF16
     // storage even when the draft artifact is Q8_0.
-    if (block4 >= 2) {
+    if (block4 >= 2 || KeepsOwnFormat(transformer.attn_k)) {
       layer.attn_k_block4 = copies.BuildStaged(transformer.attn_k, kv, hidden);
+    }
+    if (block4 >= 2 || KeepsOwnFormat(transformer.attn_v)) {
       layer.attn_v_block4 = copies.BuildStaged(transformer.attn_v, kv, hidden);
     }
     transformer.attn_k = PackMatrixBf16(transformer.attn_k, kv, hidden,
@@ -517,7 +531,7 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
                           allocations, packed_bytes);
     }
   }
-  if (block4 >= 2 && copies.kept > 0) {
+  if (copies.kept > 0) {
     std::fprintf(stderr,
                  "dflash loader 4-bit copies: level %d, %zu bytes, built in "
                  "%.1f ms; kept %zu Q4_K/Q6_K matrices, %zu bytes\n",

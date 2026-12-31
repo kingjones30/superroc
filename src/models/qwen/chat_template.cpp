@@ -126,6 +126,7 @@ constexpr std::string_view kVenus35 =
 
 bool IsQwen4TemplateDigest(std::string_view hash) {
   return hash == QwenChatTemplate::Qwen4TemplateSha256() ||
+         hash == QwenChatTemplate::Qwen4TemplateSha256Older() ||
          (hash == kVenus35 && VenusTemplatesEnabled());
 }
 

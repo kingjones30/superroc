@@ -48,10 +48,11 @@ text program and its declared tokenizer, weights and execution preset.
 - `--no-warmup` — skip the short generation the server runs after loading a
   text model. The warm-up takes the first-use costs (kernel code, decode
   graphs, draft buffers, fresh scratch pages) off the first request; it is
-  not counted in the request metrics.
-- `--strict-warmup` — exit with an error when the warm-up generation fails, so a
-  model that cannot answer is never reported ready. Without it a failed warm-up is
-  logged as a warning and the server still starts.
+  not counted in the request metrics. Without it, a model that cannot answer
+  is refused at the start, with the reason.
+- `--strict-warmup` — exit at the first failure of the warm-up, with no
+  retry. Without it, the warm-up is tried once more, and a model that still
+  cannot answer is refused at the start, with the reason.
 - `prefillChunk` — prompt tokens processed between active decode steps in
   HTTP serving. Model runtimes choose their own internal prefill batch sizes.
 - `maxTokens` — maximum number of tokens a request may generate. In practice:
@@ -354,8 +355,10 @@ each model.
   as text becomes a call of the model's own form. See
   [Function calling](SERVER.md#calls-written-as-text). Off by default.
 - `SUPERROC_GLIMMER_THOUGHT_EOT=0` — Muse Glimmer: lets a turn end right behind
-  its first thought, as the model wrote it. By default a reply with a drafter,
-  as the recipes set it, goes on to its answer or call.
+  its first thought, as the model wrote it. By default a reply goes on to its
+  answer or call.
+- `SUPERROC_GEMMA4_THOUGHT_FORM=0` — Gemma 4: leaves the token behind
+  `<|channel>thought` as the model wrote it. By default it is the line break.
 - `SUPERROC_REASONING_OPEN_MESSAGE=<text>` (or `--reasoning-open-message TEXT`,
   which wins) — words at the very beginning of every thought, at the end of the
   prompt, for models whose prompt opens the thought. Unset or empty writes none.

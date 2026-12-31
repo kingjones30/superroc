@@ -45,6 +45,7 @@
 #include "src/cli/serve/shutdown_signals.hpp"
 #include "src/cli/serve/stream_output.hpp"
 #include "src/cli/serve/think_when_stuck.hpp"
+#include "src/cli/serve/warmup_refusal.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
 #include "src/core/diagnostics/linux_sysfs.h"
 #include "src/core/json.hpp"
@@ -2430,28 +2431,63 @@ int RunServe(std::span<const char* const> args) {
       // graphs, draft buffers and fresh scratch pages.
       constexpr std::size_t kWarmupTokens = 24;
       const auto warmup_start = std::chrono::steady_clock::now();
-      try {
-        const std::size_t generated =
-            backend->warm_up(kWarmupTokens, asked_to_stop);
-        if (generated != 0) {
-          server::Logger::Info(
-              "loader",
-              "event=warmup generated_tokens=" + std::to_string(generated) +
-                  " elapsed_ms=" +
-                  std::to_string(
-                      std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - warmup_start)
-                          .count()));
+      // The short generation runs once, and a failure is tried once more: a
+      // first pass can fail for a reason a second pass clears.
+      int warmup_failures = 0;
+      std::string warmup_reason;
+      bool warmup_stopped = false;
+      bool warmup_device_lost = false;
+      const auto run_warmup = [&]() {
+        try {
+          const std::size_t generated =
+              backend->warm_up(kWarmupTokens, asked_to_stop);
+          if (generated != 0) {
+            server::Logger::Info(
+                "loader",
+                "event=warmup generated_tokens=" + std::to_string(generated) +
+                    " elapsed_ms=" +
+                    std::to_string(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - warmup_start)
+                            .count()));
+          }
+          return true;
+        } catch (const std::exception& exception) {
+          ++warmup_failures;
+          const char* what = exception.what();
+          warmup_reason = what != nullptr ? what : "";
+          warmup_stopped = asked_to_stop();
+          warmup_device_lost = backend->device_lost();
+          return false;
         }
-      } catch (const std::exception& exception) {
+      };
+      bool warmup_ok = run_warmup();
+      while (!warmup_ok &&
+             server::RetryWarmup(warmup_failures, strict_warmup, warmup_stopped,
+                                 warmup_device_lost)) {
+        server::Logger::Warn(
+            "loader", std::string("event=warmup_retry ") + warmup_reason);
+        warmup_ok = run_warmup();
+      }
+      if (!warmup_ok) {
         if (strict_warmup) {
           server::Logger::Error(
               "loader",
-              std::string("event=warmup_failed strict=1 ") + exception.what());
+              std::string("event=warmup_failed strict=1 ") + warmup_reason);
           return 1;
         }
-        server::Logger::Warn(
-            "loader", std::string("event=warmup_failed ") + exception.what());
+        // A signal ends the warm-up behind the pass that runs, not inside it,
+        // and a lost device keeps its own path.
+        if (warmup_stopped || warmup_device_lost) {
+          server::Logger::Warn(
+              "loader", std::string("event=warmup_failed ") + warmup_reason);
+        } else {
+          // The model loaded but cannot answer: say so at the start.
+          server::Logger::Error(
+              "loader", std::string("event=warmup_failed ") + warmup_reason);
+          std::cerr << server::WarmupRefusal(warmup_reason) << "\n";
+          return 1;
+        }
       }
       // Long prompts as well, for families whose first long prompts pay for the
       // wide prompt passes or the drafter's conditioning. SUPERROC_WARMUP=0

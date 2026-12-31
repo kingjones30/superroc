@@ -30,6 +30,10 @@ struct NemoChonkControlToken {
   TokenId id;
 };
 
+/// The template's picture mark. It stands for a picture, so it stays text
+/// where no picture comes with the text.
+inline constexpr std::string_view kNemoChonkImageMark = "[IMG]";
+
 inline constexpr NemoChonkControlToken kNemoChonkControlTokens[] = {
     {"<s>", 1},
     {"</s>", 2},
@@ -40,7 +44,7 @@ inline constexpr NemoChonkControlToken kNemoChonkControlTokens[] = {
     {"[TOOL_RESULTS]", 7},
     {"[/TOOL_RESULTS]", 8},
     {"[TOOL_CALLS]", 9},
-    {"[IMG]", 10},
+    {kNemoChonkImageMark, 10},
     {"[SYSTEM_PROMPT]", 17},
     {"[/SYSTEM_PROMPT]", 18},
     {"[ARGS]", 32},
@@ -53,6 +57,14 @@ inline constexpr NemoChonkControlToken kNemoChonkControlTokens[] = {
 /// The id of a control string, or nullopt when the string is not one.
 [[nodiscard]] std::optional<TokenId> NemoChonkControlTokenId(
     std::string_view text) noexcept;
+
+/// The ids of a text that carries the template's marks: a mark is its control
+/// id, not the letters of its spelling, and the text around it is encoded as
+/// it is. This is what a raw prompt needs (the chat path writes the ids
+/// itself). The picture mark stays text, a raw prompt brings no picture, and
+/// a spelling that is no mark ("[NOPE]", a lone "[") stays text as well.
+[[nodiscard]] std::vector<TokenId> NemoChonkTokenizeMarks(
+    std::string_view text, const QwenTokenizer& tokenizer);
 
 /// The thought block's controls as vocabulary ids.
 inline constexpr TokenId kNemoChonkThinkOpenId = 34;
