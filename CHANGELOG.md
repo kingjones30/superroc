@@ -6,6 +6,18 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.28.3] - 2026-12-31
+
+### Improved
+
+- Muse Glimmer 1.5 and 1.0 in coding programs: the reader of tool calls also accepts a plain tool written with its own
+  name in front (`read.read` for an offered `read`). The client gets the name it offered, and the values get their
+  declared types.
+- Muse Glimmer 1.5 and 1.0: it also accepts a call in which the piece between the tool's name and its first parameter is
+  missing (`grep.pattern`), when the tool is offered and declares the parameter.
+- Gemma 4 in coding programs: the reader of tool calls also accepts strings in ordinary quotes
+  (`glob{pattern: "**/*.py"}`), not only in the template's own marks, and drops a stray sign behind a complete call.
+
 ## [0.28.2] - 2026-12-30
 
 ### Added

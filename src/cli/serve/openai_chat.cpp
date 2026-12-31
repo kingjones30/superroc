@@ -2675,6 +2675,66 @@ std::string DecodeAtemName(std::string_view name) {
   return out;
 }
 
+// The template's own examples write "tool.function", and Glimmer 1.5 at times
+// uses a plain tool's name as its own group: "read.read" for "read". No client
+// has a tool of that name. It becomes "read" only when "read" is offered and
+// "read.read" is not, alone or as a member of a group.
+void UndoubleAtemName(std::string& name,
+                      std::span<const tokenization::ChatTool> tools) {
+  const std::size_t half = name.size() / 2;
+  if (name.size() < 3 || name.size() % 2 == 0 || name[half] != '.')
+    return;
+  const auto whole = std::string_view(name);
+  const auto single = whole.substr(0, half);
+  if (single != whole.substr(half + 1))
+    return;
+  bool offered = false;
+  for (const auto& tool : tools) {
+    if (tool.name == whole)
+      return;
+    if (tool.is_namespace) {
+      if (tool.name == single)
+        for (const auto& member : tool.namespace_tools)
+          if (member.name == single)
+            return;
+    } else if (tool.name == single) {
+      offered = true;
+    }
+  }
+  if (offered)
+    name.resize(half);
+}
+
+// Glimmer at times leaves out what stands between a tool's name and its first
+// parameter: "bash.command" for the tool "bash" and its parameter "command".
+// The name becomes "bash" and the parameter is returned, only when "bash" is
+// offered and declares "command", and nothing offered has the whole name.
+std::optional<std::string> SplitAtemName(
+    std::string& name, std::span<const tokenization::ChatTool> tools) {
+  const auto dot = name.find('.');
+  if (dot == std::string::npos || name.find_first_of("&\"<>") != name.npos)
+    return std::nullopt;
+  const auto whole = std::string_view(name);
+  const tokenization::ChatTool* offered = nullptr;
+  for (const auto& tool : tools) {
+    if (tool.name == whole ||
+        (tool.is_namespace && tool.name == whole.substr(0, dot)))
+      return std::nullopt;
+    if (tool.name == whole.substr(0, dot))
+      offered = &tool;
+  }
+  if (offered == nullptr)
+    return std::nullopt;
+  const auto schema = TryParseJson(offered->parameters_json);
+  const auto* object = schema ? ResolveToolSchema(*schema, *schema) : nullptr;
+  const auto* properties = object ? object->find("properties") : nullptr;
+  std::string key = name.substr(dot + 1);
+  if (properties == nullptr || properties->find(key) == nullptr)
+    return std::nullopt;
+  name.resize(dot);
+  return key;
+}
+
 std::size_t HeldLiteralPrefix(std::string_view text, std::string_view literal) {
   if (literal.size() < 2) {
     return 0;
@@ -2697,14 +2757,37 @@ void ParseAtemCalls(std::string_view text,
   constexpr std::string_view kInvokeEnd = "</atem:invoke>";
   constexpr std::string_view kParam = "<atem:parameter name=\"";
   constexpr std::string_view kParamEnd = "</atem:parameter>";
+  constexpr std::string_view kMessage = "<|message|>";
+  // The model at times writes a control word where the name's tag should
+  // close: `name="read<|message|><atem:parameter name=`. Returns the last byte
+  // in front of the parameter, npos when something else stands there.
+  const auto after_message = [&](std::size_t at) {
+    if (!text.substr(at).starts_with(kMessage))
+      return std::string_view::npos;
+    at += kMessage.size();
+    if (text.substr(at).starts_with("\">"))
+      at += 2;
+    const auto next = text.find_first_not_of(" \t\r\n", at);
+    return next != std::string_view::npos &&
+                   text.substr(next).starts_with(kParam)
+               ? at - 1
+               : std::string_view::npos;
+  };
   std::size_t cursor = 0;
   while ((cursor = text.find(kInvoke, cursor)) != std::string_view::npos) {
     const auto name_begin = cursor + kInvoke.size();
-    const auto name_end = text.find('"', name_begin);
+    auto name_end = text.find_first_of("\"<", name_begin);
+    auto body_begin = std::string_view::npos;
+    if (name_end != std::string_view::npos && text[name_end] == '<') {
+      body_begin = after_message(name_end);
+      if (body_begin == std::string_view::npos)
+        name_end = text.find('"', name_begin);
+    }
     if (name_end == std::string_view::npos) {
       break;
     }
-    const auto body_begin = text.find('>', name_end);
+    if (body_begin == std::string_view::npos)
+      body_begin = text.find('>', name_end);
     const auto close = text.find(kInvokeEnd, name_end);
     const bool open = partial && close == std::string_view::npos;
     const auto body_end = open ? text.size() : close;
@@ -2716,6 +2799,19 @@ void ParseAtemCalls(std::string_view text,
     ParsedToolCall call;
     call.id = RandomId("call_");
     call.name = DecodeAtemName(text.substr(name_begin, name_end - name_begin));
+    UndoubleAtemName(call.name, tools);
+    auto body = text.substr(body_begin + 1, body_end - (body_begin + 1));
+    std::string joined;
+    if (const auto key = SplitAtemName(call.name, tools)) {
+      const auto value_end = body.find(kParamEnd);
+      const auto next = body.find(kParam);
+      if (open && value_end == next)
+        break;  // Neither came yet: the text can still turn out to be both.
+      if (value_end < next) {
+        joined.append(kParam).append(*key).append("\">").append(body);
+        body = joined;
+      }
+    }
     // ATEM carries no type marker; the declared schema decides whether a
     // value stays a string, as for Qwen's XML-like arguments.
     std::optional<json::Value> schema;
@@ -2727,7 +2823,18 @@ void ParseAtemCalls(std::string_view text,
     }
     const auto* object = schema ? ResolveToolSchema(*schema, *schema) : nullptr;
     const auto* properties = object ? object->find("properties") : nullptr;
-    const auto body = text.substr(body_begin + 1, body_end - (body_begin + 1));
+    // "grep.path" is the parameter "path" of the tool "grep", when that one is
+    // declared and the other is not.
+    const auto key_of = [&](std::string_view written) {
+      std::string key = DecodeAtemName(written);
+      const auto own = call.name.size() + 1;
+      if (properties != nullptr && key.size() > own &&
+          key.starts_with(call.name) && key[own - 1] == '.' &&
+          properties->find(key) == nullptr &&
+          properties->find(key.substr(own)) != nullptr)
+        key.erase(0, own);
+      return key;
+    };
     std::size_t parameter = 0;
     while ((parameter = body.find(kParam, parameter)) !=
            std::string_view::npos) {
@@ -2741,7 +2848,7 @@ void ParseAtemCalls(std::string_view text,
         break;
       }
       tokenization::ChatMessage::ToolArgument argument{
-          .name = DecodeAtemName(body.substr(key_begin, key_end - key_begin)),
+          .name = key_of(body.substr(key_begin, key_end - key_begin)),
           .value = std::string(
               body.substr(value_begin + 1, value_end - (value_begin + 1))),
           .is_string = true};
@@ -2766,8 +2873,7 @@ void ParseAtemCalls(std::string_view text,
       if (key_begin != std::string_view::npos &&
           key_end != std::string_view::npos &&
           value_begin != std::string_view::npos) {
-        std::string name =
-            DecodeAtemName(body.substr(key_begin, key_end - key_begin));
+        std::string name = key_of(body.substr(key_begin, key_end - key_begin));
         if (schema)
           name = QwenParameterName(properties, name);
         const auto* property = properties ? properties->find(name) : nullptr;
@@ -3746,6 +3852,21 @@ ParsedGeneration ParseNorthGeneration(
   return parsed;
 }
 
+/// One past the closing quote of the ordinary string that opens at `at`, npos
+/// when it does not end in front of the call's closing tag.
+std::size_t Gemma4PlainStringEnd(std::string_view text, std::size_t at) {
+  for (std::size_t i = at + 1; i < text.size(); ++i) {
+    if (text[i] == '\\') {
+      ++i;
+    } else if (text[i] == '"') {
+      return i + 1;
+    } else if (text.substr(i).starts_with("<tool_call|>")) {
+      break;
+    }
+  }
+  return std::string_view::npos;
+}
+
 // Gemma 4 tool-call DSL, the values the template's format_argument writes
 // with escape_keys=false: bare keys, `<|"|>`-quoted strings, bare numbers,
 // true/false/null and nested {} / []. Strings carry no escape sequence, so
@@ -3781,10 +3902,58 @@ struct Gemma4DslCursor {
     pos = end + 5;
     return value;
   }
+  /// An ordinary JSON string. The template has a mark of its own for strings,
+  /// and the model at times writes plain quotes instead. A control character,
+  /// and a backslash that starts no JSON escape (`\d` of a search pattern),
+  /// count as they are written.
+  std::optional<std::string> PlainQuoted() {
+    SkipSpace();
+    if (pos >= text.size() || text[pos] != '"') {
+      return std::nullopt;
+    }
+    const std::size_t end = Gemma4PlainStringEnd(text, pos);
+    if (end == std::string_view::npos) {
+      return std::nullopt;
+    }
+    constexpr std::string_view kHex = "0123456789abcdefABCDEF";
+    const std::string_view body = text.substr(pos + 1, end - pos - 2);
+    std::string quoted = "\"";
+    for (std::size_t i = 0; i < body.size(); ++i) {
+      const auto byte = static_cast<unsigned char>(body[i]);
+      if (byte < 0x20U) {
+        quoted.append("\\u00").append(1, kHex[byte >> 4U]);
+        quoted.push_back(kHex[byte & 15U]);
+      } else if (body[i] != '\\') {
+        quoted.push_back(body[i]);
+      } else {
+        const std::string_view rest = body.substr(i + 1);
+        const bool escape =
+            !rest.empty() && (std::string_view("\"\\/bfnrt").find(rest[0]) !=
+                                  std::string_view::npos ||
+                              (rest[0] == 'u' && rest.size() > 4 &&
+                               rest.substr(1, 4).find_first_not_of(kHex) ==
+                                   std::string_view::npos));
+        quoted.push_back('\\');
+        quoted.push_back(escape ? rest[0] : '\\');
+        i += escape ? 1U : 0U;
+      }
+    }
+    quoted.push_back('"');
+    try {
+      std::string value = json::parse(quoted).get_str();
+      pos = end;
+      return value;
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  }
   std::optional<std::string> BareKey() {
     SkipSpace();
     if (const auto quoted = Quoted()) {
       return quoted;
+    }
+    if (pos < text.size() && text[pos] == '"') {
+      return PlainQuoted();
     }
     const std::size_t start = pos;
     while (pos < text.size() && text[pos] != ':' && text[pos] != ',' &&
@@ -3869,7 +4038,10 @@ struct Gemma4DslCursor {
     if (Consume("null")) {
       return json::Value();
     }
-    if (const auto quoted = Quoted()) {
+    if (auto quoted = Quoted()) {
+      return json::Value(std::move(*quoted));
+    }
+    if (auto quoted = PlainQuoted()) {
       return json::Value(std::move(*quoted));
     }
     if (Consume("{")) {
@@ -4095,9 +4267,10 @@ struct Gemma4ToolCallBlock {
 };
 
 /// Finds the first complete call block at or after `from`. The args braces
-/// are matched with `<|"|>` spans skipped, so a quoted `{` never ends the
-/// arguments. Nullopt when there is no complete block (the opener may be
-/// unterminated or the framing malformed).
+/// are matched with `<|"|>` spans and the ordinary strings that open where a
+/// key or a value starts skipped, so a quoted `}` never ends the arguments.
+/// Nullopt when there is no complete block (the opener may be unterminated or
+/// the framing malformed).
 std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(std::string_view content,
                                                       std::size_t from) {
   std::size_t at = content.find(kGemma4CallOpen, from);
@@ -4116,6 +4289,7 @@ std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(std::string_view content,
     std::size_t depth = 0;
     std::size_t close = brace;
     bool in_string = false;
+    char before = ' ';  // the last character outside of strings, no space
     for (std::size_t i = brace; i < content.size(); ++i) {
       if (in_string) {
         if (content.substr(i).starts_with("<|\"|>")) {
@@ -4126,8 +4300,22 @@ std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(std::string_view content,
       }
       if (content.substr(i).starts_with("<|\"|>")) {
         in_string = true;
+        before = '"';
         i += 4;
         continue;
+      }
+      if (content[i] == '"' &&
+          std::string_view("{[,:").find(before) != std::string_view::npos) {
+        const std::size_t end = Gemma4PlainStringEnd(content, i);
+        if (end != std::string_view::npos) {
+          before = '"';
+          i = end - 1;
+          continue;
+        }
+      }
+      if (std::string_view(" \t\r\n").find(content[i]) ==
+          std::string_view::npos) {
+        before = content[i];
       }
       if (content[i] == '{') {
         ++depth;
@@ -4142,12 +4330,19 @@ std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(std::string_view content,
     if (depth != 0) {
       return std::nullopt;  // Unterminated arguments.
     }
-    if (!content.substr(close + 1).starts_with(kGemma4CallClose)) {
+    // Behind the brace the model at times writes a sign or two too many
+    // (`}'}`, `}]`). The arguments are complete there, so a few signs in
+    // front of the closing tag count for nothing. A letter or a digit does.
+    constexpr std::size_t kStray = 8;
+    const std::string_view behind = content.substr(close + 1);
+    const std::size_t tag =
+        std::min(behind.find_first_not_of(" \t\r\n'\"`}]):;,."), behind.size());
+    if (tag > kStray || !behind.substr(tag).starts_with(kGemma4CallClose)) {
       return std::nullopt;
     }
     return Gemma4ToolCallBlock{at, name,
                                content.substr(brace + 1, close - brace - 1),
-                               close + 1 + kGemma4CallClose.size()};
+                               close + 1 + tag + kGemma4CallClose.size()};
   }
   return std::nullopt;
 }

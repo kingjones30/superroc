@@ -4124,6 +4124,58 @@ void TestMuseToolRecipientMatchesBothTransports() {
          "the Muse stream keeps the bytes the buffered parse keeps");
 }
 
+void TestMuseDoubledToolNameIsReadOnce() {
+  // Glimmer 1.5 at times writes a plain tool's name as its own group. The
+  // client gets the name it offered, and the values get their declared types.
+  struct Case {
+    std::string written, offered, expected;
+    bool typed;
+  };
+  const std::vector<Case> cases = {
+      {"read.read", R"("read")", "read", true},
+      {"read", R"("read")", "read", true},
+      {"read.read", R"("read.read")", "read.read", true},
+      {"read.write", R"("read")", "read.write", false},
+      {"view.view", R"("read")", "view.view", false},
+      {"a.b.a.b", R"("a.b")", "a.b", true}};
+  for (const auto& item : cases)
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.muse = true;
+      backend.native_tools = true;
+      backend.pieces = {"<|start|>assistant to=" + item.written +
+                        "<|message|><atem:function_calls>\n<atem:invoke "
+                        "name=\"" +
+                        item.written +
+                        "\">\n<atem:parameter name=\"line\">12"
+                        "</atem:parameter>\n</atem:invoke>\n"
+                        "</atem:function_calls><|eot|>"};
+      const std::string body =
+          std::string(R"({"model":"test-model","stream":)") +
+          (stream ? "true" : "false") +
+          R"(,"messages":[{"role":"user","content":"go"}],"tools":[{"type":"function","function":{"name":)" +
+          item.offered +
+          R"(,"parameters":{"type":"object","properties":{"line":{"type":"integer"}}}}}]})";
+      const auto response =
+          superroc::server::HandleOpenAiChat(Request(body), backend);
+      Expect(response.status == 200, "the request is accepted");
+      const std::string label = item.written + (stream ? " streamed" : "");
+      std::string reply = response.body;
+      if (stream)
+        response.streaming_body([&](std::string_view part) {
+          reply += part;
+          return true;
+        });
+      Expect(
+          reply.find("\"name\":\"" + item.expected + "\"") != std::string::npos,
+          "the client gets the name " + item.expected + " for " + label);
+      Expect(
+          (reply.find("\\\"line\\\":12") != std::string::npos ||
+           reply.find("\\\"line\\\": 12") != std::string::npos) == item.typed,
+          "the value has its declared type for " + label);
+    }
+}
+
 void TestMuseAtemNamesAreDecoded() {
   // The Glimmer 1.5 template escapes tool and parameter names (esc_attr), so
   // the model writes them escaped; the client must get the plain names.
@@ -10548,6 +10600,35 @@ void TestOwnCallsStreamWhileWritten() {
                 control));
   Expect(seen.failed && seen.names.size() == 1,
          "a call that breaks off ends the reply with an error");
+  // Ordinary quotes instead of the template's mark: as the model wrote them
+  // for a file search, and with everything a string can hold.
+  seen = run(split("<|tool_call>call:glob{pattern: \"**/*.py\"}<tool_call|>",
+                   control));
+  Expect(!seen.failed && seen.names == std::vector<std::string>{"glob"} &&
+             seen.arguments ==
+                 std::vector<std::string>{R"({"pattern":"**/*.py"})"} &&
+             seen.content.empty() && seen.finish == "tool_calls",
+         "a call with ordinary quotes is a call");
+  seen =
+      run(split("<|tool_call>call:write{\"path\": \"a \\\"b\\\".txt\","
+                "mode:-12.5,tags:[\"x\",{y:\"}\"}],text:\"one\ntwo: 😀 "
+                "{,}\"}<tool_call|>" +
+                    raw,
+                control));
+  Expect(!seen.failed && seen.names.size() == 2 &&
+             seen.arguments[0] == expected && seen.arguments[1] == expected,
+         "ordinary quotes carry escapes, braces and lines");
+  seen = run(
+      split("<|tool_call>call:glob{pattern: \"**/*.py\"}'}<tool_call|>" + raw,
+            control));
+  Expect(!seen.failed && seen.names.size() == 2 && seen.content.empty() &&
+             seen.arguments[0] == R"({"pattern":"**/*.py"})" &&
+             seen.arguments[1] == expected && seen.finish == "tool_calls",
+         "signs too many behind the closing brace do not break the call");
+  seen = run(
+      split("<|tool_call>call:write{path: \"a\" oops}<tool_call|>", control));
+  Expect(seen.failed && seen.names.size() == 1,
+         "ordinary quotes do not repair a call that breaks off");
 
   // NemoChonk: JSON arguments, and no token that ends a call.
   nemochonk = true;
@@ -10603,6 +10684,154 @@ void TestOwnCallsStreamWhileWritten() {
   seen = run(split("[TOOL_CALLS]write[ARGS]{\"path\": \"a\" oops}", tags));
   Expect(seen.failed && seen.names.size() == 1,
          "a JSON call that breaks off ends the reply with an error");
+}
+
+void TestMuseCallWithAMissingPieceIsRead() {
+  // Glimmer at times leaves out the piece between a tool's name and its first
+  // parameter, or writes a control word there. Tool and parameter are both
+  // offered, so the call is read; everything else stays as it was.
+  const std::string end = "</atem:invoke>\n</atem:function_calls><|eot|>";
+  const std::string path =
+      "<atem:parameter name=\"path\">/w</atem:parameter>\n";
+  struct Case {
+    std::string written, name, arguments;  // no name: no call
+  };
+  const std::vector<Case> cases = {
+      {"grep.pattern\">TODO</atem:parameter>\n", "grep",
+       R"({"pattern":"TODO"})"},
+      {"grep.pattern\">TODO</atem:parameter>\n" + path, "grep",
+       R"({"pattern":"TODO","path":"/w"})"},
+      {"grep.pattern\">a</atem:parameter>\n<atem:parameter "
+       "name=\"grep.path\">/w</atem:parameter>\n<atem:parameter "
+       "name=\"grep.-n\">true</atem:parameter>\n",
+       "grep", R"({"pattern":"a","path":"/w","-n":true})"},
+      {"grep.pattern\">\n" + path, "grep", R"({"path":"/w"})"},
+      {"grep<|message|>" + path, "grep", R"({"path":"/w"})"},
+      {"grep<|message|>\">\n" + path, "grep", R"({"path":"/w"})"},
+      {"grep\">\n" + path, "grep", R"({"path":"/w"})"},
+      {"grep.other\">x</atem:parameter>\n", "grep.other", "{}"},
+      {"find.pattern\">x</atem:parameter>\n", "find.pattern", "{}"},
+      {"grep<|message|>x" + path, "", ""}};
+  for (const auto& item : cases)
+    for (const int mode : {0, 1, 2}) {  // whole, streamed, letter by letter
+      FakeBackend backend;
+      backend.muse = true;
+      backend.native_tools = true;
+      const std::string reply =
+          "<atem:function_calls>\n<atem:invoke name=\"" + item.written + end;
+      backend.pieces = {"<|start|>assistant to=grep<|message|>"};
+      if (mode == 2)
+        for (const char letter : reply.substr(0, reply.size() - 7))
+          backend.pieces.emplace_back(1, letter);
+      else
+        backend.pieces.push_back(reply.substr(0, reply.size() - 7));
+      backend.pieces.emplace_back("<|eot|>");
+      const std::string body =
+          std::string(R"({"model":"test-model","stream":)") +
+          (mode != 0 ? "true" : "false") +
+          R"(,"messages":[{"role":"user","content":"go"}],"tools":[{"type":"function","function":{"name":"grep","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"-n":{"type":"boolean"}}}}}]})";
+      const auto response =
+          superroc::server::HandleOpenAiChat(Request(body), backend);
+      Expect(response.status == 200, "the request is accepted");
+      std::vector<superroc::json::Value> calls;
+      if (mode == 0) {
+        const auto output = superroc::json::parse(response.body);
+        const auto& message =
+            *output.find("choices")->items()[0].find("message");
+        if (const auto* found = message.find("tool_calls"))
+          calls.assign(found->items().begin(), found->items().end());
+      } else {
+        std::string output;
+        response.streaming_body([&](std::string_view part) {
+          output += part;
+          return true;
+        });
+        Expect(output.find("\"error\"") == std::string::npos,
+               "no error in the stream for " + item.written);
+        std::size_t cursor = 0;
+        while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+          const auto begin = cursor + 6;
+          cursor = output.find('\n', begin);
+          const auto payload = output.substr(begin, cursor - begin);
+          if (payload == "[DONE]")
+            break;
+          const auto event = superroc::json::parse(payload);
+          const auto* choices = event.find("choices");
+          if (!choices || choices->empty())
+            continue;
+          const auto* delta = choices->items()[0].find("delta");
+          if (const auto* found = delta ? delta->find("tool_calls") : nullptr)
+            AppendToolDeltas(calls, *found, true);
+        }
+      }
+      std::string got;
+      for (const auto& call : calls)
+        got += call.find("function")->member_str("name") + " " +
+               call.find("function")->member_str("arguments");
+      Expect(got == (item.name.empty() ? "" : item.name + " " + item.arguments),
+             "missing piece, way " + std::to_string(mode) + ": " +
+                 item.written + " gave " + got);
+    }
+}
+
+void TestGemma4OrdinaryQuotes() {
+  // Gemma 4 at times writes a string of a call in ordinary quotes instead of
+  // the template's mark. Whole replies; TestOwnCallsStreamWhileWritten has the
+  // live ones.
+  struct Case {
+    std::string written, arguments;  // no arguments: the call stays text
+    bool closed{true};  // the closing tag follows the closing brace
+  };
+  const std::vector<Case> cases = {
+      {R"({pattern: "**/*.py"})", R"({"pattern":"**/*.py"})"},
+      {R"({"pattern": "a", "n": 5})", R"({"pattern":"a","n":5})"},
+      {R"({pattern: "\d+\.py$ {2}"})", R"({"pattern":"\\d+\\.py$ {2}"})"},
+      {R"({text: "a\nb \u00e9 \\ \u12"})", R"({"text":"a\nb é \\ \\u12"})"},
+      {R"({text: "}{", list: ["]", "x"]})",
+       R"({"text":"}{","list":["]","x"]})"},
+      {R"({a: <|"|>say "hi"<|"|>, b: "c"})", R"({"a":"say \"hi\"","b":"c"})"},
+      {R"({a: <|"|>x: "}<|"|>})", R"({"a":"x: \"}"})"},
+      {R"({a: ""})", R"({"a":""})"},
+      {R"({pattern: "**/*.py"}'})", R"({"pattern":"**/*.py"})"},
+      {R"({pattern: "**/*.py"}])", R"({"pattern":"**/*.py"})"},
+      {"{pattern: \"**/*.py\"}`\n", R"({"pattern":"**/*.py"})"},
+      {R"({pattern: <|"|>a<|"|>}:)", R"({"pattern":"a"})"},
+      {R"({pattern: "**/*.py"} x)", "", false},
+      {R"({pattern: "**/*.py"}''''''''')", "", false},
+      {R"({pattern: "**/*.py})", ""},
+      {R"({pattern: "a "b" c"})", ""}};
+  for (const auto& item : cases) {
+    FakeBackend backend;
+    backend.native_tools = true;
+    backend.gemma4_channels = true;
+    backend.initial_output_state_override =
+        FakeBackend::InitialOutputState::kContent;
+    // A well-formed call behind it is read when the first one is closed.
+    backend.pieces = {"<|tool_call>call:glob" + item.written +
+                      "<tool_call|><|tool_call>call:glob{pattern:<|\"|>z"
+                      "<|\"|>}<tool_call|>"};
+    const auto response = superroc::server::HandleOpenAiChat(
+        Request(
+            R"({"model":"test-model","messages":[{"role":"user","content":"go"}],"tools":[{"type":"function","function":{"name":"glob","parameters":{"type":"object","properties":{}}}}]})"),
+        backend);
+    Expect(response.status == 200, "the request is accepted");
+    const auto output = superroc::json::parse(response.body);
+    const auto& message = *output.find("choices")->items()[0].find("message");
+    std::vector<std::string> seen;
+    if (const auto* calls = message.find("tool_calls"))
+      for (const auto& call : calls->items())
+        seen.push_back(call.find("function")->member_str("arguments"));
+    std::vector<std::string> expected;
+    if (!item.arguments.empty())
+      expected.push_back(item.arguments);
+    if (item.closed)
+      expected.emplace_back(R"({"pattern":"z"})");
+    std::string got;
+    for (const auto& arguments : seen)
+      got += " " + arguments;
+    Expect(seen == expected,
+           "ordinary quotes: " + item.written + " gave" + got);
+  }
 }
 
 void TestUnknownToolNamesKeptWithAuto() {
@@ -10939,6 +11168,9 @@ int main() {
   TestFlintStructuredToolCalls();
   TestLfm2RequiredCallNeverLeaksAsContent();
   TestMuseToolRecipientMatchesBothTransports();
+  TestMuseDoubledToolNameIsReadOnce();
+  TestMuseCallWithAMissingPieceIsRead();
+  TestGemma4OrdinaryQuotes();
   TestMuseAtemNamesAreDecoded();
   TestMuseCallsAreSentWhileTheyAreWritten();
   TestMuseSpacedSelfRecipientIsNotATool();
