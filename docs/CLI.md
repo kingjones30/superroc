@@ -353,6 +353,9 @@ each model.
 - `SUPERROC_TEXT_CALLS=1` — Gemma 4: a tool call that the model starts to write
   as text becomes a call of the model's own form. See
   [Function calling](SERVER.md#calls-written-as-text). Off by default.
+- `SUPERROC_GLIMMER_THOUGHT_EOT=0` — Muse Glimmer: lets a turn end right behind
+  its first thought, as the model wrote it. By default a reply with a drafter,
+  as the recipes set it, goes on to its answer or call.
 - `SUPERROC_REASONING_OPEN_MESSAGE=<text>` (or `--reasoning-open-message TEXT`,
   which wins) — words at the very beginning of every thought, at the end of the
   prompt, for models whose prompt opens the thought. Unset or empty writes none.

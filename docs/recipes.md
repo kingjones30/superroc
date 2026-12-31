@@ -356,6 +356,9 @@ Schema tag `"superroc-recipe/1"`:
   the `model` field plus `-m`. The launcher-owned outputs `--cache-disk`
   and `--trace` are refused here (as in `args`).
 - `context` becomes `--context` when `--context`/`-c` is absent.
+- `notes` is free text, or an object that may name the drafter of `--speculative dflash2`, `dspark` or `mtp` when the file lies on another page: `"notes": {"text": "...", "drafter": {"page": "OWNER/PAGE", "file": "NAME.gguf", "sha256": "64 hex digits"}}`.
+  `serve` takes that file from beside the recipe, else from the Hugging Face cache, and says which file is missing and where the page has it when it is in neither. A drafting that needs a file of its own (`dflash2`, `dspark`) and has none is left out, so the server starts without a drafter and one line says so. The command line wins, as always.
+  The field sits inside `notes` because an engine from before it refuses a new top-level key and ignores `notes`: one recipe works with both.
 - Unknown top-level keys refuse to start, so typos cannot pass silently.
 
 ## What a recipe cannot do

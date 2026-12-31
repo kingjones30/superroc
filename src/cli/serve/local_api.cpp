@@ -13,6 +13,8 @@
 
 #include "src/cli/serve/openai_chat.hpp"
 #include "src/cli/serve/team.hpp"
+#include "src/core/crypto/sha256.hpp"
+#include "src/core/driver_memory.hpp"
 #include "src/core/json.hpp"
 #include "src/core/reasoning_fields.hpp"
 
@@ -63,9 +65,21 @@ std::string BareName(std::string name) {
 }
 
 json::Value ModelEntry(const TextGenerationBackend& backend) {
+  static const std::string since = NowIso();
   json::Value entry = json::Value::object();
-  entry["name"] = backend.model_id();
-  entry["model"] = backend.model_id();
+  const std::string name = backend.model_id();
+  entry["name"] = name;
+  entry["model"] = name;
+  entry["modified_at"] = since;
+  const std::string path = backend.model_path();
+  const char* const file[] = {path.c_str()};
+  if (const std::uint64_t bytes = core::ModelFileBytes(file); bytes != 0)
+    entry["size"] = static_cast<unsigned long long>(bytes);
+  // Clients cut the first twelve characters off this one without looking, and
+  // end with an error when it is missing. It tells models apart; it is made
+  // from the name, not from the file.
+  entry["digest"] = crypto::Sha256Hex(
+      {reinterpret_cast<const std::uint8_t*>(name.data()), name.size()});
   json::Value details = json::Value::object();
   details["format"] = "gguf";
   entry["details"] = std::move(details);
@@ -648,7 +662,15 @@ HttpResponse HandleLocalApiPs(const HttpRequest&,
   json::Value body = json::Value::object();
   json::Value models = json::Value::array();
   if (backend.ready()) {
-    models.push_back(ModelEntry(backend));
+    json::Value entry = ModelEntry(backend);
+    if (const json::Value* size = entry.find("size"))
+      entry["size_vram"] = json::Value(*size);
+    // The model stays until the server ends. Clients read a time this far away
+    // as "forever", and a missing one as "about to stop".
+    entry["expires_at"] = "2318-01-01T00:00:00Z";
+    if (backend.max_context() > 0)
+      entry["context_length"] = static_cast<std::size_t>(backend.max_context());
+    models.push_back(std::move(entry));
   }
   body["models"] = std::move(models);
   return Json(200, "OK", body);

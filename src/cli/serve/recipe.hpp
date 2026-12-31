@@ -20,6 +20,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/recipe_drafter.hpp"
+
 namespace superroc::cli {
 
 // A parsed superroc-recipe/1 file. `file` is the recipe path as given;
@@ -38,6 +40,10 @@ struct RecipeSpec {
   std::vector<std::string> ignored;
   bool has_context = false;
   std::uint32_t context = 0;
+  // The drafter `notes` names, and where it is on this computer; the path is
+  // empty until FindRecipeDrafter found the file.
+  std::optional<RecipeDrafter> drafter;
+  std::string drafter_path;
 };
 
 // The pieces of a `files` SUPERROC_TENSOR_OVERLAY value: the paths between
@@ -52,6 +58,12 @@ std::vector<std::string> SplitOverlayFiles(std::string_view value);
 // the file, touches no environment.
 bool ParseRecipeFile(const std::string& path, RecipeSpec* spec,
                      std::string* err);
+
+// Sets `spec->drafter_path` to the file of the recipe's drafter, as an absolute
+// path, or leaves it empty when the file is not on this computer. False with
+// `err` set only for a file that a recipe may not name: a link beside the
+// recipe that leads out of its folder.
+bool FindRecipeDrafter(RecipeSpec* spec, std::string* err);
 
 // The recipe `--recipe auto` loads for `model_path`: superroc-recipe.json
 // beside the model, or, when the model path is a link (a models folder that
@@ -96,7 +108,10 @@ struct RecipeMerge {
 // Decide which recipe args reach the parser: flags already on the command
 // line (compared by canonical name, so -p matches --port) are skipped, the
 // rest are appended. Context becomes --context only when the command line
-// has none.
+// has none. The drafter of the recipe comes last: the file the recipe names
+// is appended when it is on this computer, the command line's own file wins,
+// and when there is no file at all the drafting is left out and one line says
+// why.
 RecipeMerge MergeRecipeArgs(
     const RecipeSpec& spec, const std::vector<std::string>& cmdline,
     const std::function<bool(std::string_view name, bool* takes_value,

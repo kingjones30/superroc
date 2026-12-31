@@ -2363,6 +2363,215 @@ void TestHubCacheLinks() {
   fs::remove_all(root);
 }
 
+// A recipe that names its drafter in `notes`; `field` is the value of
+// notes.drafter.
+std::string DrafterRecipe(const std::string& field,
+                          const std::string& mode = "dflash2",
+                          const std::string& more = "") {
+  return R"({"schema": "superroc-recipe/1", "model": "m.gguf", "args": )"
+         R"(["--speculative", ")" +
+         mode + R"("], "notes": {"text": "free", "drafter": )" + field + "}" +
+         more + "}";
+}
+
+void TestDrafter() {
+  using superroc::cli::FindRecipeDrafter;
+  using superroc::cli::MergeRecipeArgs;
+  const std::string sum(64, 'a');
+  const std::string other(64, 'b');
+  const std::string field =
+      R"({"page": "who/drafts", "file": "small.gguf", "sha256": ")" + sum +
+      R"("})";
+  const std::vector<std::string> plain = {"llm", "-m", "m.gguf"};
+  // The cache of this person is an empty folder for the whole test.
+  const fs::path home = MakeDir("drafterhome");
+  ::setenv("HF_HUB_CACHE", (home / "hub").c_str(), 1);
+
+  const fs::path dir = MakeDir("drafter");
+  Write(dir / "r.json", DrafterRecipe(field));
+  RecipeSpec spec;
+  std::string err;
+  if (!MustParse(dir / "r.json", &spec) || !spec.drafter.has_value()) {
+    Check(false, "drafter: the field is read");
+    return;
+  }
+  Check(spec.drafter->page == "who/drafts" &&
+            spec.drafter->file == "small.gguf" && spec.drafter->sha256 == sum &&
+            spec.drafter->option == "--dflash-model",
+        "drafter: page, file, sum and option");
+
+  // Nowhere on this computer: the server starts without a drafter and one
+  // line says which file is missing and where the page has it.
+  Check(FindRecipeDrafter(&spec, &err) && spec.drafter_path.empty(),
+        "drafter: not there");
+  RecipeMerge merge = MergeRecipeArgs(spec, plain, TestFlag);
+  Check(merge.error.empty(), "drafter: a missing file is not an error");
+  Check(merge.extra.empty(), "drafter: the drafting is left out");
+  Check(merge.log.size() == 1 &&
+            merge.log[0].find("small.gguf is not on this computer") !=
+                std::string::npos &&
+            merge.log[0].find("https://huggingface.co/who/drafts") !=
+                std::string::npos,
+        "drafter: one line names the file and the page (got: " +
+            (merge.log.empty() ? std::string("none") : merge.log[0]) + ")");
+
+  // In the cache: a link whose target is named after the sum.
+  const fs::path page = home / "hub" / "models--who--drafts";
+  fs::create_directories(page / "blobs");
+  fs::create_directories(page / "snapshots" / "one");
+  Write(page / "blobs" / other, "x");
+  fs::create_symlink("../../blobs/" + other,
+                     page / "snapshots" / "one" / "small.gguf");
+  Check(FindRecipeDrafter(&spec, &err) && spec.drafter_path.empty(),
+        "drafter: a cached file with another sum is another file");
+  fs::create_directories(page / "snapshots" / "two");
+  Write(page / "blobs" / sum, "x");
+  fs::create_symlink("../../blobs/" + sum,
+                     page / "snapshots" / "two" / "small.gguf");
+  Check(FindRecipeDrafter(&spec, &err) &&
+            spec.drafter_path ==
+                (page / "snapshots" / "two" / "small.gguf").string(),
+        "drafter: found in the cache (got: " + spec.drafter_path + ")");
+  // The same command line form of the mode changes nothing.
+  merge = MergeRecipeArgs(
+      spec, {"llm", "-m", "m.gguf", "--speculative=dflash2"}, TestFlag);
+  Check(merge.error.empty() &&
+            (merge.extra ==
+             std::vector<std::string>{"--dflash-model", spec.drafter_path}),
+        "drafter: appended beside the same mode on the command line");
+
+  // Beside the recipe: first choice, as an absolute path.
+  Write(dir / "small.gguf", "x");
+  Check(FindRecipeDrafter(&spec, &err) &&
+            spec.drafter_path == (dir / "small.gguf").string(),
+        "drafter: beside the recipe comes first");
+  merge = MergeRecipeArgs(spec, plain, TestFlag);
+  Check(merge.error.empty() &&
+            (merge.extra == std::vector<std::string>{"--speculative", "dflash2",
+                                                     "--dflash-model",
+                                                     spec.drafter_path}) &&
+            merge.log.back() ==
+                "[recipe] arg --dflash-model " + spec.drafter_path,
+        "drafter: appended last and logged");
+
+  // A drafter option on the command line always wins.
+  merge = MergeRecipeArgs(
+      spec, {"llm", "-m", "m.gguf", "--dflash-model", "/mine.gguf"}, TestFlag);
+  Check(
+      merge.error.empty() &&
+          (merge.extra == std::vector<std::string>{"--speculative", "dflash2"}),
+      "drafter: the command line's own file wins");
+  // Another way to draft on the command line: the recipe's drafter is of no
+  // use to it.
+  merge = MergeRecipeArgs(spec, {"llm", "-m", "m.gguf", "--speculative", "off"},
+                          TestFlag);
+  Check(merge.error.empty() && merge.extra.empty(),
+        "drafter: left out when the command line drafts another way");
+
+  // A recipe in one cache finds the drafter in the same cache.
+  const fs::path far = home / "far";
+  const fs::path mine = far / "models--me--model" / "snapshots" / "x";
+  const fs::path its = far / "models--who--drafts" / "snapshots" / "y";
+  fs::create_directories(mine);
+  fs::create_directories(its);
+  Write(mine / "r.json", DrafterRecipe(field, "dspark"));
+  Write(its / "small.gguf", "x");
+  RecipeSpec cached;
+  Check(MustParse(mine / "r.json", &cached) &&
+            FindRecipeDrafter(&cached, &err) &&
+            cached.drafter->option == "--dspark-model" &&
+            fs::path(cached.drafter_path) == fs::canonical(its / "small.gguf"),
+        "drafter: the cache the recipe lies in (got: " + cached.drafter_path +
+            ")");
+  ::unsetenv("HF_HUB_CACHE");
+
+  // An old recipe without the new entry: the drafting it asks for is left
+  // alone when the command line names the file.
+  Write(dir / "old.json", R"({"schema": "superroc-recipe/1", "model": )"
+                          R"("m.gguf", "args": ["--speculative", "dflash2"]})");
+  RecipeSpec old;
+  Check(MustParse(dir / "old.json", &old) && !old.drafter.has_value(),
+        "drafter: an old recipe names none");
+  merge = MergeRecipeArgs(
+      old, {"llm", "-m", "m.gguf", "--dflash-model", "/mine.gguf"}, TestFlag);
+  Check(
+      merge.error.empty() &&
+          (merge.extra == std::vector<std::string>{"--speculative", "dflash2"}),
+      "drafter: an old recipe with the file on the command line is as before");
+  // Without that file the drafting cannot work: it is left out and one line
+  // says so.
+  merge = MergeRecipeArgs(old, plain, TestFlag);
+  Check(merge.error.empty() && merge.extra.empty(),
+        "drafter: an old recipe without a drafter starts without one");
+  Check(merge.log.size() == 1 &&
+            merge.log[0].find("no drafter for --speculative dflash2") !=
+                std::string::npos,
+        "drafter: one line says there is none (got: " +
+            (merge.log.empty() ? std::string("none") : merge.log[0]) + ")");
+
+  // MTP drafts with a block inside the model file: a recipe that asks for it
+  // without a file of its own is left alone.
+  Write(dir / "mtp.json", R"({"schema": "superroc-recipe/1", "model": "m.gguf")"
+                          R"(, "args": ["--speculative", "mtp"]})");
+  RecipeSpec mtp;
+  Check(MustParse(dir / "mtp.json", &mtp), "drafter: an mtp recipe parses");
+  merge = MergeRecipeArgs(mtp, plain, TestFlag);
+  Check(merge.error.empty() &&
+            (merge.extra == std::vector<std::string>{"--speculative", "mtp"}) &&
+            merge.log.size() == 1 &&
+            merge.log[0] == "[recipe] arg --speculative mtp",
+        "drafter: mtp is left as it was");
+
+  // No field, or notes that are only text: nothing changes.
+  Write(dir / "none.json", R"({"schema": "superroc-recipe/1", "model": )"
+                           R"("m.gguf", "notes": {"text": "free"}})");
+  RecipeSpec none;
+  Check(MustParse(dir / "none.json", &none) && !none.drafter.has_value(),
+        "drafter: notes without the field");
+
+  // A link that leads out of the folder is refused like any other sidecar.
+  Write(home / "outside.gguf", "x");
+  fs::remove(dir / "small.gguf");
+  fs::create_symlink(home / "outside.gguf", dir / "small.gguf");
+  Check(!FindRecipeDrafter(&spec, &err) &&
+            err.find("outside the recipe's folder") != std::string::npos,
+        "drafter: a link out of the folder is refused");
+
+  const auto refuse = [](const std::string& tag, const std::string& body,
+                         const std::string& want) {
+    MustRefuseFile("drafter " + tag, body, "notes.drafter " + want);
+  };
+  const auto with = [&](const std::string& p, const std::string& f,
+                        const std::string& s) {
+    return R"({"page": ")" + p + R"(", "file": ")" + f + R"(", "sha256": ")" +
+           s + R"("})";
+  };
+  refuse("text", DrafterRecipe(R"("small.gguf")"), "must be an object");
+  refuse("unknown key", DrafterRecipe(R"({"pages": "a/b"})"),
+         "has the unknown key 'pages'");
+  refuse("no owner", DrafterRecipe(with("drafts", "a.gguf", sum)),
+         "needs page");
+  refuse("address", DrafterRecipe(with("https://x/y", "a.gguf", sum)),
+         "needs page");
+  refuse("up", DrafterRecipe(with("../y", "a.gguf", sum)), "needs page");
+  refuse("folder", DrafterRecipe(with("a/b", "c/a.gguf", sum)), "needs file");
+  refuse("dots", DrafterRecipe(with("a/b", "..gguf", sum)), "needs file");
+  refuse("not a model", DrafterRecipe(with("a/b", "a.sh", sum)), "needs file");
+  refuse("short sum", DrafterRecipe(with("a/b", "a.gguf", "ab")),
+         "needs sha256");
+  refuse("capitals", DrafterRecipe(with("a/b", "a.gguf", std::string(64, 'A'))),
+         "needs sha256");
+  refuse("no mode", DrafterRecipe(field, "off"), "needs --speculative");
+  refuse("two modes", DrafterRecipe(field, "dflash2+mtp"),
+         "needs --speculative");
+  refuse("twice",
+         DrafterRecipe(field, "dflash2",
+                       R"(, "file_args": {"--dflash-model": "sidecar.gguf"})"),
+         "and file_args both name --dflash-model");
+  fs::remove_all(dir);
+  fs::remove_all(home);
+}
+
 // An argument names the folder with the model pages (docs/models).
 int main(int argc, char** argv) {
   TestGoodFile();
@@ -2372,6 +2581,7 @@ int main(int argc, char** argv) {
   TestLauncherOwnedRefusals();
   TestSymlinkAndNegative();
   TestHubCacheLinks();
+  TestDrafter();
   TestCanonicalMerge();
   TestThinkingFlagsMerge();
   TestAppliedSubset();

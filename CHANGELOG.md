@@ -6,6 +6,16 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 
 ## [Unreleased]
 
+## [0.28.4] - 2026-12-31
+
+### Improved
+
+- Muse Glimmer 1.0 and 1.5 in coding programs: a reply that starts with a thought goes on until there is an answer or a
+  call.
+- A recipe can name its drafter: `superroc serve --recipe FILE` finds the file beside the model or in the Hugging Face
+  cache, and starts without a drafter, with one line that says so, when it is not there.
+- `ollama list` and `ollama ps` work against a running Super Roc server.
+
 ## [0.28.3] - 2026-12-31
 
 ### Improved

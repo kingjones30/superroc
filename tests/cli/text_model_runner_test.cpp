@@ -30,6 +30,7 @@
 #include "src/cli/serve/component_text_cache.hpp"
 #include "src/cli/serve/continuation_disk_store.hpp"
 #include "src/cli/serve/gemma4_snapshot_size.hpp"
+#include "src/cli/serve/glimmer_thought_end.hpp"
 #include "src/cli/serve/longer_prefix_price.hpp"
 #include "src/cli/serve/reasoning_tags.hpp"
 #include "src/core/json.hpp"
@@ -7558,6 +7559,134 @@ void TestPlainSessionKeepsCopyInsideLastPass() {
   }
 }
 
+// A made-up Glimmer vocabulary: the four control tokens of a reply and the
+// pieces of a header.
+struct GlimmerWords {
+  static constexpr TextRunnerToken kStart = 10;
+  static constexpr TextRunnerToken kMessage = 11;
+  static constexpr TextRunnerToken kEom = 12;
+  static constexpr TextRunnerToken kEot = 13;
+  static constexpr TextRunnerToken kAssistant = 20;
+  static constexpr TextRunnerToken kTo = 21;
+  static constexpr TextRunnerToken kWideTo = 22;
+  static constexpr TextRunnerToken kEquals = 23;
+  static constexpr TextRunnerToken kSelf = 24;
+  static constexpr TextRunnerToken kUser = 30;
+  static constexpr TextRunnerToken kTool = 31;
+  static constexpr TextRunnerToken kWord = 40;
+
+  [[nodiscard]] std::string_view Text(TextRunnerToken token) const {
+    switch (token) {
+      case kStart:
+        return "<|start|>";
+      case kMessage:
+        return "<|message|>";
+      case kEom:
+        return "<|eom|>";
+      case kEot:
+        return "<|eot|>";
+      case kAssistant:
+        return "assistant";
+      case kTo:
+        return " to";
+      case kWideTo:
+        return "  to";
+      case kEquals:
+        return "=";
+      case kSelf:
+        return "self";
+      case kUser:
+        return "user";
+      case kTool:
+        return "functions.x";
+      case kWord:
+        return "thought";
+      default:
+        return "";
+    }
+  }
+};
+
+// A turn that ends right behind the first thought goes on: the reply writes
+// its answer or its call after the thought.
+void TestGlimmerThoughtEndGoesOn() {
+  const GlimmerWords words;
+  const superroc::server::GlimmerThoughtEnd marks{
+      .start = words.kStart,
+      .message = words.kMessage,
+      .eom = words.kEom,
+      .eot = words.kEot,
+  };
+  const auto decode = [&words](TextRunnerToken token) {
+    return words.Text(token);
+  };
+  const auto go_on = [&marks, &decode](
+                         TextRunnerToken token,
+                         std::span<const TextRunnerToken> sequence) {
+    return superroc::server::GoOnAfterThought(marks, token, sequence, decode);
+  };
+  const std::vector<TextRunnerToken> first_thought{
+      words.kStart, words.kAssistant, words.kTo,  words.kEquals,
+      words.kSelf,  words.kMessage,   words.kWord};
+  Expect(go_on(words.kEot, first_thought) == words.kEom,
+         "a turn that ends behind its first thought goes on");
+  const std::vector<TextRunnerToken> second_thought{
+      words.kStart, words.kAssistant, words.kTo,   words.kEquals,
+      words.kSelf,  words.kMessage,   words.kWord, words.kEom,
+      words.kStart, words.kAssistant, words.kTo,   words.kEquals,
+      words.kSelf,  words.kMessage,   words.kWord};
+  Expect(go_on(words.kEot, second_thought) == words.kEot,
+         "a second thought keeps the end of the turn");
+  const std::vector<TextRunnerToken> answer{
+      words.kStart, words.kAssistant, words.kTo,  words.kEquals,
+      words.kUser,  words.kMessage,   words.kWord};
+  Expect(go_on(words.kEot, answer) == words.kEot,
+         "an answer to the user keeps the end of the turn");
+  const std::vector<TextRunnerToken> no_recipient{
+      words.kStart, words.kAssistant, words.kMessage, words.kWord};
+  Expect(go_on(words.kEot, no_recipient) == words.kEot,
+         "a message without a recipient keeps the end of the turn");
+  const std::vector<TextRunnerToken> call{
+      words.kStart, words.kAssistant, words.kTo,  words.kEquals,
+      words.kTool,  words.kMessage,   words.kWord};
+  Expect(go_on(words.kEot, call) == words.kEot,
+         "a call keeps the end of the turn");
+  const std::vector<TextRunnerToken> spaced{
+      words.kStart, words.kAssistant, words.kWideTo, words.kEquals,
+      words.kSelf,  words.kMessage,   words.kWord};
+  Expect(go_on(words.kEot, spaced) == words.kEom,
+         "a header with other white space names the model itself");
+  Expect(go_on(words.kWord, first_thought) == words.kWord,
+         "a token that is not the end of a turn stays");
+  const std::vector<TextRunnerToken> without_message{
+      words.kStart, words.kAssistant, words.kTo};
+  Expect(go_on(words.kEot, without_message) == words.kEot,
+         "a reply without a message keeps the end of the turn");
+  Expect(go_on(words.kEot, std::span<const TextRunnerToken>()) == words.kEot,
+         "an empty sequence keeps the end of the turn");
+  std::vector<TextRunnerToken> long_header{words.kStart};
+  for (int index = 0; index < 17; ++index)
+    long_header.push_back(words.kWord);
+  long_header.push_back(words.kMessage);
+  long_header.push_back(words.kWord);
+  Expect(go_on(words.kEot, long_header) == words.kEot,
+         "a header of seventeen tokens is no header");
+  const std::vector<TextRunnerToken> earlier_turn{
+      words.kStart, words.kAssistant, words.kTo,   words.kEquals,
+      words.kSelf,  words.kMessage,   words.kWord, words.kEot,
+      words.kStart, words.kAssistant, words.kTo,   words.kEquals,
+      words.kUser,  words.kMessage,   words.kWord};
+  Expect(go_on(words.kEot, earlier_turn) == words.kEot,
+         "the current reply decides, not an earlier turn");
+  const std::vector<TextRunnerToken> earlier_turn_and_thought{
+      words.kStart, words.kAssistant, words.kTo,   words.kEquals,
+      words.kSelf,  words.kMessage,   words.kWord, words.kEot,
+      words.kStart, words.kAssistant, words.kTo,   words.kEquals,
+      words.kSelf,  words.kMessage,   words.kWord};
+  Expect(go_on(words.kEot, earlier_turn_and_thought) == words.kEom,
+         "the current reply decides: its first thought goes on");
+}
+
 }  // namespace
 
 void TestContinuedMessageState() {
@@ -7655,6 +7784,7 @@ int main(int argc, char** argv) {
   TestRawPromptBosRule();
   TestPromptCountingValidatesCapabilitiesBeforeInference();
   TestPlainSessionKeepsCopyInsideLastPass();
+  TestGlimmerThoughtEndGoesOn();
   TestFlintToolGrammarStartsInTheAutoPhase();
   TestChannelReplies();
   TestReplySpansFollowTheFamily();

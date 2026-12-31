@@ -1771,6 +1771,10 @@ int RunServe(std::span<const char* const> args) {
           std::cerr << "Error: " << recipe_err << "\n";
           return 2;
         }
+        if (!FindRecipeDrafter(&spec, &recipe_err)) {
+          std::cerr << "Error: " << recipe_err << "\n";
+          return 2;
+        }
         std::string eff_model = raw_model.value_or("");
         if (eff_model.empty()) {
           eff_model = ScanRawOption(spec.args, {"-m", "--model"}).value_or("");
@@ -1803,7 +1807,11 @@ int RunServe(std::span<const char* const> args) {
         // appended, and the env/files keys actually set (not kept).
         applied.args = merged.extra;
         applied.ignored = spec.ignored;
-        for (const auto& kv : spec.file_args) {
+        std::map<std::string, std::string> brought = spec.file_args;
+        if (spec.drafter.has_value() && !spec.drafter_path.empty()) {
+          brought[spec.drafter->option] = spec.drafter_path;
+        }
+        for (const auto& kv : brought) {
           for (std::size_t i = 0; i + 1 < merged.extra.size(); ++i) {
             if (merged.extra[i] == kv.first &&
                 merged.extra[i + 1] == kv.second) {

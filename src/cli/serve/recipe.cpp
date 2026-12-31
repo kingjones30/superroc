@@ -758,9 +758,46 @@ bool ParseRecipeFile(const std::string& path, RecipeSpec* spec,
     out.has_context = true;
     out.context = n;
   }
+  // The drafter the recipe names in `notes`: a field that is there and wrong
+  // refuses to start, like any other broken part of the file.
+  std::string drafter_error;
+  out.drafter = DrafterOfRecipe(root, &drafter_error);
+  if (!drafter_error.empty()) {
+    return fail(drafter_error);
+  }
   if (spec != nullptr) {
     *spec = std::move(out);
   }
+  return true;
+}
+
+bool FindRecipeDrafter(RecipeSpec* spec, std::string* err) {
+  spec->drafter_path.clear();
+  if (!spec->drafter.has_value()) {
+    return true;
+  }
+  const std::filesystem::path folder =
+      std::filesystem::path(spec->file).parent_path();
+  const auto variable = [](const std::string& name) -> std::string {
+    const char* const value = core::GetEnv(name);
+    return value == nullptr ? "" : value;
+  };
+  const std::filesystem::path found =
+      FindDrafter(folder, *spec->drafter, HubCaches(folder, variable));
+  if (found.empty()) {
+    return true;
+  }
+  if (found.parent_path() == folder &&
+      !ResolvesInside(found, SidecarRoot(folder.string()))) {
+    if (err != nullptr) {
+      *err = "[recipe] the drafter resolves outside the recipe's folder: '" +
+             found.string() + "'";
+    }
+    return false;
+  }
+  std::error_code ec;
+  const std::string absolute = std::filesystem::absolute(found, ec).string();
+  spec->drafter_path = ec ? found.string() : absolute;
   return true;
 }
 
@@ -1009,6 +1046,51 @@ RecipeMerge MergeRecipeArgs(
     const std::function<bool(std::string_view name, bool* takes_value,
                              std::string* canonical)>& known_flag) {
   RecipeMerge out;
+  // The drafting the recipe asks for, and the file that goes with it. The
+  // command line wins: its own file, or another way to draft.
+  const std::string mode = DraftModeIn(spec.args);
+  const std::string option = DrafterOptionFor(mode);
+  const std::optional<std::string> cmd_mode =
+      ScanRawOption(cmdline, {"--speculative"});
+  bool use_drafter = false;    // append the file the recipe names
+  bool drop_drafting = false;  // leave the recipe's --speculative out
+  std::string drafter_line;    // what to say about the drafter
+  if (!option.empty()) {
+    if (cmd_mode.has_value() && *cmd_mode != mode) {
+      // The command line drafts another way: this recipe's drafter is of no
+      // use to it.
+      if (spec.drafter.has_value()) {
+        drafter_line = "[recipe] left out the drafter " + spec.drafter->file +
+                       ": the command line sets --speculative " + *cmd_mode;
+      }
+    } else if (CmdlineHas(cmdline, option, known_flag)) {
+      // The command line names the file: it wins.
+      if (spec.drafter.has_value()) {
+        drafter_line = "[recipe] kept command-line " + option;
+      }
+    } else if (spec.file_args.count(option) != 0) {
+      // The recipe names the file in file_args already: nothing to add.
+    } else if (spec.drafter.has_value() && !spec.drafter_path.empty()) {
+      use_drafter = true;
+    } else if (spec.drafter.has_value() || ModeNeedsDrafterFile(mode)) {
+      // No file for the drafting this recipe asks for. The drafting that
+      // needs a file is left out, so the server starts without a drafter,
+      // and one line says why.
+      std::string line = "[recipe] no drafter for --speculative " + mode + ": ";
+      if (spec.drafter.has_value()) {
+        line += spec.drafter->file +
+                " is not on this computer; the page https://huggingface.co/" +
+                spec.drafter->page + " has it";
+      } else {
+        line += "the recipe names none";
+      }
+      if (ModeNeedsDrafterFile(mode) && !cmd_mode.has_value()) {
+        line += ". The server starts without a drafter.";
+        drop_drafting = true;
+      }
+      drafter_line = std::move(line);
+    }
+  }
   for (std::size_t i = 0; i < spec.args.size(); ++i) {
     const std::string& token = spec.args[i];
     const std::string name(FlagName(token));
@@ -1039,6 +1121,11 @@ RecipeMerge MergeRecipeArgs(
       ++i;
     } else if (inline_value) {
       value = token.substr(name.size() + 1);
+    }
+    if (drop_drafting && canonical == "--speculative") {
+      // The drafting this recipe asks for has no file here: it is left out,
+      // and the line at the end says why.
+      continue;
     }
     if (CmdlineHas(cmdline, name, known_flag)) {
       out.log.push_back("[recipe] kept command-line " + canonical);
@@ -1087,6 +1174,14 @@ RecipeMerge MergeRecipeArgs(
     out.extra.push_back(kv.first);
     out.extra.push_back(kv.second);
     out.log.push_back("[recipe] arg " + kv.first + " " + kv.second);
+  }
+  if (use_drafter) {
+    out.extra.push_back(option);
+    out.extra.push_back(spec.drafter_path);
+    out.log.push_back("[recipe] arg " + option + " " + spec.drafter_path);
+  }
+  if (!drafter_line.empty()) {
+    out.log.push_back(std::move(drafter_line));
   }
   return out;
 }

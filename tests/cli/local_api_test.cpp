@@ -1,6 +1,9 @@
 #include "src/cli/serve/local_api.hpp"
 
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -66,6 +69,8 @@ private:
 class FakeBackend final : public Backend {
 public:
   std::string model_id() const override { return "test-model"; }
+  std::string model_path() const override { return path_; }
+  std::string path_;
   bool ready() const override { return ready_; }
   std::uint32_t max_context() const override { return 4096; }
   SamplingDefaults sampling_defaults() const override { return defaults; }
@@ -200,6 +205,30 @@ void TestDiscovery() {
   Expect(models != nullptr && models->size() == 1 &&
              models->items()[0].member_str("name") == "test-model",
          "tags lists the served model");
+  Expect(models->items()[0].member_str("digest").size() == 64 &&
+             !models->items()[0].member_str("modified_at").empty(),
+         "tags has the digest and the time that clients cut and print");
+  Expect(!models->items()[0].contains("size"),
+         "no size is told when the file is not known");
+  const auto folder =
+      std::filesystem::temp_directory_path() /
+      ("local-api-" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directory(folder);
+  const auto part = folder / "m-00001-of-00002.gguf";
+  std::ofstream(part) << std::string(70, 'a');
+  std::ofstream(folder / "m-00002-of-00002.gguf") << std::string(30, 'b');
+  backend.path_ = part.string();
+  const auto both = superroc::json::parse(
+      superroc::server::HandleLocalApiPs(Request("/api/ps", "", "GET"), backend)
+          .body);
+  const auto& split = both.find("models")->items()[0];
+  Expect(split.find("size")->as_double() == 100 &&
+             split.find("size_vram")->as_double() == 100,
+         "a model in two files counts with both");
+  backend.path_.clear();
+  std::filesystem::remove_all(folder);
   const auto running = superroc::json::parse(
       superroc::server::HandleLocalApiPs(Request("/api/ps", "", "GET"), backend)
           .body);
@@ -207,6 +236,10 @@ void TestDiscovery() {
       running.find("models")->size() == 1 &&
           running.find("models")->items()[0].member_str("name") == "test-model",
       "ps lists the model while it is ready");
+  Expect(running.find("models")->items()[0].member_str("digest").size() == 64 &&
+             running.find("models")->items()[0].member_str("expires_at") ==
+                 "2318-01-01T00:00:00Z",
+         "ps says that the model stays");
   backend.ready_ = false;
   Expect(superroc::json::parse(superroc::server::HandleLocalApiPs(
                                    Request("/api/ps", "", "GET"), backend)

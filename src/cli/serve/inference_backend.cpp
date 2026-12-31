@@ -28,6 +28,7 @@
 #include "src/cli/serve/generated_history.hpp"
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/glimmer_prompt.hpp"
+#include "src/cli/serve/glimmer_thought_end.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/nanbeige_chat.hpp"
 #include "src/cli/serve/reasoning_tags.hpp"
@@ -1112,6 +1113,13 @@ public:
       verifier_ = std::make_unique<speculative::SpeculativeVerifier>(
           *executor_, wrap_lookup(nullptr), speculative_options);
     }
+    // Muse Glimmer: a turn that ends right behind its first thought goes on
+    // to the answer or the call the model writes after it.
+    const char* thought_eot = core::GetEnv("SUPERROC_GLIMMER_THOUGHT_EOT");
+    if (model_->GetConfig().attention_only &&
+        (thought_eot == nullptr || std::strcmp(thought_eot, "0") != 0)) {
+      thought_end_ = GlimmerThoughtMarks(model_->GetTokenizer());
+    }
   }
 
   ~QwenTextRunnerState() {
@@ -1622,6 +1630,24 @@ public:
                                          sampler);
   }
 
+  /// A turn that ends right behind its first thought goes on: the reply
+  /// writes its answer or its call after the thought. The token becomes the
+  /// end of a message, and everything that holds the token holds the new
+  /// one.
+  [[nodiscard]] TextRunnerToken GoOn(
+      TextRunnerToken token, const sampling::SamplerState& sampler) const {
+    if (!thought_end_.has_value() || !stop_at_eos())
+      return token;
+    // A grammar or a schema writes the reply itself: the model does not
+    // choose where its turn ends.
+    if (sampler.config().constraint != nullptr)
+      return token;
+    return GoOnAfterThought(*thought_end_, token, sequence_,
+                            [this](TextRunnerToken mark) {
+                              return model_->GetTokenizer().DecodeToken(mark);
+                            });
+  }
+
   [[nodiscard]] bool PrepareSpeculativeDecode(std::size_t max_tokens,
                                               sampling::SamplerState& sampler,
                                               TextDecodeStep& result) {
@@ -1647,6 +1673,15 @@ public:
           frontier_logprobs = sampler.CaptureLogprobs(
               row, static_cast<sampling::TokenId>(*frontier_), top_n);
         }
+      }
+      // A turn that ends right behind the first thought goes on: the reply
+      // writes its answer or its call after the thought.
+      const TextRunnerToken chosen = GoOn(*frontier_, sampler);
+      if (chosen != *frontier_) {
+        frontier_ = chosen;
+        // The entry quotes the token the model wrote; it takes the new one.
+        if (frontier_logprobs.has_value())
+          frontier_logprobs->token = chosen;
       }
       if (!AppendSpeculativeSelection(*frontier_, sampler, result,
                                       std::move(frontier_logprobs)))
@@ -1694,7 +1729,16 @@ public:
         .physical_width = verification.physical_width,
     };
     std::size_t emitted_index = 0;
-    for (const TextRunnerToken token : verification.emitted_tokens) {
+    for (TextRunnerToken token : verification.emitted_tokens) {
+      // A turn that ends right behind the first thought goes on: the reply
+      // writes its answer or its call after the thought.
+      const TextRunnerToken chosen = GoOn(token, sampler);
+      const bool changed = chosen != token;
+      token = chosen;
+      if (changed && emitted_index + 1 == verification.emitted_tokens.size()) {
+        // The frontier is the last emitted token: it takes the new one.
+        verification.next_token = token;
+      }
       // Each prediction consumes one input, including a terminal prediction.
       // EOS itself remains the unconsumed frontier and is not published.
       ++position_;
@@ -1702,6 +1746,11 @@ public:
       if (emitted_index < verification.emitted_target_logprobs.size()) {
         emitted_logprobs = verification.emitted_target_logprobs[emitted_index];
         emitted_logprobs->token = token;
+        if (changed) {
+          // The text belongs to the token the model wrote: it takes the
+          // piece of the new one.
+          emitted_logprobs->text.clear();
+        }
       }
       if (!AppendSpeculativeSelection(token, sampler, result,
                                       std::move(emitted_logprobs)))
@@ -2004,6 +2053,27 @@ public:
   }
 
 private:
+  /// The four control tokens of a Muse Glimmer reply, when the tokenizer
+  /// spells each of them as one token of its own.
+  [[nodiscard]] static std::optional<GlimmerThoughtEnd> GlimmerThoughtMarks(
+      const tokenization::QwenTokenizer& tokenizer) {
+    const auto one = [&tokenizer](std::string_view text, TextRunnerToken& out) {
+      tokenization::TokenizerOptions options;
+      options.add_bos = false;
+      options.parse_special_tokens = true;
+      const auto ids = tokenizer.Encode(text, options);
+      if (ids.size() != 1)
+        return false;
+      out = static_cast<TextRunnerToken>(ids.front());
+      return true;
+    };
+    GlimmerThoughtEnd marks;
+    if (!one("<|start|>", marks.start) || !one("<|message|>", marks.message) ||
+        !one("<|eom|>", marks.eom) || !one("<|eot|>", marks.eot))
+      return std::nullopt;
+    return marks;
+  }
+
   bool AppendSpeculativeSelection(
       TextRunnerToken token, sampling::SamplerState& sampler,
       TextDecodeStep& result,
@@ -2056,6 +2126,9 @@ private:
   // per-request-mode seams: cancellation and the MTP position check.
   speculative::AlternatingDraftBackend* pair_backend_{nullptr};
   std::vector<TextRunnerToken> sequence_;
+  /// The control tokens of a Muse Glimmer reply, when a turn that ends
+  /// behind its first thought goes on.
+  std::optional<GlimmerThoughtEnd> thought_end_;
   std::size_t position_{0};
   std::optional<TextRunnerToken> frontier_;
   /// One target row: its logits or, until somebody reads them, what the
@@ -3817,7 +3890,10 @@ public:
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& qwen = RequireQwenState(state);
-    const TextRunnerToken token = qwen.SelectFrontier(sampler);
+    // A turn that ends right behind the first thought goes on: the reply
+    // writes its answer or its call after the thought.
+    const TextRunnerToken selected = qwen.SelectFrontier(sampler);
+    const TextRunnerToken token = qwen.GoOn(selected, sampler);
     const bool stop =
         model_->GetConfig().llama
             ? (qwen.stop_at_eos() && model_->GetLlamaTokenizer() != nullptr &&

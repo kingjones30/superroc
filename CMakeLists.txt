@@ -353,12 +353,17 @@ add_library(superroc_logging STATIC src/cli/serve/logging.cpp
 target_include_directories(superroc_logging PUBLIC ${PROJECT_SOURCE_DIR})
 target_compile_features(superroc_logging PUBLIC cxx_std_20)
 
+# The drafter a recipe names, read by `serve`.
+add_library(superroc_recipe_drafter STATIC src/cli/serve/recipe_drafter.cpp)
+target_include_directories(superroc_recipe_drafter PUBLIC ${PROJECT_SOURCE_DIR})
+target_compile_features(superroc_recipe_drafter PUBLIC cxx_std_20)
+
 # Super Roc recipe (--recipe): pure file/env/argv logic shared by main()'s
 # early pre-scan, the serve llm path, GET /props, and the unit test.
 add_library(superroc_recipe STATIC src/cli/serve/recipe.cpp
                                    src/cli/serve/bundle.cpp
                                    src/cli/tune/tune_result.cpp)
-target_link_libraries(superroc_recipe PUBLIC superroc_core)
+target_link_libraries(superroc_recipe PUBLIC superroc_core superroc_recipe_drafter)
 
 # `superroc fetch loom:...`: the pure download plan, shared with its offline
 # unit test. The network side lives in the executable.
