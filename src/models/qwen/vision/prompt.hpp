@@ -11,6 +11,10 @@
 #include "src/core/image.hpp"
 #include "src/models/qwen/chat_template.hpp"
 
+namespace superroc::models::minicpmo {
+struct MediaPart;
+}
+
 namespace superroc::models::qwen::vision {
 
 class ImageCache;
@@ -30,6 +34,14 @@ struct ImageGrid {
 /// retaining pixels or encoder scratch in a continuation snapshot.
 struct RopeLayout {
   std::vector<ImageGrid> images;
+  // Canvas snapshots use the same three words per record, one T/H/W
+  // triple per physical token. A grid offset can never use the sign bit.
+  static constexpr std::uint32_t kCanvas = 1U << 31;
+  bool IsCanvas() const {
+    return !images.empty() && (images.front().offset & kCanvas);
+  }
+  void SetCanvas(const std::array<std::vector<std::int64_t>, 3>& axes,
+                 std::uint32_t length);
   [[nodiscard]] std::array<std::int32_t, 3> Position(
       std::uint32_t physical) const;
   [[nodiscard]] std::int32_t Delta() const;
@@ -46,6 +58,8 @@ struct PreparedImage {
   std::shared_ptr<const core::Image> pixels;
   ImageGrid grid;
   std::array<std::uint8_t, 32> prefix_identity{};
+  std::shared_ptr<const minicpmo::MediaPart> media{};
+  std::uint32_t source{0};
 };
 
 struct Prompt {

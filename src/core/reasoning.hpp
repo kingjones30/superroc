@@ -73,6 +73,9 @@ struct ReasoningOptions {
   /// The server's own limit, where `budget_tokens` is a shorter one that leaves
   /// room for an answer (LeaveRoomForAnswer).
   std::optional<std::size_t> shortened_from;
+  /// Nobody set a limit; `budget_tokens` only leaves room for an answer
+  /// (ReserveAnswer).
+  bool answer_reserve = false;
   /// Server policy only. Never populated from a request.
   std::optional<ReasoningEffort> think_when_stuck;
 };

@@ -7,6 +7,7 @@ serves the packaged projector without being told and writes down which files it 
 import hashlib
 import json
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -15,6 +16,21 @@ import tempfile
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 SMOKE = os.path.join(ROOT, "tools", "factory", "smoke.py")
 FAILS = []
+
+
+def free_port():
+    """A free port outside the range the system hands out by itself: another test of the same run cannot be given it
+    between this look and the start of the stand-in server."""
+    while True:
+        port = random.randrange(20000, 30000)
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+
+
 SERVER = r'''#!%s
 import base64, json, os, sys, time, zlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -87,9 +103,7 @@ def folder_tests(tmp, srv):
         for f, d in (("plan.json", plan or {"requires_vision": True}), ("intake.json", {"models": [rec]})):
             with open(os.path.join(w, f), "w") as out:
                 json.dump(d, out)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        port = free_port()
         out, log = os.path.join(w, "check.json"), os.path.join(w, "argv.log")
         r = subprocess.run([sys.executable, SMOKE, "--bin", srv, "--model", os.path.join(w, model), "--out", out, "--port", str(port)]
                            + [m.replace("{w}", w) for m in more],
@@ -134,9 +148,7 @@ def main():
         os.chmod(srv, 0o755)
 
         def run(mode, *more, model="m.gguf"):
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                port = s.getsockname()[1]
+            port = free_port()
             out = os.path.join(tmp, mode + ".json")
             r = subprocess.run([sys.executable, SMOKE, "--bin", srv, "--model", model, "--out", out, "--port", str(port)] + list(more),
                                env=dict(os.environ, STAND_IN=mode), capture_output=True, text=True, timeout=60)

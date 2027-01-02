@@ -52,14 +52,198 @@ struct FakeSnapshot final : superroc::server::ContinuationSnapshot {
   }
   [[nodiscard]] bool PrefersState(const superroc::server::ContinuationState&
                                       state) const noexcept override {
-    return owner == &state;
+    return owner == &state &&
+           (!bound || static_cast<const FakeState&>(state).value == value);
   }
+  [[nodiscard]] bool BoundToState() const noexcept override { return bound; }
 
   std::size_t value;
   std::size_t payload_bytes;
   const superroc::server::ContinuationState* owner;
+  bool bound{false};
   std::vector<SharedPiece> shared;
 };
+
+void TestBoundSnapshot(bool shorter) {
+  using namespace superroc::server;
+  using Tokens = std::vector<ContinuationToken>;
+  constexpr auto bytes = sizeof(std::size_t);
+  std::vector<std::size_t> invalidations(2);
+  std::size_t next_id = 0;
+  ContinuationCache cache(
+      2, [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+      {.restore =
+           [](ContinuationState& state, const ContinuationSnapshot& snapshot) {
+             Expect(!snapshot.BoundToState() || snapshot.PrefersState(state),
+                    "bound restore must use the state with the rows");
+             dynamic_cast<FakeState&>(state).value =
+                 dynamic_cast<const FakeSnapshot&>(snapshot).value;
+           },
+       .capacity_bytes = [] { return 2 * sizeof(std::size_t); },
+       .on_event = {}});
+  auto root = cache.Acquire(Tokens{1, 2, 3});
+  auto& owner = dynamic_cast<FakeState&>(root.state());
+  if (shorter) {
+    Expect(root.TryReserveSnapshot(bytes, 2), "reserve portable prefix");
+    Expect(root.PublishSnapshot({1, 2}, std::make_unique<FakeSnapshot>(2)) ==
+               bytes,
+           "publish portable prefix");
+  }
+  owner.value = 3;
+  auto bound = std::make_shared<FakeSnapshot>(owner.value, bytes, &owner);
+  bound->bound = true;
+  Expect(root.TryReserveSnapshot(bytes, 3, false,
+                                 SnapshotPurpose::kContinuation, {}, true),
+         "reserve bound prefix");
+  Expect(root.Commit({1, 2, 3}, std::move(bound), {1, 2, 3, 4, 5}) == bytes,
+         "publish bound prefix");
+  const Tokens next{1, 2, 3, 6};
+  auto hit = cache.Acquire(next);
+  Expect(hit.cached_tokens() == 3 && &hit.state() == &owner,
+         "bound restore overrides the live frontier and the idle peer");
+  auto peer = cache.Acquire(next);
+  Expect(&peer.state() != &owner && peer.cached_tokens() == (shorter ? 2U : 0U),
+         "a busy owner cannot lend rows to a peer");
+  Expect(cache.retained_snapshot_bytes() == (shorter ? 2 : 1) * bytes,
+         "a busy owner keeps its bound snapshot");
+  peer.Invalidate();
+  owner.value = 0;
+  hit.Invalidate();
+  Expect(cache.CachedPrefixTokens(next) == (shorter ? 2U : 0U),
+         "overwritten rows cannot be advertised");
+  auto after = cache.Acquire(next);
+  Expect(after.cached_tokens() == (shorter ? 2U : 0U) &&
+             after.cache_hit() == shorter,
+         "overwritten rows leave only a portable prefix");
+  Expect(cache.retained_snapshot_bytes() == (shorter ? bytes : 0),
+         "lost rows release the bound payload");
+}
+
+void TestBoundSnapshotPressure() {
+  using namespace superroc::server;
+  using Tokens = std::vector<ContinuationToken>;
+  constexpr auto bytes = sizeof(std::size_t);
+  std::vector<std::size_t> invalidations(1);
+  const auto factory = [&] {
+    return std::make_unique<FakeState>(0, &invalidations);
+  };
+  const auto support = [](std::size_t capacity) {
+    return ContinuationCache::SnapshotSupport{
+        .restore =
+            [](ContinuationState& state, const ContinuationSnapshot& snapshot) {
+              Expect(!snapshot.BoundToState() || snapshot.PrefersState(state),
+                     "only the owner can restore bound rows");
+            },
+        .capacity_bytes = [capacity] { return capacity; },
+        .on_event = {}};
+  };
+  const auto reserve = [](ContinuationCache::Lease& lease, const Tokens& key) {
+    return lease.TryReserveSnapshot(bytes, key.size(), false,
+                                    SnapshotPurpose::kContinuation, key, true);
+  };
+  const auto light = [](ContinuationCache::Lease& lease) {
+    auto& owner = dynamic_cast<FakeState&>(lease.state());
+    auto copy = std::make_shared<FakeSnapshot>(owner.value, sizeof(owner.value),
+                                               &owner);
+    copy->bound = true;
+    return copy;
+  };
+  const Tokens a{1}, b{2};
+  for (const bool byte_limit : {true, false}) {
+    ContinuationCache cache(1, factory, support(byte_limit ? bytes : 2 * bytes),
+                            byte_limit ? 2 : 1);
+    auto first = cache.Acquire(a);
+    Expect(first.TryReserveSnapshot(bytes, a.size()) &&
+               first.Commit(a, std::make_shared<FakeSnapshot>(1)) == bytes,
+           "retain a portable copy of the first conversation");
+    auto second = cache.Acquire(b);
+    if (byte_limit) {
+      Expect(!reserve(second, b), "bound bytes cannot evict a portable copy");
+      second.Invalidate();
+    } else {
+      Expect(reserve(second, b), "there are free bytes but no free records");
+      Expect(second.Commit(b, light(second)) == 0,
+             "a bound copy cannot take a portable record");
+    }
+    Expect(cache.retained_snapshot_bytes() == bytes &&
+               cache.reserved_snapshot_bytes() == 0 &&
+               cache.CachedPrefixTokens(b) == 0 &&
+               cache.Acquire(a).cached_tokens() == a.size(),
+           "the portable copy survives and no reservation remains");
+  }
+
+  const Tokens prompt{1, 2, 3, 4, 5};
+  const Tokens short_prefix{1, 2}, long_prefix{1, 2, 3, 4}, other{9, 8};
+  const auto retain = [&](ContinuationCache& cache, const Tokens& key,
+                          SnapshotPurpose purpose =
+                              SnapshotPurpose::kContinuation) {
+    auto lease = cache.Acquire(key);
+    Expect(lease.TryReserveSnapshot(bytes, key.size(), false, purpose, key) &&
+               lease.Commit(key, std::make_shared<FakeSnapshot>(key.size())) ==
+                   bytes,
+           "retain a portable prefix");
+  };
+  for (const bool byte_limit : {true, false}) {
+    ContinuationCache cache(1, factory, support(byte_limit ? bytes : 2 * bytes),
+                            byte_limit ? 2 : 1);
+    retain(cache, short_prefix);
+    auto lease = cache.Acquire(prompt);
+    Expect(
+        reserve(lease, prompt) && lease.Commit(prompt, light(lease)) == bytes,
+        "a light copy may replace its own 40 percent prefix");
+    Expect(cache.CachedPrefixTokens(short_prefix) == 0 &&
+               cache.CachedPrefixTokens(prompt) == prompt.size() &&
+               cache.retained_snapshot_bytes() == bytes &&
+               cache.reserved_snapshot_bytes() == 0,
+           "only the light copy remains under byte or record pressure");
+  }
+  const auto protected_copy = [&](const Tokens& key, SnapshotPurpose purpose) {
+    ContinuationCache cache(1, factory, support(bytes), 2);
+    retain(cache, key, purpose);
+    auto lease = cache.Acquire(prompt);
+    Expect(!reserve(lease, prompt), "a protected copy prevents admission");
+    lease.Invalidate();
+    Expect(cache.CachedPrefixTokens(key) == key.size() &&
+               cache.retained_snapshot_bytes() == bytes &&
+               cache.reserved_snapshot_bytes() == 0,
+           "refusal keeps the protected prefix and releases the reservation");
+  };
+  protected_copy(long_prefix, SnapshotPurpose::kContinuation);
+  protected_copy(other, SnapshotPurpose::kContinuation);
+  protected_copy(short_prefix, SnapshotPurpose::kBranchPoint);
+  {
+    ContinuationCache cache(1, factory, support(2 * bytes), 3);
+    retain(cache, short_prefix);
+    retain(cache, other);
+    auto lease = cache.Acquire(prompt);
+    Expect(
+        !lease.TryReserveSnapshot(2 * bytes, prompt.size(), false,
+                                  SnapshotPurpose::kContinuation, prompt, true),
+        "the removable prefix alone cannot make enough room");
+    lease.Invalidate();
+    Expect(cache.CachedPrefixTokens(short_prefix) == short_prefix.size() &&
+               cache.CachedPrefixTokens(other) == other.size() &&
+               cache.retained_snapshot_bytes() == 2 * bytes &&
+               cache.reserved_snapshot_bytes() == 0,
+           "an impossible reservation leaves both copies intact");
+  }
+
+  ContinuationCache cache(1, factory, support(2 * bytes), 3);
+  Tokens prefix;
+  for (const auto token : Tokens{1, 2, 3}) {
+    prefix.push_back(token);
+    auto lease = cache.Acquire(prefix);
+    Expect(
+        reserve(lease, prefix) && lease.Commit(prefix, light(lease)) == bytes,
+        "a bound copy may displace an older bound copy");
+  }
+  Expect(cache.CachedPrefixTokens(a) == 0 &&
+             cache.CachedPrefixTokens(Tokens{1, 2}) == 2 &&
+             cache.CachedPrefixTokens(prefix) == prefix.size() &&
+             cache.retained_snapshot_bytes() == 2 * bytes &&
+             cache.reserved_snapshot_bytes() == 0,
+         "only the oldest bound copy leaves the cache");
+}
 
 void TestBorrowedSnapshotPrefersAvailableOwner() {
   using Tokens = std::vector<superroc::server::ContinuationToken>;
@@ -2433,6 +2617,9 @@ int main() {
   TestLongestAvailablePrefixWins();
   TestWaitingAcquireCanBeCancelled();
   TestSnapshotCanBranchIntoTwoIndependentStateSlots();
+  TestBoundSnapshot(false);
+  TestBoundSnapshot(true);
+  TestBoundSnapshotPressure();
   TestBorrowedSnapshotPrefersAvailableOwner();
   TestBorrowedSnapshotKeepsOwnersLiveFrontier();
   TestBorrowedSnapshotRetryReplacesOwnersReply();

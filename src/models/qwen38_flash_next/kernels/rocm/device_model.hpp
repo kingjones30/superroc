@@ -36,6 +36,7 @@ struct DeviceTensor {
   std::uint32_t experts{1};
   /// Rows per group after superroc_fp4_group_rows; 1 is row-major.
   std::uint32_t row_group{1};
+  bool packed16{false};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {

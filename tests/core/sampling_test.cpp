@@ -7,6 +7,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1055,10 +1056,14 @@ void TestGreedyBlockGuard() {
   (*partial)[29] = true;
   guard->partial_utf8 = partial;
   SamplerState sampler(config);
-  Expect(sampler.LoopGuardCanForce() && !sampler.ForcedToken(),
-         "an armed guard can force the next row of a greedy block");
-  for (int copy = 0; copy < 4; ++copy)
+  for (int copy = 0; copy < 2; ++copy) {
+    Expect(!sampler.LoopGuardCanForce(), "a guard far from its end is calm");
     sampler.Accept(TwentyBlock());
+  }
+  sampler.Accept(TwentyBlock());
+  Expect(sampler.LoopGuardCanForce() && !sampler.ForcedToken(),
+         "near the end of a loop it can force a row of a greedy block");
+  sampler.Accept(TwentyBlock());
   Expect(sampler.decider().stalled_at == 80 && !sampler.ForcedToken() &&
              sampler.LoopGuardCanForce(),
          "a pending end waits for a complete character");
@@ -1071,6 +1076,46 @@ void TestGreedyBlockGuard() {
          "the rest of the forced end stays guarded");
   sampler.Accept(3);
   Expect(!sampler.LoopGuardCanForce(), "the answer can draft again");
+}
+
+// The server's own guard: a short block repeats more often, a line of signs
+// never counts, and the guard says in time that it is about to act.
+void TestOwnLoopGuard() {
+  auto guard = std::make_shared<ReasoningLoopGuard>(*Guard(1, 512, 4));
+  guard->least_tokens = 128;
+  auto marks = std::make_shared<std::vector<bool>>(700, false);
+  (*marks)[8] = (*marks)[9] = true;
+  guard->marks = marks;
+  SamplingConfig config;
+  config.reasoning_loop_guard = guard;
+  config.Validate();
+  const auto fires_after = [&](const std::vector<TokenId>& block) {
+    SamplerState sampler(config);
+    for (TokenId lead = 100; lead < 160; ++lead)
+      sampler.Accept(lead);
+    std::size_t calm = 0;
+    for (std::size_t count = 1; count <= 3000; ++count) {
+      const bool near = sampler.LoopGuardCanForce();
+      sampler.Accept(block[(count - 1) % block.size()]);
+      if (!near)
+        calm = count;
+      if (sampler.LoopGuardFired()) {
+        Expect(count - calm >= 31, "a block of 32 tokens sees it coming");
+        return count;
+      }
+    }
+    return std::size_t{0};
+  };
+  std::vector<TokenId> forty(40), long_block(512);
+  std::iota(forty.begin(), forty.end(), 200);
+  std::iota(long_block.begin(), long_block.end(), 180);
+  Expect(fires_after({11}) == 128, "one token 128 times");
+  Expect(fires_after({11, 12, 13}) == 129, "three tokens 43 times");
+  Expect(fires_after(forty) == 160, "forty tokens four times");
+  Expect(fires_after(long_block) == 2048, "the longest block four times");
+  Expect(fires_after({8}) == 0 && fires_after({8, 9}) == 0,
+         "drawn lines are no loop");
+  Expect(fires_after({8, 11}) == 128, "signs between words are");
 }
 
 // A matching last token is only a candidate. A shorter false period must
@@ -1302,10 +1347,17 @@ void TestReasoningCloseMessageBehindWhiteSpace() {
   budget->ends_blank = blank;
   SamplingConfig config;
   config.reasoning_budget = budget;
-  for (const TokenId last : {TokenId{1}, TokenId{2}}) {
+  // A spent budget waits for the next word, for 16 tokens at most.
+  for (const std::size_t blanks : {0, 1, 16, 17}) {
     SamplerState sampler(config);
-    sampler.Accept(std::vector<TokenId>{1, last});
-    Expect(closing(sampler) == std::vector<TokenId>{last == 2 ? 6U : 7U, 3},
+    sampler.Accept(TokenId{1});
+    for (std::size_t i = 0; i < blanks; ++i) {
+      Expect(!sampler.ForcedToken(), "nothing is forced behind white space");
+      sampler.Accept(TokenId{2});
+    }
+    if (blanks < 17)
+      sampler.Accept(TokenId{1});
+    Expect(closing(sampler) == std::vector<TokenId>{blanks == 17 ? 6U : 7U, 3},
            "a budget closes with the words that fit behind the thought");
   }
   auto guard =
@@ -2423,6 +2475,7 @@ int main() {
   TestReasoningDecider();
   TestDeciderLoops();
   TestGreedyBlockGuard();
+  TestOwnLoopGuard();
   TestDeciderPeriodSearch();
   TestDeciderLongHistory();
   TestDeciderSkipsJsonData();

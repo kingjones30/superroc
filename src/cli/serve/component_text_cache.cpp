@@ -1395,7 +1395,10 @@ bool ComponentTextCache::Lease::HasSnapshotFor(
 }
 bool ComponentTextCache::Lease::TryReserveSnapshot(
     std::size_t bytes, std::size_t boundary, bool preserve,
-    SnapshotPurpose purpose, std::span<const ContinuationToken> tokens) {
+    SnapshotPurpose purpose, std::span<const ContinuationToken> tokens,
+    bool bound) {
+  if (bound)
+    return false;
   auto& plan = impl_->captures[0];
   if (!boundary || boundary > impl_->prompt.size() ||
       (bytes > impl_->cache->ledger.Limits().ram_bytes &&
@@ -1923,8 +1926,8 @@ FORWARD_RESULT(bool, HasSnapshotFor, const,
 FORWARD_RESULT(bool, TryReserveSnapshot, ,
                (std::size_t bytes, std::size_t boundary, bool preserve,
                 SnapshotPurpose purpose,
-                std::span<const ContinuationToken> tokens),
-               (bytes, boundary, preserve, purpose, tokens))
+                std::span<const ContinuationToken> tokens, bool bound),
+               (bytes, boundary, preserve, purpose, tokens, bound))
 FORWARD_RESULT(void, SkipSnapshot, noexcept,
                (SnapshotEventReason reason, std::size_t bytes,
                 std::size_t boundary),

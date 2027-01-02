@@ -34,7 +34,17 @@ MakerModel QwenModel(const core::GgufReader& reader,
        config->vocab_size == 248320))
     return drops_old_thoughts ? MakerModel::kQwen35Size27B
                               : MakerModel::kQwen38NoLevels;
-  return drops_old_thoughts ? MakerModel::kQwen35 : MakerModel::kUnspecified;
+  if (!drops_old_thoughts)
+    return MakerModel::kUnspecified;
+  const bool on_request =
+      text.find("enable_thinking is defined and enable_thinking is true") !=
+      std::string_view::npos;
+  // The line that writes an earlier reply, with an empty thought before it. The
+  // same words without a reply behind them open an answer in many templates.
+  if (text.find(R"(<think>\n\n</think>\n\n' + content)") !=
+      std::string_view::npos)
+    return on_request ? MakerModel::kMiniCpmO55 : MakerModel::kMiniCpmV47;
+  return on_request ? MakerModel::kQwen35OnRequest : MakerModel::kQwen35;
 }
 
 }  // namespace
@@ -70,6 +80,8 @@ MakerModel IdentifyMakerModel(const core::GgufReader& reader) {
     return MakerModel::kLing3;
   if (is(Id::kRaon1))
     return MakerModel::kRaon1;
+  if (is(Id::kHy4Flash))
+    return MakerModel::kHy4Flash;
   if (is(Id::kLlama)) {
     const auto text =
         reader.GetMetadataString("tokenizer.chat_template").value_or("");

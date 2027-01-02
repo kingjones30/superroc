@@ -471,12 +471,7 @@ int main() {
                    tiny.i32(), tiny.f32(), 1, kNUsed, kNExpert, kK, kNFf, kBeta,
                    kLb, tiny.f32(), nullptr, 1) == 1,
                "null gate_up refused");
-  // Production warms the MoE slots at load (model_loader.cpp); batch and
-  // union refuse while moe_rc is missing, so warm once for the max shape
-  // (8 rows x 8 slots x 1152) before the first real call.
-  UNION_EXPECT(
-      superroc_fp4_slots_warm_moe(8 * kNUsed * kNFf, 0, 0) == SUPERROC_FP4_OK,
-      "warm moe");
+  // No warm-up before the first call: a load that made none must work too.
 
   const int qtypes[3] = {SUPERROC_FP4_Q4_0_ROCMFP4,
                          SUPERROC_FP4_Q4_0_ROCMFP4_FAST, SUPERROC_FP4_Q8_0};

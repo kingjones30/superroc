@@ -7,8 +7,8 @@
 # `release` preset; file names in diagnostics and debug information are mapped
 # to `superroc/...`, so the binary carries no paths of the build machine. The
 # installed binary looks for its own ICU/libjpeg libraries in ../lib relative to
-# the binary (the package's lib/), then for the ROCm libraries in /opt/rocm/lib,
-# the standard ROCm location; LD_LIBRARY_PATH still takes precedence.
+# the binary, then for AMD libraries in ../lib/rocm/lib and /opt/rocm/lib,
+# in that order.
 # ROCM_PATH (default /opt/rocm) selects ROCm; JOBS sets the build parallelism;
 # CCACHE=1 compiles through ccache.
 set -euo pipefail
@@ -28,7 +28,9 @@ export ROCM_PATH=$rocm
 map="-ffile-prefix-map=$src=superroc -ffile-prefix-map=$build=superroc/build"
 args=(-S "$src" -B "$build" --preset release -DSUPERROC_RELOCATABLE=ON -DCMAKE_INSTALL_PREFIX=/usr/local
   "-DCMAKE_HIP_COMPILER=$rocm/lib/llvm/bin/clang++" "-DCMAKE_PREFIX_PATH=$rocm"
-  '-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib:/opt/rocm/lib'
+  # Look for the standalone archive's AMD libraries before the system copy.
+  # The usual archive has no lib/rocm directory, so the loader skips it.
+  '-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib:$ORIGIN/../lib/rocm/lib:/opt/rocm/lib'
   # Old-style DT_RPATH, not the default DT_RUNPATH: the run path is only searched
   # for the direct dependencies of the binary, and the ICU data library is a
   # dependency of libicuuc, not of the binary. DT_RPATH is searched for the whole

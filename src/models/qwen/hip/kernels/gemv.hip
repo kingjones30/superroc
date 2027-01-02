@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
@@ -239,7 +241,11 @@ void LaunchGEMV(const void* A, core::GgmlType a_type, const float* x, float* y,
       ExecuteDenseGemv(resolution.route, A, a_type, x, y, M, K, stream);
       return;
     default:
-      std::abort();
+      // Reported to the user; ending the program here would hide the reason.
+      throw std::runtime_error(
+          "the model stores a matrix in number format " +
+          std::to_string(static_cast<int>(a_type)) +
+          ", which this model's single-row path does not read");
   }
 }
 

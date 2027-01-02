@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "src/core/env.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/kernels/q4_0_gemv.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
@@ -280,16 +281,22 @@ void QwenMtpGpuExecutor::ForwardBatch(std::span<BatchStep> steps) {
       }
     }
     LaunchMtpGatherRows(rows.data(), count, hidden, scratch.hidden, stream);
-    LaunchSharedRowsGEMV(weights.output.data, weights.output.type,
-                         scratch.hidden, scratch.logits, count, head_rows,
-                         hidden, stream);
+    const auto project = [&](const void* data, float* logits,
+                             std::size_t size) {
+      if (IsDenseFp5(weights.output.type)) {
+        DenseFp5Rows(data, scratch.hidden, logits, count, size, hidden, stream,
+                     "batched draft output");
+      } else {
+        LaunchSharedRowsGEMV(data, weights.output.type, scratch.hidden, logits,
+                             count, size, hidden, stream);
+      }
+    };
+    project(weights.output.data, scratch.logits, head_rows);
     if (tail_rows != 0) {
-      LaunchSharedRowsGEMV(
-          static_cast<const std::uint8_t*>(weights.output.data) +
-              static_cast<std::size_t>(lead.draft_tail_start_) *
-                  lead.draft_row_bytes_,
-          weights.output.type, scratch.hidden, tail, count, tail_rows, hidden,
-          stream);
+      project(static_cast<const std::uint8_t*>(weights.output.data) +
+                  static_cast<std::size_t>(lead.draft_tail_start_) *
+                      lead.draft_row_bytes_,
+              tail, tail_rows);
     }
     LaunchMtpDraftChoice(scratch.logits, tail, count, head_rows, tail_rows,
                          scratch.tokens, scratch.probabilities, stream);

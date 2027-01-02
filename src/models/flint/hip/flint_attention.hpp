@@ -1,4 +1,9 @@
 // Flint split-K decode attention (fp32 head-major, head_dim 128, sinks).
+//
+// SUPERROC_FLINT_RING=0 keeps the linear KV layout of today for every Flint
+// layer; unset and every other value stores each sliding-window layer as a
+// mirrored ring (2R rows, R = window + largest prompt chunk rounded up to
+// 256) when 2R fits below the context. Replies stay byte-identical.
 #ifndef SUPERROC_MODELS_FLINT_HIP_FLINT_ATTENTION_HPP_
 #define SUPERROC_MODELS_FLINT_HIP_FLINT_ATTENTION_HPP_
 
@@ -32,6 +37,17 @@ inline bool FlintSplitKEnabled() {
 
 // SUPERROC_FLINT_ROUTER_F16=0 declines the F16 router side copy for the
 // decode router dot; unset and every other value take it.
+
+// SUPERROC_FLINT_RING=0 declines the mirrored KV ring for Flint
+// sliding-window layers (every layer keeps max_context rows, as today);
+// unset and every other value takes it. Read once; default on.
+inline bool FlintMirroredRingEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SUPERROC_FLINT_RING");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  return enabled;
+}
 inline bool FlintRouterF16Enabled() {
   static const bool enabled = [] {
     const char* env = std::getenv("SUPERROC_FLINT_ROUTER_F16");
@@ -467,26 +483,32 @@ inline bool FlintFuseResAddEnabled() {
 // Flint: fp32 KV write with the position read from device memory (*d_pos),
 // graph-capture-safe. Same cache layout as GlimmerWriteKvKernel: element
 // ((layer * num_kv_heads + kv_h) * max_context + pos) * head_dim + d.
+// ring_rows is the mirrored ring half R (0 = no ring): the row is also stored
+// at its mirror (q < R ? q + R : q - R) in the same launch. Ringed callers
+// pass the layer's own base pointer with layer 0, max_context 2R and the slot.
 [[nodiscard]] FlintLaunchStatus LaunchFlintWriteKvDevPos(
     const float* k, const float* v, float* k_cache, float* v_cache,
     std::uint32_t layer, const std::uint32_t* d_pos, std::uint32_t max_context,
-    std::uint32_t num_kv_heads, std::uint32_t head_dim, hipStream_t stream);
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, hipStream_t stream,
+    std::uint32_t ring_rows = 0U);
 
 // Flint: F16 KV write with the position read from device memory (*d_pos).
 // Token-major F16 plane: element half*plane + layer*max_ctx*kv_heads*head_dim
 // + (p*kv_heads + h)*head_dim + d (__float2half_rn). V half starts one full
-// plane past K (plane = per-half element count).
+// plane past K (plane = per-half element count). ring_rows mirrors like above.
 [[nodiscard]] FlintLaunchStatus LaunchFlintWriteKvF16DevPos(
     const float* k, const float* v, void* kv_f16, std::uint32_t layer,
     const std::uint32_t* d_pos, std::uint32_t max_context,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t plane,
-    hipStream_t stream);
+    hipStream_t stream, std::uint32_t ring_rows = 0U);
 
 // Flint: host-position twin of the F16 write, for the verify row loop.
+// Ringed callers pass the slot as pos.
 [[nodiscard]] FlintLaunchStatus LaunchFlintWriteKvF16(
     const float* k, const float* v, void* kv_f16, std::uint32_t layer,
     std::uint32_t pos, std::uint32_t max_context, std::uint32_t num_kv_heads,
-    std::uint32_t head_dim, std::size_t plane, hipStream_t stream);
+    std::uint32_t head_dim, std::size_t plane, hipStream_t stream,
+    std::uint32_t ring_rows = 0U);
 
 // Flint: split-K flash-decoding attention over the windowed range
 // [begin, *d_pos+1). Sinks enter the combine once (not per split).
@@ -528,30 +550,41 @@ inline bool FlintFuseResAddEnabled() {
 // + (p*kv_heads + h)*head_dim + d (values), with one float scale per
 // (half, layer, pos, kv_head): scale = max|x| / 127 over the 128 dims
 // (0 -> scale 1, values 0), values round(x / scale) clamped to [-127, 127].
-// Scales live in a parallel token-major float plane.
+// Scales live in a parallel token-major float plane. ring_rows mirrors like
+// the fp32 write; ringed callers pass the slot as the position.
 [[nodiscard]] FlintLaunchStatus LaunchFlintWriteKvI8DevPos(
     const float* k, const float* v, void* kv_i8, float* kv_scales,
     std::uint32_t layer, const std::uint32_t* d_pos, std::uint32_t max_context,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t plane,
-    std::size_t scale_plane, hipStream_t stream);
+    std::size_t scale_plane, hipStream_t stream, std::uint32_t ring_rows = 0U);
 
 // Flint: host-position twin of the int8 write, for the verify row loop.
+// Ringed callers pass the slot as pos.
 [[nodiscard]] FlintLaunchStatus LaunchFlintWriteKvI8(
     const float* k, const float* v, void* kv_i8, float* kv_scales,
     std::uint32_t layer, std::uint32_t pos, std::uint32_t max_context,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t plane,
-    std::size_t scale_plane, hipStream_t stream);
+    std::size_t scale_plane, hipStream_t stream, std::uint32_t ring_rows = 0U);
 
 // Flint: requantize fp32-cache rows [row_begin, valid_rows) into the
 // token-major int8 plane (one layer block [layer_base, layer_base + layers),
 // whole-plane strides plane / scale_plane). Used by prefill for the current
 // layer's fresh rows and by snapshot restore for all layers' valid rows.
+// ring_rows mirrors like the fp32 write (each row also lands at its mirror);
+// `mirror_from` (default 0 = every row) mirrors only rows at or past it;
+// prompt callers pass their last window + 64 rows' slot.
+// ringed callers pass the layer's own base pointers with layer_base 0,
+// max_context 2R and the slot range. plane_stride/scale_stride override the
+// K/V half strides (0 = the layers * max_context formula as today); ringed
+// callers pass the whole ringed half planes.
 [[nodiscard]] FlintLaunchStatus LaunchFlintKv8QuantRange(
     const float* src, void* dst_i8, float* dst_scales, std::uint32_t layers,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::uint32_t row_begin, std::uint32_t valid_rows,
     hipStream_t stream, std::uint32_t layer_base = 0,
-    std::uint32_t plane_layers = 0);
+    std::uint32_t plane_layers = 0, std::uint32_t ring_rows = 0U,
+    std::size_t plane_stride = 0, std::size_t scale_stride = 0,
+    std::uint32_t mirror_from = 0U);
 
 // Flint: local-source int8 requantize for a compact per-layer fp32 cache
 // (head-major K/V passed separately) into the shared token-major int8 plane.
@@ -585,14 +618,16 @@ inline bool FlintFuseResAddEnabled() {
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
-    hipStream_t stream);
+    hipStream_t stream, const std::uint32_t* d_slot = nullptr,
+    std::uint32_t ring_rows = 0U);
 
 // Flint (SUPERROC_FLINT_FUSE_QKROPE): one launch replacing q per-head RMSNorm,
 // k per-head RMSNorm, rope (q,k; skipped when use_rope is false), the fp32 KV
 // write and the F16 KV write. q/k are normed and roped in place (scratch
 // attention q/k buffers); k_cache/v_cache are the fp32 planes; kv_f16 may be
 // null (then the F16 write is skipped, matching the unfused path). Position is
-// read from device memory (*d_pos). head_dim must be <= 128.
+// read from device memory (*d_pos); the slot from *d_slot (defaults to the
+// position) with ring_rows mirroring like the fp32 write. head_dim <= 128.
 [[nodiscard]] FlintLaunchStatus LaunchFlintFusedQkRope(
     float* q, float* k, const float* v, const float* q_norm_w,
     const float* k_norm_w, float* k_cache, float* v_cache, void* kv_f16,
@@ -600,7 +635,8 @@ inline bool FlintFuseResAddEnabled() {
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
-    hipStream_t stream);
+    hipStream_t stream, const std::uint32_t* d_slot = nullptr,
+    std::uint32_t ring_rows = 0U);
 
 // Split partials the decode-attention scratch holds (arena: num_heads x this
 // x (head_dim + 2) floats): 128 splits for one row, times eight verify rows.
@@ -684,7 +720,8 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
     std::uint32_t use_rope, std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
-    hipStream_t stream);
+    hipStream_t stream, const std::uint32_t* d_slot = nullptr,
+    std::uint32_t ring_rows = 0U);
 
 // Verification rows: LaunchFlintFusedRouterF16 for `rows` (1..8) rows in
 // one launch. Row r reads x + r * k and writes logits + r * n_expert, ids and
@@ -738,14 +775,19 @@ inline constexpr std::uint32_t kFlintAttnPartialSplits = 128U * 8U;
 // in the cache as LaunchGlimmerBatchedWriteKv and, with `kv_f16`, as
 // LaunchGlimmerCastKvFp16Range store them. `q` is rewritten in place; `k`
 // keeps the product. Same bytes. `plane` is the distance from the keys to the
-// values in both caches.
+// values in both caches. `start_slot` (default: the position) with ring_rows
+// stores each row at its slot and its mirror instead of its position.
+// `mirror_from` (default 0 = every row) mirrors only slots at or past it;
+// prompt callers pass the slot of their last window + 64 rows.
 [[nodiscard]] FlintLaunchStatus LaunchFlintPromptQkKv(
     float* q, const float* k, const float* v, const float* q_norm,
     const float* k_norm, float* kv_f32, void* kv_f16, std::size_t plane,
     std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, bool rope,
-    float rope_theta, float eps, hipStream_t stream);
+    float rope_theta, float eps, hipStream_t stream,
+    std::uint32_t start_slot = 0U, std::uint32_t ring_rows = 0U,
+    std::uint32_t mirror_from = 0U);
 
 // MiniCPM5 (minicpm5_moe): elementwise x[i] *= sigmoid(g[i]) over n floats
 // (attention gate applied after the attention launcher, before attn_output).

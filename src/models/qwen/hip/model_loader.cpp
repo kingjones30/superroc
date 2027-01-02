@@ -310,7 +310,7 @@ QwenGpuModel::QwenGpuModel(
     std::shared_ptr<models::qwen::vision::Encoder> vision,
     std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer,
     std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision,
-    unsigned cpu_layers)
+    unsigned cpu_layers, std::shared_ptr<models::minicpmo::Media> media)
     : reader_(std::move(reader)),
       weights_(std::move(weights)),
       cpu_layers_(cpu_layers),
@@ -318,7 +318,8 @@ QwenGpuModel::QwenGpuModel(
       llama_tokenizer_(std::move(llama_tokenizer)),
       weight_regions_(std::move(weight_regions)),
       vision_(std::move(vision)),
-      glimmer_vision_(std::move(glimmer_vision)) {}
+      glimmer_vision_(std::move(glimmer_vision)),
+      media_(std::move(media)) {}
 
 QwenGpuModel::~QwenGpuModel() {
   ReleaseWeightRegions(weight_regions_);
@@ -336,6 +337,8 @@ std::size_t QwenGpuModel::GetResidentBytes() const noexcept {
   std::size_t total = vision_ ? vision_->ResidentBytes() : 0;
   if (two_stage_)
     total += two_stage_->bytes();
+  if (media_)
+    total += media_->ResidentBytes();
   if (glimmer_vision_)
     total += glimmer_vision_->ResidentBytes();
   for (const auto& region : weight_regions_) {
@@ -351,7 +354,7 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
     std::shared_ptr<const core::GgufReader> reader, std::string* error_msg,
     std::shared_ptr<models::qwen::vision::Encoder> vision,
     std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision,
-    unsigned cpu_layers) {
+    unsigned cpu_layers, std::shared_ptr<models::minicpmo::Media> media) {
   if (reader == nullptr) {
     if (error_msg != nullptr) {
       *error_msg = "GGUF reader must not be null";
@@ -453,7 +456,7 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   return std::make_shared<const QwenGpuModel>(
       std::move(reader), std::move(*weights_opt), std::move(shared_tokenizer),
       std::move(weight_regions), std::move(vision), std::move(llama_tokenizer),
-      std::move(glimmer_vision), cpu_layers);
+      std::move(glimmer_vision), cpu_layers, std::move(media));
 }
 
 namespace {
@@ -469,6 +472,9 @@ bool ModelHasRocmFp4Tensors(const models::QwenModelWeights& weights) {
 
 // Rows of the widest width the small-m pair holds after load.
 std::size_t SmallMRows(const models::QwenModelWeights& weights) {
+  if (IsDenseFp5(weights.output.type)) {
+    return kDenseFp5Piece;
+  }
   if (FlintHasFp5(weights)) {
     return kFlintFp5Rows;
   }

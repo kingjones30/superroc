@@ -183,6 +183,11 @@ public:
     kOutside,   ///< before the thought or behind it
   };
   [[nodiscard]] Thought ThoughtAt(const State& state) const;
+  /// `state` for a reply that may open no further thought. The sampler refuses
+  /// the token that opens one; the same tag in other tokens, letter by letter,
+  /// is only text to it. Changes nothing where only a thought can follow, and
+  /// in grammars where a thought can only come first.
+  [[nodiscard]] State WithoutThought(State state) const;
 
 private:
   JsonConstraint() = default;
@@ -223,6 +228,8 @@ private:
   // WithTools for messages only: the classes that the text of a thought owns.
   std::uint32_t thought_classes_begin_{UINT32_MAX};
   std::uint32_t thought_classes_end_{UINT32_MAX};
+  // The rule of that text.
+  std::uint32_t thought_rule_{UINT32_MAX};
   std::string reasoning_tool_prefix_;
   std::uint32_t reasoning_tool_root_{0};
 };
@@ -242,6 +249,10 @@ public:
   [[nodiscard]] JsonConstraint::State Accept(
       const JsonConstraint& grammar, const JsonConstraint::State& state,
       std::uint32_t token, JsonLayout* layout = nullptr) const;
+  /// The same for a text that is not the token's own.
+  [[nodiscard]] static JsonConstraint::State Read(
+      const JsonConstraint& grammar, const JsonConstraint::State& state,
+      std::string_view text, JsonLayout* layout = nullptr);
   [[nodiscard]] bool Allows(const JsonConstraint& grammar,
                             const JsonConstraint::State& state,
                             std::uint32_t token) const;

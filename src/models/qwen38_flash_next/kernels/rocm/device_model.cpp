@@ -28,6 +28,7 @@
 // FLASHNEXT: host dequantisation for the formats the ROC artifact carries on
 // tensors whose device kernels read floats only (Q5_K/Q6_K/F16).
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/packed16.hpp"
 #include "src/core/rocm_fp4/fn_dense47.hpp"
 #include "src/core/rocm_fp4/q4_dense69.hpp"
 #include "src/core/rocm_fp4/superroc_fp4_gemv_q8.hpp"
@@ -264,6 +265,8 @@ struct Conversion {
 /// ROCmFP4) or are expanded to F32 on upload, so the device tensor -- not the
 /// file it came from -- decides the row size. Unknown formats return 0.
 std::size_t DeviceRowBytes(const DeviceTensor& t) noexcept {
+  if (t.packed16)
+    return quant::Packed16RowBytes(t.cols);
   switch (t.type) {
     case core::GgmlType::kF32:
       return static_cast<std::size_t>(t.cols) * 4;
@@ -409,6 +412,7 @@ struct Uploader {
                          nullptr);
     d.data = ptr;
     d.type = t.type;
+    d.packed16 = t.packed16;
     d.cols = static_cast<std::uint32_t>(t.cols);
     d.rows = static_cast<std::uint32_t>(t.rows);
     d.experts = static_cast<std::uint32_t>(t.experts);

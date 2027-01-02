@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/chat_audio.hpp"
 #include "src/cli/serve/generated_history.hpp"
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/lfm2_tool_parse.hpp"
@@ -42,6 +43,7 @@
 #include "src/cli/serve/quote_tracker.hpp"
 #include "src/cli/serve/response_format.hpp"
 #include "src/cli/serve/sampling_request.hpp"
+#include "src/cli/serve/spoken_audio.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/stream_output.hpp"
 #include "src/cli/serve/team.hpp"
@@ -51,6 +53,7 @@
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
 #include "src/core/reasoning_fields.hpp"
+#include "src/core/thought_quotes.hpp"
 #include "src/core/utf8.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
 #include "src/models/deepseek_v4_flash/tool_calls.hpp"
@@ -60,6 +63,13 @@
 #include "src/models/nemochonk/chat.hpp"
 #include "src/models/north/north_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
+
+namespace superroc::tokenization {
+// The old Qwen scan, without quoted calls: defined beside ScanQwenToolCall in
+// the Qwen chat template. A finished reply whose quoted call never closes
+// reads once more with it.
+QwenToolCallScan ScanQwenToolCallWithoutQuotedCalls(std::string_view text);
+}  // namespace superroc::tokenization
 
 namespace superroc::server {
 
@@ -279,6 +289,13 @@ private:
 
 using ToolMarkerSet = std::span<const std::string_view>;
 
+// Hy4.1 Flash writes Flint's calls inside one <tool_calls> envelope, without
+// line breaks. The outer tag directly in front of a call is framing and counts
+// as part of the call's opener; anywhere else it is text.
+constexpr std::string_view kFlintCallsOpen = "<tool_calls>";
+constexpr std::string_view kFlintCallsClose = "</tool_calls>";
+constexpr std::string_view kFlintOuterCall = "<tool_calls><tool_call>";
+
 ToolMarkerSet ToolMarkers(
     std::optional<sampling::JsonConstraint::ToolFormat> format) {
   using Format = sampling::JsonConstraint::ToolFormat;
@@ -305,6 +322,10 @@ ToolMarkerSet ToolMarkers(
   if (*format == Format::kCohere2Moe)
     return north;
   // Flint shares Qwen's opener; the name follows it with no "<function=".
+  static constexpr std::array<std::string_view, 2> flint{
+      kFlintOuterCall, tokenization::QwenToolSyntax::kCallOpen};
+  if (*format == Format::kFlint)
+    return flint;
   return *format == Format::kDeepSeek ? ToolMarkerSet(deepseek)
                                       : ToolMarkerSet(qwen);
 }
@@ -333,8 +354,8 @@ ToolMarkerSet ReasoningToolMarkers(
     return north;
   // Flint's template puts the name straight after <tool_call>, so the call
   // marker itself is the reasoning boundary (no Qwen "<function=" header).
-  static constexpr std::array<std::string_view, 1> flint{
-      tokenization::QwenToolSyntax::kCallOpen};
+  static constexpr std::array<std::string_view, 2> flint{
+      kFlintOuterCall, tokenization::QwenToolSyntax::kCallOpen};
   if (format && *format == Format::kFlint)
     return flint;
   if (markers.size() == 1 &&
@@ -392,10 +413,10 @@ ToolCloserSet ToolClosers(
   static constexpr std::array<std::string_view, 1> north{kNorthCallClose};
   if (*format == Format::kCohere2Moe)
     return north;
-  // Flint's only closer is </tool_call>; the Qwen parameter/function tags are
-  // not part of its dialect and stay content. Its opener is Qwen's.
-  static constexpr std::array<std::string_view, 1> flint{
-      tokenization::QwenToolSyntax::kCallClose};
+  // Flint's closers are </tool_call> and Hy4's outer </tool_calls>; the Qwen
+  // parameter/function tags are not part of its dialect and stay content.
+  static constexpr std::array<std::string_view, 2> flint{
+      tokenization::QwenToolSyntax::kCallClose, kFlintCallsClose};
   if (*format == Format::kFlint)
     return flint;
   // Mirror ToolMarkers: stripping follows the dialect the request admitted,
@@ -527,12 +548,21 @@ bool ParseContent(const json::Value* content,
     return false;
   }
 
+  bool first_part = true;
   for (const auto& part : content->items()) {
+    if (!first_part && budget.join_parts_with_newlines)
+      output->push_back('\n');
+    first_part = false;
     if (!part.is_object()) {
       *error = "message content parts must be objects";
       return false;
     }
     const std::string type = part.member_str("type", "text");
+    if (type == "input_audio") {
+      if (!ReadChatAudio(part, *message, budget, *error))
+        return false;
+      continue;
+    }
     if (type == "image_url") {
       const auto* image = part.find("image_url");
       const auto* url =
@@ -585,7 +615,7 @@ bool ParseContent(const json::Value* content,
       continue;
     }
     if (type != "text" && type != "input_text") {
-      *error = "message content parts must use text or image_url";
+      *error = "message content parts must use text, image_url or input_audio";
       return false;
     }
     const json::Value* text = part.find("text");
@@ -1167,6 +1197,17 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     }
   }
 
+  if (const auto* modes = body.find("modalities");
+      modes && modes->is_array() && modes->size() == 2) {
+    if (auto reason =
+            ReadSpokenAudio(body, backend.voices(), output->chat.spoken);
+        !reason.empty())
+      return Error(400, "Bad Request", reason, "invalid_audio");
+    if (output->chat.team)
+      return Error(400, "Bad Request", "Spoken answers cannot use tools.",
+                   "invalid_audio");
+    output->chat.spoken->id = RandomId("audio_");
+  }
   try {
     output->chat.response_format =
         ParseResponseFormat(body.find("response_format"));
@@ -1203,6 +1244,8 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
   }
   core::ImageReadBudget image_budget;
   image_budget.accepts_images = backend.supports_images();
+  image_budget.accepts_audio = backend.supports_audio_input();
+  image_budget.join_parts_with_newlines = backend.joins_chat_parts();
   for (const auto& item : messages->items()) {
     tokenization::ChatMessage message;
     std::string parse_error;
@@ -1340,6 +1383,11 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
   }
   // `logprobs` and `top_logprobs` are parsed above; a false `logprobs` keeps
   // today's behaviour exactly.
+  if (output->chat.spoken) {
+    output->chat.reasoning = {};
+    output->chat.reasoning.enabled = false;
+    return std::nullopt;
+  }
   for (const std::string_view unsupported : {"modalities", "audio"}) {
     if (const auto* value = body.find(std::string(unsupported));
         value != nullptr && !value->is_null()) {
@@ -1401,6 +1449,51 @@ std::string_view AfterReasoningSeparator(std::string_view value,
   const auto first = value.find_first_not_of(qwen ? " \t\r\n\f\v" : "\r\n");
   return first == std::string_view::npos ? std::string_view{}
                                          : value.substr(first);
+}
+
+// A stray `</think>` at the very start of an answer is framing, not content:
+// the model closed a thought it never opened (thinking off), or closed the
+// thought twice (thinking on). It goes with the blank lines behind it, each a
+// run of spaces or tabs ended by a line break; a tag anywhere else stays, as
+// does the indent of the first content line.
+struct StrayThinkEnd {
+  std::size_t drop{0};  ///< Bytes to leave out at the front.
+  bool wait{false};     ///< More text decides.
+};
+StrayThinkEnd ReadStrayThinkEnd(std::string_view text, bool final) {
+  constexpr std::string_view kEnd = "</think>";
+  std::size_t lead = 0;
+  while (lead < text.size() && (text[lead] == ' ' || text[lead] == '\t' ||
+                                text[lead] == '\r' || text[lead] == '\n'))
+    ++lead;
+  if (lead == text.size())
+    return {.drop = 0, .wait = !final};
+  const std::string_view rest = text.substr(lead);
+  if (rest.size() < kEnd.size())
+    return {.drop = 0, .wait = !final && kEnd.starts_with(rest)};
+  if (!rest.starts_with(kEnd))
+    return {.drop = 0, .wait = false};
+  std::size_t pos = lead + kEnd.size();
+  while (true) {
+    std::size_t spaces = pos;
+    while (spaces < text.size() &&
+           (text[spaces] == ' ' || text[spaces] == '\t'))
+      ++spaces;
+    if (spaces == text.size())
+      return {.drop = 0, .wait = !final};
+    std::size_t stop = spaces;
+    if (stop < text.size() && text[stop] == '\r') {
+      ++stop;
+      if (stop == text.size())
+        return {.drop = 0, .wait = !final};
+    }
+    if (stop < text.size() && text[stop] == '\n') {
+      pos = stop + 1;
+      continue;
+    }
+    break;
+  }
+  return {.drop = pos, .wait = false};
 }
 
 // Qwen's XML-like calls look like Python keyword arguments, and the models
@@ -2035,7 +2128,20 @@ void ParseQwenCalls(
       continue;
     }
     const auto marker_begin = cursor;
-    const auto scan = tokenization::ScanQwenToolCall(text.substr(marker_begin));
+    auto scan = tokenization::ScanQwenToolCall(text.substr(marker_begin));
+    if (!partial && (!scan.call || !scan.call->complete)) {
+      // A value holding a quoted call that never closes stays open; on a
+      // finished reply the old reading still wins when it completes.
+      const auto legacy = tokenization::ScanQwenToolCallWithoutQuotedCalls(
+          text.substr(marker_begin));
+      if (legacy.call && legacy.call->complete)
+        scan = legacy;
+      // A reply that ends behind `</function>` lacks nothing of the call.
+      if (scan.call && scan.lacks_last_line) {
+        scan.call->complete = true;
+        scan.end = text.size() - marker_begin;
+      }
+    }
     if (!scan.matched || !scan.call) {
       cursor = marker_begin + scan.progress;
       if (cursor == marker_begin)
@@ -2308,6 +2414,36 @@ void ParseQwenCalls(
   }
 }
 
+// Qwen's models now and then leave out the line `<tool_call>` in front of a
+// call. A block that begins the answer with the line `<function=NAME>`, NAME an
+// offered tool, is a call all the same: with the line put back, it reads like
+// any other. In one line with its arguments it is an example.
+constexpr std::string_view kCallLine = "<tool_call>\n";
+enum class BareCall { kNo, kWait, kYes };
+BareCall ReadBareCall(std::string_view answer,
+                      std::span<const tokenization::ChatTool> tools,
+                      bool final) {
+  constexpr auto kOpen = tokenization::QwenToolSyntax::kFunctionOpen;
+  constexpr std::size_t kLongestName = 256;
+  if (answer.size() < kOpen.size())
+    return !final && kOpen.starts_with(answer) ? BareCall::kWait
+                                               : BareCall::kNo;
+  if (!answer.starts_with(kOpen))
+    return BareCall::kNo;
+  const auto end = answer.find_first_of(">\n", kOpen.size());
+  if (end == std::string_view::npos ||
+      (answer[end] == '>' && end + 1 == answer.size()))
+    return !final && answer.size() < kOpen.size() + kLongestName
+               ? BareCall::kWait
+               : BareCall::kNo;
+  const auto name = Trim(answer.substr(kOpen.size(), end - kOpen.size()));
+  return answer.substr(end).starts_with(">\n") &&
+                 std::ranges::any_of(
+                     tools, [&](const auto& tool) { return tool.name == name; })
+             ? BareCall::kYes
+             : BareCall::kNo;
+}
+
 // Counts the argument prefix accepted by the advertised schema. A
 // `string="false"` value that fails its declared type rejects the call, as for
 // Qwen. Streaming keeps only the arguments before that rejection; strings and
@@ -2434,6 +2570,36 @@ ParsedGeneration ParseGemma4Generation(
     bool starts_in_thought, bool partial = false, bool structured = false,
     bool continued = false);
 
+// The end of a thought where the thought only quotes it: the scheduler marks
+// it in the text of the reply (see sampling::ThoughtQuotes).
+const std::string& QuotedThinkEnd() {
+  static const std::string end = sampling::ThoughtQuotes::Marked(kThinkEnd);
+  return end;
+}
+
+// A reply that stopped by itself has an answer. Without an end of its thought
+// the last quoted one was meant.
+std::size_t LastQuotedEnd(std::string_view reply) {
+  return reply.rfind(QuotedThinkEnd());
+}
+
+// What a thought holds where it quotes a tag: the mark and the end of the tag.
+constexpr std::string_view kMarkedTagEnd = "\xE2\x80\x8B>";
+static_assert(kMarkedTagEnd.starts_with(sampling::ThoughtQuotes::kMark));
+
+// A client reads the thought apart from the answer and needs no marks in it.
+std::string WithoutMarks(std::string_view thought) {
+  std::string text(thought);
+  for (std::size_t at = 0;
+       (at = text.find(kMarkedTagEnd, at)) != std::string::npos; ++at)
+    text.erase(at, kMarkedTagEnd.size() - 1);
+  return text;
+}
+
+std::string ThoughtText(std::string_view thought) {
+  return WithoutMarks(Trim(thought));
+}
+
 ParsedGeneration ParseGeneration(
     std::string_view raw,
     TextGenerationBackend::InitialOutputState initial_output_state,
@@ -2489,11 +2655,19 @@ ParsedGeneration ParseGeneration(
       content.remove_prefix(kThinkStart.size());
     }
     std::size_t think_end = content.find(kThinkEnd);
+    std::size_t end_size = kThinkEnd.size();
     if (tool_marker(content) < think_end)
       think_end = std::string_view::npos;
     if (think_end == std::string_view::npos) {
       const auto marker = tool_marker(content);
-      parsed.reasoning_content = std::string(Trim(content.substr(0, marker)));
+      if (marker == std::string_view::npos && enforce_required) {
+        think_end = LastQuotedEnd(content);
+        end_size = QuotedThinkEnd().size();
+      }
+    }
+    if (think_end == std::string_view::npos) {
+      const auto marker = tool_marker(content);
+      parsed.reasoning_content = ThoughtText(content.substr(0, marker));
       if (marker == std::string_view::npos) {
         if (enforce_required && choice == ChatRequest::ToolChoice::kRequired)
           throw TextGenerationError(
@@ -2505,9 +2679,9 @@ ParsedGeneration ParseGeneration(
       unfinished_reasoning_quote = quotes.UnclosedAt(marker);
       parsed.text = std::string(content.substr(marker));
     } else {
-      parsed.reasoning_content =
-          std::string(Trim(content.substr(0, think_end)));
-      content.remove_prefix(think_end + kThinkEnd.size());
+      parsed.reasoning_content = ThoughtText(content.substr(0, think_end));
+      content.remove_prefix(think_end + end_size);
+      content.remove_prefix(ReadStrayThinkEnd(content, true).drop);
       parsed.text = std::string(AfterReasoningSeparator(content, markers));
     }
   } else if (initial_output_state ==
@@ -2532,6 +2706,7 @@ ParsedGeneration ParseGeneration(
             think_content_start, think_end - think_content_start)));
         std::string_view remaining =
             content.substr(think_end + kThinkEnd.size());
+        remaining.remove_prefix(ReadStrayThinkEnd(remaining, true).drop);
         remaining = AfterReasoningSeparator(remaining, markers);
         // Blanks in front of the thought are no part of the answer; a stream
         // does not send them either.
@@ -2548,12 +2723,17 @@ ParsedGeneration ParseGeneration(
         }
       }
     } else {
-      parsed.text = std::string(content);
+      parsed.text =
+          std::string(content.substr(ReadStrayThinkEnd(content, true).drop));
     }
   } else {
-    parsed.text = std::string(content);
+    parsed.text =
+        std::string(content.substr(ReadStrayThinkEnd(content, true).drop));
   }
 
+  if (choice != ChatRequest::ToolChoice::kNone && !tools.empty() &&
+      ReadBareCall(parsed.text, tools, true) == BareCall::kYes)
+    parsed.text.insert(0, kCallLine);
   quotes.Reset(parsed.text);
   const std::size_t marker = EarliestMarker(parsed.text, markers, quotes);
   if (choice != ChatRequest::ToolChoice::kNone && !tools.empty() &&
@@ -3872,6 +4052,36 @@ std::size_t Gemma4PlainStringEnd(std::string_view text, std::size_t at) {
 // true/false/null and nested {} / []. Strings carry no escape sequence, so
 // they run to the next `<|"|>`. Whitespace around the framing is tolerated;
 // anything else fails the parse.
+bool Gemma4AtValueEnd(std::string_view text, std::size_t pos) {
+  if (pos >= text.size()) {
+    return true;
+  }
+  const char c = text[pos];
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' ||
+         c == '}' || c == ']' || c == '<';
+}
+// A doubled string delimiter carries no content: `<|"|>` right after a value
+// that is followed only by closing brackets is framing, not a new string.
+bool Gemma4SkipStrayDelimiter(std::string_view text, std::size_t& pos) {
+  std::size_t at = pos;
+  while (at < text.size() && (text[at] == ' ' || text[at] == '\t' ||
+                              text[at] == '\n' || text[at] == '\r')) {
+    ++at;
+  }
+  if (!text.substr(at).starts_with("<|\"|>")) {
+    return false;
+  }
+  std::size_t after = at + 5;
+  while (after < text.size() && (text[after] == ' ' || text[after] == '\t' ||
+                                 text[after] == '\n' || text[after] == '\r')) {
+    ++after;
+  }
+  if (after >= text.size() || text[after] == '}' || text[after] == ']') {
+    pos = at + 5;
+    return true;
+  }
+  return false;
+}
 struct Gemma4DslCursor {
   std::string_view text;
   std::size_t pos{0};
@@ -4017,6 +4227,10 @@ struct Gemma4DslCursor {
       pos = start;
       return std::nullopt;
     }
+    if (!Gemma4AtValueEnd(text, pos)) {
+      pos = start;
+      return std::nullopt;
+    }
     try {
       return json::parse(text.substr(start, pos - start));
     } catch (const std::exception&) {
@@ -4029,13 +4243,19 @@ struct Gemma4DslCursor {
       return std::nullopt;
     }
     SkipSpace();
-    if (Consume("true")) {
+    if (text.substr(pos).starts_with("true") &&
+        Gemma4AtValueEnd(text, pos + 4)) {
+      pos += 4;
       return json::Value(true);
     }
-    if (Consume("false")) {
+    if (text.substr(pos).starts_with("false") &&
+        Gemma4AtValueEnd(text, pos + 5)) {
+      pos += 5;
       return json::Value(false);
     }
-    if (Consume("null")) {
+    if (text.substr(pos).starts_with("null") &&
+        Gemma4AtValueEnd(text, pos + 4)) {
+      pos += 4;
       return json::Value();
     }
     if (auto quoted = Quoted()) {
@@ -4066,6 +4286,14 @@ struct Gemma4DslCursor {
         if (Consume("}")) {
           return object;
         }
+        if (Gemma4SkipStrayDelimiter(text, pos)) {
+          if (Consume(",")) {
+            continue;
+          }
+          if (Consume("}")) {
+            return object;
+          }
+        }
         return std::nullopt;
       }
     }
@@ -4087,6 +4315,14 @@ struct Gemma4DslCursor {
         if (Consume("]")) {
           return array;
         }
+        if (Gemma4SkipStrayDelimiter(text, pos)) {
+          if (Consume(",")) {
+            continue;
+          }
+          if (Consume("]")) {
+            return array;
+          }
+        }
         return std::nullopt;
       }
     }
@@ -4096,6 +4332,8 @@ struct Gemma4DslCursor {
 
 constexpr std::string_view kGemma4CallOpen = "<|tool_call>call:";
 constexpr std::string_view kGemma4CallClose = "<tool_call|>";
+constexpr std::string_view kGemma4ChannelCallOpen = "<|channel>call:";
+constexpr std::string_view kGemma4ChannelCallClose = "<channel|>";
 
 /// The template's tool-RESULT opener. The model writes it after a call when
 /// it expects the result next (`<|tool_response>...<tool_response|>` is the
@@ -4266,6 +4504,8 @@ struct Gemma4ToolCallBlock {
   std::size_t end{0};  // one past the closing tag
 };
 
+std::optional<std::vector<tokenization::ChatMessage::ToolArgument>>
+Gemma4Arguments(std::string_view args);
 /// Finds the first complete call block at or after `from`. The args braces
 /// are matched with `<|"|>` spans and the ordinary strings that open where a
 /// key or a value starts skipped, so a quoted `}` never ends the arguments.
@@ -4273,9 +4513,19 @@ struct Gemma4ToolCallBlock {
 /// the framing malformed).
 std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(std::string_view content,
                                                       std::size_t from) {
-  std::size_t at = content.find(kGemma4CallOpen, from);
+  auto next_open = [&](std::size_t pos) {
+    const std::size_t tool = content.find(kGemma4CallOpen, pos);
+    const std::size_t channel = content.find(kGemma4ChannelCallOpen, pos);
+    return std::min(tool, channel);
+  };
+  std::size_t at = next_open(from);
   while (at != std::string_view::npos) {
-    const std::size_t name_start = at + kGemma4CallOpen.size();
+    const bool channel_open =
+        content.substr(at, kGemma4ChannelCallOpen.size()) ==
+        kGemma4ChannelCallOpen;
+    const std::size_t name_start =
+        at +
+        (channel_open ? kGemma4ChannelCallOpen.size() : kGemma4CallOpen.size());
     const std::size_t brace = content.find('{', name_start);
     if (brace == std::string_view::npos) {
       return std::nullopt;
@@ -4283,7 +4533,7 @@ std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(std::string_view content,
     std::string_view name = content.substr(name_start, brace - name_start);
     if (name.find_first_of(" \t\r\n") != std::string_view::npos) {
       // Not `call:NAME{`: not a tool call the template would have written.
-      at = content.find(kGemma4CallOpen, at + 1);
+      at = next_open(at + 1);
       continue;
     }
     std::size_t depth = 0;
@@ -4328,6 +4578,32 @@ std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(std::string_view content,
       }
     }
     if (depth != 0) {
+      // A doubled delimiter leaves the scan inside a string, and a bare
+      // string value may hold unbalanced braces. Both shapes still end at a
+      // `}` in front of the closing tag, so try those closes with the
+      // argument reader that repairs them.
+      const std::size_t tag_at = content.find(kGemma4CallClose, brace);
+      if (tag_at != std::string_view::npos) {
+        for (std::size_t c = brace; c < tag_at; ++c) {
+          if (content[c] != '}') {
+            continue;
+          }
+          const std::string_view between =
+              content.substr(c + 1, tag_at - c - 1);
+          constexpr std::string_view kAllowed = " \t\r\n'\"`}]):;,.";
+
+          if (between.size() > 8 ||
+              between.find_first_not_of(kAllowed) != std::string_view::npos) {
+            continue;
+          }
+          const std::string_view args =
+              content.substr(brace + 1, c - brace - 1);
+          if (Gemma4Arguments(args).has_value()) {
+            return Gemma4ToolCallBlock{at, name, args,
+                                       tag_at + kGemma4CallClose.size()};
+          }
+        }
+      }
       return std::nullopt;  // Unterminated arguments.
     }
     // Behind the brace the model at times writes a sign or two too many
@@ -4337,12 +4613,20 @@ std::optional<Gemma4ToolCallBlock> FindGemma4ToolCall(std::string_view content,
     const std::string_view behind = content.substr(close + 1);
     const std::size_t tag =
         std::min(behind.find_first_not_of(" \t\r\n'\"`}]):;,."), behind.size());
-    if (tag > kStray || !behind.substr(tag).starts_with(kGemma4CallClose)) {
+    std::size_t close_len = 0;
+    if (tag <= kStray) {
+      if (behind.substr(tag).starts_with(kGemma4CallClose)) {
+        close_len = kGemma4CallClose.size();
+      } else if (behind.substr(tag).starts_with(kGemma4ChannelCallClose)) {
+        close_len = kGemma4ChannelCallClose.size();
+      }
+    }
+    if (close_len == 0) {
       return std::nullopt;
     }
     return Gemma4ToolCallBlock{at, name,
                                content.substr(brace + 1, close - brace - 1),
-                               close + 1 + tag + kGemma4CallClose.size()};
+                               close + 1 + tag + close_len};
   }
   return std::nullopt;
 }
@@ -4372,13 +4656,52 @@ Gemma4Arguments(const std::string_view args) {
     if (!key.has_value() || !cursor.Assign()) {
       return std::nullopt;
     }
+    cursor.SkipSpace();
+    const std::size_t value_start = cursor.pos;
     auto value = cursor.Value(1);
     if (!value.has_value()) {
-      return std::nullopt;
+      cursor.pos = value_start;
+      std::size_t end = std::string_view::npos;
+      for (std::size_t comma = args.find(',', value_start);
+           comma != std::string_view::npos; comma = args.find(',', comma + 1)) {
+        Gemma4DslCursor probe{args, comma + 1};
+        if (const auto next = probe.BareKey();
+            next.has_value() && probe.Assign()) {
+          end = comma;
+          break;
+        }
+      }
+      if (end == std::string_view::npos) {
+        const std::string_view raw = Trim(args.substr(value_start));
+        if (raw.empty() || raw.find("<|\"|>") != std::string_view::npos ||
+            raw[0] == '"' || raw[0] == '<' || raw[0] == '{' || raw[0] == '[') {
+          return std::nullopt;
+        }
+        object[*key] = json::Value(std::string(raw));
+        cursor.pos = args.size();
+        break;
+      }
+      const std::string_view raw =
+          Trim(args.substr(value_start, end - value_start));
+      if (raw.empty() || raw.find("<|\"|>") != std::string_view::npos ||
+          raw[0] == '"' || raw[0] == '<' || raw[0] == '{' || raw[0] == '[') {
+        return std::nullopt;
+      }
+      object[*key] = json::Value(std::string(raw));
+      cursor.pos = end;
+      if (!cursor.Consume(",")) {
+        return std::nullopt;
+      }
+      continue;
     }
     object[*key] = std::move(*value);
     if (cursor.Consume(",")) {
       continue;
+    }
+    if (Gemma4SkipStrayDelimiter(args, cursor.pos)) {
+      if (cursor.Consume(",")) {
+        continue;
+      }
     }
     break;
   }
@@ -4400,6 +4723,83 @@ Gemma4Arguments(const std::string_view args) {
     arguments.push_back(std::move(argument));
   }
   return arguments;
+}
+
+bool Gemma4IsDeclared(std::string_view name,
+                      std::span<const tokenization::ChatTool> tools) {
+  return std::ranges::any_of(
+      tools, [&](const auto& tool) { return tool.name == name; });
+}
+// `call:tool_call{args:{...},id:REAL}` carries REAL in `id` and its arguments
+// in `args`. Only when `tool_call` is not offered and REAL is.
+bool Gemma4UnwrapToolCall(
+    const std::string& outer,
+    const std::vector<tokenization::ChatMessage::ToolArgument>& outer_args,
+    std::span<const tokenization::ChatTool> tools, std::string* inner_name,
+    std::vector<tokenization::ChatMessage::ToolArgument>* inner_args) {
+  if (outer != "tool_call" || Gemma4IsDeclared(outer, tools) ||
+      outer_args.size() != 2) {
+    return false;
+  }
+  const tokenization::ChatMessage::ToolArgument* args = nullptr;
+  const tokenization::ChatMessage::ToolArgument* id = nullptr;
+  for (const auto& argument : outer_args) {
+    if (argument.name == "args") {
+      args = &argument;
+    } else if (argument.name == "id") {
+      id = &argument;
+    } else {
+      return false;
+    }
+  }
+  if (args == nullptr || id == nullptr || args->is_string || !id->is_string ||
+      !Gemma4IsDeclared(id->value, tools)) {
+    return false;
+  }
+  json::Value inner_object;
+  try {
+    inner_object = json::parse(args->value);
+  } catch (const std::exception&) {
+    return false;
+  }
+  if (!inner_object.is_object()) {
+    return false;
+  }
+  std::vector<tokenization::ChatMessage::ToolArgument> inner;
+  for (const auto& member : inner_object.members()) {
+    tokenization::ChatMessage::ToolArgument argument;
+    argument.name = member.first;
+    if (member.second.is_string()) {
+      argument.value = member.second.str();
+      argument.is_string = true;
+    } else {
+      argument.value = member.second.dump();
+      argument.is_string = false;
+    }
+    inner.push_back(std::move(argument));
+  }
+  *inner_name = id->value;
+  *inner_args = std::move(inner);
+  return true;
+}
+// The envelope `call:tool_call{args,id}` unwrapped to the real call: the name
+// and arguments in place, true when changed. The whole reply and the stream
+// share it.
+bool Gemma4UnwrapEnvelope(
+    std::string* name,
+    std::vector<tokenization::ChatMessage::ToolArgument>* args,
+    std::span<const tokenization::ChatTool> tools) {
+  if (name == nullptr || args == nullptr) {
+    return false;
+  }
+  std::string inner_name;
+  std::vector<tokenization::ChatMessage::ToolArgument> inner_args;
+  if (!Gemma4UnwrapToolCall(*name, *args, tools, &inner_name, &inner_args)) {
+    return false;
+  }
+  *name = std::move(inner_name);
+  *args = std::move(inner_args);
+  return true;
 }
 
 // The arguments of a Gemma 4 call that is still being written: `text` begins
@@ -4509,6 +4909,28 @@ ParsedGeneration ParseGemma4Generation(
         break;
       }
       content_text.append(content.substr(scanned, block->start - scanned));
+      const bool channel_open =
+          block->start + kGemma4ChannelCallOpen.size() <= content.size() &&
+          content.substr(block->start, kGemma4ChannelCallOpen.size()) ==
+              kGemma4ChannelCallOpen;
+      const bool channel_close =
+          block->end >= kGemma4ChannelCallClose.size() &&
+          content.substr(block->end - kGemma4ChannelCallClose.size(),
+                         kGemma4ChannelCallClose.size()) ==
+              kGemma4ChannelCallClose;
+      if (channel_open || channel_close) {
+        const bool declared = std::ranges::any_of(
+            tools, [&](const auto& tool) { return tool.name == block->name; });
+        QuoteTracker quotes;
+        quotes.Reset(content);
+        if (!declared || quotes.QuotedAt(block->start) ||
+            quotes.UnclosedAt(block->start)) {
+          content_text.append(
+              content.substr(block->start, block->end - block->start));
+          scanned = block->end;
+          continue;
+        }
+      }
       auto arguments = Gemma4Arguments(block->args);
       if (!arguments.has_value()) {
         // Malformed arguments fail closed to content, never a partial call.
@@ -4517,10 +4939,24 @@ ParsedGeneration ParseGemma4Generation(
         scanned = block->end;
         continue;
       }
+      std::string call_name(block->name);
+      std::vector<tokenization::ChatMessage::ToolArgument> call_args =
+          std::move(*arguments);
+      if (Gemma4UnwrapEnvelope(&call_name, &call_args, tools)) {
+        QuoteTracker wrapper_quotes;
+        wrapper_quotes.Reset(content);
+        if (wrapper_quotes.QuotedAt(block->start) ||
+            wrapper_quotes.UnclosedAt(block->start)) {
+          content_text.append(
+              content.substr(block->start, block->end - block->start));
+          scanned = block->end;
+          continue;
+        }
+      }
       ParsedToolCall call;
       call.id = RandomId("call_");
-      call.name = std::string(block->name);
-      call.arguments = std::move(*arguments);
+      call.name = std::move(call_name);
+      call.arguments = std::move(call_args);
       parsed.tool_calls.push_back(std::move(call));
       scanned = block->end;
     }
@@ -4830,25 +5266,41 @@ ParsedGeneration ParseStructuredGeneration(
   if (initial == TextGenerationBackend::InitialOutputState::kReasoning) {
     if (raw.starts_with("<think>"))
       raw.remove_prefix(7);
-    const auto end = raw.find("</think>");
+    auto end = raw.find(kThinkEnd);
+    auto end_size = kThinkEnd.size();
     quotes.Reset(raw);
     const auto call =
         !tools.empty() && choice != ChatRequest::ToolChoice::kNone
             ? ReasoningToolMarker(raw, ReasoningToolMarkers(markers, format),
                                   quotes)
             : std::string_view::npos;
+    if (call == std::string_view::npos && end == std::string_view::npos &&
+        enforce_required) {
+      end = LastQuotedEnd(raw);
+      end_size = QuotedThinkEnd().size();
+    }
     if (call < end) {
       if (partial && quotes.UnclosedAt(call))
         return parsed;
-      parsed.reasoning_content = std::string(raw.substr(0, call));
+      parsed.reasoning_content = WithoutMarks(raw.substr(0, call));
       raw.remove_prefix(call);
     } else {
-      parsed.reasoning_content = std::string(raw.substr(0, end));
+      parsed.reasoning_content = WithoutMarks(raw.substr(0, end));
       if (end == std::string_view::npos)
         return parsed;
-      raw.remove_prefix(end + 8);
+      raw.remove_prefix(end + end_size);
+      if (tool_only)
+        raw.remove_prefix(ReadStrayThinkEnd(raw, true).drop);
       raw = AfterReasoningSeparator(raw, markers);
     }
+  } else if (tool_only) {
+    raw.remove_prefix(ReadStrayThinkEnd(raw, true).drop);
+  }
+  std::string with_call_line;
+  if (tool_only && choice != ChatRequest::ToolChoice::kNone &&
+      ReadBareCall(raw, tools, true) == BareCall::kYes) {
+    with_call_line.append(kCallLine).append(raw);
+    raw = with_call_line;
   }
   const auto content = tool_only ? raw : Trim(raw);
   quotes.Reset(content);
@@ -4857,9 +5309,11 @@ ParsedGeneration ParseStructuredGeneration(
       (tool_only || marker == 0) && marker != std::string_view::npos &&
       !content.substr(marker).starts_with(
           tokenization::QwenToolSyntax::kCallOpen) &&
-      // MiniCPM5's opener is not <tool_call>. Keep it on the ParseQwenCalls
-      // path, which holds the MiniCPM5 branch; DSML would drop the call.
-      !(format && *format == sampling::JsonConstraint::ToolFormat::kMiniCpm5)) {
+      // MiniCPM5's opener is not <tool_call>, nor is Flint's with the outer
+      // tag. Keep them on the ParseQwenCalls path, which holds their branches;
+      // DSML would drop the call.
+      !(format && (*format == sampling::JsonConstraint::ToolFormat::kMiniCpm5 ||
+                   *format == sampling::JsonConstraint::ToolFormat::kFlint))) {
     auto native = ParseGeneration(
         content, TextGenerationBackend::InitialOutputState::kContent, tools,
         choice, enforce_required, markers, closers, quotes, partial);
@@ -4885,6 +5339,12 @@ ParsedGeneration ParseStructuredGeneration(
     ParseQwenCalls(content, tools, &call.tool_calls,
                    tool_only ? &spans : nullptr, false, partial, format,
                    choice);
+    // An outer tag directly in front of a call belongs to it, as its opener
+    // does.
+    if (format && *format == sampling::JsonConstraint::ToolFormat::kFlint)
+      for (auto& span : spans)
+        if (content.substr(0, span.first).ends_with(kFlintCallsOpen))
+          span.first -= kFlintCallsOpen.size();
     if (tool_only) {
       std::size_t cursor = 0;
       for (const auto& [begin, end] : spans) {
@@ -5104,6 +5564,11 @@ public:
     pieces_.clear();
     std::string::clear();
   }
+  /// Text no token wrote, in front of the rest.
+  void PutInFront(std::string_view text) {
+    pieces_.push_front(TrackedPiece{.length = text.size(), .meta = {}});
+    std::string::insert(0, text);
+  }
   std::string& erase(size_type pos, size_type len) {
     if (pos == 0) {
       DropFront(std::min(len, size()));
@@ -5186,15 +5651,20 @@ public:
     std::string emit;
     held_.append(content);
     std::size_t scanned = 0;
+    const auto find_open = [&](std::size_t from) {
+      return std::min(held_.find(kGemma4CallOpen, from),
+                      held_.find(kGemma4ChannelCallOpen, from));
+    };
     while (true) {
-      const std::size_t open = held_.find(kGemma4CallOpen, scanned);
+      const std::size_t open = find_open(scanned);
       if (open == std::string::npos) {
         // Everything except a tail that could still complete the opener is
         // decided prose.
         const auto rest = std::string_view(held_).substr(scanned);
         std::size_t undecided = 0;
         if (!final) {
-          undecided = TailPrefixLength(rest, kGemma4CallOpen);
+          undecided = std::max(TailPrefixLength(rest, kGemma4CallOpen),
+                               TailPrefixLength(rest, kGemma4ChannelCallOpen));
         } else if (called_) {
           undecided = rest.size() - Gemma4UnfinishedCall(rest);
         }
@@ -5294,10 +5764,14 @@ bool CallStands(std::string_view reply, ToolMarkerSet markers) {
     QuoteTracker quotes;
     quotes.Reset(text);
     const auto opener = EarliestMarker(text, markers, quotes);
-    return opener == std::string_view::npos ||
-           (!quotes.UnclosedAt(opener) &&
-            EarliestMarker(text, markers, quotes, text.find('<', opener) + 1) ==
-                std::string_view::npos);
+    if (opener == std::string_view::npos)
+      return true;
+    const auto behind = text.substr(opener).starts_with(kFlintOuterCall)
+                            ? opener + kFlintOuterCall.size()
+                            : text.find('<', opener) + 1;
+    return !quotes.UnclosedAt(opener) &&
+           EarliestMarker(text, markers, quotes, behind) ==
+               std::string_view::npos;
   };
   // The quotation marks of an answer are read without those of its thought.
   const auto thought = reply.find(kThinkEnd);
@@ -5490,9 +5964,15 @@ public:
   bool Push(std::string_view bytes, bool final = false,
             std::optional<TextGenerationBackend::TokenMeta> meta = {}) {
     // The template's own token opens a call; prose spells the same letters in
-    // several pieces.
-    if (recognize_tools_ && ((gemma4_channels_ && bytes == "<|tool_call>") ||
-                             (nemochonk_ && bytes == kBracketCallOpen)))
+    // several pieces. A required call, which the prompt began, comes with its
+    // first words.
+    if (recognize_tools_ &&
+        ((gemma4_channels_ &&
+          (bytes == "<|tool_call>" ||
+           (raw_.empty() &&
+            tool_choice_ == ChatRequest::ToolChoice::kRequired &&
+            bytes.starts_with("<|tool_call>")))) ||
+         (nemochonk_ && bytes == kBracketCallOpen)))
       call_token_ = true;
     // At a cut outside reasoning, a character the limit split and the start
     // of a tool tag spelling stay behind: they never reach the reply.
@@ -5549,7 +6029,8 @@ public:
         pending_.erase(0, kThinkStart.size());
       reasoning_start_ = false;
     }
-    if (raw_content_ && state_ == State::kContent && !trim_reasoning_separator_)
+    if (raw_content_ && state_ == State::kContent &&
+        !trim_reasoning_separator_ && (answer_begun_ || !tool_only_))
       return StructuredContent();
 
     if (state_ == State::kInitial) {
@@ -5637,6 +6118,16 @@ public:
     }
 
     if (state_ == State::kContent) {
+      // A JSON document begins as the grammar has it.
+      const bool looks = !raw_content_ || tool_only_;
+      if (looks && !answer_begun_ && !pending_.empty()) {
+        const auto stray = ReadStrayThinkEnd(pending_, final);
+        if (stray.wait)
+          return true;
+        pending_.erase(0, stray.drop);
+        if (pending_.empty())
+          return true;
+      }
       if (trim_reasoning_separator_) {
         const auto content = AfterReasoningSeparator(pending_, markers_);
         if (content.empty()) {
@@ -5645,6 +6136,21 @@ public:
         }
         pending_.erase(0, pending_.size() - content.size());
         trim_reasoning_separator_ = false;
+      }
+      if (looks && !answer_begun_ && !pending_.empty()) {
+        const auto bare =
+            recognize_tools_ && tool_choice_ != ChatRequest::ToolChoice::kNone
+                ? ReadBareCall(pending_, tools_, final)
+                : BareCall::kNo;
+        if (bare == BareCall::kWait)
+          return true;
+        answer_begun_ = true;
+        if (bare == BareCall::kYes) {
+          const auto offset = pending_offset();
+          raw_.insert(offset, kCallLine);
+          pending_.PutInFront(kCallLine);
+          quotes_.Reset(raw_, offset);
+        }
       }
       if (raw_content_) {
         return StructuredContent();
@@ -5768,6 +6274,10 @@ public:
         }
       }
       pending_.clear();
+      // The answer of a reply whose thought ended at a quoted tag (see
+      // LastQuotedEnd): so far it was sent as thought only.
+      if (state_ == State::kThinking && !content.empty())
+        return Emit(content, false);
       return true;
     }
     if (!hide_tool_markup && !hidden_.empty()) {
@@ -5829,6 +6339,18 @@ public:
     } else {
       calls = nemochonk_ ? OpenNemochonkCalls(raw_, tools_, tool_choice_)
                          : gemma4_tool_stream_.Calls();
+      if (!nemochonk_) {
+        for (auto& call : calls) {
+          if (!call.partial_arguments.has_value()) {
+            Gemma4UnwrapEnvelope(&call.name, &call.arguments, tools_);
+          }
+        }
+        std::erase_if(calls, [&](const auto& call) {
+          return call.name == "tool_call" &&
+                 !Gemma4IsDeclared(call.name, tools_) &&
+                 call.partial_arguments.has_value();
+        });
+      }
     }
     std::erase_if(calls, [&](const auto& call) {
       return !KeepCall(call, tools_, tool_choice_) ||
@@ -5935,6 +6457,11 @@ private:
       whole = std::exchange(held.space, std::string(space)).append(body);
       held.begun = true;
       piece = whole;
+    }
+    std::string unmarked;
+    if (reasoning && piece.find(kMarkedTagEnd) != std::string_view::npos) {
+      unmarked = WithoutMarks(piece);
+      piece = unmarked;
     }
     if (!emit_piece_(piece, reasoning))
       return false;
@@ -6802,6 +7329,8 @@ private:
   };
   std::array<Held, 2> held_;
   bool trim_reasoning_separator_{false};
+  /// What the answer begins with has been looked at.
+  bool answer_begun_{false};
   bool reasoning_start_{false};
   bool cut_{false};
   // Set for a client that takes one call at a time.
@@ -6941,6 +7470,16 @@ ParsedGeneration StreamingGeneration(const StreamingTextFilter& filter,
   return generated;
 }
 
+// Whether `raw` ends between the last two lines of a Qwen call. A reply may end
+// there, one that is still being written goes on.
+bool LastCallLineToCome(std::string_view raw) {
+  using Syntax = tokenization::QwenToolSyntax;
+  const auto open = raw.rfind(Syntax::kCallOpen);
+  return open != std::string_view::npos &&
+         TrimTrailing(raw).ends_with(Syntax::kFunctionClose) &&
+         raw.find(Syntax::kCallClose, open) == std::string_view::npos;
+}
+
 // What reads the calls of a reply for a client that takes one at a time, null
 // for any other (see FirstCallEnd).
 template<typename Initial, typename Markers, typename Closers,
@@ -6952,9 +7491,11 @@ CallReader OneCallReader(const ChatRequest& chat, Initial initial,
     return {};
   return [&chat, initial, markers, closers, family...](std::string_view raw) {
     QuoteTracker quotes;
-    const auto calls = ParseReply(raw, false, chat, initial, markers, closers,
-                                  quotes, false, false, family...)
-                           .tool_calls;
+    auto calls = ParseReply(raw, false, chat, initial, markers, closers, quotes,
+                            false, false, family...)
+                     .tool_calls;
+    if (!calls.empty() && LastCallLineToCome(raw))
+      calls.pop_back();
     CallsRead read{.count = calls.size(), .first = {}};
     if (!calls.empty())
       read.first = calls.front().name + ArgumentsJson(calls.front().arguments);
@@ -7449,7 +7990,10 @@ HttpResponse NonStreamingResponse(
   if (!generated.reasoning_content.empty()) {
     message["reasoning_content"] = generated.reasoning_content;
   }
-  if (generated.text.empty() && !generated.tool_calls.empty()) {
+  if (request.chat.spoken) {
+    message["content"] = json::Value();
+    message["audio"] = request.chat.spoken->Message(generated.text, Now());
+  } else if (generated.text.empty() && !generated.tool_calls.empty()) {
     message["content"] = json::Value();
   } else {
     message["content"] = generated.text;
@@ -7553,12 +8097,32 @@ HttpResponse StreamingResponse(
             }
             QuoteTracker quotes;
             const bool want_logprobs = request.sampling.logprobs;
+            const auto& audio = request.chat.spoken;
+            const auto send_audio = [&] {
+              if (!audio)
+                return true;
+              auto samples = audio->Take();
+              if (samples.empty())
+                return true;
+              auto pcm = EncodePcm16(samples);
+              if (pcm.empty())
+                throw std::runtime_error("The voice produced invalid samples.");
+              auto delta = json::Value::object();
+              delta["audio"] = audio->Delta();
+              delta["audio"]["data"] = EncodeAudioBase64(pcm);
+              return batch.Write(Sse(
+                         ChoiceChunk(id, created, model, std::move(delta)))) &&
+                     batch.Flush();
+            };
             const auto send_text =
                 [&](std::string_view text, bool is_reasoning,
                     const std::vector<sampling::CapturedTokenLogprobs>&
                         emitted) {
                   json::Value delta = json::Value::object();
-                  if (is_reasoning) {
+                  if (audio) {
+                    delta["audio"] = audio->Delta();
+                    delta["audio"]["transcript"] = std::string(text);
+                  } else if (is_reasoning) {
                     delta["reasoning_content"] = std::string(text);
                   } else {
                     delta["content"] = std::string(text);
@@ -7669,7 +8233,8 @@ HttpResponse StreamingResponse(
                                                     gemma4, nemochonk)
                                                     .tool_calls))
                       return false;
-                    return join.EndToken() && (drains || end_step());
+                    return join.EndToken() && (drains || end_step()) &&
+                           send_audio();
                   },
                   on_progress, begin);
               stream_log->details =
@@ -7723,6 +8288,12 @@ HttpResponse StreamingResponse(
                     generated.text, generated.reasoning_content);
               }
               json::Value terminal_delta = json::Value::object();
+              if (audio) {
+                if (!send_audio())
+                  return;
+                terminal_delta["audio"] = audio->Delta();
+                terminal_delta["audio"]["expires_at"] = Now();
+              }
               auto terminal_chunk = ChoiceChunk(
                   id, created, model, std::move(terminal_delta),
                   FinishReason(result, !generated.tool_calls.empty()));
@@ -7857,7 +8428,7 @@ bool ParseOpenAiResponseMessage(const json::Value& item,
         value["file"] = part;
       } else if (type == "input_text" || type == "output_text")
         value["type"] = "text";
-      else if (type != "text") {
+      else if (type != "text" && type != "input_audio") {
         *error = "unsupported Responses input content type";
         return false;
       }
@@ -7925,10 +8496,23 @@ void ReportReasoning(const TextGenerationBackend& backend,
 void LeaveRoomForFormat(const TextGenerationBackend& backend,
                         std::size_t reply_tokens, ChatRequest* chat) {
   ReasoningOptions& reasoning = chat->reasoning;
-  if (!chat->response_format || reply_tokens == 0 ||
-      reasoning.maker == nullptr ||
+  const bool call = chat->tool_choice == ChatRequest::ToolChoice::kRequired &&
+                    !chat->tools.empty();
+  if (!chat->response_format && !call) {
+    ReserveAnswer(reply_tokens,
+                  !chat->tools.empty() &&
+                      chat->tool_choice != ChatRequest::ToolChoice::kNone,
+                  &reasoning);
+    return;
+  }
+  if (reply_tokens == 0 || reasoning.maker == nullptr ||
       reasoning.maker->model == MakerModel::kNeverThinks ||
-      CanTurnOff(*reasoning.maker) || backend.format_starts_reply(*chat))
+      backend.format_starts_reply(*chat))
+    return;
+  // A model with an off answers in the format at once. In front of a call it
+  // may think all the same.
+  if (CanTurnOff(*reasoning.maker) &&
+      (!call || ApplyThinking(*reasoning.maker, reasoning).off))
     return;
   const std::size_t room = std::max<std::size_t>(1, reply_tokens / 2);
   if (reasoning.budget_tokens &&
@@ -8411,6 +8995,22 @@ bool ParseAnthropicToolMessage(const json::Value& item,
       return ParseAnthropicImage(part, target, budget, error);
     if (type == "document" || type == "search_result")
       return ParseAnthropicSource(part, target, budget, error);
+    // What a client's search for tools found. Every tool of the request stands
+    // in the prompt, also one with `defer_loading`: a note is enough.
+    if (type == "tool_reference") {
+      auto name = part.member_str("tool_name");
+      if (name.empty())
+        name = part.member_str("name");
+      if (name.empty()) {
+        *error = "tool_reference blocks require a tool_name";
+        return false;
+      }
+      if (!target->content.empty() && target->content.back() != '\n')
+        target->content += '\n';
+      target->content +=
+          "The tool " + name + " is loaded. You can call it now.";
+      return true;
+    }
     return read_text(part, &target->content);
   };
   if (role == "assistant") {

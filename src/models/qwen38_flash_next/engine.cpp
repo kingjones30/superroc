@@ -530,14 +530,28 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                  "FN_TIMED enabled=1 trials=%u metric=ns_per_accepted\n",
                  TimedRouter{}.config().trial_cycles);
   }
-  m->reader_ = core::GgufReader::OpenFile(model_path, error_msg);
-  if (!m->reader_) {
+  auto reader = core::GgufReader::OpenFile(model_path, error_msg);
+  if (!reader) {
     return nullptr;
   }
+  // Weights in types the kernels do not take are converted once, in memory,
+  // before the bind: the plan is empty (and this is a no-op without a line)
+  // for every file that binds as it is.
+  if (auto plan = PlanConversions(*reader); !plan.empty()) {
+    reader =
+        core::GgufReader::ConvertTensors(std::move(reader), plan, error_msg);
+    if (!reader) {
+      return nullptr;
+    }
+  }
+  m->reader_ = std::move(reader);
   auto weights = ModelWeights::Bind(*m->reader_, error_msg);
   if (!weights) {
     return nullptr;
   }
+  // The conversion line prints only after the bind succeeds: a file whose
+  // bind then fails shows only the bind's error, never this line before it.
+  m->reader_->LogConversionLine();
   m->weights_ = std::make_unique<ModelWeights>(std::move(*weights));
   if (!block_unused &&
       MtpFlagEnabled(core::GetEnv("SUPERROC_FN_DFLASH_SWITCH"))) {
@@ -612,16 +626,25 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
   }
   if (!options.mtp_model_path.empty()) {
-    m->mtp_reader_ = core::GgufReader::OpenFile(
+    auto mtp_reader = core::GgufReader::OpenFile(
         options.mtp_model_path, error_msg,
         core::GgufReader::SidecarRole(options.mtp_model_path, model_path));
-    if (!m->mtp_reader_) {
+    if (!mtp_reader) {
       return nullptr;
     }
+    if (auto plan = PlanMtpConversions(*mtp_reader, c); !plan.empty()) {
+      mtp_reader = core::GgufReader::ConvertTensors(std::move(mtp_reader), plan,
+                                                    error_msg);
+      if (!mtp_reader) {
+        return nullptr;
+      }
+    }
+    m->mtp_reader_ = std::move(mtp_reader);
     auto mtp = MtpWeights::Bind(*m->mtp_reader_, c, error_msg);
     if (!mtp) {
       return nullptr;
     }
+    m->mtp_reader_->LogConversionLine();
     m->mtp_weights_ = std::make_unique<MtpWeights>(std::move(*mtp));
   }
   // SUPERROC_LOAD_CACHE: 1 leaves the model file in the page cache, so that the
@@ -662,10 +685,25 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (!m->device_) {
     return nullptr;
   }
+  // The upload staged every byte the device needs (WeightUpload::Finish
+  // joined the staging before Upload returned), and no host reader touches
+  // converted tensor bytes past this point: the tokenizer reads metadata,
+  // the n-gram table is pread from its own file offset, the executor runs
+  // on device pointers, and the CPU reference model is not instantiated by
+  // this family's load path. Drop the converted shmem pages, so the process
+  // keeps the mappings but not the memory. No-op for files that converted
+  // nothing.
+  m->reader_->ReleaseConvertedPages();
+  if (m->mtp_reader_ != nullptr) {
+    m->mtp_reader_->ReleaseConvertedPages();
+  }
   if (m->keep_file_cached_) {
     std::vector<core::GuestFilePages::File> files;
     for (const auto& region : m->reader_->GetMappedRegions())
-      files.push_back({region.file_descriptor, region.size});
+      // The converted region is one of them: its pages are gone (see the
+      // release above), and keeping them cached would fault zeros back.
+      if (!m->reader_->IsConvertedRegion(region))
+        files.push_back({region.file_descriptor, region.size});
     m->file_pages_ = std::make_unique<core::GuestFilePages>(std::move(files));
   }
   // A smaller draft-only head can reduce the cost of short verification
@@ -4825,7 +4863,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
                s.Position() <= s.ContextSize() &&
                s.ContextSize() - s.Position() >= 3 &&
                !r.sampler->logprobs_enabled() && !r.sampler->pending_sample() &&
-               !cfg.reasoning_budget && !cfg.reasoning_loop_guard &&
+               !cfg.reasoning_budget && !r.sampler->LoopGuardCanForce() &&
                cfg.presence_penalty >= 0.f;
       });
   if (deep) {

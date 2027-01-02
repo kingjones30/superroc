@@ -95,9 +95,11 @@ std::optional<HttpResponse> ParseReasoningControls(
     const json::Value& body, ReasoningFormat format,
     const ReasoningOptions& defaults, ChatRequest* chat);
 
-/// For a chat whose format is known. A model that always thinks does so before
-/// a required format too, and half of a reply with a length stays for the
-/// format, unless the request limits the thought itself.
+/// For a chat whose format and tools are known. A model that always thinks does
+/// so before a required format too, and half of a reply with a length stays for
+/// the format, unless the request limits the thought itself. The same holds for
+/// a call that the request requires. Any other request keeps room for its
+/// answer or its call (ReserveAnswer).
 void LeaveRoomForFormat(const TextGenerationBackend& backend,
                         std::size_t reply_tokens, ChatRequest* chat);
 

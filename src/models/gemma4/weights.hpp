@@ -113,6 +113,13 @@ struct Weights {
 /// quantized row whose width is not block aligned), or empty when it binds.
 [[nodiscard]] std::string RowAlignmentErrorOf(const TensorRef& ref);
 
+/// First pass over the trunk bind: runs the same binder code in plan mode
+/// and returns the tensors a real bind would refuse for their type, each
+/// with the type the engine takes instead. Empty for files that bind as
+/// they are. No load-path hook yet: the engine still binds directly.
+[[nodiscard]] std::vector<core::GgufReader::TensorConversion> PlanConversions(
+    const core::GgufReader& reader, const Config& config);
+
 }  // namespace superroc::models::gemma4
 
 #endif  // SUPERROC_MODELS_GEMMA4_WEIGHTS_HPP_

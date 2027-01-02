@@ -1,0 +1,11 @@
+add_library(superroc_minicpmo_speech STATIC token2wav.cpp stream.cpp sound.cpp)
+target_link_libraries(superroc_minicpmo_speech PUBLIC superroc_core)
+if(ENGINE_ENABLE_HIP)
+  target_sources(superroc_minicpmo_speech PRIVATE talker.hip sound_gpu.hip)
+  target_compile_definitions(superroc_minicpmo_speech PRIVATE ENGINE_ENABLE_HIP=1)
+  target_link_libraries(superroc_minicpmo_speech PRIVATE superroc_qwen38_flash_next superroc_qwen3_tts)
+endif()
+if(BUILD_TESTING)
+  add_subdirectory(${PROJECT_SOURCE_DIR}/tests/models/minicpmo/speech
+                   ${PROJECT_BINARY_DIR}/tests/models/minicpmo/speech)
+endif()

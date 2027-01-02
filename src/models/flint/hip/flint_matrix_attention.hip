@@ -24,6 +24,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/matrix_rows.hpp"
+#include "src/core/model_config.hpp"
 #include "src/models/flint/hip/flint_matrix_attention.hpp"
 
 namespace superroc::hip {
@@ -41,6 +42,9 @@ constexpr std::uint32_t kBlocks = 40;  // that share the runs of a pass
 constexpr float kQueryScale = 0.08838834764831845F;  // 1 / sqrt(128)
 constexpr float kWeightScale = 1024.0F;  // keeps small weights exact as halves
 static_assert(kSlices == kWaves);
+// The mirrored ring is a whole number of turns of these runs and blocks.
+static_assert(kRun == core::ModelConfig::kAttentionRunKeys &&
+              kBlocks == core::ModelConfig::kAttentionRunBlocks);
 
 struct RowsArgs {
   const float* q;   // [row][head][kDim]

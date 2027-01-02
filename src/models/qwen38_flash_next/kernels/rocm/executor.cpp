@@ -454,7 +454,7 @@ bool KqExperts() {
   return on;
 }
 /// SUPERROC_FN_KQ_DENSE (default on; =0 turns it off): wide batches of
-/// stock Q4_K / Q6_K dense projections take the F16 matrix-core K-quant
+/// stock Q4_K / Q5_K / Q6_K dense projections take the F16 matrix-core K-quant
 /// kernel (F16 activations, F32 accumulation) instead of the Q8_1 tiles.
 /// Not exact against the Q8_1 route; quality gated.
 bool KqDense() {
@@ -467,6 +467,24 @@ bool KqDense() {
 /// Down experts the routed F16 GEMMs do not decode themselves: the K-quant
 /// kernels take them. Which formats those serve is theirs to answer
 /// (superroc_kq_routed_supported), not a list kept here.
+int RoutedType(const DeviceTensor& t) {
+  return static_cast<int>(t.type) | (t.packed16 ? kKqPacked16 : 0);
+}
+
+bool UsesRoutedHalf(const DeviceTensor& t) {
+  return t.packed16 || t.type == GgmlType::kIQ4_XS;
+}
+
+bool RoutedVector(const DeviceTensor& w) {
+  return UsesRoutedHalf(w) &&
+         qfn_mmq_routed_vec_supported(RoutedType(w), w.cols);
+}
+
+bool HasRoutedHalf(const DeviceLayer& l) {
+  return UsesRoutedHalf(l.ffn_gate_exps) || UsesRoutedHalf(l.ffn_up_exps) ||
+         UsesRoutedHalf(l.ffn_down_exps);
+}
+
 bool IsKqDown(GgmlType t) {
   return t != GgmlType::kQ5_1 && t != GgmlType::kQ8_0 &&
          t != GgmlType::kQ4_0_ROCMFP4 && t != GgmlType::kQ4_0_ROCMFP4_FAST &&
@@ -483,14 +501,22 @@ bool Q8ExpertTilesOn() {
 /// A stock layer whose gate/up pair runs on the routed F16 GEMMs and whose
 /// down experts run on the K-quant kernels.
 bool KqDownRoute(const DeviceLayer& l, const Config& c) {
+  if (HasRoutedHalf(l)) {
+    return KqExperts() && !l.exps_place_high && c.num_experts <= 1024 &&
+           RoutedType(l.ffn_gate_exps) == RoutedType(l.ffn_up_exps) &&
+           superroc_kq_routed_supported(RoutedType(l.ffn_gate_exps), 128,
+                                        c.expert_ff, c.hidden_size) &&
+           superroc_kq_routed_supported(RoutedType(l.ffn_down_exps), 128,
+                                        c.hidden_size, c.expert_ff);
+  }
   return KqExperts() &&
          (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
           l.ffn_gate_exps.type == GgmlType::kQ5_K ||
           (l.ffn_gate_exps.type == GgmlType::kQ8_0 && Q8ExpertTilesOn())) &&
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
          IsKqDown(l.ffn_down_exps.type) &&
-         superroc_kq_routed_supported(static_cast<int>(l.ffn_down_exps.type),
-                                      64, c.hidden_size, c.expert_ff) != 0;
+         superroc_kq_routed_supported(RoutedType(l.ffn_down_exps), 64,
+                                      c.hidden_size, c.expert_ff) != 0;
 }
 /// SUPERROC_FN_KQ_DOWN_REG (default on; =0 keeps every K-quant down expert
 /// on 128-token tiles): on wide batches an expert of at most 64 rows runs
@@ -2651,22 +2677,23 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.shexp_half = Alloc<__half>(a, T * c.shared_expert_ff, error_msg);
   {
     bool has_iq4xs = false;
-    for (const auto& l : model.layers()) {
-      if (l.ffn_gate_exps.type == GgmlType::kIQ4_XS ||
-          l.ffn_up_exps.type == GgmlType::kIQ4_XS ||
-          l.ffn_down_exps.type == GgmlType::kIQ4_XS) {
-        has_iq4xs = true;
-        break;
+    const auto check_pair = [&](const DeviceLayer& l, std::size_t layer) {
+      if (RoutedType(l.ffn_gate_exps) != RoutedType(l.ffn_up_exps)) {
+        std::fprintf(stderr, "expert pair mismatch layer=%zu gate=%d up=%d\n",
+                     layer, RoutedType(l.ffn_gate_exps),
+                     RoutedType(l.ffn_up_exps));
       }
-    }
-    if (!has_iq4xs && model.has_mtp()) {
-      const auto& m = model.mtp();
-      if (m.ffn_gate_exps.type == GgmlType::kIQ4_XS ||
-          m.ffn_up_exps.type == GgmlType::kIQ4_XS ||
-          m.ffn_down_exps.type == GgmlType::kIQ4_XS) {
-        has_iq4xs = true;
-      }
-    }
+      if (!HasRoutedHalf(l))
+        return;
+      for (const auto* w : {&l.ffn_gate_exps, &l.ffn_up_exps, &l.ffn_down_exps})
+        if (UsesRoutedHalf(*w) && !RoutedVector(*w))
+          e->needs_host_step_ = true;
+      has_iq4xs |= !KqDownRoute(l, c) || e->needs_host_step_;
+    };
+    for (std::size_t i = 0; i < model.layers().size(); ++i)
+      check_pair(model.layers()[i], i);
+    if (model.has_mtp())
+      check_pair(model.mtp(), model.layers().size());
     if (has_iq4xs) {
       // Files with more than 8 experts per token need the larger scratch.
       const std::size_t slots_cap =
@@ -3744,7 +3771,8 @@ bool Executor::ExpertsTakePitch(const DeviceLayer& l,
   if (IsFp4(l.ffn_gate_exps.type) || IsFastExpert(l.ffn_gate_exps.type) ||
       IsFp4(l.ffn_gate_low.type) || IsFastExpert(l.ffn_gate_low.type))
     return true;
-  return (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+  return !HasRoutedHalf(l) &&
+         (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
           l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
          KqDownRoute(l, c) && KqDownReg();
 }
@@ -3869,7 +3897,9 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     return Fp5Dense(w, x, out, n_tokens, error_msg);
   }
   // Stock K-quant dense projections on wide batches (SUPERROC_FN_KQ_DENSE).
-  if (KqDense() && (w.type == GgmlType::kQ4_K || w.type == GgmlType::kQ6_K) &&
+  if (KqDense() &&
+      (w.type == GgmlType::kQ4_K || w.type == GgmlType::kQ5_K ||
+       w.type == GgmlType::kQ6_K) &&
       w.experts == 1 && MatrixRows(n_tokens) && n_tokens >= kTileRows &&
       n_tokens <= options_.max_batch && w.cols <= model_->max_half_cols() &&
       superroc_kq_routed_supported(static_cast<int>(w.type), 64, w.rows,
@@ -4441,16 +4471,19 @@ bool Executor::RouteHints(const DeviceLayer& l, std::uint32_t n_tokens,
     return true;
   }
   if (device_tiles) {
-    // RoutedCompact writes the narrow map before the first GEMM on stream_.
+    // RoutedCompact emits one map for both projections on stream_.
+    const bool paired = HasRoutedHalf(l);
     // A preceding wide pass may have left a mapped schedule in the executor.
     routed_mixed_ = false;
-    routed_tile_rows_ = kRoutedTileRowsNarrow;
+    routed_tile_rows_ = paired ? 128 : kRoutedTileRowsNarrow;
     routed_n_tiles_ = device_tiles;
     route_plan_.mixed = false;
-    route_plan_.tile_rows = kRoutedTileRowsNarrow;
+    route_plan_.tile_rows = routed_tile_rows_;
     route_plan_.n_tiles = device_tiles;
     route_plan_.written = device_tiles;
     route_plan_.down_offset = 0;
+    if (paired)
+      return true;
     static const bool reported = [] {
       std::fprintf(stderr, "SUPERROC_Q4_SHORT_ROUTE124 device map BN=16\n");
       return true;
@@ -4585,8 +4618,8 @@ bool Executor::ExpertsIq4xs(const DeviceTensor& w, const float* x,
                             std::uint32_t n_tokens, std::string* error_msg,
                             bool same_rows) const {
   (void)n_tokens;
-  if (w.type != GgmlType::kIQ4_XS) {
-    AssignError(error_msg, "iq4xs expert route needs IQ4_XS weights");
+  if (!UsesRoutedHalf(w)) {
+    AssignError(error_msg, "unsupported routed half weights");
     return false;
   }
   if (n_rows == 0) {
@@ -4622,15 +4655,15 @@ bool Executor::ExpertsIq4xs(const DeviceTensor& w, const float* x,
   // The projection on the map and the narrowed rows in the scratch.
   const auto project = [&] {
     const int rc =
-        exact
-            ? superroc_kq_routed_step_f16(
-                  23, w.data, s_.iq4xs_x_half, s_.iq4xs_tiles, iq4xs_map_tiles_,
-                  iq4xs_map_max_rows_, s_.iq4xs_bounds, s_.iq4xs_rows_in,
-                  s_.iq4xs_rows_out, s_.iq4xs_out_half, m, k, nullptr, stream_)
-            : superroc_kq_routed_f16(
-                  23, w.data, s_.iq4xs_x_half, s_.iq4xs_tiles, iq4xs_map_tiles_,
-                  64, s_.iq4xs_bounds, s_.iq4xs_rows_in, s_.iq4xs_rows_out,
-                  s_.iq4xs_out_half, m, k, stream_);
+        exact ? superroc_kq_routed_step_f16(
+                    RoutedType(w), w.data, s_.iq4xs_x_half, s_.iq4xs_tiles,
+                    iq4xs_map_tiles_, iq4xs_map_max_rows_, s_.iq4xs_bounds,
+                    s_.iq4xs_rows_in, s_.iq4xs_rows_out, s_.iq4xs_out_half, m,
+                    k, nullptr, stream_)
+              : superroc_kq_routed_f16(
+                    RoutedType(w), w.data, s_.iq4xs_x_half, s_.iq4xs_tiles,
+                    iq4xs_map_tiles_, 64, s_.iq4xs_bounds, s_.iq4xs_rows_in,
+                    s_.iq4xs_rows_out, s_.iq4xs_out_half, m, k, stream_);
     if (rc != 0) {
       AssignError(error_msg, "iq4xs routed GEMM failed");
       return false;
@@ -4736,7 +4769,7 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
                        const std::int32_t* ids, float* out,
                        std::uint32_t n_rows, std::uint32_t n_used,
                        std::uint32_t n_tokens, std::string* error_msg) const {
-  if (w.type == GgmlType::kIQ4_XS) {
+  if (UsesRoutedHalf(w) && (ExpertMatrixRows(n_tokens) || !RoutedVector(w))) {
     return ExpertsIq4xs(w, x, ids, out, n_rows, n_used, n_tokens, error_msg);
   }
   const int M = static_cast<int>(w.rows);
@@ -4750,13 +4783,13 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
   // decoding even when top-k expansion produces more than 32 slot rows.
   const bool tiled =
       (prefill_phase || n_rows > 4 * kVecBatch) && MatrixRows(n_tokens);
-  if (tiled) {
+  if (tiled && !RoutedVector(w)) {
     RoutedHints(w, n_tokens);
   }
   int rc = -1;
-  if (!tiled) {
-    rc = qfn_mmq_moe_vec(static_cast<int>(w.type), w.data, x, ids, out, M, K, T,
-                         E, U, stream_);
+  if (!tiled || RoutedVector(w)) {
+    rc = qfn_mmq_moe_vec(RoutedType(w), w.data, x, ids, out, M, K, T, E, U,
+                         stream_);
   } else {
     switch (w.type) {
       case GgmlType::kQ4_K:
@@ -4789,7 +4822,9 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                             const float* x, const std::int32_t* ids, float* out,
                             std::uint32_t n_tokens, std::uint32_t n_used,
                             std::string* error_msg) const {
-  if (a.type == GgmlType::kIQ4_XS && b.type == GgmlType::kIQ4_XS) {
+  const bool vector_pair =
+      !ExpertMatrixRows(n_tokens) && RoutedVector(a) && RoutedVector(b);
+  if (UsesRoutedHalf(a) && UsesRoutedHalf(b) && !vector_pair) {
     if (a.rows != b.rows || a.cols != b.cols || a.experts != b.experts) {
       AssignError(error_msg, "iq4xs gate/up shapes differ");
       return false;
@@ -4803,21 +4838,22 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
            stream_);
     return true;
   }
-  const bool same_shape = a.type == b.type && a.rows == b.rows &&
+  const bool same_shape = RoutedType(a) == RoutedType(b) && a.rows == b.rows &&
                           a.cols == b.cols && a.experts == b.experts;
-  if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
-      (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
-       a.type == GgmlType::kQ8_0)) {
+  if (same_shape && (vector_pair ||
+                     (!MatrixRows(n_tokens) && n_used <= 32 &&
+                      (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
+                       a.type == GgmlType::kQ8_0)))) {
     // The shared expert quantized the same rows (or their producer did).
     const void* ready = ReadyQ8(x, n_tokens, a.cols);
     if ((ready != nullptr
              ? qfn_mmq_moe_gated_vec_preq(
-                   static_cast<int>(a.type), a.data, b.data, ready, ids, out,
+                   RoutedType(a), a.data, b.data, ready, ids, out,
                    static_cast<int>(a.rows), static_cast<int>(a.cols),
                    static_cast<int>(n_tokens), static_cast<int>(a.experts),
                    static_cast<int>(n_used), stream_)
              : qfn_mmq_moe_gated_vec(
-                   static_cast<int>(a.type), a.data, b.data, x, ids, out,
+                   RoutedType(a), a.data, b.data, x, ids, out,
                    static_cast<int>(a.rows), static_cast<int>(a.cols),
                    static_cast<int>(n_tokens), static_cast<int>(a.experts),
                    static_cast<int>(n_used), stream_)) != 0) {
@@ -4827,7 +4863,7 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
     return true;
   }
   if (!ExpertMatrixRows(n_tokens) && same_shape) {
-    if (qfn_mmq_moe_vec(static_cast<int>(a.type), a.data, x, ids, out,
+    if (qfn_mmq_moe_vec(RoutedType(a), a.data, x, ids, out,
                         static_cast<int>(a.rows), static_cast<int>(a.cols),
                         static_cast<int>(n_tokens), static_cast<int>(a.experts),
                         static_cast<int>(n_used), stream_, b.data,
@@ -7253,13 +7289,16 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
         !RoutedF16DecodeCommitOn() && IsFastExpert(l.ffn_gate_exps.type) &&
         l.ffn_up_exps.type == l.ffn_gate_exps.type &&
         l.ffn_down_exps.type == l.ffn_gate_exps.type;
-    if (!two_levels && (joint_route || (short_route && n_tokens < 64)) &&
-        prefill_phase && !in_draft_head_ && !last_only && n_tokens &&
-        c.hidden_size == 2048 && c.expert_ff == 512 && c.num_layers == 40 &&
-        c.num_experts == 256 && used == 8 &&
-        IsFastExpert(l.ffn_gate_exps.type) && l.ffn_gate_exps.row_group == 2 &&
-        l.ffn_up_exps.row_group == 2 && l.ffn_down_exps.row_group == 2 &&
-        WmmaExperts(l, n_tokens)) {
+    if (HasRoutedHalf(l) && WmmaExperts(l, n_tokens)) {
+      const auto slots = n_tokens * used;
+      device_tiles = std::min(slots, (slots + 127u * c.num_experts) / 128u);
+    } else if (!two_levels && (joint_route || (short_route && n_tokens < 64)) &&
+               prefill_phase && !in_draft_head_ && !last_only && n_tokens &&
+               c.hidden_size == 2048 && c.expert_ff == 512 &&
+               c.num_layers == 40 && c.num_experts == 256 && used == 8 &&
+               IsFastExpert(l.ffn_gate_exps.type) &&
+               l.ffn_gate_exps.row_group == 2 && l.ffn_up_exps.row_group == 2 &&
+               l.ffn_down_exps.row_group == 2 && WmmaExperts(l, n_tokens)) {
       // Each live 16-row tile takes at least one assignment. Padding adds
       // at most 15 rows per expert, even if some assignments are missing.
       const std::uint32_t slots = n_tokens * used;
@@ -7454,6 +7493,8 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
                        ExpertsCovered(l, c) && MatrixRows(n_tokens) &&
                        ExpertMatrixRows(n_tokens) && Fp4PrefillF16();
   const bool kq_down = KqDownRoute(l, c);
+  if (HasRoutedHalf(l))
+    return ExpertMatrixRows(n_tokens) && kq_down;
   if (Q8ExpertTiles(l, n_tokens)) {
     return true;
   }
@@ -7796,7 +7837,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     RoutedCompact(s_.ids, s_.expert_counts, s_.routed_bounds, s_.routed_cursors,
                   s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
                   stream_, device_tiles ? s_.routed_tiles : nullptr,
-                  device_tiles);
+                  device_tiles, route_plan_.tile_rows);
     // The GEMMs read F16 token rows: the router's F16 GEMM (or the mix)
     // usually left them in s_.x_half already.
     const bool kq_pair = !routed_mixed_ && routed_kqd_split_ &&
@@ -7891,6 +7932,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       WeightType gate_type;
       WeightType down_type;
       GgmlType down_ggml;
+      int down_qtype;
       int row_group;
       int down_row_group;
       int up_row_group;
@@ -7921,6 +7963,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
           level->gate_type = to_gate(gate.type);
           level->down_type = to_down(down.type);
           level->down_ggml = down.type;
+          level->down_qtype = RoutedType(down);
           level->row_group = static_cast<int>(gate.row_group);
           level->up_row_group = static_cast<int>(up.row_group);
           level->down_row_group = static_cast<int>(down.row_group);
@@ -7931,6 +7974,16 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       const RoutePlan& plan = *level.plan;
       if (plan.written == 0) {
         return true;
+      }
+      if (HasRoutedHalf(l)) {
+        // Both arena spans hold slots * expert_ff floats. Reuse each as
+        // halves and overwrite the up projection with the product.
+        auto* gate_half = reinterpret_cast<__half*>(s_.gate_e);
+        return superroc_kq_routed_pair_f16(
+                   RoutedType(l.ffn_gate_exps), level.gate, level.up, x_half,
+                   s_.routed_tiles, plan.n_tiles, s_.routed_bounds,
+                   s_.rows_token, s_.rows_slot, up_half, c.expert_ff,
+                   c.hidden_size, stream_, gate_half, slots) == 0;
       }
       const bool level_ready97 =
           ready97 && !plan.gate_wide81 && !plan.down_wide81;
@@ -8033,7 +8086,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       const bool level_ready97 =
           ready97 && !plan.gate_wide81 && !plan.down_wide81;
       const bool wide_down = plan.tiles_64 != 0;
-      if (IsKqDown(level.down_ggml)) {
+      if (HasRoutedHalf(l) || IsKqDown(level.down_ggml)) {
         static bool said = false;
         if (!said) {
           said = true;
@@ -8053,20 +8106,20 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                 "128-token tiles)\n");
           }
           return superroc_kq_routed_reg_f16(
-                     static_cast<int>(level.down_ggml), level.down, up_half,
+                     level.down_qtype, level.down, up_half,
                      s_.routed_tiles + plan.kqd_light_offset,
                      plan.kqd_light_tiles, 64U, s_.routed_bounds, s_.rows_slot,
                      s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
                      c.hidden_size, c.expert_ff, stream_) == 0 &&
                  superroc_kq_routed_f16(
-                     static_cast<int>(level.down_ggml), level.down, up_half,
+                     level.down_qtype, level.down, up_half,
                      s_.routed_tiles + plan.kqd_heavy_offset,
                      plan.kqd_heavy_tiles, 128U, s_.routed_bounds, s_.rows_slot,
                      s_.rows_slot, reinterpret_cast<__half*>(s_.down_e),
                      c.hidden_size, c.expert_ff, stream_) == 0;
         }
         return superroc_kq_routed_f16(
-                   static_cast<int>(level.down_ggml), level.down, up_half,
+                   level.down_qtype, level.down, up_half,
                    s_.routed_tiles +
                        (kq_wide ? plan.pair_offset : plan.down_offset),
                    kq_wide     ? plan.pair_tiles
@@ -9370,7 +9423,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       !decode_prof_ && !prefill_phase && n <= kVecBatch &&
       pool_grid <= graph_pool_grid &&
       session.position_ >= session.VisionLayout().PrefixLength() &&
-      !HasIq4xsExperts();
+      !needs_host_step_;
   const std::uint64_t key = static_cast<std::uint64_t>(n) |
                             (static_cast<std::uint64_t>(n_logits) << 16) |
                             (static_cast<std::uint64_t>(speculative) << 32) |
@@ -10744,7 +10797,7 @@ bool Executor::PrepareSplitHead(std::string* error_msg) {
   const DeviceTensor& head = model_->output();
   const bool q8 = head.type == GgmlType::kQ8_0;
   if ((head.type != GgmlType::kQ6_K &&
-       !(q8 && LfnEnvExact1("SUPERROC_FN_SPLIT_HEAD_Q8"))) ||
+       !(q8 && LfnEnvDefaultOn("SUPERROC_FN_SPLIT_HEAD_Q8"))) ||
       (head.cols != 2048 && head.cols != 2560) || head.rows == 0 ||
       head.experts > 1 || !LfnEnvDefaultOn("SUPERROC_FN_SPLIT_HEAD"))
     return true;
@@ -11090,7 +11143,7 @@ bool Executor::MtpForward(Session& session,
   const bool graph =
       head_dump == nullptr && output.trace == nullptr &&
       hidden_source == nullptr && n <= kVecBatch && pool <= graph_pool &&
-      pos + 1 >= session.VisionLayout().PrefixLength() && !HasIq4xsExperts();
+      pos + 1 >= session.VisionLayout().PrefixLength() && !needs_host_step_;
   // A chain step (one row continuing the previous drafter row) of a session
   // past the depth gate reuses that row's selection, kept per session. Reuse
   // only a row this session's previous drafter pass wrote (the cache-only

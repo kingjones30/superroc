@@ -1,0 +1,62 @@
+{
+ "schema": "superroc-recipe/1",
+ "model": "Flint-1.1-40B-A2.5B-ROCmFP5-FAST-w3.gguf",
+ "env": {
+  "SUPERROC_ATTN_FASTEDGE": "1",
+  "SUPERROC_DFLASH_BLOCK4": "3",
+  "SUPERROC_DFLASH_SHORTLIST": "1",
+  "SUPERROC_FLINT_ATTN_SWAWIN": "1",
+  "SUPERROC_FLINT_ATTN_WIDE": "1",
+  "SUPERROC_FLINT_COMBINE_PF": "1",
+  "SUPERROC_FLINT_DENSE_TILE": "1",
+  "SUPERROC_FLINT_F16_DENSE": "1",
+  "SUPERROC_FLINT_FFN_HEAD": "1",
+  "SUPERROC_FLINT_FFN_TAIL": "1",
+  "SUPERROC_FLINT_FUSE_QKROPE": "1",
+  "SUPERROC_FLINT_FUSE_QUANT": "1",
+  "SUPERROC_FLINT_FUSE_RESADD": "1",
+  "SUPERROC_FLINT_FUSE_ROUTER": "1",
+  "SUPERROC_FLINT_KV16_DECODE": "1",
+  "SUPERROC_FLINT_MOE_FOLD": "1",
+  "SUPERROC_FLINT_OPROJ_NORM": "1",
+  "SUPERROC_FLINT_PF_ATTN": "1",
+  "SUPERROC_FLINT_PF_FUSE": "1",
+  "SUPERROC_FLINT_PF_SWA": "1",
+  "SUPERROC_FLINT_QKV_HEADS": "1",
+  "SUPERROC_FLINT_QKV_ONE": "1",
+  "SUPERROC_FLINT_ROUTER_F16_PF": "1",
+  "SUPERROC_FLINT_ROWS_FUSED": "1",
+  "SUPERROC_FLINT_SIDE": "attn",
+  "SUPERROC_FLINT_SPLITS_AUTO": "512",
+  "SUPERROC_FLINT_SWA_WIDEV": "1",
+  "SUPERROC_FLINT_TRAFFIC": "1",
+  "SUPERROC_FLINT_VROWS_GROUP": "1",
+  "SUPERROC_MOE_F16_EXPERTS": "1",
+  "SUPERROC_MOE_F16_SHIFT": "4",
+  "SUPERROC_SNAPSHOT_SWA_COMPACT": "1"
+ },
+ "file_args": {},
+ "args": [
+  "--speculative",
+  "dflash2",
+  "--draft-policy",
+  "fixed",
+  "-d",
+  "3",
+  "--prompt-lookup",
+  "-t",
+  "1.0",
+  "--top-p",
+  "0.95",
+  "--top-k",
+  "20"
+ ],
+ "notes": {
+  "text": "Super Roc 0.27.3 or later",
+  "drafter": {
+   "page": "incoai/Flint-DFlash2-GGUF",
+   "file": "Flint-DFlash2-Q8_0.gguf",
+   "sha256": "b44f532a185ad2cef67742b4f844a179c75e3e973b4cfd8025fdcb796d17259a"
+  }
+ }
+}

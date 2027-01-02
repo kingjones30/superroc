@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/prompt_limit.hpp"
 
 namespace superroc::models::nemochonk::vision {
 namespace {
@@ -79,10 +80,7 @@ Prompt ExpandImages(std::span<const tokenization::TokenId> tokens,
   const std::size_t pictures = PictureTokens(grids);
   if (text > max_context) {
     // No picture is to blame: the advice of a text prompt.
-    throw std::length_error("prompt has " + std::to_string(text) +
-                            " text tokens but the context is " +
-                            std::to_string(max_context) +
-                            "; increase --context or shorten the conversation");
+    throw std::length_error(PromptTooLong(text, max_context));
   }
   if (text + pictures > max_context) {
     throw std::length_error(

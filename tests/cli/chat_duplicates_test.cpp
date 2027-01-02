@@ -194,6 +194,19 @@ void TestBuffered() {
          "duplicate i runs on seed + i");
 }
 
+void TestRandomSeed() {
+  FakeBackend backend;
+  backend.defaults.sampling.seed = 40;  // -1 must override a fixed default.
+  const HttpResponse response = HandleChatDuplicates(
+      Request(R"({"model":"test-model","n":3,"seed":-1,"max_tokens":50,
+        "messages":[{"role":"user","content":"hello"}]})"),
+      backend, Options());
+  Expect(response.status == 200, "random seed: " + response.body);
+  Expect(backend.message_counts_.size() == 3, "three generations");
+  Expect(backend.seeds_ == std::set<long long>({-1}),
+         "every duplicate keeps the random seed -1");
+}
+
 void TestSingleMessageAndCompletionTokensName() {
   FakeBackend backend;
   const HttpResponse response = HandleChatDuplicates(
@@ -447,6 +460,7 @@ void TestCancelledStreamIsNotWhole() {
 int main() {
   TestDetection();
   TestBuffered();
+  TestRandomSeed();
   TestSingleMessageAndCompletionTokensName();
   TestRefusals();
   TestOneDuplicateFails();

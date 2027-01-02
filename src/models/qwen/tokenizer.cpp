@@ -1427,6 +1427,281 @@ std::vector<std::string> RaonPieces(std::string_view text) {
   return pieces;
 }
 
+// --- Hy4.1 Flash (tokenizer.ggml.pre "hy_v4") ---
+//
+// The tokenizer.json of Hy4.1 Flash has a pre_tokenizer that is a Sequence of
+// three Splits (each Isolated, each one applied to the pieces of the one
+// before it) and a ByteLevel:
+//   1. \p{N}{1,3}
+//   2. [一-龥぀-ゟ゠-ヿ]+
+//   3. [!\"#$%&'()*+,\-./:;<=>?@\[\]\\^_`{|}~][A-Za-z]+
+//      |[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+//      | ?[\p{P}\p{S}]+[\r\n]*
+//      |\s*[\r\n]+
+//      |\s+(?!\S)
+//      |\s+
+// The ByteLevel part is the byte-to-unicode table the BPE works on, so it
+// needs no code here.
+
+// The control words of every public Hy4 file start with "<｜hy_start:",
+// the fullwidth bar of U+FF5C among them. No other family spells them so.
+constexpr std::string_view kHy4ControlPrefix =
+    "<"
+    "\xEF\xBD\x9C"
+    "hy_start:";
+
+bool IsUnicodePunctuation(UChar32 value) noexcept {
+  const auto category = static_cast<UCharCategory>(u_charType(value));
+  return category == U_CONNECTOR_PUNCTUATION ||
+         category == U_DASH_PUNCTUATION || category == U_START_PUNCTUATION ||
+         category == U_END_PUNCTUATION || category == U_INITIAL_PUNCTUATION ||
+         category == U_FINAL_PUNCTUATION || category == U_OTHER_PUNCTUATION;
+}
+
+bool IsUnicodeSymbol(UChar32 value) noexcept {
+  const auto category = static_cast<UCharCategory>(u_charType(value));
+  return category == U_MATH_SYMBOL || category == U_CURRENCY_SYMBOL ||
+         category == U_MODIFIER_SYMBOL || category == U_OTHER_SYMBOL;
+}
+
+// Hy4.1 Flash's CJK ranges, the same as the Flint tokenizer's.
+bool IsHy4Cjk(UChar32 value) noexcept {
+  return (value >= 0x4E00 && value <= 0x9FA5) ||
+         (value >= 0x3040 && value <= 0x309F) ||
+         (value >= 0x30A0 && value <= 0x30FF);
+}
+
+// The ASCII punctuation of the third pattern's first alternative.
+bool IsHy4AsciiPunct(char value) noexcept {
+  switch (value) {
+    case '!':
+    case '"':
+    case '#':
+    case '$':
+    case '%':
+    case '&':
+    case '\'':
+    case '(':
+    case ')':
+    case '*':
+    case '+':
+    case ',':
+    case '-':
+    case '.':
+    case '/':
+    case ':':
+    case ';':
+    case '<':
+    case '=':
+    case '>':
+    case '?':
+    case '@':
+    case '[':
+    case '\\':
+    case ']':
+    case '^':
+    case '_':
+    case '`':
+    case '{':
+    case '|':
+    case '}':
+    case '~':
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsHy4AsciiLetter(char value) noexcept {
+  return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z');
+}
+
+// The pieces of an Isolated split: every match is a piece of its own and the
+// text between two matches is a piece as well.
+template<typename MatchEnd>
+std::vector<std::string> Hy4IsolatedSplit(std::string_view text,
+                                          MatchEnd match_end) {
+  std::vector<std::string> pieces;
+  std::size_t pos = 0;
+  std::size_t gap = 0;
+  while (pos < text.size()) {
+    const std::size_t end = match_end(text, pos);
+    if (end == std::string_view::npos || end <= pos) {
+      // No match here: one code point on its own.
+      pos += DecodeUtf8(text, pos).length;
+      continue;
+    }
+    if (gap < pos) {
+      pieces.emplace_back(text.substr(gap, pos - gap));
+    }
+    pieces.emplace_back(text.substr(pos, end - pos));
+    pos = end;
+    gap = end;
+  }
+  if (gap < text.size()) {
+    pieces.emplace_back(text.substr(gap));
+  }
+  return pieces;
+}
+
+// \p{N}{1,3}: the digits in groups of at most three, from the left.
+std::size_t Hy4NumberEnd(std::string_view text, std::size_t pos) {
+  const std::size_t size = text.size();
+  std::size_t end = pos;
+  std::size_t count = 0;
+  while (end < size && count < 3) {
+    const auto cp = DecodeUtf8(text, end);
+    if (!IsUnicodeNumber(cp.value)) {
+      break;
+    }
+    end += cp.length;
+    ++count;
+  }
+  return end;
+}
+
+// [一-龥぀-ゟ゠-ヿ]+: the runs of CJK and kana.
+std::size_t Hy4CjkEnd(std::string_view text, std::size_t pos) {
+  const std::size_t size = text.size();
+  std::size_t end = pos;
+  while (end < size) {
+    const auto cp = DecodeUtf8(text, end);
+    if (!IsHy4Cjk(cp.value)) {
+      break;
+    }
+    end += cp.length;
+  }
+  return end;
+}
+
+// The end of the third pattern's match at `pos`, or npos when the pattern
+// does not match there. The alternation is tried in the order of the file and
+// the first alternative that matches wins.
+std::size_t Hy4PatternEnd(std::string_view text, std::size_t pos) {
+  const std::size_t size = text.size();
+  const auto letter_run = [&](std::size_t from) {
+    std::size_t end = from;
+    while (end < size) {
+      const auto cp = DecodeUtf8(text, end);
+      if (!IsUnicodeLetterOrMark(cp.value)) {
+        break;
+      }
+      end += cp.length;
+    }
+    return end;
+  };
+  const auto punct_run = [&](std::size_t from) {
+    std::size_t end = from;
+    while (end < size) {
+      const auto cp = DecodeUtf8(text, end);
+      if (!IsUnicodePunctuation(cp.value) && !IsUnicodeSymbol(cp.value)) {
+        break;
+      }
+      end += cp.length;
+    }
+    return end;
+  };
+  const auto newline_run = [&](std::size_t from) {
+    std::size_t end = from;
+    while (end < size && (text[end] == '\r' || text[end] == '\n')) {
+      ++end;
+    }
+    return end;
+  };
+
+  // [!\"#$%&'()*+,\-./:;<=>?@\[\]\\^_`{|}~][A-Za-z]+
+  if (pos < size && IsHy4AsciiPunct(text[pos])) {
+    std::size_t end = pos + 1;
+    while (end < size && IsHy4AsciiLetter(text[end])) {
+      ++end;
+    }
+    if (end > pos + 1) {
+      return end;
+    }
+  }
+
+  // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+  if (pos < size) {
+    const auto cp = DecodeUtf8(text, pos);
+    if (cp.value != '\r' && cp.value != '\n' && !IsUnicodeLetter(cp.value) &&
+        !IsUnicodePunctuation(cp.value) && !IsUnicodeSymbol(cp.value)) {
+      const std::size_t end = letter_run(pos + cp.length);
+      if (end > pos + cp.length) {
+        return end;
+      }
+    }
+    const std::size_t end = letter_run(pos);
+    if (end > pos) {
+      return end;
+    }
+  }
+
+  //  ?[\p{P}\p{S}]+[\r\n]*
+  if (pos < size) {
+    if (text[pos] == ' ') {
+      const std::size_t run = punct_run(pos + 1);
+      if (run > pos + 1) {
+        return newline_run(run);
+      }
+    }
+    const std::size_t run = punct_run(pos);
+    if (run > pos) {
+      return newline_run(run);
+    }
+  }
+
+  // \s*[\r\n]+ | \s+(?!\S) | \s+
+  std::size_t run_end = pos;
+  std::size_t last_space = std::string_view::npos;
+  std::size_t last_newline_end = std::string_view::npos;
+  while (run_end < size) {
+    const auto cp = DecodeUtf8(text, run_end);
+    if (!IsUnicodeWhitespace(cp.value)) {
+      break;
+    }
+    last_space = run_end;
+    if (cp.value == '\r' || cp.value == '\n') {
+      last_newline_end = run_end + cp.length;
+    }
+    run_end += cp.length;
+  }
+  if (last_newline_end != std::string_view::npos) {
+    // \s*[\r\n]+ ends after the last newline of the run.
+    return last_newline_end;
+  }
+  if (run_end > pos) {
+    if (run_end == size) {
+      // \s+(?!\S): the run reaches the end of the text.
+      return run_end;
+    }
+    if (last_space > pos) {
+      // \s+(?!\S): all of the run but its last space.
+      return last_space;
+    }
+    // \s+: one space before a non-space, where \s+(?!\S) cannot match.
+    return run_end;
+  }
+  return std::string_view::npos;
+}
+
+// The three splits of Hy4.1 Flash, each one on the pieces of the one before.
+std::vector<std::string> Hy4Pieces(std::string_view text) {
+  std::vector<std::string> pieces = Hy4IsolatedSplit(text, Hy4NumberEnd);
+  std::vector<std::string> after_cjk;
+  after_cjk.reserve(pieces.size());
+  for (const std::string& piece : pieces) {
+    const auto part = Hy4IsolatedSplit(piece, Hy4CjkEnd);
+    after_cjk.insert(after_cjk.end(), part.begin(), part.end());
+  }
+  std::vector<std::string> result;
+  result.reserve(after_cjk.size());
+  for (const std::string& piece : after_cjk) {
+    const auto part = Hy4IsolatedSplit(piece, Hy4PatternEnd);
+    result.insert(result.end(), part.begin(), part.end());
+  }
+  return result;
+}
+
 }  // namespace
 
 std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
@@ -1474,6 +1749,10 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
         t == kObjectRefEnd || t == kVisionStart || t == kVisionEnd ||
         t == kImagePad || t == kVideoPad || t == kQuadStart || t == kQuadEnd ||
         (t.size() >= 4 && t.starts_with("<|") && t.ends_with("|>")) ||
+        // Hy4.1 Flash writes its turn markers with the fullwidth bar of
+        // U+FF5C: "<｜hy_start:...｜>".
+        (t.size() >= 9 && t.starts_with("<\xEF\xBD\x9C") &&
+         t.ends_with("\xEF\xBD\x9C>")) ||
         t.starts_with("<atem:") || t.starts_with("</atem:")) {  // GLIMMER
       special_tokens[t] = static_cast<TokenId>(i);
     }
@@ -1494,6 +1773,19 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   const auto token_pre = reader.GetMetadataString("tokenizer.ggml.pre");
   if (token_pre == std::optional<std::string_view>{"cohere2moe"} ||
       token_pre == std::optional<std::string_view>{"tiny_aya"}) {
+    const auto token_types =
+        reader.GetMetadataUintArray("tokenizer.ggml.token_type");
+    for (std::size_t index = 0; index < token_types.size(); ++index) {
+      if (token_types[index] == 3U && index < tokens.size()) {
+        special_tokens[tokens[index]] = static_cast<TokenId>(index);
+      }
+    }
+  }
+
+  // Hy4.1 Flash: the control words (<think:...>, <tool_call:...>,
+  // <arg_key:...>, ...) are the file's control tokens, matched before BPE.
+  if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+      std::optional<std::string_view>{"hy_v4"}) {
     const auto token_types =
         reader.GetMetadataUintArray("tokenizer.ggml.token_type");
     for (std::size_t index = 0; index < token_types.size(); ++index) {
@@ -1618,6 +1910,11 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
              std::optional<std::string_view>{"tekken-num3"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kTekkenNum3;
+  } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+             std::optional<std::string_view>{"hy_v4"}) {
+    // Hy4.1 Flash: the numbers, the CJK runs and the GPT-4o pattern, each
+    // one on the pieces of the one before it.
+    tokenizer->pre_tokenizer_ = PreTokenizer::kHy4;
   } else if (const auto pre =  // audit
              reader.GetMetadataString("tokenizer.ggml.pre")) {
     std::fprintf(stderr,
@@ -1634,6 +1931,8 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
           reader.GetMetadataUint32("tokenizer.ggml.eot_token_id")) {
     tokenizer->eot_token_id_ = *eot;
   }
+  if (auto it = special_tokens.find("<|tts_eos|>"); it != special_tokens.end())
+    tokenizer->speech_end_token_id_ = it->second;
 
   if (auto eos = reader.GetMetadataUint32("tokenizer.ggml.eos_token_id")) {
     tokenizer->eos_token_id_ = *eos;
@@ -1733,6 +2032,16 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromVocabulary(
   }
   for (auto& shapes : tokenizer->special_shapes_)
     std::ranges::sort(shapes, std::ranges::greater{}, &SpecialShape::length);
+
+  // Hy4.1 Flash (tokenizer.ggml.pre "hy_v4"): the vocabulary holds the
+  // control words "<｜hy_start:...｜>", which no other family spells
+  // that way, so the split is taken from the vocabulary itself.
+  for (const std::string& token : tokens) {
+    if (token.starts_with(kHy4ControlPrefix)) {
+      tokenizer->pre_tokenizer_ = PreTokenizer::kHy4;
+      break;
+    }
+  }
 
   tokenizer->endoftext_token_id_ =
       tokenizer->FindSpecialToken(kEndOfText).value_or(kInvalidTokenId);
@@ -2136,6 +2445,9 @@ std::vector<std::string> QwenTokenizer::PreTokenizePieces(
   if (pre_tokenizer_ == PreTokenizer::kTekkenNum3) {
     return TekkenNum3Pieces(text);
   }
+  if (pre_tokenizer_ == PreTokenizer::kHy4) {
+    return Hy4Pieces(text);
+  }
   if (pre_tokenizer_ != PreTokenizer::kLlama4 &&
       pre_tokenizer_ != PreTokenizer::kLlama3 &&
       pre_tokenizer_ != PreTokenizer::kInkling2) {
@@ -2285,6 +2597,8 @@ std::vector<TokenId> QwenTokenizer::EncodeStretch(std::string_view text) const {
     return merge_pieces(RaonPieces(text));
   if (pre_tokenizer_ == PreTokenizer::kTekkenNum3)
     return merge_pieces(TekkenNum3Pieces(text));
+  if (pre_tokenizer_ == PreTokenizer::kHy4)
+    return merge_pieces(Hy4Pieces(text));
   // GLIMMER: GPT-4o pieces, no NFC. Qwen35 still normalizes below.
   // INK: inkling2 is the same GPT-4o split under another pre name.
   if (pre_tokenizer_ == PreTokenizer::kLlama4 ||

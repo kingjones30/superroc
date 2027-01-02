@@ -236,6 +236,8 @@ struct FlintQkvHeadsFp5 {
   float* cache[2];
   __half* kv_f16;
   const std::uint32_t* d_pos;
+  const std::uint32_t* d_slot;
+  std::uint32_t ring_rows;
   std::size_t plane;
   std::uint32_t layer;
   std::uint32_t use_rope;
@@ -313,10 +315,12 @@ __device__ __forceinline__ void FlintFp5FinishHead(const FlintQkvHeadsFp5& a,
       out[tid] = value;
     }
   }
-  if (!mine || seg == 0U || a.d_pos[r] >= a.max_context) {
+  const std::uint32_t store =
+      a.d_slot != nullptr ? a.d_slot[r] : a.d_pos[r];
+  if (!mine || seg == 0U || store >= a.max_context) {
     return;
   }
-  const std::size_t pos = a.d_pos[r];
+  const std::size_t pos = store;
   a.cache[seg - 1U][((static_cast<std::size_t>(a.layer) * a.num_kv_heads + h) *
                          a.max_context +
                      pos) *
@@ -327,6 +331,23 @@ __device__ __forceinline__ void FlintFp5FinishHead(const FlintQkvHeadsFp5& a,
              static_cast<std::size_t>(a.layer) * a.max_context *
                  a.num_kv_heads * kDim +
              (pos * a.num_kv_heads + h) * kDim + tid] = __float2half_rn(value);
+  }
+  if (a.ring_rows != 0U) {
+    const std::uint32_t mirror =
+        store < a.ring_rows ? store + a.ring_rows : store - a.ring_rows;
+    a.cache[seg - 1U][((static_cast<std::size_t>(a.layer) * a.num_kv_heads +
+                        h) *
+                           a.max_context +
+                       mirror) *
+                          kDim +
+                      tid] = value;
+    if (a.kv_f16 != nullptr) {
+      a.kv_f16[(seg - 1U) * a.plane +
+               static_cast<std::size_t>(a.layer) * a.max_context *
+                   a.num_kv_heads * kDim +
+               (static_cast<std::size_t>(mirror) * a.num_kv_heads + h) * kDim +
+               tid] = __float2half_rn(value);
+    }
   }
 }
 
@@ -470,7 +491,8 @@ FlintLaunchStatus LaunchFlintQkvHeadsFp5(
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
-    hipStream_t stream) {
+    hipStream_t stream, const std::uint32_t* d_slot,
+    std::uint32_t ring_rows) {
   if (w[0] == nullptr || w[1] == nullptr || w[2] == nullptr || x == nullptr ||
       q == nullptr || k == nullptr || v == nullptr || k_cache == nullptr ||
       v_cache == nullptr || d_pos == nullptr || rows == 0U ||
@@ -488,6 +510,8 @@ FlintLaunchStatus LaunchFlintQkvHeadsFp5(
                               {k_cache, v_cache},
                               static_cast<__half*>(kv_f16),
                               d_pos,
+                              d_slot,
+                              ring_rows,
                               plane,
                               layer,
                               use_rope ? 1U : 0U,

@@ -41,7 +41,9 @@ if (ENGINE_ENABLE_HIP)
   target_sources(superroc_core PRIVATE
     ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/encoder.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/device_input.hip
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/fused_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/glimmer/vision/encoder.hip  # GLIMMER vision
+    ${PROJECT_SOURCE_DIR}/src/models/glimmer/vision/window_attention.hip  # GLIMMER vision
     ${PROJECT_SOURCE_DIR}/src/models/glimmer/vision/device_input.hip  # GLIMMER vision
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/glimmer/hip/glimmer_decode.hip  # GLIMMER

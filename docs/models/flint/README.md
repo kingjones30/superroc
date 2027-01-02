@@ -96,7 +96,8 @@ the output head in two stages, where a two-bit copy finds the top tokens and onl
 the fastest bit-identical tile for each dense prompt GEMM shape (`SUPERROC_FLINT_DENSE_TILE`), the prompt-pass side stream
 for the key/value projections (`SUPERROC_FLINT_SIDE=attn`), half-width activations that go from kernel to kernel without a
 full-width copy (`SUPERROC_FLINT_TRAFFIC`), the small steps of a prompt pass merged into their neighbours
-(`SUPERROC_FLINT_PF_FUSE`) and window-compact cache snapshots (`SUPERROC_SNAPSHOT_SWA_COMPACT`). The side stream and the two
+(`SUPERROC_FLINT_PF_FUSE`), window-compact cache snapshots (`SUPERROC_SNAPSHOT_SWA_COMPACT`) and the mirrored ring that
+stores each sliding-window layer in 2R rows instead of the full context (`SUPERROC_FLINT_RING`, same replies). The side stream and the two
 prompt switches act only together with the tuned `SUPERROC_FLINT_F16_DENSE`. Set one to `0` to turn it off.
 
 `attn` is the only side stream there is: the former values `1` and `moe` of `SUPERROC_FLINT_SIDE` ran library matrix

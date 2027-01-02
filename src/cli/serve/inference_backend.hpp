@@ -33,6 +33,12 @@ namespace superroc::models::raon1 {
 class Model;
 }
 
+// Hy4 Flash (hy_v4_flash): ROCm only as well.
+namespace superroc::models::hy4_flash {
+class Hy4FlashModel;
+class Hy4Drafter;
+}  // namespace superroc::models::hy4_flash
+
 // NemoChonk (nemochonk): the device-resident engine is built under the HIP
 // guard, like Raon-1's.
 namespace superroc::models::nemochonk {
@@ -145,6 +151,8 @@ public:
   InferenceBackend& operator=(InferenceBackend&&) = delete;
 
   /// Loads weights from a GGUF file. Returns false and sets *error on failure.
+  /// `session_count` 0: two where the whole context fits twice with memory to
+  /// spare and the family can, else one.
   bool load(const std::string& model_path, std::string* error,
             std::uint32_t max_context = 0, std::size_t session_count = 1,
             TextPrefillPolicy prefill_policy = {},
@@ -152,7 +160,8 @@ public:
             const TextSpeculativeConfig& speculative_config = {},
             const TextDiskCacheConfig& disk_cache_config = {},
             const std::string& vision_model_path = {},
-            TextRunnerRamCacheOptions ram_cache_config = {});
+            TextRunnerRamCacheOptions ram_cache_config = {},
+            const std::string& voice_dir = {});
 
 #if defined(ENGINE_ENABLE_HIP)
   /// Installs a previously loaded model without duplicating mapped weights.
@@ -200,6 +209,19 @@ public:
             TextSpeculativeConfig speculative_config = {},
             TextDiskCacheConfig disk_cache_config = {},
             TextRunnerRamCacheOptions ram_cache_config = {});
+  /// Installs a previously loaded Hy4 Flash model with the shared Qwen
+  /// tokenizer built from the same GGUF. `drafter` is the DFly2.1 sidecar
+  /// (--speculative dflash2 --dflash-model), null for plain serving.
+  bool load(std::shared_ptr<models::hy4_flash::Hy4FlashModel> model,
+            std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
+            std::string model_name, std::string* error,
+            std::uint32_t max_context = 0, std::size_t session_count = 1,
+            TextPrefillPolicy prefill_policy = {},
+            TextSchedulerPolicy scheduler_policy = {},
+            const TextSpeculativeConfig& speculative_config = {},
+            TextDiskCacheConfig disk_cache_config = {},
+            TextRunnerRamCacheOptions ram_cache_config = {},
+            std::shared_ptr<models::hy4_flash::Hy4Drafter> drafter = nullptr);
   /// Installs a previously loaded NemoChonk model with the shared Qwen
   /// tokenizer built from the same GGUF. Serial plan, live continuation reuse,
   /// no snapshots and no persistence: the family's device engine cannot
@@ -246,10 +268,17 @@ public:
   [[nodiscard]] bool ready() const override;
   [[nodiscard]] bool device_lost() const override;
   [[nodiscard]] bool supports_images() const override;
+  [[nodiscard]] std::vector<std::string> voices() const override;
+  // Called after listen succeeds, before accepting any requests.
+  void preload_voices();
+  [[nodiscard]] bool supports_audio_input() const override;
+  [[nodiscard]] bool joins_chat_parts() const override;
   [[nodiscard]] std::string model_path() const override;
   [[nodiscard]] std::string build_info() const override;
   [[nodiscard]] SamplingDefaults sampling_defaults() const override;
   [[nodiscard]] std::uint32_t max_context() const override;
+  /// How many requests can be written at once.
+  [[nodiscard]] std::size_t session_count() const;
   [[nodiscard]] std::vector<SessionState> session_states() const override;
   [[nodiscard]] ReasoningOptions reasoning_defaults() const override;
   [[nodiscard]] bool format_starts_reply(

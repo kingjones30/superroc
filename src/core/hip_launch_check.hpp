@@ -16,11 +16,21 @@ inline void ThrowIfLaunchFailed(const char* what, const char* file, int line) {
                              std::to_string(line));
   }
 }
+// For a state that starts afresh behind a call that failed and was handled,
+// such as a restore: the runtime keeps that error, and the next launch check
+// would take it for its own.
+inline void ForgetHandledError() noexcept {
+  (void)hipGetLastError();
+}
 [[nodiscard]] inline bool LaunchFailed() noexcept {
   return hipGetLastError() != hipSuccess;
 }
 }  // namespace superroc::hip_check
 #define SUPERROC_CHECK_LAUNCH(what) \
   ::superroc::hip_check::ThrowIfLaunchFailed((what), __FILE__, __LINE__)
+#else
+namespace superroc::hip_check {
+inline void ForgetHandledError() noexcept {}
+}  // namespace superroc::hip_check
 #endif
 #endif

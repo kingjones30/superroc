@@ -65,8 +65,9 @@ bool ParseRecipeFile(const std::string& path, RecipeSpec* spec,
 // recipe that leads out of its folder.
 bool FindRecipeDrafter(RecipeSpec* spec, std::string* err);
 
-// The recipe `--recipe auto` loads for `model_path`: superroc-recipe.json
-// beside the model, or, when the model path is a link (a models folder that
+// The recipe `--recipe auto` loads for `model_path`: NAME.recipe.json (for
+// NAME.gguf and NAME-00001-of-0000N.gguf), else superroc-recipe.json, beside
+// the model, or, when the model path is a link (a models folder that
 // links into a Hugging Face cache snapshot), beside the first file along the
 // link chain that has one. Falls back to the path beside the model.
 std::string AutoRecipePathFor(const std::string& model_path);

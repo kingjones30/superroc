@@ -106,6 +106,10 @@ TtsService::TtsService(TtsServiceOptions options)
 
 TtsService::~TtsService() = default;
 
+bool TtsService::read_aloud() const noexcept {
+  return impl_->options.read_aloud;
+}
+
 bool TtsService::ready() const noexcept {
   return impl_->ready;
 }

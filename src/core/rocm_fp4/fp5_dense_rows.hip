@@ -6,9 +6,15 @@
 
 #include "src/core/rocm_fp4/fp5_block.hpp"
 #include "src/core/rocm_fp4/fp5_dense.hpp"
+#include "src/core/amd/wmma.hpp"
 
 namespace superroc::core {
 namespace {
+
+#include "src/core/rocm_fp4/fp5_check_matrix.inc"
+
+// The matrix unit takes over at and above this row count.
+inline constexpr int kFp5CheckMinM = 9;
 
 // One wave sum, as ls1_lane0_sum: same permutes, same order.
 __device__ __forceinline__ float Fp5Lane0Sum(float s) {
@@ -146,6 +152,29 @@ __global__ void Fp5RowsKernel(const std::uint8_t* w, const std::int8_t* xq,
 
 }  // namespace
 
+bool Fp5DenseRowsMatrix(const void* w, const std::int8_t* xq,
+                         const float* xd, float* y, int k, int n, int m,
+                         hipStream_t stream) {
+  if (w == nullptr || xq == nullptr || xd == nullptr || y == nullptr) {
+    return false;
+  }
+  if (k <= 0 || (k % 32) != 0 || n <= 0 || m < 1 || m > kFp5DenseRows) {
+    return false;
+  }
+  const std::uint8_t* W = (const std::uint8_t*)w;
+  const std::size_t row_bytes = (std::size_t)(k / 32) * 21;
+  const unsigned tiles = ((unsigned)n + 15) / 16;
+  const unsigned grid = tiles < 8192 ? tiles : 8192;
+  if (m <= 16) {
+    fp5_check_matrix<1><<<grid, 128, 0, stream>>>(W, row_bytes, xq, xd, y, k,
+                                                  n, m);
+  } else {
+    fp5_check_matrix<2><<<grid, 256, 0, stream>>>(W, row_bytes, xq, xd, y, k,
+                                                  n, m);
+  }
+  return true;
+}
+
 bool Fp5DenseRows(const void* w, const std::int8_t* xq, const float* xd,
                   float* y, int k, int n, int m, hipStream_t stream) {
   if (w == nullptr || xq == nullptr || xd == nullptr || y == nullptr) {
@@ -155,6 +184,9 @@ bool Fp5DenseRows(const void* w, const std::int8_t* xq, const float* xd,
     return false;
   }
   const std::uint8_t* W = (const std::uint8_t*)w;
+  if (m >= kFp5CheckMinM) {
+    return Fp5DenseRowsMatrix(w, xq, xd, y, k, n, m, stream);
+  }
   const int grid = (n + 1) / 2;
   int done = 0;
   while (done < m) {

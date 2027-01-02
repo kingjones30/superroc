@@ -801,6 +801,24 @@ bool FindRecipeDrafter(RecipeSpec* spec, std::string* err) {
   return true;
 }
 
+// The name of the recipe of one file: NAME.recipe.json for NAME.gguf and for
+// NAME-00001-of-0000N.gguf; empty for anything else.
+static std::string OwnRecipeName(std::string file) {
+  static constexpr std::string_view kSuffix = ".gguf";
+  static constexpr std::string_view kPart = "-00001-of-00000";
+  if (!file.ends_with(kSuffix))
+    return "";
+  file.resize(file.size() - kSuffix.size());
+  if (file.size() > kPart.size()) {
+    const auto part = std::string_view(file).substr(file.size() - kPart.size());
+    if (part.starts_with("-00001-of-") &&
+        part.substr(10).find_first_not_of("0123456789") ==
+            std::string_view::npos)
+      file.resize(file.size() - kPart.size());
+  }
+  return file + ".recipe.json";
+}
+
 std::string AutoRecipePathFor(const std::string& model_path) {
   // A loom-gguf: spec names the package, not a file: the recipe a publisher
   // ships sits beside the card, inside the package folder.
@@ -819,10 +837,15 @@ std::string AutoRecipePathFor(const std::string& model_path) {
   const std::filesystem::path beside =
       std::filesystem::path(model_path).parent_path() / kAutoFileName;
   for (const std::filesystem::path& hop : LinkChain(model_path)) {
-    const std::filesystem::path candidate = hop.parent_path() / kAutoFileName;
-    std::error_code ec;
-    if (std::filesystem::exists(candidate, ec) && !ec) {
-      return candidate.string();
+    // A folder with several files of a model holds one recipe for each, named
+    // after its file.
+    for (const std::string& name :
+         {OwnRecipeName(hop.filename().string()), std::string(kAutoFileName)}) {
+      const std::filesystem::path candidate = hop.parent_path() / name;
+      std::error_code ec;
+      if (!name.empty() && std::filesystem::exists(candidate, ec) && !ec) {
+        return candidate.string();
+      }
     }
   }
   return beside.string();
@@ -1365,9 +1388,10 @@ constexpr FamilyRow kFamilyRows[] = {
     // prep in one launch.
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_XPERT_FUSE", "1", kExact}},
     // Two-stage output for files whose output matrix is Q8_0: screened rows,
-    // then the full rows of the candidates. Tuned, not exact: every logit that
-    // leaves it is the full product's, but the screen can lose a token (with a
-    // probability below 1.3e-14, see split_head.hpp).
+    // then the full rows of the candidates. Every logit that leaves it is the
+    // full product's; the screen can lose a token with a probability below
+    // 1.3e-14 (split_head.hpp). The engine does this for every file by itself;
+    // the row keeps the switch in the list that a recipe is written from.
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_SPLIT_HEAD_Q8", "1", kTuned}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_ROUND_OVERLAP", "1", kExact}},
     {ModelFamilyId::kQwen4Exp, {"SUPERROC_FN_FUSE_MOE_COMBINE", "1", kExact}},
@@ -1603,7 +1627,7 @@ struct CheckedLayoutRow {
 // switches and with none: tools/recipe/onboard_like.py, check
 // exact_family_vs_off. `superroc recipe FILE` prints a file's layout id. A
 // family with exact switches and no row here gets them only on request
-// (--recipe family).
+// (--recipe family). The last rows have another reason, named there.
 constexpr CheckedLayoutRow kCheckedLayouts[] = {
     {::superroc::core::ModelFamilyId::kInkling2Loop, 0xeecb8f7b4751b64eULL,
      "Inkling-2-Mini-Q4_0-ROCmFP4-A4H8X.gguf"},
@@ -1630,6 +1654,33 @@ constexpr CheckedLayoutRow kCheckedLayouts[] = {
     // The Preview and the Uncensored file share this layout.
     {::superroc::core::ModelFamilyId::kNemoChonk, 0x7772b25863105275ULL,
      "NemoChonk-Nano-95B-A7B-Q4_ROCMFP4_FAST-MXFP4.gguf"},
+    // Published with a recipe that sets these switches: every score on the
+    // page of the file was measured with them. The greedy replies may differ
+    // from those without them in the last bits of a number.
+    {::superroc::core::ModelFamilyId::kInkling2Loop, 0xca6cd1bd04d9a2c0ULL,
+     "Inkling-2-Mini-ROCmFP4-FAST-w3.gguf"},
+    {::superroc::core::ModelFamilyId::kInkling2Loop, 0x6ce69c6e013703c5ULL,
+     "Inkling-2-Mini-ROCmFP4-LEAN-w3.gguf"},
+    {::superroc::core::ModelFamilyId::kInkling2Loop, 0x1a05ee10700ca353ULL,
+     "Inkling-2-Mini-ROCmFP5-COHERENT-w3.gguf"},
+    {::superroc::core::ModelFamilyId::kFlint, 0x72dca1b56cf9b2c8ULL,
+     "Flint-1.1-40B-A2.5B-ROCmFP4-COHERENT-w3.gguf"},
+    {::superroc::core::ModelFamilyId::kFlint, 0x8fa3fe620fcc41e4ULL,
+     "Flint-1.1-40B-A2.5B-ROCmFP5-FAST-w3.gguf"},
+    {::superroc::core::ModelFamilyId::kNemoChonk, 0xfdd0a2e685ea31b5ULL,
+     "NemoChonk-Nano-95B-A7B-ROCmFP4-FAST-w3-00001-of-00002.gguf"},
+    {::superroc::core::ModelFamilyId::kNemoChonk, 0x54050404f0f6433aULL,
+     "NemoChonk-Nano-95B-A7B-ROCmFP5-COHERENT-w3-00001-of-00002.gguf"},
+    {::superroc::core::ModelFamilyId::kQwen4Exp, 0x80168c0dfb979277ULL,
+     "Qwen4-35B-A3B-ROCmFP4-FAST-w3.gguf"},
+    {::superroc::core::ModelFamilyId::kQwen4Exp, 0x2fb983b1a3a69566ULL,
+     "Qwen4-35B-A3B-ROCmFP5-COHERENT-w3.gguf"},
+    {::superroc::core::ModelFamilyId::kQwen4Exp, 0xf876efc1c0096319ULL,
+     "Qwen3.8-Flash-Next-ROCmFP4-LEAN-w3-00001-of-00003.gguf"},
+    {::superroc::core::ModelFamilyId::kQwen4Exp, 0xbac773e5e8b0f264ULL,
+     "Qwen3.8-Flash-Next-ROCmFP5-COHERENT-w3-00001-of-00003.gguf"},
+    {::superroc::core::ModelFamilyId::kQwen4Exp, 0xc3bb0bb0f5bc14d6ULL,
+     "Qwen3.8-Flash-Next-ROCmFP5-FAST-w3-00001-of-00003.gguf"},
 };
 // One row per model file that passed with its family's tuned switches, which
 // are then on by default for it. Passed: prompts of about 3,000 and 11,000
@@ -1950,6 +2001,17 @@ std::optional<FamilyPrescan> RunFamilyRecipe(const std::string& model,
   result.model = model;
   result.arch = facts->arch;
   result.layout_id = facts->layout_id;
+  if (choice.by_default) {
+    const std::string unused = AutoRecipePathFor(model);
+    std::error_code code;
+    RecipeSpec spec;
+    std::string error;
+    if (std::filesystem::exists(unused, code) && !code &&
+        ParseRecipeFile(unused, &spec, &error) &&
+        ModelBasenameMatches(model, spec.model))
+      result.log.push_back("[recipe] not used: '" + unused +
+                           "' (--recipe auto uses it)");
+  }
   bool layout_only = false;
   const PassedFileRow* passed =
       PassedFile(facts->arch, facts->layout_id, facts->name, facts->base_name,

@@ -4,6 +4,111 @@ Notable user-facing changes to Super Roc are recorded here. Releases follow
 [Semantic Versioning](https://semver.org/) under the compatibility policy in
 [the release guide](docs/RELEASING.md).
 
+## [0.29.0] - 2027-01-01
+
+### Added
+
+- MiniCPM-o 5.5 35B (OpenBMB): text, thinking, tool calls and pictures, and it hears and speaks. Recordings go in as
+  `input_audio`; `modalities: ["text", "audio"]` answers with text and voice, `/v1/audio/speech` reads a text aloud. A
+  voice is made from one short recording.
+- Hy4.1 Flash (Tencent): text, tool calls and thinking, with the DFly2.1 drafter (`--dflash-model`). One file in ROCmFP4
+  beside its word table, which stays on the disk and is read row by row.
+
+### Improved
+
+- Output layers in ROCmFP5 (5.25 bits) for Muse Glimmer 1.0 and 1.5 and the dense Qwen3.5 / Qwen3.8 family.
+- Long chats on Qwen3.8 27B, the other dense Qwen models and Inkling 2 Mini go on at once even when the memory for
+  saved chats is too small for a full copy. Second question of a 30,000-token chat in such a limit: 0.4 s to the first
+  word on the 27B, before 48 s; 0.2 s on Inkling, before 14 s. The light copy lasts until another chat needs the session.
+- NemoChonk reads pictures more than twice as fast (a 1600 x 1200 photo: 5.7 s to the end of the reply, before 12.4 s)
+  and more exactly, with 0.28 GB less memory. `SUPERROC_VISION_FUSED=0` is the old way.
+- Qwen4, Qwen3.8 and Qwen3.8 Flash-Next read large pictures faster (a 3200 x 2400 photo on Qwen4: 10.8 s to the end of
+  the reply, before 13.1 s).
+- Flint and the 35B-A3B models (Ornith 1.5, MiniCPM-V 4.7 and others of their family) answer prompts of every length. A
+  last part of 4,097 to 5,120 tokens could end with an internal error.
+- MiniCPM5 15B, which uses sixteen experts a word, answers prompts of more
+  than 2,048 tokens.
+- Lemonade catalog: six main models (Qwen4, Qwen3.8 27B, both Gemma 4, Flint 1.1, Inkling 2 Mini) point to their
+  current files, with draft model, picture reader and the tuned settings of each file. Flint 1.1 comes from its own
+  page and drafts now. (#9)
+- Flint, and the Cohere MoE models that share its code: the sliding-window layers keep a rolling window instead of the
+  whole context. Flint 1.1 with 131,072 tokens of context takes 18 GB instead of 44 GB, with the same replies. (#9)
+- Responses API: a conversation goes on when a client sends reasoning items back without a summary, with a null or empty
+  one, with the full text in `content`, or with a text only another provider can read. An input item of a type the
+  server does not know is left out with one line in the log instead of refusing the request, and tools that Codex
+  announces in an input item (`additional_tools`) count like the tools of the request.
+- `/health`, `/ready` and `/metrics` answer while every connection is busy, so a supervisor does not restart a server
+  that is only at work.
+- With `--cors-origin`, a web page may send the headers its client library needs (`x-stainless-*`, `x-api-key` and
+  others); before, only three were allowed and the browser stopped the request.
+- A prompt that is longer than the context is refused with the words that coding programs look for (`prompt is too long:
+  N tokens > M maximum`), on every route. They then shorten the conversation by themselves and go on instead of stopping.
+- Qwen4 (`qwen4exp`) runs the GGUF files of others: experts in the IQ types, Q3_K and Q2_0 stay small (4.6 bits a
+  weight, without loss) and take the same fast kernels as Q4_K. Unsloth Dynamic 3.5 and GSQ-RCO files were tested; the
+  [model page](docs/models/qwen4-35b-a3b/README.md) lists the memory each needs. Any other readable type is converted to
+  Q8_0 once at load. (#10)
+- Qwen4 and Qwen3.8 Flash-Next files with an output matrix in Q8_0 or Q5_K pick the next token in two stages by
+  themselves, as those in Q6_K do. A GSQ-RCO IQ2_S file replies 1.6 times as fast. `SUPERROC_FN_SPLIT_HEAD_Q8=0` reads
+  the whole matrix for every token. (#10)
+- The next message of a long conversation uses the saved copy also when it comes while that copy is still being written
+  to the disk. On a server that holds many conversations, a program that answers at once had its whole conversation read
+  again.
+- A saved conversation that cannot be loaded from the disk is read again from its text, and the log names the reason.
+  Before, the request could end with an internal error.
+- A drafter file the `--speculative` mode never reads gets one line on stderr saying which mode would read it;
+  `--speculative off` stays silent.
+- Thinking models that work on code about chat formats write `</think>` also inside a thought, in quotes or as a word of
+  a sentence. That no longer ends the thought: before, the rest of it reached the client as the answer, and tool calls
+  that the thought only quoted could be made. (Qwen4, Qwen3.8, Qwen3.8 Flash-Next)
+- A thought that shows how a tool call looks no longer makes that call. The model opens a real call with one token of its
+  own; a tag spelled out in the thought is text. (Flint, Qwen4, Qwen3.8, Ling 3)
+- NemoChonk drafts also while a thinking limit or the repeat guard follows the thought: such replies are about 60 %
+  faster.
+- NemoChonk answers in the form of any JSON schema, also about a picture. Before, it took `json_object` only.
+- NemoChonk makes the tool call that a client requires: behind its thought only a call may follow. Inkling 2 no longer
+  opens another thought in front of a required call by writing the tag out letter by letter.
+- Inkling 2 Mini files with the finer 4-bit scales start without their recipe too.
+- Our published files of Flint 1.1, Inkling 2 Mini, NemoChonk, Qwen4 and Flash-Next get their speed switches without
+  `--recipe`. `--recipe auto` also finds `NAME.recipe.json` for `NAME.gguf`, and the server names a recipe that lies beside
+  the model and is not used.
+- Muse-Glimmer reads pictures about four times as fast (a 1600 x 1200 photo: 7.7 s, before 33.4 s) and needs 17 GB less
+  memory for it. `SUPERROC_VISION_FUSED=0` is the old way.
+- Muse-Glimmer makes the tool call that a client requires: it thinks once and then calls. Before, one reply in eight could
+  fill up with empty thoughts.
+- Gemma 4 makes the tool call that a client requires (`tool_choice` `required` or a named function). Before, it could
+  answer in words and the request ended with an error.
+- Qwen4, Qwen3.8 and Qwen3.8 Flash-Next read pictures faster: a photo of 3200 x 2400 takes Qwen4 13 seconds instead of 61
+  to the first word, smaller ones about half as long as before, and the picture is read more exactly.
+- Inkling 2: the pictures of a chat are read once, not again with every message.
+- Inkling 2 reads photos of any size: one above its limit (6.5 megapixels) is made smaller instead of refused.
+- Inkling 2 and Muse-Glimmer: a chat keeps its prompt cache when its first picture arrives. Before, the whole conversation
+  was read again.
+- A model that always thinks keeps half of a short reply for a call that the request requires (`tool_choice`), as it does
+  for a required format. Before, a long thought could use up the reply.
+- Two requests are written at once by default where the memory allows, so a short question no longer waits for a long
+  reply: 0.3 seconds instead of 8 with Qwen4 35B. `--sessions 1` keeps it at one; Gemma 4 always writes one at a time.
+- With one session a short question no longer waits until a long prompt is read: the long prompt steps aside, the
+  question is answered, and reading goes on where it stopped.
+- A thought that repeats itself word for word ends by itself, and the model answers. Such a loop ran on to the end of the
+  reply before, unless `SUPERROC_REASONING_LOOP_GUARD` was set; `off` turns the guard off.
+- A reply always keeps room for its answer: with a reply length, the thought ends in time (after half of a reply below
+  512 tokens). Before, a small `max_tokens` could go to the thought alone and the answer stayed empty. With tools the
+  last quarter stays, up to 8,192 tokens, so a coding program gets its call even when the model thinks for very long.
+- A thought that reaches its limit ends behind a word, not behind white space, so the next turn finds the whole reply in
+  the prompt cache.
+- Messages API: Claude Code's tool search works (`tool_reference` blocks in a tool result), and so do its notes that tools
+  came or went in the middle of a conversation (`tool_addition`, `tool_removal`). A tool that such a note defines can be
+  called. Before, the request was refused.
+- Gemma 4 tool calls are read in the spellings the model writes now and then: a string without its marks or with doubled
+  ones, a call in the tags of a channel, and a `tool_call` wrapped around the real call.
+- Qwen4, Qwen3.8 and Qwen3.8 Flash-Next write files that hold a whole tool call as text, such as notes about tool calls:
+  the file arrives complete. Before, it was cut at the first closing tag inside.
+- Qwen4, Qwen3.8 and Qwen3.8 Flash-Next: a `</think>` the model repeats at the start of its answer no longer shows, a
+  tool call is made also when its opening line `<tool_call>` is missing, and when the reply ends right behind
+  `</function>`.
+- Several choices in one chat request (`n`) with `seed: -1`: every choice draws its own random seed. Before, only the
+  first did and the others came out the same in every request. Thank you, @interpner! (#11)
+
 ## [0.28.5] - 2026-12-31
 
 ### Improved

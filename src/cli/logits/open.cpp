@@ -42,7 +42,7 @@ std::unique_ptr<RowSource> OpenRowSource(const std::string& model,
   if (arch == "inkling2_loop") {
     return OpenInkling2(model, context, error);
   }
-  if (arch == "qwen35") {
+  if (arch == "qwen35" || arch == "qwen35moe") {
     return OpenQwen35(model, context, error);
   }
   if (arch == "nemochonk") {

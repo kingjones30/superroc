@@ -40,6 +40,7 @@ using TextRunnerToken = ContinuationToken;
 /// Cache identity supplements token IDs for inputs such as image embeddings.
 struct TextPromptContext {
   virtual ~TextPromptContext() = default;
+  std::shared_ptr<ReplyRows> reply_rows;
   /// A short text-only worker hint, never an image or cache prefix.
   [[nodiscard]] virtual bool PlainWorker() const noexcept { return false; }
   std::vector<std::uint8_t> cache_identity;
@@ -348,6 +349,17 @@ constexpr std::size_t kAutomaticContextOthersBytes = 4ULL << 30;
     std::size_t shared_working_bytes,
     const std::function<std::size_t(std::uint32_t)>& claim, bool automatic);
 
+/// GPU memory that stays free beside a second session nobody asked for.
+constexpr std::size_t kSecondSessionSpareBytes = 16ULL << 30;
+
+/// The sessions of a server that was not told how many. A second one lets a
+/// short question in while a long reply is written. Two where the whole
+/// `context` fits twice and the bytes above stay free, else one.
+[[nodiscard]] std::size_t AutomaticSessions(
+    std::uint32_t context, std::size_t free_bytes, std::size_t limit_bytes,
+    bool shared_memory, std::size_t shared_working_bytes,
+    const std::function<std::size_t(std::uint32_t)>& claim);
+
 /// GPU memory in words: "3.1 GiB of 15.9 GiB is free".
 [[nodiscard]] std::string MemoryShare(std::size_t free_bytes,
                                       std::size_t total_bytes);
@@ -612,6 +624,10 @@ public:
   /// default: a family that took over another's tags would count its whole
   /// reply as thought and find no stop sequence in the answer.
   [[nodiscard]] virtual ReasoningTags ReasoningBudgetTags() const = 0;
+  /// The tags of a thought that may quote its own end; nothing for a family
+  /// that writes the forced end where a quoted one could stand as well.
+  [[nodiscard]] std::shared_ptr<const sampling::ThoughtTags>
+  QuotableThoughtTags() const;
   /// Zero when the vocabulary cannot be enumerated.
   [[nodiscard]] virtual std::uint32_t VocabularySize() const { return 0; }
   /// What a request changes in how its thought is closed.
@@ -837,6 +853,18 @@ public:
   /// Ling3: tools render in the model's own template and are parsed after
   /// generation, with no grammar (the runner has no constraint vocabulary).
   [[nodiscard]] virtual bool UnconstrainedNativeTools() const { return false; }
+  /// How a call begins that the client requires, where no grammar makes the
+  /// model write one: the control token that opens it, and the text behind
+  /// that. With one tool on offer its name belongs to it.
+  struct ForcedCall {
+    std::string control;
+    std::string text;
+  };
+  [[nodiscard]] virtual ForcedCall ForcedCallOpening(
+      const ChatRequest& request) const {
+    (void)request;
+    return {};
+  }
   [[nodiscard]] virtual std::string Decode(
       std::span<const TextRunnerToken> tokens) const = 0;
 
@@ -1069,6 +1097,14 @@ public:
   /// shared execution scratch; other sessions may execute concurrently.
   [[nodiscard]] virtual std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const;
+  [[nodiscard]] virtual std::optional<std::size_t> LightSnapshotBytes(
+      const TextRunnerState&) const {
+    return std::nullopt;
+  }
+  [[nodiscard]] virtual std::unique_ptr<TextRunnerSnapshot> LightSnapshot(
+      const TextRunnerState&) const {
+    throw std::logic_error("light snapshots are unavailable");
+  }
   /// Complete state before returning so export cannot introduce device copies
   /// while the session resumes prefill. Defaults to the ordinary snapshot.
   [[nodiscard]] virtual std::unique_ptr<TextRunnerSnapshot>
@@ -1156,7 +1192,10 @@ private:
   /// Indexed by token: white space only, and white space at the end.
   mutable std::shared_ptr<const std::vector<bool>> blank_;
   mutable std::shared_ptr<const std::vector<bool>> ends_blank_;
+  /// Indexed by token: its text has no letter and no digit.
+  mutable std::shared_ptr<const std::vector<bool>> marks_;
   mutable std::shared_ptr<const sampling::TokenTexts> token_texts_;
+  mutable std::shared_ptr<const sampling::ThoughtTags> thought_tags_;
   mutable std::shared_ptr<const sampling::ReasoningOpening::Header> header_;
   mutable std::vector<bool> banned_words_;
   mutable std::array<std::shared_ptr<const sampling::ReasoningWordBan>, 4>
@@ -1206,6 +1245,15 @@ void ArmReasoningControls(const TextModelRunner& runner,
 /// began the thought; a model that opens its thought itself is reported once.
 /// Call this before `ArmReasoningControls`, which counts them inside a budget.
 [[nodiscard]] std::string WriteOpeningWords(
+    const TextModelRunner& runner, const ChatRequest& request,
+    TextGenerationBackend::InitialOutputState initial,
+    std::vector<TextRunnerToken>* prompt);
+
+/// Puts the start of the call that the client requires at the end of `prompt`,
+/// for a family whose calls no grammar constrains (`ForcedCallOpening`), and
+/// returns it as the reader of the reply has to see it: in front of the reply.
+/// Nothing happens where the reply begins with a thought.
+[[nodiscard]] std::string WriteForcedCall(
     const TextModelRunner& runner, const ChatRequest& request,
     TextGenerationBackend::InitialOutputState initial,
     std::vector<TextRunnerToken>* prompt);
@@ -1314,6 +1362,20 @@ public:
     /// can already restore before it waits for a peer or captures an extra
     /// checkpoint for later requests. Shorter gaps cost less to prefill again.
     static constexpr std::size_t kSharedPrefixMinTokens = 512;
+
+    struct StepAside {
+      std::vector<TextRunnerToken> prompt;
+      std::shared_ptr<const TextPromptContext> context;
+      std::size_t position{0};
+    };
+    /// Parks a prefilling request at `position` so a short request can run.
+    /// Allowed only when `prefill_offset == position`, not decode-ready, not
+    /// stopped and no snapshot pending. Captures the RAM checkpoint at
+    /// `position` with the same function `Prefill` uses for a shared
+    /// checkpoint, joined synchronously, and releases the session as a
+    /// cancelled request does without marking cancellation. Empty when
+    /// nothing was captured; the request goes on unchanged then.
+    [[nodiscard]] std::optional<StepAside> TakeAside(std::size_t position);
 
     void PrepareBatchExecution();
     /// TextModelRunner::PreparePrefill for the next prompt step.

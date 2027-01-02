@@ -91,7 +91,8 @@ by a maintainer:
 5. The `vX.Y.Z` tag starts `.github/workflows/binaries.yml`, which builds the
    release binary from the tag with `tools/release/build-linux.sh`, packages it
    with `tools/release/package-linux.sh` and attaches
-   `superroc-X.Y.Z-linux-x86_64-rocm7.2-gfx1151.tar.gz` and `SHA256SUMS` to the
+   `superroc-X.Y.Z-linux-x86_64-rocm7.2-gfx1151.tar.gz`, the standalone archive
+   `superroc-X.Y.Z-linux-x86_64-gfx1151-standalone.tar.gz` and `SHA256SUMS` to the
    release (if the release does not exist yet, the workflow creates it from the
    changelog section). A second job of the same workflow then downloads that
    archive from the release, builds `packaging/Containerfile` from it and pushes

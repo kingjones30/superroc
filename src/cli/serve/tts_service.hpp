@@ -44,12 +44,14 @@ struct TtsServiceOptions {
   std::vector<std::string> voices;
   std::map<std::string, TtsVoicePreset> voice_presets;
   Runner runner;
+  bool read_aloud{false};
 };
 
 /// Synchronous, bounded native HIP Qwen3-TTS service. The official Python
 /// implementation is used only by offline validation tools.
 class TtsService {
 public:
+  bool read_aloud() const noexcept;
   explicit TtsService(TtsServiceOptions options);
   ~TtsService();
 

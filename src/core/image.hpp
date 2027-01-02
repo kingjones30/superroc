@@ -48,6 +48,8 @@ struct ImageReadBudget {
   /// False when the loaded model takes no image input; reading is refused
   /// before any data URL is decoded or any URL is fetched.
   bool accepts_images{true};
+  bool accepts_audio{false};
+  bool join_parts_with_newlines{false};
   std::size_t remaining_bytes{kMaxEncodedImageBytes};
   std::chrono::steady_clock::time_point deadline{
       std::chrono::steady_clock::now() + std::chrono::seconds(15)};

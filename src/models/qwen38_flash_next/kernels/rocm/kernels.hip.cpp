@@ -10887,7 +10887,7 @@ __launch_bounds__((kShare97 == 1 || kShare97 == 4) ? 512 : 256,
 
 /// Compacts the routed assignments by expert with 16-row padded buckets.
 /// One block: exclusive scan of the padded counts into pad_bounds[0..E].
-template<bool kDeviceTiles>
+template<int TileRows>
 __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
                                       std::int32_t* __restrict__ pad_bounds,
                                       std::int32_t* __restrict__ cursors,
@@ -10903,6 +10903,7 @@ __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
   // those stores land, or (WGP mode) from the other compute unit's stale
   // cache, and see the previous call's bounds.
   __shared__ std::int32_t starts[1024];
+  __shared__ unsigned tile_start[TileRows == 128 ? 1025 : 1];
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     padded[e] = static_cast<std::int32_t>((counts[e] + 15u) / 16u * 16u);
     cursors[e] = 0;
@@ -10910,26 +10911,34 @@ __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
   __syncthreads();
   if (threadIdx.x == 0) {
     std::int32_t running = 0;
+    unsigned next = 0;
     for (std::uint32_t e = 0; e < n_experts; ++e) {
       pad_bounds[e] = running;
       starts[e] = running;
       running += padded[e];
+      if constexpr (TileRows == 128) {
+        tile_start[e] = next;
+        next += (padded[e] + TileRows - 1) / TileRows;
+      }
     }
     pad_bounds[n_experts] = running;
+    if constexpr (TileRows == 128)
+      tile_start[n_experts] = next;
   }
   __syncthreads();
-  if constexpr (kDeviceTiles) {
-    // The same exclusive scan gives each expert's first 16-row tile.
+  if constexpr (TileRows != 0) {
+    // The same exclusive scan gives each expert's first tile.
     // Use LDS for both offsets and counts. Never read this block's global
     // pad_bounds stores. Every position is overwritten, including the tail.
     for (unsigned e = threadIdx.x; e < n_experts; e += blockDim.x) {
-      const unsigned first = starts[e] / 16;
-      const unsigned count = padded[e] / 16;
+      const unsigned first = TileRows == 128 ? tile_start[e] : starts[e] / 16;
+      const unsigned count = (padded[e] + TileRows - 1) / TileRows;
       for (unsigned j = 0; j < count; ++j)
         tiles[first + j] = static_cast<std::int32_t>(e | (j << 16));
     }
     const unsigned last = n_experts - 1;
-    const unsigned live = (starts[last] + padded[last]) / 16;
+    const unsigned live = TileRows == 128 ? tile_start[n_experts]
+                                          : (starts[last] + padded[last]) / 16;
     for (unsigned i = live + threadIdx.x; i < capacity; i += blockDim.x)
       tiles[i] = -1;
   }
@@ -12112,14 +12121,19 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                    std::int32_t* rows_token, std::int32_t* rows_slot,
                    std::uint32_t n_tokens, std::uint32_t k,
                    std::uint32_t n_experts, hipStream_t stream,
-                   std::int32_t* short_tiles, std::uint32_t tile_capacity) {
+                   std::int32_t* short_tiles, std::uint32_t tile_capacity,
+                   std::uint32_t tile_rows) {
   const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
-  if (short_tiles) {
-    hipLaunchKernelGGL((RoutedPadBoundsKernel<true>), dim3(1), dim3(1024), 0,
+  if (short_tiles && tile_rows == 128) {
+    hipLaunchKernelGGL((RoutedPadBoundsKernel<128>), dim3(1), dim3(1024), 0,
+                       stream, counts, pad_bounds, cursors, rows_token,
+                       rows_slot, n_experts, short_tiles, tile_capacity);
+  } else if (short_tiles) {
+    hipLaunchKernelGGL((RoutedPadBoundsKernel<16>), dim3(1), dim3(1024), 0,
                        stream, counts, pad_bounds, cursors, rows_token,
                        rows_slot, n_experts, short_tiles, tile_capacity);
   } else {
-    hipLaunchKernelGGL((RoutedPadBoundsKernel<false>), dim3(1), dim3(1024), 0,
+    hipLaunchKernelGGL((RoutedPadBoundsKernel<0>), dim3(1), dim3(1024), 0,
                        stream, counts, pad_bounds, cursors, rows_token,
                        rows_slot, n_experts, nullptr, 0u);
   }

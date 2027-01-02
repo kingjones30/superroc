@@ -1118,6 +1118,64 @@ void TestBoundedAsyncPersistenceDoesNotBlockLookup() {
          "shutdown drains accepted persistence jobs");
 }
 
+/// The next message of a chat can arrive while the chat's newest copy is still
+/// being written. The lookup waits for it, but only for a copy it can use, only
+/// when the wait is worth it, and not for a client that has gone.
+void TestLookupWaitsForACopyOnItsWayToDisk() {
+  TemporaryDirectory directory;
+  auto runner = std::make_shared<FakeRunner>("await-store");
+  std::binary_semaphore entered(0), release(0);
+  ContinuationDiskStore store(StoreOptions(directory.path()));
+  const std::vector<TextRunnerToken> prompt{1, 2, 9};
+  double allowed = 60.0;
+  ContinuationDiskStore::HeldPrefix held{
+      .token_count = 0,
+      .seconds = [&](std::size_t, std::size_t) { return allowed; }};
+  const auto await = [&](std::span<const TextRunnerToken> tokens,
+                         const std::function<bool()>& gone = {}) {
+    return store.AwaitQueued(*runner, tokens, {}, {}, held, gone);
+  };
+  Expect(!await(prompt), "an empty queue is not waited for");
+  runner->before_stream = [&] {
+    entered.release();
+    release.acquire();
+  };
+  Expect(store.SaveAsync(runner, {1, 2}, MakeSnapshot(*runner, 42, 2)) != 0 &&
+             store.SaveAsync(runner, {5, 6}, MakeSnapshot(*runner, 43, 2)) != 0,
+         "two copies are queued");
+  Expect(entered.try_acquire_for(std::chrono::seconds(2)),
+         "the writer works on the first copy");
+  Expect(!await(std::vector<TextRunnerToken>{1, 3, 9}) &&
+             !await(std::vector<TextRunnerToken>{1}),
+         "a copy of another prompt is not waited for");
+  held.token_count = 2;
+  Expect(!await(prompt), "a copy no longer than the held one is no reason");
+  held.token_count = 0;
+  allowed = 0.0;
+  Expect(!await(prompt), "a wait that costs more than the prompt is refused");
+  allowed = 60.0;
+  Expect(!await(prompt, [] { return true; }), "a client that left ends it");
+  auto waiting = std::async(std::launch::async, [&] { return await(prompt); });
+  auto second = std::async(std::launch::async, [&] {
+    return await(std::vector<TextRunnerToken>{5, 6, 7});
+  });
+  Expect(waiting.wait_for(std::chrono::milliseconds(150)) ==
+                 std::future_status::timeout &&
+             second.wait_for(std::chrono::milliseconds(0)) ==
+                 std::future_status::timeout,
+         "the lookups wait while the writer is busy");
+  release.release();
+  Expect(waiting.get(), "the first copy arrives");
+  auto state = runner->CreateState();
+  Expect(store.RestoreLongestPrefix(*runner, *state, prompt).restored &&
+             RequireFakeState(*state).value == 42,
+         "and can be read at once");
+  release.release();
+  Expect(second.get(), "a copy further back in the queue arrives too");
+  store.Flush();
+  runner->before_stream = {};
+}
+
 void TestIndexedPrefixLookup() {
   TemporaryDirectory directory;
   FakeRunner runner("prefix-index");
@@ -1460,6 +1518,7 @@ void TestReofferedCheckpointKeepsPrefixNode() {
 int main() {
   TestAppendedImagePrefixesSurviveRestart();
   TestBoundedAsyncPersistenceDoesNotBlockLookup();
+  TestLookupWaitsForACopyOnItsWayToDisk();
   TestIndexedPrefixLookup();
   TestMinimumCheckpointStep();
   TestImageIdentitySurvivesRestart();

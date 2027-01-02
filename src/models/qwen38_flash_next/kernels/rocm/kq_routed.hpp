@@ -16,6 +16,9 @@
 #include <cstddef>
 #include <cstdint>
 
+// Only the launch argument carries this bit. The tensor keeps its source type.
+inline constexpr int kKqPacked16 = 1 << 16;
+
 extern "C" {
 
 /// out[rows_out[b + c]][0..m) = W_e x[rows_in[b + c]] for every compacted
@@ -32,6 +35,17 @@ int superroc_kq_routed_f16(int qtype, const void* w, const __half* x,
                            const std::int32_t* rows_in,
                            const std::int32_t* rows_out, __half* out,
                            std::size_t m, std::size_t k, hipStream_t stream);
+
+/// Same-type gate and up on 128-row tiles. Live output slots must cover
+/// [0, rows). gate_scratch and out each hold rows * m halves. SwiGLU uses
+/// FP32 arithmetic and replaces the up projection in out.
+/// Device-built maps may pad the tile list with -1.
+int superroc_kq_routed_pair_f16(
+    int qtype, const void* gate, const void* up, const __half* x,
+    const std::int32_t* tiles, std::uint32_t n_tiles,
+    const std::int32_t* pad_bounds, const std::int32_t* rows_in,
+    const std::int32_t* rows_out, __half* out, std::size_t m, std::size_t k,
+    hipStream_t stream, __half* gate_scratch, std::size_t rows);
 
 /// superroc_kq_routed_f16 with the weights decoded into registers (no
 /// weight LDS): tile_rows 32 or 64, every expert's tiles of that height.

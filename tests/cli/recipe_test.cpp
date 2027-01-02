@@ -1653,26 +1653,24 @@ void TestCheckedLayouts() {
               std::find(ids.begin(), ids.end(), std::uint64_t{0}) == ids.end(),
           "checked layouts of " + std::string(arch) + " are filled in");
   }
-  // Flint: Flint-M7 and the PAS layout of Flint and Flint 1.1.
-  const std::vector<std::uint64_t> flint_ids =
-      cli::FamilyCheckedLayouts("flint");
-  Check(flint_ids.size() == 2 &&
-            std::find(flint_ids.begin(), flint_ids.end(),
-                      0xf045a4966d7345f9ULL) != flint_ids.end() &&
-            std::find(flint_ids.begin(), flint_ids.end(),
-                      0x73fa828d5ef3b240ULL) != flint_ids.end(),
-        "Flint's checked layouts are Flint-M7 and the PAS layout");
-  // qwen4exp: checked on the Qwen4 and Flash-Next ROCmFP4
-  // files, so a Q4_K_M file of the family holds them by default.
-  const std::vector<std::uint64_t> qwen4_ids =
-      cli::FamilyCheckedLayouts("qwen4exp");
-  Check(qwen4_ids.size() == 2 &&
-            std::find(qwen4_ids.begin(), qwen4_ids.end(),
-                      0xba22017383402cffULL) != qwen4_ids.end() &&
-            std::find(qwen4_ids.begin(), qwen4_ids.end(),
-                      0x31bb41d035763276ULL) != qwen4_ids.end(),
-        "qwen4exp's checked layouts are the Qwen4 and Flash-Next ROCmFP4 "
-        "files");
+  // The checked layouts and those of the files published with a recipe that
+  // sets the family's switches; a file stored in any other way holds them.
+  const auto same = [](std::string_view arch,
+                       std::vector<std::uint64_t> expected) {
+    std::vector<std::uint64_t> ids = cli::FamilyCheckedLayouts(arch);
+    std::sort(ids.begin(), ids.end());
+    std::sort(expected.begin(), expected.end());
+    return ids == expected;
+  };
+  Check(same("flint", {0xf045a4966d7345f9ULL, 0x73fa828d5ef3b240ULL,
+                       0x72dca1b56cf9b2c8ULL, 0x8fa3fe620fcc41e4ULL}),
+        "Flint's layouts: Flint-M7, PAS and the two published of Flint 1.1");
+  Check(same("qwen4exp", {0xba22017383402cffULL, 0x31bb41d035763276ULL,
+                          0x80168c0dfb979277ULL, 0x2fb983b1a3a69566ULL,
+                          0xf876efc1c0096319ULL, 0xbac773e5e8b0f264ULL,
+                          0xc3bb0bb0f5bc14d6ULL}),
+        "qwen4exp's layouts: the ROCmFP4 and the published files of Qwen4 and "
+        "Flash-Next");
   {
     bool fuse = false;
     bool overlap = false;
@@ -1696,7 +1694,7 @@ void TestCheckedLayouts() {
     Check(fuse && overlap && combine && prep && ssm && qsplit && tuned,
           "qwen4exp keeps the six exact switches and has a tuned tier");
   }
-  for (const auto layout : qwen4_ids) {
+  for (const auto layout : cli::FamilyCheckedLayouts("qwen4exp")) {
     const char* key = "SUPERROC_FN_SPLIT_HEAD_Q8";
     UnsetFamilyKeys();
     (void)cli::ApplyFamilyEnv("qwen4exp", false, nullptr, layout);
@@ -1774,6 +1772,19 @@ void TestCheckedLayouts() {
             EnvOr("SUPERROC_INK_LOOP_FUSE", "") == "1",
         "--recipe tuned applies both tiers to an unchecked layout");
   UnsetFamilyKeys();
+  // The recipe beside the file is named, not taken, until somebody asks.
+  const fs::path own = dir / "odd.recipe.json";
+  Write(own, R"({"schema": "superroc-recipe/1", "model": "other.gguf"})");
+  got = cli::RunFamilyRecipe(odd.string(), by_default);
+  Check(got.has_value() && got->log.size() == 1,
+        "default: the recipe of another model is not named");
+  Write(own, R"({"schema": "superroc-recipe/1", "model": "odd.gguf"})");
+  got = cli::RunFamilyRecipe(odd.string(), by_default);
+  Check(got.has_value() && got->held && got->log.size() == 2 &&
+            got->log.front() == "[recipe] not used: '" + own.string() +
+                                    "' (--recipe auto uses it)",
+        "default: says which recipe lies beside the model");
+  fs::remove(own);
   // Through main()'s pre-scan, as `serve llm -m FILE` runs it.
   const std::string o = odd.string();
   const char* plain[] = {"superroc", "serve", "llm", "-m", o.c_str()};
@@ -2360,6 +2371,21 @@ void TestHubCacheLinks() {
   Check(superroc::cli::AutoRecipePathFor((root / "plain.gguf").string()) ==
             (root / "superroc-recipe.json").string(),
         "a plain model keeps the recipe beside it");
+  // A folder with several files: each has the recipe of its name, and the
+  // folder's own recipe serves the files without one.
+  for (const char* name :
+       {"A-FAST.gguf", "A-LEAN-00001-of-00003.gguf", "A-OLD.gguf"})
+    Write(root / name, "x");
+  for (const char* name : {"A-FAST.recipe.json", "A-LEAN.recipe.json",
+                           "A-LEAN-00001.recipe.json", "superroc-recipe.json"})
+    Write(root / name, "{}");
+  for (const auto& [file, recipe] :
+       {std::pair{"A-FAST.gguf", "A-FAST.recipe.json"},
+        std::pair{"A-LEAN-00001-of-00003.gguf", "A-LEAN.recipe.json"},
+        std::pair{"A-OLD.gguf", "superroc-recipe.json"}})
+    Check(superroc::cli::AutoRecipePathFor((root / file).string()) ==
+              (root / recipe).string(),
+          std::string("--recipe auto of ") + file);
   fs::remove_all(root);
 }
 

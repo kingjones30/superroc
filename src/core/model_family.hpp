@@ -38,6 +38,9 @@ enum class ModelFamilyId : std::uint8_t {
   // NemoChonk: the package in src/models/nemochonk (config and weight
   // binding first; the tokenizer, CPU reference and state contract follow).
   kNemoChonk,
+  // Hy4 Flash: the package in src/models/hy4_flash (config, weight binding,
+  // the Engram table and the device forward pass).
+  kHy4Flash,
 };
 
 struct ModelFamily {
@@ -51,7 +54,7 @@ struct ModelFamily {
   std::string_view speculative_refusal;
 };
 
-inline constexpr std::array<ModelFamily, 16> kModelFamilies{{
+inline constexpr std::array<ModelFamily, 17> kModelFamilies{{
     {ModelFamilyId::kQwen35Moe, "qwen35moe", false, "", ""},
     {ModelFamilyId::kQwen4Exp, "qwen4exp", false, "", ""},
     {ModelFamilyId::kDeepSeek4, "deepseek4", false, "", ""},
@@ -107,6 +110,12 @@ inline constexpr std::array<ModelFamily, 16> kModelFamilies{{
     // config and weight binding only, so nothing routes here yet; the refusal
     // fields copy the Qwen4Exp row.
     {ModelFamilyId::kNemoChonk, "nemochonk", false, "", ""},
+    // Hy4 Flash: the package in src/models/hy4_flash. Vision is refused
+    // until it is wired. Drafting: DFlash2 only (--speculative dflash2
+    // with the DFly2.1 drafter file); the serve loader enforces that
+    // backend-by-backend, so the blanket refusal stays empty.
+    {ModelFamilyId::kHy4Flash, "hy_v4_flash", false,
+     "hy_v4_flash does not support vision yet", ""},
     {ModelFamilyId::kQwen35, "qwen", true, "", ""},
 }};
 

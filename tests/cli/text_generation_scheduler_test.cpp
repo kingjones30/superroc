@@ -34,6 +34,7 @@
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/trace.hpp"
 #include "src/core/json.hpp"
+#include "src/core/thought_quotes.hpp"
 
 namespace {
 
@@ -1212,6 +1213,35 @@ void TestRunnerCanReuseExactIncrementalText() {
          "exact incremental pieces form the final response text");
   Expect(control->decode_calls.load(std::memory_order_relaxed) == 0,
          "exact incremental text avoids duplicate final decoding");
+}
+
+// An end of the thought that the thought only quotes is marked in the text, so
+// that no reader takes it for the end.
+void TestQuotedThoughtEndIsMarked() {
+  using superroc::sampling::ThoughtQuotes;
+  using superroc::sampling::ThoughtTags;
+  auto control = std::make_shared<FakeControl>();
+  control->incremental_text_is_exact = true;
+  control->output_pieces = {"The `",    "</think>", "` tag.",
+                            "</think>", "Use `",    "</think>"};
+  auto scheduler = MakeScheduler(control, 1);
+  superroc::sampling::SamplingConfig sampling;
+  sampling.temperature = 0.0F;
+  const auto plain = scheduler->Submit({1, 10}, 6, sampling, {}, true).Wait();
+  Expect(plain.text == "The `</think>` tag.</think>Use `</think>",
+         "without tags the text is as the model wrote it");
+  sampling.thought_tags = std::make_shared<ThoughtTags>(
+      ThoughtTags{.start = "<think>", .end = "</think>", .texts = nullptr});
+  std::string streamed;
+  const auto result = scheduler->Submit({1, 10}, 6, sampling, {}, true)
+                          .Wait([&](std::string_view piece) {
+                            streamed += piece;
+                            return true;
+                          });
+  Expect(result.text == "The `" + ThoughtQuotes::Marked("</think>") +
+                            "` tag.</think>Use `</think>" &&
+             streamed == result.text && result.tokens == plain.tokens,
+         "the quoted end is marked, the real one and the answer are not");
 }
 
 // An armed `--trace` records each finished request under the HTTP request id
@@ -5273,6 +5303,290 @@ void TestEarlyFirstTokenFromPromptLogits() {
   }
 }
 
+TextSchedulerPolicy AsideTestPolicy() {
+  TextSchedulerPolicy policy;
+  policy.aside_min_remaining_tokens = 4;
+  policy.aside_min_progress_tokens = 2;
+  policy.aside_ahead_tokens = 2;
+  policy.aside_max_short_tokens = 2;
+  policy.max_pending_requests = 32;
+  policy.max_pending_requests_per_client = 32;
+  return policy;
+}
+
+std::shared_ptr<FakeControl> AsideControl() {
+  auto control = std::make_shared<FakeControl>();
+  control->prefill_capacity = 1;
+  control->max_context = 4096;
+  control->snapshot_callback = [] {};
+  return control;
+}
+
+void TestStepAsideShortPassesLong() {
+  ::unsetenv("SUPERROC_STEP_ASIDE");
+  auto control = AsideControl();
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 1, {}, AsideTestPolicy());
+  const std::vector<TextRunnerToken> long_prompt = {1,  10, 11, 12, 13,
+                                                    14, 15, 16, 17, 18};
+  auto long_request = scheduler->Submit(long_prompt, 2, 0.0F);
+  control->WaitForPrefill(1);
+  auto short_request = scheduler->Submit({2, 20}, 1, 0.0F);
+  control->ReleasePrefill();
+  const auto short_result = short_request.Wait();
+  const auto long_result = long_request.Wait();
+  Expect(short_result.tokens == ExpectedTokens(2, 1),
+         "short side question completes");
+  Expect(long_result.tokens == ExpectedTokens(1, 2),
+         "paused long prompt keeps its tokens");
+  const auto events = control->Events();
+  const auto short_advance = EventIndex(events, EventKind::kAdvance, 2);
+  const auto long_advance = EventIndex(events, EventKind::kAdvance, 1);
+  Expect(short_advance < long_advance,
+         "short reply completes before the long first token");
+  std::vector<std::size_t> indices;
+  for (const auto& event : events) {
+    if (event.kind == EventKind::kPrefill && event.label == 1) {
+      Expect(event.count == 1, "aside steps read one row");
+      indices.push_back(event.index);
+    }
+  }
+  Expect(indices.size() == long_prompt.size(),
+         "paused prompt reads its rows once");
+  for (std::size_t i = 0; i < indices.size(); ++i)
+    Expect(indices[i] == i, "no prompt row of the paused request is repeated");
+  Expect(long_result.prefill_tokens == long_prompt.size(),
+         "prefill tokens add both visits");
+  Expect(!long_result.cache_hit && long_result.cached_prompt_tokens == 0,
+         "own pause is not a cache hit");
+  auto solo_control = AsideControl();
+  auto solo = MakeScheduler(solo_control, 1, {}, AsideTestPolicy());
+  const auto solo_result = solo->Submit(long_prompt, 2, 0.0F).Wait();
+  Expect(long_result.tokens == solo_result.tokens &&
+             long_result.text == solo_result.text,
+         "aside reply matches the solo reply word for word");
+}
+
+// A server that has run for a while keeps as many saved conversations as it
+// may. The paused prompt still gets its place.
+void TestStepAsideWithAFullCache() {
+  ::unsetenv("SUPERROC_STEP_ASIDE");
+  auto control = AsideControl();
+  auto scheduler = MakeScheduler(control, 1, {}, AsideTestPolicy());
+  for (TextRunnerToken label = 100; label < 400; ++label)
+    (void)scheduler->Submit({label, 20, 21}, 1, 0.0F).Wait();
+  control->block_prefill_label = 1;
+  const std::vector<TextRunnerToken> long_prompt = {1,  10, 11, 12, 13,
+                                                    14, 15, 16, 17, 18};
+  auto long_request = scheduler->Submit(long_prompt, 2, 0.0F);
+  control->WaitForPrefill(1);
+  auto short_request = scheduler->Submit({2, 20}, 1, 0.0F);
+  control->ReleasePrefill();
+  const auto short_result = short_request.Wait();
+  const auto long_result = long_request.Wait();
+  Expect(short_result.tokens == ExpectedTokens(2, 1) &&
+             long_result.tokens == ExpectedTokens(1, 2),
+         "both replies complete beside a full cache");
+  const auto events = control->Events();
+  Expect(EventIndex(events, EventKind::kAdvance, 2) <
+             EventIndex(events, EventKind::kAdvance, 1),
+         "a full cache does not hold the short question back");
+  Expect(long_result.prefill_tokens == long_prompt.size(),
+         "the paused prompt reads its rows once beside a full cache");
+}
+
+void TestStepAsideFiveShorts() {
+  ::unsetenv("SUPERROC_STEP_ASIDE");
+  auto control = AsideControl();
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 1, {}, AsideTestPolicy());
+  const std::vector<TextRunnerToken> long_prompt = {1,  10, 11, 12, 13, 14, 15,
+                                                    16, 17, 18, 19, 20, 21, 22};
+  auto long_request = scheduler->Submit(long_prompt, 2, 0.0F);
+  control->WaitForPrefill(1);
+  std::vector<TextGenerationScheduler::Request> shorts;
+  for (TextRunnerToken label = 2; label <= 6; ++label)
+    shorts.push_back(scheduler->Submit({label, 20}, 1, 0.0F));
+  control->ReleasePrefill();
+  for (auto& short_request : shorts) {
+    const auto result = short_request.Wait();
+    Expect(!result.cancelled && result.tokens.size() == 1,
+           "every short side question finishes");
+  }
+  const auto long_result = long_request.Wait();
+  Expect(long_result.tokens == ExpectedTokens(1, 2),
+         "long request is served in the end");
+  const auto events = control->Events();
+  bool progressed = false;
+  const auto first_short = EventIndex(events, EventKind::kAdvance, 2);
+  const auto second_short = EventIndex(events, EventKind::kAdvance, 3);
+  for (std::size_t i = first_short + 1; i < second_short; ++i) {
+    if (events[i].kind == EventKind::kPrefill && events[i].label == 1) {
+      progressed = true;
+      break;
+    }
+  }
+  if (!progressed) {
+    for (std::size_t s = 3; s <= 6 && !progressed; ++s) {
+      const auto a = EventIndex(events, EventKind::kAdvance,
+                                static_cast<TextRunnerToken>(s));
+      const auto b = EventIndex(events, EventKind::kAdvance,
+                                static_cast<TextRunnerToken>(s + 1));
+      if (b >= events.size())
+        continue;
+      for (std::size_t i = a + 1; i < b; ++i) {
+        if (events[i].kind == EventKind::kPrefill && events[i].label == 1) {
+          progressed = true;
+          break;
+        }
+      }
+    }
+  }
+  Expect(progressed, "long prompt progresses between two shorts");
+}
+
+void TestStepAsideCancelledWhileAside() {
+  ::unsetenv("SUPERROC_STEP_ASIDE");
+  auto control = AsideControl();
+  control->block_prefill_label = 1;
+  control->block_advance_label = 2;
+  auto scheduler = MakeScheduler(control, 1, {}, AsideTestPolicy());
+  const std::vector<TextRunnerToken> long_prompt = {1,  10, 11, 12, 13,
+                                                    14, 15, 16, 17, 18};
+  auto long_request = scheduler->Submit(long_prompt, 2, 0.0F);
+  control->WaitForPrefill(1);
+  auto short_request = scheduler->Submit({2, 20}, 1, 0.0F);
+  control->ReleasePrefill();
+  control->WaitForAdvance(2);
+  long_request.Cancel();
+  control->ReleaseAdvance();
+  const auto long_result = long_request.Wait();
+  Expect(long_result.cancelled && long_result.tokens.empty(),
+         "cancelled pause finishes as cancelled");
+  const auto short_result = short_request.Wait();
+  Expect(!short_result.cancelled && short_result.tokens == ExpectedTokens(2, 1),
+         "short request still completes after the pause is cancelled");
+  const auto next = scheduler->Submit({7, 70}, 2, 0.0F).Wait();
+  Expect(!next.cancelled && next.tokens == ExpectedTokens(7, 2),
+         "session is free after a cancelled pause");
+}
+
+void TestStepAsideDeadlineWhileAside() {
+  ::unsetenv("SUPERROC_STEP_ASIDE");
+  auto control = AsideControl();
+  control->block_prefill_label = 1;
+  control->block_advance_label = 2;
+  auto scheduler = MakeScheduler(control, 1, {}, AsideTestPolicy());
+  const std::vector<TextRunnerToken> long_prompt = {1,  10, 11, 12, 13,
+                                                    14, 15, 16, 17, 18};
+  TextRequestMetadata meta;
+  meta.client_id = "deadline-client";
+  meta.deadline =
+      TextGenerationScheduler::Clock::now() + std::chrono::milliseconds(150);
+  meta.request_start = TextGenerationScheduler::Clock::now();
+  auto long_request =
+      scheduler->Submit(long_prompt, 2, 0.0F, {}, false, std::move(meta));
+  control->WaitForPrefill(1);
+  auto short_request = scheduler->Submit({2, 20}, 1, 0.0F);
+  control->ReleasePrefill();
+  control->WaitForAdvance(2);
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  control->ReleaseAdvance();
+  bool deadline_reported = false;
+  try {
+    (void)long_request.Wait();
+  } catch (const TextGenerationError& error) {
+    deadline_reported =
+        error.code() == TextGenerationErrorCode::kDeadlineExceeded;
+  }
+  Expect(deadline_reported, "deadline while paused ends the paused request");
+  const auto short_result = short_request.Wait();
+  Expect(!short_result.cancelled && short_result.tokens == ExpectedTokens(2, 1),
+         "short request still completes after a deadline");
+  const auto next = scheduler->Submit({7, 70}, 2, 0.0F).Wait();
+  Expect(!next.cancelled && next.tokens == ExpectedTokens(7, 2),
+         "session is free after a deadline");
+}
+
+void TestStepAsideShutdownWhileAside() {
+  ::unsetenv("SUPERROC_STEP_ASIDE");
+  auto control = AsideControl();
+  control->block_prefill_label = 1;
+  control->block_advance_label = 2;
+  auto scheduler = MakeScheduler(control, 1, {}, AsideTestPolicy());
+  const std::vector<TextRunnerToken> long_prompt = {1,  10, 11, 12, 13,
+                                                    14, 15, 16, 17, 18};
+  auto long_request = scheduler->Submit(long_prompt, 2, 0.0F);
+  control->WaitForPrefill(1);
+  auto short_request = scheduler->Submit({2, 20}, 1, 0.0F);
+  control->ReleasePrefill();
+  control->WaitForAdvance(2);
+  auto stopped = std::async(std::launch::async, [&] { scheduler.reset(); });
+  control->ReleaseAdvance();
+  (void)long_request;
+  (void)short_request;
+  Expect(stopped.wait_for(kTestTimeout) == std::future_status::ready,
+         "shutdown while paused completes");
+  stopped.get();
+}
+
+void TestStepAsideCapacityTwoDoesNothing() {
+  ::unsetenv("SUPERROC_STEP_ASIDE");
+  auto control = AsideControl();
+  control->block_prefill_label = 1;
+  std::ostringstream output;
+  auto* previous = std::clog.rdbuf(output.rdbuf());
+  {
+    auto scheduler = MakeScheduler(control, 2, {}, AsideTestPolicy());
+    const std::vector<TextRunnerToken> long_prompt = {1,  10, 11, 12, 13,
+                                                      14, 15, 16, 17, 18};
+    auto long_request = scheduler->Submit(long_prompt, 2, 0.0F);
+    control->WaitForPrefill(1);
+    auto short_request = scheduler->Submit({2, 20}, 1, 0.0F);
+    control->ReleasePrefill();
+    Expect(short_request.Wait().tokens == ExpectedTokens(2, 1),
+           "capacity two still serves the short request");
+    Expect(long_request.Wait().tokens == ExpectedTokens(1, 2),
+           "capacity two still serves the long request");
+  }
+  std::clog.rdbuf(previous);
+  Expect(output.str().find("event=prompt_aside") == std::string::npos,
+         "capacity two never pauses");
+}
+
+void TestStepAsideSwitchOffKeepsOldOrder() {
+  ::setenv("SUPERROC_STEP_ASIDE", "0", 1);
+  auto control = AsideControl();
+  control->block_prefill_label = 1;
+  std::ostringstream output;
+  auto* previous = std::clog.rdbuf(output.rdbuf());
+  TextGenerationScheduler::Result long_result;
+  TextGenerationScheduler::Result short_result;
+  std::vector<Event> events;
+  {
+    auto scheduler = MakeScheduler(control, 1, {}, AsideTestPolicy());
+    const std::vector<TextRunnerToken> long_prompt = {1,  10, 11, 12, 13,
+                                                      14, 15, 16, 17, 18};
+    auto long_request = scheduler->Submit(long_prompt, 2, 0.0F);
+    control->WaitForPrefill(1);
+    auto short_request = scheduler->Submit({2, 20}, 1, 0.0F);
+    control->ReleasePrefill();
+    long_result = long_request.Wait();
+    short_result = short_request.Wait();
+    events = control->Events();
+  }
+  std::clog.rdbuf(previous);
+  ::unsetenv("SUPERROC_STEP_ASIDE");
+  Expect(long_result.tokens == ExpectedTokens(1, 2) &&
+             short_result.tokens == ExpectedTokens(2, 1),
+         "switch off keeps replies word for word");
+  Expect(output.str().find("event=prompt_aside") == std::string::npos,
+         "switch off never pauses");
+  const auto long_advance = EventIndex(events, EventKind::kAdvance, 1);
+  const auto short_prefill = EventIndex(events, EventKind::kPrefill, 2);
+  Expect(long_advance < short_prefill, "switch off keeps the old order");
+}
+
 int main() {
   TestPublicationWaitUsesRecentSubstantialPrefill();
   // Log assertions in this binary match the plain "[LEVEL] [component]" text
@@ -5350,8 +5664,13 @@ int main() {
         try {
           (void)scheduler->Submit(std::vector<TextRunnerToken>(size, 1), 0,
                                   0.0F);
-        } catch (const std::length_error&) {
-          rejected = true;
+        } catch (const std::length_error& error) {
+          // The words that coding programs look for before they shorten a
+          // conversation.
+          rejected =
+              std::string_view(error.what())
+                  .starts_with("prompt is too long: " + std::to_string(size) +
+                               " tokens > 255 maximum");
         }
         Expect(rejected, "full context is rejected before generation");
       }
@@ -5376,6 +5695,7 @@ int main() {
   TestAwaitedCheckpointSurvivesCachePressure();
   TestRunnerCanSkipUnusedFinalAdvance();
   TestRunnerCanReuseExactIncrementalText();
+  TestQuotedThoughtEndIsMarked();
   TestStepReachesTheReaderAtOnce();
   TestDrainedCallbackEndsTheRequest();
   TestGenerationTraceRecordsPromptAndOutput();
@@ -5428,6 +5748,14 @@ int main() {
   TestIdleDeviceProbe();
   TestStallMonitor();
   TestPreparationRunsInTurns();
+  TestStepAsideShortPassesLong();
+  TestStepAsideFiveShorts();
+  TestStepAsideWithAFullCache();
+  TestStepAsideCancelledWhileAside();
+  TestStepAsideDeadlineWhileAside();
+  TestStepAsideShutdownWhileAside();
+  TestStepAsideCapacityTwoDoesNothing();
+  TestStepAsideSwitchOffKeepsOldOrder();
   Expect(
       superroc::server::detail::RequestsProcessing().load() == 0 &&
           superroc::server::detail::RequestsDeferred().load() == 0,

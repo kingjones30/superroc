@@ -17,16 +17,28 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <span>
 #include <utility>
 #include <vector>
 
+#include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/models/glimmer/vision/window_attention.hpp"
+#include "src/models/qwen/hip/ops/gemm.hpp"
 
 namespace superroc::models::glimmer::vision {
 namespace core = ::superroc::core;
 namespace quant = ::superroc::quant;
+bool UseFusedVision() {
+  static const bool enabled = [] {
+    const char* value = core::GetEnv("SUPERROC_VISION_FUSED");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
 namespace {
 
 constexpr std::uint32_t kHidden = 1536;
@@ -374,6 +386,56 @@ __global__ void QkvLayoutKernel(const float* input, float* output,
       input[i];
 }
 
+__host__ __device__ __forceinline__ std::uint16_t FloatToF16Bits(
+    float value);
+
+// Half forms for the fused path: same order, half output.
+__global__ void QkvRopeHalfKernel(const float* input, const std::int32_t* pos_w,
+                                  const std::int32_t* pos_h,
+                                  std::uint16_t* output,
+                                  std::uint32_t count) {
+  constexpr std::uint32_t kPairs = kHidden / 2;
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count * kPairs)
+    return;
+  const std::uint32_t token = i / kPairs;
+  const std::uint32_t pair = i % kPairs;
+  const std::uint32_t oc = pair * 2;
+  const std::uint32_t head = oc / kHeadDim;
+  const std::uint32_t d0 = oc % kHeadDim;
+  const bool use_w = d0 < kHeadDim / 2;
+  const std::uint32_t within = use_w ? d0 : d0 - kHeadDim / 2;
+  const std::uint32_t harmonic = within / 2;
+  const float inverse = powf(
+      kRopeTheta,
+      -2.0F * static_cast<float>(harmonic) /
+          static_cast<float>(kHeadDim / 2));
+  const float position =
+      static_cast<float>(use_w ? pos_w[token] : pos_h[token]);
+  const float angle = position * inverse;
+  const float cosine = cosf(angle);
+  const float sine = sinf(angle);
+  const float a = input[static_cast<std::size_t>(token) * kHidden + oc];
+  const float b = input[static_cast<std::size_t>(token) * kHidden + oc + 1];
+  const std::size_t base =
+      (static_cast<std::size_t>(head) * count + token) * kHeadDim + d0;
+  output[base] = FloatToF16Bits(a * cosine - b * sine);
+  output[base + 1] = FloatToF16Bits(a * sine + b * cosine);
+}
+
+__global__ void QkvLayoutHalfKernel(const float* input, std::uint16_t* output,
+                                    std::uint32_t count) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count * kHidden)
+    return;
+  const std::uint32_t token = i / kHidden;
+  const std::uint32_t oc = i % kHidden;
+  const std::uint32_t head = oc / kHeadDim;
+  const std::uint32_t d = oc % kHeadDim;
+  output[(static_cast<std::size_t>(head) * count + token) * kHeadDim + d] =
+      FloatToF16Bits(input[i]);
+}
+
 __global__ void SoftmaxMaskKernel(float* scores, const float* mask,
                                   std::uint32_t count, float scale,
                                   bool apply_mask) {
@@ -657,6 +719,7 @@ struct Encoder::Impl {
   hipblasHandle_t blas{nullptr};
   std::size_t resident{0};
   WeightPrecision precision{WeightPrecision::kBF16};
+  superroc::hip::HipblasLtGemm matrix;
   // Grow-only 16-bit activation scratch for the half-precision GEMMs.
   Allocation input_scratch;
   std::size_t input_scratch_elements{0};
@@ -942,12 +1005,18 @@ struct Encoder::Impl {
         precision == WeightPrecision::kBF16 ? HIP_R_16BF : HIP_R_16F;
     if (timer != nullptr)
       timer->Begin(gemm_stage);
-    CheckBlas(hipblasGemmEx(
-        blas, HIPBLAS_OP_T, HIPBLAS_OP_N, static_cast<int>(out),
-        static_cast<int>(rows), static_cast<int>(in), &alpha, weight.data, type,
-        static_cast<int>(in), packed_input, type, static_cast<int>(in), &beta,
-        output, HIP_R_32F, static_cast<int>(out), HIPBLAS_COMPUTE_32F,
-        HIPBLAS_GEMM_DEFAULT));
+    // The text side's matrix route takes the same layout. It refuses a
+    // shape it has no kernel for.
+    const bool done = precision == WeightPrecision::kBF16 && UseFusedVision() &&
+                      matrix.RunBf16(weight.data, packed_input, output, rows,
+                                     out, in, stream);
+    if (!done)
+      CheckBlas(hipblasGemmEx(
+          blas, HIPBLAS_OP_T, HIPBLAS_OP_N, static_cast<int>(out),
+          static_cast<int>(rows), static_cast<int>(in), &alpha, weight.data,
+          type, static_cast<int>(in), packed_input, type, static_cast<int>(in),
+          &beta, output, HIP_R_32F, static_cast<int>(out), HIPBLAS_COMPUTE_32F,
+          HIPBLAS_GEMM_DEFAULT));
     if (timer != nullptr)
       timer->End();
   }
@@ -1066,11 +1135,20 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   const std::uint32_t grid_w = inputs.width / kPatch;
   const std::uint32_t grid_h = inputs.height / kPatch;
   const std::uint32_t tokens = grid_w * grid_h;
+  const bool fused = UseFusedVision();
   if (tokens % (kMerge * kMerge) != 0 ||
       inputs.sp_perm.size() != tokens || inputs.inv_perm.size() != tokens ||
       inputs.ds_perm.size() != tokens || inputs.pos_w.size() != tokens ||
-      inputs.pos_h.size() != tokens ||
-      inputs.sp_mask.size() != std::size_t{tokens} * tokens) {
+      inputs.pos_h.size() != tokens) {
+    throw std::invalid_argument("vision inputs do not match the patch grid");
+  }
+  if (!fused) {
+    if (inputs.sp_mask.size() != std::size_t{tokens} * tokens) {
+      throw std::invalid_argument(
+          "vision inputs do not match the patch grid");
+    }
+  } else if (inputs.windows.empty() &&
+             inputs.sp_mask.size() != std::size_t{tokens} * tokens) {
     throw std::invalid_argument("vision inputs do not match the patch grid");
   }
   impl_->Upload();
@@ -1111,19 +1189,73 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   Allocation hidden_b(std::size_t{hidden_elements} * sizeof(float));
   Allocation normalized(std::size_t{ffn_elements} * sizeof(float));
   Allocation qkv(std::size_t{3} * hidden_elements * sizeof(float));
-  Allocation qkv_layout(std::size_t{3} * hidden_elements * sizeof(float));
+  Allocation qkv_layout;
   Allocation context(std::size_t{hidden_elements} * sizeof(float));
-  Allocation scores(std::size_t{kHeads} * tokens * tokens * sizeof(float));
+  Allocation scores;
+  Allocation qkv_half;
+  Allocation window_tiles_buf;
+  Allocation global_tiles_buf;
+  std::vector<AttentionTile> host_window_tiles;
+  std::vector<AttentionTile> host_global_tiles;
+  std::vector<std::uint32_t> host_windows;
+  if (!fused) {
+    qkv_layout = Allocation(std::size_t{3} * hidden_elements * sizeof(float));
+    scores = Allocation(std::size_t{kHeads} * tokens * tokens * sizeof(float));
+  } else {
+    qkv_half =
+        Allocation(std::size_t{3} * hidden_elements * sizeof(std::uint16_t));
+    if (!inputs.windows.empty()) {
+      host_windows.assign(inputs.windows.begin(), inputs.windows.end());
+    } else {
+      std::uint32_t offset = 0;
+      while (offset < tokens) {
+        std::uint32_t length = 0;
+        const std::size_t base =
+            std::size_t{offset} * tokens + offset;
+        while (offset + length < tokens &&
+               host_sp_mask[base + length] == 0.0F)
+          ++length;
+        if (length == 0)
+          length = 1;
+        host_windows.push_back(length);
+        offset += length;
+      }
+    }
+    std::size_t covered = 0;
+    for (const std::uint32_t length : host_windows)
+      covered += length;
+    if (covered != tokens)
+      throw std::invalid_argument("vision windows do not cover the patch grid");
+    host_window_tiles = WindowTiles(host_windows);
+    host_global_tiles = GlobalTiles(tokens);
+    if (!host_window_tiles.empty())
+      window_tiles_buf = Allocation(host_window_tiles.size() *
+                                    sizeof(AttentionTile));
+    if (!host_global_tiles.empty())
+      global_tiles_buf = Allocation(host_global_tiles.size() *
+                                    sizeof(AttentionTile));
+  }
   Allocation work(std::size_t{std::max(ffn_elements, merged * kMergeHidden)} *
                   sizeof(float));
   Allocation merged_buffer(std::size_t{merged} * kMergeHidden * sizeof(float));
   Allocation permutations(std::size_t{5} * tokens * sizeof(std::int32_t));
-  Allocation mask_buffer(std::size_t{tokens} * tokens * sizeof(float));
+  Allocation mask_buffer;
+  if (!fused)
+    mask_buffer = Allocation(std::size_t{tokens} * tokens * sizeof(float));
 
   timer.Begin(VisionStage::kUpload);
   copy_in(device_pixels, pixels, inputs.pixels.size() * sizeof(float));
-  copy_in(mask_buffer, host_sp_mask,
-          std::size_t{tokens} * tokens * sizeof(float));
+  if (!fused) {
+    copy_in(mask_buffer, host_sp_mask,
+            std::size_t{tokens} * tokens * sizeof(float));
+  } else {
+    if (!host_window_tiles.empty())
+      copy_in(window_tiles_buf, host_window_tiles.data(),
+              host_window_tiles.size() * sizeof(AttentionTile));
+    if (!host_global_tiles.empty())
+      copy_in(global_tiles_buf, host_global_tiles.data(),
+              host_global_tiles.size() * sizeof(AttentionTile));
+  }
   auto* device_perms = permutations.As<std::int32_t>();
   const std::size_t perm_bytes = std::size_t{tokens} * sizeof(std::int32_t);
   Check(hipMemcpyAsync(device_perms, host_sp_perm, perm_bytes,
@@ -1200,9 +1332,21 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   auto* q = qkv.As<float>();
   auto* k = q + hidden_elements;
   auto* v = k + hidden_elements;
-  auto* q_layout = qkv_layout.As<float>();
-  auto* k_layout = q_layout + hidden_elements;
-  auto* v_layout = k_layout + hidden_elements;
+  float* q_layout = nullptr;
+  float* k_layout = nullptr;
+  float* v_layout = nullptr;
+  std::uint16_t* q_half = nullptr;
+  std::uint16_t* k_half = nullptr;
+  std::uint16_t* v_half = nullptr;
+  if (!fused) {
+    q_layout = qkv_layout.As<float>();
+    k_layout = q_layout + hidden_elements;
+    v_layout = k_layout + hidden_elements;
+  } else {
+    q_half = qkv_half.As<std::uint16_t>();
+    k_half = q_half + hidden_elements;
+    v_half = k_half + hidden_elements;
+  }
   const std::int32_t* perm_inv = device_perms + tokens;
   const std::int32_t* perm_ds = device_perms + 2 * std::size_t{tokens};
   const std::int32_t* pos_w = device_perms + 3 * std::size_t{tokens};
@@ -1232,23 +1376,37 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
           hidden_elements, kHidden);
       CheckLaunch();
     }
-    timer.Begin(VisionStage::kQkvRopeLayout);
-    QkvRopeKernel<<<Blocks(std::size_t{tokens} * kHidden / 2), kThreads, 0,
-                    stream>>>(q, pos_w, pos_h, q_layout, tokens);
-    CheckLaunch();
-    QkvRopeKernel<<<Blocks(std::size_t{tokens} * kHidden / 2), kThreads, 0,
-                    stream>>>(k, pos_w, pos_h, k_layout, tokens);
-    CheckLaunch();
-    QkvLayoutKernel<<<Blocks(hidden_elements), kThreads, 0, stream>>>(
-        v, v_layout, tokens);
-    CheckLaunch();
-    timer.End();
-    if (diagnose) {
-      observe("layer0_q", q_layout, std::size_t{3} * hidden_elements);
-      observe("layer0_v", v_layout, hidden_elements);
+    if (!fused) {
+      timer.Begin(VisionStage::kQkvRopeLayout);
+      QkvRopeKernel<<<Blocks(std::size_t{tokens} * kHidden / 2), kThreads, 0,
+                      stream>>>(q, pos_w, pos_h, q_layout, tokens);
+      CheckLaunch();
+      QkvRopeKernel<<<Blocks(std::size_t{tokens} * kHidden / 2), kThreads, 0,
+                      stream>>>(k, pos_w, pos_h, k_layout, tokens);
+      CheckLaunch();
+      QkvLayoutKernel<<<Blocks(hidden_elements), kThreads, 0, stream>>>(
+          v, v_layout, tokens);
+      CheckLaunch();
+      timer.End();
+      if (diagnose) {
+        observe("layer0_q", q_layout, std::size_t{3} * hidden_elements);
+        observe("layer0_v", v_layout, hidden_elements);
+      }
+    } else {
+      timer.Begin(VisionStage::kQkvRopeLayout);
+      QkvRopeHalfKernel<<<Blocks(std::size_t{tokens} * kHidden / 2), kThreads,
+                          0, stream>>>(q, pos_w, pos_h, q_half, tokens);
+      CheckLaunch();
+      QkvRopeHalfKernel<<<Blocks(std::size_t{tokens} * kHidden / 2), kThreads,
+                          0, stream>>>(k, pos_w, pos_h, k_half, tokens);
+      CheckLaunch();
+      QkvLayoutHalfKernel<<<Blocks(hidden_elements), kThreads, 0, stream>>>(
+          v, v_half, tokens);
+      CheckLaunch();
+      timer.End();
     }
 
-    {
+    if (!fused) {
       constexpr float one = 1.0F;
       constexpr float zero = 0.0F;
       timer.Begin(VisionStage::kAttnScoresGemm);
@@ -1281,12 +1439,40 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
           static_cast<int>(kHeadDim),
           static_cast<long long>(tokens) * kHeadDim, static_cast<int>(kHeads)));
       timer.End();
+    } else {
+      const bool sparse =
+          (layer + 1) % kSparseFactor != 0 && layer != kLayers - 1;
+      timer.Begin(VisionStage::kAttnScoresGemm);
+      if (sparse) {
+        const auto* tiles = window_tiles_buf.As<AttentionTile>();
+        for (std::size_t begin = 0; begin < host_window_tiles.size();
+             begin += 64) {
+          const std::size_t chunk =
+              std::min<std::size_t>(64, host_window_tiles.size() - begin);
+          WindowAttention(q_half, k_half, v_half, scratch, tiles + begin,
+                          static_cast<unsigned>(chunk), tokens, stream);
+        }
+      } else {
+        const auto* tiles = global_tiles_buf.As<AttentionTile>();
+        for (std::size_t begin = 0; begin < host_global_tiles.size();
+             begin += 8) {
+          if (begin > 0)
+            check_cancelled();
+          const std::size_t chunk =
+              std::min<std::size_t>(8, host_global_tiles.size() - begin);
+          WindowAttention(q_half, k_half, v_half, scratch, tiles + begin,
+                          static_cast<unsigned>(chunk), tokens, stream);
+        }
+      }
+      timer.End();
     }
-    AttentionRowsKernel<<<Blocks(hidden_elements), kThreads, 0, stream>>>(
-        context.As<float>(), scratch, tokens);
-    CheckLaunch();
-    if (diagnose)
-      observe("layer0_context", context.As<float>(), hidden_elements);
+    if (!fused) {
+      AttentionRowsKernel<<<Blocks(hidden_elements), kThreads, 0, stream>>>(
+          context.As<float>(), scratch, tokens);
+      CheckLaunch();
+      if (diagnose)
+        observe("layer0_context", context.As<float>(), hidden_elements);
+    }
     impl_->Gemm(impl_->Weight(prefix + "attn_out.weight"), scratch,
                 work.As<float>(), tokens, kHidden, kHidden, timer.Ptr(),
                 VisionStage::kAttnOutGemm);

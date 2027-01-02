@@ -69,7 +69,9 @@ void DeviceInput::Inject(float* hidden, std::uint32_t position,
       const auto started = std::chrono::steady_clock::now();
       const std::vector<float> positions =
           encoder_->PositionEmbeddings(prepared->grid_w, prepared->grid_h);
-      const std::vector<float> mask = WindowMask(*prepared);
+      // The mask of a photo is a gigabyte: only the old way needs it.
+      const std::vector<float> mask =
+          UseFusedVision() ? std::vector<float>{} : WindowMask(*prepared);
       EncodeInputs inputs;
       inputs.pixels = prepared->pixels;
       inputs.width = prepared->width;
@@ -80,6 +82,7 @@ void DeviceInput::Inject(float* hidden, std::uint32_t position,
       inputs.pos_w = prepared->pos_w;
       inputs.pos_h = prepared->pos_h;
       inputs.sp_mask = mask;
+      inputs.windows = prepared->windows;
       inputs.pos_embd = positions;
       inputs.preprocess_ms = prepared->preprocess_ms;
       embeddings_[index] =

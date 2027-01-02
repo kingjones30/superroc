@@ -1427,7 +1427,8 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
                     const auto& a = first->config();
                     const auto& b = item.sampler->config();
                     return !b.shapes_rows() && !b.reasoning_budget &&
-                           !b.reasoning_loop_guard && b.temperature == 0.F &&
+                           !item.sampler->LoopGuardCanForce() &&
+                           b.temperature == 0.F &&
                            b.repeat_penalty == a.repeat_penalty &&
                            b.presence_penalty == a.presence_penalty &&
                            b.frequency_penalty == a.frequency_penalty;

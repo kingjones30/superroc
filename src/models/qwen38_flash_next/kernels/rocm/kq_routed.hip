@@ -1,4 +1,5 @@
 #include "src/core/amd/wmma.hpp"
+#include "routed_codes.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp"
 
 #include <hip/hip_runtime.h>
@@ -21,9 +22,10 @@ constexpr int kQ4K = 12;
 constexpr int kQ5K = 13;
 constexpr int kQ6K = 14;
 constexpr int kIQ4NL = 20;
-constexpr int kIQ4XS = 23;
 constexpr int kMXFP4 = 39;
 constexpr int kNVFP4 = 40;
+using namespace routed_codes;
+
 constexpr int kBM = 128;     // weight rows per block (eight waves of 16)
 constexpr int kStep = 32;    // K values per stage
 constexpr int kPad = 8;      // halves of padding per LDS row (16 bytes)
@@ -148,6 +150,7 @@ __host__ __device__ inline void Q4ScaleMin(const std::uint8_t* sc, int idx,
 /// one 256-value chunk (the kernel's staging unit for every type).
 template<int kQ>
 constexpr int ValuesPerBlock() {
+  if constexpr ((kQ & kKqPacked16) != 0) return 256;
   return (kQ == kQ4K || kQ == kQ6K || kQ == kQ5K || kQ == kIQ4XS)
              ? 256
              : (kQ == kNVFP4 ? 64 : 32);
@@ -155,6 +158,7 @@ constexpr int ValuesPerBlock() {
 
 template<int kQ>
 constexpr std::size_t BytesPerBlock() {
+  if constexpr ((kQ & kKqPacked16) != 0) return 148;
   return kQ == kQ4K    ? 144
          : kQ == kQ6K  ? 210
          : kQ == kQ5K  ? 176
@@ -176,6 +180,7 @@ constexpr std::size_t BlockBytes() {
 
 template<int kQ>
 constexpr std::size_t RowBytesFor(std::size_t k) {
+  if constexpr ((kQ & kKqPacked16) != 0) return ((k + 255) / 256) * 148;
   return (k / ValuesPerBlock<kQ>()) * BytesPerBlock<kQ>();
 }
 
@@ -336,7 +341,17 @@ struct Raw {
 template<int kQ>
 __device__ inline Raw FetchRaw(const std::uint8_t* blk, int j, int part) {
   Raw r;
-  if constexpr (kQ == kQ4K) {
+  if constexpr ((kQ & kKqPacked16) != 0) {
+    const auto* words = reinterpret_cast<const std::uint32_t*>(blk);
+    const auto* q = words + j * 4;
+    r.a = make_uint4(q[0], q[1], q[2], q[3]);
+    r.b = make_uint4(words[32 + j / 2], 0, 0, 0);
+    if constexpr (kQ == kPackedQ2) {
+      r.c = 0;
+    } else {
+      r.c = words[36];
+    }
+  } else if constexpr (kQ == kQ4K) {
     r.a = *reinterpret_cast<const uint4*>(blk);
     r.b = *reinterpret_cast<const uint4*>(blk + 16 + (j / 2) * 32 + part * 16);
     r.c = 0;
@@ -414,7 +429,26 @@ __device__ inline Raw FetchRaw(const std::uint8_t* blk, int j, int part) {
 /// DecodeSixteen on bytes fetched by FetchRaw: the same arithmetic.
 template<int kQ>
 __device__ inline void DecodeRaw(const Raw& r, int j, int part, float* v) {
-  if constexpr (kQ == kQ4K) {
+  if constexpr ((kQ & kKqPacked16) != 0) {
+    float scale;
+    if constexpr (kQ == kPackedQ2) {
+      scale = __uint_as_float(r.b.x);
+    } else {
+      const int shift = 8 * (2 * (j & 1) + part);
+      const auto factor = static_cast<std::int8_t>(r.b.x >> shift);
+      scale = MulRn(__uint_as_float(r.c), static_cast<float>(factor));
+    }
+    const std::uint32_t q[] = {r.a.x, r.a.y, r.a.z, r.a.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const auto values = PackedFour<kQ>(q[i] >> (4 * part));
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const auto value = static_cast<std::int8_t>(values >> (8 * b));
+        v[4 * i + b] = MulRn(scale, static_cast<float>(value));
+      }
+    }
+  } else if constexpr (kQ == kQ4K) {
     // Header bytes are taken out of the four words with shifts and selects:
     // a byte array indexed by the run-time sub-block j would live in scratch.
     const float d = HalfBitsToFloat(static_cast<std::uint16_t>(r.a.x));
@@ -966,6 +1000,7 @@ __launch_bounds__(kThreads) __global__
 
   // Dense mode: one "expert", token tile blockIdx.y, identity rows.
   const std::int32_t tile = kDense ? 0 : tiles[blockIdx.y];
+  if (!kDense && tile == -1) return;
   const int expert = kDense ? 0 : tile & 0xFFFF;
   const int t_local =
       kDense ? static_cast<int>(blockIdx.y) * BN : (tile >> 16) * BN;
@@ -1006,9 +1041,9 @@ __launch_bounds__(kThreads) __global__
   constexpr int kActPer = (BN * 4 + kThreads - 1) / kThreads;
   // Each stage's raw weight bytes and activation chunks are loaded while the
   // previous stage multiplies.
-  const auto fetch_w = [&](int kb) {
+  const auto fetch_w = [&](int kb, const std::uint8_t* base) {
     if (w_row < m_i) {
-      const std::uint8_t* blk = w_expert +
+      const std::uint8_t* blk = base +
                                 static_cast<std::size_t>(w_row) * row_bytes +
                                 static_cast<std::size_t>(kb / 8) *
                                     BlockBytes<kQ>();
@@ -1080,7 +1115,7 @@ __launch_bounds__(kThreads) __global__
     const auto stage = [&]<int J>(int sb) {
       constexpr int kSet = J % kSets;
       const int kb = sb * 8 + J;
-      if constexpr (ValuesPerBlock<kQ>() < 256) {
+      if constexpr (ValuesPerBlock<kQ>() < 256 || kQ == kPackedQ2) {
         // A k that is a multiple of 64 but not of 256 ends mid-chunk.
         if (kb >= num_steps) return;
       }
@@ -1177,7 +1212,7 @@ __launch_bounds__(kThreads) __global__
       FetchCR<kQ>(row_c, 0, part, rcr);
     }
   } else {
-    raw = fetch_w(0);
+    raw = fetch_w(0, w_expert);
   }
   uint4 act[kActPer];
   fetch_x(0, act);
@@ -1215,7 +1250,7 @@ __launch_bounds__(kThreads) __global__
                       (kb + 1) % 8, part, rcr);
         }
       } else {
-        raw = fetch_w(kb + 1);
+        raw = fetch_w(kb + 1, w_expert);
       }
       fetch_x(kb + 1, act);
     }
@@ -1424,7 +1459,8 @@ __launch_bounds__(kThreads) __global__
   const auto fetch_x = [&](int sb, uint4* a) {
 #pragma unroll
     for (int i = 0; i < kActPer; ++i) {
-      a[i] = act_src[i] != nullptr
+      a[i] = act_src[i] != nullptr &&
+                     (kQ != kPackedQ2 || static_cast<std::size_t>(sb) * 256 + (i * kThreads + tid) % 32 * 8 < k)
                  ? *reinterpret_cast<const uint4*>(
                        act_src[i] + static_cast<std::size_t>(sb) * 256)
                  : make_uint4(0u, 0u, 0u, 0u);
@@ -1869,7 +1905,12 @@ void LaunchTile(dim3 grid, const std::uint8_t* wb, const __half* x,
                 const std::int32_t* rows_in, const std::int32_t* rows_out,
                 __half* out, std::size_t m, std::size_t k, hipStream_t stream,
                 const float* expert_scale = nullptr) {
-  if (g_reference_layout) {
+  if constexpr ((kQ & kKqPacked16) != 0) {
+    hipLaunchKernelGGL(
+        (KqRoutedF16Kernel<kQ, BN, false, LayoutRows(BN), true, true, true, 2, kScaled>),
+        grid, dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds, rows_in,
+        rows_out, out, m, k, nullptr, 0, expert_scale);
+  } else if (g_reference_layout) {
     hipLaunchKernelGGL(
         (KqRoutedF16Kernel<kQ, BN, false, 8, false, false, false, 1,
                            kScaled>),
@@ -2015,6 +2056,10 @@ int DenseTile(std::size_t n, std::size_t m, std::size_t k, int qtype) {
   if (g_dense_tile != 0) {
     return g_dense_tile;
   }
+  // Q5_K loads its bytes as Q6_K does and takes the same tiles.
+  if (qtype == kQ5K) {
+    qtype = kQ6K;
+  }
   struct Band {
     std::size_t row_blocks, k, n_hi;
     int qtype, tile;
@@ -2097,7 +2142,14 @@ void LaunchDense(const std::uint8_t* wb, const __half* x, float* out,
 }
 
 bool TypeServed(int qtype) {
-  switch (qtype) {
+  switch (PackedFamily(qtype)) {
+    case kPackedIQ1:
+    case kPackedIQ2:
+    case kPackedIQ3XXS:
+    case kPackedIQ3S:
+    case kPackedIQ4:
+    case kPackedQ3:
+    case kPackedQ2:
     case kQ4_0:
     case kQ4_1:
     case kQ5_0:
@@ -2120,6 +2172,7 @@ bool KLegalForType(int qtype, std::size_t k) {
   if (k == 0) {
     return false;
   }
+  if ((qtype & kKqPacked16) && qtype != kPackedQ2) return k % 256 == 0;
   if (qtype == kQ4K || qtype == kQ6K || qtype == kQ5K || qtype == kIQ4XS) {
     return k % 256 == 0;
   }
@@ -2140,7 +2193,14 @@ bool LaunchRoutedByType(int qtype, const void* w, const __half* x,
     return Launch<T, kScaled>(w, x, tiles, n_tiles, tile_rows,         \
                               pad_bounds, rows_in, rows_out, out, m, k, \
                               stream, expert_scale)
-  switch (qtype) {
+  switch (PackedFamily(qtype)) {
+    KQ_ROUTED_CASE(kPackedIQ1);
+    KQ_ROUTED_CASE(kPackedIQ2);
+    KQ_ROUTED_CASE(kPackedIQ3XXS);
+    KQ_ROUTED_CASE(kPackedIQ3S);
+    KQ_ROUTED_CASE(kPackedIQ4);
+    KQ_ROUTED_CASE(kPackedQ3);
+    KQ_ROUTED_CASE(kPackedQ2);
     KQ_ROUTED_CASE(kQ4_0);
     KQ_ROUTED_CASE(kQ4_1);
     KQ_ROUTED_CASE(kQ5_0);
@@ -2204,7 +2264,14 @@ bool LaunchRegByType(int qtype, const void* w, const __half* x,
                          expert_scale);                                      \
     }                                                                        \
     break
-  switch (qtype) {
+  switch (PackedFamily(qtype)) {
+    KQ_REG_CASE(kPackedIQ1);
+    KQ_REG_CASE(kPackedIQ2);
+    KQ_REG_CASE(kPackedIQ3XXS);
+    KQ_REG_CASE(kPackedIQ3S);
+    KQ_REG_CASE(kPackedIQ4);
+    KQ_REG_CASE(kPackedQ3);
+    KQ_REG_CASE(kPackedQ2);
     KQ_REG_CASE(kQ4_0);
     KQ_REG_CASE(kQ4_1);
     KQ_REG_CASE(kQ5_0);
@@ -2251,6 +2318,24 @@ bool LaunchDenseByType(int qtype, const std::uint8_t* wb, const __half* x,
   return hipGetLastError() == hipSuccess;
 }
 
+// Four adjacent halves per lane. The up projection becomes the down input.
+__global__ void RoutedSwigluHalfKernel(const __half* __restrict__ gate,
+                                       __half* __restrict__ up,
+                                       std::size_t vectors) {
+  using v4h = __attribute__((__vector_size__(4 * sizeof(_Float16)))) _Float16;
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= vectors) return;
+  const v4h g = reinterpret_cast<const v4h*>(gate)[i];
+  v4h u = reinterpret_cast<const v4h*>(up)[i];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float x = g[j];
+    u[j] = static_cast<_Float16>((x / (1.0f + expf(-x))) * float(u[j]));
+  }
+  reinterpret_cast<v4h*>(up)[i] = u;
+}
+
 template<int kQ>
 void DecodeRowHost(const std::uint8_t* p, std::size_t k, float* out) {
   const std::size_t chunks = (k + 255) / 256;
@@ -2281,6 +2366,30 @@ extern "C" int superroc_kq_routed_supported(int qtype, std::uint32_t tile_rows,
                  KLegalForType(qtype, k)
              ? 1
              : 0;
+}
+
+extern "C" int superroc_kq_routed_pair_f16(
+    int qtype, const void* gate, const void* up, const __half* x,
+    const std::int32_t* tiles, std::uint32_t n_tiles,
+    const std::int32_t* pad_bounds, const std::int32_t* rows_in,
+    const std::int32_t* rows_out, __half* out, std::size_t m, std::size_t k,
+    hipStream_t stream, __half* gate_scratch, std::size_t rows) {
+  constexpr int bn = 128;
+  if (!superroc_kq_routed_supported(qtype, bn, m, k)) return 1;
+  if (!n_tiles) return 0;
+  if (!gate_scratch || !rows) return 1;
+  const auto project = [&](const void* weights, __half* dst) {
+    return superroc_kq_routed_f16(qtype, weights, x, tiles, n_tiles, bn,
+                                  pad_bounds, rows_in, rows_out, dst, m, k,
+                                  stream);
+  };
+  if (project(gate, gate_scratch) || project(up, out)) return 1;
+  // Supported widths are multiples of kBM, so every vector is complete.
+  const std::size_t vectors = rows * (m / 4);
+  hipLaunchKernelGGL(RoutedSwigluHalfKernel,
+                     dim3((vectors + kThreads - 1) / kThreads),
+                     dim3(kThreads), 0, stream, gate_scratch, out, vectors);
+  return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
 extern "C" int superroc_kq_routed_f16(int qtype, const void* w,
@@ -2382,6 +2491,7 @@ int g_forms_on = -1;
 /// nothing; types without a measurement keep the tile kernel too.
 int MeasuredForm(int qtype, std::uint32_t max_rows, std::size_t m,
                  std::size_t k) {
+  if (qtype & kKqPacked16) return max_rows <= 32 ? 2 : 1;
   switch (qtype) {
     case kQ4K:
     case kQ5K:

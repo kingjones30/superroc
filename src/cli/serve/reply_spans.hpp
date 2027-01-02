@@ -5,10 +5,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "src/core/thought_quotes.hpp"
 
 namespace superroc::server {
 
@@ -36,6 +40,10 @@ struct ReplySpans {
   std::vector<std::string> answer_ends;
   /// A thought may open inside an answer, not only at the start of the reply.
   bool reopens{false};
+  /// Set where the thought may quote its own end:
+  /// `SamplingConfig::thought_tags` of the request. The text of the reply marks
+  /// such an end.
+  std::shared_ptr<const sampling::ThoughtTags> quotes{};
 
   /// Whether the reply can hold anything but answer text.
   [[nodiscard]] bool may_think() const {
@@ -170,14 +178,18 @@ private:
 /// How many tokens of a reply are thinking: the ones that begin inside a
 /// thought, its tags not counted. `text_of` gives the text of one token. A
 /// thought that mentions a call tag and goes on ends at its own end tag.
+/// `thought_end`: the scheduler found the end of the first thought in the last
+/// one of that many tokens; 0 when it did not look.
 template<typename Token, typename TextOf>
 [[nodiscard]] std::size_t CountThinkingTokens(ReplySpans spans,
                                               const std::vector<Token>& tokens,
-                                              const TextOf& text_of) {
+                                              const TextOf& text_of,
+                                              std::size_t thought_end = 0) {
   const auto calls = std::exchange(spans.call_starts, {});
   ReplySpanReader reader(spans);
   if (reader.settled())
     return 0;
+  sampling::ThoughtQuotes quotes(spans.quotes);
   std::size_t count = 0;
   std::string pending;
   // Where the tokens whose part is not known yet begin in `pending`.
@@ -196,9 +208,15 @@ template<typename Token, typename TextOf>
         return;
     }
   };
+  std::size_t read_tokens = 0;
   for (const auto& token : tokens) {
+    ++read_tokens;
     begins.push_back(pending.size());
-    pending += text_of(token);
+    const auto text = text_of(token);
+    const auto marked = quotes.inside()
+                            ? quotes.Read(text, read_tokens == thought_end)
+                            : std::optional<std::string>();
+    pending += marked ? std::string_view(*marked) : std::string_view(text);
     read(false);
     if (reader.settled())
       return count;
@@ -208,7 +226,7 @@ template<typename Token, typename TextOf>
     // The thought never closed: a call ended it.
     spans.thought_ends.insert(spans.thought_ends.end(), calls.begin(),
                               calls.end());
-    return CountThinkingTokens(std::move(spans), tokens, text_of);
+    return CountThinkingTokens(std::move(spans), tokens, text_of, thought_end);
   }
   return count;
 }

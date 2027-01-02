@@ -1239,9 +1239,15 @@ void QwenGpuExecutor::LaunchPromptRowHead(const float* values) {
   const auto& config = weights_.config;
   LaunchRMSNorm(values, static_cast<const float*>(weights_.output_norm.data),
                 arena_.d_normed, config.hidden_size, 1e-6F, arena_.stream);
-  LaunchGEMV(weights_.output.data, weights_.output.type, arena_.d_normed,
-             arena_.d_logits, config.vocab_size, config.hidden_size,
-             arena_.stream);
+  if (IsDenseFp5(weights_.output.type)) {
+    DenseFp5Rows(weights_.output.data, arena_.d_normed, arena_.d_logits, 1,
+                 config.vocab_size, config.hidden_size, arena_.stream,
+                 "prompt output");
+  } else {
+    LaunchGEMV(weights_.output.data, weights_.output.type, arena_.d_normed,
+               arena_.d_logits, config.vocab_size, config.hidden_size,
+               arena_.stream);
+  }
 }
 
 tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
@@ -1383,10 +1389,10 @@ detail::PromptPass QwenGpuExecutor::QwenPromptPass(
         if (!fp4w::Fp4DenseF16Gemm(
                 w.data, static_cast<const __half*>(bf16_input), output,
                 batch_size, m, k, fast, arena_.stream)) {
-          std::fprintf(stderr,
-                       "sq1: Fp4DenseF16Gemm declined batch=%zu m=%zu k=%zu\n",
-                       batch_size, m, k);
-          std::abort();
+          throw std::runtime_error(
+              "the 4-bit prompt kernel declined a product of " +
+              std::to_string(batch_size) + " rows, " + std::to_string(m) +
+              " x " + std::to_string(k));
         }
         return;
       }
@@ -1400,9 +1406,14 @@ detail::PromptPass QwenGpuExecutor::QwenPromptPass(
          .m = m,
          .k = k,
          .mode = models::qwen::QwenGemmMode::kHipPrefill});
-    if (!resolution.accepted()) {
-      std::abort();
-    }
+    const auto unread = [&] {
+      return std::runtime_error("the model stores a matrix in number format " +
+                                std::to_string(static_cast<int>(w.type)) +
+                                ", which this model's prompt path does not "
+                                "read");
+    };
+    if (!resolution.accepted())
+      throw unread();
     switch (resolution.route) {
       case models::qwen::QwenGemmRoute::kHipPrefillBf16Fp32:
         // Preserve FP32 activation precision and a fixed reduction order.
@@ -1453,7 +1464,7 @@ detail::PromptPass QwenGpuExecutor::QwenPromptPass(
         return;
       }
       default:
-        std::abort();
+        throw unread();
     }
   };
 

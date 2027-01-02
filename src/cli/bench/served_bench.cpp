@@ -44,6 +44,7 @@ bool BenchRunsServed(std::string_view architecture,
     return false;
   switch (family->id) {
     case ModelFamilyId::kGemma4:
+    case ModelFamilyId::kHy4Flash:
     case ModelFamilyId::kNemoChonk:
     case ModelFamilyId::kRaon1:
     case ModelFamilyId::kBailingMoe3:

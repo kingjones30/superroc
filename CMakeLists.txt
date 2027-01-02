@@ -92,6 +92,7 @@ add_subdirectory(src/models/qwen38_flash_next)
 
 # NemoChonk model package (config, CPU reference, ROCm kernels).
 add_subdirectory(src/models/nemochonk)
+add_subdirectory(src/models/hy4_flash)
 
 # Ling-3.0-Flash (bailingmoe3) — model-private scalar CPU oracle.
 add_subdirectory(src/models/ling3)
@@ -228,6 +229,7 @@ add_library(superroc_core STATIC
   src/core/hip/hipblaslt_plan_database.cpp
   src/core/quant/ggml_dequant.cpp
   src/core/quant/ggml_gemm.cpp
+  src/core/quant/packed16.cpp
 )
 target_include_directories(superroc_core PUBLIC ${CMAKE_SOURCE_DIR})
 target_compile_definitions(superroc_core PRIVATE
@@ -237,6 +239,8 @@ target_link_libraries(superroc_core PUBLIC ICU::uc ICU::i18n Threads::Threads
   PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl OpenSSL::Crypto)
 
 add_subdirectory(src/models/qwen)
+add_subdirectory(src/models/minicpmo/vision)
+target_sources(superroc_core PRIVATE src/models/minicpmo/prompt.cpp)
 add_subdirectory(src/models/inkling2)
 add_subdirectory(src/models/qwen_image_21)
 
@@ -255,8 +259,10 @@ add_executable(minicpm5_tokenize
   tests/minicpm5_tokenize.cpp
   src/models/qwen/tokenizer.cpp
   src/core/gguf_reader.cpp
+  src/core/host_memory.cpp
   src/core/rocm_fp4/fp4_steps.cpp
-  src/core/quant/ggml_dequant.cpp)
+  src/core/quant/ggml_dequant.cpp
+  src/core/quant/packed16.cpp)
 target_include_directories(minicpm5_tokenize PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(minicpm5_tokenize PRIVATE ICU::uc ICU::i18n Threads::Threads)
 
@@ -282,8 +288,10 @@ add_executable(north_tokenize
   tests/north_tokenize.cpp
   src/models/qwen/tokenizer.cpp
   src/core/gguf_reader.cpp
+  src/core/host_memory.cpp
   src/core/rocm_fp4/fp4_steps.cpp
-  src/core/quant/ggml_dequant.cpp)
+  src/core/quant/ggml_dequant.cpp
+  src/core/quant/packed16.cpp)
 target_include_directories(north_tokenize PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(north_tokenize PRIVATE ICU::uc ICU::i18n Threads::Threads)
 
@@ -342,7 +350,7 @@ add_library(superroc_llm_cli STATIC
   src/cli/bench/served_bench.cpp
   src/cli/prompt/prompt.cpp)
 target_link_libraries(superroc_llm_cli PUBLIC superroc_core
-  PRIVATE superroc_diagnostics)
+  superroc_recipe_drafter PRIVATE superroc_diagnostics)
 if(ENGINE_ENABLE_HIP)
   target_link_libraries(superroc_llm_cli PUBLIC superroc_deepseek_v4_flash
     superroc_qwen38_flash_next)
@@ -440,7 +448,7 @@ set(SUPERROC_RAON1_TEXT_RUNNER_SOURCE)
 if(ENGINE_ENABLE_HIP)
   list(APPEND SUPERROC_SERVE_TEXT_SOURCES
     ${PROJECT_SOURCE_DIR}/src/cli/serve/raon1_text_runner.cpp)
-  list(APPEND SUPERROC_SERVE_TEXT_LIBRARIES superroc_raon1_gpu)
+  list(APPEND SUPERROC_SERVE_TEXT_LIBRARIES superroc_raon1_gpu superroc_minicpmo_speech superroc_qwen3_asr)
   set(SUPERROC_RAON1_TEXT_RUNNER_SOURCE
     ${PROJECT_SOURCE_DIR}/src/cli/serve/raon1_text_runner.cpp)
 endif()
@@ -473,6 +481,16 @@ if(ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/cli/serve/nemochonk_text_runner.cpp)
 endif()
 
+# Hy4 Flash (hy_v4_flash), ROCm-only like NemoChonk.
+set(SUPERROC_HY4_TEXT_RUNNER_SOURCE)
+if(ENGINE_ENABLE_HIP)
+  list(APPEND SUPERROC_SERVE_TEXT_SOURCES
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/hy4_text_runner.cpp)
+  list(APPEND SUPERROC_SERVE_TEXT_LIBRARIES superroc_hy4_flash)
+  set(SUPERROC_HY4_TEXT_RUNNER_SOURCE
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/hy4_text_runner.cpp)
+endif()
+
 add_executable(superroc
   src/cli/main.cpp
   src/cli/gpu_runtime.cpp
@@ -501,6 +519,7 @@ add_executable(superroc
   ${SUPERROC_RAON1_TEXT_RUNNER_SOURCE}
   ${SUPERROC_GEMMA4_TEXT_RUNNER_SOURCE}
   ${SUPERROC_NEMOCHONK_TEXT_RUNNER_SOURCE}
+  ${SUPERROC_HY4_TEXT_RUNNER_SOURCE}
   src/eval/http_client.cpp
 )
 target_link_libraries(superroc PRIVATE superroc_cache superroc_diagnostics superroc_core superroc_llm_cli superroc_http superroc_recipe superroc_fetch CURL::libcurl)
@@ -622,6 +641,16 @@ endif()
 
 # CTest integration
 include(CTest)
+add_subdirectory(src/models/minicpmo/audio)
+if(ENGINE_ENABLE_HIP)
+  target_sources(superroc_core PRIVATE src/models/minicpmo/media.cpp)
+  target_link_libraries(superroc_core PRIVATE superroc_minicpmo_audio)
+endif()
+add_subdirectory(src/models/minicpmo/speech)
+if(ENGINE_ENABLE_HIP)
+  target_sources(superroc_minicpmo_speech PRIVATE src/models/minicpmo/voice.cpp)
+  target_link_libraries(superroc_minicpmo_speech PRIVATE superroc_qwen3_asr)
+endif()
 
 # Test assertions remain active when model code uses production optimization.
 if (BUILD_TESTING)
@@ -641,6 +670,9 @@ if (BUILD_TESTING)
   target_link_libraries(cache_disk_faults PRIVATE ${CMAKE_DL_LIBS})
 
   add_subdirectory(tests/models/qwen)
+  add_subdirectory(tests/models/minicpmo/vision)
+  add_subdirectory(tests/models/minicpmo/prompt)
+  add_subdirectory(tests/models/minicpmo/voice)
   add_subdirectory(tests/models/qwen27b)
   add_subdirectory(tests/models/flint)
   add_subdirectory(tests/models/inkling2)
@@ -715,6 +747,11 @@ if (BUILD_TESTING)
   add_test(NAME recipe_test
     COMMAND recipe_test ${CMAKE_CURRENT_SOURCE_DIR}/docs/models)
   set_tests_properties(recipe_test PROPERTIES LABELS "cpu;cli")
+
+  add_executable(recipe_drafter_test tests/cli/recipe_drafter_test.cpp)
+  target_link_libraries(recipe_drafter_test PRIVATE superroc_recipe_drafter)
+  add_test(NAME recipe_drafter_test COMMAND recipe_drafter_test)
+  set_tests_properties(recipe_drafter_test PROPERTIES LABELS "cpu;cli")
 
   add_executable(tune_test tests/cli/tune_test.cpp)
   target_link_libraries(tune_test PRIVATE superroc_recipe)
@@ -873,6 +910,11 @@ if (BUILD_TESTING)
   target_link_libraries(model_family_test PRIVATE superroc_core)
   add_test(NAME model_family_test COMMAND model_family_test)
   set_tests_properties(model_family_test PROPERTIES LABELS "cpu;core")
+  add_executable(flint_mirrored_ring_test tests/core/flint_mirrored_ring_test.cpp)
+  target_include_directories(flint_mirrored_ring_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+  add_test(NAME flint_mirrored_ring_test COMMAND flint_mirrored_ring_test)
+  set_tests_properties(flint_mirrored_ring_test PROPERTIES LABELS "cpu;core")
 
   # The cross-session batched-decode advertisement decision (no GPU).
   add_executable(batched_decode_plan_test
@@ -890,6 +932,10 @@ if (BUILD_TESTING)
   add_test(NAME gpu_iommu_test COMMAND gpu_iommu_test)
   set_tests_properties(gpu_iommu_test PROPERTIES LABELS "cpu;hip;core")
 
+  add_executable(thought_quotes_test tests/core/thought_quotes_test.cpp)
+  target_link_libraries(thought_quotes_test PRIVATE superroc_core)
+  add_test(NAME thought_quotes_test COMMAND thought_quotes_test)
+  set_tests_properties(thought_quotes_test PROPERTIES LABELS "cpu;sampling")
   add_executable(answer_watch_test tests/core/answer_watch_test.cpp)
   target_link_libraries(answer_watch_test PRIVATE superroc_core)
   add_test(NAME answer_watch_test COMMAND answer_watch_test)
@@ -946,7 +992,7 @@ if (BUILD_TESTING)
     src/models/deepseek_v4_flash/tool_calls.cpp
     src/models/gemma4/reasoning.cpp
   )
-  target_link_libraries(openai_chat_test PRIVATE superroc_core)
+  target_link_libraries(openai_chat_test PRIVATE superroc_core superroc_qwen3_asr)
   add_test(NAME openai_chat_test COMMAND openai_chat_test)
   set_tests_properties(openai_chat_test PROPERTIES
     LABELS "cpu;server;api;openai;streaming;tools")
@@ -962,7 +1008,7 @@ if (BUILD_TESTING)
     src/models/deepseek_v4_flash/tool_calls.cpp
     src/models/gemma4/reasoning.cpp
   )
-  target_link_libraries(openai_chat_cut_test PRIVATE superroc_core)
+  target_link_libraries(openai_chat_cut_test PRIVATE superroc_core superroc_qwen3_asr)
   add_test(NAME openai_chat_cut_test COMMAND openai_chat_cut_test)
   set_tests_properties(openai_chat_cut_test PROPERTIES
     LABELS "cpu;server;api;openai;streaming;tools")
@@ -988,7 +1034,7 @@ if (BUILD_TESTING)
     src/models/deepseek_v4_flash/tool_calls.cpp
     src/models/gemma4/reasoning.cpp
   )
-  target_link_libraries(reply_split_test PRIVATE superroc_core)
+  target_link_libraries(reply_split_test PRIVATE superroc_core superroc_qwen3_asr)
   add_test(NAME reply_split_test COMMAND reply_split_test)
   set_tests_properties(reply_split_test PROPERTIES
     LABELS "cpu;server;api;openai;streaming;tools")
@@ -1006,7 +1052,7 @@ if (BUILD_TESTING)
     src/models/deepseek_v4_flash/tool_calls.cpp
     src/models/gemma4/reasoning.cpp
   )
-  target_link_libraries(subagent_api_test PRIVATE superroc_core)
+  target_link_libraries(subagent_api_test PRIVATE superroc_core superroc_qwen3_asr)
   add_test(NAME subagent_api_test COMMAND subagent_api_test)
   set_tests_properties(subagent_api_test PROPERTIES
     LABELS "cpu;server;api;subagents")
@@ -1023,7 +1069,7 @@ if (BUILD_TESTING)
     src/models/deepseek_v4_flash/tool_calls.cpp
     src/models/gemma4/reasoning.cpp
   )
-  target_link_libraries(chat_duplicates_test PRIVATE superroc_core)
+  target_link_libraries(chat_duplicates_test PRIVATE superroc_core superroc_qwen3_asr)
   add_test(NAME chat_duplicates_test COMMAND chat_duplicates_test)
   set_tests_properties(chat_duplicates_test PROPERTIES
     LABELS "cpu;server;api;subagents")
@@ -1031,7 +1077,7 @@ if (BUILD_TESTING)
     tests/cli/completion_set_test.cpp
     src/cli/serve/completion_set.cpp
   )
-  target_link_libraries(completion_set_test PRIVATE superroc_core)
+  target_link_libraries(completion_set_test PRIVATE superroc_core superroc_qwen3_asr)
   add_test(NAME completion_set_test COMMAND completion_set_test)
   set_tests_properties(completion_set_test PROPERTIES
     LABELS "cpu;server;api")
@@ -1047,7 +1093,7 @@ if (BUILD_TESTING)
     src/models/deepseek_v4_flash/tool_calls.cpp
     src/models/gemma4/reasoning.cpp
   )
-  target_link_libraries(local_api_test PRIVATE superroc_core)
+  target_link_libraries(local_api_test PRIVATE superroc_core superroc_qwen3_asr)
   add_test(NAME local_api_test COMMAND local_api_test)
   set_tests_properties(local_api_test PROPERTIES
     LABELS "cpu;server;api")
@@ -1063,7 +1109,7 @@ if (BUILD_TESTING)
     src/models/deepseek_v4_flash/tool_calls.cpp
     src/models/gemma4/reasoning.cpp
   )
-  target_link_libraries(text_tools_api_test PRIVATE superroc_core)
+  target_link_libraries(text_tools_api_test PRIVATE superroc_core superroc_qwen3_asr)
   add_test(NAME text_tools_api_test COMMAND text_tools_api_test)
   set_tests_properties(text_tools_api_test PROPERTIES
     LABELS "cpu;server;api")
@@ -1080,7 +1126,7 @@ if (BUILD_TESTING)
     src/models/deepseek_v4_flash/tool_calls.cpp
     src/models/gemma4/reasoning.cpp
   )
-  target_link_libraries(orchestration_test PRIVATE superroc_core)
+  target_link_libraries(orchestration_test PRIVATE superroc_core superroc_qwen3_asr)
   add_test(NAME orchestration_test COMMAND orchestration_test)
   set_tests_properties(orchestration_test PROPERTIES
     LABELS "cpu;server;api;orchestrations")
@@ -1103,7 +1149,7 @@ if (BUILD_TESTING)
     src/models/deepseek_v4_flash/chat_template.cpp
     src/models/deepseek_v4_flash/tool_calls.cpp
   )
-  target_link_libraries(gemma4_tool_parse_test PRIVATE superroc_core)
+  target_link_libraries(gemma4_tool_parse_test PRIVATE superroc_core superroc_qwen3_asr)
   add_test(NAME gemma4_tool_parse_test COMMAND gemma4_tool_parse_test)
   set_tests_properties(gemma4_tool_parse_test PROPERTIES
     LABELS "cpu;server;api;openai;streaming;tools;gemma4")
@@ -1263,7 +1309,8 @@ if (BUILD_TESTING)
   add_test(NAME check_dependencies_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_dependencies_test.py)
-  set_tests_properties(check_dependencies_test PROPERTIES
+  add_test(NAME bundle_rocm_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/bundle_rocm_test.py)
+  set_tests_properties(check_dependencies_test bundle_rocm_test PROPERTIES
     LABELS "cpu;tools" TIMEOUT 30)
 
   add_test(NAME check_pr_title_test
@@ -1337,6 +1384,7 @@ if (BUILD_TESTING)
   add_subdirectory(tests/models/deepseek_v4_flash)
   add_subdirectory(tests/models/qwen38_flash_next)
   add_subdirectory(tests/models/nemochonk)
+  add_subdirectory(tests/models/hy4_flash)
 
   # One contract for every chat family's system and developer messages. The
   # renderers are plain sources, so no engine library is needed for them.
@@ -1679,6 +1727,12 @@ if (BUILD_TESTING)
   set_tests_properties(gguf_qwen_moe_expert_repack_test
     PROPERTIES LABELS "cpu;core;gguf")
 
+  add_executable(gguf_convert_test tests/core/gguf_convert_test.cpp)
+  target_link_libraries(gguf_convert_test PRIVATE superroc_core)
+
+  add_test(NAME gguf_convert_test COMMAND gguf_convert_test)
+  set_tests_properties(gguf_convert_test PROPERTIES LABELS "cpu;core;gguf")
+
   add_executable(minimax_h3_runtime_test
     tests/models/minimax_h3_runtime_test.cpp)
   target_link_libraries(minimax_h3_runtime_test PRIVATE superroc_core)
@@ -1785,6 +1839,11 @@ if (BUILD_TESTING)
 
   add_test(NAME ggml_dequant_test COMMAND ggml_dequant_test)
   set_tests_properties(ggml_dequant_test PROPERTIES LABELS "cpu;core;quant")
+
+  add_executable(packed16_test tests/core/packed16_test.cpp)
+  target_link_libraries(packed16_test PRIVATE superroc_core)
+  add_test(NAME packed16_test COMMAND packed16_test)
+  set_tests_properties(packed16_test PROPERTIES LABELS "cpu;core;quant")
 
   add_executable(rocmfp4_oracle_test tests/core/rocmfp4_oracle_test.cpp)
   target_link_libraries(rocmfp4_oracle_test PRIVATE superroc_core)

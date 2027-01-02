@@ -11,6 +11,7 @@
 
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -191,26 +192,31 @@ std::vector<std::uint8_t> WriteGguf(const std::vector<Kv>& kv,
 
 void BaseKv(std::vector<Kv>& kv, std::uint32_t n_expert, std::uint32_t n_used,
             std::uint32_t ff, std::uint32_t shexp) {
-  AddStr(kv, "general.architecture", "qwen35moe");
+  const std::string arch = n_expert == 0 ? "qwen35" : "qwen35moe";
+  AddStr(kv, "general.architecture", arch);
   AddU32(kv, "general.alignment", 32);
-  AddU32(kv, "qwen35moe.block_count", 4);
-  AddU32(kv, "qwen35moe.embedding_length", 32);
-  AddU32(kv, "qwen35moe.expert_count", n_expert);
-  AddU32(kv, "qwen35moe.expert_used_count", n_used);
-  AddU32(kv, "qwen35moe.expert_feed_forward_length", ff);
-  AddU32(kv, "qwen35moe.expert_shared_feed_forward_length", shexp);
-  AddU32(kv, "qwen35moe.attention.head_count", 2);
-  AddU32(kv, "qwen35moe.attention.head_count_kv", 1);
-  AddU32(kv, "qwen35moe.attention.key_length", 16);
-  AddU32(kv, "qwen35moe.context_length", 128);
-  AddU32(kv, "qwen35moe.full_attention_interval", 4);
-  AddU32(kv, "qwen35moe.rope.dimension_count", 4);
-  AddF32(kv, "qwen35moe.rope.freq_base", 10000.0F);
-  AddU32(kv, "qwen35moe.ssm.conv_kernel", 4);
-  AddU32(kv, "qwen35moe.ssm.state_size", 128);
-  AddU32(kv, "qwen35moe.ssm.group_count", 1);
-  AddU32(kv, "qwen35moe.ssm.time_step_rank", 1);
-  AddU32(kv, "qwen35moe.ssm.inner_size", 128);
+  AddU32(kv, arch + ".block_count", 4);
+  AddU32(kv, arch + ".embedding_length", 32);
+  if (n_expert == 0) {
+    AddU32(kv, arch + ".feed_forward_length", ff);
+  } else {
+    AddU32(kv, arch + ".expert_count", n_expert);
+    AddU32(kv, arch + ".expert_used_count", n_used);
+    AddU32(kv, arch + ".expert_feed_forward_length", ff);
+    AddU32(kv, arch + ".expert_shared_feed_forward_length", shexp);
+  }
+  AddU32(kv, arch + ".attention.head_count", 2);
+  AddU32(kv, arch + ".attention.head_count_kv", 1);
+  AddU32(kv, arch + ".attention.key_length", 16);
+  AddU32(kv, arch + ".context_length", 128);
+  AddU32(kv, arch + ".full_attention_interval", 4);
+  AddU32(kv, arch + ".rope.dimension_count", 4);
+  AddF32(kv, arch + ".rope.freq_base", 10000.0F);
+  AddU32(kv, arch + ".ssm.conv_kernel", 4);
+  AddU32(kv, arch + ".ssm.state_size", 128);
+  AddU32(kv, arch + ".ssm.group_count", 1);
+  AddU32(kv, arch + ".ssm.time_step_rank", 1);
+  AddU32(kv, arch + ".ssm.inner_size", 128);
 }
 
 std::string BindFile(const std::vector<std::uint8_t>& bytes, const char* path) {
@@ -236,7 +242,8 @@ std::string BindFile(const std::vector<std::uint8_t>& bytes, const char* path) {
   return "";
 }
 
-void AddTrunk(std::vector<Tensor>& ts, bool swap_gate_dims) {
+void AddTrunk(std::vector<Tensor>& ts, bool swap_gate_dims,
+              bool dense = false) {
   constexpr std::uint64_t H = 32;
   constexpr std::uint64_t FF = 8;
   constexpr std::uint64_t SH = 8;
@@ -247,9 +254,12 @@ void AddTrunk(std::vector<Tensor>& ts, bool swap_gate_dims) {
   constexpr std::uint64_t KV = 16;
   const std::uint16_t one = 0x3f80;  // BF16 1.0
   const std::uint16_t zero = 0;
-  AddF32Tensor(ts, "token_embd.weight", {H, 8});
+  const std::uint64_t vocab = dense ? 64 : 8;
+  AddF32Tensor(ts, "token_embd.weight", {H, vocab});
   AddF32Tensor(ts, "output_norm.weight", {H});
-  AddF32Tensor(ts, "output.weight", {H, 8});
+  if (!dense) {
+    AddF32Tensor(ts, "output.weight", {H, vocab});
+  }
   for (int layer = 0; layer < 4; ++layer) {
     const std::string p = "blk." + std::to_string(layer) + ".";
     AddF32Tensor(ts, p + "attn_norm.weight", {H});
@@ -272,6 +282,12 @@ void AddTrunk(std::vector<Tensor>& ts, bool swap_gate_dims) {
       AddF32Tensor(ts, p + "ssm_beta.weight", {H, 1});
       AddF32Tensor(ts, p + "ssm_norm.weight", {128});
       AddF32Tensor(ts, p + "ssm_out.weight", {INNER, H});
+    }
+    if (dense) {
+      AddF32Tensor(ts, p + "ffn_gate.weight", {H, FF});
+      AddF32Tensor(ts, p + "ffn_up.weight", {H, FF});
+      AddF32Tensor(ts, p + "ffn_down.weight", {FF, H});
+      continue;
     }
     AddF32Tensor(ts, p + "ffn_gate_inp.weight", {H, E});
     if (swap_gate_dims) {
@@ -375,6 +391,31 @@ int main() {
   Expect(waitpid(child, &status, 0) == child, "wait");
   Expect(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
          "null BF16 slice aborts");
+
+  {
+    std::vector<Kv> kv;
+    std::vector<Tensor> ts;
+    BaseKv(kv, 0, 0, 8, 0);
+    AddTrunk(ts, false, true);
+    constexpr auto fp5 = GgmlType::kQ5_0_ROCMFP5;
+    ts.push_back({"output.weight",
+                  {32, 64},
+                  static_cast<std::uint32_t>(fp5),
+                  std::vector<std::uint8_t>(
+                      superroc::quant::EncodedSizeBytes(fp5, 32 * 64))});
+    char path[] = "/tmp/qwen-output-fp5-XXXXXX";
+    const int fd = mkstemp(path);
+    Expect(fd >= 0, "create output test file");
+    close(fd);
+    const auto valid = BindFile(WriteGguf(kv, ts), path);
+    ts.back().dims = {64, 32};
+    const auto invalid = BindFile(WriteGguf(kv, ts), path);
+    unlink(path);
+    Expect(valid.empty(), "dense FP5 output: " + valid);
+    Expect(invalid.find("Tensor shape mismatch for output.weight") !=
+               std::string::npos,
+           "wrong FP5 output width: " + invalid);
+  }
 
   const char* cap_path = "/tmp/lkat-bf16-cap.gguf";
   const char* used_path = "/tmp/lkat-bf16-used.gguf";

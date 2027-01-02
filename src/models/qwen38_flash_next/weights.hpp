@@ -47,6 +47,7 @@ struct TensorRef {
   std::uint64_t file_offset{0};  ///< Byte offset inside the owning shard.
   std::uint32_t shard{0};        ///< Mapped region index in the reader.
   std::string_view name;
+  bool packed16{false};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] std::uint64_t ElementCount() const noexcept {
@@ -154,6 +155,17 @@ struct TwoLevelStacks {
     const core::GgufReader& reader, std::uint32_t block,
     std::uint64_t hidden_size, std::uint64_t expert_ff,
     std::uint64_t num_experts, std::string* error_msg = nullptr);
+
+/// First pass over the trunk bind: runs the same binder code in plan mode and
+/// returns the tensors a real bind would refuse for their type, each with the
+/// type the engine takes instead. Empty for files that bind as they are (and
+/// for files whose config does not parse: the real bind reports that error).
+[[nodiscard]] std::vector<core::GgufReader::TensorConversion> PlanConversions(
+    const core::GgufReader& reader);
+
+/// The same for the MTP draft file, planned against the trunk config.
+[[nodiscard]] std::vector<core::GgufReader::TensorConversion>
+PlanMtpConversions(const core::GgufReader& reader, const Config& trunk);
 
 struct ModelWeights {
   Config config;

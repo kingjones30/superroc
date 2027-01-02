@@ -66,8 +66,22 @@ def build(library):
             "labels": entry["labels"],
             "size": entry["size_gb"],
         }
+        for arg in entry["superroc_args"]:
+            if arg.startswith("@recipes/"):
+                check_recipe(arg[1:], entry["file"])
         model_args[entry["file"]] = entry["superroc_args"]
     return catalog, model_args
+
+
+def check_recipe(name, file):
+    """A shipped recipe (tools/lemonade/recipes) must be there and be made
+    for the file whose entry names it: the engine refuses another file."""
+    path = ROOT / "tools" / "lemonade" / name
+    with open(path) as fh:
+        model = json.load(fh)["model"]
+    if model != file:
+        raise SystemExit("%s is the recipe of %s, not of %s"
+                         % (name, model, file))
 
 
 def write_json(path, obj):

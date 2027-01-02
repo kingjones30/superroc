@@ -23,6 +23,7 @@
 #include "src/cli/serve/nemochonk_snapshot_size.hpp"
 #include "src/core/canonical.hpp"
 #include "src/core/gguf_identity.hpp"
+#include "src/core/hip_launch_check.hpp"
 #include "src/core/json_constraint.hpp"
 #include "src/models/nemochonk/vision/encoder.hpp"
 #include "src/models/qwen/tokenizer.hpp"
@@ -294,6 +295,7 @@ void NemochonkRunnerState::Invalidate() noexcept {
       copies->Start({});
     policy.Reset();
   }
+  hip_check::ForgetHandledError();
 }
 
 NemochonkTextRunner::NemochonkTextRunner(
@@ -429,19 +431,12 @@ std::vector<TextRunnerToken> NemochonkTextRunner::Render(
   // reasoning effort and the assistant framing, and writes every control
   // string as its vocabulary id (the tokenizer's pre-split rule does not
   // register them, so text would split them). The template is applied to
-  // plain messages. The shared sampler enforces JSON from token one, which
-  // works behind a closed thought only.
-  const bool format_first = FormatStartsReply(request);
-  if (request.response_format &&
-      (request.response_format != sampling::JsonConstraint::Object() ||
-       !format_first || !request.tools.empty() ||
-       std::ranges::any_of(request.messages, [](const auto& message) {
-         return !message.images.empty();
-       }))) {
+  // plain messages. The shared sampler enforces the format from token one,
+  // which works behind a closed thought only.
+  if (request.response_format && !FormatStartsReply(request))
     throw std::invalid_argument(
-        "nemochonk: response_format requires json_object, no wish to think, "
-        "text only and no tools");
-  }
+        "nemochonk: response_format works without a wish to think and without "
+        "tools");
   const auto options =
       tokenization::ResolveNemoChonkChatOptions(request.reasoning, true);
   std::string error;
@@ -453,7 +448,7 @@ std::vector<TextRunnerToken> NemochonkTextRunner::Render(
   std::vector<TextRunnerToken> tokens(ids->begin(), ids->end());
   // Behind an empty thought the reply starts as the answer. The two controls
   // are vocabulary ids, never their spelling.
-  if (format_first || ThinkingTurnedOff(request)) {
+  if (request.response_format || ThinkingTurnedOff(request)) {
     const auto prefill = tokenization::NemoChonkEmptyThinkPrefill();
     tokens.insert(tokens.end(), prefill.begin(), prefill.end());
   }
@@ -476,6 +471,8 @@ struct NemochonkPromptContext final : TextPromptContext {
   std::shared_ptr<const models::nemochonk::vision::Prompt> prompt;
   /// The tools a reply may call.
   std::vector<std::string> tools;
+  /// It has to call one of them.
+  bool call_required{false};
 };
 
 constexpr std::string_view kCallOpen = "[TOOL_CALLS]";
@@ -544,6 +541,8 @@ std::optional<TextPreparedPrompt> NemochonkTextRunner::PreparePrompt(
                                    images->identities.back().end());
     context->prompt = images;
     context->tools = CallableTools(request);
+    context->call_required =
+        request.tool_choice == ChatRequest::ToolChoice::kRequired;
     return TextPreparedPrompt{images->tokens, std::move(context), 0};
   }
   auto tokens = RenderAndTokenize(request);
@@ -556,6 +555,8 @@ std::optional<TextPreparedPrompt> NemochonkTextRunner::PreparePrompt(
   if (auto tools = CallableTools(request); !tools.empty()) {
     context = std::make_shared<NemochonkPromptContext>();
     context->tools = std::move(tools);
+    context->call_required =
+        request.tool_choice == ChatRequest::ToolChoice::kRequired;
   }
   return TextPreparedPrompt{std::move(*tokens), std::move(context), 0};
 }
@@ -682,6 +683,9 @@ void NemochonkTextRunner::SetPromptContext(
     images = image->prompt;
     calls = {image->tools, *tokenization::NemoChonkControlTokenId(kCallOpen),
              *tokenization::NemoChonkControlTokenId(kArgsOpen)};
+    if (image->call_required)
+      calls.Require(*tokenization::NemoChonkControlTokenId("[THINK]"),
+                    *tokenization::NemoChonkControlTokenId("[/THINK]"));
   }
   auto& s = RequireNemochonkState(state);
   s.session().SetImages(std::move(images));
@@ -815,8 +819,9 @@ TextDecodeSelection NemochonkTextRunner::SelectNext(
                                  std::move(logprobs)};
     }
   }
-  if (s.retained && sampler.CanUseUnmodifiedArgmax() &&
-      !sampler.logprobs_enabled() && sampler.CanSelectArgmax(*s.retained)) {
+  if (s.retained && !sampler.config().shapes_rows() &&
+      !sampler.logprobs_enabled() && !sampler.ForcedToken() &&
+      sampler.CanSelectArgmax(*s.retained)) {
     const auto token = *s.retained;
     if (s.stop_at_eos() && tokenizer_->IsStopToken(token))
       return TextDecodeSelection{true, 0, {}};
@@ -860,12 +865,10 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   // With no history-dependent controls, tentative sampling uses the same
   // distribution as ordinary generation. A rejected proposal leaves its
   // actual target draw pending for the next step, without consuming a
-  // second random value. While a thought is being watched every token depends
-  // on the ones before it; the answer behind it drafts like any other.
-  const bool stochastic = cfg.uses_random_sampling() && !cfg.shapes_rows() &&
-                          !cfg.penalties_enabled();
-  const bool plain = (sampler.CanUseUnmodifiedArgmax() || stochastic) &&
-                     !sampler.FollowsReasoning() &&
+  // second random value.
+  const bool alike = !cfg.shapes_rows() && !cfg.penalties_enabled();
+  const bool stochastic = cfg.uses_random_sampling() && alike;
+  const bool plain = (cfg.temperature == 0.0F ? alike : stochastic) &&
                      !sampler.ForcedToken().has_value() &&
                      !sampler.logprobs_enabled();
   using Clock = std::chrono::steady_clock;
@@ -894,13 +897,22 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
     return step;
   }
   step.selections.push_back(first);
+  // While a thought is being watched, its tokens decide what may follow them.
+  // A copy of the state reads each kept token: what it forces or refuses ends
+  // the round, and the next step starts there with the real state.
+  std::optional<sampling::SamplerState> follow;
+  if (plain && sampler.FollowsReasoning()) {
+    follow.emplace(sampler);
+    follow->Accept(first.token);
+  }
   const auto room = session.MaxContext() - session.Position();
   // A restored snapshot carries logits but no hidden frontier. A normal
   // step regenerates that row. Never draft from stale request state.
-  // A tool's name is written token by token (CallNames).
+  // A tool's name, and the opener of a required call, is written token by
+  // token (CallNames).
   const bool can_draft =
       (plain || watch) && !s.calls.Open() && !s.calls.Opens(first.token) &&
-      depth_ != 0 && !s.hidden.empty() &&
+      !(follow && follow->ForcedToken()) && depth_ != 0 && !s.hidden.empty() &&
       (draft_limit_ == 0 || session.Position() < draft_limit_);
   // SUPERROC_NEMO_VERIFY_KEEP checks two and three rows with fewer experts
   // than a plain step or a longer pass.
@@ -1071,6 +1083,8 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
   std::uint32_t accepted = 0;
   bool alternate = false;
   while (accepted + 1 < path) {
+    if (follow && follow->ForcedToken())
+      break;
     TextRunnerToken target;
     if (retain) {
       target = pass.argmax[accepted];
@@ -1101,6 +1115,9 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
         target = sampler.Sample(row);
       }
     }
+    // Drawn again from the same row without the tokens that are refused there.
+    if (follow && follow->IsBanned(target))
+      break;
     alternate = fork && accepted + 2 == path && target == sibling;
     if (!alternate && target != chain[accepted + 1]) {
       if (stochastic)
@@ -1114,6 +1131,8 @@ TextDecodeStep NemochonkTextRunner::DecodeStep(
     }
     step.selections.push_back(
         {false, target, tokenizer_->DecodeTokenCopy(target)});
+    if (follow)
+      follow->Accept(target);
     ++accepted;
     if (s.calls.Opens(target))
       break;

@@ -39,6 +39,24 @@ sha256: model `7084cbf2393915860ee3149834d7af58b53b40060444fe24c1229187c1bfeea4`
 Use release 0.22.6 or later: earlier releases could compute part of a prompt wrongly when another program used the GPU at
 the same time. 0.22.6 changes no figure on this page.
 
+## Quant types
+
+`qwen4exp` runs these GGUF tensor types as they are: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K (and the
+ROCmFP4/ROCmFP5 family builds). Experts in Q3_K, Q2_0, IQ1, IQ2, IQ3 and IQ4_XS are laid out anew once at load, without
+loss, at 4.6 bits a weight; the log says so in one `[load] packed ...` line. What is left (Q2_K, and IQ4_XS outside the
+experts), and an output matrix in Q5_K, is converted to Q8_0, with one `[load] converted ...` line.
+`SUPERROC_PACKED16=0` converts the experts to Q8_0 too.
+
+Files of others that were loaded and tested, with the memory they need on top of their size:
+
+| File | Extra memory |
+| --- | --- |
+| [Unsloth Dynamic 3.5](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) UD-Q4_K_XL | none |
+| Unsloth Dynamic 3.5 UD-IQ3_S | 2.8 GiB |
+| [GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) IQ2_S | 9.2 GiB |
+| GSQ-RCO Q4_K_S | 1.9 GiB |
+| GSQ-RCO Q3_K_XXS (87 of its tensors are Q2_K) | 25.2 GiB |
+
 ## Serve
 
 ```sh

@@ -2,6 +2,7 @@
 // HIP adapters for the llama.cpp-derived quantized kernels. See VENDOR.md.
 #include "qfn_mmq_prelude.h"
 #include "../hc48.hpp"
+#include "../routed_codes.hpp"
 #include "src/core/rocm_fp4/fp4_steps.hpp"
 namespace qfn_mmq {
 #include "qfn_mmq.h"
@@ -385,6 +386,110 @@ int qfn_mmq_moe_impl(
     return 0;
 }
 
+// One lane owns one activation scale. The two nibbles in each byte
+// belong to the first and second groups of sixteen, respectively.
+template<int Q>
+__device__ inline float routed_dot32(const uint32_t* w, int j,
+                                     const block_q8_1& x) {
+  using namespace routed_codes;
+  constexpr bool native = Q == kIQ4XS;
+  constexpr int table = native ? kPackedIQ4 : Q;
+  const uint32_t* codes = w + (native ? 2 : 0) + 4 * j;
+  int lo = 0, hi = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t q = codes[i];
+    lo = ggml_hip_dp4a(PackedFour<table>(q), get_int_b4(x.qs, i), lo);
+    hi = ggml_hip_dp4a(PackedFour<table>(q >> 4), get_int_b4(x.qs, i + 4), hi);
+  }
+  float base;
+  int sum;
+  if constexpr (native) {
+    const int scale = ((w[1] >> (4 * j)) & 15) |
+                      (((w[0] >> (16 + 2 * j)) & 3) << 4);
+    base = __half2float(__ushort_as_half(static_cast<unsigned short>(w[0])));
+    sum = (lo + hi) * (scale - 32);
+  } else if constexpr (Q == kPackedQ2) {
+    base = __uint_as_float(w[32 + j / 2]);
+    sum = lo + hi;
+  } else {
+    const uint32_t scales = w[32 + j / 2] >> (16 * (j & 1));
+    sum = lo * static_cast<int8_t>(scales) + hi * static_cast<int8_t>(scales >> 8);
+    base = __uint_as_float(w[36]);
+  }
+  return float(sum) * (base * __low2float(x.ds));
+}
+
+template<int Q, bool Pair>
+__global__ void routed_vector(const uint32_t* w, const uint32_t* up,
+                              const block_q8_1* x, const int32_t* ids,
+                              float* out, float* out_up, int m, int k,
+                              int used, int stride) {
+  constexpr int words = Q == routed_codes::kIQ4XS ? 34 : 37;
+  const int slot = blockIdx.y;
+  const int expert = ids[slot];
+  const int row = blockIdx.x * 4 + threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  if (row >= m) return;
+  float a = 0, b = 0;
+  if (expert >= 0) {
+    const size_t offset = (size_t(expert) * m + row) * ((k + 255) / 256) * words;
+    const block_q8_1* input = x + size_t(slot / used) * stride;
+    for (int i = lane; i < k / QK8_1; i += 32) {
+      const size_t pos = offset + (i / 8) * words;
+      a += routed_dot32<Q>(w + pos, i & 7, input[i]);
+      if constexpr (Pair) b += routed_dot32<Q>(up + pos, i & 7, input[i]);
+    }
+  }
+  a = warp_reduce_sum<32>(a);
+  if constexpr (Pair) b = warp_reduce_sum<32>(b);
+  if (lane == 0) {
+    const size_t dst = size_t(slot) * m + row;
+    if constexpr (Pair) {
+      if (out_up) out_up[dst] = b;
+      else a = (a / (1.0f + expf(-a))) * b;
+    }
+    out[dst] = a;
+  }
+}
+
+static int routed_vector_launch(int type, const void* w, const void* up,
+                                const block_q8_1* x, const int32_t* ids,
+                                float* out, float* out_up, int m, int k,
+                                int tokens, int used, int stride, hipStream_t stream) {
+  using namespace routed_codes;
+  const dim3 grid((m + 3) / 4, tokens * used);
+  const auto launch = [&](auto kind, auto paired) {
+    constexpr int Q = decltype(kind)::value;
+    constexpr bool Pair = decltype(paired)::value;
+    hipLaunchKernelGGL((routed_vector<Q, Pair>), grid, dim3(128), 0, stream,
+                       static_cast<const uint32_t*>(w), static_cast<const uint32_t*>(up),
+                       x, ids, out, out_up, m, k, used, stride);
+    return hipGetLastError() == hipSuccess ? 0 : -3;
+  };
+#define ROUTED_VECTOR(Q)                                                \
+  case Q:                                                               \
+    return up ? launch(std::integral_constant<int, Q>{}, std::true_type{}) \
+              : launch(std::integral_constant<int, Q>{}, std::false_type{})
+  switch (PackedFamily(type)) {
+    ROUTED_VECTOR(kPackedIQ1);
+    ROUTED_VECTOR(kPackedIQ2);
+    ROUTED_VECTOR(kPackedIQ3XXS);
+    ROUTED_VECTOR(kPackedIQ3S);
+    ROUTED_VECTOR(kPackedIQ4);
+    ROUTED_VECTOR(kPackedQ3);
+    ROUTED_VECTOR(kPackedQ2);
+    ROUTED_VECTOR(kIQ4XS);
+    default: return -1;
+  }
+#undef ROUTED_VECTOR
+}
+
+extern "C" int qfn_mmq_routed_vec_supported(int type, int k) {
+  return routed_codes::VectorType(type) && k > 0 &&
+         k % (type == routed_codes::kPackedQ2 ? 64 : 256) == 0;
+}
+
 static int moe_vector_projection(int weight_type, const void* W,
                                  const float* X_f32, const int32_t* ids,
                                  float* out_f32, int M, int K, int n_tokens,
@@ -393,7 +498,9 @@ static int moe_vector_projection(int weight_type, const void* W,
                                  float* out_b, bool gated,
                                  const void* X_q8 = nullptr) {
   constexpr const char* tag = "qfn_mmq_moe_vec";
-  const auto type = static_cast<ggml_type>(weight_type);
+  const bool routed = routed_codes::VectorType(weight_type);
+  // The activation quantizer uses the same Q8_1 layout for every format.
+  const auto type = routed ? GGML_TYPE_Q4_K : static_cast<ggml_type>(weight_type);
   if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
       type != GGML_TYPE_Q5_1 && type != GGML_TYPE_Q8_0 &&
       type != GGML_TYPE_Q6_K) {
@@ -412,7 +519,8 @@ static int moe_vector_projection(int weight_type, const void* W,
             M, K, n_tokens, n_experts, n_expert_used);
     return -1;
   }
-  if (K % ggml_blck_size(type) != 0) {
+  const int block = weight_type == routed_codes::kPackedQ2 ? 64 : ggml_blck_size(type);
+  if (K % block != 0) {
     fprintf(stderr, "%s: K=%d is not a whole weight block\n", tag, K);
     return -1;
   }
@@ -424,7 +532,7 @@ static int moe_vector_projection(int weight_type, const void* W,
   const int max_gated_rows = type == GGML_TYPE_Q4_K
                                  ? MMVQ_MAX_ROUTED_BATCH
                                  : MMVQ_MAX_BATCH_SIZE;
-  if (gated && (n_tokens > max_gated_rows || n_expert_used > 32 ||
+  if (!routed && gated && (n_tokens > max_gated_rows || n_expert_used > 32 ||
                 (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
                  type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q6_K))) {
     fprintf(stderr,
@@ -446,14 +554,14 @@ static int moe_vector_projection(int weight_type, const void* W,
   // The down projection's slot rows are quantized in expert order, so the
   // slots that share an expert read its weights in the same block.
   const bool by_expert =
-      !gated && !W_b && !X_q8 && n_expert_used == 1 && n_tokens > 1 &&
+      !routed && !gated && !W_b && !X_q8 && n_expert_used == 1 && n_tokens > 1 &&
       (((type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0) && K == 640) ||
        (mmvq_kq_down_sorted() && K <= 640 &&
         (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
          type == GGML_TYPE_Q6_K)));
   const size_t group_bytes =
       by_expert ? 2 * size_t(n_tokens) * sizeof(int32_t)
-      : gated && n_tokens > 1
+      : !routed && gated && n_tokens > 1
           ? (n_tokens > MMVQ_MAX_BATCH_SIZE
                  ? sizeof(int32_t) +
                        size_t(n_tokens) * n_expert_used * sizeof(MoeBatchGroup)
@@ -498,9 +606,11 @@ static int moe_vector_projection(int weight_type, const void* W,
   }
   const auto* input = reinterpret_cast<const block_q8_1*>(
       X_q8 ? X_q8 : static_cast<const void*>(src1_q8_1_ptr));
-  int32_t* groups = reinterpret_cast<int32_t*>(src1_q8_1_ptr + input_bytes);
-
   const int input_stride = ne10_padded / QK8_1;
+  if (routed)
+    return routed_vector_launch(weight_type, W, W_b, input, ids, out_f32, out_b,
+                                M, K, n_tokens, n_expert_used, input_stride, stream);
+  int32_t* groups = reinterpret_cast<int32_t*>(src1_q8_1_ptr + input_bytes);
   if (gated) {
     if (n_tokens > MMVQ_MAX_BATCH_SIZE &&
         hipMemsetAsync(groups, 0, sizeof(int32_t), stream) != hipSuccess)

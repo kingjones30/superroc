@@ -85,8 +85,32 @@ int main() {
   accept(109);
   Expect("a text that begins no name", calls.Allowed(tokens), {});
 
+  // A required call: a thought or none, then the opener of the call.
+  constexpr TokenId kThink = 34, kThinkEnd = 35;
+  calls = CallNames({"get"}, kOpen, kArgs);
+  calls.Require(kThink, kThinkEnd);
+  Expect("the reply begins with a thought or the call",
+         calls.Open() &&
+             calls.Allowed(tokens) == std::vector<TokenId>({kOpen, kThink}));
+  calls.Accept(kThink, "[THINK]");
+  calls.Accept(109, "word");
+  Expect("the thought is free", !calls.Open() && !calls.Opens(109));
+  Expect("its end is followed by the call",
+         calls.Opens(kThinkEnd) && calls.Opens(kOpen));
+  calls.Accept(kThinkEnd, "[/THINK]");
+  Expect(
+      "no second thought and no answer",
+      calls.Open() && calls.Allowed(tokens) == std::vector<TokenId>({kOpen}));
+  accept(kOpen);
+  Expect("the name", calls.Open() && !calls.Allowed(tokens).empty());
+  accept(kArgs);
+  Expect("behind the call the reply is free",
+         !calls.Open() && !calls.Opens(kThinkEnd));
+
   CallNames none;
   none.Accept(kOpen, "[TOOL_CALLS]");
   Expect("without tools nothing is held", !none.Open() && !none.Opens(kOpen));
+  none.Require(kThink, kThinkEnd);
+  Expect("nor can a call be required", !none.Open());
   return g_fails == 0 ? 0 : 1;
 }

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/prompt_limit.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/vision/image_cache.hpp"
 
@@ -212,7 +213,30 @@ void IncAdmitResetForTest() {
   IncAdmitLru().clear();
 }
 
+void RopeLayout::SetCanvas(const std::array<std::vector<std::int64_t>, 3>& axes,
+                           std::uint32_t length) {
+  images.clear();
+  images.reserve(length);
+  for (std::uint32_t i = 0; i < length; ++i)
+    images.push_back({kCanvas | static_cast<std::uint32_t>(axes[0].at(i)),
+                      static_cast<std::uint32_t>(axes[1].at(i)),
+                      static_cast<std::uint32_t>(axes[2].at(i))});
+}
+
 std::array<std::int32_t, 3> RopeLayout::Position(std::uint32_t physical) const {
+  if (IsCanvas()) {
+    if (physical < images.size()) {
+      const auto& p = images[physical];
+      return {static_cast<int>(p.offset & ~kCanvas), static_cast<int>(p.height),
+              static_cast<int>(p.width)};
+    }
+    // The overview end reaches both outer edges, even for sliced images.
+    std::uint32_t edge = 0;
+    for (const auto& p : images)
+      edge = std::max({edge, p.offset & ~kCanvas, p.height, p.width});
+    const auto next = static_cast<int>(edge + 1 + physical - images.size());
+    return {next, next, next};
+  }
   std::int64_t delta = 0;
   for (const auto& image : images) {
     if (physical < image.offset)
@@ -239,12 +263,20 @@ std::int32_t RopeLayout::Delta() const {
 std::uint32_t RopeLayout::PrefixLength() const {
   if (images.empty())
     return 0;
+  if (IsCanvas())
+    return static_cast<std::uint32_t>(images.size());
   const auto& last = images.back();
   return last.offset + last.height * last.width;
 }
 
 RopeLayout RopeLayout::Prefix(std::uint32_t token_count) const {
   RopeLayout prefix;
+  if (IsCanvas()) {
+    prefix.images.assign(
+        images.begin(),
+        images.begin() + std::min<std::size_t>(token_count, images.size()));
+    return prefix;
+  }
   for (const auto& image : images) {
     if (image.offset >= token_count)
       break;
@@ -266,6 +298,14 @@ void RopeLayout::Validate(std::uint32_t max_context) const {
   // Every non-overlapping image occupies at least one context position.
   if (images.size() > max_context)
     throw std::invalid_argument("image grids exceed model context");
+  if (IsCanvas()) {
+    for (const auto& p : images) {
+      if (!(p.offset & kCanvas) || (p.offset & ~kCanvas) >= max_context ||
+          p.height >= max_context || p.width >= max_context)
+        throw std::invalid_argument("invalid canvas position layout");
+    }
+    return;
+  }
   std::uint64_t previous_end = 0;
   for (const auto& image : images) {
     const std::uint64_t count = std::uint64_t{image.height} * image.width;
@@ -392,9 +432,8 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
     auto tokens = tokenization::QwenChatTemplate::EncodeRendered(
         tokenizer, *rendered, begin, end, content_spans, tok_options);
     if (tokens.size() > max_context - prompt.tokens.size()) {
-      throw std::length_error(
-          "prompt exceeds the " + std::to_string(max_context) +
-          "-token context; increase --context or shorten the conversation");
+      throw std::length_error(PromptTooLong(
+          prompt.tokens.size() + tokens.size(), max_context, true));
     }
     prompt.tokens.insert(prompt.tokens.end(), tokens.begin(), tokens.end());
   };
@@ -466,8 +505,7 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
         const std::size_t prefix_toks = hit->tokens.size() - header_toks.size();
         if (tail.size() > max_context - prefix_toks) {
           throw std::length_error(
-              "prompt exceeds the " + std::to_string(max_context) +
-              "-token context; increase --context or shorten the conversation");
+              PromptTooLong(prefix_toks + tail.size(), max_context));
         }
         std::vector<tokenization::TokenId> combined;
         combined.reserve(prefix_toks + tail.size());

@@ -18,6 +18,7 @@
 #include "src/core/canonical.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_identity.hpp"
+#include "src/core/hip_launch_check.hpp"
 #include "src/core/image.hpp"
 #include "src/core/text/content_spans.hpp"
 #include "src/models/ling3/chat_template.hpp"
@@ -128,6 +129,7 @@ void Ling3RunnerState::Invalidate() noexcept {
     session_->Reset();
     position_ = 0;
   }
+  hip_check::ForgetHandledError();
 }
 
 Ling3TextRunner::Ling3TextRunner(
@@ -513,13 +515,12 @@ TextDecodeStep Ling3TextRunner::DecodeStep(
   // emitted token is drawn from the target's own distribution on its row,
   // so the text has exactly the plain-sampled distribution.
   const auto& config = sampler.config();
-  const bool sampled = !greedy && models::ling3::mtp::MtpSampledEnabled() &&
-                       config.uses_random_sampling() &&
-                       !config.penalties_enabled() && !config.shapes_rows() &&
-                       config.reasoning_budget == nullptr &&
-                       config.reasoning_loop_guard == nullptr &&
-                       config.reasoning_word_ban == nullptr &&
-                       !sampler.ForcedToken().has_value();
+  const bool sampled =
+      !greedy && models::ling3::mtp::MtpSampledEnabled() &&
+      config.uses_random_sampling() && !config.penalties_enabled() &&
+      !config.shapes_rows() && config.reasoning_budget == nullptr &&
+      !sampler.LoopGuardCanForce() && config.reasoning_word_ban == nullptr &&
+      !sampler.ForcedToken().has_value();
   // A short answer does not probe an unproven depth. Position() here is
   // the prompt length; max_tokens is what is left of this step's budget.
   const bool depth_ok = models::ling3::mtp::DepthDraftOk(

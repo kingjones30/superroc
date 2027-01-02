@@ -188,8 +188,11 @@ SplitReply SplitThoughts(ReplySpans spans, std::string_view text) {
       const auto piece = text.substr(at, step.size);
       at += step.size;
       if (step.part == Part::kThought && !piece.empty()) {
-        if (ended && !split.thought.empty())
+        // A further thought: what stood between the two is behind neither.
+        if (ended && !split.thought.empty()) {
           split.thought += '\n';
+          split.after.clear();
+        }
         split.thought += piece;
         ended = false;
       } else if (step.part != Part::kThought && !split.thought.empty()) {

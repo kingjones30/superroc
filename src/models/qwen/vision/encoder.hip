@@ -15,12 +15,14 @@
 #include <unordered_map>
 #include <utility>
 
+#include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/vision/encoder.hpp"
+#include "src/models/qwen/vision/fused_attention.hpp"
 #include "src/core/hip_launch_check.hpp"
 
 namespace superroc::models::qwen::vision {
@@ -43,6 +45,15 @@ void CheckBlas(hipblasStatus_t status) {
     throw std::runtime_error("vision hipBLAS failure: " +
                              std::to_string(status));
   }
+}
+
+// SUPERROC_VISION_FUSED=0 is the way back to the tiled BLAS products.
+bool UseFusedVision() {
+  static const bool enabled = [] {
+    const char* value = core::GetEnv("SUPERROC_VISION_FUSED");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
 }
 
 struct Allocation {
@@ -727,9 +738,14 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   // shape while preserving its BLAS reductions. Ragged tails require
   // their existing GEMM shapes to preserve rounding.
   const unsigned tile = std::min(count, count == 4096 ? 64U : 128U);
-  Allocation scores(std::size_t{kHeads} * tile * count * sizeof(float));
-  Allocation probabilities(std::size_t{kHeads} * tile * count * sizeof(Bf16));
-  Allocation output_tile(std::size_t{tile} * kHidden * sizeof(float));
+  const bool fused = UseFusedVision();
+  Allocation scores, probabilities, output_tile;
+  if (!fused) {
+    scores = Allocation(std::size_t{kHeads} * tile * count * sizeof(float));
+    probabilities =
+        Allocation(std::size_t{kHeads} * tile * count * sizeof(Bf16));
+    output_tile = Allocation(std::size_t{tile} * kHidden * sizeof(float));
+  }
   {
     // The input image can outlive encoding as part of a cached prompt.
     // Do not leave its pageable vector in ROCr's implicit SVM copy cache.
@@ -777,7 +793,19 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
                         impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
                         count, image.width / 16);
     if (::superroc::hip_check::LaunchFailed()) return nullptr;
-    for (unsigned begin = 0; begin < count; begin += tile) {
+    if (fused) {
+      for (unsigned begin = 0; begin < count; begin += 1024) {
+        check_cancelled();
+        const unsigned rows = std::min(1024U, count - begin);
+        FusedVisionAttention(
+            reinterpret_cast<const std::uint16_t*>(q),
+            reinterpret_cast<const std::uint16_t*>(k),
+            reinterpret_cast<const std::uint16_t*>(v), attention.As<Bf16>(),
+            count, begin, rows, stream);
+        if (::superroc::hip_check::LaunchFailed()) return nullptr;
+      }
+    }
+    for (unsigned begin = 0; !fused && begin < count; begin += tile) {
       check_cancelled();
       const unsigned rows = std::min(tile, count - begin);
       constexpr float zero = 0, one = 1;
@@ -821,7 +849,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
                       stream>>>(output_tile.As<float>(), attention.As<Bf16>(),
                                 begin, rows);
       if (::superroc::hip_check::LaunchFailed()) return nullptr;
-    }
+      }
     impl_->Gemm(prefix + "attn_out.weight", attention.As<Bf16>(),
                 work.As<float>(), count, kHidden, kHidden);
     BiasResidual<<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,

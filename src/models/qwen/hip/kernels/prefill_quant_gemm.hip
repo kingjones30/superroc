@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
@@ -1619,9 +1621,9 @@ void LaunchKQuantWmmaGEMM(core::GgmlType type, const void* w,
       // The only caller reaches here for every type QuantizedBlockElements
       // sizes that this switch has no kernel for; returning without writing
       // would hand the caller unwritten memory.
-      std::fprintf(stderr, "LaunchKQuantWmmaGEMM: unsupported type %d\n",
-                   static_cast<int>(type));
-      std::abort();
+      throw std::runtime_error("the model stores a matrix in number format " +
+                               std::to_string(static_cast<int>(type)) +
+                               ", which this model's prompt path does not read");
   }
 }
 
@@ -1642,10 +1644,9 @@ void LaunchBatchedQuantGEMMPreQuantized(core::GgmlType type, const void* w,
   // weight matrix once per token and is unusable at prefill batch.
   if (type != core::GgmlType::kQ8_0) {
     if (::superroc::quant::QuantizedBlockElements(type) == 0) {
-      std::fprintf(stderr,
-                   "LaunchBatchedQuantGEMMPreQuantized: unsupported type %d\n",
-                   static_cast<int>(type));
-      std::abort();
+      throw std::runtime_error("the model stores a matrix in number format " +
+                               std::to_string(static_cast<int>(type)) +
+                               ", which this model's prompt path does not read");
     }
     LaunchKQuantWmmaGEMM(type, w, q8_1_x, y, batch, m, k, stream);
     return;

@@ -264,7 +264,7 @@ void SamplingConfig::Validate() const {
         guard.min_period != 0 || guard.max_period != 0 || guard.repeats != 0;
     if ((periods || !answers) &&
         (guard.min_period < 1 || guard.min_period > guard.max_period ||
-         guard.repeats < 2 ||
+         guard.repeats < 2 || guard.least_tokens > 65536 ||
          static_cast<std::size_t>(guard.max_period) * guard.repeats > 65536))
       throw std::invalid_argument("reasoning loop guard periods are invalid");
   }
@@ -644,6 +644,7 @@ SamplerState::SamplerState(const SamplerState& other)
       loop_guard_reasoning_tokens_(other.loop_guard_reasoning_tokens_),
       answer_scanner_(other.answer_scanner_),
       decider_(other.decider_),
+      quotes_(other.quotes_),
       answer_met_(other.answer_met_),
       budget_fired_(other.budget_fired_),
       ban_armed_(other.ban_armed_),
@@ -683,6 +684,7 @@ SamplerState& SamplerState::operator=(const SamplerState& other) {
   loop_guard_period_ = other.loop_guard_period_;
   loop_guard_repeats_ = other.loop_guard_repeats_;
   loop_guard_reasoning_tokens_ = other.loop_guard_reasoning_tokens_;
+  quotes_ = other.quotes_;
   answer_scanner_ = other.answer_scanner_;
   decider_ = other.decider_;
   answer_met_ = other.answer_met_;
@@ -823,6 +825,21 @@ static std::size_t GuardStorage(std::size_t window) noexcept {
   return window + std::min<std::size_t>(window, 256);
 }
 
+// The tokens that all copies of a block of `period` tokens hold together.
+static std::size_t GuardedTokens(const ReasoningLoopGuard& guard,
+                                 std::size_t period) noexcept {
+  return period *
+         std::max<std::size_t>(guard.repeats,
+                               (guard.least_tokens + period - 1) / period);
+}
+
+// The most that GuardedTokens asks for.
+static std::size_t GuardWindow(const ReasoningLoopGuard& guard) noexcept {
+  const std::size_t longest = guard.max_period;
+  return std::max(longest * guard.repeats,
+                  longest == 0 ? 0 : guard.least_tokens + longest);
+}
+
 void SamplerState::StartReasoning() {
   reasoning_phase_ = ReasoningPhase::kOff;
   reasoning_opener_ = 0;
@@ -862,10 +879,11 @@ void SamplerState::StartReasoning() {
   decider_ = {};
   answer_met_ = false;
   budget_fired_ = false;
+  quotes_ = ThoughtQuotes(config_.thought_tags);
+  quoted_end_ = false;
   if (loop_guard_armed_) {
     const auto& guard = *config_.reasoning_loop_guard;
-    loop_guard_window_.reserve(GuardStorage(
-        static_cast<std::size_t>(guard.max_period) * guard.repeats));
+    loop_guard_window_.reserve(GuardStorage(GuardWindow(guard)));
     answer_scanner_ = AnswerScanner(guard.answer);
     decider_.mode = guard.answer.decider;
   }
@@ -1024,10 +1042,10 @@ void SamplerState::AdvanceReasoning(TokenId token, Thought place) {
         CloseThoughts(budget.opening, ForcedEnd(budget), budget.ends);
       return;
     case ReasoningPhase::kCounting:
-    case ReasoningPhase::kWaitingUtf8:
+    case ReasoningPhase::kWaiting:
       break;
   }
-  if (ThoughtEnded(token, budget.ends, place)) {
+  if (!quoted_end_ && ThoughtEnded(token, budget.ends, place)) {
     if (budget.opening.leading_only)
       BanTags(budget.opening, budget.ends);
     reasoning_phase_ =
@@ -1043,13 +1061,22 @@ void SamplerState::AdvanceReasoning(TokenId token, Thought place) {
       --reasoning_remaining_ != 0)
     return;
   // Nothing is forced into a character, nor into a call that is being opened.
-  if (complete && place != Thought::kBoundary) {
+  // Nor right behind white space, for a few tokens: in the prompt of the next
+  // turn it would make one token with the line break of the end, and the saved
+  // conversation would stop matching there.
+  constexpr std::size_t kLongestWait = 16;
+  const bool spaced = EndsBlank(budget.ends_blank, token);
+  if (reasoning_phase_ == ReasoningPhase::kCounting)
+    reasoning_forced_ = 0;
+  if (complete && place != Thought::kBoundary &&
+      (!spaced || reasoning_forced_ >= kLongestWait)) {
     reasoning_phase_ = ReasoningPhase::kForcing;
     reasoning_forced_ = 0;
     budget_fired_ = true;
-    cut_spaced_ = EndsBlank(budget.ends_blank, token);
+    cut_spaced_ = spaced;
   } else {
-    reasoning_phase_ = ReasoningPhase::kWaitingUtf8;
+    reasoning_phase_ = ReasoningPhase::kWaiting;
+    ++reasoning_forced_;
   }
 }
 
@@ -1121,7 +1148,7 @@ void SamplerState::AdvanceLoopGuard(TokenId token, Thought place) {
     loop_guard_armed_ = opening != Opening::kNever;
     return;
   }
-  if (ThoughtEnded(token, guard.ends, place)) {
+  if (!quoted_end_ && ThoughtEnded(token, guard.ends, place)) {
     loop_guard_pending_ = false;
     loop_guard_waiting_ =
         !guard.opening.tokens.empty() && !guard.opening.leading_only;
@@ -1139,8 +1166,7 @@ void SamplerState::AdvanceLoopGuard(TokenId token, Thought place) {
   if (!loop_guard_armed_ && !loop_guard_pending_)
     return;
   ++loop_guard_seen_;
-  const std::size_t cap =
-      static_cast<std::size_t>(guard.max_period) * guard.repeats;
+  const std::size_t cap = GuardWindow(guard);
   if (cap != 0 && decider_.stalled_at == 0) {
     if (loop_guard_window_.size() >= GuardStorage(cap))
       loop_guard_window_.erase(loop_guard_window_.begin(),
@@ -1186,12 +1212,16 @@ void SamplerState::AdvanceLoopGuard(TokenId token, Thought place) {
       continue;
     if (watch && !decider_.repeated_at)
       decider_.repeated_at = loop_guard_seen_;
-    const std::size_t need = step * guard.repeats;
+    const std::size_t need = GuardedTokens(guard, step);
     if (need > n)
-      break;  // No larger period can fit either.
+      continue;
     // The adjacent pairs overlap. One offset comparison covers the rest.
-    if (guard.repeats > 2 &&
+    if (need > 2 * step &&
         !std::equal(end - need, end - 2 * step, end - need + step))
+      continue;
+    if (guard.marks && std::all_of(end - step, end, [&](TokenId each) {
+          return each < guard.marks->size() && (*guard.marks)[each];
+        }))
       continue;
     const auto period = static_cast<std::uint32_t>(step);
     if (watch) {
@@ -1201,11 +1231,45 @@ void SamplerState::AdvanceLoopGuard(TokenId token, Thought place) {
         return;
     }
     loop_guard_period_ = period;
-    loop_guard_repeats_ = guard.repeats;
+    loop_guard_repeats_ = static_cast<std::uint32_t>(need / step);
     loop_guard_reasoning_tokens_ = loop_guard_seen_;
     FireLoopGuard(token, place);
     return;
   }
+}
+
+bool SamplerState::LoopGuardCanForce() const noexcept {
+  if (loop_guard_pending_ || loop_guard_forcing_)
+    return true;
+  if (!loop_guard_armed_ || decider_.mode == ReasoningDecider::kObserve)
+    return false;
+  constexpr std::size_t kReach = 32;
+  const auto& guard = *config_.reasoning_loop_guard;
+  // A loop of period P is found when the text matches itself P tokens earlier
+  // over GuardedTokens(P) - P tokens. Where that can be less than one block,
+  // or where answers are watched, the guard may act at any time.
+  const std::size_t copies = guard.repeats;
+  if (guard.answer.times != 0 || copies < 2 ||
+      std::max<std::size_t>(guard.min_period * (copies - 1),
+                            guard.least_tokens * (copies - 1) / copies) <=
+          kReach)
+    return true;
+  const auto& seen = loop_guard_window_;
+  const std::size_t n = seen.size();
+  const std::size_t last =
+      n == 0 ? 0 : std::min<std::size_t>(guard.max_period, n - 1);
+  for (std::size_t step = guard.min_period; step <= last; ++step) {
+    if (seen[n - 1 - step] != seen[n - 1])
+      continue;
+    const std::size_t enough = GuardedTokens(guard, step) - step - kReach;
+    std::size_t same = 1;
+    while (same < enough && same + step < n &&
+           seen[n - 1 - same - step] == seen[n - 1 - same])
+      ++same;
+    if (same >= enough)
+      return true;
+  }
+  return false;
 }
 
 // After the budget and guard advances for the same token. Disarms when
@@ -1222,7 +1286,7 @@ void SamplerState::AdvanceBan(TokenId token, Thought place) {
     ban_armed_ = opening != Opening::kNever;
     return;
   }
-  if (ThoughtEnded(token, ban.ends, place)) {
+  if (!quoted_end_ && ThoughtEnded(token, ban.ends, place)) {
     ban_waiting_ = !ban.opening.tokens.empty() && !ban.opening.leading_only;
     ban_armed_ = ban_waiting_;
     return;
@@ -1247,9 +1311,17 @@ void SamplerState::Accept(std::span<const TokenId> tokens) {
   for (const auto token : tokens) {
     if (Reads() && token == (*config_.given)[given_next_])
       ++given_next_;
+    std::optional<std::string> marked;
+    if (quotes_.inside() && config_.thought_tags->texts)
+      marked = quotes_.Read(
+          (*config_.thought_tags->texts)[token],
+          reasoning_phase_ == ReasoningPhase::kForcing || loop_guard_forcing_);
+    quoted_end_ = marked.has_value();
     if (grammar)
-      next =
-          config_.constraint->vocabulary->Accept(*grammar, next, token, layout);
+      next = marked ? config_.constraint->vocabulary->Read(*grammar, next,
+                                                           *marked, layout)
+                    : config_.constraint->vocabulary->Accept(*grammar, next,
+                                                             token, layout);
     const bool guards =
         config_.reasoning_loop_guard != nullptr &&
         (loop_guard_armed_ || loop_guard_pending_ || loop_guard_forcing_);
@@ -1263,6 +1335,8 @@ void SamplerState::Accept(std::span<const TokenId> tokens) {
     if (ban_armed_)
       AdvanceBan(token, place);
   }
+  if (grammar && banned_opener_)
+    next = grammar->WithoutThought(std::move(next));
   if (grammar && next != constraint_state_) {
     constraint_state_ = std::move(next);
     constraint_mask_.reset();

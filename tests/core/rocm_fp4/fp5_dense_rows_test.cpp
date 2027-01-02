@@ -169,6 +169,68 @@ static int CheckOne(int n, int k, int m) {
   return 0;
 }
 
+// One call of m rows against calls of at most 8 rows: same bytes.
+// Rows of y past m stay at the guard pattern.
+static int CheckWide(int n, int k, int m) {
+  const int nblk = k / 32;
+  const std::size_t row_bytes = (std::size_t)nblk * 21;
+  std::vector<std::uint8_t> w((std::size_t)n * row_bytes);
+  FillFp5(w);
+  std::vector<std::int8_t> xq((std::size_t)m * (std::size_t)k);
+  std::vector<float> xd((std::size_t)m * (std::size_t)nblk);
+  FillXqXd(xq, xd);
+  const int tail = 4;
+  const std::size_t yn = (std::size_t)(m + tail) * (std::size_t)n;
+  const std::size_t refn = (std::size_t)m * (std::size_t)n;
+  Dev dw(w.size()), dxq(xq.size()), dxd(xd.size() * 4), dwide(yn * 4),
+      dref(refn * 4);
+  HIP_OK(hipMemcpy(dw.p, w.data(), w.size(), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dxq.p, xq.data(), xq.size(), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dxd.p, xd.data(), xd.size() * 4, hipMemcpyHostToDevice));
+  HIP_OK(hipMemset(dwide.p, 0xA5, yn * 4));
+  HIP_OK(hipMemset(dref.p, 0xA5, refn * 4));
+  if (!superroc::core::Fp5DenseRowsMatrix(dw.p, (const std::int8_t*)dxq.p,
+                                          (const float*)dxd.p, (float*)dwide.p,
+                                          k, n, m, nullptr)) {
+    std::printf("FP5WIDE n=%d k=%d m=%d FAIL wide declined\n", n, k, m);
+    return 1;
+  }
+  for (int done = 0; done < m; done += 8) {
+    const int cur = m - done > 8 ? 8 : m - done;
+    const std::int8_t* cxq =
+        (const std::int8_t*)dxq.p + (std::size_t)done * (std::size_t)k;
+    const float* cxd =
+        (const float*)dxd.p + (std::size_t)done * (std::size_t)nblk;
+    float* cy = (float*)dref.p + (std::size_t)done * (std::size_t)n;
+    if (!superroc::core::Fp5DenseRows(dw.p, cxq, cxd, cy, k, n, cur, nullptr)) {
+      std::printf("FP5WIDE n=%d k=%d m=%d FAIL piece declined\n", n, k, m);
+      return 1;
+    }
+  }
+  HIP_OK(hipDeviceSynchronize());
+  std::vector<float> got(yn, 0), ref(refn, 0);
+  HIP_OK(hipMemcpy(got.data(), dwide.p, yn * 4, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(ref.data(), dref.p, refn * 4, hipMemcpyDeviceToHost));
+  if (std::memcmp(got.data(), ref.data(), refn * 4) != 0) {
+    std::size_t at = 0;
+    while (at < refn && std::memcmp(&got[at], &ref[at], 4) == 0) {
+      ++at;
+    }
+    std::printf("FP5WIDE n=%d k=%d m=%d FAIL diff at %zu\n", n, k, m, at);
+    return 1;
+  }
+  for (std::size_t i = refn; i < yn; ++i) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &got[i], 4);
+    if (u != 0xA5A5A5A5U) {
+      std::printf("FP5WIDE n=%d k=%d m=%d FAIL guard at %zu\n", n, k, m, i);
+      return 1;
+    }
+  }
+  std::printf("FP5WIDE n=%d k=%d m=%d PASS\n", n, k, m);
+  return 0;
+}
+
 static double Median(std::vector<double>& v) {
   std::sort(v.begin(), v.end());
   return v[v.size() / 2];
@@ -191,14 +253,61 @@ static double TimeFp5(const std::uint8_t* w, const std::int8_t* xq,
   return Median(us);
 }
 
-static double TimeFp4(const void* w, const std::int8_t* xq, const float* xd,
-                      float* y, int k, int n, int m) {
+static double TimeFp5Pieces(const std::uint8_t* w, const std::int8_t* xq,
+                            const float* xd, float* y, int k, int n, int m) {
   std::vector<double> us;
   us.reserve(50);
   for (int i = 0; i < 50; ++i) {
     const auto t0 = std::chrono::steady_clock::now();
-    const int rc = superroc_fp4_gemv_q8_m(SUPERROC_FP4_Q4_0_ROCMFP4_FAST, w, xq,
-                                          xd, y, k, n, m, nullptr);
+    bool ok = true;
+    for (int done = 0; done < m && ok; done += 8) {
+      const int cur = m - done > 8 ? 8 : m - done;
+      ok = superroc::core::Fp5DenseRows(
+          w, xq + (std::size_t)done * (std::size_t)k,
+          xd + (std::size_t)done * (std::size_t)(k / 32),
+          y + (std::size_t)done * (std::size_t)n, k, n, cur, nullptr);
+    }
+    if (!ok)
+      return -1.0;
+    HIP_OK(hipDeviceSynchronize());
+    const auto t1 = std::chrono::steady_clock::now();
+    us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+  }
+  return Median(us);
+}
+
+static double TimeMatrix(const std::uint8_t* w, const std::int8_t* xq,
+                         const float* xd, float* y, int k, int n, int m) {
+  std::vector<double> us;
+  us.reserve(50);
+  for (int i = 0; i < 50; ++i) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok =
+        superroc::core::Fp5DenseRowsMatrix(w, xq, xd, y, k, n, m, nullptr);
+    if (!ok)
+      return -1.0;
+    HIP_OK(hipDeviceSynchronize());
+    const auto t1 = std::chrono::steady_clock::now();
+    us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+  }
+  return Median(us);
+}
+
+static double TimeFp4Pieces(const void* w, const std::int8_t* xq,
+                            const float* xd, float* y, int k, int n, int m) {
+  std::vector<double> us;
+  us.reserve(50);
+  for (int i = 0; i < 50; ++i) {
+    const auto t0 = std::chrono::steady_clock::now();
+    int rc = SUPERROC_FP4_OK;
+    for (int done = 0; done < m && rc == SUPERROC_FP4_OK; done += 8) {
+      const int cur = m - done > 8 ? 8 : m - done;
+      rc = superroc_fp4_gemv_q8_m(
+          SUPERROC_FP4_Q4_0_ROCMFP4_FAST, w,
+          xq + (std::size_t)done * (std::size_t)k,
+          xd + (std::size_t)done * (std::size_t)(k / 32),
+          y + (std::size_t)done * (std::size_t)n, k, n, cur, nullptr);
+    }
     if (rc != SUPERROC_FP4_OK)
       return -1.0;
     HIP_OK(hipDeviceSynchronize());
@@ -208,38 +317,68 @@ static double TimeFp4(const void* w, const std::int8_t* xq, const float* xd,
   return Median(us);
 }
 
-static int TimeAll() {
-  const int n = 12288;
-  const int k = 2048;
+static int TimeOne(const std::uint8_t* dw5, const void* dw4, int k, int n,
+                   int m, int small) {
   const int nblk = k / 32;
-  const int ms[4] = {1, 2, 4, 6};
+  std::vector<std::int8_t> xq((std::size_t)m * (std::size_t)k);
+  std::vector<float> xd((std::size_t)m * (std::size_t)nblk);
+  FillXqXd(xq, xd);
+  Dev dxq(xq.size()), dxd(xd.size() * 4),
+      dy((std::size_t)m * (std::size_t)n * 4);
+  HIP_OK(hipMemcpy(dxq.p, xq.data(), xq.size(), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dxd.p, xd.data(), xd.size() * 4, hipMemcpyHostToDevice));
+  const double tnew =
+      small ? TimeMatrix(dw5, (const std::int8_t*)dxq.p, (const float*)dxd.p,
+                         (float*)dy.p, k, n, m)
+            : TimeFp5(dw5, (const std::int8_t*)dxq.p, (const float*)dxd.p,
+                      (float*)dy.p, k, n, m);
+  const double tpieces =
+      TimeFp5Pieces(dw5, (const std::int8_t*)dxq.p, (const float*)dxd.p,
+                    (float*)dy.p, k, n, m);
+  const double t4 = TimeFp4Pieces(dw4, (const std::int8_t*)dxq.p,
+                                  (const float*)dxd.p, (float*)dy.p, k, n, m);
+  if (tnew < 0 || tpieces < 0 || t4 < 0) {
+    std::printf("time n=%d k=%d m=%d 5-bit FAIL 4-bit FAIL\n", n, k, m);
+    return 1;
+  }
+  std::printf(
+      "time n=%d k=%d m=%d 5bit-new %.1f us 5bit-pieces8 %.1f us 4bit "
+      "%.1f us x%.2f\n",
+      n, k, m, tnew, tpieces, t4, tpieces / tnew);
+  return 0;
+}
+
+static int TimeAll() {
+  const int n = 19968;
+  const int k = 6656;
+  const int nblk = k / 32;
+  const int ms[4] = {16, 17, 21, 32};
+  const int small[6] = {3, 4, 5, 6, 7, 8};
+  std::vector<std::uint8_t> w5((std::size_t)n * (std::size_t)nblk * 21);
+  FillFp5(w5);
+  std::vector<std::uint8_t> w4((std::size_t)n * (std::size_t)nblk * 17);
+  FillFp4Fast(w4);
+  Dev dw5(w5.size()), dw4(w4.size());
+  HIP_OK(hipMemcpy(dw5.p, w5.data(), w5.size(), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dw4.p, w4.data(), w4.size(), hipMemcpyHostToDevice));
   int fail = 0;
-  for (int mi = 0; mi < 4; ++mi) {
-    const int m = ms[mi];
-    std::vector<std::uint8_t> w5((std::size_t)n * (std::size_t)nblk * 21);
-    FillFp5(w5);
-    std::vector<std::uint8_t> w4((std::size_t)n * (std::size_t)nblk * 17);
-    FillFp4Fast(w4);
-    std::vector<std::int8_t> xq((std::size_t)m * (std::size_t)k);
-    std::vector<float> xd((std::size_t)m * (std::size_t)nblk);
-    FillXqXd(xq, xd);
-    Dev dw5(w5.size()), dw4(w4.size()), dxq(xq.size()), dxd(xd.size() * 4),
-        dy((std::size_t)m * (std::size_t)n * 4);
-    HIP_OK(hipMemcpy(dw5.p, w5.data(), w5.size(), hipMemcpyHostToDevice));
-    HIP_OK(hipMemcpy(dw4.p, w4.data(), w4.size(), hipMemcpyHostToDevice));
-    HIP_OK(hipMemcpy(dxq.p, xq.data(), xq.size(), hipMemcpyHostToDevice));
-    HIP_OK(hipMemcpy(dxd.p, xd.data(), xd.size() * 4, hipMemcpyHostToDevice));
-    const double t5 =
-        TimeFp5((const std::uint8_t*)dw5.p, (const std::int8_t*)dxq.p,
-                (const float*)dxd.p, (float*)dy.p, k, n, m);
-    const double t4 = TimeFp4(dw4.p, (const std::int8_t*)dxq.p,
-                              (const float*)dxd.p, (float*)dy.p, k, n, m);
-    if (t5 < 0 || t4 < 0) {
-      std::printf("time m=%d 5-bit FAIL 4-bit FAIL\n", m);
-      fail = 1;
-      continue;
-    }
-    std::printf("time m=%d 5-bit %.1f us 4-bit %.1f us\n", m, t5, t4);
+  for (int mi = 0; mi < 6; ++mi)
+    fail |= TimeOne((const std::uint8_t*)dw5.p, dw4.p, k, n, small[mi], 1);
+  for (int mi = 0; mi < 4; ++mi)
+    fail |= TimeOne((const std::uint8_t*)dw5.p, dw4.p, k, n, ms[mi], 0);
+  const int ns[3] = {17408, 5120, 3072};
+  const int ks[3] = {5120, 17408, 12288};
+  for (int si = 0; si < 3; ++si) {
+    const int nn = ns[si], kk = ks[si], nb = kk / 32;
+    std::vector<std::uint8_t> s5((std::size_t)nn * (std::size_t)nb * 21);
+    FillFp5(s5);
+    std::vector<std::uint8_t> s4((std::size_t)nn * (std::size_t)nb * 17);
+    FillFp4Fast(s4);
+    Dev ds5(s5.size()), ds4(s4.size());
+    HIP_OK(hipMemcpy(ds5.p, s5.data(), s5.size(), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(ds4.p, s4.data(), s4.size(), hipMemcpyHostToDevice));
+    fail |= TimeOne((const std::uint8_t*)ds5.p, ds4.p, kk, nn, 8, 1);
+    fail |= TimeOne((const std::uint8_t*)ds5.p, ds4.p, kk, nn, 21, 0);
   }
   return fail;
 }
@@ -247,12 +386,30 @@ static int TimeAll() {
 int main() {
   const int ns[5] = {12288, 512, 7, 513, 64};
   const int ks[5] = {2048, 2048, 2048, 5120, 96};
-  const int ms[7] = {1, 2, 3, 6, 8, 13, 32};
+  const int ms[16] = {1, 2, 3, 6, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 31, 32};
+  const int wide[11] = {9, 12, 13, 16, 17, 20, 21, 24, 25, 31, 32};
   int fail = 0;
   for (int si = 0; si < 5; ++si) {
-    for (int mi = 0; mi < 7; ++mi) {
+    for (int mi = 0; mi < 16; ++mi) {
       fail |= CheckOne(ns[si], ks[si], ms[mi]);
     }
+  }
+  fail |= CheckOne(19968, 6656, 32);
+  for (int si = 0; si < 5; ++si) {
+    for (int wi = 0; wi < 11; ++wi) {
+      fail |= CheckWide(ns[si], ks[si], wide[wi]);
+    }
+  }
+  fail |= CheckWide(19968, 6656, 21);
+  fail |= CheckWide(19968, 6656, 32);
+  const int smallm[6] = {3, 4, 5, 6, 7, 8};
+  for (int si = 0; si < 5; ++si) {
+    for (int mi = 0; mi < 6; ++mi) {
+      fail |= CheckWide(ns[si], ks[si], smallm[mi]);
+    }
+  }
+  for (int mi = 0; mi < 6; ++mi) {
+    fail |= CheckWide(19968, 6656, smallm[mi]);
   }
   fail |= TimeAll();
   std::printf(fail ? "FP5ROWS-FAIL\n" : "FP5ROWS-OK\n");

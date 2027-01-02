@@ -549,7 +549,7 @@ void SpeculativeVerifier::SetRequestSampling(
   const bool otherwise_sampled = SampledThroughout(sampling);
   prefill_draft_upkeep_allowed_ =
       options_.strict_greedy_lookup
-          ? StrictLookupCanPropose(sampling, false)
+          ? StrictLookupCanPropose(sampling, false, false)
           : (draft_backend_ == nullptr || !otherwise_sampled ||
              draft_backend_->SupportsSampledProposals());
   if (!prefill_draft_upkeep_allowed_) {
@@ -734,7 +734,8 @@ SpeculativeVerifier::StepResult SpeculativeVerifier::VerifyStep(
   if (!use_batched_verification_ &&
       (options_.strict_greedy_lookup
            ? StrictLookupCanPropose(sampler.config(),
-                                    sampler.ForcedToken().has_value())
+                                    sampler.ForcedToken().has_value(),
+                                    sampler.LoopGuardCanForce())
            : IsGreedyStep(sampler))) {
     return VerifySequentialStep(
         current_sequence, cur_pos, current_token, eos_id, max_emitted_tokens,

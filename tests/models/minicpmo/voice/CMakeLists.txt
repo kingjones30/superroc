@@ -1,0 +1,15 @@
+add_executable(minicpmo_voice_forms_test forms_test.cpp)
+target_link_libraries(minicpmo_voice_forms_test PRIVATE superroc_http)
+add_test(NAME minicpmo_voice_forms_test COMMAND minicpmo_voice_forms_test)
+if(ENGINE_ENABLE_HIP)
+  add_executable(minicpmo_voice_rows_test rows_test.cpp)
+  target_link_libraries(minicpmo_voice_rows_test PRIVATE superroc_core hip::host)
+endif()
+add_executable(minicpmo_voice_sequence_test sequence_test.cpp
+  ${PROJECT_SOURCE_DIR}/src/models/minicpmo/speech/stream.cpp)
+add_test(NAME minicpmo_voice_sequence_test COMMAND minicpmo_voice_sequence_test)
+add_executable(minicpmo_voice_chat_test chat_test.cpp)
+target_link_libraries(minicpmo_voice_chat_test PRIVATE superroc_http)
+add_test(NAME minicpmo_voice_chat_test COMMAND minicpmo_voice_chat_test)
+set_tests_properties(minicpmo_voice_forms_test minicpmo_voice_sequence_test
+                     minicpmo_voice_chat_test PROPERTIES LABELS "cpu;models;minicpmo")

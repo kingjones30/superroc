@@ -177,6 +177,7 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
   // matrices are read on every speculation step. The shared Qwen4 and
   // Flash-Next embeddings use the Q5_K reader in BatchedEmbeddingLookup.
   const bool native_block = source.type == core::GgmlType::kQ8_0 ||
+                            source.type == core::GgmlType::kQ5_0_ROCMFP5 ||
                             source.type == core::GgmlType::kQ4_K ||
                             source.type == core::GgmlType::kQ5_K ||
                             source.type == core::GgmlType::kQ6_K;

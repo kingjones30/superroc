@@ -31,21 +31,31 @@ namespace superroc::hip {
 /// always starts one whole K plane past K. Passing 0 for `plane_layers` keeps
 /// The original behaviour (stride = `layers`), so arena.cpp's two
 /// snapshot-restore calls, which pass neither, are byte-for-byte unchanged.
+/// ring_rows mirrors each converted row (see the Range form), plane_stride
+/// overrides the half stride like it.
 [[nodiscard]] GlimmerLaunchStatus LaunchGlimmerCastKvFp16(
     const float* src, void* dst, std::uint32_t layers,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::uint32_t valid_rows, hipStream_t stream,
-    std::uint32_t layer_base = 0, std::uint32_t plane_layers = 0);
+    std::uint32_t layer_base = 0, std::uint32_t plane_layers = 0,
+    std::uint32_t ring_rows = 0, std::size_t plane_stride = 0);
 
 /// Same remap, restricted to the row range [row_begin, valid_rows): callers
 /// that keep an fp16 mirror of the fp32 cache convert only the rows written
-/// since their previous cast.
+/// since their previous cast. ring_rows (the mirrored Flint ring half R,
+/// 0 = no mirror) stores each converted row at its mirror too; ringed Flint
+/// callers pass the layer's own base pointers with max_context 2R.
+/// `mirror_from` (default 0 = every row) mirrors only rows at or past it;
+/// Flint prompt callers pass their last window + 64 rows' slot.
+/// plane_stride overrides the K/V half stride (0 = layers * max_context rows
+/// as today); ringed callers pass the whole ringed half plane.
 [[nodiscard]] GlimmerLaunchStatus LaunchGlimmerCastKvFp16Range(
     const float* src, void* dst, std::uint32_t layers,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::uint32_t row_begin, std::uint32_t valid_rows,
     hipStream_t stream, std::uint32_t layer_base = 0,
-    std::uint32_t plane_layers = 0);
+    std::uint32_t plane_layers = 0, std::uint32_t ring_rows = 0,
+    std::size_t plane_stride = 0, std::uint32_t mirror_from = 0);
 
 /// GLIMMER compact KV cast: fp32 head-major layer slice -> token-major fp16
 /// layer slice for one layer. `src` and `dst` point at the layer's K plane

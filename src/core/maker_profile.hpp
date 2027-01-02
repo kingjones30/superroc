@@ -29,6 +29,14 @@ enum class MakerModel : std::uint8_t {
   /// of earlier questions out: any size, and the size of the 27B.
   kQwen35,
   kQwen35Size27B,
+  /// The small Qwen3.5: the same template, but it opens a thought only when a
+  /// request asks for one.
+  kQwen35OnRequest,
+  /// Files whose template also leaves those thoughts out, but writes an empty
+  /// one in front of every earlier reply: thinking by itself, and only when a
+  /// request asks for it.
+  kMiniCpmV47,
+  kMiniCpmO55,
   kGemma4,
   kGlimmer15,
   kGlimmer1,
@@ -40,6 +48,7 @@ enum class MakerModel : std::uint8_t {
   kDeepSeekV4Flash,
   kLing3,
   kRaon1,
+  kHy4Flash,
 };
 
 /// One level: the word a request names, and what the template writes for it.
@@ -88,6 +97,8 @@ struct MakerProfile {
   /// The template leaves the thoughts of earlier questions out unless a
   /// request says `preserve_thinking`.
   bool drops_old_thoughts{false};
+  /// It writes an empty thought in their place, also where there was none.
+  bool closes_old_thoughts{false};
 
   [[nodiscard]] std::span<const MakerLevel> Levels() const noexcept;
   /// Null for a word that is none of the levels.
@@ -99,7 +110,9 @@ struct MakerProfile {
 
 /// The table says nothing about this model beyond its template.
 [[nodiscard]] constexpr bool IsUnnamedMaker(MakerModel model) noexcept {
-  return model == MakerModel::kUnspecified || model == MakerModel::kQwen35;
+  return model == MakerModel::kUnspecified || model == MakerModel::kQwen35 ||
+         model == MakerModel::kQwen35OnRequest ||
+         model == MakerModel::kMiniCpmV47;
 }
 
 [[nodiscard]] std::span<const MakerProfile> MakerProfiles() noexcept;

@@ -104,6 +104,33 @@ int main() {
   const vision::Config cfg;
   Expect(vision::TokensFor(448, 448, cfg) == 144, "tokens 448 -> 144");
   Expect(vision::TokensFor(1024, 1024, cfg) == 676, "tokens 1024 -> 676");
+  // A photo over the token cap is read smaller, in about its own shape.
+  const auto photo = vision::ReadSize(3000, 4000, cfg);
+  Expect(photo.width == 2920 && photo.height == 2200, "a photo of 12 MP");
+  Expect(vision::TokensFor(3000, 4000, cfg) == 73 * 55, "its tokens");
+  const auto fits = vision::ReadSize(2400, 2700, cfg);
+  Expect(fits.width == 2700 && fits.height == 2400, "one that fits stays");
+  for (const auto& [height, width] :
+       {std::pair{20, 400000}, std::pair{400000, 20}, std::pair{20000, 20000},
+        std::pair{2561, 2560}}) {
+    const int tokens = vision::TokensFor(height, width, cfg);
+    Expect(tokens > 0 && tokens <= 4096, "any shape fits");
+  }
+  {
+    // Means of the pixels that a new one covers, also of parts of them.
+    const std::vector<std::uint8_t> rgb{0,  0,  0,  10, 20, 30,  20, 40,  60,
+                                        30, 60, 90, 40, 80, 120, 50, 100, 150};
+    Expect(vision::Shrink(rgb.data(), 1, 6, {3, 1}) ==
+               std::vector<std::uint8_t>{5, 10, 15, 25, 50, 75, 45, 90, 135},
+           "pairs in a row");
+    Expect(vision::Shrink(rgb.data(), 6, 1, {1, 2}) ==
+               std::vector<std::uint8_t>{10, 20, 30, 40, 80, 120},
+           "threes in a column");
+    Expect(vision::Shrink(rgb.data(), 1, 3, {2, 1}) ==
+               std::vector<std::uint8_t>{3, 7, 10, 17, 33, 50},
+           "one and a half");
+    Expect(vision::Shrink(rgb.data(), 2, 3, {3, 2}) == rgb, "nothing to do");
+  }
 
   {
     const std::vector<ChatMessage> messages{

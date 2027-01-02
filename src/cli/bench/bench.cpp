@@ -18,6 +18,7 @@
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/bench/bench_report.hpp"
 #include "src/cli/sampling_options.hpp"
+#include "src/cli/serve/recipe_drafter.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/diagnostics/linux_sysfs.h"
 #include "src/core/gguf_reader.hpp"
@@ -1302,6 +1303,21 @@ int RunBench(std::span<const char* const> args,
   }
 
   const auto& opt = *opt_res;
+  // A drafter file the mode never reads is otherwise silent: one line says
+  // which --speculative would read it. The parser clears an explicit "off",
+  // so recover it from the raw args to keep "off" silent.
+  {
+    std::string note_mode = opt.speculative_backend;
+    if (note_mode.empty() && DraftingSwitchedOff(args)) {
+      note_mode = "off";
+    }
+    if (const std::string unused =
+            UnusedDrafterNote(note_mode, opt.dflash_model_path,
+                              opt.dspark_model_path, opt.mtp_model_path);
+        !unused.empty()) {
+      std::cerr << unused << "\n";
+    }
+  }
   if (opt.model_path.empty()) {
     std::cerr << "Error: --model <PATH> is required\n";
     return 2;

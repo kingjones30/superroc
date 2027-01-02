@@ -32,7 +32,9 @@
 #include "src/cli/serve/trace.hpp"
 #include "src/core/cache_timeline.hpp"
 #include "src/core/env.hpp"
+#include "src/core/prompt_limit.hpp"
 #include "src/core/spec_request_tag.hpp"
+#include "src/core/thought_quotes.hpp"
 
 namespace superroc::server {
 namespace {
@@ -111,6 +113,7 @@ struct ScheduledRequest {
   std::shared_ptr<const TextPromptContext> prompt_context;
   // Remember worker, budget and vision hints after moving them into the lease.
   bool had_prompt_context{false};
+  std::shared_ptr<ReplyRows> reply_rows;
   bool plain_worker{false};
   bool cache_prompt{true};
   std::size_t cache_prefix_tokens{0};
@@ -118,6 +121,8 @@ struct ScheduledRequest {
   bool warmup{false};
   std::size_t token_limit{1};
   sampling::SamplingConfig sampling;
+  // Marks an end of the thought that the thought only quotes.
+  sampling::ThoughtQuotes quotes;
   TextGenerationScheduler::CancellationCheck external_cancellation;
   bool publish_token_pieces{false};
   // Scheduler-thread only. Bound the number of short streams allowed
@@ -228,6 +233,11 @@ struct ScheduledRequest {
   std::atomic<std::size_t> live_generated_tokens{0};
   std::exception_ptr failure;
   bool terminal{false};
+  // Long-prompt pause state; scheduler thread only.
+  std::size_t aside_position{0};
+  bool aside_planned{false};
+  std::uint8_t asides{0};
+  std::size_t resumed_at{0};
 
   ~ScheduledRequest() {
     // A completed stream may be discarded without ever consuming its output.
@@ -289,6 +299,10 @@ void ReleaseBufferedOutputLocked(
 void PublishTerminal(const std::shared_ptr<ScheduledRequest>& request,
                      std::exception_ptr failure = {},
                      bool discard_pending_output = false) noexcept {
+  if (request->reply_rows) {
+    request->reply_rows->push = {};
+    request->reply_rows->finish = {};
+  }
   {
     const std::lock_guard<std::mutex> lock(request->output_mutex);
     if (discard_pending_output) {
@@ -578,6 +592,8 @@ void PrepareStructuredOutput(const TextModelRunner& runner) {
   const auto resident = ResidentKiB();
   const auto started = std::chrono::steady_clock::now();
   const auto tokens = runner.PrepareConstraintVocabulary();
+  // The first thought would build its texts otherwise.
+  (void)runner.QuotableThoughtTags();
   if (tokens == 0)
     return;
   const std::chrono::duration<double, std::milli> elapsed =
@@ -682,6 +698,10 @@ struct TextGenerationScheduler::Impl {
             .Descriptor()
             .capabilities.batched_multi_token_decode_max_width;
     device_lost_requests.reserve(runner_pool->capacity());
+    {
+      const char* e = core::GetEnv("SUPERROC_STEP_ASIDE");
+      step_aside_enabled = e == nullptr || e[0] != '0';
+    }
     PrepareStructuredOutput(runner_pool->runner());
     worker = std::jthread(
         [this](const std::stop_token& stop_token) { Run(stop_token); });
@@ -826,32 +846,56 @@ struct TextGenerationScheduler::Impl {
     queued_count = count;
   }
 
+  // Next session goes to the client holding the fewest; ties take turns.
+  template<typename Pred>
+  [[nodiscard]] std::deque<PendingClient>::iterator ChooseFewestClient(
+      Pred& eligible) {
+    auto chosen = queued_clients.end();
+    if (queued_clients.empty())
+      return chosen;
+    const std::lock_guard<std::mutex> sessions_lock(sessions->mutex);
+    const auto held = [&](const PendingClient& client) {
+      return std::ranges::count_if(
+          sessions->requests, [&](const auto& resident) {
+            return resident != nullptr &&
+                   resident->client_id == client.client_id;
+          });
+    };
+    std::size_t fewest = std::numeric_limits<std::size_t>::max();
+    for (auto it = queued_clients.begin(); it != queued_clients.end(); ++it) {
+      if (!eligible(*it))
+        continue;
+      if (const auto count = held(*it);
+          chosen == queued_clients.end() || count < fewest) {
+        fewest = count;
+        chosen = it;
+        if (fewest == 0)
+          break;
+      }
+    }
+    return chosen;
+  }
+
+  void ReserveSessionLocked(const std::shared_ptr<ScheduledRequest>& request) {
+    const std::lock_guard<std::mutex> sessions_lock(sessions->mutex);
+    const auto free = std::find(sessions->requests.begin(),
+                                sessions->requests.end(), nullptr);
+    if (free != sessions->requests.end()) {
+      request->session =
+          static_cast<std::size_t>(free - sessions->requests.begin());
+      *free = request;
+    }
+  }
+
   [[nodiscard]] std::shared_ptr<ScheduledRequest> PopQueued() {
     const std::lock_guard<std::mutex> lock(queue_mutex);
     if (queued_clients.empty()) {
       return {};
     }
-    // The next session goes to the client that holds the fewest. Among equals
-    // the clients take turns, each leaving for the back of the queue.
-    auto chosen = queued_clients.begin();
-    if (queued_clients.size() > 1) {
-      const std::lock_guard<std::mutex> sessions_lock(sessions->mutex);
-      const auto held = [&](const PendingClient& client) {
-        return std::ranges::count_if(
-            sessions->requests, [&](const auto& resident) {
-              return resident != nullptr &&
-                     resident->client_id == client.client_id;
-            });
-      };
-      auto fewest = held(*chosen);
-      for (auto it = std::next(chosen);
-           fewest != 0 && it != queued_clients.end(); ++it) {
-        if (const auto count = held(*it); count < fewest) {
-          fewest = count;
-          chosen = it;
-        }
-      }
-    }
+    auto eligible = [](const PendingClient&) { return true; };
+    auto chosen = ChooseFewestClient(eligible);
+    if (chosen == queued_clients.end())
+      return {};
     auto client = std::move(*chosen);
     queued_clients.erase(chosen);
     auto request = std::move(client.requests.front());
@@ -859,16 +903,7 @@ struct TextGenerationScheduler::Impl {
     // Admission reserves a session before potentially slow cache preparation.
     // Publish the transfer before removing it from the deferred count. Admit
     // holds fewer than capacity requests here, so a session is always free.
-    {
-      const std::lock_guard<std::mutex> sessions_lock(sessions->mutex);
-      const auto free = std::find(sessions->requests.begin(),
-                                  sessions->requests.end(), nullptr);
-      if (free != sessions->requests.end()) {
-        request->session =
-            static_cast<std::size_t>(free - sessions->requests.begin());
-        *free = request;
-      }
-    }
+    ReserveSessionLocked(request);
     request->counted_processing = true;
     detail::RequestsProcessing().fetch_add(1, std::memory_order_relaxed);
     SetQueuedCountLocked(queued_count - 1);
@@ -876,6 +911,78 @@ struct TextGenerationScheduler::Impl {
       queued_clients.push_back(std::move(client));
     }
     return request;
+  }
+
+  [[nodiscard]] std::uint64_t ShortQueuedId(std::size_t max_tokens) const {
+    const std::lock_guard<std::mutex> lock(queue_mutex);
+    for (const auto& client : queued_clients) {
+      for (const auto& request : client.requests) {
+        if (request->prompt.size() <= max_tokens)
+          return request->id;
+      }
+    }
+    return 0;
+  }
+
+  [[nodiscard]] std::shared_ptr<ScheduledRequest> PopShort(
+      std::size_t max_tokens) {
+    const std::lock_guard<std::mutex> lock(queue_mutex);
+    if (queued_clients.empty())
+      return {};
+    auto eligible = [&](const PendingClient& client) {
+      return std::ranges::any_of(client.requests, [&](const auto& request) {
+        return request->prompt.size() <= max_tokens;
+      });
+    };
+    auto chosen = ChooseFewestClient(eligible);
+    if (chosen == queued_clients.end())
+      return {};
+    auto client = std::move(*chosen);
+    queued_clients.erase(chosen);
+    auto short_it = std::find_if(client.requests.begin(), client.requests.end(),
+                                 [&](const auto& request) {
+                                   return request->prompt.size() <= max_tokens;
+                                 });
+    if (short_it == client.requests.end()) {
+      if (!client.requests.empty())
+        queued_clients.push_back(std::move(client));
+      return {};
+    }
+    auto request = std::move(*short_it);
+    client.requests.erase(short_it);
+    ReserveSessionLocked(request);
+    request->counted_processing = true;
+    detail::RequestsProcessing().fetch_add(1, std::memory_order_relaxed);
+    SetQueuedCountLocked(queued_count - 1);
+    if (!client.requests.empty()) {
+      queued_clients.push_back(std::move(client));
+    }
+    return request;
+  }
+
+  [[nodiscard]] bool WantsAside(
+      const std::shared_ptr<ScheduledRequest>& request) const {
+    if (!step_aside_enabled)
+      return false;
+    if (runner_pool->capacity() != 1)
+      return false;
+    if (!request->cache_prompt)
+      return false;
+    if (!request->result.tokens.empty() || !request->runner_request ||
+        request->runner_request.prefill_complete())
+      return false;
+    const std::size_t remaining = request->runner_request.prompt_tokens() -
+                                  request->runner_request.prefill_position();
+    if (remaining < scheduler_policy.aside_min_remaining_tokens)
+      return false;
+    if (request->asides >= kMostAsides)
+      return false;
+    if (request->runner_request.prefill_position() < request->resumed_at)
+      return false;
+    if (request->runner_request.prefill_position() - request->resumed_at <
+        scheduler_policy.aside_min_progress_tokens)
+      return false;
+    return ShortQueuedId(scheduler_policy.aside_max_short_tokens) != 0;
   }
 
   [[nodiscard]] bool RemoveQueued(
@@ -974,7 +1081,7 @@ struct TextGenerationScheduler::Impl {
       return;
     }
     try {
-      if (request->runner_request && request->warmup) {
+      if (request->runner_request && (request->warmup || request->reply_rows)) {
         // A cancelled warm-up keeps nothing either (see the completion path).
         request->runner_request.Invalidate();
       } else if (request->runner_request) {
@@ -1194,7 +1301,11 @@ struct TextGenerationScheduler::Impl {
     // checkpoint nobody restores, and the first prompt after it would have to
     // move that checkpoint off the session's rows before writing its own.
     TextRunnerPool::Request::CommitMetrics cache_commit;
-    if (request->warmup) {
+    if (request->warmup || request->reply_rows) {
+      if (request->reply_rows)
+        request->reply_rows->finish();
+      // Prefill already published the immutable voice prefix. Release the
+      // execution state without publishing a live reply or a retry snapshot.
       request->runner_request.Invalidate();
     } else {
       DropUnsent(request);
@@ -1455,132 +1566,197 @@ struct TextGenerationScheduler::Impl {
     return request;
   }
 
+  void UpdateAside(std::deque<std::shared_ptr<ScheduledRequest>>& aside) {
+    for (auto it = aside.begin(); it != aside.end();) {
+      if (CompleteIfStopped(*it)) {
+        it = aside.erase(it);
+        aside_short_served = false;
+        continue;
+      }
+      ++it;
+    }
+  }
+
+  [[nodiscard]] bool AdmitOne(
+      std::shared_ptr<ScheduledRequest> request,
+      const std::array<const std::deque<std::shared_ptr<ScheduledRequest>>*, 2>&
+          residents,
+      std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+      std::deque<std::shared_ptr<ScheduledRequest>>& waiting,
+      const std::stop_token& stop_token) {
+    try {
+      if (CompleteIfStopped(request))
+        return false;
+      if (WaitForSharedPrefix(request, residents, waiting.size())) {
+        waiting.push_back(std::move(request));
+        return false;
+      }
+      if (request->cache_prompt && !request->publication_wait_start) {
+        if (const auto pending = runner_pool->PendingPublication(
+                request->prompt, request->prompt_context.get())) {
+          request->publication = *pending;
+          if (const auto limit = publication_prefill.Limit(pending->Gain())) {
+            request->publication_wait_limit = *limit;
+            request->publication_wait_start = Clock::now();
+            request->publication_waiting = true;
+            LogPublicationWait(request, "start");
+            waiting.push_back(std::move(request));
+            return false;
+          }
+          LogPublicationWait(request, "skip", "no_estimate");
+        }
+      }
+      const std::weak_ptr<ScheduledRequest> weak_request = request;
+      request->runner_request = runner_pool->Acquire(
+          std::move(request->prompt), request->sampling,
+          [weak_request, stop_token] {
+            const auto locked = weak_request.lock();
+            return stop_token.stop_requested() || locked == nullptr ||
+                   CancellationRequested(locked) || DeadlineExceeded(locked);
+          },
+          std::move(request->prompt_context), request->cache_prompt,
+          request->cache_prefix_tokens, request->stop_at_eos);
+      if (request->runner_request && frontier_tokens != 0) {
+        frontier_continues =
+            request->runner_request.cached_prompt_tokens() == frontier_tokens;
+        frontier_tokens = 0;
+        idle_frontier.clear();
+      }
+      request->runner_request.SetSnapshotHook(
+          [signal = signal] { signal->Ring(); });
+      progress.fetch_add(1, std::memory_order_relaxed);
+      if (!request->runner_request) {
+        CompleteCancelled(request);
+        return false;
+      }
+      request->result.component_cache =
+          request->runner_request.component_cache_metrics();
+      request->result.cache_hit = request->runner_request.cache_hit();
+      const auto lookup = request->runner_request.cache_lookup();
+      request->result.cache_miss_reason = lookup.miss_reason;
+      request->result.cache_common_prefix_tokens = lookup.common_prefix_tokens;
+      request->result.cache_checkpoint_tokens = lookup.checkpoint_tokens;
+      request->result.cached_prompt_tokens =
+          request->runner_request.cached_prompt_tokens();
+      request->live_cached_prompt_tokens.store(
+          request->result.cached_prompt_tokens, std::memory_order_relaxed);
+      request->result.cache_restore_bytes =
+          request->runner_request.cache_restore_bytes();
+      request->result.cache_restore_ms =
+          request->runner_request.cache_restore_ms();
+      request->result.cache_disk_hit = request->runner_request.cache_disk_hit();
+      request->result.incremental_prefill_supported =
+          incremental_prefill_supported;
+      request->result.queue_ms = std::chrono::duration<double, std::milli>(
+                                     Clock::now() - request->request_start)
+                                     .count();
+      request->result.resident_requests_at_admission =
+          prefilling.size() + decoding.size() + residents[1]->size() + 1;
+      PublishAdmission(request);
+      PublishPromptProgress(request);
+      request->phase.store(TextRequestPhase::kAdmitted,
+                           std::memory_order_release);
+      request->phase.store(request->runner_request.prefill_complete()
+                               ? TextRequestPhase::kDecodeReady
+                               : TextRequestPhase::kPrefilling,
+                           std::memory_order_release);
+      if (request->runner_request.prefill_complete()) {
+        request->decode_due = true;
+        decoding.push_back(std::move(request));
+      } else {
+        auto next = prefilling.end();
+        if (!prefilling.empty() &&
+            prefilling.back()->id == last_prefill_request_id) {
+          --next;
+        }
+        prefilling.insert(next, std::move(request));
+      }
+      return true;
+    } catch (...) {
+      CompleteFailure(request, std::current_exception());
+      return false;
+    }
+  }
+
   void Admit(std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
              std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
              std::deque<std::shared_ptr<ScheduledRequest>>& capturing,
              std::deque<std::shared_ptr<ScheduledRequest>>& waiting,
+             std::deque<std::shared_ptr<ScheduledRequest>>& aside,
              const std::stop_token& stop_token) {
     UpdateWaiting(waiting);
+    UpdateAside(aside);
     const std::array<const std::deque<std::shared_ptr<ScheduledRequest>>*, 2>
         residents{&prefilling, &capturing};
-    // Captures retain their runner lease until decoding resumes.
+    // A paused request in `aside` holds no session and is never counted.
     while (!stop_token.stop_requested() &&
            prefilling.size() + decoding.size() + capturing.size() <
                runner_pool->capacity()) {
+      if (!aside.empty()) {
+        if (!aside_short_served &&
+            ShortQueuedId(scheduler_policy.aside_max_short_tokens) != 0) {
+          auto short_request =
+              PopShort(scheduler_policy.aside_max_short_tokens);
+          if (short_request != nullptr) {
+            aside_short_served = true;
+            AdmitOne(std::move(short_request), residents, prefilling, decoding,
+                     waiting, stop_token);
+            continue;
+          }
+        }
+        auto paused = std::move(aside.front());
+        aside.pop_front();
+        if (CompleteIfStopped(paused)) {
+          aside_short_served = false;
+          continue;
+        }
+        const auto saved_cached = paused->result.cached_prompt_tokens;
+        const auto saved_hit = paused->result.cache_hit;
+        const auto saved_miss = paused->result.cache_miss_reason;
+        const auto saved_common = paused->result.cache_common_prefix_tokens;
+        const auto saved_checkpoint = paused->result.cache_checkpoint_tokens;
+        const auto saved_restore_bytes = paused->result.cache_restore_bytes;
+        const auto saved_restore_ms = paused->result.cache_restore_ms;
+        const auto saved_disk_hit = paused->result.cache_disk_hit;
+        const auto saved_queue_ms = paused->result.queue_ms;
+        AdmitOne(paused, residents, prefilling, decoding, waiting, stop_token);
+        paused->result.cached_prompt_tokens = saved_cached;
+        paused->live_cached_prompt_tokens.store(saved_cached,
+                                                std::memory_order_relaxed);
+        paused->result.cache_hit = saved_hit;
+        paused->result.cache_miss_reason = saved_miss;
+        paused->result.cache_common_prefix_tokens = saved_common;
+        paused->result.cache_checkpoint_tokens = saved_checkpoint;
+        paused->result.cache_restore_bytes = saved_restore_bytes;
+        paused->result.cache_restore_ms = saved_restore_ms;
+        paused->result.cache_disk_hit = saved_disk_hit;
+        paused->result.queue_ms = saved_queue_ms;
+        try {
+          std::ostringstream line;
+          line << "event=prompt_resumed id=" << paused->id
+               << " position=" << paused->resumed_at << " waited_ms="
+               << std::chrono::duration<double, std::milli>(Clock::now() -
+                                                            aside_paused_at)
+                      .count();
+          Logger::Info("cache", line.str());
+        } catch (...) {
+        }
+        aside_short_served = false;
+        continue;
+      }
       auto request = PopReleased(waiting);
       if (request == nullptr) {
-        // Parked followers already reserve a visible admission session. They
-        // may resume in place, but new arrivals must respect those
-        // reservations.
         if (prefilling.size() + decoding.size() + capturing.size() +
                 waiting.size() >=
             runner_pool->capacity())
           return;
         request = PopQueued();
       }
-      if (request == nullptr) {
+      if (request == nullptr)
         return;
-      }
-      try {
-        if (CompleteIfStopped(request)) {
-          continue;
-        }
-        if (WaitForSharedPrefix(request, residents, waiting.size())) {
-          waiting.push_back(std::move(request));
-          continue;
-        }
-        if (request->cache_prompt && !request->publication_wait_start) {
-          if (const auto pending = runner_pool->PendingPublication(
-                  request->prompt, request->prompt_context.get())) {
-            request->publication = *pending;
-            if (const auto limit = publication_prefill.Limit(pending->Gain())) {
-              request->publication_wait_limit = *limit;
-              request->publication_wait_start = Clock::now();
-              request->publication_waiting = true;
-              LogPublicationWait(request, "start");
-              waiting.push_back(std::move(request));
-              continue;
-            }
-            LogPublicationWait(request, "skip", "no_estimate");
-          }
-        }
-
-        const std::weak_ptr<ScheduledRequest> weak_request = request;
-        request->runner_request = runner_pool->Acquire(
-            std::move(request->prompt), request->sampling,
-            [weak_request, stop_token] {
-              const auto request = weak_request.lock();
-              return stop_token.stop_requested() || request == nullptr ||
-                     CancellationRequested(request) ||
-                     DeadlineExceeded(request);
-            },
-            std::move(request->prompt_context), request->cache_prompt,
-            request->cache_prefix_tokens, request->stop_at_eos);
-        if (request->runner_request && frontier_tokens != 0) {
-          frontier_continues =
-              request->runner_request.cached_prompt_tokens() == frontier_tokens;
-          frontier_tokens = 0;
-          idle_frontier.clear();
-        }
-        request->runner_request.SetSnapshotHook(
-            [signal = signal] { signal->Ring(); });
-        // Each admission may restore or capture a checkpoint of its own.
-        progress.fetch_add(1, std::memory_order_relaxed);
-        if (!request->runner_request) {
-          CompleteCancelled(request);
-          continue;
-        }
-
-        request->result.component_cache =
-            request->runner_request.component_cache_metrics();
-        request->result.cache_hit = request->runner_request.cache_hit();
-        const auto lookup = request->runner_request.cache_lookup();
-        request->result.cache_miss_reason = lookup.miss_reason;
-        request->result.cache_common_prefix_tokens =
-            lookup.common_prefix_tokens;
-        request->result.cache_checkpoint_tokens = lookup.checkpoint_tokens;
-        request->result.cached_prompt_tokens =
-            request->runner_request.cached_prompt_tokens();
-        request->live_cached_prompt_tokens.store(
-            request->result.cached_prompt_tokens, std::memory_order_relaxed);
-        request->result.cache_restore_bytes =
-            request->runner_request.cache_restore_bytes();
-        request->result.cache_restore_ms =
-            request->runner_request.cache_restore_ms();
-        request->result.cache_disk_hit =
-            request->runner_request.cache_disk_hit();
-        request->result.incremental_prefill_supported =
-            incremental_prefill_supported;
-        request->result.queue_ms = std::chrono::duration<double, std::milli>(
-                                       Clock::now() - request->request_start)
-                                       .count();
-        request->result.resident_requests_at_admission =
-            prefilling.size() + decoding.size() + capturing.size() + 1;
-        PublishAdmission(request);
-        PublishPromptProgress(request);
-        request->phase.store(TextRequestPhase::kAdmitted,
-                             std::memory_order_release);
-        request->phase.store(request->runner_request.prefill_complete()
-                                 ? TextRequestPhase::kDecodeReady
-                                 : TextRequestPhase::kPrefilling,
-                             std::memory_order_release);
-        if (request->runner_request.prefill_complete()) {
-          request->decode_due = true;
-          decoding.push_back(std::move(request));
-        } else {
-          // The last-served prefill just moved to the back of its round.
-          // Give an arrival its first turn before repeating that work, while
-          // retaining the order of peers that have already been waiting.
-          auto next = prefilling.end();
-          if (!prefilling.empty() &&
-              prefilling.back()->id == last_prefill_request_id) {
-            --next;
-          }
-          prefilling.insert(next, std::move(request));
-        }
-      } catch (...) {
-        CompleteFailure(request, std::current_exception());
-      }
+      AdmitOne(std::move(request), residents, prefilling, decoding, waiting,
+               stop_token);
     }
   }
 
@@ -1956,14 +2132,25 @@ struct TextGenerationScheduler::Impl {
           std::chrono::duration<float, std::milli>(now - request->request_start)
               .count() -
           static_cast<float>(request->result.ttft_ms));
-    if (selection.piece.size() >
+    std::optional<std::string> marked;
+    if (request->quotes.inside()) {
+      const auto& runner = request->runner_request;
+      marked = request->quotes.Read(
+          selection.piece,
+          runner && (runner.reasoning_budget_fired() ||
+                     runner.loop_guard_fired() || runner.answer_watch_fired()));
+      if (!request->quotes.inside() && request->quotes.opened())
+        request->result.thought_end = request->result.tokens.size() + 1;
+    }
+    const std::string& text = marked ? *marked : selection.piece;
+    if (text.size() >
         request->max_output_bytes - request->generated_output_bytes) {
       return std::make_exception_ptr(
           TextGenerationError(TextGenerationErrorCode::kOutputLimit,
                               "text generation output byte limit exceeded"));
     }
     const std::size_t piece_start = request->generated_output_bytes;
-    request->generated_output_bytes += selection.piece.size();
+    request->generated_output_bytes += text.size();
     request->result.tokens.push_back(selection.token);
     request->live_generated_tokens.store(request->result.tokens.size(),
                                          std::memory_order_relaxed);
@@ -1975,9 +2162,8 @@ struct TextGenerationScheduler::Impl {
     // matched stop sequence then removes the entries of the tokens it
     // swallowed whole. Runners without a tokenizer leave text empty; fill it
     // from the runner so the transport never maps an id to text itself.
-    const auto piece = request->stop_filter.enabled()
-                           ? request->stop_filter.Push(selection.piece)
-                           : selection.piece;
+    const auto piece =
+        request->stop_filter.enabled() ? request->stop_filter.Push(text) : text;
     std::optional<TextGenerationBackend::TokenMeta> meta;
     if (request->sampling.logprobs) {
       auto& logged = request->result.token_logprobs.emplace_back();
@@ -2124,7 +2310,7 @@ struct TextGenerationScheduler::Impl {
 
   void StepDecode(const std::shared_ptr<ScheduledRequest>& request) {
     consecutive_active_prefill_chunks = 0;
-    if (multi_token_decode) {
+    if (multi_token_decode || request->reply_rows) {
       StepMultiTokenDecode(request);
       return;
     }
@@ -2347,6 +2533,21 @@ struct TextGenerationScheduler::Impl {
   void StepDecodeBatch(
       const std::vector<std::shared_ptr<ScheduledRequest>>& requests,
       std::size_t admission_cap) {
+    // A spoken step must read its own residual before another launch.
+    // Keep the rest of this turn together on the normal batch path.
+    if (std::ranges::any_of(
+            requests, [](const auto& r) { return bool(r->reply_rows); })) {
+      std::vector<std::shared_ptr<ScheduledRequest>> peers;
+      for (const auto& r : requests) {
+        if (r->reply_rows)
+          StepDecode(r);
+        else
+          peers.push_back(r);
+      }
+      if (!peers.empty())
+        StepDecodeBatch(peers, admission_cap);
+      return;
+    }
     const auto selected_plan = runner_pool->SelectDecodePlan(requests.size());
     if (batched_multi_token_decode &&
         (batched_multi_token_decode_max_width == 0 ||
@@ -2730,7 +2931,8 @@ struct TextGenerationScheduler::Impl {
   void CancelRemaining(
       std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
-      std::deque<std::shared_ptr<ScheduledRequest>>& waiting) noexcept {
+      std::deque<std::shared_ptr<ScheduledRequest>>& waiting,
+      std::deque<std::shared_ptr<ScheduledRequest>>& aside) noexcept {
     std::vector<std::shared_ptr<ScheduledRequest>> remaining_queued;
     {
       const std::lock_guard<std::mutex> lock(queue_mutex);
@@ -2754,9 +2956,13 @@ struct TextGenerationScheduler::Impl {
     for (const auto& request : waiting) {
       CompleteCancelled(request);
     }
+    for (const auto& request : aside) {
+      CompleteCancelled(request);
+    }
     prefilling.clear();
     decoding.clear();
     waiting.clear();
+    aside.clear();
   }
 
   void Run(const std::stop_token& stop_token) noexcept {
@@ -2765,6 +2971,9 @@ struct TextGenerationScheduler::Impl {
     std::deque<std::shared_ptr<ScheduledRequest>> capturing;
     // Cold requests waiting for a resident prefill of their shared prefix.
     std::deque<std::shared_ptr<ScheduledRequest>> waiting;
+    // A long prefilling request paused at a checkpoint so a short queued
+    // request can run on the single session. At most one entry.
+    std::deque<std::shared_ptr<ScheduledRequest>> aside;
     // A prompt preview has not advanced the decode state. Permit one ready
     // peer to join it without waiting for arrivals or extending a live decode.
     const char* fair_flag = core::GetEnv("SUPERROC_SHORT_STREAM_FIRST");
@@ -2910,7 +3119,7 @@ struct TextGenerationScheduler::Impl {
           }
         }
       }
-      Admit(prefilling, decoding, capturing, waiting, stop_token);
+      Admit(prefilling, decoding, capturing, waiting, aside, stop_token);
       if (device_lost.load(std::memory_order_acquire))
         break;
       // An idle eight-slot server can open with a pair. The budget
@@ -3453,6 +3662,71 @@ struct TextGenerationScheduler::Impl {
       }
 
       auto request = pop_prefill();
+      if (runner_pool->capacity() == 1 && decoding.empty() &&
+          capturing.empty() && prefilling.empty() && aside.empty() && request &&
+          request->runner_request && !IsTerminal(request)) {
+        if (request->runner_request.prefill_position() >
+            request->aside_position)
+          request->aside_position = 0;
+        // The end of a pass is a cut of the prompt's own plan, so the reply
+        // stays the same also where it depends on the shape of the passes.
+        if (request->aside_position == 0 && WantsAside(request))
+          request->aside_position = request->runner_request.prefill_position();
+        if (request->aside_position != 0 && request->runner_request &&
+            request->runner_request.prefill_position() ==
+                request->aside_position) {
+          if (request->runner_request.SnapshotPending()) {
+            capturing.push_back(std::move(request));
+            continue;
+          }
+          const auto short_id =
+              ShortQueuedId(scheduler_policy.aside_max_short_tokens);
+          if (short_id == 0) {
+            request->aside_position = 0;
+          } else if (auto step_aside = request->runner_request.TakeAside(
+                         request->aside_position)) {
+            request->prompt = std::move(step_aside->prompt);
+            request->prompt_context = std::move(step_aside->context);
+            if (request->session != kNoSession) {
+              const std::lock_guard<std::mutex> sessions_lock(sessions->mutex);
+              sessions->requests[std::exchange(request->session, kNoSession)]
+                  .reset();
+            }
+            if (std::exchange(request->counted_processing, false)) {
+              detail::RequestsProcessing().fetch_sub(1,
+                                                     std::memory_order_relaxed);
+            }
+            ++request->asides;
+            request->resumed_at = request->aside_position;
+            aside_paused_at = Clock::now();
+            aside_short_served = false;
+            try {
+              std::ostringstream line;
+              line << "event=prompt_aside id=" << request->id
+                   << " position=" << request->aside_position
+                   << " of=" << request->result.prompt_tokens
+                   << " for=" << short_id;
+              Logger::Info("cache", line.str());
+            } catch (...) {
+            }
+            request->aside_position = 0;
+            request->phase.store(TextRequestPhase::kQueued,
+                                 std::memory_order_release);
+            aside.push_back(std::move(request));
+            continue;
+          } else {
+            // Nothing could be saved here. Once, ask for a place ahead.
+            request->aside_position =
+                std::exchange(request->aside_planned, true)
+                    ? 0
+                    : request->runner_request.ShareCheckpoint(
+                          request->runner_request.prefill_position() +
+                          scheduler_policy.aside_ahead_tokens);
+            if (request->aside_position == 0)
+              request->asides = kMostAsides;
+          }
+        }
+      }
       // A peer whose prompt is read, or nearly, waits for its next token. One
       // that waits for a copy in the middle of a long prompt does not: like any
       // other long prompt it takes turns of the model's efficient size.
@@ -3477,7 +3751,7 @@ struct TextGenerationScheduler::Impl {
     }
     for (auto& request : capturing)
       decoding.push_back(std::move(request));
-    CancelRemaining(prefilling, decoding, waiting);
+    CancelRemaining(prefilling, decoding, waiting, aside);
   }
 
   std::shared_ptr<TextRunnerPool> runner_pool;
@@ -3511,6 +3785,13 @@ struct TextGenerationScheduler::Impl {
   std::condition_variable& queue_condition{signal->condition};
   std::deque<PendingClient> queued_clients;
   std::size_t queued_count{0};
+  // Long-prompt pause: one short request per pause, then the paused request
+  // resumes. Scheduler thread only; at most one request ever waits in `aside`.
+  // Read once at construction, as SUPERROC_EARLY_FIRST_TOKEN is.
+  static constexpr std::uint8_t kMostAsides = 4;
+  bool step_aside_enabled{true};
+  bool aside_short_served{false};
+  Clock::time_point aside_paused_at{};
   bool stopping{false};
   std::atomic<bool> device_lost{false};
   const std::exception_ptr device_lost_failure =
@@ -3777,10 +4058,8 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   }
   const auto context = impl_->runner_pool->runner().Descriptor().max_context;
   if (prompt.size() >= context) {
-    throw std::length_error("prompt has " + std::to_string(prompt.size()) +
-                            " tokens but the context is " +
-                            std::to_string(context) +
-                            "; increase --context or shorten the conversation");
+    // One place has to be left for the reply.
+    throw std::length_error(PromptTooLong(prompt.size(), context - 1));
   }
   const std::size_t available = context - prompt.size();
   sampling.Validate();
@@ -3819,6 +4098,14 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->result.execution_plan =
       impl_->runner_pool->capacity() == 1 ? "serial-c1" : "serial-fallback";
   request->prompt = std::move(prompt);
+  if (metadata.prompt_context)
+    request->reply_rows = metadata.prompt_context->reply_rows;
+  if (request->reply_rows) {
+    request->reply_rows->cancelled = [weak = std::weak_ptr(request)] {
+      auto r = weak.lock();
+      return !r || CancellationRequested(r) || DeadlineExceeded(r);
+    };
+  }
   request->had_prompt_context = static_cast<bool>(metadata.prompt_context);
   request->plain_worker =
       metadata.prompt_context && metadata.prompt_context->PlainWorker();
@@ -3831,6 +4118,7 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->token_limit =
       max_tokens > 0 ? std::min(max_tokens, available) : available;
   request->sampling = sampling;
+  request->quotes = sampling::ThoughtQuotes(sampling.thought_tags);
   request->external_cancellation = is_cancelled;
   request->publish_token_pieces = publish_token_pieces;
   request->publish_prompt_progress =

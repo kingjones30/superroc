@@ -22,6 +22,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/inkling2/dspark/dspark_value.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/dflash/draft_vocab_gate.hpp"
 #include "src/models/qwen/hip/dflash/value_width.hpp"
@@ -273,14 +274,23 @@ QwenDFlashGpuDraftBackend::QwenDFlashGpuDraftBackend(
 namespace {
 
 /// Whether the target checks more rows without reading more weights: its
-/// feed-forward layers are in our 4-bit format.
+/// feed-forward layers are in our 4-bit format, or in ROCmFP5 with an output
+/// layer that is read once as well. With an 8-bit or K-quant output layer the
+/// second read of it eats what the longer drafts of a ROCmFP5 file win.
 bool ChecksRowsInOneRead(const QwenDFlashGpuModel& model) {
   if (!model.HasTargetModel())
     return false;
-  const auto& layers = model.GetTargetModel().GetWeights().layers;
-  return !layers.empty() &&
-         (layers.front().ffn_gate.type == core::GgmlType::kQ4_0_ROCMFP4 ||
-          layers.front().ffn_gate.type == core::GgmlType::kQ4_0_ROCMFP4_FAST);
+  const auto& weights = model.GetTargetModel().GetWeights();
+  if (weights.layers.empty())
+    return false;
+  const auto four_bits = [](core::GgmlType type) {
+    return type == core::GgmlType::kQ4_0_ROCMFP4 ||
+           type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
+  };
+  const auto ffn = weights.layers.front().ffn_gate.type;
+  return four_bits(ffn) ||
+         (IsDenseFp5(ffn) &&
+          (IsDenseFp5(weights.output.type) || four_bits(weights.output.type)));
 }
 
 }  // namespace

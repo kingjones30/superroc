@@ -39,7 +39,8 @@ the engine default (for example `SUPERROC_INK_MOE_F16_TR` takes 16, 48 or 128
 rows per tile, and any other value gives the default of 64).
 
 Without `--recipe` (and without `SUPERROC_RECIPE`) the exact switches are set
-only for a file whose storage layout they were checked with. The layout is
+only for a file whose storage layout they were checked with, or that is
+published with a recipe that sets them. The layout is
 which tensor role is stored in which type (`blk.N.attn_q.weight` in
 `Q4_0_ROCMFP4`, ...), hashed to a 16-digit id; kernels are chosen by it, so
 two files quantized by the same recipe share an id whatever their weights or
@@ -296,9 +297,13 @@ superroc serve -i 127.0.0.1 -p 8080 -j 1 llm -m model.gguf --recipe auto
 superroc serve -i 127.0.0.1 -p 8080 -j 1 llm -m model.gguf --recipe tuned.json
 ```
 
-`--recipe auto` loads `superroc-recipe.json` from the directory containing
-`-m`. `--recipe <path>` loads that file. Without `--recipe` no file is read.
+`--recipe auto` loads the recipe beside `-m`: `NAME.recipe.json` for
+`NAME.gguf` (and for `NAME-00001-of-00003.gguf`), else `superroc-recipe.json`.
+`--recipe <path>` loads that file. Without `--recipe` no file is read; the
+server names the recipe it found and did not use.
 `--recipe off` reads no file and applies no built-in switch either.
+One list stays on: a Qwen4 file (`qwen4exp`, 2,048 wide) gets the exact fused
+kernels of its narrow pass in every mode. `SUPERROC_Q4_HC71=0` keeps them out.
 
 ## Schema
 

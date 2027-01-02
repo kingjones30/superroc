@@ -38,11 +38,14 @@ struct GlimmerLaunchStatus {
     hipStream_t stream);
 
 /// GLIMMER: fp32 KV write. Layout matches the fp32 half of WriteKVCacheKernel.
+// mirror_rows (the mirrored Flint ring half R, 0 = no mirror) stores the row
+// at its mirror too; ringed Flint callers pass the slot as pos.
 [[nodiscard]] GlimmerLaunchStatus LaunchGlimmerWriteKv(
     const float* k, const float* v, float* k_cache, float* v_cache,
     std::uint32_t layer, std::uint32_t pos, std::uint32_t max_context,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t kv_elems,
-    std::size_t cache_elems, hipStream_t stream, std::uint32_t ring_rows = 0);
+    std::size_t cache_elems, hipStream_t stream, std::uint32_t ring_rows = 0,
+    std::uint32_t mirror_rows = 0);
 
 /// GLIMMER: floats that fit in the 48 KiB dynamic score tile.
 [[nodiscard]] std::uint32_t GlimmerScoreTileElems() noexcept;
@@ -74,12 +77,15 @@ struct GlimmerLaunchStatus {
     std::uint32_t batch, float theta, float eps, hipStream_t stream);
 
 /// GLIMMER: fp32 KV write for a prefill chunk. Row b lands at start_pos+b.
+// mirror_rows (the mirrored Flint ring half R, 0 = no mirror) stores every
+// row at its mirror too; ringed Flint callers pass the slot as start_pos.
 [[nodiscard]] GlimmerLaunchStatus LaunchGlimmerBatchedWriteKv(
     const float* k, const float* v, float* k_cache, float* v_cache,
     std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::size_t kv_row_elems, std::size_t cache_elems,
-    hipStream_t stream, std::uint32_t ring_rows = 0);
+    hipStream_t stream, std::uint32_t ring_rows = 0,
+    std::uint32_t mirror_rows = 0);
 
 /// GLIMMER: causal windowed attention for a prefill chunk. Query row b attends
 /// through position start_pos+b. Each block's score tile stays within 48 KiB.

@@ -318,6 +318,12 @@ void SetTurnBudget(ChatRequest* request, std::size_t length) {
   const std::size_t format_half =
       keep_format_half ? *reasoning.budget_tokens : 0;
   // The lead may have reserved room for a different reply length.
+  if (reasoning.answer_reserve) {
+    // Made for the length of the whole reply, not of a step.
+    reasoning.budget_tokens.reset();
+    reasoning.budget_from_server = false;
+    reasoning.answer_reserve = false;
+  }
   if (reasoning.budget_from_server && reasoning.shortened_from) {
     reasoning.budget_tokens = reasoning.shortened_from;
     reasoning.shortened_from.reset();

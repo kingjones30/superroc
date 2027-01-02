@@ -17,7 +17,7 @@ set(superroc_pr_targets
   recipe_test logprobs_json_test int4_route_file_test int4_down_route_file_test
   loom_fetch_test bundle_test
   heap_placement_test
-  logit_sampler_test ggml_dequant_test
+  logit_sampler_test ggml_dequant_test packed16_test
   quote_tracker_test reply_spans_test cancellable_gate_test warmup_refusal_test
   gemma_thought_form_test
   openai_chat_test openai_chat_cut_test reasoning_wire_test http_server_test trace_test audio_websocket_test

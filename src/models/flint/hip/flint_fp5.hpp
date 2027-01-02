@@ -37,7 +37,8 @@ inline constexpr std::size_t kFlintFp5Rows = 8;
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
-    hipStream_t stream);
+    hipStream_t stream, const std::uint32_t* d_slot = nullptr,
+    std::uint32_t ring_rows = 0U);
 
 /// TryLaunchQ8RowsAddNormQ8 with `w` in ROCmFP5 blocks, for `rows` (1..8)
 /// rows: y = x * W^T, then hidden += y, the RMSNorm of hidden and its Q8_1

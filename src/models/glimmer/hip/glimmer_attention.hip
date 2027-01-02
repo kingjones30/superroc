@@ -210,7 +210,10 @@ __global__ void GlimmerCastKvKernel(const float* __restrict__ src,
                                     std::uint32_t row_begin,
                                     std::uint32_t valid_rows,
                                     std::uint32_t layer_base,
-                                    std::uint32_t plane_layers) {
+                                    std::uint32_t plane_layers,
+                                    std::uint32_t ring_rows,
+                                    std::size_t plane_stride,
+                                    std::uint32_t mirror_from) {
   const std::uint32_t per_half = layers * num_kv_heads;
   const std::uint32_t half = blockIdx.y / per_half;
   const std::uint32_t r = blockIdx.y % per_half;
@@ -220,8 +223,11 @@ __global__ void GlimmerCastKvKernel(const float* __restrict__ src,
   // One plane passes 2^32 elements on a big model at a long context: a 32-bit
   // product here puts V in the wrong place and decode turns to noise.
   const std::size_t plane =
-      static_cast<std::size_t>(plane_layers != 0U ? plane_layers : layers) *
-      max_context * num_kv_heads * head_dim;
+      plane_stride != 0U
+          ? plane_stride
+          : static_cast<std::size_t>(plane_layers != 0U ? plane_layers
+                                                        : layers) *
+                max_context * num_kv_heads * head_dim;
   const std::size_t per_head =
       static_cast<std::size_t>(valid_rows - row_begin) * head_dim;
   const std::size_t stride =
@@ -243,6 +249,17 @@ __global__ void GlimmerCastKvKernel(const float* __restrict__ src,
                                head_dim +
                            d;
     dst[tm] = __float2half_rn(src[f32]);
+    // Prompt passes mirror only rows at or past mirror_from (their last
+    // window + 64); 0 mirrors every row as before.
+    if (ring_rows != 0U && p >= mirror_from) {
+      const std::uint32_t mirror = p < ring_rows ? p + ring_rows : p - ring_rows;
+      const std::size_t mtm = half * plane + head_tm +
+                              (static_cast<std::size_t>(mirror) * num_kv_heads +
+                               h) *
+                                  head_dim +
+                              d;
+      dst[mtm] = __float2half_rn(src[f32]);
+    }
   }
 }
 
@@ -429,7 +446,9 @@ GlimmerLaunchStatus LaunchGlimmerCastKvFp16Range(
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::uint32_t row_begin,
     std::uint32_t valid_rows, hipStream_t stream,
-    std::uint32_t layer_base, std::uint32_t plane_layers) {
+    std::uint32_t layer_base, std::uint32_t plane_layers,
+    std::uint32_t ring_rows, std::size_t plane_stride,
+    std::uint32_t mirror_from) {
   if (valid_rows == 0 || row_begin >= valid_rows) {
     return {true, nullptr};
   }
@@ -465,7 +484,8 @@ GlimmerLaunchStatus LaunchGlimmerCastKvFp16Range(
   const dim3 grid(grid_x, static_cast<unsigned int>(2 * per_half));
   GlimmerCastKvKernel<<<grid, kBlock, 0, stream>>>(
       src, static_cast<__half*>(dst), layers, max_context, num_kv_heads,
-      head_dim, row_begin, valid_rows, layer_base, plane_layers);
+      head_dim, row_begin, valid_rows, layer_base, plane_layers, ring_rows,
+      plane_stride, mirror_from);
   if (hipGetLastError() != hipSuccess) {
     return {false, "glimmer fp16 kv cast launch failed"};
   }
@@ -476,10 +496,12 @@ GlimmerLaunchStatus LaunchGlimmerCastKvFp16(
     const float* src, void* dst, std::uint32_t layers,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::uint32_t valid_rows, hipStream_t stream,
-    std::uint32_t layer_base, std::uint32_t plane_layers) {
+    std::uint32_t layer_base, std::uint32_t plane_layers,
+    std::uint32_t ring_rows, std::size_t plane_stride) {
   return LaunchGlimmerCastKvFp16Range(src, dst, layers, max_context,
                                       num_kv_heads, head_dim, 0, valid_rows,
-                                      stream, layer_base, plane_layers);
+                                      stream, layer_base, plane_layers,
+                                      ring_rows, plane_stride);
 }
 
 GlimmerLaunchStatus LaunchGlimmerCastKvRing(

@@ -6,7 +6,7 @@
 #
 # Checks:
 #   1  the GPU is an AMD gfx1151 part and the kernel driver is up
-#   2  the ROCm runtime is 7.2 and its libraries resolve
+#   2  the archive includes ROCm or the system has ROCm 7.2
 #   3  every library bin/superroc needs is found (the package carries its own
 #      ICU/libjpeg/libpng/libwebp/libsharpyuv in lib/, so only the ROCm and base
 #      system libraries can be missing)
@@ -26,14 +26,25 @@ if [ -z "$bin_dir" ]; then
   done
 fi
 bin="$bin_dir/superroc"
+standalone=no
+[ -d "$bin_dir/../lib/rocm" ] && standalone=yes
 
 say_fix() {  # say_fix SONAME... - one fix block per missing library
   for soname in "$@"; do
     case $soname in
       libamdhip64.so.*|libhsa-runtime64.so.*|libamd_comgr.so.*|libhipblas.so.*|\
       libhipblaslt.so.*|librocblas.so.*|librocsolver.so.*|librocroller.so.*|\
-      libroctx64.so.*|librocprofiler-register.so.*|libdrm_amdgpu.so.*)
+      libroctx64.so.*|librocprofiler-register.so.*)
+        if [ "$standalone" = yes ]; then
+          echo "  missing $soname in lib/rocm/lib. Unpack the full standalone archive again."
+          continue
+        fi
         fix_rocm; return ;;
+      libelf.so.1)         deb=libelf1t64; arch=libelf ;;
+      libdrm.so.2)         deb=libdrm2; arch=libdrm ;;
+      libdrm_amdgpu.so.1)  deb=libdrm-amdgpu1; arch=libdrm ;;
+      libnuma.so.1)        deb=libnuma1; arch=numactl ;;
+      libzstd.so.1)        deb=libzstd1; arch=zstd ;;
       libicuuc.so.74|libicui18n.so.74|libicudata.so.74) deb=libicu74; arch=icu ;;
       libjpeg.so.8)        deb=libjpeg-turbo8; arch=libjpeg-turbo ;;
       libpng16.so.16)      deb=libpng16-16t64; arch=libpng ;;
@@ -107,7 +118,7 @@ echo
 
 # 1 GPU
 gpu=UNKNOWN; gpu_detail=""
-if command -v rocminfo > /dev/null 2>&1 || [ -x /opt/rocm/bin/rocminfo ]; then
+if [ "$standalone" = no ] && { command -v rocminfo > /dev/null 2>&1 || [ -x /opt/rocm/bin/rocminfo ]; }; then
   [ -x /opt/rocm/bin/rocminfo ] && PATH=/opt/rocm/bin:$PATH
   gpu_detail=$(rocminfo 2>/dev/null | awk '$1 == "Name:" && $2 == "gfx1151" {print "rocminfo gfx1151"; exit}')
   [ -n "$gpu_detail" ] && gpu=OK
@@ -132,7 +143,7 @@ fi
 
 # 2 ROCm runtime
 rocm_ver=unknown
-[ -r /opt/rocm/.info/version ] && rocm_ver=$(cat /opt/rocm/.info/version)
+[ "$standalone" = no ] && [ -r /opt/rocm/.info/version ] && rocm_ver=$(cat /opt/rocm/.info/version)
 # Use a single loader snapshot for both checks and retain its exit status.
 loader_ok=no
 if deps=$(LC_ALL=C ldd "$bin" 2>&1); then loader_ok=yes; fi
@@ -141,7 +152,15 @@ case $rocm_ver in
   7.2|7.2.*|7.2-*) supported=yes ;;
   *) supported=no ;;
 esac
-if [ "$rocm_ver" = unknown ]; then
+if [ "$standalone" = yes ]; then
+  case "$rocm_lib" in
+    */lib/rocm/lib/libamdhip64.so.7)
+      pass=$((pass + 1)); report 2 PASS "ROCm: comes with this archive" ;;
+    *)
+      fail=$((fail + 1)); report 2 FAIL "ROCm: comes with this archive, but lib/rocm did not load"
+      echo "  check: ldd \"$bin\"" ;;
+  esac
+elif [ "$rocm_ver" = unknown ]; then
   fail=$((fail + 1)); report 2 FAIL "ROCm runtime (no /opt/rocm/.info/version)"; fix_rocm
 elif [ "$supported" = no ]; then
   fail=$((fail + 1)); report 2 FAIL "ROCm runtime 7.2 (found $rocm_ver)"; fix_rocm

@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -35,9 +38,11 @@
 #include <vector>
 
 #include "src/core/env.hpp"
+#include "src/core/host_memory.hpp"
 #include "src/core/loom_gguf.hpp"
 #include "src/core/model_family.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/packed16.hpp"
 #include "src/core/rocm_fp4/fp4_steps.hpp"
 
 namespace superroc::core {
@@ -84,6 +89,9 @@ GgufReader::~GgufReader() {
   if (anon_addr_ != nullptr && anon_size_ > 0) {
     munmap(anon_addr_, anon_size_);
   }
+  if (converted_fd_ >= 0) {
+    close(converted_fd_);
+  }
   if (fd_ >= 0) {
     close(fd_);
   }
@@ -97,6 +105,9 @@ GgufReader::GgufReader(GgufReader&& other) noexcept
       owns_mmap_(other.owns_mmap_),
       anon_addr_(other.anon_addr_),
       anon_size_(other.anon_size_),
+      converted_fd_(other.converted_fd_),
+      converted_lines_(std::move(other.converted_lines_)),
+      converted_bytes_(other.converted_bytes_),
       version_(other.version_),
       alignment_(other.alignment_),
       metadata_(std::move(other.metadata_)),
@@ -113,6 +124,7 @@ GgufReader::GgufReader(GgufReader&& other) noexcept
   other.owns_mmap_ = false;
   other.anon_addr_ = nullptr;
   other.anon_size_ = 0;
+  other.converted_fd_ = -1;
   other.rocmfpx_repacked_ = false;
 }
 
@@ -123,6 +135,9 @@ GgufReader& GgufReader::operator=(GgufReader&& other) noexcept {
     }
     if (anon_addr_ != nullptr && anon_size_ > 0) {
       munmap(anon_addr_, anon_size_);
+    }
+    if (converted_fd_ >= 0) {
+      close(converted_fd_);
     }
     if (fd_ >= 0) {
       close(fd_);
@@ -135,6 +150,9 @@ GgufReader& GgufReader::operator=(GgufReader&& other) noexcept {
     owns_mmap_ = other.owns_mmap_;
     anon_addr_ = other.anon_addr_;
     anon_size_ = other.anon_size_;
+    converted_fd_ = other.converted_fd_;
+    converted_lines_ = std::move(other.converted_lines_);
+    converted_bytes_ = other.converted_bytes_;
     version_ = other.version_;
     alignment_ = other.alignment_;
     metadata_ = std::move(other.metadata_);
@@ -152,6 +170,9 @@ GgufReader& GgufReader::operator=(GgufReader&& other) noexcept {
     other.owns_mmap_ = false;
     other.anon_addr_ = nullptr;
     other.anon_size_ = 0;
+    other.converted_fd_ = -1;
+    other.converted_lines_.clear();
+    other.converted_bytes_ = 0;
     other.rocmfpx_repacked_ = false;
   }
   return *this;
@@ -528,72 +549,13 @@ bool QwenMoeExpertReencodeReadable(GgmlType type) noexcept {
 }
 
 // Reads one row of any re-encodable type. `k` must be the row length the
-// type's blocks divide (the bind audit enforces the same alignment).
+// type's blocks divide (the bind audit enforces the same alignment). The
+// dispatcher in quant/ggml_dequant.* does the reading; the allow list above
+// decides which types may come here at all.
 void DequantizeQwenMoeExpertRow(GgmlType type, const void* src, float* dst,
                                 std::size_t k) noexcept {
-  switch (type) {
-    case GgmlType::kF32:
-      std::memcpy(dst, src, k * sizeof(float));
-      return;
-    case GgmlType::kBF16: {
-      const auto* bits = static_cast<const std::uint16_t*>(src);
-      for (std::size_t i = 0; i < k; ++i) {
-        dst[i] =
-            std::bit_cast<float>(static_cast<std::uint32_t>(bits[i]) << 16U);
-      }
-      return;
-    }
-    case GgmlType::kF16: {
-      const auto* bits = static_cast<const std::uint16_t*>(src);
-      for (std::size_t i = 0; i < k; ++i) {
-        dst[i] = quant::Fp16ToFloat(bits[i]);
-      }
-      return;
-    }
-    case GgmlType::kQ3_K:
-      quant::DequantizeQ3_K(src, dst, k);
-      return;
-    case GgmlType::kQ4_K:
-      quant::DequantizeQ4_K(src, dst, k);
-      return;
-    case GgmlType::kQ5_K:
-      quant::DequantizeQ5_K(src, dst, k);
-      return;
-    case GgmlType::kQ6_K:
-      quant::DequantizeQ6_K(src, dst, k);
-      return;
-    case GgmlType::kQ8_K:
-      quant::DequantizeQ8_K(src, dst, k);
-      return;
-    case GgmlType::kQ4_0:
-      quant::DequantizeQ4_0(src, dst, k);
-      return;
-    case GgmlType::kQ4_1:
-      quant::DequantizeQ4_1(src, dst, k);
-      return;
-    case GgmlType::kQ5_0:
-      quant::DequantizeQ5_0(src, dst, k);
-      return;
-    case GgmlType::kQ8_0:
-      quant::DequantizeQ8_0(src, dst, k);
-      return;
-    case GgmlType::kIQ4_NL:
-      quant::DequantizeIQ4_NL(src, dst, k);
-      return;
-    case GgmlType::kIQ4_XS:
-      quant::DequantizeIQ4_XS(src, dst, k);
-      return;
-    case GgmlType::kIQ3_S:
-      quant::DequantizeIQ3_S(src, dst, k);
-      return;
-    case GgmlType::kQ4_0_ROCMFP4:
-      quant::DequantizeROCMFP4_Dual(src, dst, k);
-      return;
-    case GgmlType::kQ4_0_ROCMFP4_FAST:
-      quant::DequantizeROCMFP4_Fast(src, dst, k);
-      return;
-    default:
-      return;  // unreachable: the plan only holds readable types
+  if (!quant::DequantizeRow(type, src, dst, k)) {
+    return;  // unreachable: the plan only holds readable types
   }
 }
 
@@ -1015,6 +977,536 @@ std::unique_ptr<GgufReader> GgufReader::WidenRouters(
   widened->anon_size_ = total;
   widened->shards_.push_back(std::move(base));
   return widened;
+}
+
+std::optional<GgmlType> GgufReader::ConversionTarget(
+    GgmlType from, std::span<const GgmlType> accepted) {
+  const auto has = [&](GgmlType type) {
+    return std::find(accepted.begin(), accepted.end(), type) != accepted.end();
+  };
+  if (has(from)) {
+    return std::nullopt;
+  }
+  if (!quant::CanDequantize(from)) {
+    return std::nullopt;
+  }
+  if (has(GgmlType::kQ8_0)) {
+    return GgmlType::kQ8_0;
+  }
+  if (has(GgmlType::kBF16)) {
+    return GgmlType::kBF16;
+  }
+  if (has(GgmlType::kF16)) {
+    return GgmlType::kF16;
+  }
+  if (has(GgmlType::kF32)) {
+    return GgmlType::kF32;
+  }
+  return std::nullopt;
+}
+
+namespace {
+
+// float -> BF16, round to nearest even. Non-finite inputs stay non-finite:
+// the bias keeps the exponent bits, so infinities and NaNs map to an
+// infinity or NaN of the same sign.
+std::uint16_t FloatToBf16(float value) noexcept {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  bits += 0x7FFF + ((bits >> 16) & 1);
+  return static_cast<std::uint16_t>(bits >> 16);
+}
+
+}  // namespace
+
+bool GgufReader::ConversionFits(std::size_t total,
+                                std::optional<std::uint64_t> available) {
+  if (!available.has_value()) {
+    return true;
+  }
+  constexpr std::uint64_t kHeadroom = std::uint64_t{2} << 30;
+  if (total > *available) {
+    return false;
+  }
+  return kHeadroom <= *available - total;
+}
+
+int GgufReader::ReserveInPieces(
+    std::size_t total,
+    const std::function<int(std::size_t, std::size_t)>& reserve,
+    const std::function<void()>& wait, int retries) {
+  constexpr std::size_t kPiece = std::size_t{256} << 20;
+  for (std::size_t offset = 0; offset < total;) {
+    const std::size_t length = std::min(kPiece, total - offset);
+    int error = reserve(offset, length);
+    for (int again = 0; error != 0; error = reserve(offset, length)) {
+      if (error == EINTR) {
+        continue;
+      }
+      if ((error != ENOMEM && error != ENOSPC) || again == retries) {
+        return error;
+      }
+      ++again;
+      wait();
+    }
+    offset += length;
+  }
+  return 0;
+}
+
+std::unique_ptr<GgufReader> GgufReader::ConvertTensors(
+    std::unique_ptr<GgufReader> base, std::span<const TensorConversion> list,
+    std::string* error_msg) {
+  if (base == nullptr) {
+    return nullptr;
+  }
+  const auto fail = [&](const std::string& message) {
+    if (error_msg != nullptr) {
+      *error_msg = message;
+    }
+    return nullptr;
+  };
+  struct Target {
+    std::size_t index = 0;  // into base->tensors_
+    GgmlType from = GgmlType::kF32;
+    GgmlType to = GgmlType::kF32;
+    std::uint64_t row_elements = 0;
+    std::uint64_t rows = 0;
+    std::size_t src_row_bytes = 0;
+    std::size_t dst_row_bytes = 0;
+    std::size_t offset = 0;  // into the converted region
+    std::size_t bytes = 0;
+  };
+  std::vector<Target> targets;
+  targets.reserve(list.size());
+  const std::size_t alignment =
+      base->alignment_ != 0 ? static_cast<std::size_t>(base->alignment_) : 32;
+  std::size_t total = 0;
+  for (const auto& item : list) {
+    if (!item.packed16 && item.to != GgmlType::kQ8_0 &&
+        item.to != GgmlType::kBF16 && item.to != GgmlType::kF16 &&
+        item.to != GgmlType::kF32) {
+      return fail("cannot convert tensor " + item.name +
+                  " to unsupported target " + std::string(ToString(item.to)));
+    }
+    const auto found = base->tensor_index_.find(std::string_view(item.name));
+    if (found == base->tensor_index_.end()) {
+      return fail("tensor to convert is missing: " + item.name);
+    }
+    const auto& tensor = base->tensors_[found->second];
+    if (item.packed16 &&
+        (tensor.type != item.to || !quant::Packed16Takes(tensor.type))) {
+      return fail("unsupported packed tensor " + item.name);
+    }
+    if (tensor.type == item.to && (!item.packed16 || tensor.packed16)) {
+      continue;  // already in the target type: nothing to do
+    }
+    if (std::any_of(targets.begin(), targets.end(), [&](const Target& t) {
+          return t.index == found->second;
+        })) {
+      continue;  // first entry wins; a repeated name converts once
+    }
+    if (!quant::CanDequantize(tensor.type)) {
+      return fail("cannot convert tensor " + std::string(tensor.name) +
+                  ": no host reader for " + std::string(ToString(tensor.type)));
+    }
+    if (tensor.dimensions.empty() || tensor.data == nullptr) {
+      return fail("cannot convert tensor " + std::string(tensor.name) +
+                  ": it has no data");
+    }
+    const std::uint64_t row_elements = tensor.dimensions[0];
+    const std::uint64_t elements = tensor.ElementCount();
+    if (row_elements == 0 || elements % row_elements != 0) {
+      return fail("cannot convert tensor " + std::string(tensor.name) +
+                  ": it is not a whole number of rows");
+    }
+    const std::size_t src_row_bytes =
+        quant::EncodedSizeBytes(tensor.type, row_elements);
+    std::size_t dst_row_bytes = 0;
+    if (item.packed16) {
+      dst_row_bytes = quant::Packed16RowBytes(row_elements);
+    } else if (item.to == GgmlType::kQ8_0) {
+      dst_row_bytes = quant::QuantizedRowBytes(GgmlType::kQ8_0, row_elements);
+    } else if (item.to == GgmlType::kF32) {
+      dst_row_bytes = static_cast<std::size_t>(row_elements) * sizeof(float);
+    } else {
+      dst_row_bytes =
+          static_cast<std::size_t>(row_elements) * sizeof(std::uint16_t);
+    }
+    if (src_row_bytes == 0 || dst_row_bytes == 0) {
+      return fail("cannot convert tensor " + std::string(tensor.name) +
+                  ": it is not a whole number of blocks");
+    }
+    const std::uint64_t rows = elements / row_elements;
+    // A truncated file may claim rows the mapping does not hold (plan mode
+    // passes such tensors when SizeBytes of the stored type is 0). Reading
+    // behind the mapping faults, so the source extent must lie whole inside
+    // one mapped region.
+    bool source_inside = false;
+    if (rows <= std::numeric_limits<std::uint64_t>::max() /
+                    static_cast<std::uint64_t>(src_row_bytes)) {
+      const auto src_bytes = static_cast<std::uint64_t>(rows) *
+                             static_cast<std::uint64_t>(src_row_bytes);
+      const auto begin = reinterpret_cast<std::uintptr_t>(tensor.data);
+      for (const auto& region : base->mapped_regions_) {
+        const auto region_begin = reinterpret_cast<std::uintptr_t>(region.data);
+        if (begin >= region_begin && begin - region_begin <= region.size &&
+            src_bytes <= static_cast<std::uint64_t>(region.size -
+                                                    (begin - region_begin))) {
+          source_inside = true;
+          break;
+        }
+      }
+    }
+    if (!source_inside) {
+      return fail("tensor " + std::string(tensor.name) + " is truncated");
+    }
+    if (rows > std::numeric_limits<std::size_t>::max() / dst_row_bytes) {
+      return fail("tensor conversion size overflows: " +
+                  std::string(tensor.name));
+    }
+    const std::size_t bytes = static_cast<std::size_t>(rows) * dst_row_bytes;
+    const std::size_t offset = (total + alignment - 1) / alignment * alignment;
+    if (offset > std::numeric_limits<std::size_t>::max() - bytes) {
+      return fail("tensor conversion buffer size overflows");
+    }
+    targets.push_back({found->second, tensor.type, item.to, row_elements, rows,
+                       src_row_bytes, dst_row_bytes, offset, bytes});
+    total = offset + bytes;
+  }
+  if (targets.empty()) {
+    return base;
+  }
+  // A memfd has no size limit of its own, and the first write past the free
+  // memory would kill the process. Refuse up front when the converted bytes
+  // plus headroom do not fit the memory MemAvailable reports without free
+  // CMA; the reservation below stays behind this as the second line of
+  // defense. Zero means unknown: go on, like nullopt.
+  const auto no_room = [&](std::uint64_t free_bytes) {
+    char text[96];
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    std::snprintf(text, sizeof(text), ": %.1f GiB needed, %.1f GiB free",
+                  static_cast<double>(total) / kGiB,
+                  static_cast<double>(free_bytes) / kGiB);
+    return fail("not enough memory to convert " +
+                std::to_string(targets.size()) + " tensors" + text +
+                "; use a file in a native type");
+  };
+  {
+    const std::uint64_t host_available = HostAvailableBytes();
+    const std::optional<std::uint64_t> available =
+        host_available == 0 ? std::nullopt
+                            : std::optional<std::uint64_t>(host_available);
+    if (!ConversionFits(total, available)) {
+      return no_room(host_available);
+    }
+  }
+
+  // The stager reads every shard through a file descriptor (WeightUpload
+  // refuses descriptor-less regions), so the converted region is backed by
+  // a memfd, not by an anonymous mapping.
+  const int fd = static_cast<int>(
+      syscall(SYS_memfd_create, "superroc-converted", MFD_CLOEXEC));
+  if (fd < 0) {
+    return fail("Failed to back the tensor conversion buffer: " +
+                std::string(std::strerror(errno)));
+  }
+  if (ftruncate(fd, static_cast<off_t>(total)) != 0) {
+    const int saved = errno;
+    close(fd);
+    return fail("Failed to size the tensor conversion buffer: " +
+                std::string(std::strerror(saved)));
+  }
+  // Reserve the pages up front: ftruncate of a memfd always succeeds, and
+  // the first write past the free memory would kill the process.
+  const int reserved = ReserveInPieces(
+      total,
+      [fd](std::size_t offset, std::size_t length) {
+        return fallocate(fd, 0, static_cast<off_t>(offset),
+                         static_cast<off_t>(length)) == 0
+                   ? 0
+                   : errno;
+      },
+      [] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); });
+  if (reserved != 0) {
+    close(fd);
+    if (reserved == ENOMEM || reserved == ENOSPC) {
+      return no_room(HostAvailableBytes());
+    }
+    return fail("could not reserve memory to convert tensors: " +
+                std::string(std::strerror(reserved)));
+  }
+  void* buffer =
+      mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (buffer == MAP_FAILED) {
+    const int saved = errno;
+    close(fd);
+    return fail("Failed to allocate the tensor conversion buffer: " +
+                std::string(std::strerror(saved)));
+  }
+  (void)madvise(buffer, total, MADV_HUGEPAGE);
+
+  // Row chunks of every target in one work queue, so the conversion cannot
+  // finish with one tensor idle. Rows are independent.
+  struct Span {
+    std::size_t target = 0;
+    std::uint64_t row = 0;
+    std::uint64_t rows = 0;
+  };
+  std::vector<Span> spans;
+  for (std::size_t t = 0; t < targets.size(); ++t) {
+    const std::uint64_t rows = targets[t].rows;
+    for (std::uint64_t start = 0; start < rows; start += 2048) {
+      spans.push_back({t, start, std::min<std::uint64_t>(2048, rows - start)});
+    }
+  }
+  std::uint64_t widest_row = 0;
+  for (const auto& target : targets) {
+    widest_row = std::max<std::uint64_t>(widest_row, target.row_elements);
+  }
+  std::atomic<bool> convert_failed{false};
+  std::atomic<std::size_t> next{0};
+  const auto worker = [&] {
+    std::vector<float> row(static_cast<std::size_t>(widest_row));
+    while (true) {
+      const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
+      if (index >= spans.size()) {
+        return;
+      }
+      const auto& span = spans[index];
+      const auto& target = targets[span.target];
+      const auto& tensor = base->tensors_[target.index];
+      const auto* source =
+          static_cast<const std::uint8_t*>(tensor.data) +
+          static_cast<std::size_t>(span.row) * target.src_row_bytes;
+      auto* destination =
+          static_cast<std::uint8_t*>(buffer) + target.offset +
+          static_cast<std::size_t>(span.row) * target.dst_row_bytes;
+      for (std::uint64_t r = 0; r < span.rows; ++r) {
+        const void* src_row = source + r * target.src_row_bytes;
+        if (target.from == target.to) {
+          quant::Packed16FromRow(target.from, src_row,
+                                 destination + r * target.dst_row_bytes,
+                                 target.row_elements);
+          continue;
+        }
+        if (target.to == GgmlType::kF32) {
+          if (!quant::DequantizeRow(
+                  target.from, src_row,
+                  reinterpret_cast<float*>(destination +
+                                           r * target.dst_row_bytes),
+                  static_cast<std::size_t>(target.row_elements))) {
+            convert_failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+          continue;
+        }
+        if (!quant::DequantizeRow(
+                target.from, src_row, row.data(),
+                static_cast<std::size_t>(target.row_elements))) {
+          convert_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        void* dst_row = destination + r * target.dst_row_bytes;
+        const std::size_t k = static_cast<std::size_t>(target.row_elements);
+        if (target.to == GgmlType::kQ8_0) {
+          quant::QuantizeQ8_0(row.data(), dst_row, k);
+        } else if (target.to == GgmlType::kF16) {
+          auto* out = static_cast<std::uint16_t*>(dst_row);
+          for (std::size_t i = 0; i < k; ++i) {
+            out[i] = quant::FloatToFp16(row[i]);
+          }
+        } else {
+          auto* out = static_cast<std::uint16_t*>(dst_row);
+          for (std::size_t i = 0; i < k; ++i) {
+            out[i] = FloatToBf16(row[i]);
+          }
+        }
+      }
+    }
+  };
+  {
+    std::vector<std::thread> threads;
+    const unsigned cores = std::thread::hardware_concurrency();
+    const std::size_t worker_count = std::min(
+        spans.size(), static_cast<std::size_t>(cores != 0 ? cores : 1));
+    for (std::size_t i = 1; i < worker_count; ++i) {
+      threads.emplace_back(worker);
+    }
+    worker();
+    for (auto& thread : threads) {
+      thread.join();
+    }
+  }
+  if (convert_failed.load(std::memory_order_relaxed)) {
+    munmap(buffer, total);
+    close(fd);
+    return fail("tensor conversion failed while reading a row");
+  }
+  // The converted copy now owns these bytes. Drop the source pages so the
+  // file-backed resident set does not double while the base stays alive in
+  // shards_. Converted tensors are never read from the base again, so for
+  // memory images this only releases dead pages.
+  const long page_size = ::sysconf(_SC_PAGESIZE);
+  const auto page = page_size > 0 ? static_cast<std::size_t>(page_size) : 4096;
+  for (const auto& target : targets) {
+    const auto& tensor = base->tensors_[target.index];
+    const auto begin = reinterpret_cast<std::uintptr_t>(tensor.data);
+    const auto inner_begin = (begin + page - 1) / page * page;
+    const auto inner_end = (begin + tensor.size_bytes) / page * page;
+    if (inner_end > inner_begin) {
+      (void)madvise(reinterpret_cast<void*>(inner_begin),
+                    inner_end - inner_begin, MADV_DONTNEED);
+    }
+  }
+  if (mprotect(buffer, total, PROT_READ) != 0) {
+    const int saved = errno;
+    munmap(buffer, total);
+    close(fd);
+    return fail("Failed to seal the tensor conversion buffer: " +
+                std::string(std::strerror(saved)));
+  }
+
+  auto converted = std::unique_ptr<GgufReader>(new GgufReader());
+  converted->version_ = base->version_;
+  converted->alignment_ = base->alignment_;
+  converted->metadata_ = base->metadata_;
+  converted->tensors_ = base->tensors_;
+  converted->tensor_index_ = base->tensor_index_;
+  // Unchanged tensors keep their bytes in the base regions (the base reader
+  // stays alive in shards_); only the converted tensors move to the
+  // memfd-backed region, so the stager reads it in place like a shard.
+  converted->mapped_regions_ = base->mapped_regions_;
+  converted->mapped_regions_.push_back({buffer, total, fd,
+                                        /*anonymous=*/false});
+  converted->identity_regions_ = base->identity_regions_.empty()
+                                     ? base->mapped_regions_
+                                     : base->identity_regions_;
+  converted->rocmfpx_repacked_ = base->rocmfpx_repacked_;
+  for (const auto& target : targets) {
+    auto& tensor = converted->tensors_[target.index];
+    tensor.data = static_cast<const std::uint8_t*>(buffer) + target.offset;
+    tensor.type = target.to;
+    tensor.packed16 = target.from == target.to;
+    tensor.size_bytes = target.bytes;
+    tensor.offset = static_cast<std::uint64_t>(target.offset);
+  }
+  converted->anon_addr_ = buffer;
+  converted->anon_size_ = total;
+  converted->converted_fd_ = fd;
+  converted->shards_.push_back(std::move(base));
+  // One line per load, printed after the bind succeeds (LogConversionLine):
+  // a conversion whose bind then fails shows only the bind's error, never
+  // this line before it. Record the summary in the returned reader.
+  for (const auto& target : targets) {
+    converted->converted_lines_.push_back(
+        {std::string(converted->tensors_[target.index].name), target.from,
+         target.to,
+         target.from == target.to
+             ? target.bytes - target.rows * target.src_row_bytes
+             : 0});
+    if (target.from == target.to) {
+      total -= target.bytes;
+    }
+  }
+  converted->converted_bytes_ = total;
+  return converted;
+}
+
+void GgufReader::ReleaseConvertedPages() const {
+  if (converted_fd_ < 0 || anon_size_ == 0) {
+    return;  // this reader converted nothing: the old path, no-op
+  }
+  // anon_size_ is the converted region of a reader ConvertTensors returned,
+  // mapped from offset 0 of the memfd (the base it converted from stays
+  // alive in shards_ with its own mappings). The mapping stays valid, so
+  // tensor pointers keep working; only the shmem pages go back. Reads past
+  // this point would fault zeros back, so callers must have uploaded every
+  // converted byte first. The hole is punched in the file, not the mapping:
+  // MADV_REMOVE needs a writable mapping and fails with EACCES once the
+  // region is sealed read-only. A failure is ignored; worst case the pages
+  // stay resident.
+  (void)fallocate(converted_fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0,
+                  static_cast<off_t>(anon_size_));
+}
+
+bool GgufReader::IsConvertedRegion(const GgufMappedRegion& region) const {
+  return converted_fd_ >= 0 && region.file_descriptor == converted_fd_;
+}
+
+void GgufReader::LogConversionLine() const {
+  if (converted_lines_.empty()) {
+    return;
+  }
+  std::size_t packed = 0;
+  std::size_t extra = 0;
+  std::map<std::string, std::size_t> packed_counts;
+  for (const auto& line : converted_lines_) {
+    if (line.from == line.to) {
+      ++packed;
+      extra += line.packed_extra;
+      ++packed_counts[std::string(ToString(line.from))];
+    }
+  }
+  if (packed != 0) {
+    std::string types;
+    for (const auto& [type, count] : packed_counts) {
+      if (!types.empty())
+        types += ", ";
+      types += std::to_string(count) + " x " + type;
+    }
+    std::fprintf(stderr,
+                 "[load] packed %zu tensors for this engine: %s, without loss, "
+                 "%.1f GiB more memory.\n",
+                 packed, types.c_str(),
+                 static_cast<double>(extra) / (1024.0 * 1024.0 * 1024.0));
+  }
+  const auto converted = converted_lines_.size() - packed;
+  if (converted == 0)
+    return;
+  const bool detail = converted <= 5;
+  std::map<std::string, std::size_t> from_counts;
+  std::vector<GgmlType> to_order;
+  for (const auto& line : converted_lines_) {
+    if (line.from == line.to)
+      continue;
+    if (detail) {
+      std::fprintf(stderr, "[load] converted tensor %s: %s -> %s\n",
+                   line.name.c_str(), std::string(ToString(line.from)).c_str(),
+                   std::string(ToString(line.to)).c_str());
+    }
+    ++from_counts[std::string(ToString(line.from))];
+    if (std::find(to_order.begin(), to_order.end(), line.to) ==
+        to_order.end()) {
+      to_order.push_back(line.to);
+    }
+  }
+  std::vector<std::pair<std::string, std::size_t>> groups(from_counts.begin(),
+                                                          from_counts.end());
+  std::sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) {
+    return a.second != b.second ? a.second > b.second : a.first < b.first;
+  });
+  std::string group_text;
+  for (const auto& [name, count] : groups) {
+    if (!group_text.empty()) {
+      group_text += ", ";
+    }
+    group_text += std::to_string(count) + " x " + name;
+  }
+  std::string to_text;
+  for (const auto to : to_order) {
+    if (!to_text.empty()) {
+      to_text += ", ";
+    }
+    to_text += std::string(ToString(to));
+  }
+  std::fprintf(
+      stderr,
+      "[load] converted %zu tensors for this engine: %s -> %s, "
+      "%.1f GiB more memory. 8 bits keep their quality; a file in a "
+      "native type is faster.\n",
+      converted, group_text.c_str(), to_text.c_str(),
+      static_cast<double>(converted_bytes_) / (1024.0 * 1024.0 * 1024.0));
 }
 
 std::unique_ptr<GgufReader> GgufReader::ApplyTensorOverlay(

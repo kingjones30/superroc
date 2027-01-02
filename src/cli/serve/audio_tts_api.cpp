@@ -80,55 +80,6 @@ bool HasOnlyMembers(const json::Value& value,
   });
 }
 
-void AppendU16(std::string* output, std::uint16_t value) {
-  output->push_back(static_cast<char>(value & 0xFFU));
-  output->push_back(static_cast<char>((value >> 8U) & 0xFFU));
-}
-
-void AppendU32(std::string* output, std::uint32_t value) {
-  for (unsigned shift = 0; shift < 32; shift += 8) {
-    output->push_back(static_cast<char>((value >> shift) & 0xFFU));
-  }
-}
-
-std::string EncodeWav(std::span<const float> samples,
-                      std::uint32_t sample_rate) {
-  constexpr std::uint16_t channels = 1;
-  constexpr std::uint16_t bits_per_sample = 16;
-  constexpr std::uint16_t block_align =
-      channels * (bits_per_sample / static_cast<std::uint16_t>(8));
-  const std::size_t maximum_samples =
-      std::numeric_limits<std::uint32_t>::max() / block_align;
-  if (sample_rate == 0 || samples.size() > maximum_samples) {
-    return {};
-  }
-  const auto data_bytes =
-      static_cast<std::uint32_t>(samples.size() * block_align);
-  std::string output;
-  output.reserve(44U + data_bytes);
-  output.append("RIFF", 4);
-  AppendU32(&output, 36U + data_bytes);
-  output.append("WAVEfmt ", 8);
-  AppendU32(&output, 16);
-  AppendU16(&output, 1);
-  AppendU16(&output, channels);
-  AppendU32(&output, sample_rate);
-  AppendU32(&output, sample_rate * block_align);
-  AppendU16(&output, block_align);
-  AppendU16(&output, bits_per_sample);
-  output.append("data", 4);
-  AppendU32(&output, data_bytes);
-  for (const float sample : samples) {
-    if (!std::isfinite(sample))
-      return {};
-    const float bounded = std::clamp(sample, -1.0F, 1.0F);
-    const auto pcm =
-        static_cast<std::int16_t>(bounded * static_cast<float>(32767));
-    AppendU16(&output, static_cast<std::uint16_t>(pcm));
-  }
-  return output;
-}
-
 HttpResponse Voices(TtsService& service) {
   json::Value root = json::Value::object();
   root["object"] = "list";
@@ -168,6 +119,12 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
     return Error(400, "Bad Request", "request body must be valid JSON",
                  "parse_error");
   }
+  if (service.read_aloud() && body.is_object() &&
+      !HasOnlyMembers(body, {"model", "input", "voice", "response_format",
+                             "stream_format", "seed"}))
+    return Error(400, "Bad Request",
+                 "The speech request has unsupported fields.",
+                 "unsupported_field");
   if (!body.is_object() || !HasOnlyMembers(body, {"model",
                                                   "input",
                                                   "voice",
@@ -204,7 +161,8 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
                  "string when supplied",
                  "invalid_parameter_type");
   }
-  if (model->str() != service.model_id() && model->str() != "qwen3-tts") {
+  if (model->str() != service.model_id() &&
+      (service.read_aloud() || model->str() != "qwen3-tts")) {
     return Error(400, "Bad Request", "unsupported audio speech model",
                  "invalid_model");
   }
@@ -221,14 +179,18 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
   if (service.variant() == models::qwen3_tts::ModelVariant::kCustomVoice &&
       voice == nullptr) {
     return Error(400, "Bad Request",
-                 "CustomVoice requests require a 'voice' speaker",
+                 service.read_aloud()
+                     ? "Choose a voice."
+                     : "CustomVoice requests require a 'voice' speaker",
                  "missing_voice");
   }
   const std::string selected_voice =
       voice != nullptr ? voice->str()
                        : (voices.empty() ? std::string{} : voices.front());
   if (std::ranges::find(voices, selected_voice) == voices.end()) {
-    return Error(400, "Bad Request", "unsupported Qwen3-TTS voice",
+    return Error(400, "Bad Request",
+                 service.read_aloud() ? "The requested voice is unavailable."
+                                      : "unsupported Qwen3-TTS voice",
                  "invalid_voice");
   }
   if (service.variant() == models::qwen3_tts::ModelVariant::kVoiceDesign &&

@@ -1,5 +1,6 @@
 #include "src/models/gemma4/weights.hpp"
 
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -16,24 +17,30 @@ using core::GgmlType;
 /// Q4_0_ROCMFP4_FAST with a Q6_K embedding; norms, the router and the scales
 /// are F32. F16 covers an exact half-precision re-encoding of those weights,
 /// used by the CPU reference check.
+constexpr GgmlType kAcceptedTypes[] = {
+    GgmlType::kF32,
+    GgmlType::kF16,
+    GgmlType::kQ8_0,
+    GgmlType::kQ8_0_ROCMFPX,
+    GgmlType::kQ6_K,
+    GgmlType::kQ5_K,
+    GgmlType::kQ4_K,
+    GgmlType::kIQ4_NL,
+    GgmlType::kIQ4_XS,
+    GgmlType::kQ4_0_ROCMFP4,
+    GgmlType::kQ4_0_ROCMFP4_FAST,
+    GgmlType::kQ5_0_ROCMFP5,
+};
+
+/// One list for the gate and the conversion plan: IsSupportedType consults
+/// the same accepted set the plan converts into.
 bool IsSupportedType(GgmlType type) {
-  switch (type) {
-    case GgmlType::kF32:
-    case GgmlType::kF16:
-    case GgmlType::kQ8_0:
-    case GgmlType::kQ8_0_ROCMFPX:
-    case GgmlType::kQ6_K:
-    case GgmlType::kQ5_K:
-    case GgmlType::kQ4_K:
-    case GgmlType::kIQ4_NL:
-    case GgmlType::kIQ4_XS:
-    case GgmlType::kQ4_0_ROCMFP4:
-    case GgmlType::kQ4_0_ROCMFP4_FAST:
-    case GgmlType::kQ5_0_ROCMFP5:
+  for (const auto accepted : kAcceptedTypes) {
+    if (accepted == type) {
       return true;
-    default:
-      return false;
+    }
   }
+  return false;
 }
 
 /// The failure message for a quantized row whose width is not block
@@ -53,6 +60,10 @@ struct Binder {
   std::string* error;
   bool ok{true};
   std::unordered_set<std::string_view> bound;
+  /// Plan mode: when set, Get notes an unaccepted-but-readable tensor with
+  /// its ConversionTarget and counts it as fine instead of failing. Null in
+  /// a real bind: nothing is planned and every refusal fails as before.
+  std::vector<core::GgufReader::TensorConversion>* plan{nullptr};
 
   void Fail(std::string message) {
     if (ok && error != nullptr) {
@@ -72,9 +83,26 @@ struct Binder {
     }
     bound.insert(info->name);
     if (!IsSupportedType(info->type)) {
-      Fail(std::string(name) + " has unsupported type " +
-           std::string(core::ToString(info->type)));
-      return {};
+      bool planned = false;
+      if (plan != nullptr) {
+        const std::span<const GgmlType> accepted(
+            kAcceptedTypes, sizeof(kAcceptedTypes) / sizeof(kAcceptedTypes[0]));
+        if (auto target =
+                core::GgufReader::ConversionTarget(info->type, accepted);
+            target.has_value() &&
+            quant::EncodedSizeBytes(
+                *target, static_cast<std::size_t>(info->dimensions[0])) != 0) {
+          // The bind after the conversion re-checks the geometry; the plan
+          // only needs the target to be expressible in whole rows.
+          plan->push_back({std::string(name), *target});
+          planned = true;
+        }
+      }
+      if (!planned) {
+        Fail(std::string(name) + " has unsupported type " +
+             std::string(core::ToString(info->type)));
+        return {};
+      }
     }
     // GGUF keeps trailing unit dimensions on tensors the converter wrote in
     // 3-D or 4-D; they do not move a single element, so ignore them when
@@ -240,6 +268,85 @@ std::optional<Weights> Weights::Bind(const core::GgufReader& gguf,
   }
   w.bound_tensors = b.bound.size();
   return w;
+}
+
+// Keep in step with Weights::Bind above: the same binder calls run in plan
+// mode, so the plan names exactly the tensors a real bind would refuse for
+// their type and nothing else. Bound refs are discarded; only the plan and
+// the bind status matter. A failed plan binds empty: the real bind reports
+// the error. No load-path hook yet: the engine still binds directly.
+std::vector<core::GgufReader::TensorConversion> PlanConversions(
+    const core::GgufReader& gguf, const Config& c) {
+  std::vector<core::GgufReader::TensorConversion> plan;
+  std::string local;
+  Binder b{gguf, &local, true, {}};
+  b.plan = &plan;
+
+  const std::uint64_t H = c.hidden_size;
+  const std::uint64_t V = c.vocab_size;
+  const std::uint64_t F = c.feed_forward_length;
+  const std::uint64_t E = c.expert_count;
+  const std::uint64_t EF = c.expert_feed_forward_length;
+  const std::uint64_t NQ = c.num_heads;
+
+  (void)b.Get("token_embd.weight", {H, V});
+  (void)b.Vec("output_norm.weight", H);
+  (void)b.Vec("rope_freqs.weight", c.rope_dimension_count / 2);
+
+  for (std::uint32_t i = 0; i < c.block_count; ++i) {
+    const std::string p = "blk." + std::to_string(i) + ".";
+    const bool full = c.IsFull(i);
+    const std::uint64_t d = c.HeadDim(i);
+    const std::uint64_t nkv = c.HeadCountKv(i);
+
+    (void)b.Vec(p + "attn_norm.weight", H);
+    (void)b.Get(p + "attn_q.weight", {H, NQ * d});
+    (void)b.Get(p + "attn_k.weight", {H, nkv * d});
+    if (full) {
+      b.Absent(p + "attn_v.weight",
+               "a full-attention layer uses its keys as values");
+    } else {
+      (void)b.Get(p + "attn_v.weight", {H, nkv * d});
+    }
+    (void)b.Vec(p + "attn_q_norm.weight", d);
+    (void)b.Vec(p + "attn_k_norm.weight", d);
+    (void)b.Get(p + "attn_output.weight", {NQ * d, H});
+    (void)b.Vec(p + "post_attention_norm.weight", H);
+
+    (void)b.Vec(p + "ffn_norm.weight", H);
+    (void)b.Get(p + "ffn_gate.weight", {H, F});
+    (void)b.Get(p + "ffn_up.weight", {H, F});
+    (void)b.Get(p + "ffn_down.weight", {F, H});
+    (void)b.Vec(p + "post_ffw_norm.weight", H);
+
+    if (c.expert_count != 0) {
+      (void)b.Vec(p + "pre_ffw_norm_2.weight", H);
+      (void)b.Vec(p + "post_ffw_norm_1.weight", H);
+      (void)b.Vec(p + "post_ffw_norm_2.weight", H);
+      (void)b.Get(p + "ffn_gate_inp.weight", {H, E});
+      (void)b.Vec(p + "ffn_gate_inp.scale", H);
+      (void)b.Get(p + "ffn_gate_up_exps.weight", {H, 2 * EF, E});
+      (void)b.Get(p + "ffn_down_exps.weight", {EF, H, E});
+      (void)b.Vec(p + "ffn_down_exps.scale", E);
+    }
+
+    (void)b.Vec(p + "layer_output_scale.weight", 1);
+  }
+
+  if (b.ok) {
+    for (const auto& info : gguf.GetTensors()) {
+      if (b.bound.find(info.name) == b.bound.end()) {
+        b.Fail("tensor " + std::string(info.name) +
+               " is in the file but not bound by the gemma4 graph");
+        break;
+      }
+    }
+  }
+
+  if (!b.ok) {
+    plan.clear();
+  }
+  return plan;
 }
 
 }  // namespace superroc::models::gemma4

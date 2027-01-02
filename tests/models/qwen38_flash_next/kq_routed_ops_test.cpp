@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,10 +21,13 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/packed16.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "tests/testing/or_inf.hpp"
 
 using superroc::test::OrInf;
@@ -991,6 +995,142 @@ double TimeUs(F launch) {
   return v[v.size() / 2];
 }
 
+constexpr int kPairTypes[] = {
+    kKqPacked16 | 18, kKqPacked16 | 21, kKqPacked16 | 23, 12, 13, 14};
+
+struct PairCase {
+  static constexpr std::size_t m = 512, k = 2048;
+  static constexpr int tile = 128;
+  int type;
+  std::uint32_t ntiles;
+  std::size_t elements;
+  std::uint8_t *gate, *up;
+  std::int32_t *tiles, *bounds, *in, *out;
+  __half *x, *y, *scratch;
+  std::vector<void*> buffers;
+
+  template<class T>
+  T* Upload(const std::vector<T>& data) {
+    void* ptr = nullptr;
+    const auto bytes = data.size() * sizeof(T);
+    CheckHip(hipMalloc(&ptr, bytes), "pair malloc");
+    buffers.push_back(ptr);
+    CheckHip(hipMemcpy(ptr, data.data(), bytes, hipMemcpyHostToDevice),
+             "pair upload");
+    return static_cast<T*>(ptr);
+  }
+
+  PairCase(int id, const std::vector<int>& counts) : type(id) {
+    namespace q = superroc::quant;
+    std::uint32_t seed = 4242;
+    std::vector<std::int32_t> map, offsets{0}, src, dst;
+    for (std::size_t e = 0; e < counts.size(); ++e) {
+      for (int r = 0; r < counts[e]; r += tile)
+        map.push_back(static_cast<int>(e) | ((r / tile) << 16));
+      offsets.push_back(offsets.back() + counts[e]);
+    }
+    for (int r = 0; r < offsets.back(); ++r) {
+      src.push_back(r % 2048);
+      dst.push_back(r);
+    }
+    tiles = Upload(map);
+    ntiles = static_cast<std::uint32_t>(map.size());
+    bounds = Upload(offsets);
+    in = Upload(src);
+    out = Upload(dst);
+    elements = dst.size() * m;
+    y = reinterpret_cast<__half*>(Upload(std::vector<std::uint16_t>(elements)));
+    scratch =
+        reinterpret_cast<__half*>(Upload(std::vector<std::uint16_t>(elements)));
+    std::vector<std::uint16_t> input(std::min<std::size_t>(2048, src.size()) *
+                                     k);
+    for (auto& h : input)
+      h = HalfBits((static_cast<int>(NextRandom(&seed) % 1024) - 512) /
+                   2048.0F);
+    x = reinterpret_cast<__half*>(Upload(input));
+
+    const std::size_t rows = counts.size() * m;
+    const auto weights = [&] {
+      if (!(type & kKqPacked16))
+        return Upload(MakeWeights(type, rows, k, NextRandom(&seed)));
+      const auto source =
+          static_cast<superroc::core::GgmlType>(type & ~kKqPacked16);
+      const auto stride = q::Packed16RowBytes(k);
+      const auto block = q::EncodedSizeBytes(source, 256);
+      std::vector<std::uint8_t> raw(q::EncodedSizeBytes(source, k));
+      std::vector<std::uint8_t> packed(rows * stride);
+      for (std::size_t r = 0; r < rows; ++r) {
+        for (auto& b : raw)
+          b = static_cast<std::uint8_t>(NextRandom(&seed));
+        for (std::size_t off = 0; off < raw.size(); off += block) {
+          const auto scale =
+              HalfBits((1 + NextRandom(&seed) % 2048) / 524288.0F);
+          std::memcpy(raw.data() + off, &scale, sizeof(scale));
+        }
+        q::Packed16FromRow(source, raw.data(), packed.data() + r * stride, k);
+      }
+      return Upload(packed);
+    };
+    gate = weights();
+    up = weights();
+  }
+
+  ~PairCase() {
+    for (void* ptr : buffers)
+      (void)hipFree(ptr);
+  }
+  PairCase(const PairCase&) = delete;
+  PairCase& operator=(const PairCase&) = delete;
+
+  void Launch() const {
+    if (superroc_kq_routed_pair_f16(type, gate, up, x, tiles, ntiles, bounds,
+                                    in, out, y, m, k, nullptr, scratch,
+                                    elements / m))
+      throw std::runtime_error("pair launch failed");
+    CheckHip(hipGetLastError(), "pair launch");
+  }
+};
+
+int RunPairAccuracy() {
+  int fails = 0;
+  for (int type : kPairTypes) {
+    const std::vector<int> counts{1, 17, 64, 128, 300};
+    PairCase c(type, counts);
+    const auto run = [&](int sb) {
+      superroc_kq_superblock(sb);
+      std::vector<std::uint16_t> result(c.elements);
+      const auto bytes = result.size() * sizeof(result[0]);
+      CheckHip(hipMemset(c.y, sb ? 0xff : 0x7f, bytes), "pair fill");
+      c.Launch();
+      CheckHip(hipMemcpy(result.data(), c.y, bytes, hipMemcpyDeviceToHost),
+               "pair output");
+      return result;
+    };
+    const auto present = run(0);
+    const auto next = run(1);
+    std::size_t start = 0;
+    for (int rows : counts) {
+      const std::size_t end = start + rows * c.m;
+      double delta = 0, norm = 0;
+      for (std::size_t i = start; i < end; ++i) {
+        const double ref = HalfToFloat(present[i]);
+        const double err = HalfToFloat(next[i]) - ref;
+        delta += err * err;
+        norm += ref * ref;
+      }
+      const double l2 = std::sqrt(norm > 0 ? delta / norm : delta);
+      const bool ok = std::isfinite(l2) && l2 <= 1e-3;
+      std::printf("PAIR_L2 %d rows=%d relative_l2=%.9g %s\n", type, rows, l2,
+                  ok ? "ok" : "FAIL");
+      if (!ok)
+        ++fails;
+      start = end;
+    }
+  }
+  superroc_kq_superblock(1);
+  return fails;
+}
+
 /// K1 performance table: routed launches over 256 experts, 2048 tokens
 /// routed to 8 experts each (16384 rows, 64 per expert, one 128 tile per
 /// expert), at the two m x k shapes. Weight GB/s counts every expert's
@@ -1218,6 +1358,34 @@ constexpr StepShape kStepShapes[] = {
     {13, 2304, 2304}, {14, 2048, 512}, {14, 2048, 1536}, {23, 512, 2048},
     {39, 4096, 768},  {39, 768, 4096}, {40, 2304, 2304}, {40, 2304, 1152},
     {8, 2304, 1152}};
+
+/// bench pair [ROUNDS]: equal routing, 2048 tokens with eight experts each.
+int BenchPair(int rounds) {
+  superroc_kq_reference_layout(0);
+  superroc_kq_skip_dead(1);
+  superroc_kq_fetch_mode(3);
+  for (int type : kPairTypes) {
+    PairCase c(type, std::vector<int>(256, 64));
+    std::vector<double> ms[2];
+    for (int r = 0; r <= rounds; ++r) {
+      for (int i = 0; i < 2; ++i) {
+        const int form = (i + r) % 2;
+        superroc_kq_superblock(form);
+        const double us = TimeUs([&] { c.Launch(); });
+        if (r > 0)
+          ms[form].push_back(us / 1000.0);
+      }
+    }
+    for (auto& samples : ms)
+      std::sort(samples.begin(), samples.end());
+    const int mid = rounds / 2;
+    std::printf("PAIR %d present_ms=%.6f singles_product_ms=%.6f\n", type,
+                ms[0][mid], ms[1][mid]);
+    std::fflush(stdout);
+  }
+  superroc_kq_superblock(1);
+  return 0;
+}
 
 /// bench step [ROUNDS]: a step of `n` experts with `rows` rows each on the
 /// stock experts' kernel forms. "padded" is the 64-row tile kernel with every
@@ -1551,6 +1719,9 @@ int Bench(int argc, char** argv) {
   }
   if (std::strcmp(argv[2], "reg") == 0) {
     return BenchReg(argc > 3 ? std::max(1, std::atoi(argv[3])) : 4);
+  }
+  if (std::strcmp(argv[2], "pair") == 0) {
+    return BenchPair(argc > 3 ? std::max(1, std::atoi(argv[3])) : 4);
   }
   if (std::strcmp(argv[2], "step") == 0) {
     return BenchStep(argc > 3 ? std::max(1, std::atoi(argv[3])) : 4);
@@ -1953,6 +2124,255 @@ int RunK1Shapes() {
   return fails;
 }
 
+int RunPacked16() {
+  using superroc::core::GgmlType;
+  namespace q = superroc::quant;
+  constexpr std::size_t m = 128;
+  constexpr int max_rows = 512;
+  std::uint32_t seed = 0x27ba91U;
+  int fails = 0;
+  superroc_kq_force_form(-1);
+  if (qfn_mmq_init(0))
+    throw std::runtime_error("vector initialization failed");
+  for (auto type : {GgmlType::kIQ1_S, GgmlType::kIQ1_M, GgmlType::kIQ2_XXS,
+                    GgmlType::kIQ2_XS, GgmlType::kIQ2_S, GgmlType::kIQ3_XXS,
+                    GgmlType::kIQ3_S, GgmlType::kIQ4_XS, GgmlType::kQ3_K,
+                    GgmlType::kQ2_0}) {
+    for (int layout = 0; layout < (type == GgmlType::kIQ4_XS ? 2 : 1);
+         ++layout) {
+      const bool native = layout != 0;
+      const auto id = static_cast<int>(type);
+      const int packed_type = native ? id : kKqPacked16 | id;
+      const std::size_t k = type == GgmlType::kQ2_0 ? 320 : 256;
+      if (!superroc_kq_routed_supported(packed_type, 64, m, k)) {
+        std::fprintf(stderr, "packed type %d rejected\n", id);
+        ++fails;
+        continue;
+      }
+      const auto row_bytes =
+          native ? q::EncodedSizeBytes(type, k) : q::Packed16RowBytes(k);
+      std::vector<std::uint8_t> packed(m * row_bytes);
+      std::vector<float> weights(m * k);
+      std::vector<std::uint8_t> raw(q::EncodedSizeBytes(type, k));
+      for (std::size_t r = 0; r < m; ++r) {
+        for (auto& b : raw)
+          b = static_cast<std::uint8_t>(NextRandom(&seed));
+        const auto block =
+            q::EncodedSizeBytes(type, type == GgmlType::kQ2_0 ? 64 : 256);
+        for (std::size_t off = 0; off < raw.size(); off += block) {
+          auto* data = raw.data() + off;
+          const auto scale =
+              HalfBits((1 + NextRandom(&seed) % 2048) / 524288.0F);
+          if (type == GgmlType::kIQ1_M) {
+            for (int i = 0; i < 4; ++i) {
+              auto& hi = data[offsetof(q::block_iq1_m, scales) + 2 * i + 1];
+              hi = static_cast<std::uint8_t>((hi & 15) |
+                                             (((scale >> (4 * i)) & 15) << 4));
+            }
+          } else {
+            std::memcpy(
+                data +
+                    (type == GgmlType::kQ3_K ? offsetof(q::block_q3_K, d) : 0),
+                &scale, sizeof(scale));
+          }
+        }
+        if (!q::DequantizeRow(type, raw.data(), weights.data() + r * k, k))
+          throw std::runtime_error("source dequantization failed");
+        if (native)
+          std::memcpy(packed.data() + r * row_bytes, raw.data(), row_bytes);
+        else
+          q::Packed16FromRow(type, raw.data(), packed.data() + r * row_bytes,
+                             k);
+      }
+      for (auto& w : weights)
+        w = HalfToFloat(HalfBits(w));
+      std::vector<std::uint16_t> x(max_rows * k);
+      std::vector<std::int32_t> rows(max_rows), tiles(max_rows / 64);
+      std::vector<double> reference(max_rows * m);
+      for (int t = 0; t < max_rows; ++t) {
+        rows[t] = t;
+        if (t % 64 == 0)
+          tiles[t / 64] = (t / 64) << 16;
+        // End with an identity matrix to check every weight individually.
+        for (std::size_t j = 0; j < k; ++j) {
+          const float value =
+              t + k >= max_rows
+                  ? static_cast<float>(t + k - max_rows == j)
+                  : (static_cast<int>(NextRandom(&seed) % 257) - 128) / 512.0F;
+          x[t * k + j] = HalfBits(value);
+          if (value == 0)
+            continue;
+          for (std::size_t r = 0; r < m; ++r)
+            reference[t * m + r] +=
+                static_cast<double>(weights[r * k + j]) * value;
+        }
+      }
+      const auto upload = [](const auto& host) {
+        using T = typename std::decay_t<decltype(host)>::value_type;
+        T* ptr = nullptr;
+        const auto bytes = host.size() * sizeof(T);
+        CheckHip(hipMalloc(reinterpret_cast<void**>(&ptr), bytes),
+                 "packed malloc");
+        CheckHip(hipMemcpy(ptr, host.data(), bytes, hipMemcpyHostToDevice),
+                 "packed upload");
+        return ptr;
+      };
+      auto* dw = upload(packed);
+      // A different row permutation catches accidental reuse of gate weights.
+      std::rotate(packed.begin(), packed.begin() + row_bytes, packed.end());
+      auto* du = upload(packed);
+      auto* dx = upload(x);
+      std::vector<float> xf(x.size());
+      std::transform(x.begin(), x.end(), xf.begin(),
+                     [](auto h) { return HalfToFloat(h); });
+      auto* dxf = upload(xf);
+      auto* did = upload(std::vector<std::int32_t>(max_rows, 0));
+      auto* dq =
+          upload(std::vector<std::uint8_t>(qfn_mmq_q8_1_bytes(max_rows, k)));
+      auto* dv = upload(std::vector<float>(max_rows * m));
+      auto* dvu = upload(std::vector<float>(max_rows * m));
+      auto* dr = upload(rows);
+      auto* dt = upload(tiles);
+      tiles.resize(max_rows / 128);
+      tiles.push_back(-1);
+      auto* dt_pair = upload(tiles);
+      auto* db = upload(std::vector<std::int32_t>{0, max_rows});
+      auto* dy = upload(std::vector<std::uint16_t>(max_rows * m));
+      for (int n : {1, 2, 8, 64, max_rows}) {
+        CheckHip(hipMemcpy(db + 1, &n, sizeof(n), hipMemcpyHostToDevice),
+                 "packed bounds");
+        const auto nt = static_cast<std::uint32_t>((n + 63) / 64);
+        std::vector<std::uint16_t> y(n * m), first;
+        double worst = 0;
+        bool same = true, exact = true;
+        for (int pass = 0; pass < 4; ++pass) {
+          CheckHip(hipMemset(dy, 0xff, y.size() * sizeof(*dy)), "packed clear");
+          const auto* input = reinterpret_cast<const __half*>(dx);
+          auto* output = reinterpret_cast<__half*>(dy);
+          const int rc =
+              pass < 2
+                  ? superroc_kq_routed_f16(packed_type, dw, input, dt, nt, 64,
+                                           db, dr, dr, output, m, k, nullptr)
+                  : superroc_kq_routed_step_f16(packed_type, dw, input, dt, nt,
+                                                n, db, dr, dr, output, m, k,
+                                                nullptr, nullptr);
+          if (rc != 0)
+            throw std::runtime_error("packed launch failed");
+          CheckHip(hipMemcpy(y.data(), dy, y.size() * sizeof(*dy),
+                             hipMemcpyDeviceToHost),
+                   "packed result");
+          if (pass == 0)
+            first = y;
+          same = same && y == first;
+          for (int t = 0; t < n; ++t) {
+            double err = 0, norm = 0;
+            for (std::size_t r = 0; r < m; ++r) {
+              const auto i = t * m + r;
+              const double delta = HalfToFloat(y[i]) - reference[i];
+              if (t + k >= max_rows && delta != 0)
+                exact = false;
+              err += delta * delta;
+              norm += reference[i] * reference[i];
+            }
+            worst = std::max(worst,
+                             OrInf(std::sqrt(err / (norm > 0 ? norm : 1.0))));
+          }
+        }
+        const auto* input = reinterpret_cast<const __half*>(dx);
+        auto* output = reinterpret_cast<__half*>(dy);
+        const auto check = [](int rc) {
+          if (rc)
+            throw std::runtime_error("pair or vector launch failed");
+        };
+        const auto read_half = [&] {
+          std::vector<std::uint16_t> values(n * m);
+          CheckHip(hipMemcpy(values.data(), dy, values.size() * sizeof(*dy),
+                             hipMemcpyDeviceToHost),
+                   "pair result");
+          return values;
+        };
+        check(superroc_kq_routed_f16(packed_type, du, input, dt, nt, 64, db, dr,
+                                     dr, output, m, k, nullptr));
+        const auto up = read_half();
+        check(superroc_kq_routed_pair_f16(packed_type, dw, du, input, dt_pair,
+                                          (n + 127) / 128 + (n == max_rows), db,
+                                          dr, dr, output, m, k, nullptr,
+                                          reinterpret_cast<__half*>(dv), n));
+        const auto pair = read_half();
+        check(superroc_kq_routed_step_f16(packed_type, du, input, dt, nt, n, db,
+                                          dr, dr, output, m, k, nullptr,
+                                          nullptr));
+        const auto step_up = read_half();
+        std::vector<float> gate_ref(n * m), up_ref(n * m), fused(n * m),
+            pair_ref(n * m), pair_actual(n * m);
+        const auto swiglu = [](float g, float u) {
+          return g / (1 + std::exp(-g)) * u;
+        };
+        for (std::size_t i = 0; i < y.size(); ++i) {
+          gate_ref[i] = HalfToFloat(y[i]);
+          up_ref[i] = HalfToFloat(step_up[i]);
+          fused[i] = swiglu(gate_ref[i], up_ref[i]);
+          pair_ref[i] = HalfToFloat(
+              HalfBits(swiglu(HalfToFloat(first[i]), HalfToFloat(up[i]))));
+          pair_actual[i] = HalfToFloat(pair[i]);
+        }
+        const auto relative = [](const auto& actual, const auto& expected) {
+          double err = 0, norm = 0;
+          for (std::size_t i = 0; i < actual.size(); ++i) {
+            const double delta = actual[i] - expected[i];
+            err += delta * delta;
+            norm += double(expected[i]) * expected[i];
+          }
+          return OrInf(std::sqrt(err / (norm > 0 ? norm : 1.0)));
+        };
+        const auto vector_error = [&](const float* result,
+                                      const auto& expected) {
+          std::vector<float> actual(n * m);
+          CheckHip(
+              hipMemcpy(actual.data(), result, actual.size() * sizeof(float),
+                        hipMemcpyDeviceToHost),
+              "vector result");
+          return relative(actual, expected);
+        };
+        const double pair_error = relative(pair_actual, pair_ref);
+        check(qfn_mmq_moe_vec(packed_type, dw, dxf, did, dv, m, k, n, 1, 1,
+                              nullptr));
+        double vec = vector_error(dv, gate_ref);
+        check(qfn_mmq_moe_vec(packed_type, dw, dxf, did, dv, m, k, n, 1, 1,
+                              nullptr, du, dvu));
+        vec = std::max(
+            {vec, vector_error(dv, gate_ref), vector_error(dvu, up_ref)});
+        check(qfn_mmq_moe_gated_vec(packed_type, dw, du, dxf, did, dv, m, k, n,
+                                    1, 1, nullptr));
+        vec = std::max(vec, vector_error(dv, fused));
+        check(qfn_mmq_quantize_q8_1(dxf, dq, n, k, nullptr));
+        check(qfn_mmq_moe_gated_vec_preq(packed_type, dw, du, dq, did, dv, m, k,
+                                         n, 1, 1, nullptr));
+        vec = std::max(vec, vector_error(dv, fused));
+        const bool ok =
+            same && exact && worst <= 1e-3 && pair_error <= 1e-3 && vec <= .02;
+        std::printf("route type=%d rows=%d pair_l2=%.8g vector_l2=%.8g %s\n",
+                    packed_type, n, pair_error, vec, ok ? "ok" : "FAIL");
+        std::printf(
+            "packed q%d rows=%d max_row_relative_l2=%.8g same_bits=%d "
+            "identity=%d %s\n",
+            id, n, worst, same, exact, ok ? "ok" : "FAIL");
+        if (!ok)
+          ++fails;
+      }
+      for (void* ptr : {static_cast<void*>(dt_pair), static_cast<void*>(du),
+                        static_cast<void*>(dxf), static_cast<void*>(did),
+                        static_cast<void*>(dq), static_cast<void*>(dv),
+                        static_cast<void*>(dvu), static_cast<void*>(dw),
+                        static_cast<void*>(dx), static_cast<void*>(dr),
+                        static_cast<void*>(dt), static_cast<void*>(db),
+                        static_cast<void*>(dy)})
+        CheckHip(hipFree(ptr), "packed free");
+    }
+  }
+  return fails;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1976,6 +2396,10 @@ int main(int argc, char** argv) {
     fails += RunRegBuckets();
   if (group == 0 || group == 6)
     fails += RunStepForms();
+  if (group == 0 || group == 7) {
+    fails += RunPacked16();
+    fails += RunPairAccuracy();
+  }
   superroc_kq_reference_layout(0);
   superroc_kq_fetch_mode(3);
   superroc_kq_superblock(1);

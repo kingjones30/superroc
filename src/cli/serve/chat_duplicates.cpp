@@ -406,8 +406,8 @@ HttpResponse HandleChatDuplicates(const HttpRequest& request,
   if (max_tokens == nullptr || max_tokens->is_null()) {
     max_tokens = body.find("max_tokens");
   }
-  // With a seed, duplicate i runs on seed + i, so the duplicates differ from
-  // each other. Without one each duplicate draws its own.
+  // Offset fixed seeds only. Each duplicate needs -1 to request a random
+  // seed even when the server default is fixed.
   double seed = 0;
   const json::Value* seed_value = body.find("seed");
   const bool seeded = seed_value != nullptr && IsInteger(*seed_value, &seed);
@@ -422,7 +422,7 @@ HttpResponse HandleChatDuplicates(const HttpRequest& request,
       task["max_tokens"] = *max_tokens;
     }
     if (seeded) {
-      task["seed"] = seed + static_cast<double>(i);
+      task["seed"] = seed >= 0 ? seed + static_cast<double>(i) : seed;
     }
     if (const auto* format = body.find("response_format");
         format != nullptr && !format->is_null()) {
@@ -450,6 +450,8 @@ HttpResponse HandleChatDuplicates(const HttpRequest& request,
       const auto limit = max_tokens && !max_tokens->is_null()
                              ? max_tokens->as_size()
                              : backend.sampling_defaults().max_tokens;
+      LeaveRoomForAnswer(limit, &one.reasoning);
+      LeaveRoomForFormat(backend, limit, &one);
       ReportReasoning(backend, one, limit, &reply);
     }
   }

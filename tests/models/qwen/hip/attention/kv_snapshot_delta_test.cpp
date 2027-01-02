@@ -18,7 +18,9 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
+#include "src/core/gguf_reader.hpp"
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/hip/state_memory.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
 #include "tests/models/qwen/support/synthetic_weights.hpp"
@@ -301,6 +303,89 @@ void TestGlimmerSegments() {
   verify(*fork, original);
 }
 
+void TestLightLogits(const char* path) {
+  std::string error;
+  auto reader = superroc::core::GgufReader::OpenFile(path, &error);
+  Expect(reader != nullptr, error);
+  const auto model = superroc::hip::QwenGpuModel::CreateFromGguf(
+      std::shared_ptr<const superroc::core::GgufReader>(std::move(reader)),
+      &error);
+  Expect(model != nullptr, error);
+  using Token = superroc::tokenization::TokenId;
+  using superroc::core::hip::StateMemory;
+  // Use enough rows to return their allocation to the spare pool.
+  constexpr std::uint32_t count = 1024;
+  superroc::hip::QwenGpuExecutor live(model, count + kContext);
+  superroc::hip::QwenGpuExecutor other(model, count + kContext);
+  std::vector<Token> prompt(count);
+  for (std::size_t i = 0; i < prompt.size(); ++i)
+    prompt[i] = 1 + i % 8;
+  (void)live.ForwardPromptBatch(prompt);
+  (void)other.ForwardPromptBatch(prompt);
+  const auto full = other.SaveSnapshot(count);
+  auto prior = live.SaveSnapshot(count);
+  const auto light = live.SaveSnapshot(count, true);
+  Expect(light->KvSharedRows() == count && live.HoldsSnapshotRows(*prior),
+         "the light copy follows the full copy");
+
+  // Measure the fixed allocation separately, including pool rounding.
+  auto& pool = StateMemory::Shared();
+  pool.Refill(false);
+  other.SaveSnapshot(count, true).reset();
+  const auto fixed = pool.spare_bytes();
+  pool.Refill(false);
+  const auto rows = SegmentBytes(*prior);
+  prior.reset();
+  Expect(rows >= StateMemory::kMinBytes && pool.spare_bytes() == fixed + rows,
+         "dropping the full copy returns all its rows to the pool");
+  std::cout << "Full copy released " << pool.spare_bytes() - fixed
+            << " row bytes while the light copy remained.\n";
+  Expect(light->Resident() && live.HoldsSnapshotRows(*light) &&
+             !other.HoldsSnapshotRows(*light) &&
+             live.LightSnapshotPayloadBytes(count) == light->PayloadBytes() &&
+             light->PayloadBytes() < full->PayloadBytes(),
+         "only the capturing executor owns the light rows");
+  const std::vector<Token> reply(40, prompt.back());
+  (void)live.ForwardPromptBatch(reply, count);
+  Expect(live.HoldsSnapshotRows(*light), "appending preserves prompt rows");
+  live.RestoreSnapshot(*light);
+  other.Reset();
+  other.RestoreSnapshot(*full);
+  const auto portable = live.SaveSnapshot(count);
+  Expect(!portable->Resident() && portable->KvSharedRows() == 0 &&
+             Serialize(*portable) == Serialize(*other.SaveSnapshot(count)),
+         "restored rows, convolution and recurrent state must match");
+  (void)live.ForwardToken(prompt.front(), count);
+  (void)other.ForwardToken(prompt.front(), count);
+  const auto actual = live.CopyLastLogits();
+  const auto expected = other.CopyLastLogits();
+  Expect(
+      !actual.empty() && actual.size() == expected.size() &&
+          std::memcmp(actual.data(), expected.data(), actual.size_bytes()) == 0,
+      "the next logits must match bit for bit");
+  other.Reset();
+  other.RestoreSnapshot(*portable);
+  Expect(Serialize(*other.SaveSnapshot(count)) == Serialize(*full),
+         "a full copy after a light one restores into another arena");
+
+  const auto stale = live.SaveSnapshot(count + 1, true);
+  live.Reset();
+  const std::vector<Token> replacement(prompt.rbegin(), prompt.rend());
+  (void)live.ForwardPromptBatch(replacement);
+  Expect(!live.HoldsSnapshotRows(*stale), "reset drops the first prompt");
+  const auto before = live.SaveSnapshot(count);
+  bool refused = false;
+  try {
+    live.RestoreSnapshot(*stale);
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  Expect(refused && live.HoldsSnapshotRows(*before) &&
+             Serialize(*live.SaveSnapshot(count)) == Serialize(*before),
+         "a failed resident restore must leave the replacement prompt intact");
+  std::cout << "Light restore, portable restore and next logits matched.\n";
+}
+
 void TestStorage(QwenKvCacheStorage storage) {
   const auto config = superroc::models::qwen::make_small_qwen_config();
   const auto policy = PolicyFor(storage);
@@ -373,6 +458,39 @@ void TestStorage(QwenKvCacheStorage storage) {
   const auto third = live.SaveSnapshot(33);
   Expect(third->KvSharedRows() == 20, "the increment copies rows 20..33");
   check(*third, 33, 34.0F, "second increment");
+  {
+    QwenGpuArena source(config, kContext, policy);
+    source.SetRestoreSkip(true);
+    source.SetIncrementalSnapshots(true);
+    HIP_CHECK(hipStreamSynchronize(source.stream));
+    Upload(image, PlanesOf(source, storage));
+    SetRecurrent(source, 34.0F);
+    const auto prefix = source.SaveSnapshot(8);
+    const auto light = source.SaveSnapshot(20, nullptr, nullptr, true);
+    Expect(light->Resident() &&
+               light->KvSharedRows() == prefix->ValidContext() &&
+               SegmentBytes(*light) == 0 &&
+               source.LightSnapshotPayloadBytes(20) == light->PayloadBytes(),
+           "a light segment owns no rows or scales");
+    bool refused = false;
+    try {
+      (void)Serialize(*light);
+    } catch (const std::logic_error&) {
+      refused = true;
+    }
+    Expect(refused, "resident rows cannot be serialized");
+    const auto opening = source.SaveSnapshot(25, nullptr, nullptr, true);
+    Expect(
+        source.HoldsSnapshotRows(*opening) && source.HoldsSnapshotRows(*light),
+        "capturing the reply opening must keep the earlier prompt boundary");
+    source.RestoreSnapshot(*light);
+    const auto full = source.SaveSnapshot(20);
+    Expect(full->KvSharedRows() == prefix->ValidContext(),
+           "the next full copy starts before the resident segment");
+    check(*full, 20, 34.0F, "portable copy after resident rows");
+    source.SetRestoreSkip(false);
+    Expect(!source.LightSnapshotPayloadBytes(20), "row copying is required");
+  }
   // The earlier snapshots still restore their own rows.
   check(*first, 8, 8.0F, "first snapshot after increments");
 
@@ -735,6 +853,8 @@ int main(int argc, char** argv) {
     else
       TestCompact();
   } else {
+    if (argc == 3 && std::string_view(argv[1]) == "--model")
+      TestLightLogits(argv[2]);
     TestGlimmerSegments();
     for (const auto storage :
          {QwenKvCacheStorage::kFp32, QwenKvCacheStorage::kFp16,

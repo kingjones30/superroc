@@ -163,6 +163,79 @@ struct block_iq3_xxs {
   std::uint16_t d;
   std::uint8_t qs[96];
 };
+
+// Q2_K: super-block of 256 in sixteen groups of sixteen. Each group carries
+// one scale byte (a 4-bit scale and a 4-bit minimum) and sixteen two-bit
+// codes; a byte of qs holds four codes, one per two-bit field, and the two
+// halves of qs[0..31] and qs[32..63] are the two groups of each quarter.
+// Value = d * scale * code - dmin * min. ggml block_q2_K, 84 bytes.
+struct block_q2_K {
+  std::uint8_t scales[16];
+  std::uint8_t qs[64];
+  std::uint16_t d;
+  std::uint16_t dmin;
+};
+
+// IQ2_XXS: super-block of 256. Every group of eight elements is one uint16
+// code: the low byte indexes the 256-entry IQ2_XXS grid and the high bits
+// hold a seven-bit index into the IQ2 sign table. The fp16 scale d and the
+// four top bits of the second code word give the block scale. ggml
+// block_iq2_xxs, 66 bytes.
+struct block_iq2_xxs {
+  std::uint16_t d;
+  std::uint16_t qs[32];
+};
+
+// IQ2_XS: super-block of 256. Every group of eight elements is one uint16
+// code: nine bits index the 512-entry IQ2_XS grid and seven bits index the
+// IQ2 sign table. scales holds two four-bit sub-block scales per byte. ggml
+// block_iq2_xs, 74 bytes.
+struct block_iq2_xs {
+  std::uint16_t d;
+  std::uint16_t qs[32];
+  std::uint8_t scales[8];
+};
+
+// IQ2_S: super-block of 256. The first 32 qs bytes index the 1024-entry
+// IQ2_S grid (two more bits come from qh), the next 32 qs bytes hold the
+// sign bytes, qh holds the high bits of the grid index and scales holds two
+// four-bit sub-block scales per byte. ggml block_iq2_s, 82 bytes.
+struct block_iq2_s {
+  std::uint16_t d;
+  std::uint8_t qs[64];
+  std::uint8_t qh[8];
+  std::uint8_t scales[8];
+};
+
+// IQ1_S: super-block of 256. Every group of eight elements is one byte of
+// qs plus three bits of the uint16 word qh[ib], together an index into the
+// 2048-entry IQ1 grid; the same word carries the block scale (bits 12..14),
+// the sign of the delta (bit 15) and the grid high bits. ggml block_iq1_s,
+// 50 bytes.
+struct block_iq1_s {
+  std::uint16_t d;
+  std::uint8_t qs[32];
+  std::uint16_t qh[8];
+};
+
+// IQ1_M: super-block of 256. The fp16 scale is split over the four uint16
+// words of scales; the same words carry the eight three-bit sub-block
+// scales. Every group of eight elements is one byte of qs plus three bits of
+// the byte pair qh[2 * ib], qh[2 * ib + 1], together an index into the
+// 2048-entry IQ1 grid and the sign of the delta. ggml block_iq1_m, 56 bytes.
+struct block_iq1_m {
+  std::uint8_t qs[32];
+  std::uint8_t qh[16];
+  std::uint8_t scales[8];
+};
+
+// Q2_0: fp16 scale + 16 bytes of two-bit codes for 64 weights (QK=64, 18
+// bytes). The code of element j is the two bits of qs[j / 4] at the offset
+// (j % 4) * 2, and the value is (code - 1) * d. ggml block_q2_0.
+struct block_q2_0 {
+  std::uint16_t d;
+  std::uint8_t qs[16];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 bytes");
@@ -183,6 +256,13 @@ static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl must be 18 bytes");
 static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs must be 136 bytes");
 static_assert(sizeof(block_iq3_s) == 110, "block_iq3_s must be 110 bytes");
 static_assert(sizeof(block_iq3_xxs) == 98, "block_iq3_xxs must be 98 bytes");
+static_assert(sizeof(block_q2_K) == 84, "block_q2_K must be 84 bytes");
+static_assert(sizeof(block_iq2_xxs) == 66, "block_iq2_xxs must be 66 bytes");
+static_assert(sizeof(block_iq2_xs) == 74, "block_iq2_xs must be 74 bytes");
+static_assert(sizeof(block_iq2_s) == 82, "block_iq2_s must be 82 bytes");
+static_assert(sizeof(block_iq1_s) == 50, "block_iq1_s must be 50 bytes");
+static_assert(sizeof(block_iq1_m) == 56, "block_iq1_m must be 56 bytes");
+static_assert(sizeof(block_q2_0) == 18, "block_q2_0 must be 18 bytes");
 
 /// Non-linear 4-bit codebook shared by IQ4_NL and IQ4_XS.
 inline constexpr std::int8_t kValuesIq4Nl[16] = {
@@ -219,9 +299,14 @@ inline constexpr std::int8_t kValuesMxfp4[16] = {
     case core::GgmlType::kQ8_0_ROCMFPX:
       return 32;
     case core::GgmlType::kNVFP4:
+    case core::GgmlType::kQ2_0:
       return 64;
     case core::GgmlType::kQ2_K:
     case core::GgmlType::kIQ2_XXS:
+    case core::GgmlType::kIQ2_XS:
+    case core::GgmlType::kIQ1_S:
+    case core::GgmlType::kIQ2_S:
+    case core::GgmlType::kIQ1_M:
     case core::GgmlType::kIQ3_XXS:
     case core::GgmlType::kIQ4_XS:
     case core::GgmlType::kIQ3_S:
@@ -354,6 +439,27 @@ void DequantizeIQ3_S(const void* src, float* dst, std::size_t k);
 // Dequantize row of IQ3_XXS to float
 void DequantizeIQ3_XXS(const void* src, float* dst, std::size_t k);
 
+// Dequantize row of Q2_K to float (k a multiple of 256)
+void DequantizeQ2_K(const void* src, float* dst, std::size_t k);
+
+// Dequantize row of IQ2_XXS to float (k a multiple of 256)
+void DequantizeIQ2_XXS(const void* src, float* dst, std::size_t k);
+
+// Dequantize row of IQ2_XS to float (k a multiple of 256)
+void DequantizeIQ2_XS(const void* src, float* dst, std::size_t k);
+
+// Dequantize row of IQ2_S to float (k a multiple of 256)
+void DequantizeIQ2_S(const void* src, float* dst, std::size_t k);
+
+// Dequantize row of IQ1_S to float (k a multiple of 256)
+void DequantizeIQ1_S(const void* src, float* dst, std::size_t k);
+
+// Dequantize row of IQ1_M to float (k a multiple of 256)
+void DequantizeIQ1_M(const void* src, float* dst, std::size_t k);
+
+// Dequantize row of Q2_0 to float (k a multiple of 64)
+void DequantizeQ2_0(const void* src, float* dst, std::size_t k);
+
 // Compute dot product of IQ4_NL quantized row with FP32 vector
 float DotProductIQ4_NL(const void* row_data, std::span<const float> vec,
                        std::size_t k);
@@ -375,6 +481,31 @@ float DotProductIQ3_XXS(const void* row_data, std::span<const float> vec,
 /// magnitudes) and the 128-entry IQ2 sign table it shares.
 [[nodiscard]] const std::uint32_t* Iq3xxsGrid() noexcept;
 [[nodiscard]] const std::uint8_t* Iq2xsSigns() noexcept;
+
+/// Returns the 256-entry IQ2_XXS grid table (each entry packs eight uint8
+/// magnitudes).
+[[nodiscard]] const std::uint64_t* Iq2xxsGrid() noexcept;
+
+/// Returns the 512-entry IQ2_XS grid table (each entry packs eight uint8
+/// magnitudes).
+[[nodiscard]] const std::uint64_t* Iq2xsGrid() noexcept;
+
+/// Returns the 1024-entry IQ2_S grid table (each entry packs eight uint8
+/// magnitudes).
+[[nodiscard]] const std::uint64_t* Iq2sGrid() noexcept;
+
+/// Returns the 2048-entry IQ1 grid table (each entry packs eight int8
+/// magnitudes).
+[[nodiscard]] const std::uint64_t* Iq1sGrid() noexcept;
+
+/// Returns true when this module has a dequantizer for `type`.
+[[nodiscard]] bool CanDequantize(core::GgmlType type) noexcept;
+
+/// Dequantizes one row of `type` into `dst`. Returns false when the type has
+/// no dequantizer here or when `k` is not a multiple of the type's block
+/// size; `dst` is then untouched.
+[[nodiscard]] bool DequantizeRow(core::GgmlType type, const void* src,
+                                 float* dst, std::size_t k);
 
 // Compute dot product of Q8_0 quantized row with FP32 vector
 float DotProductQ8_0(const void* row_data, std::span<const float> vec,

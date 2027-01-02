@@ -13,6 +13,7 @@
 
 #include "src/cli/serve/native_messages.hpp"
 #include "src/core/gguf_identity.hpp"
+#include "src/core/hip_launch_check.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/raon1/chat_template.hpp"
@@ -97,6 +98,7 @@ void Raon1RunnerState::Invalidate() noexcept {
     session_->Reset();
     position_ = 0;
   }
+  hip_check::ForgetHandledError();
 }
 
 Raon1TextRunner::Raon1TextRunner(

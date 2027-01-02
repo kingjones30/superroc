@@ -6,6 +6,7 @@ target_sources(superroc_core PRIVATE
   ${PROJECT_SOURCE_DIR}/src/models/inkling2/dspark/dspark_weights.cpp
   ${PROJECT_SOURCE_DIR}/src/models/inkling2/dspark/dspark_forward.cpp
   ${PROJECT_SOURCE_DIR}/src/models/inkling2/dspark/dspark_backend.cpp
+  ${PROJECT_SOURCE_DIR}/src/models/inkling2/vision/preprocess.cpp
   ${PROJECT_SOURCE_DIR}/src/models/inkling2/vision/prompt.cpp)
 
 if (ENGINE_ENABLE_HIP)
@@ -20,7 +21,6 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_decode_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_full_attention.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_prefill_attention.hip
-    ${PROJECT_SOURCE_DIR}/src/models/inkling2/vision/preprocess.cpp
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/vision/encoder.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/hip/inkling2_prefill.hip
     ${PROJECT_SOURCE_DIR}/src/models/inkling2/dspark/dspark_gpu.hip)

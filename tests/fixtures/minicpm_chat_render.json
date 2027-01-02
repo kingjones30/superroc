@@ -1,0 +1,1536 @@
+[
+ {
+  "model": "MiniCPM-o 5.5",
+  "template": "{{- '\\n\\n' + content }}\n{%- if loop.index0 > ns.last_query_index and reasoning_content %}\n{{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning_content + '\\n</think>\\n\\n' + content }}\n{{- '<|im_start|>' + message.role + '\\n<think>\\n\\n</think>\\n\\n' + content }}\n{%- if enable_thinking is defined and enable_thinking is true %}",
+  "cases": [
+   {
+    "name": "plain, thinking off",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     }
+    ],
+    "tools": [],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "plain, nothing said",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     }
+    ],
+    "tools": [],
+    "text": "<|im_start|>system\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "two tools, thinking off",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "two tools, a result, thinking off",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "if a < b && c == \"x\":\n\treturn 'é'\n",
+          "lines": [
+           3,
+           1,
+           2
+          ]
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b && c == \"x\":\n\treturn 'é'\n\n</parameter>\n<parameter=lines>\n[3, 1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "two tools, a result, nothing said",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "if a < b && c == \"x\":\n\treturn 'é'\n",
+          "lines": [
+           3,
+           1,
+           2
+          ]
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b && c == \"x\":\n\treturn 'é'\n\n</parameter>\n<parameter=lines>\n[3, 1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "no system text, a result, next question, thinking off",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "if a < b && c == \"x\":\n\treturn 'é'\n",
+          "lines": [
+           3,
+           1,
+           2
+          ]
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     },
+     {
+      "role": "assistant",
+      "content": "The file is written."
+     },
+     {
+      "role": "user",
+      "content": "And the weather?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b && c == \"x\":\n\treturn 'é'\n\n</parameter>\n<parameter=lines>\n[3, 1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe file is written.<|im_end|>\n<|im_start|>user\nAnd the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "two calls in one turn, thinking off",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "Both at once.",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "x"
+         }
+        }
+       },
+       {
+        "id": "call_2",
+        "type": "function",
+        "function": {
+         "name": "weather",
+         "arguments": {
+          "town": "Zürich",
+          "day": "today"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_2",
+      "content": "-3 °C, snow"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nBoth at once.\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nx\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=weather>\n<parameter=town>\nZürich\n</parameter>\n<parameter=day>\ntoday\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response>\n<tool_response>\n-3 °C, snow\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "a thought in the past, a result, nothing said",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "if a < b && c == \"x\":\n\treturn 'é'\n",
+          "lines": [
+           3,
+           1,
+           2
+          ]
+         }
+        }
+       }
+      ],
+      "reasoning_content": "First the file."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\nFirst the file.\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b && c == \"x\":\n\treturn 'é'\n\n</parameter>\n<parameter=lines>\n[3, 1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "a thought in an answered turn, next question, nothing said",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "if a < b && c == \"x\":\n\treturn 'é'\n",
+          "lines": [
+           3,
+           1,
+           2
+          ]
+         }
+        }
+       }
+      ],
+      "reasoning_content": "First the file."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     },
+     {
+      "role": "assistant",
+      "content": "The file is written.",
+      "reasoning_content": "It is there."
+     },
+     {
+      "role": "user",
+      "content": "And the weather?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b && c == \"x\":\n\treturn 'é'\n\n</parameter>\n<parameter=lines>\n[3, 1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe file is written.<|im_end|>\n<|im_start|>user\nAnd the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "no tools, second question, thinking off",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "The file is written."
+     },
+     {
+      "role": "user",
+      "content": "And the weather?"
+     }
+    ],
+    "tools": [],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe file is written.<|im_end|>\n<|im_start|>user\nAnd the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "no tools, second question, nothing said",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "The file is written.",
+      "reasoning_content": "It is there."
+     },
+     {
+      "role": "user",
+      "content": "And the weather?"
+     }
+    ],
+    "tools": [],
+    "text": "<|im_start|>system\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe file is written.<|im_end|>\n<|im_start|>user\nAnd the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   }
+  ]
+ },
+ {
+  "model": "MiniCPM-V 4.7",
+  "template": "{{- '\\n\\n' + content }}\n{%- if loop.index0 > ns.last_query_index and reasoning_content %}\n{{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning_content + '\\n</think>\\n\\n' + content }}\n{{- '<|im_start|>' + message.role + '\\n<think>\\n\\n</think>\\n\\n' + content }}\n{%- if enable_thinking is defined and enable_thinking is false %}",
+  "cases": [
+   {
+    "name": "plain, thinking off",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     }
+    ],
+    "tools": [],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "plain, nothing said",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     }
+    ],
+    "tools": [],
+    "text": "<|im_start|>system\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+   },
+   {
+    "name": "two tools, thinking off",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "two tools, a result, thinking off",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "if a < b && c == \"x\":\n\treturn 'é'\n",
+          "lines": [
+           3,
+           1,
+           2
+          ]
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b && c == \"x\":\n\treturn 'é'\n\n</parameter>\n<parameter=lines>\n[3, 1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "two tools, a result, nothing said",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "if a < b && c == \"x\":\n\treturn 'é'\n",
+          "lines": [
+           3,
+           1,
+           2
+          ]
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b && c == \"x\":\n\treturn 'é'\n\n</parameter>\n<parameter=lines>\n[3, 1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+   },
+   {
+    "name": "no system text, a result, next question, thinking off",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "if a < b && c == \"x\":\n\treturn 'é'\n",
+          "lines": [
+           3,
+           1,
+           2
+          ]
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     },
+     {
+      "role": "assistant",
+      "content": "The file is written."
+     },
+     {
+      "role": "user",
+      "content": "And the weather?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b && c == \"x\":\n\treturn 'é'\n\n</parameter>\n<parameter=lines>\n[3, 1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe file is written.<|im_end|>\n<|im_start|>user\nAnd the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "two calls in one turn, thinking off",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "Both at once.",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "x"
+         }
+        }
+       },
+       {
+        "id": "call_2",
+        "type": "function",
+        "function": {
+         "name": "weather",
+         "arguments": {
+          "town": "Zürich",
+          "day": "today"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_2",
+      "content": "-3 °C, snow"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nBoth at once.\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nx\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=weather>\n<parameter=town>\nZürich\n</parameter>\n<parameter=day>\ntoday\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response>\n<tool_response>\n-3 °C, snow\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "a thought in the past, a result, nothing said",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "if a < b && c == \"x\":\n\treturn 'é'\n",
+          "lines": [
+           3,
+           1,
+           2
+          ]
+         }
+        }
+       }
+      ],
+      "reasoning_content": "First the file."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\nFirst the file.\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b && c == \"x\":\n\treturn 'é'\n\n</parameter>\n<parameter=lines>\n[3, 1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+   },
+   {
+    "name": "a thought in an answered turn, next question, nothing said",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "a.py",
+          "content": "if a < b && c == \"x\":\n\treturn 'é'\n",
+          "lines": [
+           3,
+           1,
+           2
+          ]
+         }
+        }
+       }
+      ],
+      "reasoning_content": "First the file."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"ok\": true, \"note\": \"2 < 3\"}"
+     },
+     {
+      "role": "assistant",
+      "content": "The file is written.",
+      "reasoning_content": "It is there."
+     },
+     {
+      "role": "user",
+      "content": "And the weather?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Writes 'content' to a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         }
+        },
+        "required": [
+         "path",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "description": "The weather in a town, in °C",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "town": {
+          "type": "string",
+          "description": "a town, for example Zürich"
+         },
+         "day": {
+          "type": "string",
+          "enum": [
+           "today",
+           "tomorrow"
+          ]
+         }
+        },
+        "required": [
+         "town"
+        ]
+       }
+      }
+     }
+    ],
+    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"write_file\", \"description\": \"Writes 'content' to a file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"lines\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"path\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"The weather in a town, in °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"town\": {\"type\": \"string\", \"description\": \"a town, for example Zürich\"}, \"day\": {\"type\": \"string\", \"enum\": [\"today\", \"tomorrow\"]}}, \"required\": [\"town\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nif a < b && c == \"x\":\n\treturn 'é'\n\n</parameter>\n<parameter=lines>\n[3, 1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true, \"note\": \"2 < 3\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe file is written.<|im_end|>\n<|im_start|>user\nAnd the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+   },
+   {
+    "name": "no tools, second question, thinking off",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "The file is written."
+     },
+     {
+      "role": "user",
+      "content": "And the weather?"
+     }
+    ],
+    "tools": [],
+    "enable_thinking": false,
+    "text": "<|im_start|>system\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe file is written.<|im_end|>\n<|im_start|>user\nAnd the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+   },
+   {
+    "name": "no tools, second question, nothing said",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are careful & brief."
+     },
+     {
+      "role": "user",
+      "content": "Write the check into a.py, then tell me the weather in Zürich."
+     },
+     {
+      "role": "assistant",
+      "content": "The file is written.",
+      "reasoning_content": "It is there."
+     },
+     {
+      "role": "user",
+      "content": "And the weather?"
+     }
+    ],
+    "tools": [],
+    "text": "<|im_start|>system\nYou are careful & brief.<|im_end|>\n<|im_start|>user\nWrite the check into a.py, then tell me the weather in Zürich.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe file is written.<|im_end|>\n<|im_start|>user\nAnd the weather?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+   }
+  ]
+ }
+]

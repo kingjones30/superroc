@@ -26,6 +26,12 @@ using superroc::tokenization::kImagePad;
 using superroc::tokenization::kImEnd;
 using superroc::tokenization::kImStart;
 
+// The old Qwen scan, without quoted calls: defined beside ScanQwenToolCall in
+// the Qwen chat template.
+namespace superroc::tokenization {
+QwenToolCallScan ScanQwenToolCallWithoutQuotedCalls(std::string_view text);
+}  // namespace superroc::tokenization
+
 namespace {
 
 void Expect(bool condition, std::string_view msg) {
@@ -1688,6 +1694,91 @@ void TestGoldenReasoningAndToolLoop() {
          "im_start|>assistant\n<think>\n");
 }
 
+void TestQuotedCallsStayInsideValues() {
+  // A value on lines of its own may hold a whole quoted call: a line
+  // `<function=NAME>` whose next line begins with `<parameter=` opens one,
+  // and nothing in it ends the value up to and including the `</function>`
+  // line. Several may follow each other; other tags read as before.
+  const auto scan_call = [](std::string_view text) {
+    return superroc::tokenization::ScanQwenToolCall(text);
+  };
+  // A nested call block: the value is cut at the inner `</parameter>`
+  // without the rule, and arrives whole with it.
+  const std::string nested_value =
+      "example transcript:\n<tool_call>\n<function=write_file>\n"
+      "<parameter=path>\nx.txt\n</parameter>\n</function>\n</tool_call>\n"
+      "after block";
+  const std::string nested =
+      "<tool_call>\n<function=write_file>\n<parameter=content>\n" +
+      nested_value + "\n</parameter>\n</function>\n</tool_call>";
+  const auto nested_scan = scan_call(nested);
+  Expect(nested_scan.call && nested_scan.call->complete,
+         "a nested call block completes");
+  Expect(nested_scan.call->parameters.size() == 1 &&
+             nested_scan.call->parameters.front().value == nested_value,
+         "a nested call block arrives whole");
+  // A value holding `</function></tool_call>`: the literal close of the
+  // value's own line ends it, nothing leaks.
+  const std::string literal_close =
+      "<tool_call>\n<function=write>\n<parameter=path>\n/p\n</parameter>\n"
+      "<parameter=content>\n</function></tool_call>\n</parameter>\n"
+      "</function>\n</tool_call>";
+  const auto literal_scan = scan_call(literal_close);
+  Expect(literal_scan.call && literal_scan.call->complete,
+         "a literal close completes");
+  Expect(
+      literal_scan.call->parameters.size() == 2 &&
+          literal_scan.call->parameters[1].value == "</function></tool_call>",
+      "a literal close arrives verbatim");
+  // A one-line JSON envelope is not a quoted call: it arrives as written.
+  const std::string json_value =
+      "riga plain iniziale\n</function>\n"
+      "<tool_call>{\"name\":\"x\",\"arguments\":{\"a\":1}}</tool_call>\n"
+      "<parameter=body>innestato</parameter>\nriga plain finale";
+  const std::string json_call =
+      "<tool_call>\n<function=write_fixture>\n<parameter=body>\n" + json_value +
+      "\n</parameter>\n</function>\n</tool_call>";
+  const auto json_scan = scan_call(json_call);
+  Expect(json_scan.call && json_scan.call->complete,
+         "a JSON envelope completes");
+  Expect(json_scan.call->parameters.size() == 1 &&
+             json_scan.call->parameters.front().value == json_value,
+         "a JSON envelope arrives verbatim");
+  // A fenced file holding a call, with and without the outer tags.
+  for (const std::string& quoted :
+       {std::string("<tool_call>\n<function=demo>\n<parameter=x>\n1\n"
+                    "</parameter>\n</function>\n</tool_call>"),
+        std::string("<function=demo>\n<parameter=x>\n1\n</parameter>\n"
+                    "</function>")}) {
+    const std::string notes_value =
+        "# Notes\n\n```xml\n" + quoted + "\n```\n\nEnd of notes.";
+    const std::string notes_call =
+        "<tool_call>\n<function=save>\n<parameter=text>\n" + notes_value +
+        "\n</parameter>\n</function>\n</tool_call>";
+    const auto notes_scan = scan_call(notes_call);
+    Expect(notes_scan.call && notes_scan.call->complete,
+           "a fenced call completes");
+    Expect(notes_scan.call->parameters.size() == 1 &&
+               notes_scan.call->parameters.front().value == notes_value,
+           "a fenced call arrives whole");
+  }
+  // A quoted call that never closes leaves the value open; on a finished
+  // reply the old reading still wins when it gives a complete call.
+  const std::string unclosed =
+      "<tool_call>\n<function=f>\n<parameter=a>\n<function=x>\n"
+      "<parameter=y>\nz\n</parameter>\n</function>\n</tool_call>";
+  const auto open_scan = scan_call(unclosed);
+  Expect(open_scan.call && !open_scan.call->complete,
+         "an unclosed quoted call stays open");
+  const auto legacy_scan =
+      superroc::tokenization::ScanQwenToolCallWithoutQuotedCalls(unclosed);
+  Expect(legacy_scan.call && legacy_scan.call->complete &&
+             legacy_scan.call->parameters.size() == 1 &&
+             legacy_scan.call->parameters.front().value ==
+                 "<function=x>\n<parameter=y>\nz",
+         "the old reading completes an unclosed quoted call");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1715,6 +1806,7 @@ int main(int argc, char** argv) {
   TestToolReplayPreservesGeneratedPrefix();
   TestEmptyReasoningReplayChangesThinkingSuffixTokens();
   TestStableBoundaryPrecedesReplacedFinalUserTurn();
+  TestQuotedCallsStayInsideValues();
   TestCycleReminderForQwen4();
   TestLaterSystemMessagesKeepThePrefix();
   if (argc == 3 && std::string(argv[1]) == "--venus-templates") {

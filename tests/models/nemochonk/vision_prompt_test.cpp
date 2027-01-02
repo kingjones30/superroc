@@ -203,7 +203,7 @@ void TestPrompt() {
   // The text alone is too long: no advice about pictures.
   CheckThrows<std::length_error>(
       [&] { (void)vision::ExpandImages(tokens, markers, "projector", 4); },
-      "prompt has 5 text tokens but the context is 4; increase --context",
+      "prompt is too long: 5 tokens > 4 maximum; increase --context",
       "text past the context");
   const std::vector<std::uint8_t> text{'h', 'e', 'l', 'l', 'o', ' ', 'y',
                                        'o', 'u', ' ', 'a', 'l', 'l'};

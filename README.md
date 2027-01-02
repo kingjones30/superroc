@@ -456,8 +456,8 @@ Release notes with every measured figure are in [CHANGELOG.md](CHANGELOG.md); th
 - **Server** (0.23.0): `x-api-key` accepted, `/health` and `/ready` answer without a key, community qwen35moe files with
   BF16 / F16 / Q3_K expert tensors load (re-encoded to Q8_0 at load), Raon-1 mini and Ling 3.x serve JSON-schema
   replies and required tool calls.
-- **Prebuilt package**: `superroc-0.28.5-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
-  [0.28.5 release](https://github.com/kingjones30/superroc/releases/tag/v0.28.5) (see [Prebuilt binaries](#prebuilt-binaries)).
+- **Prebuilt package**: `superroc-0.29.0-linux-x86_64-rocm7.2-gfx1151.tar.gz` on the
+  [0.29.0 release](https://github.com/kingjones30/superroc/releases/tag/v0.29.0) (see [Prebuilt binaries](#prebuilt-binaries)).
 
 ## New in 0.22
 
@@ -521,10 +521,12 @@ Every [release](https://github.com/kingjones30/superroc/releases/latest) has a L
 `superroc-<version>-linux-x86_64-rocm7.2-gfx1151.tar.gz`, with a `SHA256SUMS` file. A
 [nightly build](https://github.com/kingjones30/superroc/releases/tag/nightly) of `main` is published the same way
 every night that `main` has changed. The archive runs where it is unpacked; its `INSTALL.md` lists the ROCm and
-system packages it needs:
+system packages it needs. No ROCm on your machine? Take `superroc-<version>-linux-x86_64-gfx1151-standalone.tar.gz`
+instead: the same program with AMD's libraries beside it, for Ubuntu 24.04 and 26.04, Debian 13, Fedora 43 and Arch
+Linux. It needs only the amdgpu kernel driver and a few system packages.
 
 ```sh
-sha256sum -c SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
 tar -xzf superroc-*-linux-x86_64-rocm7.2-gfx1151.tar.gz
 ./superroc-*-linux-x86_64-rocm7.2-gfx1151/bin/superroc diagnose
 ```

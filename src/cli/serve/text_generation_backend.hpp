@@ -111,6 +111,15 @@ private:
   TextGenerationErrorCode code_;
 };
 
+struct SpokenAudio;
+
+struct ReplyRows {
+  tokenization::TokenId end{};
+  std::function<bool()> cancelled;
+  std::function<void(tokenization::TokenId, std::span<const float>)> push;
+  std::function<void()> finish;
+};
+
 struct ChatRequest {
   enum class ToolChoice : std::uint8_t {
     kAuto,
@@ -163,6 +172,8 @@ struct ChatRequest {
   /// Unset means the server's `--stream-interval`.
   std::optional<std::size_t> stream_interval;
   bool tool_cycle_reminder{false};
+  std::shared_ptr<SpokenAudio> spoken;
+  std::shared_ptr<ReplyRows> reply_rows;
 };
 
 /// Model-agnostic text generation boundary used by the HTTP transport.
@@ -272,6 +283,9 @@ public:
     /// for a reasoning budget that was spent.
     bool answer_watch_fired{false};
     bool reasoning_budget_fired{false};
+    /// The tokens up to the tag that ended the first thought, for a model whose
+    /// thoughts may quote that tag; 0 while none did.
+    std::size_t thought_end{0};
     sampling::DeciderReport decider;
     /// Milliseconds from the first token to each one, for the thought log only:
     /// empty unless the request asked for them.
@@ -401,6 +415,9 @@ public:
   }
   /// Whether the loaded backend accepts image inputs in chat requests.
   [[nodiscard]] virtual bool supports_images() const { return false; }
+  [[nodiscard]] virtual std::vector<std::string> voices() const { return {}; }
+  [[nodiscard]] virtual bool supports_audio_input() const { return false; }
+  [[nodiscard]] virtual bool joins_chat_parts() const { return false; }
   /// The served model file and build revision, as llama-server's /props
   /// reports them. Empty when unknown.
   [[nodiscard]] virtual std::string model_path() const { return {}; }

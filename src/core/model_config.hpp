@@ -1,9 +1,11 @@
 #ifndef SUPERROC_CORE_MODEL_CONFIG_HPP_
 #define SUPERROC_CORE_MODEL_CONFIG_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <string>
 #include <string_view>
 
@@ -280,6 +282,81 @@ struct ModelConfig {
       return 0U;
     }
     return LayerKvRing(layer, max_context) ? pos % rows : pos;
+  }
+
+  /// FLINT mirrored ring: true for a Flint-family config with at least one
+  /// sliding-window layer. Cohere 2 MoE runs on the Flint chassis (flint is
+  /// also true) and reports its windows through the same LayerSwaWindow, so
+  /// it is covered; MiniCPM5 has no windowed layer and stays linear.
+  [[nodiscard]] constexpr bool UsesMirroredKvRing() const noexcept {
+    if (!flint) {
+      return false;
+    }
+    for (std::uint32_t layer = 0; layer < num_layers; ++layer) {
+      if (LayerSwaWindow(layer) != 0U) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// The matrix-unit attention reader deals the keys in runs of 128 positions,
+  /// counted from position 0, to its blocks in turn: 40 blocks shared by the KV
+  /// heads, at most 16 a head (flint_matrix_attention.hip checks the numbers).
+  static constexpr std::uint32_t kAttentionRunKeys = 128U;
+  static constexpr std::uint32_t kAttentionRunBlocks = 40U;
+  static constexpr std::uint32_t kAttentionRunBlocksPerHead = 16U;
+
+  /// FLINT mirrored ring half-width R: window + largest prompt chunk, rounded
+  /// up to 256 and to whole turns of the reader's blocks. A slot then falls to
+  /// the block its position falls to, the sums are added in the same order,
+  /// and a reply has the bits of the linear layout. Returns 0 when the layer
+  /// stays linear: no windowed layer, or 2R >= max_context so the whole
+  /// context already fits in a linear pass.
+  [[nodiscard]] constexpr std::uint32_t MirroredRingRows(
+      std::uint32_t max_context, std::uint32_t max_batch) const noexcept {
+    if (!UsesMirroredKvRing() || swa_window == 0U) {
+      return 0U;
+    }
+    std::uint64_t ring = static_cast<std::uint64_t>(swa_window) + max_batch;
+    std::uint64_t unit = 256U;
+    if (num_key_value_heads != 0U) {
+      const std::uint64_t kv = num_key_value_heads;
+      const std::uint64_t blocks = std::min<std::uint64_t>(
+          (kAttentionRunBlocks + kv - 1U) / kv, kAttentionRunBlocksPerHead);
+      unit = std::lcm(unit, blocks * kAttentionRunKeys);
+    }
+    ring = (ring + unit - 1U) / unit * unit;
+    if (ring == 0U || ring > 0x7FFFFFFFULL) {
+      return 0U;
+    }
+    const std::uint32_t half = static_cast<std::uint32_t>(ring);
+    if (static_cast<std::uint64_t>(half) * 2U >= max_context) {
+      return 0U;
+    }
+    return half;
+  }
+
+  /// FLINT mirrored-ring linear base for a pass over [p0, p0 + b) with
+  /// b <= R - window. `rows` is the layer's stored row count (2R when ringed,
+  /// max_context when linear), `window` the layer window, `ring` R (0 keeps
+  /// the linear layout of today). A window layer holds 2R rows; position p
+  /// lives in slot p % R and in slot p % R + R, so a pass reads one linear
+  /// [base, base + b) piece: p0 while nothing has wrapped yet, else the
+  /// wrapped start s0 = p0 % R when it still covers the window, else s0 + R.
+  /// Callers guarantee b <= R - window, hence p0 < R implies p0 + b <= 2R and
+  /// the base needs no `b` argument.
+  [[nodiscard]] static constexpr std::uint32_t MirroredRingBase(
+      std::uint32_t p0, std::uint32_t rows, std::uint32_t window,
+      std::uint32_t ring) noexcept {
+    if (ring == 0U || rows != 2U * ring) {
+      return p0;
+    }
+    if (p0 < ring) {
+      return p0;
+    }
+    const std::uint32_t s0 = p0 % ring;
+    return s0 >= window ? s0 : s0 + ring;
   }
 
   /// LFM2: true for an attention layer of an lfm2 config.

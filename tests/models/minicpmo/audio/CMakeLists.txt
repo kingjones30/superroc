@@ -1,0 +1,13 @@
+add_executable(minicpmo_mel_test EXCLUDE_FROM_ALL mel_test.cpp)
+target_link_libraries(minicpmo_mel_test PRIVATE superroc_minicpmo_mel)
+add_custom_target(minicpmo_mel_check COMMAND minicpmo_mel_test
+                  DEPENDS minicpmo_mel_test VERBATIM)
+if(BUILD_TESTING)
+  set_target_properties(minicpmo_mel_test PROPERTIES EXCLUDE_FROM_ALL OFF)
+  add_test(NAME minicpmo_mel_test COMMAND minicpmo_mel_test)
+  set_tests_properties(minicpmo_mel_test PROPERTIES LABELS "cpu;models;minicpmo")
+endif()
+if(ENGINE_ENABLE_HIP)
+  add_executable(minicpmo_audio_test EXCLUDE_FROM_ALL audio_test.cpp)
+  target_link_libraries(minicpmo_audio_test PRIVATE superroc_minicpmo_audio)
+endif()

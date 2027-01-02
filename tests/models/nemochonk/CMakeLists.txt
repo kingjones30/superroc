@@ -151,6 +151,29 @@ if (ENGINE_ENABLE_HIP)
     LABELS "nemochonk;gpu;hip;gfx1151;vision;external-model"
     TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+  add_executable(nemochonk_vision_attention_test vision_attention_test.hip)
+  set_source_files_properties(vision_attention_test.hip PROPERTIES LANGUAGE HIP)
+  set_target_properties(nemochonk_vision_attention_test PROPERTIES
+    HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON)
+  target_link_libraries(nemochonk_vision_attention_test
+    PRIVATE superroc_nemochonk_vision hip::host)
+  add_test(NAME nemochonk.vision_attention COMMAND nemochonk_vision_attention_test)
+  set_tests_properties(nemochonk.vision_attention PROPERTIES
+    LABELS "nemochonk;gpu;hip;gfx1151;vision;attention"
+    TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+  add_executable(nemochonk_vision_products_test vision_products_test.hip)
+  set_source_files_properties(vision_products_test.hip PROPERTIES LANGUAGE HIP)
+  set_target_properties(nemochonk_vision_products_test PROPERTIES
+    HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON)
+  target_compile_options(nemochonk_vision_products_test PRIVATE -O3)
+  target_link_libraries(nemochonk_vision_products_test
+    PRIVATE superroc_nemochonk_vision hip::host)
+  add_test(NAME nemochonk.vision_products COMMAND nemochonk_vision_products_test)
+  set_tests_properties(nemochonk.vision_products PROPERTIES
+    LABELS "nemochonk;gpu;hip;gfx1151;vision;products"
+    TIMEOUT 300 SKIP_RETURN_CODE 77)
+
   foreach(name IN ITEMS gdp decode hc dsa moe moe_prefill dsa_prefill gemv)
     add_executable(nemochonk_${name}_kernels_test ${name}_kernels_test.cpp)
     target_link_libraries(nemochonk_${name}_kernels_test

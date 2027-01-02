@@ -60,6 +60,12 @@ struct TextSchedulerPolicy {
   /// disables it.
   std::chrono::milliseconds stall_timeout{0};
   bool log_progress{false};
+  /// Long-prompt pause thresholds; tests use small values.
+  std::size_t aside_min_remaining_tokens{4096};
+  std::size_t aside_min_progress_tokens{1024};
+  std::size_t aside_ahead_tokens{2048};
+  /// Longest queued prompt let past; production uses 4096 tokens.
+  std::size_t aside_max_short_tokens{4096};
 };
 
 /// Single-owner scheduler for opaque text-model runner states.

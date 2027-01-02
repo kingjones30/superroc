@@ -14,7 +14,7 @@ namespace superroc::server {
 inline bool CanCheckWatchedPair(const sampling::SamplerState& sampler) {
   const auto& cfg = sampler.config();
   return sampler.ReasoningBudgetActive() && cfg.temperature == 0.0F &&
-         !cfg.reasoning_loop_guard && !cfg.shapes_rows() &&
+         !sampler.LoopGuardCanForce() && !cfg.shapes_rows() &&
          !cfg.penalties_enabled() && !sampler.logprobs_enabled() &&
          !sampler.pending_sample() && !sampler.ForcedToken() &&
          !sampler.Reads();

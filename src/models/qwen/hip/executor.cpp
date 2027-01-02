@@ -272,8 +272,15 @@ static void RequireGpuOnlyState(const std::shared_ptr<CpuPrefix>& cpu) {
     throw std::logic_error("CPU layers cannot save or restore GPU-only state");
 }
 
+std::optional<std::size_t> QwenGpuExecutor::LightSnapshotPayloadBytes(
+    std::uint32_t valid_context) const {
+  if (cpu_prefix_)
+    return std::nullopt;
+  return arena_.LightSnapshotPayloadBytes(valid_context);
+}
+
 std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SaveSnapshot(
-    std::uint32_t valid_context) {
+    std::uint32_t valid_context, bool resident) {
   RequireGpuOnlyState(cpu_prefix_);
   CheckReset();
   if (standing_row_ != nullptr && standing_row_->position != valid_context)
@@ -282,7 +289,8 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SaveSnapshot(
   auto snapshot = arena_.SaveSnapshot(
       valid_context,
       standing_row_ != nullptr ? standing_row_->conv.get() : nullptr,
-      standing_row_ != nullptr ? standing_row_->recurrent.get() : nullptr);
+      standing_row_ != nullptr ? standing_row_->recurrent.get() : nullptr,
+      resident);
   snapshot->vision_layout_ = vision_input_.layout().Prefix(valid_context);
   return snapshot;
 }
@@ -478,6 +486,8 @@ void QwenGpuExecutor::ConfigureGlimmerVision(
 }
 
 void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
+  if (snapshot.Resident() && !HoldsSnapshotRows(snapshot))
+    throw std::runtime_error("Qwen snapshot rows are no longer resident");
   RequireGpuOnlyState(cpu_prefix_);
   CheckReset();
   replaying_ssm_state_ = false;
@@ -1074,6 +1084,22 @@ std::span<const float> QwenGpuExecutor::CopyLastHidden() {
                              hidden_size * sizeof(float), hipMemcpyDeviceToHost,
                              arena_.stream));
   }
+  HIP_CHECK(hipStreamSynchronize(arena_.stream));
+  return h_last_hidden_;
+}
+
+std::span<const float> QwenGpuExecutor::CopyLastNormalizedHidden() {
+  CheckReset();
+  if (!arena_.GetTargetLayerCapture().empty())
+    throw std::logic_error(
+        "Reply hidden rows require layer capture to be off.");
+  const auto width = weights_.config.hidden_size;
+  // ForwardToken writes the final RMSNorm here before the output head.
+  const auto scratch = arena_.GetScratchView();
+  const auto* row = scratch.decode.normed.data();
+  h_last_hidden_.resize(width);
+  HIP_CHECK(hipMemcpyAsync(h_last_hidden_.data(), row, width * sizeof(float),
+                           hipMemcpyDeviceToHost, arena_.stream));
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
   return h_last_hidden_;
 }

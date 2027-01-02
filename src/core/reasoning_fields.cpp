@@ -653,15 +653,44 @@ bool NoAnswerReserve(std::size_t reply_tokens,
   return !ApplyThinking(*options.maker, options).off;
 }
 
+// What a thought may take of a reply of `reply_tokens`, from kLeastReply on.
+// `reserve` is the most that it leaves.
+static std::size_t RoomForThought(std::size_t reply_tokens,
+                                  std::size_t reserve = 2048) {
+  return reply_tokens -
+         std::clamp<std::size_t>(reply_tokens / 4, kLeastReply / 2, reserve);
+}
+
 void LeaveRoomForAnswer(std::size_t reply_tokens, ReasoningOptions* request) {
   if (!request->budget_from_server || !request->budget_tokens.has_value() ||
       request->enabled == false || reply_tokens < kLeastReply)
     return;
-  const std::size_t room =
-      reply_tokens -
-      std::clamp<std::size_t>(reply_tokens / 4, kLeastReply / 2, 2048);
+  const std::size_t room = RoomForThought(reply_tokens);
   if (*request->budget_tokens > room)
     request->shortened_from = std::exchange(request->budget_tokens, room);
+}
+
+void ReserveAnswer(std::size_t reply_tokens, bool may_call,
+                   ReasoningOptions* request) {
+  if (reply_tokens == 0 || request->maker == nullptr ||
+      IsUnnamedMaker(request->maker->model) ||
+      request->maker->model == MakerModel::kNeverThinks ||
+      request->enabled == false ||
+      (request->budget_tokens && !request->budget_from_server) ||
+      ApplyThinking(*request->maker, *request).off)
+    return;
+  const std::size_t room =
+      reply_tokens < kLeastReply
+          ? std::max<std::size_t>(1, reply_tokens / 2)
+          : RoomForThought(reply_tokens, may_call ? 8192 : 2048);
+  if (request->budget_tokens && *request->budget_tokens <= room)
+    return;
+  if (!request->budget_tokens)
+    request->answer_reserve = true;
+  else if (!request->shortened_from)
+    request->shortened_from = request->budget_tokens;
+  request->budget_tokens = room;
+  request->budget_from_server = true;
 }
 
 bool WriteMergedReasoningFields(const json::Value& request,

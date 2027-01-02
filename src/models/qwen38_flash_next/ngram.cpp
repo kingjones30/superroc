@@ -223,14 +223,18 @@ std::unique_ptr<NgramTable> NgramTable::Open(
   // A ROCm-FP4 build stores it as ROCmFP4 (18 bytes) or its FAST form
   // (17 bytes), also 32 values per block.
   // The Qwen4 Q4_K_M GGUF stores it as Q5_0 (22-byte 32-value blocks).
+  // Mixed-quant files store it as Q8_0 (34-byte 32-value blocks).
   const bool q5_1 = type == core::GgmlType::kQ5_1;
   const bool q5_0 = type == core::GgmlType::kQ5_0;
+  const bool q8_0 = type == core::GgmlType::kQ8_0;
   const bool fp4_fast = type == core::GgmlType::kQ4_0_ROCMFP4_FAST;
   const bool blocked = type == core::GgmlType::kIQ4_NL || q5_1 || q5_0 ||
-                       type == core::GgmlType::kQ4_0_ROCMFP4 || fp4_fast;
+                       q8_0 || type == core::GgmlType::kQ4_0_ROCMFP4 ||
+                       fp4_fast;
   const std::size_t block = blocked ? 32 : 1;
   const std::size_t block_bytes =
-      blocked ? (q5_1 ? 24 : (q5_0 ? 22 : (fp4_fast ? 17 : 18))) : 2;
+      blocked ? (q8_0 ? 34 : (q5_1 ? 24 : (q5_0 ? 22 : (fp4_fast ? 17 : 18))))
+              : 2;
   if ((!blocked && type != core::GgmlType::kBF16) || row_dim == 0 ||
       row_dim % block != 0) {
     if (error_msg != nullptr) {
@@ -270,6 +274,8 @@ std::unique_ptr<NgramTable> NgramTable::Open(
 void NgramTable::DecodeRow(const std::uint8_t* src, float* dst) const {
   if (type_ == core::GgmlType::kIQ4_NL) {
     superroc::quant::DequantizeIQ4_NL(src, dst, row_dim_);
+  } else if (type_ == core::GgmlType::kQ8_0) {
+    superroc::quant::DequantizeQ8_0(src, dst, row_dim_);
   } else if (type_ == core::GgmlType::kQ5_1) {
     DequantizeQ5_1Row(src, dst, row_dim_);
   } else if (type_ == core::GgmlType::kQ5_0) {

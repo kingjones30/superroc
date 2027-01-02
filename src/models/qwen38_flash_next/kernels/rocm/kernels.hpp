@@ -477,7 +477,8 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                    std::uint32_t n_tokens, std::uint32_t k,
                    std::uint32_t n_experts, hipStream_t stream,
                    std::int32_t* short_tiles = nullptr,
-                   std::uint32_t tile_capacity = 0);
+                   std::uint32_t tile_capacity = 0,
+                   std::uint32_t tile_rows = 16);
 
 /// Routed expert GEMM on the F16 WMMA cores over F16 activation rows
 /// `x` ([rows][k]): the weights are dequantized to F16 after the LDS read

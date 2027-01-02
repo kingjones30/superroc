@@ -1418,6 +1418,7 @@ private:
   mutable std::vector<std::int32_t> iq4xs_bounds_host_;
   mutable std::vector<std::int32_t> iq4xs_rows_in_host_;
   mutable std::vector<std::int32_t> iq4xs_rows_out_host_;
+  bool needs_host_step_{false};
   mutable std::uint32_t iq4xs_slots_cap_{0};
   mutable std::uint32_t iq4xs_map_tiles_{0};     ///< tiles in the row map
   mutable std::uint32_t iq4xs_map_max_rows_{0};  ///< largest expert in it

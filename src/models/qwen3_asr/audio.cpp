@@ -52,7 +52,7 @@ std::uint32_t ReadU32(std::span<const std::byte> bytes, std::size_t offset) {
 AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
   if (bytes.size() < 44U || std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
       std::memcmp(bytes.data() + 8, "WAVE", 4) != 0) {
-    throw std::invalid_argument("Qwen3-ASR input must be a RIFF WAV");
+    throw std::invalid_argument("the sound must be a RIFF WAV file");
   }
 
   std::uint16_t format = 0;
@@ -390,16 +390,16 @@ std::vector<float> ResampleMono16k(const AudioBuffer& audio) {
 
 LogMelFeatures ComputeLogMelFeatures(std::span<const float> waveform) {
   if (waveform.size() <= kCenterPadding) {
-    throw std::invalid_argument(
-        "Qwen3-ASR input is too short for reflected STFT padding");
+    throw std::invalid_argument("the sound is too short to read");
   }
   if (waveform.size() >
       static_cast<std::size_t>(kMaximumSeconds) * kAudioSampleRate) {
-    throw std::length_error("Qwen3-ASR input must be at most 30 minutes");
+    throw std::length_error("the sound must be at most 30 minutes");
   }
   if (!std::all_of(waveform.begin(), waveform.end(),
                    [](float value) { return std::isfinite(value); })) {
-    throw std::invalid_argument("Qwen3-ASR input contains non-finite samples");
+    throw std::invalid_argument(
+        "the sound contains samples that are no numbers");
   }
 
   std::vector<float> padded(waveform.size() + 2U * kCenterPadding);

@@ -43,15 +43,16 @@ int main() {
 
   sampling::SamplingConfig plain;
   plain.temperature = 0;
-  check(StrictLookupCanPropose(plain, false));
-  check(!StrictLookupCanPropose(plain, true));
+  check(StrictLookupCanPropose(plain, false, false));
+  check(!StrictLookupCanPropose(plain, true, false));
+  check(!StrictLookupCanPropose(plain, false, true));
   plain.logprobs = true;
-  check(StrictLookupCanPropose(plain, false));
+  check(StrictLookupCanPropose(plain, false, false));
   const auto reject = [&](auto change) {
     auto c = plain;
     change(c);
-    check(!StrictLookupCanPropose(c, false));
-    check(!StrictLookupCanPropose(c, true));
+    check(!StrictLookupCanPropose(c, false, false));
+    check(!StrictLookupCanPropose(c, true, false));
   };
   reject([](auto& c) { c.temperature = 0.7F; });
   reject([](auto& c) {
@@ -66,9 +67,6 @@ int main() {
   });
   reject([](auto& c) {
     c.reasoning_budget = std::make_shared<sampling::ReasoningBudget>();
-  });
-  reject([](auto& c) {
-    c.reasoning_loop_guard = std::make_shared<sampling::ReasoningLoopGuard>();
   });
   reject([](auto& c) {
     c.reasoning_word_ban = std::make_shared<sampling::ReasoningWordBan>();

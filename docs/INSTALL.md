@@ -41,6 +41,10 @@ unpacked and a system-wide install copies the three directories together:
 sudo cp -r superroc-X.Y.Z-linux-x86_64-rocm7.2-gfx1151/{bin,lib,share} /usr/local/
 ```
 
+The standalone archive (`superroc-X.Y.Z-linux-x86_64-gfx1151-standalone.tar.gz`)
+also carries AMD's ROCm libraries, in `lib/rocm/lib`, so nothing of ROCm has to
+be installed. Its `INSTALL.md` has the package list for each distribution.
+
 What is still the distribution's job:
 
 - The ROCm 7.2 runtime. On Ubuntu and Debian it comes from AMD's package

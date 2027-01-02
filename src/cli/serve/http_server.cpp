@@ -60,6 +60,7 @@
 #include "src/cli/serve/recipe.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/serve/shutdown_signals.hpp"
+#include "src/cli/serve/spoken_audio.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/stream_output.hpp"
 #include "src/cli/serve/subagent_api.hpp"
@@ -108,6 +109,8 @@ json::Value TeamModelEntry(TextGenerationBackend& backend) {
   modalities.push_back("text");
   if (backend.supports_images())
     modalities.push_back("image");
+  if (backend.supports_audio_input())
+    modalities.push_back("audio");
   json::Value architecture = json::Value::object();
   architecture["input_modalities"] = std::move(modalities);
   team_model["architecture"] = std::move(architecture);
@@ -550,6 +553,37 @@ bool IsReadyRoute(const HttpRequest& request) {
           request.path == "/readyz");
 }
 
+/// Names of headers with commas between them, short enough to send back.
+bool IsHeaderNameList(std::string_view value) {
+  return !value.empty() && value.size() <= 4096 &&
+         std::ranges::all_of(value, [](unsigned char c) {
+           return std::isalnum(c) != 0 || c == '-' || c == '_' || c == ',' ||
+                  c == ' ';
+         });
+}
+
+/// Whether the client's whole head has arrived and asks how the server is.
+/// Looks at the bytes without taking them.
+bool AsksForStatus(int fd, std::chrono::milliseconds longest) {
+  pollfd readable{.fd = fd, .events = POLLIN, .revents = 0};
+  if (::poll(&readable, 1, static_cast<int>(longest.count())) <= 0)
+    return false;
+  std::array<char, 4096> bytes{};
+  const auto count =
+      ::recv(fd, bytes.data(), bytes.size(), MSG_PEEK | MSG_DONTWAIT);
+  if (count <= 0)
+    return false;
+  const std::string_view head(bytes.data(), static_cast<std::size_t>(count));
+  const auto path_end = head.find_first_of(" ?\r\n", 4);
+  if (!head.starts_with("GET ") || path_end == std::string_view::npos ||
+      head.find("\r\n\r\n") == std::string_view::npos)
+    return false;
+  const HttpRequest request{.method = "GET",
+                            .path = std::string(head.substr(4, path_end - 4))};
+  return IsHealthRoute(request) || IsReadyRoute(request) ||
+         request.path == "/metrics";
+}
+
 /// The requests that handle_request answers before it asks for the key.
 bool AnswersWithoutKey(const HttpRequest& request) {
   return request.method == "OPTIONS" || IsHealthRoute(request) ||
@@ -674,8 +708,10 @@ std::string BuildResponseHead(const HttpResponse& resp,
     out += cors_origin;
     out += "\r\n";
     out += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
-    out +=
-        "Access-Control-Allow-Headers: Content-Type, Authorization, Range\r\n";
+    if (!HasHeader(resp, "access-control-allow-headers"))
+      out +=
+          "Access-Control-Allow-Headers: Content-Type, Authorization, "
+          "Range\r\n";
     if (cors_origin != "*")
       out += "Vary: Origin\r\n";
   }
@@ -833,19 +869,56 @@ tokenization::ChatRole RoleFrom(const std::string& r) {
   return tokenization::ChatRole::kUser;
 }
 
+/// The tool that a `tool_addition` or `tool_removal` block names, or that it
+/// defines; empty for a block of another shape.
+std::string ChangedTool(const json::Value& part) {
+  if (!part.is_object())
+    return {};
+  const auto* tool = part.find("tool");
+  if (tool == nullptr || !tool->is_object())
+    return part.member_str("name");
+  const auto* definition = tool->find("definition");
+  auto name = definition != nullptr && definition->is_object()
+                  ? definition->member_str("name")
+                  : tool->member_str("name");
+  return name.empty() ? tool->member_str("server_name") : name;
+}
+
+/// Clients whose list of tools changes in the middle of a conversation say so
+/// in a system message. The model reads each change as a line of its own.
+bool ReadToolChange(const json::Value& part, std::string* out) {
+  const auto type = part.is_object() ? part.member_str("type") : std::string();
+  if (type != "tool_addition" && type != "tool_removal")
+    return false;
+  const auto name = ChangedTool(part);
+  if (name.empty())
+    return true;
+  if (!out->empty() && out->back() != '\n')
+    *out += '\n';
+  *out += type == "tool_addition"
+              ? "The tool " + name + " is available from now on."
+              : "The tool " + name + " is no longer available.";
+  return true;
+}
+
 // Messages replays assistant reasoning as thinking blocks. Restore it as the
 // turn's thought so the prompt reproduces the generated tokens.
 bool ReadTextContent(const json::Value* content, std::string* out,
                      std::string* thought = nullptr,
                      tokenization::ChatMessage* image_message = nullptr,
                      core::ImageReadBudget* image_budget = nullptr,
-                     std::string* error = nullptr) {
+                     std::string* error = nullptr, bool tool_changes = false) {
   if (content == nullptr)
     return false;
   if (content->is_string()) {
     *out = content->get_str();
   } else if (content->is_array()) {
+    bool changed = false;
     for (const auto& part : content->items()) {
+      if (tool_changes && ReadToolChange(part, out)) {
+        changed = true;
+        continue;
+      }
       if (thought != nullptr && part.is_object() &&
           part.member_str("type") == "thinking") {
         const auto* thinking = part.find("thinking");
@@ -885,6 +958,8 @@ bool ReadTextContent(const json::Value* content, std::string* out,
           *error = "a '" + type + "' block is not supported in this turn";
         return false;
       }
+      if (std::exchange(changed, false) && !out->empty())
+        *out += '\n';
       *out += text->str();
     }
   } else {
@@ -895,10 +970,13 @@ bool ReadTextContent(const json::Value* content, std::string* out,
 
 bool ReadTextMessages(const json::Value* input,
                       std::vector<tokenization::ChatMessage>* messages,
-                      bool images_supported, bool responses = false,
+                      const TextGenerationBackend& backend,
+                      bool responses = false,
                       std::string* parse_error = nullptr) {
   core::ImageReadBudget image_budget;
-  image_budget.accepts_images = images_supported;
+  image_budget.accepts_images = backend.supports_images();
+  image_budget.accepts_audio = backend.supports_audio_input();
+  image_budget.join_parts_with_newlines = backend.joins_chat_parts();
   if (input == nullptr || !input->is_array() || input->empty())
     return false;
   // Responses replays one assistant turn as several reasoning, message and
@@ -958,26 +1036,54 @@ bool ReadTextMessages(const json::Value* input,
       continue;
     }
     if (responses && item.member_str("type") == "reasoning") {
-      const auto* summary = item.find("summary");
-      const auto* encrypted = item.find("encrypted_content");
-      const auto* content = item.find("content");
-      // Codex replays null-valued content and encrypted_content echoed by
-      // OpenAI; only non-null payload carries reasoning we cannot restore.
-      if (summary == nullptr || !summary->is_array() ||
-          (encrypted != nullptr && !encrypted->is_null()) ||
-          (content != nullptr && !content->is_null()))
-        return false;
+      // Clients send these items back as they got them, also from another
+      // provider: a missing, null or empty summary, a null or empty content,
+      // or an encrypted_content only that provider can read. None of it is a
+      // reason to refuse the conversation. The full text (reasoning_text)
+      // goes before its summary; an item without readable text is left out.
       tokenization::ChatMessage reasoning;
       reasoning.role = tokenization::ChatRole::kAssistant;
-      for (const auto& part : summary->items()) {
-        const auto* text = part.find("text");
-        if (part.member_str("type") != "summary_text" || text == nullptr ||
-            !text->is_string())
+      for (const auto& [field, kind] : {std::pair{"content", "reasoning_text"},
+                                        std::pair{"summary", "summary_text"}}) {
+        const auto* parts = item.find(field);
+        if (parts == nullptr || parts->is_null()) {
+          continue;
+        }
+        if (!parts->is_array()) {
           return false;
-        reasoning.thought += text->str();
+        }
+        for (const auto& part : parts->items()) {
+          const auto* text = part.find("text");
+          if (part.member_str("type") != kind || text == nullptr ||
+              !text->is_string())
+            return false;
+          reasoning.thought += text->str();
+        }
+        if (!reasoning.thought.empty()) {
+          break;
+        }
       }
-      push(std::move(reasoning));
+      if (!reasoning.thought.empty()) {
+        push(std::move(reasoning));
+      }
       continue;
+    }
+    // Clients add item types faster than servers learn them. One that holds no
+    // turn of the conversation is left out with one line in the log. An
+    // item_reference stands for a turn this server does not have: refused.
+    if (responses && item.is_object()) {
+      const auto type = item.member_str("type");
+      if (type == "additional_tools") {
+        continue;  // AddToolsFromInput has moved them to the tools
+      }
+      if (!type.empty() && type != "message" && type != "item_reference" &&
+          item.member_str("role").empty()) {
+        std::fprintf(stderr,
+                     "[responses] input item of type '%.60s' left out: this "
+                     "server does not know it\n",
+                     type.c_str());
+        continue;
+      }
     }
     const auto role = item.member_str("role");
     if (!item.is_object() ||
@@ -1005,7 +1111,8 @@ bool ReadTextMessages(const json::Value* input,
                            message.role == tokenization::ChatRole::kUser
                                ? &message
                                : nullptr,
-                           &image_budget, &error)) {
+                           &image_budget, &error,
+                           message.role == tokenization::ChatRole::kSystem)) {
         if (parse_error && !error.empty())
           *parse_error = std::move(error);
         return false;
@@ -1031,7 +1138,96 @@ bool ReadTextMessages(const json::Value* input,
   for (auto& system : deferred)
     messages->push_back(std::move(system));
   tokenization::OrderToolResults(messages);
-  return true;
+  return !messages->empty();
+}
+
+// Codex can announce tools in an input item ({"type":"additional_tools",
+// "tools":[...]}) instead of the request's own list. They are the same tools.
+void AddToolsFromInput(json::Value* body) {
+  const auto* input = body->find("input");
+  if (input == nullptr || !input->is_array()) {
+    return;
+  }
+  auto tools = json::Value::array();
+  if (const auto* own = body->find("tools"); own && own->is_array()) {
+    tools = *own;
+  }
+  const std::size_t before = tools.size();
+  for (const auto& item : input->items()) {
+    if (!item.is_object() || item.member_str("type") != "additional_tools") {
+      continue;
+    }
+    if (const auto* more = item.find("tools"); more && more->is_array()) {
+      for (const auto& tool : more->items()) {
+        tools.push_back(tool);
+      }
+    }
+  }
+  if (tools.size() != before) {
+    (*body)["tools"] = std::move(tools);
+  }
+}
+
+// A tool that a `tool_addition` block defines is not in the request's list. It
+// joins the list: models call the tools that their prompt declares, and not all
+// of them call one that they read about further down. The last definition of a
+// name counts. Null when the messages define none.
+std::optional<json::Value> ToolsWithAdditions(const json::Value& body) {
+  const auto* messages = body.find("messages");
+  if (messages == nullptr || !messages->is_array())
+    return std::nullopt;
+  std::vector<const json::Value*> added;
+  for (const auto& message : messages->items()) {
+    const auto* content =
+        message.is_object() && message.member_str("role") == "system"
+            ? message.find("content")
+            : nullptr;
+    if (content == nullptr || !content->is_array())
+      continue;
+    for (const auto& part : content->items()) {
+      const auto* tool =
+          part.is_object() && part.member_str("type") == "tool_addition"
+              ? part.find("tool")
+              : nullptr;
+      const auto* definition = tool != nullptr && tool->is_object()
+                                   ? tool->find("definition")
+                                   : nullptr;
+      // Tools that a service runs itself are none of this server's.
+      if (definition != nullptr && definition->is_object() &&
+          definition->contains("input_schema") &&
+          !definition->member_str("name").empty())
+        added.push_back(definition);
+    }
+  }
+  if (added.empty())
+    return std::nullopt;
+  const auto name = [](const json::Value& tool) {
+    return tool.is_object() ? tool.member_str("name") : std::string();
+  };
+  // A definition that says nothing new leaves the prompt as it was.
+  if (const auto* own = body.find("tools"); own != nullptr && own->is_array())
+    std::erase_if(added, [&](const auto* tool) {
+      return std::ranges::any_of(own->items(), [&](const auto& other) {
+        return name(other) == name(*tool) && other.dump() == tool->dump();
+      });
+    });
+  if (added.empty())
+    return std::nullopt;
+  auto tools = json::Value::array();
+  const auto replaced = [&](const json::Value& tool) {
+    return std::ranges::any_of(
+        added, [&](const auto* other) { return name(*other) == name(tool); });
+  };
+  if (const auto* own = body.find("tools"); own != nullptr && own->is_array())
+    for (const auto& tool : own->items())
+      if (!replaced(tool))
+        tools.push_back(tool);
+  for (std::size_t i = 0; i < added.size(); ++i)
+    if (std::none_of(
+            added.begin() + static_cast<std::ptrdiff_t>(i) + 1, added.end(),
+            [&](const auto* later) { return name(*later) == name(*added[i]); }))
+      tools.push_back(*added[i]);
+  return tools;
 }
 
 HttpResponse InvalidCompatibilityRequest(std::string_view message) {
@@ -1219,8 +1415,17 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     input_modalities.push_back("text");
     if (backend->supports_images())
       input_modalities.push_back("image");
+    if (backend->supports_audio_input())
+      input_modalities.push_back("audio");
     json::Value architecture = json::Value::object();
     architecture["input_modalities"] = std::move(input_modalities);
+    if (!backend->voices().empty()) {
+      auto output = json::Value::array();
+      output.push_back("text");
+      output.push_back("audio");
+      architecture["output_modalities"] = output;
+      model["output_modalities"] = std::move(output);
+    }
     model["architecture"] = std::move(architecture);
     data.push_back(std::move(model));
     if (TeamModelEnabled())
@@ -1247,7 +1452,7 @@ HttpResponse ListModels(TextGenerationBackend* backend,
       data.push_back(std::move(model));
     }
   }
-  if (tts != nullptr && tts->ready()) {
+  if (tts != nullptr && tts->ready() && !tts->read_aloud()) {
     json::Value model = json::Value::object();
     model["id"] = tts->model_id();
     model["object"] = "model";
@@ -1727,8 +1932,7 @@ static std::optional<HttpResponse> ReadResponseHistory(const json::Value& body,
       "items, function calls or function outputs";
   if (input != nullptr && input->is_string() && !input->str().empty()) {
     messages.push_back({tokenization::ChatRole::kUser, input->str(), "", ""});
-  } else if (!ReadTextMessages(input, &messages, b.supports_images(), true,
-                               &input_error)) {
+  } else if (!ReadTextMessages(input, &messages, b, true, &input_error)) {
     return InvalidCompatibilityRequest(input_error);
   }
 
@@ -1755,6 +1959,7 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
                "invalid_request_error", "model_not_found");
   }
   const bool team_request = team_route == TeamModelRoute::kTeam;
+  AddToolsFromInput(&body);
 
   ChatRequest chat;
   chat.reasoning = b.reasoning_defaults();
@@ -1814,8 +2019,8 @@ static std::optional<HttpResponse> ReadMessagesHistory(const json::Value& body,
   std::string messages_error =
       "'messages' must contain text, image, document, search_result, thinking, "
       "tool_use or tool_result blocks";
-  if (!ReadTextMessages(body.find("messages"), &messages, b.supports_images(),
-                        false, &messages_error)) {
+  if (!ReadTextMessages(body.find("messages"), &messages, b, false,
+                        &messages_error)) {
     return InvalidCompatibilityRequest(messages_error);
   }
 
@@ -1848,8 +2053,16 @@ std::optional<HttpResponse> ReadAnthropicChat(
     return error;
   }
   LeaveRoomForAnswer(*max_tokens, &chat->reasoning);
-  if (auto error = ParseAnthropicToolControls(body, chat))
+  if (auto tools = ToolsWithAdditions(body)) {
+    auto controls = json::Value::object();
+    controls["tools"] = std::move(*tools);
+    if (const auto* choice = body.find("tool_choice"))
+      controls["tool_choice"] = *choice;
+    if (auto error = ParseAnthropicToolControls(controls, chat))
+      return error;
+  } else if (auto error = ParseAnthropicToolControls(body, chat)) {
     return error;
+  }
   if (auto error = ParseAnthropicOutputFormat(body, b, chat))
     return error;
   LeaveRoomForFormat(b, *max_tokens, chat);
@@ -2105,7 +2318,7 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
   json::Value modalities = json::Value::object();
   modalities["vision"] = b.supports_images();
   modalities["video"] = false;
-  modalities["audio"] = false;
+  modalities["audio"] = b.supports_audio_input();
   resp["modalities"] = std::move(modalities);
   // Only for a model with levels: a client offers a choice when it sees them.
   if (auto reasoning = ReasoningCaps(b); reasoning.is_object()) {
@@ -2406,6 +2619,55 @@ std::string PeerAddress(int client_fd) {
   return text;
 }
 
+std::shared_ptr<TtsService> ReadAloudService(
+    const std::shared_ptr<TextGenerationBackend>& backend) {
+  TtsServiceOptions options;
+  options.voices = backend->voices();
+  if (options.voices.empty())
+    return {};
+  options.validate_model = false;
+  options.read_aloud = true;
+  options.model_id = backend->model_id();
+  options.runner = [backend](
+                       const models::qwen3_tts::SynthesisRequest& input,
+                       const models::qwen3_tts::CancellationCheck& cancelled,
+                       models::qwen3_tts::SynthesisResult* result,
+                       std::string* error) {
+    try {
+      ChatRequest chat;
+      chat.spoken = std::make_shared<SpokenAudio>();
+      chat.spoken->voice = input.speaker;
+      chat.spoken->read_aloud = true;
+      chat.messages.emplace_back(tokenization::ChatRole::kUser,
+                                 "Please read the text below.\n" + input.text);
+      auto sampling = backend->sampling_defaults().sampling;
+      sampling.seed = input.sampling.seed;
+      result->sample_rate = 24000;
+      auto generation =
+          backend->start_chat(chat, input.max_new_tokens, sampling, cancelled,
+                              bool(input.on_audio));
+      auto drain = [&] {
+        auto samples = chat.spoken->Take();
+        result->sample_count += samples.size();
+        if (samples.empty())
+          return true;
+        if (input.on_audio)
+          return input.on_audio(samples);
+        result->samples.insert(result->samples.end(), samples.begin(),
+                               samples.end());
+        return true;
+      };
+      auto reply = generation->Wait([&](std::string_view) { return drain(); });
+      return !reply.cancelled && drain();
+    } catch (const std::exception& failure) {
+      if (error)
+        *error = failure.what();
+      return false;
+    }
+  };
+  return std::make_shared<TtsService>(std::move(options));
+}
+
 }  // namespace
 
 LoadingResponder::LoadingResponder(const std::string& host, int port) {
@@ -2563,6 +2825,8 @@ HttpServer::HttpServer(std::string host, int port,
       options_(std::move(options)),
       host_check_(host_, !options_.api_key.empty(), options_.cors_origin,
                   options_.allowed_hosts) {
+  if (!tts_ && backend_)
+    tts_ = ReadAloudService(backend_);
   if (options_.max_request_body_bytes == 0 || options_.max_connections == 0) {
     throw std::invalid_argument("HTTP server limits must be positive");
   }
@@ -2854,6 +3118,13 @@ void HttpServer::run(bool handle_signals) {
 }
 
 void HttpServer::refuse_connection(int client_fd) {
+  // A server with work on every connection is well: a supervisor that heard
+  // "overloaded" from its health check would end it with all that work.
+  if (!stopped_.load(std::memory_order_acquire) &&
+      AsksForStatus(client_fd, std::chrono::milliseconds(200))) {
+    handle_connection(client_fd);
+    return;
+  }
   HttpResponse response =
       Err(503, "Service Unavailable", "connection limit reached",
           "server_error", "overloaded");
@@ -2995,7 +3266,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     return HandleImageApiRequest(req, *images_);
   }
   if (req.path == "/v1/audio/speech/stream") {
-    if (!tts_ || !tts_->ready())
+    if (!tts_ || !tts_->ready() || tts_->read_aloud())
       return Err(503, "Service Unavailable", "TTS is not configured",
                  "server_error", "tts_service_unavailable");
     return HandleTtsWebSocket(req, *tts_);
@@ -3269,6 +3540,12 @@ void HttpServer::handle_connection(int client_fd) {
         resp = ToAnthropicError(std::move(resp));
     } else if (req.method == "OPTIONS") {
       resp = {.status = 204, .reason = "No Content"};
+      // Browser clients send headers of their own (`x-api-key`,
+      // `x-stainless-...`): the page that --cors-origin lets in may send the
+      // ones it asks for.
+      if (const auto asked = req.header("access-control-request-headers");
+          !options_.cors_origin.empty() && IsHeaderNameList(asked))
+        resp.headers.emplace_back("Access-Control-Allow-Headers", asked);
     } else {
       // A client without the API key cannot write into the trace.
       traced = Trace::Enabled() && IsTracedRoute(req) &&

@@ -303,6 +303,13 @@ public:
   /// the system preamble) and are parsed after generation, with no grammar;
   /// a response_format still needs the vocabulary below.
   [[nodiscard]] bool UnconstrainedNativeTools() const override { return true; }
+  [[nodiscard]] ForcedCall ForcedCallOpening(
+      const ChatRequest& request) const override {
+    ForcedCall opening{.control = "<|tool_call>", .text = "call:"};
+    if (request.tools.size() == 1)
+      opening.text += request.tools.front().name + "{";
+    return opening;
+  }
   /// The Gemma tokenizer's full vocabulary as constraint pieces: the decoded
   /// text of each token (word mark as a space, `<0xNN>` as its byte) and
   /// whether it ends a turn. Control and image tokens carry no text, so a

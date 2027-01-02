@@ -6,17 +6,31 @@ Build @REVISION@ of Super Roc for AMD Strix Halo (gfx1151).
 
 - An AMD Ryzen AI Max (Strix Halo, gfx1151) system.
 - Ubuntu 24.04 or a compatible distribution.
-- ROCm 7.2: the HIP runtime, hipBLAS, rocBLAS and hipBLASLt. With AMD's ROCm
-  package repository configured: `sudo apt install hip-runtime-amd hipblas rocblas hipblaslt`.
-- Install the system dependencies on Ubuntu 24.04 with
-  `sudo apt install libcurl4t64 libssl3t64 libgomp1 zlib1g`. Super Roc uses the
-  system OpenSSL 3 libraries alongside the system libcurl. The archive bundles
-  ICU 74, libjpeg 8, libpng 16, libwebp and libsharpyuv in `lib/`.
+- The usual archive requires ROCm 7.2 with the HIP runtime, hipBLAS, rocBLAS
+  and hipBLASLt. The standalone archive includes these libraries and needs only
+  the amdgpu kernel driver, access to `/dev/kfd` and `/dev/dri` through the
+  `render` and `video` groups, and the system libraries listed below.
+- Both archives use the system OpenSSL 3 and libcurl. They include ICU 74,
+  libjpeg 8, libpng 16, libwebp and libsharpyuv in `lib/`.
+
+For the usual archive on Ubuntu 24.04, configure AMD's ROCm 7.2 package
+repository and run `sudo apt install hip-runtime-amd hipblas rocblas hipblaslt libcurl4t64 libssl3t64 libgomp1 zlib1g`.
+
+For the standalone archive, use the command for your distribution.
+
+| Distribution | System packages |
+| --- | --- |
+| Ubuntu 24.04, Ubuntu 26.04 and Debian 13 | `sudo apt install libcurl4t64 libssl3t64 libgomp1 zlib1g libelf1t64 libdrm2 libdrm-amdgpu1 libnuma1 zstd` |
+| Fedora 43 | `sudo dnf install libcurl-minimal openssl-libs libgomp zlib-ng-compat elfutils-libelf libdrm numactl-libs zstd` |
+| Arch Linux | `sudo pacman -S --needed curl openssl gcc-libs zlib libelf libdrm numactl zstd` |
+
+The container checks also use Python 3 (`python3` on Ubuntu, Debian and Fedora,
+`python` on Arch). Running Super Roc does not require Python.
 
 ## Install
 
 ```bash
-sha256sum -c SHA256SUMS
+grep -F "  @NAME@.tar.gz" SHA256SUMS | sha256sum -c -
 tar -xzf @NAME@.tar.gz
 ```
 
@@ -40,7 +54,8 @@ sudo cp -r @NAME@/bin @NAME@/lib @NAME@/share /usr/local/
 ```
 
 The binary takes the libraries carried in `lib/` from `../lib` relative to
-itself, and looks for the ROCm libraries in `/opt/rocm/lib`. If ROCm is
+itself. It checks `../lib/rocm/lib` for the bundled runtime before looking in
+`/opt/rocm/lib`. If you use the usual archive and ROCm is
 installed elsewhere, add its library directory before running:
 `export LD_LIBRARY_PATH=/path/to/rocm/lib:$LD_LIBRARY_PATH`.
 
@@ -57,3 +72,4 @@ project documentation for the supported models and every option.
 
 Super Roc is MIT licensed (`LICENSE`, `NOTICE`). Third-party notices are in
 `THIRD_PARTY_NOTICES.md` and `share/licenses/superroc/third-party/`.
+The standalone archive includes AMD library licenses in `licenses/rocm/`.

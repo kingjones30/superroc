@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import shutil
-import socket
 import stat
 import sys
 import tempfile
@@ -41,9 +40,7 @@ class Factory:
         with open(self.server, "w") as f:
             f.write(s.SERVER % sys.executable)
         os.chmod(self.server, 0o755)
-        with socket.socket() as k:
-            k.bind(("127.0.0.1", 0))
-            port = k.getsockname()[1]
+        port = s.free_port()
         self.check = "%s {smoke} --bin %s --model {model} --out {out} --port %d" % (sys.executable, self.server, port)
         t.Srv.FILES["mmproj-f.gguf"] = PROJ
 

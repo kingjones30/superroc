@@ -111,6 +111,7 @@ NO_PROJECTOR = {
     "deepseek41",
     "flint",
     "gemma4",
+    "hy_v4_flash",
     "lfm2",
     "lfm2moe",
     "llama",

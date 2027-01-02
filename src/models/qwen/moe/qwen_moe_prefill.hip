@@ -30,7 +30,6 @@ constexpr int kThreads = 256;
 constexpr int kSubTokens = 4096;  // 32k grouper handles slots <= 32768.
 constexpr int kGroupCap = 256;
 constexpr int kActTileBytes = 576;
-constexpr int kMaxTokens = 4096;
 constexpr int kMaxUsed = 16;
 constexpr int kMaxExpert = 256;
 
@@ -119,6 +118,12 @@ int KatSubTokens() {
     return kSubTokens;
   }();
   return sub;
+}
+
+// The grouper takes 32,768 rows at a time: 4,096 tokens with eight experts
+// each, 2,048 with sixteen.
+int SubTokensFor(int n_used) {
+  return std::min(KatSubTokens(), 32768 / std::max(1, n_used));
 }
 
 // When SUPERROC_KAT_MOE_DRAIN=0, skip the Drain at the top of
@@ -242,11 +247,11 @@ struct KatScratch {
 
   // Sized for one routed sub-batch (SUPERROC_KAT_SUB_TOKENS tokens, default
   // 1024) and for a dense shared expert over the whole chunk
-  // (n_tokens <= 4096). Each buffer tracks its own size.
+  // (n_tokens <= kKatMoeMaxTokens). Each buffer tracks its own size.
   using Sizes = std::array<std::size_t, 16>;  // the order of Buffers()
   static Sizes SizesFor(int n_tokens, int n_used, int n_expert, int hidden,
                         int n_ff) {
-    const int sub = std::min(n_tokens, KatSubTokens());
+    const int sub = std::min(n_tokens, SubTokensFor(n_used));
     const int slots = sub * n_used;
     const int groups = n_expert + slots / kGroupCap + 2;
     const auto gate =
@@ -686,7 +691,8 @@ int CheckShape(int qtype, int n_tokens, int hidden, int n_ff) {
       qtype != SUPERROC_FP4_Q4_0_ROCMFP4_FAST) {
     return SUPERROC_FP4_ERR_TYPE;
   }
-  if (n_tokens <= 0 || n_tokens > kMaxTokens || hidden <= 0 || n_ff <= 0) {
+  if (n_tokens <= 0 || n_tokens > kKatMoeMaxTokens || hidden <= 0 ||
+      n_ff <= 0) {
     return SUPERROC_FP4_ERR_ARG;
   }
   if ((hidden % 32) != 0 || (n_ff % 32) != 0) {
@@ -960,7 +966,7 @@ int LaunchKatMoeRoutedGrouped(int qtype, const void* gate, const void* up,
                 SUPERROC_FP4_LS1_HDR_WORDS * sizeof(int)) != hipSuccess) {
     return SUPERROC_FP4_ERR_HIP;
   }
-  const int sub_tok = KatSubTokens();
+  const int sub_tok = SubTokensFor(n_used);
   for (int t0 = 0; t0 < n_tokens; t0 += sub_tok) {
     const int m = std::min(sub_tok, n_tokens - t0);
     const std::size_t tok = static_cast<std::size_t>(t0);

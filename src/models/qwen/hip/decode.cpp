@@ -63,11 +63,17 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   auto scratch = arena_.GetScratchView();
   auto* d_out_token = scratch.decode.sampled_token.data();
 
-  // Copy token_id and pos to GPU device memory
+  // Copy token_id and pos to GPU device memory. A ringed Flint window
+  // layer reads its slot from the slot buffer staged beside the positions.
   const std::uint32_t in_params[2] = {token_id, pos};
   HIP_CHECK(hipMemcpyAsync(scratch.decode.prompt_tokens.data(), in_params,
                            sizeof(in_params), hipMemcpyHostToDevice,
                            arena_.stream));
+  if (arena_.FlintRingHalf() != 0U) {
+    const std::uint32_t slot = arena_.FlintRingSlot(pos);
+    HIP_CHECK(hipMemcpyAsync(arena_.d_flint_ring_slot, &slot, sizeof(slot),
+                             hipMemcpyHostToDevice, arena_.stream));
+  }
 
   // The step then leaves the head's input in `normed` and the two-stage head
   // follows it, outside of a captured graph.

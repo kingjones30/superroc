@@ -5,7 +5,6 @@ out, and a changed reply, uneven runs and a server that does not start are named
 import hashlib
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -15,6 +14,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 TUNE = os.path.join(ROOT, "tools", "factory", "tune.py")
 sys.path.insert(0, os.path.dirname(TUNE))
 import tune  # noqa: E402
+from factory_smoke_test import free_port  # noqa: E402
 
 FAILS = []
 SERVER = r'''#!%s
@@ -85,10 +85,8 @@ def main():
             f.write(SERVER % sys.executable)
         os.chmod(srv, 0o755)
 
-        def run(mode, *more, **kw):
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                port = s.getsockname()[1]
+        def once(mode, *more, **kw):
+            port = free_port()
             out = os.path.join(tmp, mode + "-".join(more) + ".json")
             where = ["--work", kw["work"]] if "work" in kw else ["--model", "m.gguf", "--out", out, "--drafter=--speculative", "--drafter=mtp"]
             r = subprocess.run([sys.executable, TUNE, "--bin", srv, "--port", str(port)] + where + list(more),
@@ -97,6 +95,13 @@ def main():
             if not os.path.exists(done):   # say why, not only that the file is missing
                 raise RuntimeError("no result of %s: exit %d\n%s\n%s" % (mode, r.returncode, r.stdout[-1500:], r.stderr[-1500:]))
             return r.returncode, json.load(open(done))
+        def run(mode, *more, **kw):
+            # A busy machine stretches the stand-in's pauses; the tool then says so itself. Take its advice and measure again.
+            for _ in range(3):
+                rc, d = once(mode, *more, **kw)
+                if rc != 5 or mode == "uneven":
+                    break
+            return rc, d
         # Side by side: every run waits on sleeps, not on the processor.
         jobs = {"good": ("good",), "overfit": ("overfit",), "useless": ("useless",), "limit": ("limit",), "drifts": ("drifts",),
                 "drifts, allowed": ("drifts", "--drafter-may-differ"), "uneven": ("uneven",), "dies": ("dies",)}

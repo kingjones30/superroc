@@ -72,8 +72,10 @@ public:
   /// with the address that names it. The cache counts a piece once however
   /// many of its snapshots hold it. The sum never exceeds PayloadBytes().
   virtual void AppendSharedPieces(std::vector<SharedPiece>&) const {}
-  /// Prefer an available state that still holds this snapshot's borrowed rows.
-  /// This is an allocation hint; every state must remain able to restore it.
+  /// Bound snapshots require a state that still holds their rows.
+  [[nodiscard]] virtual bool BoundToState() const noexcept { return false; }
+  /// For portable snapshots this is only a preference. Bound snapshots
+  /// must also support checking a busy state's rows during a write.
   [[nodiscard]] virtual bool PrefersState(
       const ContinuationState&) const noexcept {
     return false;
@@ -92,6 +94,7 @@ enum class SnapshotEventReason : std::uint8_t {
   kCaptureFailure,
   kReservationMismatch,
   kHostFloor,
+  kRowsGone,
 };
 
 /// Continuation boundaries take precedence over optional history/retry copies.
@@ -196,7 +199,8 @@ public:
         std::size_t snapshot_bytes, std::size_t token_count,
         bool preserve_source = false,
         SnapshotPurpose purpose = SnapshotPurpose::kContinuation,
-        std::span<const ContinuationToken> replacement_prefix = {});
+        std::span<const ContinuationToken> replacement_prefix = {},
+        bool bound = false);
 
     /// Releases an admitted reservation and records a sanitized skip reason.
     void SkipSnapshot(SnapshotEventReason reason, std::size_t snapshot_bytes,
@@ -307,7 +311,7 @@ private:
       std::size_t source_index, std::size_t snapshot_bytes,
       std::size_t token_count, bool preserve_source, SnapshotPurpose& purpose,
       std::span<const ContinuationToken> replacement_prefix,
-      std::span<const std::uint8_t> input_identity);
+      std::span<const std::uint8_t> input_identity, bool bound = false);
   /// Evicts oldest-first until retained+reserved fits used+room (no-op when
   /// room is nullopt). Never evicts source_index when preserve_source. At a
   /// reserve the incoming prompt's own older copies rank redundant (main's

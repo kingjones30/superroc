@@ -87,6 +87,85 @@ bool ModeNeedsDrafterFile(const std::string& mode) {
   return mode == "dflash2" || mode == "dspark";
 }
 
+bool DraftingSwitchedOff(std::span<const char* const> args) {
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const std::string_view arg = args[i];
+    if (arg == "--speculative" && i + 1 < args.size() &&
+        std::string_view(args[i + 1]) == "off") {
+      return true;
+    }
+    if (arg.starts_with("--speculative=") &&
+        arg.substr(std::string_view("--speculative=").size()) == "off") {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string UnusedDrafterNote(std::string_view mode,
+                              std::string_view dflash_model,
+                              std::string_view dspark_model,
+                              std::string_view mtp_model) {
+  // An explicit "off" switched drafting off on purpose: never a warning.
+  // Unknown modes are left to the backend check, which refuses them.
+  if (mode == "off")
+    return "";
+  const bool known = mode.empty() || mode == "dflash2" || mode == "dspark" ||
+                     mode == "mtp" || mode == "dflash2+mtp" ||
+                     mode == "dflash2+dspark";
+  if (!known)
+    return "";
+  const auto uses_dflash =
+      mode == "dflash2" || mode == "dflash2+mtp" || mode == "dflash2+dspark";
+  const auto uses_dspark = mode == "dspark" || mode == "dflash2+dspark";
+  const auto uses_mtp = mode == "mtp" || mode == "dflash2+mtp";
+  const bool has_dflash = !dflash_model.empty();
+  const bool has_dspark = !dspark_model.empty();
+  const bool has_mtp = !mtp_model.empty();
+  std::vector<std::string> unused;
+  if (has_dflash && !uses_dflash)
+    unused.push_back("--dflash-model");
+  if (has_dspark && !uses_dspark)
+    unused.push_back("--dspark-model");
+  if (has_mtp && !uses_mtp)
+    unused.push_back("--mtp-model");
+  if (unused.empty())
+    return "";
+  // The mode that would read every given file, when a single one does.
+  std::string want;
+  const int count =
+      (has_dflash ? 1 : 0) + (has_dspark ? 1 : 0) + (has_mtp ? 1 : 0);
+  if (count == 1) {
+    want = has_dflash ? "dflash2" : (has_dspark ? "dspark" : "mtp");
+  } else if (has_dflash && has_mtp && !has_dspark) {
+    want = "dflash2+mtp";
+  } else if (has_dflash && has_dspark && !has_mtp) {
+    want = "dflash2+dspark";
+  }
+  if (want.empty()) {
+    // No single mode reads this mix (dspark+mtp, or all three): name the
+    // mode of each unused file.
+    std::vector<std::string> modes;
+    for (const std::string& flag : unused) {
+      modes.push_back(flag == "--dflash-model"   ? "dflash2"
+                      : flag == "--dspark-model" ? "dspark"
+                                                 : "mtp");
+    }
+    want = modes[0];
+    for (std::size_t i = 1; i < modes.size(); ++i) {
+      want += (i + 1 == modes.size()) ? " or " : ", ";
+      want += modes[i];
+    }
+  }
+  std::string flags = unused[0];
+  for (std::size_t i = 1; i < unused.size(); ++i) {
+    flags += (i + 1 == unused.size()) ? " and " : ", ";
+    flags += unused[i];
+  }
+  return "Note: " + flags + (unused.size() == 1 ? " is" : " are") +
+         " given but not used: add --speculative " + want;
+}
+
 std::optional<RecipeDrafter> DrafterOfRecipe(const json::Value& recipe,
                                              std::string* error) {
   const auto wrong = [&](const std::string& what) {

@@ -66,6 +66,8 @@ struct ContinuationDiskEvent {
   /// kStored: what the save added to the disk, less than file_bytes when
   /// earlier copies hold a part of its rows.
   std::size_t written_bytes{0};
+  /// kRestoreFailure: what the runner said.
+  std::string detail;
 };
 
 struct ContinuationDiskStoreOptions {
@@ -194,6 +196,19 @@ public:
 
   /// Drains accepted writes. Shutdown also drains automatically.
   void Flush();
+
+  /// Waits for a copy of this prompt that is still on its way to the disk, when
+  /// it is longer than the held prefix and than every stored one. The newest
+  /// point of a conversation is often just that: a client that answers at once
+  /// would find nothing and read the whole conversation again. `held.seconds`
+  /// bounds the wait; a write that is expected to take longer is not waited
+  /// for. Returns whether the copy has left the queue.
+  bool AwaitQueued(const TextModelRunner& runner,
+                   std::span<const TextRunnerToken> prompt,
+                   std::span<const std::uint8_t> input_identity,
+                   std::span<const ContinuationInputPrefix> input_prefixes,
+                   const HeldPrefix& held,
+                   const std::function<bool()>& is_cancelled = {});
 
   /// Restores the longest exact saved prefix of prompt into state. When a
   /// stable boundary is supplied, a later checkpoint requires an earlier

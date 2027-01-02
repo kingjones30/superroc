@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -35,11 +36,19 @@ enum class GgmlType : std::uint16_t {
   kQ6_K = 14,
   kQ8_K = 15,
   kIQ2_XXS = 16,
+  /// IQ2_XS: 2.3125 bits per weight, 74 bytes per 256 elements.
+  kIQ2_XS = 17,
   kIQ3_XXS = 18,
+  /// IQ1_S: 1.5625 bits per weight, 50 bytes per 256 elements.
+  kIQ1_S = 19,
   kIQ4_NL = 20,
   kIQ3_S = 21,
+  /// IQ2_S: 2.5625 bits per weight, 82 bytes per 256 elements.
+  kIQ2_S = 22,
   kIQ4_XS = 23,
   kI32 = 26,
+  /// IQ1_M: 1.75 bits per weight, 56 bytes per 256 elements.
+  kIQ1_M = 29,
   kBF16 = 30,
   /// MXFP4: E2M1 4-bit codes with one shared E8M0 exponent per block of 32
   /// elements. 17 bytes per 32 elements (4.25 BPW).
@@ -47,6 +56,13 @@ enum class GgmlType : std::uint16_t {
   /// NVFP4: E2M1 4-bit codes with one UE4M3-like scale byte per group of 16
   /// elements. 36 bytes per 64 elements (4.5 BPW).
   kNVFP4 = 40,
+  /// Q2_0: fp16 scale and two-bit codes, 18 bytes per 64 elements
+  /// (2.25 BPW). The scale is subtracted from the code: value =
+  /// (code - 1) * d with code in 0..3.
+  kQ2_0 = 42,
+  /// E4M3: one signed 8-bit float (four exponent, three mantissa bits) per
+  /// element, no blocks.
+  kE4M3 = 43,
   /// ROCmFP4: E2M1-derived 4-bit codes plus dual half-block UE4M3
   /// scales. 18 bytes per 32 elements (4.5 BPW).
   kQ4_0_ROCMFP4 = 100,
@@ -108,22 +124,34 @@ enum class GgmlType : std::uint16_t {
       return "Q8_K";
     case GgmlType::kIQ2_XXS:
       return "IQ2_XXS";
+    case GgmlType::kIQ2_XS:
+      return "IQ2_XS";
     case GgmlType::kIQ3_XXS:
       return "IQ3_XXS";
+    case GgmlType::kIQ1_S:
+      return "IQ1_S";
     case GgmlType::kIQ4_NL:
       return "IQ4_NL";
     case GgmlType::kIQ3_S:
       return "IQ3_S";
+    case GgmlType::kIQ2_S:
+      return "IQ2_S";
     case GgmlType::kIQ4_XS:
       return "IQ4_XS";
     case GgmlType::kI32:
       return "I32";
+    case GgmlType::kIQ1_M:
+      return "IQ1_M";
     case GgmlType::kBF16:
       return "BF16";
     case GgmlType::kMXFP4:
       return "MXFP4";
     case GgmlType::kNVFP4:
       return "NVFP4";
+    case GgmlType::kQ2_0:
+      return "Q2_0";
+    case GgmlType::kE4M3:
+      return "E4M3";
     case GgmlType::kQ4_0_ROCMFP4:
       return "Q4_0_ROCMFP4";
     case GgmlType::kQ4_0_ROCMFP4_FAST:
@@ -184,6 +212,7 @@ struct GgufTensorInfo {
   std::uint64_t offset{0};
   const void* data{nullptr};
   std::size_t size_bytes{0};
+  bool packed16{false};
 
   [[nodiscard]] std::uint64_t ElementCount() const noexcept {
     if (dimensions.empty()) {
@@ -294,6 +323,78 @@ public:
   [[nodiscard]] static std::unique_ptr<GgufReader> WidenRouters(
       std::unique_ptr<GgufReader> base, std::string* error_msg = nullptr);
 
+  /// One tensor a load converts to a type the engine takes. `name` borrows
+  /// the reader the plan was computed from; `to` is Q8_0, BF16, F16 or F32.
+  struct TensorConversion {
+    std::string name;
+    GgmlType to = GgmlType::kF32;
+    bool packed16 = false;
+  };
+
+  /// The type `from` becomes when none of `accepted` is `from` itself: Q8_0
+  /// when accepted, else BF16, F16, F32 in that order. Nullopt when `from`
+  /// is already accepted, when no accepted type is a conversion target, or
+  /// when the host cannot read `from` (fail closed: the binder refuses it).
+  [[nodiscard]] static std::optional<GgmlType> ConversionTarget(
+      GgmlType from, std::span<const GgmlType> accepted);
+
+  /// Whether `total` converted bytes fit the host memory `available` with 2
+  /// GiB of headroom for the loader beside them. True when `available` is
+  /// unknown (nullopt): the fallocate reserve behind the check is the second
+  /// line of defense then. A memfd has no size limit of its own, so without
+  /// this check the first write past the free memory would kill the process
+  /// instead of failing cleanly.
+  [[nodiscard]] static bool ConversionFits(
+      std::size_t total, std::optional<std::uint64_t> available);
+
+  /// Reserves `total` bytes through `reserve(offset, length)` in pieces of 256
+  /// MiB and returns 0, or the errno of the piece that failed for good. One
+  /// call over many GiB of a memfd returns ENOMEM while the kernel gives page
+  /// cache back, although the memory is there a moment later; a piece keeps
+  /// what it got and is asked for again, `retries` times with `wait` between.
+  /// `reserve` returns 0 or an errno. EINTR is asked again without counting.
+  [[nodiscard]] static int ReserveInPieces(
+      std::size_t total,
+      const std::function<int(std::size_t, std::size_t)>& reserve,
+      const std::function<void()>& wait, int retries = 20);
+
+  /// Load-time conversion of the listed tensors to their target types: rows
+  /// are read with the host dequantizer of the stored type and written with
+  /// quant::QuantizeQ8_0 (Q8_0) or as floats, on all cores, the source pages
+  /// dropped behind it like the repacks above. Refuses up front when the
+  /// converted bytes plus headroom do not fit the available host memory
+  /// ("not enough memory to convert ..."), so a memfd never outgrows the
+  /// machine. Returns `base` unchanged when the list is empty, so files that
+  /// need nothing take exactly the old path with no new line. The converted
+  /// tensors point into one memfd-backed region (this family's stager reads
+  /// every shard through a file descriptor); the rest stays with the base,
+  /// which stays alive in shards_. Records one `[load] converted ...` line
+  /// in the returned reader; LogConversionLine prints it after the bind
+  /// succeeds, so a failed bind shows only its error.
+  [[nodiscard]] static std::unique_ptr<GgufReader> ConvertTensors(
+      std::unique_ptr<GgufReader> base, std::span<const TensorConversion> list,
+      std::string* error_msg = nullptr);
+
+  /// Gives the converted region's host pages back after the device upload:
+  /// the bytes stay mapped (tensor pointers keep working) but their shmem
+  /// pages are dropped, so a converted load settles at file pages plus
+  /// device memory. Call only after the upload of every shard finished
+  /// (WeightUpload::Finish): no host reader touches converted bytes past
+  /// that point. No-op when this reader converted nothing.
+  void ReleaseConvertedPages() const;
+
+  /// True for the memfd-backed region ConvertTensors appended to
+  /// GetMappedRegions. The file cache walker must skip it: its pages are
+  /// gone after ReleaseConvertedPages, and caching them would fault zeros
+  /// back into memory.
+  [[nodiscard]] bool IsConvertedRegion(const GgufMappedRegion& region) const;
+
+  /// Prints the `[load] converted ...` line ConvertTensors recorded, naming
+  /// each tensor when five or fewer were converted. Prints nothing when this
+  /// reader converted nothing, so files that bind as they are load exactly
+  /// as before with no new line.
+  void LogConversionLine() const;
+
   [[nodiscard]] std::uint32_t GetVersion() const noexcept { return version_; }
   [[nodiscard]] std::uint64_t GetTensorCount() const noexcept {
     return tensors_.size();
@@ -399,9 +500,26 @@ private:
   int fd_{-1};
   bool owns_mmap_{false};
   /// Anonymous repack buffer owned by RepackRocmFpx readers (munmap on
-  /// destruction; moved, never copied).
+  /// destruction; moved, never copied). ConvertTensors readers reuse the
+  /// field for the converted memfd mapping (same lifetime);
+  /// ReleaseConvertedPages tells the two apart through converted_fd_.
   void* anon_addr_{nullptr};
   std::size_t anon_size_{0};
+  /// memfd backing the ConvertTensors region (closed on destruction; moved,
+  /// never copied). -1 when this reader owns no converted region. The region
+  /// is shared, not anonymous: the stager reads every shard through a file
+  /// descriptor, which an anonymous mapping cannot give it.
+  int converted_fd_{-1};
+  /// Tensors ConvertTensors converted, for the deferred `[load] converted`
+  /// line LogConversionLine prints after the bind succeeds.
+  struct ConvertedTensorLine {
+    std::string name;
+    GgmlType from = GgmlType::kF32;
+    GgmlType to = GgmlType::kF32;
+    std::size_t packed_extra = 0;
+  };
+  std::vector<ConvertedTensorLine> converted_lines_;
+  std::size_t converted_bytes_{0};
 
   std::uint32_t version_{0};
   std::uint64_t alignment_{32};

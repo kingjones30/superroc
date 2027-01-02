@@ -2926,6 +2926,120 @@ void TestQwenCallEndsWhereTheParserEndsIt() {
   assert(complete > 1000 && repaired > 0);
 }
 
+void TestQwenQuotedCallsStayInsideValues() {
+  // The same texts the reader holds whole are accepted byte by byte, and
+  // plain texts without quoted calls keep viable masks at every prefix.
+  using Format = JsonConstraint::ToolFormat;
+  const auto strings = [](std::vector<std::string_view> names) {
+    auto schema = parse(R"({"type":"object"})");
+    schema["properties"] = superroc::json::Value::object();
+    schema["required"] = superroc::json::Value::array();
+    for (const auto name : names) {
+      schema["properties"][std::string(name)] = parse(R"({"type":"string"})");
+      schema["required"].push_back(superroc::json::Value(std::string(name)));
+    }
+    return schema;
+  };
+  const auto grammar_for = [&](std::string_view name,
+                               const superroc::json::Value& schema) {
+    const auto parameters =
+        JsonConstraint::ToolParameters(schema, false, Format::kQwen);
+    return JsonConstraint::WithTools(nullptr, {{std::string(name), parameters}},
+                                     true, true, Format::kQwen);
+  };
+  const auto call_for = [](std::string_view name, std::string_view parameter,
+                           const std::string& value) {
+    return "<tool_call>\n<function=" + std::string(name) +
+           ">\n<parameter=" + std::string(parameter) + ">\n" + value +
+           "\n</parameter>\n</function>\n</tool_call>";
+  };
+  const std::string nested_value =
+      "example transcript:\n<tool_call>\n<function=write_file>\n"
+      "<parameter=path>\nx.txt\n</parameter>\n</function>\n</tool_call>\n"
+      "after block";
+  const std::string json_value =
+      "riga plain iniziale\n</function>\n"
+      "<tool_call>{\"name\":\"x\",\"arguments\":{\"a\":1}}</tool_call>\n"
+      "<parameter=body>innestato</parameter>\nriga plain finale";
+  const std::string quoted_with_tags =
+      "<tool_call>\n<function=demo>\n<parameter=x>\n1\n</parameter>\n"
+      "</function>\n</tool_call>";
+  const std::string quoted_bare =
+      "<function=demo>\n<parameter=x>\n1\n</parameter>\n</function>";
+  const std::vector<
+      std::pair<std::shared_ptr<const JsonConstraint>, std::string>>
+      calls = {
+          {grammar_for("write_file", strings({"content"})),
+           call_for("write_file", "content", nested_value)},
+          {grammar_for("write", strings({"path", "content"})),
+           "<tool_call>\n<function=write>\n<parameter=path>\n/p\n</parameter>\n"
+           "<parameter=content>\n</function></tool_call>\n</parameter>\n"
+           "</function>\n</tool_call>"},
+          {grammar_for("write_fixture", strings({"body"})),
+           call_for("write_fixture", "body", json_value)},
+          {grammar_for("save", strings({"text"})),
+           call_for("save", "text",
+                    "# Notes\n\n```xml\n" + quoted_with_tags +
+                        "\n```\n\nEnd of notes.")},
+          {grammar_for("save", strings({"text"})),
+           call_for(
+               "save", "text",
+               "# Notes\n\n```xml\n" + quoted_bare + "\n```\n\nEnd of notes.")},
+      };
+  for (const auto& [grammar, text] : calls) {
+    auto state = grammar->Start();
+    for (unsigned char byte : text) {
+      state = grammar->Advance(state, byte);
+      assert(!state.empty());
+    }
+    assert(grammar->Complete(state));
+    assert(Accepts(*grammar, text));
+  }
+  // Plain texts without quoted calls: every prefix stays viable, so masks
+  // exist at every byte, and the call completes at the same place.
+  const auto plain_grammar = grammar_for("f", strings({"a"}));
+  TokenConstraint binding;
+  binding.grammar = plain_grammar;
+  binding.vocabulary =
+      std::make_shared<ConstraintVocabulary>(129, [](std::uint32_t id) {
+        return ConstraintVocabulary::Piece{
+            id == 128 ? "" : std::string(1, static_cast<char>(id)), id == 128};
+      });
+  const auto initial = binding.grammar->Start();
+  assert((*binding.Allowed(initial))[static_cast<unsigned char>('<')]);
+  for (const std::string_view text :
+       {"<tool_call>\n<function=f>\n<parameter=a>\nOslo\n</parameter>\n"
+        "</function>\n</tool_call>",
+        "<tool_call>\n<function=f>\n<parameter=a>\n"
+        "s = \"</parameter>\"\n</parameter> # x\n</parameter>\n"
+        "</function>\n</tool_call>"}) {
+    // Every prefix stays viable and gives the same mask on a second walk.
+    std::vector<std::vector<std::uint8_t>> masks;
+    for (int round = 0; round < 2; ++round) {
+      auto state = initial;
+      for (std::size_t at = 0; at < text.size(); ++at) {
+        const auto mask = binding.Allowed(state);
+        assert(mask);
+        if (round == 0)
+          masks.push_back(*mask);
+        else
+          assert(at < masks.size() && *mask == masks[at]);
+        state = binding.grammar->Advance(state,
+                                         static_cast<unsigned char>(text[at]));
+        assert(!state.empty());
+      }
+      if (round == 0)
+        assert(binding.grammar->Complete(state));
+    }
+    // Inside the value a `<` may open the value's end.
+    auto inner = initial;
+    for (unsigned char byte :
+         std::string_view("<tool_call>\n<function=f>\n<parameter=a>\nOslo"))
+      inner = binding.grammar->Advance(inner, byte);
+    assert((*binding.Allowed(inner))[static_cast<unsigned char>('<')]);
+  }
+}
+
 void TestChannelReplies() {
   const auto schema = JsonConstraint::Compile(
       parse(R"({"type":"object","properties":{"capital":{"type":"string"}},
@@ -3033,6 +3147,17 @@ void TestChannelReplies() {
   assert(Accepts(*required_thinking, thought + next + call));
   assert(!Accepts(*required_thinking, thought));
   assert(!Accepts(*required_thinking, thought + to_user + "Done."));
+  // It thinks once: behind the thought, whole or cut off in its header, comes
+  // a word before the call or the call.
+  const std::string again = next + "self<|message|>";
+  assert(!Accepts(*required_thinking, thought + again + "Hm." + next + call));
+  assert(!Accepts(*required_thinking, thought + again + next + call));
+  assert(!Accepts(*required_thinking, " to=" + again + next + call));
+  assert(!Accepts(*required_thinking, thought + next + next + call));
+  assert(Accepts(*required_thinking, " to=" + next + call));
+  assert(Accepts(*required_thinking, thought + next +
+                                         "commentary<|message|>I look." + next +
+                                         call + next + call));
 
   // At most one call: the reply ends behind it, and neither the message nor
   // the reply may end inside it.
@@ -3216,6 +3341,53 @@ void TestMessageCalls() {
       assert(!state.empty());
     }
     assert(required->Complete(state));
+  }
+  // A reply that may think no more: the tag is refused from its first letter
+  // on, and the calls stay. Inside a thought nothing changes.
+  {
+    const auto required = JsonConstraint::WithTools(nullptr, tools, true, false,
+                                                    Format::kInkling2);
+    const auto after = [&](std::string_view text) {
+      auto state = required->Start();
+      for (const char byte : text)
+        state = required->Advance(state, static_cast<unsigned char>(byte));
+      return state;
+    };
+    const auto open = after(thought + head);
+    const auto closed = required->WithoutThought(open);
+    assert(!required->Advance(open, '<').empty());
+    assert(required->Advance(closed, '<').empty());
+    assert(!required->Advance(closed, 'w').empty());
+    assert(!required->Advance(closed, 'r').empty());
+    const auto inside = after(head + "<|content_thinking|>Os");
+    assert(required->WithoutThought(inside) == inside);
+    const auto city_name = after(head + "weather");
+    assert(required->WithoutThought(city_name) == city_name);
+
+    // The same through the sampler: once the thought's limit is spent, neither
+    // the tag nor its letters come, however much the model wants them.
+    const std::vector<std::string> pieces{
+        head, "<|content_thinking|>", end, "<|", "weather", "a", ""};
+    auto binding = std::make_shared<TokenConstraint>();
+    binding->grammar = required;
+    binding->vocabulary = std::make_shared<ConstraintVocabulary>(
+        pieces.size(), [&](std::uint32_t id) {
+          return ConstraintVocabulary::Piece{pieces[id], id == 6};
+        });
+    auto budget = std::make_shared<superroc::sampling::ReasoningBudget>();
+    budget->tokens = 2;
+    budget->forced = {2, 0};
+    budget->ends = {2};
+    budget->opening.tokens = {1};
+    SamplerState sampler({.constraint = binding, .reasoning_budget = budget});
+    const std::vector<float> logits{0, 9, 1, 8, 2, 3, -INFINITY};
+    std::vector<TokenId> reply;
+    sampler.Accept(0);
+    for (int i = 0; i < 6; ++i) {
+      reply.push_back(sampler.Sample(logits));
+      sampler.Accept(reply.back());
+    }
+    assert((reply == std::vector<TokenId>{1, 1, 1, 2, 0, 4}));
   }
   // The JSON answer behind its own header, a thought or not, or a call.
   const auto answer = JsonConstraint::Compile(
@@ -3409,6 +3581,7 @@ int main(int argc, char** argv) {
   TestLlamaCppToolGrammarGoldens();
   TestLfm2RequiredCall();
   TestQwenCallEndsWhereTheParserEndsIt();
+  TestQwenQuotedCallsStayInsideValues();
   TestChannelReplies();
   TestMessageCalls();
   TestLongToolListsKeepTheirGrammars();

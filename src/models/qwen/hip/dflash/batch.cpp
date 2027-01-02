@@ -14,6 +14,7 @@
 
 #include "src/core/env.hpp"
 #include "src/core/hip/hip_utils.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/dflash/dspark_sampling.hpp"
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
@@ -110,7 +111,12 @@ void TraceBlock(const DFlashTrace& trace, std::string_view name,
 void ProjectBlock(const models::QwenTensorRef& weight, const float* input,
                   float* output, std::size_t rows, std::size_t output_size,
                   std::size_t input_size, hipStream_t stream) {
-  if (weight.type == core::GgmlType::kBF16) {
+  if (IsDenseFp5(weight.type)) {
+    if (output_size != 0) {
+      DenseFp5Rows(weight.data, input, output, rows, output_size, input_size,
+                   stream, "batched draft output");
+    }
+  } else if (weight.type == core::GgmlType::kBF16) {
     LaunchExactBf16GEMMFp32SmallBatch(weight.data, input, output, rows,
                                       output_size, input_size, stream);
   } else if (weight.type == core::GgmlType::kQ8_0 ||

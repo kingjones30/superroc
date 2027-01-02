@@ -623,6 +623,23 @@ void TestCorsAndInternalErrors() {
     assert(preflight.find(
                "Access-Control-Allow-Origin: https://example.test\r\n") !=
            std::string::npos);
+    assert(preflight.find("Access-Control-Allow-Headers: Content-Type, "
+                          "Authorization, Range\r\n") != std::string::npos);
+    // The headers that a browser client asks for are the ones it may send.
+    const auto asked = server.Send(
+        "OPTIONS /v1/chat/completions HTTP/1.1\r\n"
+        "Access-Control-Request-Headers: authorization,x-stainless-lang\r\n"
+        "\r\n");
+    ExpectStatus(asked, 204);
+    assert(asked.find("Access-Control-Allow-Headers: "
+                      "authorization,x-stainless-lang\r\n") !=
+           std::string::npos);
+    assert(asked.find("Range") == std::string::npos);
+    const auto odd = server.Send(
+        "OPTIONS /v1/chat/completions HTTP/1.1\r\n"
+        "Access-Control-Request-Headers: a;b=\"c\"\r\n\r\n");
+    assert(odd.find("Access-Control-Allow-Headers: Content-Type, "
+                    "Authorization, Range\r\n") != std::string::npos);
   }
 }
 
@@ -2371,7 +2388,7 @@ void TestCompatibilityRequests() {
          replay_messages[1].content == "Answer");
 
   // Codex replays reasoning items with the null content and encrypted_content
-  // fields it serialized from the response; only non-null payload is rejected.
+  // fields it serialized from the response.
   const auto null_replay = response_body(
       server.Post("/v1/responses",
                   R"({"input":[{"role":"user","content":"First question"},
@@ -2385,12 +2402,61 @@ void TestCompatibilityRequests() {
   assert(null_replay_messages.size() == 2 &&
          null_replay_messages[1].thought == "Thoughts" &&
          null_replay_messages[1].content == "Answer");
-  const auto opaque_replay =
+  // A reasoning item never ends a conversation: no summary, a null or empty
+  // one, the full text in content, or a text only another provider can read.
+  const auto reasoning_replay = [&](std::string_view fields) {
+    const auto reply = response_body(
+        server.Post("/v1/responses",
+                    R"({"input":[{"role":"user","content":"First question"},
+        {"type":"reasoning","id":"rs_1")" +
+                        std::string(fields) +
+                        R"(},{"type":"message","role":"assistant","content":[
+          {"type":"output_text","text":"Answer","annotations":[]}]},
+        {"role":"user","content":"Next question"}]})"));
+    assert(reply.member_str("status") == "completed");
+    const auto messages = server.backend->LastCall().chat.messages;
+    assert(messages.size() == 3 && messages[1].content == "Answer");
+    return messages[1].thought;
+  };
+  assert(reasoning_replay("").empty());
+  assert(reasoning_replay(R"(,"summary":null)").empty());
+  assert(reasoning_replay(R"(,"summary":[],"content":[])").empty());
+  assert(
+      reasoning_replay(R"(,"summary":[],"encrypted_content":"gAAAA")").empty());
+  assert(reasoning_replay(R"(,"content":[],"summary":[
+             {"type":"summary_text","text":"Short"}])") == "Short");
+  assert(reasoning_replay(R"(,"summary":[{"type":"summary_text",
+             "text":"Short"}],"content":[{"type":"reasoning_text",
+             "text":"The whole thought"}])") == "The whole thought");
+  ExpectStatus(server.Post("/v1/responses",
+                           R"({"input":[{"role":"user","content":"question"},
+        {"type":"reasoning","summary":7}]})"),
+               400);
+
+  // An item type this server does not know is left out, tools announced in
+  // an item count like the request's own, and a reference to a stored item
+  // is refused, because a turn would be missing.
+  const auto unknown = response_body(
       server.Post("/v1/responses",
-                  R"({"input":[{"role":"user","content":"question"},
-        {"type":"reasoning","id":"rs_1",
-         "summary":[],"encrypted_content":"gAAAA"}]})");
-  ExpectStatus(opaque_replay, 400);
+                  R"({"input":[{"type":"additional_tools","role":"developer",
+        "tools":[{"type":"namespace","name":"functions","tools":[
+          {"type":"function","name":"lookup","parameters":{"type":"object",
+           "properties":{"key":{"type":"string"}}}}]}]},
+        {"type":"context_marker","id":"cm_1","data":{"a":1}},
+        {"role":"user","content":"question"}]})"));
+  assert(unknown.member_str("status") == "completed");
+  const auto unknown_chat = server.backend->LastCall().chat;
+  assert(unknown_chat.messages.size() == 1 &&
+         unknown_chat.messages[0].content == "question" &&
+         unknown_chat.tools.size() == 1 &&
+         unknown_chat.tools[0].name == "lookup");
+  ExpectStatus(server.Post("/v1/responses",
+                           R"({"input":[{"type":"item_reference","id":"rs_1"},
+        {"role":"user","content":"question"}]})"),
+               400);
+  ExpectStatus(
+      server.Post("/v1/responses", R"({"input":[{"type":"context_marker"}]})"),
+      400);
 
   // Codex re-sends developer items mid-conversation. They stay in place, so
   // the prompt before them is unchanged and reusable.
@@ -4331,6 +4397,42 @@ void TestMessagesDocuments() {
          read[0].images[0].offset ==
              std::string_view("<document>\nFirst\nSecond").size());
 
+  // Claude Code's search for tools, and its notes that tools came and went.
+  const auto call = [&](const std::string& found) {
+    return R"([{"role":"user","content":"Add a date."},{"role":"assistant",
+      "content":[{"type":"tool_use","id":"t1","name":"ToolSearch",
+      "input":{"query":"calendar"}}]},{"role":"user","content":[{"type":
+      "tool_result","tool_use_id":"t1","content":[)" +
+           found + "]}]}]";
+  };
+  read = turns(call(R"({"type":"tool_reference","tool_name":"add_event"},
+      {"type":"tool_reference","tool_name":"list_events"})"));
+  assert(read.back().content ==
+         "The tool add_event is loaded. You can call it now.\n"
+         "The tool list_events is loaded. You can call it now.");
+  ExpectStatus(post(call(R"({"type":"tool_reference"})")), 400);
+  const auto changes = [](const std::string& blocks) {
+    return R"([{"role":"user","content":"Hi"},{"role":"system","content":[)" +
+           blocks + R"(]},{"role":"user","content":"Go on."}])";
+  };
+  read = turns(changes(R"({"type":"text","text":"Tools changed."},
+      {"type":"tool_addition","tool":{"type":"tool_definition","definition":
+       {"name":"db_query","description":"Asks the database.","input_schema":
+        {"type":"object","properties":{"sql":{"type":"string"}}}}}},
+      {"type":"tool_removal","tool":{"type":"tool_reference",
+       "name":"get_weather"}},{"type":"text","text":"Work on."})"));
+  assert(read.size() == 3 &&
+         read[1].content ==
+             "Tools changed.\n"
+             "The tool db_query is available from now on.\n"
+             "The tool get_weather is no longer available.\n"
+             "Work on.");
+  {
+    const auto tools = server.backend->LastCall().chat.tools;
+    assert(tools.size() == 1 && tools[0].name == "db_query" &&
+           tools[0].description == "Asks the database.");
+  }
+
   const std::string result = R"({"type":"search_result",
       "source":"https://example.com/a","title":"Colours",
       "content":[{"type":"text","text":"Grass is green."},
@@ -4539,9 +4641,11 @@ void TestReasoningHeader() {
                        R"("schema":{"type":"object"}}}})") == 150U,
          "half of the reply");
   Expect(!limit("/v1/chat/completions", chat_format + "}") &&
-             !limit("/v1/chat/completions",
-                    "{" + messages + R"(,"max_tokens":300})"),
-         "no limit without a length, nor without a format");
+             !limit("/v1/chat/completions", "{" + messages + "}"),
+         "no limit without a length");
+  Expect(limit("/v1/chat/completions",
+               "{" + messages + R"(,"max_tokens":300})") == 150U,
+         "a plain question keeps room for its answer");
   Expect(
       limit("/v1/chat/completions",
             chat_format +
@@ -4556,6 +4660,46 @@ void TestReasoningHeader() {
       &superroc::MakerProfileOf(MakerModel::kQwen4);
   Expect(!limit("/v1/chat/completions", chat_format + R"(,"max_tokens":300})"),
          "a model with an off keeps its reply");
+
+  // A call that the request requires needs its room as a format does.
+  const std::string tool = R"("tools":[{"type":"function","function":{)"
+                           R"("name":"book","parameters":{"type":"object"}}}],)"
+                           R"("max_tokens":300)";
+  // The reply of this backend holds no call, so only the request counts here.
+  const auto asked = [&](const std::string& path, const std::string& body) {
+    (void)server.Post(path, body);
+    return server.backend->LastCall().chat.reasoning.budget_tokens;
+  };
+  const auto required = [&](MakerModel model, const std::string& more) {
+    server.backend->reasoning.maker = &superroc::MakerProfileOf(model);
+    return asked("/v1/chat/completions",
+                 "{" + messages + "," + tool + more + "}");
+  };
+  const std::string must = R"(,"tool_choice":"required")";
+  Expect(required(MakerModel::kInkling2, must) == 150U &&
+             required(MakerModel::kInkling2,
+                      R"(,"tool_choice":{"type":"function","function":{)"
+                      R"("name":"book"}})") == 150U &&
+             required(MakerModel::kQwen4, must) == 150U,
+         "half of the reply for the call");
+  Expect(
+      required(MakerModel::kInkling2, "") == 150U &&
+          !required(MakerModel::kQwen4, must + R"(,"enable_thinking":false)"),
+      "so does a free choice, and a model that does not think keeps the reply");
+  Expect(required(MakerModel::kInkling2,
+                  must + R"(,"reasoning_budget_tokens":200)") == 200U,
+         "the request's own limit counts here too");
+  server.backend->reasoning.maker =
+      &superroc::MakerProfileOf(MakerModel::kInkling2);
+  Expect(asked("/v1/messages",
+               R"({"max_tokens":300,)" + messages +
+                   R"(,"tools":[{"name":"book","input_schema":{"type":)"
+                   R"("object"}}],"tool_choice":{"type":"any"}})") == 150U &&
+             asked("/v1/responses",
+                   R"({"input":"Hi","max_output_tokens":300,"tools":[{)"
+                   R"("type":"function","name":"book","parameters":{"type":)"
+                   R"("object"}}],"tool_choice":"required"})") == 150U,
+         "on every endpoint");
 
   // A required format that starts the reply leaves no room for a thought.
   server.backend->format_first = true;
@@ -5102,7 +5246,7 @@ void TestEarlyErrorReplySurvivesUnreadRequestBytes() {
     RunningServer server({.max_connections = 1});
     const int held = server.Connect();
     const int refused = server.Connect();
-    const std::string request = "GET /health HTTP/1.1\r\n\r\n";
+    const std::string request = "GET /v1/models HTTP/1.1\r\n\r\n";
     (void)::send(refused, request.data(), request.size(), MSG_NOSIGNAL);
     std::string response;
     char buffer[4096];
@@ -5453,11 +5597,21 @@ void TestRefusedConnectionsDoNotHoldTheOthers() {
   for (int i = 0; i < 12; ++i)
     silent.push_back(server.Connect());
   const int next = server.Connect();
-  SendText(next, "GET /health HTTP/1.1\r\n\r\n");
+  SendText(next, "GET /v1/models HTTP/1.1\r\n\r\n");
   const std::string reply = ReadFor(next, std::chrono::seconds(2));
   ExpectStatus(reply, 503);
   assert(reply.find("connection limit reached") != std::string::npos);
   ::close(next);
+  // A busy server is a healthy one: who only asks how it is gets the answer.
+  for (const std::string path : {"/health", "/healthz", "/ready"}) {
+    const int asks = server.Connect();
+    SendText(asks, "GET " + path + " HTTP/1.1\r\n\r\n");
+    const std::string answer = ReadFor(asks, std::chrono::seconds(2));
+    assert(answer.find("connection limit reached") == std::string::npos);
+    if (path != "/ready")
+      ExpectStatus(answer, 200);
+    ::close(asks);
+  }
   for (const int fd : silent)
     ::close(fd);
   // With all of them gone the server answers again.

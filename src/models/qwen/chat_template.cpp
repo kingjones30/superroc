@@ -48,6 +48,7 @@ ChatTemplateOptions ResolveChatOptions(const MakerProfile& maker,
     options.reasoning_strength = applied.level;
   options.preserve_thinking =
       reasoning.preserve_thinking.value_or(!maker.drops_old_thoughts);
+  options.closes_old_thoughts = maker.closes_old_thoughts;
   return options;
 }
 
@@ -492,20 +493,121 @@ std::string_view StripFramingNewlines(std::string_view value) {
   return value;
 }
 
+// How one line of a value on lines of its own reads for quoted calls. A line
+// `<function=NAME>` whose next line begins with `<parameter=` opens a quoted
+// call; the next `</function>` line closes it. The grammar classifies lines
+// the same way, ignoring carriage returns. Conservative on purpose: any
+// other line shape is not markup.
+struct QwenLineClass {
+  bool opener = false;
+  bool begins_parameter = false;
+  bool closer = false;
+};
+QwenLineClass ClassifyQwenLine(std::string_view line) {
+  while (line.starts_with('\r'))
+    line.remove_prefix(1);
+  if (!line.starts_with('<'))
+    return {};
+  std::string compact;
+  compact.reserve(line.size());
+  for (const char byte : line) {
+    if (byte != '\r')
+      compact.push_back(byte);
+  }
+  QwenLineClass out;
+  if (compact.starts_with(QwenToolSyntax::kParameterOpen))
+    out.begins_parameter = true;
+  if (compact == QwenToolSyntax::kFunctionClose)
+    out.closer = true;
+  constexpr std::string_view kOpen = QwenToolSyntax::kFunctionOpen;
+  if (compact.size() > kOpen.size() && compact.starts_with(kOpen) &&
+      compact.back() == '>' &&
+      compact.find('>', kOpen.size()) == compact.size() - 1)
+    out.opener = true;
+  return out;
+}
+
+// Byte ranges in `body` covered by quoted calls, each [start, end). Only
+// `\n`-terminated lines classify; a trailing partial line cannot open or
+// close. When a quoted call never closes, its range runs to the end.
+std::vector<std::pair<std::size_t, std::size_t>> QuotedCallRanges(
+    std::string_view body, bool* open_at_end = nullptr) {
+  std::vector<std::pair<std::size_t, std::size_t>> ranges;
+  if (open_at_end != nullptr)
+    *open_at_end = false;
+  // A stream reads the value again with every piece, and few hold a call.
+  const auto first = body.find(QwenToolSyntax::kFunctionOpen);
+  if (first == std::string_view::npos)
+    return ranges;
+  bool pending = false;
+  bool in_quoted = false;
+  std::size_t opener_start = 0;
+  std::size_t region_start = 0;
+  std::size_t line_start = body.rfind('\n', first) + 1;
+  while (true) {
+    const std::size_t line_end = body.find('\n', line_start);
+    const bool last = line_end == std::string_view::npos;
+    const std::string_view line = body.substr(
+        line_start, last ? std::string_view::npos : line_end - line_start);
+    if (!last) {
+      const QwenLineClass cls = ClassifyQwenLine(line);
+      if (in_quoted) {
+        if (cls.closer) {
+          ranges.emplace_back(region_start, line_end + 1);
+          in_quoted = false;
+        }
+      } else if (pending && cls.begins_parameter) {
+        in_quoted = true;
+        region_start = opener_start;
+        pending = false;
+      } else {
+        pending = cls.opener;
+        if (pending)
+          opener_start = line_start;
+      }
+      line_start = line_end + 1;
+    }
+    if (last)
+      break;
+  }
+  if (in_quoted)
+    ranges.emplace_back(region_start, body.size());
+  if (open_at_end != nullptr)
+    *open_at_end = in_quoted;
+  return ranges;
+}
+
+bool InQuotedRanges(
+    const std::vector<std::pair<std::size_t, std::size_t>>& ranges,
+    std::size_t pos) {
+  return std::ranges::any_of(ranges, [&](const auto& range) {
+    return pos >= range.first && pos < range.second;
+  });
+}
+
 // Where a value on lines of its own ends, or npos while it is open: at a
 // closing tag on a line of its own, or at one that the rest of the call
-// follows. Any other closing tag is text, as in code that holds one. The
-// grammar of a Qwen call (JsonConstraint) ends the value at the same place.
-// Behind the tag "\r\n" is a line break too. `compact`: a header without line
-// breaks also admits blanks in front of the rest of the call.
-std::size_t FramedValueEnd(std::string_view body, bool compact) {
+// follows. Any other closing tag is text, as in code that holds one. Inside
+// a quoted call nothing ends the value: its `</parameter>` and `<parameter=`
+// lines are text. The grammar of a Qwen call (JsonConstraint) ends the value
+// at the same place. Behind the tag "\r\n" is a line break too. `compact`: a
+// header without line breaks also admits blanks in front of the rest of the
+// call. Without `quoted_calls` the old rule reads, for a finished reply whose
+// quoted call never closes.
+std::size_t FramedValueEnd(std::string_view body, bool compact,
+                           bool quoted_calls = true) {
   constexpr auto kClose = QwenToolSyntax::kParameterClose;
   const auto rest_of_call = [](std::string_view tail) {
     return tail.starts_with(QwenToolSyntax::kFunctionClose) ||
            tail.starts_with(QwenToolSyntax::kParameterOpen);
   };
+  const auto ranges = quoted_calls
+                          ? QuotedCallRanges(body)
+                          : std::vector<std::pair<std::size_t, std::size_t>>{};
   for (auto close = body.find(kClose); close != std::string_view::npos;
        close = body.find(kClose, close + 1)) {
+    if (quoted_calls && InQuotedRanges(ranges, close))
+      continue;
     const auto tail = body.substr(close + kClose.size());
     const std::size_t line_break = tail.starts_with('\n')     ? 1
                                    : tail.starts_with("\r\n") ? 2
@@ -539,8 +641,17 @@ bool ClosesNextCall(std::string_view value, bool canonical) {
 }
 
 // Holds back what may be the start of the closing tag of an unfinished value.
+// Inside a quoted call nothing is held back: a `</parameter>` there is text,
+// and the value streams whole.
 std::string_view BeforePartialClose(std::string_view value,
-                                    std::string_view line_break) {
+                                    std::string_view line_break,
+                                    bool quoted_calls = true) {
+  if (quoted_calls) {
+    bool open_at_end = false;
+    QuotedCallRanges(value, &open_at_end);
+    if (open_at_end)
+      return value;
+  }
   const std::string close(QwenToolSyntax::kParameterClose);
   std::size_t held = 0;
   for (const std::string& before : {std::string(), std::string(line_break)})
@@ -558,7 +669,8 @@ std::string_view BeforePartialClose(std::string_view value,
 
 }  // namespace
 
-QwenToolCallScan ScanQwenToolCall(std::string_view text) {
+QwenToolCallScan ScanQwenToolCallImpl(std::string_view text,
+                                      bool quoted_calls) {
   QwenToolCallScan result;
   if (!text.starts_with(QwenToolSyntax::kCallOpen))
     return result;
@@ -600,7 +712,7 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text) {
       const bool framed_value =
           body.starts_with('\n') || body.starts_with("\r\n");
       if (framed_value) {
-        close = FramedValueEnd(body, !canonical_parameters);
+        close = FramedValueEnd(body, !canonical_parameters, quoted_calls);
         // Never recover a nested example from inside an unfinished value.
         result.progress =
             close == std::string_view::npos
@@ -615,7 +727,7 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text) {
           const auto frame = body.starts_with("\r\n") ? std::string_view("\r\n")
                                                       : std::string_view("\n");
           value.remove_prefix(frame.size());
-          value = BeforePartialClose(value, frame);
+          value = BeforePartialClose(value, frame, quoted_calls);
           if (frame == "\r\n" && value.ends_with('\r'))
             value.remove_suffix(1);
           call.unfinished = QwenToolCallParameter{.name = spelled,
@@ -639,8 +751,10 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text) {
                                 .progress = result.progress});
       body.remove_prefix(close + QwenToolSyntax::kParameterClose.size());
     }
-    call.complete = valid && consume(QwenToolSyntax::kFunctionClose) &&
-                    consume(QwenToolSyntax::kCallClose);
+    const bool closed = valid && consume(QwenToolSyntax::kFunctionClose);
+    call.complete = closed && consume(QwenToolSyntax::kCallClose);
+    result.lacks_last_line =
+        closed && !call.complete && TrimAscii(body).empty();
     if (call.complete)
       result.end = static_cast<std::size_t>(body.data() - text.data());
   } else {
@@ -684,6 +798,17 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text) {
   }
   result.call = std::move(call);
   return result;
+}
+
+QwenToolCallScan ScanQwenToolCall(std::string_view text) {
+  return ScanQwenToolCallImpl(text, true);
+}
+
+// The old rule, for a finished reply whose value holds a quoted call that
+// never closes: the callers of a finished text take this result when it
+// gives a complete call.
+QwenToolCallScan ScanQwenToolCallWithoutQuotedCalls(std::string_view text) {
+  return ScanQwenToolCallImpl(text, false);
 }
 
 std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
@@ -1412,11 +1537,14 @@ std::optional<std::string> QwenChatTemplate::RenderForProfile(
       output.append(kImEnd).append("\n");
       continue;
     }
+    const std::string_view thought = Trim(msg.thought);
     // Current tool-cycle assistants retain their reasoning even when older
     // reasoning is disabled. A new user turn removes it, including empty
-    // <think> framing. Keep a checkpoint before the first affected assistant.
+    // <think> framing unless the template keeps that. Keep a checkpoint before
+    // the first affected assistant.
     if (!options.preserve_thinking && msg.role == ChatRole::kAssistant &&
-        current_cycle(message_index) && !mutable_reasoning)
+        current_cycle(message_index) && !mutable_reasoning &&
+        !(options.closes_old_thoughts && thought.empty()))
       mutable_reasoning = output.size();
     if (msg.role == ChatRole::kAssistant)
       seen_assistant = true;
@@ -1428,12 +1556,14 @@ std::optional<std::string> QwenChatTemplate::RenderForProfile(
     output.append(role_name);
     output.push_back('\n');
 
-    const std::string_view thought = Trim(msg.thought);
-    if (msg.role == ChatRole::kAssistant &&
-        (options.preserve_thinking || current_cycle(message_index))) {
-      output.append("<think>\n");
-      AppendContent(output, content_spans, thought);
-      output.append("\n</think>\n\n");
+    if (msg.role == ChatRole::kAssistant) {
+      if (options.preserve_thinking || current_cycle(message_index)) {
+        output.append("<think>\n");
+        AppendContent(output, content_spans, thought);
+        output.append("\n</think>\n\n");
+      } else if (options.closes_old_thoughts) {
+        output.append("<think>\n\n</think>\n\n");
+      }
     }
 
     const bool has_content = AppendMessageContent(

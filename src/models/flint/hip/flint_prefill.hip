@@ -792,7 +792,6 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;  // LFM2
   const std::size_t I = config.intermediate_size;  // LFM2
   const float eps = config.norm_eps_pre;  // LFM2
-  const std::uint32_t max_ctx = arena_.GetMaxContext();  // LFM2
   const std::uint32_t heads = config.num_attention_heads;  // LFM2
   const std::uint32_t kv_heads = config.num_key_value_heads;  // LFM2
   const std::uint32_t head_dim = config.head_dim;  // LFM2
@@ -803,7 +802,6 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
   const std::size_t shexp_ff = config.expert_shared_feed_forward_length;
   const std::size_t weight_elems = FlintWeightScratchElems(config);  // LFM2
   const std::size_t plane = arena_.GetAttentionKvPlaneElements();  // LFM2
-  float* v_cache = arena_.d_kv_cache + plane;
   auto* bf16 = static_cast<hip_bfloat16*>(arena_.d_scratch_bf16);  // LFM2
   const bool w8 =  // LFM2
       FlintUseW8A8ForChunk(batch) && !weights_.layers.empty() &&  // LFM2
@@ -1089,15 +1087,30 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
     const bool fused_qk =
         fused && FlintWarpNormEnabled() && head_dim == 128U &&
         layer.attn_q_norm.data != nullptr && layer.attn_k_norm.data != nullptr;
+    // Flint mirrored ring: a ringed window layer stores at its slot range
+    // with its own base pointers (the device slot word is only staged for
+    // decode; prefill passes the host-computed slot).
+    const auto cache = arena_.FlintRingCache(l, nullptr, nullptr);
+    const std::uint32_t slot_start =
+        cache.ring_rows != 0U ? arena_.FlintRingSlot(start_pos) : start_pos;
+    // Mirrored ring: a later pass reads at most `window` rows before its own
+    // start plus its own rows, and a refused draft steps back at most 64
+    // rows, so this pass mirrors only its last window + 64 rows. Older rows'
+    // mirrors no later pass reads. Decode, verify and restore keep 0.
+    const std::uint32_t prompt_window = config.LayerSwaWindow(l);
+    const std::uint32_t prompt_tail =
+        std::min(static_cast<std::uint32_t>(batch), prompt_window + 64U);
+    const std::uint32_t mirror_from =
+        slot_start + static_cast<std::uint32_t>(batch) - prompt_tail;
     if (fused_qk) {
       FlintRequire(LaunchFlintPromptQkKv(
           arena_.d_q, arena_.d_k, arena_.d_v,
           static_cast<const float*>(layer.attn_q_norm.data),
-          static_cast<const float*>(layer.attn_k_norm.data),
-          arena_.d_kv_cache, prompt_kv16 ? arena_.d_glimmer_kv_f16 : nullptr,
-          plane, l, start_pos, static_cast<std::uint32_t>(batch), max_ctx,
+          static_cast<const float*>(layer.attn_k_norm.data), cache.k,
+          prompt_kv16 ? cache.f16 : nullptr, cache.plane, cache.layer,
+          start_pos, static_cast<std::uint32_t>(batch), cache.max_context,
           heads, kv_heads, head_dim, config.LayerUsesRope(l), rope_theta, eps,
-          arena_.stream));
+          arena_.stream, slot_start, cache.ring_rows, mirror_from));
     } else if (!config.minicpm5 && !cohere) {  // (no q/k norms there)
       if (FlintWarpNormEnabled() && batch >= 64) {
         LaunchBatchedPerHeadRMSNormWarp(
@@ -1132,52 +1145,61 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
     }
     if (!fused_qk) {
       FlintRequire(LaunchGlimmerBatchedWriteKv(
-          arena_.d_k, arena_.d_v, arena_.d_kv_cache, v_cache, l, start_pos,
-          static_cast<std::uint32_t>(batch), max_ctx, kv_heads, head_dim,
-          batch * kv, plane, arena_.stream));
+          arena_.d_k, arena_.d_v, cache.k, cache.v, cache.layer, slot_start,
+          static_cast<std::uint32_t>(batch), cache.max_context, kv_heads,
+          head_dim, batch * kv, plane, arena_.stream, 0, cache.ring_rows));
     }
     if (prompt_kv8 || prompt_kv16) {
-      const std::size_t per_layer =
-          static_cast<std::size_t>(max_ctx) * kv_heads * head_dim;
-      const std::uint32_t plane_layers =
-          per_layer == 0 ? 0U : static_cast<std::uint32_t>(plane / per_layer);
+      // layer_base is cache.layer: 0 with the ring (per-layer base pointers),
+      // l without it (whole-plane pointers, the layout of today).
       if (prompt_kv8) {
         FlintRequire(LaunchFlintKv8QuantRange(
-            arena_.d_kv_cache, arena_.d_flint_kv8_values,
-            arena_.d_flint_kv8_scales, /*layers=*/1, max_ctx, kv_heads,
-            head_dim, start_pos, static_cast<std::uint32_t>(end_pos),
-            arena_.stream, l, plane_layers));
+            cache.k, cache.i8, cache.scales, /*layers=*/1, cache.max_context,
+            kv_heads, head_dim, slot_start,
+            slot_start + static_cast<std::uint32_t>(batch), arena_.stream,
+            cache.layer, 0, cache.ring_rows, cache.plane, cache.scale_plane,
+            mirror_from));
       }
       if (prompt_kv16 && !fused_qk) {
         FlintRequire(LaunchGlimmerCastKvFp16Range(
-            arena_.d_kv_cache, arena_.d_glimmer_kv_f16, /*layers=*/1, max_ctx,
-            kv_heads, head_dim, start_pos, static_cast<std::uint32_t>(end_pos),
-            arena_.stream, l, plane_layers));
+            cache.k, cache.f16, /*layers=*/1, cache.max_context, kv_heads,
+            head_dim, slot_start,
+            slot_start + static_cast<std::uint32_t>(batch), arena_.stream,
+            cache.layer, 0, cache.ring_rows, cache.plane, mirror_from));
       }
     }
     bool wmma_ok = false;
     // Fused: the attention kernel stores the F16 rows its output product reads,
     // in the scratch the q/k/v products are done with.
     bool attn_out_half = false;
-    void* k_f16 = arena_.d_glimmer_kv_f16;
+    void* k_f16 = cache.f16;
     void* v_f16 =
         k_f16 == nullptr ? nullptr
-                         : static_cast<std::uint16_t*>(k_f16) + plane;
+                         : static_cast<std::uint16_t*>(k_f16) + cache.plane;
     // minicpm5_moe: the WMMA kernel's folded-GQA shapes give wrong attention at
     // GQA group 16 (32 q / 2 kv heads: long prompts loop); it takes the fp32
     // kernel below until a group-16 shape is checked.
     if (FlintWmmaEnabled() && !config.minicpm5 && k_f16 != nullptr) {
       if (!prompt_kv16) {
-        const std::size_t per_layer =
-            static_cast<std::size_t>(arena_.GetMaxContext()) *
-            config.num_key_value_heads * config.head_dim;
-        const std::uint32_t plane_layers =
-            per_layer == 0 ? 0U : static_cast<std::uint32_t>(plane / per_layer);
-        FlintRequire(LaunchGlimmerCastKvFp16(
-            arena_.d_kv_cache, k_f16, /*layers=*/1, arena_.GetMaxContext(),
-            config.num_key_value_heads, config.head_dim,
-            static_cast<std::uint32_t>(end_pos), arena_.stream, l,
-            plane_layers));
+        if (arena_.FlintRingHalf() != 0U) {
+          FlintRequire(LaunchGlimmerCastKvFp16Range(
+              cache.k, k_f16, /*layers=*/1, cache.max_context,
+              config.num_key_value_heads, config.head_dim, slot_start,
+              slot_start + static_cast<std::uint32_t>(batch), arena_.stream,
+              cache.layer, 0, cache.ring_rows, cache.plane, mirror_from));
+        } else {
+          const std::size_t per_layer =
+              static_cast<std::size_t>(arena_.GetMaxContext()) *
+              config.num_key_value_heads * config.head_dim;
+          const std::uint32_t plane_layers =
+              per_layer == 0 ? 0U
+                             : static_cast<std::uint32_t>(plane / per_layer);
+          FlintRequire(LaunchGlimmerCastKvFp16(
+              arena_.d_kv_cache, k_f16, /*layers=*/1, arena_.GetMaxContext(),
+              config.num_key_value_heads, config.head_dim,
+              static_cast<std::uint32_t>(end_pos), arena_.stream, l,
+              plane_layers));
+        }
       }
       const auto ws = arena_.GetScratchView(arena_.GetMaxBatch()).ffn;
       const std::uint32_t pf_window = config.LayerSwaWindow(l);
@@ -1190,9 +1212,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
         void* attn_rows = half_out ? attn_half : arena_.d_ssm_out;
         wmma_ok =
             LaunchFlintFullAttnPrefill(
-                arena_.d_q, k_f16, v_f16, attn_rows, l, start_pos,
-                static_cast<std::uint32_t>(batch), max_ctx, heads, kv_heads,
-                head_dim, pf_window,
+                arena_.d_q, k_f16, v_f16, attn_rows, cache.layer, slot_start,
+                static_cast<std::uint32_t>(batch), cache.max_context, heads,
+                kv_heads, head_dim, pf_window,
                 cohere ? nullptr
                        : static_cast<const float*>(layer.attn_sinks.data),
                 arena_.stream, half_out)
@@ -1202,8 +1224,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
       if (!wmma_ok) {
         wmma_ok = LaunchQwenWmmaAttention(
             arena_.d_q, nullptr, nullptr, nullptr, nullptr, nullptr, k_f16,
-            v_f16, arena_.d_ssm_out, l, start_pos, batch, max_ctx, heads,
-            kv_heads, head_dim, arena_.stream, nullptr, 0,
+            v_f16, arena_.d_ssm_out, cache.layer, slot_start, batch,
+            cache.max_context, heads, kv_heads, head_dim, arena_.stream,
+            nullptr, 0,
             /*skip_kv_write=*/true, ws.gate, ws.up, config.LayerSwaWindow(l),
             cohere ? nullptr
                    : static_cast<const float*>(layer.attn_sinks.data));
@@ -1220,10 +1243,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptBatch(  // LFM2
     }
     if (!wmma_ok) {
       FlintRequire(LaunchGlimmerPrefillAttention(
-          arena_.d_q, nullptr, arena_.d_kv_cache, v_cache, arena_.d_ssm_out, l,
-          start_pos, static_cast<std::uint32_t>(batch),
-          config.LayerSwaWindow(l), max_ctx, heads, kv_heads, head_dim,
-          batch * attn, 0, plane, batch * attn, arena_.stream,
+          arena_.d_q, nullptr, cache.k, cache.v, arena_.d_ssm_out,
+          cache.layer, slot_start, static_cast<std::uint32_t>(batch),
+          config.LayerSwaWindow(l), cache.max_context, heads, kv_heads,
+          head_dim, batch * attn, 0, cache.plane, batch * attn, arena_.stream,
           (config.minicpm5 || cohere)  // (these families have no sinks)
               ? nullptr
               : static_cast<const float*>(layer.attn_sinks.data)));

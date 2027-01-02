@@ -540,7 +540,8 @@ int main() {
   Expect(LaunchKatMoeSharedDense(0, nullptr, nullptr, nullptr, nullptr, nullptr,
                                  1, 32, 32, nullptr, nullptr) != 0,
          "grouped shared null");
-  const int kTokenLegs[] = {512, 1500};
+  // The last one is the longest pass a prompt can end with.
+  const int kTokenLegs[] = {512, 1500, kKatMoeMaxTokens};
   for (const int kTG : kTokenLegs) {
     std::vector<float> xg(static_cast<std::size_t>(kTG) * hidden);
     Fill(xg, 0x5600u);

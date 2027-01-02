@@ -119,6 +119,12 @@ constexpr std::size_t kMaxIdentityBytes = std::size_t{64} * 1024U;
 constexpr std::size_t kMaxTokenCount = std::size_t{16} * 1024U * 1024U;
 /// How long a lookup waits for the writer or another restore.
 constexpr std::chrono::milliseconds kLookupWait{20};
+/// Bytes per second the writer is expected to reach until it has measured one,
+/// and the size from which a write says something about the rate.
+constexpr double kFirstWriteRate = 5e8;
+constexpr std::size_t kMeasuredWriteBytes = std::size_t{16} << 20;
+/// A waiting lookup looks for a cancelled request this often.
+constexpr std::chrono::milliseconds kQueuedWaitStep{50};
 // Version 2 splits the payload into fixed-size chunks, each with its own
 // SHA-256 in a header table; the payload byte range is covered exactly once.
 constexpr std::size_t kChunkBytes = std::size_t{4} * 1024U * 1024U;
@@ -1311,7 +1317,9 @@ struct ContinuationDiskStore::Impl {
           return;
         job = std::move(pending.front());
         pending.pop_front();
+        writing = &job;
       }
+      const auto started = std::chrono::steady_clock::now();
       try {
         (void)Save(*job.runner, job.tokens, *job.snapshot, job.identity,
                    job.shared_prefix, /*clear_pending=*/true,
@@ -1321,6 +1329,15 @@ struct ContinuationDiskStore::Impl {
              ContinuationDiskEventReason::kIoFailure, 0, 0, job.tokens.size());
       }
       const auto released = job.retained_bytes;
+      {
+        // The copy is in the index now, or never will be.
+        std::lock_guard lock(queue_mutex);
+        writing = nullptr;
+        if (released >= kMeasuredWriteBytes)
+          write_rate = static_cast<double>(released) /
+                       std::max(1e-3, MillisSince(started) / 1000.0);
+      }
+      queue_changed.notify_all();
       // Release GPU/host snapshot storage before making its budget available.
       job = {};
       {
@@ -1396,7 +1413,8 @@ struct ContinuationDiskStore::Impl {
             ContinuationDiskEventReason reason, std::size_t file_bytes,
             std::size_t payload_bytes, std::size_t token_count,
             double elapsed_ms = 0.0, std::size_t staging_used_bytes = 0,
-            std::size_t written_bytes = 0) const noexcept {
+            std::size_t written_bytes = 0,
+            std::string_view detail = {}) const noexcept {
     if (!event_sink) {
       return;
     }
@@ -1413,6 +1431,7 @@ struct ContinuationDiskStore::Impl {
           .staging_used_bytes = staging_used_bytes,
           .elapsed_ms = elapsed_ms,
           .written_bytes = written_bytes,
+          .detail = std::string(detail),
       });
     } catch (...) {
       return;
@@ -2987,6 +3006,78 @@ struct ContinuationDiskStore::Impl {
     return best;
   }
 
+  [[nodiscard]] bool AwaitQueued(
+      const TextModelRunner& runner, std::span<const TextRunnerToken> prompt,
+      std::span<const std::uint8_t> input_identity,
+      std::span<const ContinuationInputPrefix> input_prefixes,
+      const HeldPrefix& held, const std::function<bool()>& is_cancelled) {
+    const auto matches = [&](const PendingSave& save) {
+      if (save.runner.get() != &runner)
+        return false;
+      bool same_input = false;
+      VisitInputRanges(prompt.size(), input_identity, input_prefixes,
+                       [&](std::size_t begin, std::size_t end, auto identity) {
+                         same_input |=
+                             save.tokens.size() >= begin &&
+                             save.tokens.size() <= end &&
+                             std::ranges::equal(save.identity, identity);
+                       });
+      return same_input &&
+             std::ranges::equal(save.tokens, prompt.first(save.tokens.size()));
+    };
+    std::size_t target = held.token_count;
+    {
+      std::lock_guard lock(queue_mutex);
+      if (writing == nullptr && pending.empty())
+        return false;
+    }
+    if (DescriptorForInput(runner, input_identity).persistence.has_value()) {
+      const ScopedOperationPermit permit(operation_gate, kLookupWait);
+      if (permit) {
+        const auto stored = FindLongestInputCandidate(
+            runner, prompt, input_identity, input_prefixes);
+        if (stored != entries.end())
+          target = std::max(target, stored->tokens.size());
+      }
+    } else {
+      return false;
+    }
+    std::unique_lock lock(queue_mutex);
+    std::size_t ahead = 0, bytes = 0, own_bytes = 0;
+    const auto consider = [&](const PendingSave& save) {
+      ahead += save.retained_bytes;
+      if (save.tokens.size() > target && matches(save)) {
+        target = save.tokens.size();
+        bytes = ahead;
+        own_bytes = save.retained_bytes;
+      }
+    };
+    if (writing != nullptr)
+      consider(*writing);
+    for (const auto& save : pending)
+      consider(save);
+    if (bytes == 0)
+      return false;
+    const double seconds = held.seconds(target, own_bytes);
+    if (static_cast<double>(bytes) > seconds * write_rate)
+      return false;
+    const auto started = std::chrono::steady_clock::now();
+    const auto queued = [&] {
+      const auto same = [&](const PendingSave& save) {
+        return save.tokens.size() == target && matches(save);
+      };
+      return (writing != nullptr && same(*writing)) ||
+             std::ranges::any_of(pending, same);
+    };
+    while (queued()) {
+      if (MillisSince(started) >= seconds * 1000.0 ||
+          (is_cancelled && is_cancelled()))
+        return false;
+      queue_changed.wait_for(lock, kQueuedWaitStep);
+    }
+    return true;
+  }
+
   [[nodiscard]] RestoreResult RestoreLongestPrefix(
       const TextModelRunner& runner, TextRunnerState& state,
       std::span<const TextRunnerToken> prompt,
@@ -3096,11 +3187,7 @@ struct ContinuationDiskStore::Impl {
       }
 
       const auto runner_started = std::chrono::steady_clock::now();
-      try {
-        runner.RestorePersistentSnapshot(
-            state,
-            image.bytes.subspan(parsed.payload_offset, parsed.payload_bytes));
-      } catch (...) {
+      const auto failed = [&](std::string_view detail) {
         state.Invalidate();
         const std::size_t file_bytes = candidate->file_bytes;
         const std::size_t payload_bytes = candidate->payload_bytes;
@@ -3109,8 +3196,17 @@ struct ContinuationDiskStore::Impl {
                           ContinuationDiskEventReason::kRestoreFailure);
         Emit(ContinuationDiskEventAction::kMiss,
              ContinuationDiskEventReason::kRestoreFailure, file_bytes,
-             payload_bytes, token_count);
-        return {.state_lost = true};
+             payload_bytes, token_count, 0.0, 0, 0, detail);
+        return RestoreResult{.state_lost = true};
+      };
+      try {
+        runner.RestorePersistentSnapshot(
+            state,
+            image.bytes.subspan(parsed.payload_offset, parsed.payload_bytes));
+      } catch (const std::exception& error) {
+        return failed(error.what());
+      } catch (...) {
+        return failed({});
       }
       const double runner_ms = MillisSince(runner_started);
 
@@ -3260,6 +3356,9 @@ struct ContinuationDiskStore::Impl {
   std::condition_variable queue_changed;
   std::deque<PendingSave> pending;
   std::size_t queued_bytes{0};
+  /// The job the writer works on; it has left `pending`.
+  const PendingSave* writing{nullptr};
+  double write_rate{kFirstWriteRate};
   std::shared_ptr<std::atomic<std::size_t>> capture_bytes =
       std::make_shared<std::atomic<std::size_t>>(0);
   bool stopping{false};
@@ -3373,7 +3472,8 @@ std::size_t ContinuationDiskStore::SaveAsync(
       }
     }
   }
-  impl_->queue_changed.notify_one();
+  // A waiting lookup listens too, so one wake-up could miss the writer.
+  impl_->queue_changed.notify_all();
   return file_bytes;
 }
 
@@ -3388,6 +3488,15 @@ ContinuationDiskStore::SaveResult ContinuationDiskStore::Save(
     const TextRunnerSnapshot& snapshot,
     std::span<const std::uint8_t> input_identity) {
   return impl_->Save(runner, checkpoint_tokens, snapshot, input_identity);
+}
+
+bool ContinuationDiskStore::AwaitQueued(
+    const TextModelRunner& runner, std::span<const TextRunnerToken> prompt,
+    std::span<const std::uint8_t> input_identity,
+    std::span<const ContinuationInputPrefix> input_prefixes,
+    const HeldPrefix& held, const std::function<bool()>& is_cancelled) {
+  return impl_->AwaitQueued(runner, prompt, input_identity, input_prefixes,
+                            held, is_cancelled);
 }
 
 ContinuationDiskStore::RestoreResult

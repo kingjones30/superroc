@@ -6,8 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <span>
@@ -17,6 +20,7 @@
 
 #include "src/core/env.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "tests/testing/or_inf.hpp"
 
 namespace {
 
@@ -489,6 +493,8 @@ void TestQ5_K() {
           32 ||
       superroc::quant::EncodedSizeBytes(superroc::core::GgmlType::kBF16, 8) !=
           16 ||
+      superroc::quant::EncodedSizeBytes(superroc::core::GgmlType::kE4M3, 96) !=
+          96 ||
       superroc::quant::EncodedSizeBytes(superroc::core::GgmlType::kQ8_K, 256) !=
           292) {
     std::cerr << "Assertion failed: QuantizedRowBytes contract\n";
@@ -654,6 +660,185 @@ void TestModelRows(const std::filesystem::path& model_path) {
                5120, kQ6Samples, 0.5780322588980198);
 }
 
+// The reference data file: per type eight blocks of random bytes with finite
+// scales (seed 1) and the floats the reference dequantizer produces for
+// them. It is made by make_types.py from the gguf package (the sources
+// llama.cpp ships), so it is the yardstick for every type the host reads.
+struct ReferenceType {
+  std::uint32_t type = 0;
+  std::uint32_t block_elements = 0;
+  std::uint32_t block_bytes = 0;
+  std::uint32_t block_count = 0;
+};
+
+std::filesystem::path ReferenceDataPath() {
+  if (const char* from_env =
+          ::superroc::core::GetEnv("SUPERROC_GGML_TYPES_DATA");
+      from_env != nullptr && std::string_view(from_env).size() > 0) {
+    return std::filesystem::path(from_env);
+  }
+  // Next to this source file, so the test finds the data wherever it is run
+  // from: the compiler records the path it was given.
+  const std::filesystem::path next_to_source =
+      std::filesystem::path(__FILE__).parent_path() / "data" / "ggml_types.bin";
+  std::error_code error;
+  if (std::filesystem::exists(next_to_source, error)) {
+    return next_to_source;
+  }
+  return std::filesystem::path("tests/core/data/ggml_types.bin");
+}
+
+std::uint32_t FloatBits(float value) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+
+// The distance between two floats in units in the last place.
+std::int64_t UlpDistance(float actual, float expected) {
+  auto ordered = [](float value) {
+    const auto bits = static_cast<std::int32_t>(FloatBits(value));
+    return bits < 0 ? static_cast<std::int32_t>(0x80000000) - bits : bits;
+  };
+  const auto left = static_cast<std::int64_t>(ordered(actual));
+  const auto right = static_cast<std::int64_t>(ordered(expected));
+  return left > right ? left - right : right - left;
+}
+
+void TestReferenceTypes() {
+  const std::filesystem::path path = ReferenceDataPath();
+  std::ifstream file(path, std::ios::binary);
+  if (!file) {
+    std::cerr << "Assertion failed: cannot open the reference data at " << path
+              << '\n';
+    std::exit(1);
+  }
+  std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)),
+                                  std::istreambuf_iterator<char>());
+  if (bytes.size() < 16) {
+    std::cerr << "Assertion failed: the reference data is too short\n";
+    std::exit(1);
+  }
+  std::size_t position = 0;
+  const std::string magic(bytes.begin(), bytes.begin() + 8);
+  if (magic != "SROCTYPS") {
+    std::cerr << "Assertion failed: the reference data has the wrong magic\n";
+    std::exit(1);
+  }
+  position = 8;
+  std::uint32_t format_version = 0;
+  std::uint32_t type_count = 0;
+  std::memcpy(&format_version, bytes.data() + position, sizeof(format_version));
+  position += sizeof(format_version);
+  std::memcpy(&type_count, bytes.data() + position, sizeof(type_count));
+  position += sizeof(type_count);
+  if (format_version != 1) {
+    std::cerr << "Assertion failed: unknown reference format " << format_version
+              << '\n';
+    std::exit(1);
+  }
+
+  for (std::uint32_t index = 0; index < type_count; ++index) {
+    ReferenceType entry;
+    std::memcpy(&entry, bytes.data() + position, sizeof(entry));
+    position += sizeof(entry);
+    const auto type = static_cast<superroc::core::GgmlType>(entry.type);
+    const std::size_t block_bytes = entry.block_bytes;
+    const std::size_t block_count = entry.block_count;
+    const std::size_t block_elements = entry.block_elements;
+    const std::size_t row_bytes = block_bytes * block_count;
+    const std::size_t row_elements = block_elements * block_count;
+    const auto* raw = bytes.data() + position;
+    position += row_bytes;
+    const auto* expected =
+        reinterpret_cast<const float*>(bytes.data() + position);
+    position += row_elements * sizeof(float);
+
+    // The size rules of the host have to agree with the reference: same
+    // block geometry, same encoded size.
+    const std::size_t block_elements_host =
+        superroc::quant::QuantizedBlockElements(type);
+    if (block_elements_host != 0 && block_elements_host != block_elements) {
+      std::cerr << "Assertion failed: " << superroc::core::ToString(type)
+                << " has " << block_elements_host << " weights per block, the "
+                << "reference says " << block_elements << '\n';
+      std::exit(1);
+    }
+    const std::size_t encoded =
+        superroc::quant::EncodedSizeBytes(type, row_elements);
+    if (encoded != row_bytes) {
+      std::cerr << "Assertion failed: " << superroc::core::ToString(type)
+                << " takes " << encoded << " bytes for " << row_elements
+                << " weights, the reference file holds " << row_bytes << '\n';
+      std::exit(1);
+    }
+
+    std::vector<float> actual(row_elements, 0.0F);
+    if (!superroc::quant::DequantizeRow(type, raw, actual.data(),
+                                        actual.size())) {
+      std::cerr << "Assertion failed: the dispatcher refused "
+                << superroc::core::ToString(type) << '\n';
+      std::exit(1);
+    }
+    std::int64_t worst = 0;
+    std::size_t near = 0;
+    for (std::size_t element = 0; element < row_elements; ++element) {
+      if (FloatBits(actual[element]) == FloatBits(expected[element])) {
+        continue;
+      }
+      const std::int64_t distance =
+          UlpDistance(actual[element], expected[element]);
+      worst = std::max(worst, superroc::test::OrInf(distance));
+      if (distance <= 1) {
+        ++near;
+      }
+    }
+    if (worst > 1) {
+      std::cerr << "Assertion failed: " << superroc::core::ToString(type)
+                << " differs from the reference by " << worst
+                << " unit(s) in the last place\n";
+      std::exit(1);
+    }
+    if (near != 0) {
+      std::cout << superroc::core::ToString(type) << ": " << near << " of "
+                << row_elements
+                << " values are one unit in the last place "
+                   "away from the reference\n";
+    }
+  }
+}
+
+void TestDispatcher() {
+  if (superroc::quant::CanDequantize(superroc::core::GgmlType::kI32)) {
+    std::cerr << "Assertion failed: I32 has no dequantizer\n";
+    std::exit(1);
+  }
+  if (superroc::quant::CanDequantize(superroc::core::GgmlType::kQ8_1)) {
+    std::cerr << "Assertion failed: Q8_1 has no dequantizer\n";
+    std::exit(1);
+  }
+  if (!superroc::quant::CanDequantize(superroc::core::GgmlType::kQ2_K) ||
+      !superroc::quant::CanDequantize(superroc::core::GgmlType::kIQ2_XXS) ||
+      !superroc::quant::CanDequantize(superroc::core::GgmlType::kIQ2_XS) ||
+      !superroc::quant::CanDequantize(superroc::core::GgmlType::kIQ2_S) ||
+      !superroc::quant::CanDequantize(superroc::core::GgmlType::kIQ1_S) ||
+      !superroc::quant::CanDequantize(superroc::core::GgmlType::kIQ1_M) ||
+      !superroc::quant::CanDequantize(superroc::core::GgmlType::kQ2_0) ||
+      !superroc::quant::CanDequantize(superroc::core::GgmlType::kF32) ||
+      !superroc::quant::CanDequantize(superroc::core::GgmlType::kF16) ||
+      !superroc::quant::CanDequantize(superroc::core::GgmlType::kBF16)) {
+    std::cerr << "Assertion failed: the dispatcher refuses a readable type\n";
+    std::exit(1);
+  }
+  // A row that is not a whole number of blocks is refused, not half read.
+  float scratch[64] = {0.0F};
+  if (superroc::quant::DequantizeRow(superroc::core::GgmlType::kQ2_0, scratch,
+                                     scratch, 65)) {
+    std::cerr << "Assertion failed: Q2_0 took a row of 65 weights\n";
+    std::exit(1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -666,6 +851,8 @@ int main() {
   TestFloatToFp16();
   TestQuantizeQ4_0();
   TestQ5_K();
+  TestReferenceTypes();
+  TestDispatcher();
   if (const char* model = ::superroc::core::GetEnv("SUPERROC_MTP_MODEL");
       model != nullptr && std::string_view(model).size() > 0) {
     TestModelRows(model);

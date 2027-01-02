@@ -74,6 +74,8 @@ struct ChatMessage {
     /// The request asked for detail "low". Families with one image size
     /// ignore it.
     bool low_detail{false};
+    // Audio shares the ordered media offsets. Exactly one payload is set.
+    std::shared_ptr<const std::vector<float>> pcm{};
   };
   std::vector<ImagePart> images;
 
@@ -171,6 +173,9 @@ struct QwenToolCallScan {
   std::size_t progress{0};
   /// Bytes of `text` belonging to a complete envelope.
   std::size_t end{0};
+  /// The block is closed and the text ends there: only the line `</tool_call>`
+  /// is not written (yet).
+  bool lacks_last_line{false};
   std::optional<QwenToolCallSyntax> call;  ///< Absent when nothing parsed.
 };
 
@@ -207,6 +212,8 @@ struct ChatTemplateOptions {
   /// template's tojson spelling. Empty means no response format.
   std::string json_schema_json;
   bool preserve_thinking{true};
+  /// Every reply before the last question gets an empty thought.
+  bool closes_old_thoughts{false};
   bool add_vision_id{false};
   bool require_tool_call{false};
   std::size_t max_output_bytes{1024ULL * 1024ULL};  ///< 1 MiB upper bound

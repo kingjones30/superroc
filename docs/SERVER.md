@@ -87,7 +87,7 @@ Text serving defaults match llama.cpp for context and generation length:
 | --- | --- |
 | `--context` | `0`: native context from model metadata, per session; the largest that fits when the GPU has less free memory |
 | `--max-tokens` | `-1`: until EOS or remaining context is exhausted |
-| `--sessions` | `1` |
+| `--sessions` | 2 where the memory allows, else 1 |
 | Thinking and its level | The start level of the model ([table](#reasoning-controls)) |
 
 A GPU that cannot hold the context for every session first reads long prompts in
@@ -236,7 +236,16 @@ drafter at load (`flint supports only --speculative dflash2 (--dflash-model); it
 The verify pass checks up to eight rows and is exact, so greedy output is
 token-identical to drafter-off serving; sampled requests draft too. A long copy
 from the conversation is checked in one pass of up to 48 rows with the kernels
-of a prompt, which can round the last bits differently. Inkling 2
+of a prompt, which can round the last bits differently.
+
+Hy4.1 Flash targets accept DFlash2 drafting through the same route
+(`--speculative dflash2 --dflash-model <Hy4.1-Flash-DFly2.1.gguf> -d 7`),
+with copies from the session's own text unless `--no-prompt-lookup` is given,
+and refuse every other drafter at load (`hy_v4_flash supports only
+--speculative dflash2 (--dflash-model); it has no MTP head`).
+The verify pass checks up to eight rows and is exact, so greedy output is
+token-identical to drafter-off serving; sampled requests draft too.
+Inkling 2
 Mini accepts its DSpark drafter (`--speculative dspark --dspark-model <file>
 -d 7`), a DFlash2 drafter (`--speculative dflash2 --dflash-model <file> -d 7`)
 and both together (`--speculative dflash2+dspark` with both files); any other
@@ -410,6 +419,12 @@ A request that arrives while nothing generates and a long prompt is being read
 waits for the step in progress, which is one pass of the model at most.
 `SUPERROC_SHARED_PREFILL_STEP=N` (512 tokens or more) shortens that step on a
 server with several sessions, at some prompt speed; 0 leaves it to the model.
+Without `--sessions` the server writes two replies at once where the whole
+context fits twice and 16 GB of GPU memory stay free, else one; Gemma 4 always
+writes one. With one session a short question does not wait for a long prompt: while more than 4,096 tokens of a prompt are left to read, it steps
+aside for one queued prompt of at most 4,096 tokens and reads on from its saved
+state afterwards, up to four times. The replies stay the same word for word.
+This needs the prompt cache; `SUPERROC_STEP_ASIDE=0` turns it off.
 
 The reply to a request does not depend on the requests beside it, up to
 rounding. Beside others a prompt is read in steps of 512 tokens
@@ -507,12 +522,19 @@ cache identities and uploads the encoder weights, so neither happens in the
 first image request and admission's free device memory already excludes them.
 The weights stay resident even if no image arrives. Qwen3.8-27B, Flash-Next and
 Qwen4-35B-A3B also find a sidecar named `mmproj-BF16.gguf` in the model's
-directory or its parent on their own (`--mmproj off` leaves it out); every other
-model takes its sidecar from `--mmproj` only. A Qwen sidecar may be stored as
+directory or its parent on their own (`--mmproj off` leaves it out). A Qwen sidecar may be stored as
 BF16, F16, F32 or Q8_0; the encoder runs it as BF16.
 The startup line `event=vision_prepared` reports `resident_bytes`,
 `identity_ms` and `upload_ms`. Startup fails if the upload does not fit. Image
 encoding scratch is still allocated per image.
+
+MiniCPM-o 5.5 looks beside the text GGUF for `MiniCPM-o-5_5-vision-F16.gguf`
+and `MiniCPM-o-5_5-audio-F16.gguf`. Use `--mmproj PATH` to name the vision
+file and look for audio in that directory. Use `--mmproj off` to disable both.
+Chat content can mix text, `image_url` (data URL or public HTTPS) and
+`input_audio` parts. Set `input_audio.format` to `wav` and `input_audio.data`
+to a base64-encoded mono WAV at 16 kHz. By default the server returns text and lists
+each available input in `/v1/models` and `/props`.
 
 NemoChonk reads images when `--mmproj` names its projector GGUF (BF16, F16 or
 F32; F16 rounds only the very smallest weights). A picture larger than 1540
@@ -734,6 +756,9 @@ levels are the ones that the maker's own chat template knows, weakest first.
 | Qwen3.8 files whose template has no levels | - | on | yes |
 | Qwen3.5, Qwen3.6 | - | on | yes |
 | Qwen3.5 27B, Qwen3.6 27B | - | on | yes |
+| Qwen3.5 0.8B, 2B | - | off | yes |
+| MiniCPM-V 4.7 | - | on | yes |
+| MiniCPM-o 5.5 | - | off | yes |
 | Gemma 4 | - | off | yes |
 | Muse Glimmer 1.5 | low, medium, high, xhigh | low (maker: xhigh) | no |
 | Muse Glimmer 1.0 | low, medium, high, xhigh | low (maker: high) | no |
@@ -745,6 +770,7 @@ levels are the ones that the maker's own chat template knows, weakest first.
 | DeepSeek V4 Flash 0731 | low, high, max | high | yes |
 | Ling 3 | - | on | yes |
 | Raon 1 | - | on | yes |
+| Hy4.1 Flash | high | high | yes |
 | Other models that think | - | on | yes |
 | Models that never think | - | off | no |
 
@@ -976,7 +1002,14 @@ or `"off"` to disable recovery on this request. The field cannot activate
 a disabled server policy or increase its effort. Explicit client reasoning
 settings still apply. Other values return HTTP 400.
 
-For short replies the server can add
+A request without a required format keeps room for its answer: with a reply
+length, the thought of a known thinking model ends after half of a reply below
+512 tokens and otherwise when a quarter of it is left (at least 256 and at most
+2,048 tokens). Where the request offers tools, up to 8,192 tokens are left, so
+that a call which writes a file has room too. A `reasoning_budget_tokens` of
+the request replaces this limit; one as long as the reply turns it off.
+
+For other short replies the server can add
 `X-SuperRoc-Reasoning-Warning: no-answer-reserve`. A known thinking model
 can spend the entire output limit on reasoning when that limit is below
 512 tokens and there is no smaller reasoning budget. This warning describes
@@ -1166,6 +1199,47 @@ a real request reports. Errors use the OpenAI error shape: `invalid_content`,
 does not hold), and 501 `tokenizer_unavailable` or `template_unavailable` for a
 model whose tokenizer cannot be reached this way. A request with images has no
 prompt text to show and is refused.
+
+### Spoken answers
+
+MiniCPM-o 5.5 can answer in a recorded voice or read a passage aloud.
+Keep the audio encoder beside the text model. Put the following files in
+`speech/` beside the text GGUF, or point `serve llm --voice-dir DIR` at them.
+
+- `MiniCPM-o-5_5-tts-F16.gguf`
+- `causal_hift.gguf`, `encoder.gguf`, `flow_extra.gguf`, `flow_matching.gguf`
+  and `prompt_cache.gguf`
+- A matching `voices/NAME.gguf` and `voices/NAME.wav` for each voice.
+  Use a mono 16 kHz recording. The examples use a pair named `default`.
+
+The server lists complete pairs at `GET /v1/audio/voices` and adds audio to
+`output_modalities` at `GET /v1/models`. Speech weights load on the first
+spoken turn. With no voice files, or with `--voice-dir off`, chat stays
+text-only. Set `MODEL` to the model ID returned by the server.
+
+Request a spoken answer with both modalities. The message has null
+`content` and an `audio` object with an ID, base64 data, transcript and
+expiry time. The server keeps no playback copy, so save the data on receipt.
+
+```sh
+curl -sS http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What makes the sky blue?"}],"modalities":["text","audio"],"audio":{"voice":"default","format":"wav"}}'
+```
+
+For streaming, set `stream` to true and choose `pcm16`. Read transcript
+and data pieces from `delta.audio` by ID. Decode each data piece separately.
+The last audio delta carries `expires_at`. Tools and `response_format` are
+unavailable in spoken chat. Omit `modalities` or send `["text"]` for text.
+
+To read a passage aloud, request `wav` or raw `pcm`. For server-sent events
+use `stream_format` set to `sse` with `pcm`. The default transport is
+`audio`. Both endpoints return 24 kHz mono signed 16-bit little-endian samples.
+
+```sh
+curl -sS http://localhost:8080/v1/audio/speech -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$MODEL\",\"input\":\"The sky is clear.\",\"voice\":\"default\",\"response_format\":\"wav\"}" \
+  -o reading.wav
+```
 
 ### Other model services
 
@@ -1494,6 +1568,11 @@ rejected. Messages accepts `image` blocks in user turns and in `tool_result`
 content, with a `base64` source (PNG, JPEG or WebP) or an HTTPS `url` source,
 under the same limits and model requirements as Chat Completions images;
 images in assistant turns and `file` sources are rejected.
+
+`tool_reference` blocks in a `tool_result` (a client's search for tools) become a short
+note to the model; every tool of the request stands in the prompt, also one with
+`defer_loading`. `tool_addition` and `tool_removal` blocks in a system message become a
+note as well, and a tool that such a block defines joins the tools of the request.
 
 `document` blocks with a `text` or `content` source and `search_result` blocks are
 read in user turns and in `tool_result` content. Their text goes into the prompt where
@@ -1854,9 +1933,8 @@ the system message, so a field's `description` tells the model what belongs in i
 prefix.
 A model that [always thinks](#reasoning-controls) does so before the JSON too. Where such a
 request names a length (`max_tokens`) and no limit for the thought, half of the reply stays
-for the JSON. NemoChonk is the exception: it takes `json_object` without tools or pictures
-and then never thinks first, and the header says `applied=off`; asked to think, it refuses
-the format.
+for the JSON. NemoChonk is the exception: with a format it never thinks first, and the header
+says `applied=off`; asked to think, or with tools in the request, it refuses the format.
 Gemma 4 thinks in its `<|channel>thought ... <channel|>` channel: the schema
 holds the reply from the first token when thinking is off, and from behind
 `<channel|>` when it is on. Its tool calls stay free text and are parsed after
@@ -2063,7 +2141,13 @@ Tool definitions and generated tool calls are treated as data. `superroc`
 never executes tools, shell commands, URLs, or generated code.
 
 No CORS headers are sent unless `--cors-origin ORIGIN` is given; then
-responses allow that one origin (or any origin with `--cors-origin '*'`).
+responses allow that one origin (or any origin with `--cors-origin '*'`), and
+the preflight answer allows the headers that the browser asks for.
+
+A server with work on every connection answers new clients with 503
+`overloaded`. `/health`, `/ready` and `/metrics` still answer then, so a
+supervisor does not take a busy server for a dead one.
+
 Inference and metrics share the same listener and API key.
 
 If a reverse proxy, a tunnel or a web page under a name of its own stands in front of a
@@ -2094,6 +2178,10 @@ them its own server.
 as the bearer credential when it is set.
 
 ## Lifecycle and limits
+
+A prompt that is longer than the context is refused with status 400, the code
+`context_length_exceeded` and the message `prompt is too long: N tokens > M
+maximum`. Coding programs know these words and shorten the conversation.
 
 Qwen and NemoChonk image inputs have no fixed image-count cap. Their expanded tokens must fit
 the model context; image-byte, pixel, request-body and read-time budgets still

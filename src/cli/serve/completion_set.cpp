@@ -11,6 +11,7 @@
 
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/logprobs_json.hpp"
+#include "src/core/prompt_limit.hpp"
 #include "src/core/utf8.hpp"
 
 namespace superroc::server {
@@ -181,9 +182,7 @@ private:
       return true;
     if (const auto context = backend_.max_context();
         context > 0 && tokens.size() > context)
-      throw std::length_error(
-          "the prompt has " + std::to_string(tokens.size()) +
-          " tokens, but the context holds " + std::to_string(context));
+      throw std::length_error(PromptTooLong(tokens.size(), context));
     const auto top_n = set_.sampling.logprobs_top_n;
     auto& known = *scores_;
     std::vector<Report> reports;

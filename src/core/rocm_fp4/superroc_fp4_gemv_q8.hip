@@ -347,6 +347,30 @@ static int superroc_fp4_slots_get_q8(int set, int slot, int k,
     return SUPERROC_FP4_OK;
 }
 
+// The status word of a set's grouped steps, made with its first use: a model
+// whose load has not warmed the set needs it as well.
+static int superroc_fp4_slots_moe_rc_locked(SuperROCFp4SlotSet & S) {
+    if (S.moe_rc != nullptr) return SUPERROC_FP4_OK;
+    int * rc_new = nullptr;
+    if (superroc_fp4_slots_malloc((void **) &rc_new, sizeof(int)) != SUPERROC_FP4_OK) {
+        return SUPERROC_FP4_ERR_HIP;
+    }
+    if (hipMemset(rc_new, 0, sizeof(int)) != hipSuccess) {
+        (void) hipFree(rc_new);
+        return SUPERROC_FP4_ERR_HIP;
+    }
+    S.moe_rc = rc_new;
+    return SUPERROC_FP4_OK;
+}
+static int superroc_fp4_slots_moe_rc(int set, int ** rc) {
+    SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
+    std::lock_guard<std::mutex> lk(mgr.mu);
+    SuperROCFp4SlotSet & S = mgr.sets[(size_t) set];
+    const int made = superroc_fp4_slots_moe_rc_locked(S);
+    if (made == SUPERROC_FP4_OK) *rc = S.moe_rc;
+    return made;
+}
+
 static int superroc_fp4_slots_grow_hs(int set, size_t nn, hipStream_t stream,
                                   float ** hs, int ** rc) {
     SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
@@ -354,24 +378,16 @@ static int superroc_fp4_slots_grow_hs(int set, size_t nn, hipStream_t stream,
     SuperROCFp4SlotSet & S = mgr.sets[(size_t) set];
     if ((int) nn > S.moe_hs_cap || S.moe_hs == nullptr || S.moe_rc == nullptr) {
         if (hipStreamSynchronize(stream) != hipSuccess) return SUPERROC_FP4_ERR_HIP;
-        // The prior pair stays alive, not freed: decode graphs capture those pointers. The new
-        // pair replaces it only once it is allocated and its counter is zeroed.
+        // The prior buffer stays alive, not freed: decode graphs capture its pointer.
         float * hs_new = nullptr;
-        int * rc_new = nullptr;
         if (superroc_fp4_slots_malloc((void **) &hs_new, nn * sizeof(float) + SUPERROC_FP4_TAIL_PAD) != SUPERROC_FP4_OK) {
             return SUPERROC_FP4_ERR_HIP;
         }
-        if (superroc_fp4_slots_malloc((void **) &rc_new, sizeof(int)) != SUPERROC_FP4_OK) {
+        if (const int rc = superroc_fp4_slots_moe_rc_locked(S); rc != SUPERROC_FP4_OK) {
             (void) hipFree(hs_new);
-            return SUPERROC_FP4_ERR_HIP;
-        }
-        if (hipMemset(rc_new, 0, sizeof(int)) != hipSuccess) {
-            (void) hipFree(hs_new);
-            (void) hipFree(rc_new);
-            return SUPERROC_FP4_ERR_HIP;
+            return rc;
         }
         S.moe_hs = hs_new;
-        S.moe_rc = rc_new;
         S.moe_hs_cap = (int) nn;
     }
     *hs = S.moe_hs;
@@ -2880,11 +2896,9 @@ static int expert_ffn_dev_batch_impl2(
     if (set < 0) return set;
     int * moe_rc = nullptr;
     {
-        SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
-        std::lock_guard<std::mutex> lk(mgr.mu);
-        moe_rc = mgr.sets[(size_t) set].moe_rc;
+        const int rc = superroc_fp4_slots_moe_rc(set, &moe_rc);
+        if (rc != SUPERROC_FP4_OK) return rc;
     }
-    if (moe_rc == nullptr) return SUPERROC_FP4_ERR_ARG;
     const size_t nn = (size_t) rows * (size_t) n_used * (size_t) n_ff;
     const int total_k = rows * k;
     int8_t * xq = nullptr; float * xd = nullptr; int8_t * hq = nullptr; float * hd = nullptr; float * hs = nullptr;
@@ -3025,11 +3039,9 @@ extern "C" int superroc_fp4_expert_ffn_rows_end(
     if (set < 0) return set;
     int * moe_rc = nullptr;
     {
-        SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
-        std::lock_guard<std::mutex> lk(mgr.mu);
-        moe_rc = mgr.sets[(size_t) set].moe_rc;
+        const int rc = superroc_fp4_slots_moe_rc(set, &moe_rc);
+        if (rc != SUPERROC_FP4_OK) return rc;
     }
-    if (moe_rc == nullptr) return SUPERROC_FP4_ERR_ARG;
     int8_t * xq = nullptr; float * xd = nullptr; int8_t * hq = nullptr; float * hd = nullptr; float * hs = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_moe_batch_mu);
@@ -3469,13 +3481,11 @@ static int union_situ_impl2(
     if (npairs > 64) return SUPERROC_FP4_ERR_ARG;
     const int set = superroc_fp4_slots_for_stream_at(stream, __func__, (long)k, false);
     if (set < 0) return set;
-    int *moe_rc = nullptr;
+    int * moe_rc = nullptr;
     {
-        SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
-        std::lock_guard<std::mutex> lk(mgr.mu);
-        moe_rc = mgr.sets[(size_t)set].moe_rc;
+        const int rc = superroc_fp4_slots_moe_rc(set, &moe_rc);
+        if (rc != SUPERROC_FP4_OK) return rc;
     }
-    if (moe_rc == nullptr) return SUPERROC_FP4_ERR_ARG;
     const size_t nn = (size_t)npairs * (size_t)n_ff;
     const int total_k = rows * k;
     const int expert_rows = 2 * n_ff;
@@ -3713,11 +3723,9 @@ extern "C" int superroc_fp4_expert_ffn_dev_batch_all(
     if (set < 0) return set;
     int * moe_rc = nullptr;
     {
-        SuperROCFp4SlotMgr & mgr = superroc_fp4_slots_mgr();
-        std::lock_guard<std::mutex> lk(mgr.mu);
-        moe_rc = mgr.sets[(size_t) set].moe_rc;
+        const int rc = superroc_fp4_slots_moe_rc(set, &moe_rc);
+        if (rc != SUPERROC_FP4_OK) return rc;
     }
-    if (moe_rc == nullptr) return SUPERROC_FP4_ERR_ARG;
     const int n_slots = rows * n_used;
     const size_t nr = (size_t) n_slots * (size_t) n_ff;
     const size_t nn = nr + (size_t) rows * (size_t) n_ff_s;
@@ -4841,7 +4849,7 @@ extern "C" int superroc_fp4_gemv_q8_m(int qtype, const void * W, const int8_t * 
 extern "C" int superroc_fp4_quant_m(const float * x, int n_tokens, int k, hipStream_t stream,
                              const int8_t ** xq, const float ** xd) {
     if (xq == nullptr || xd == nullptr) return SUPERROC_FP4_ERR_ARG;
-    if (n_tokens < 1 || n_tokens > SUPERROC_FP4_LS1_MAX_M || k <= 0 || (k % 32) != 0) return SUPERROC_FP4_ERR_ARG;
+    if (n_tokens < 1 || n_tokens > SUPERROC_FP4_TILES_MAX_M || k <= 0 || (k % 32) != 0) return SUPERROC_FP4_ERR_ARG;
     int8_t * qs = nullptr;
     float * ds = nullptr;
     const int rc = ls1_quant_m(x, n_tokens * k, stream, &qs, &ds);

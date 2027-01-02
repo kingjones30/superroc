@@ -51,6 +51,10 @@ program superroc_ling3_tokenizer_nfc_test built by name only; no check starts it
 program superroc_ling3_wmma_test built by name only; no check starts it yet
 program superroc_ling3_wmma_types_test built by name only; no check starts it yet
 program wmma_layout_test a measuring tool under tools/bench, not a check
+program minicpmo_audio_test compares a recording's rows with the maker's: needs the model's audio file and saved rows
+program minicpmo_sound_test compares rendered sound with the maker's: needs the voice files and saved lines
+program minicpmo_talker_test compares voice codes with the maker's: needs the voice files and saved codes
+program minicpmo_voice_rows_test compares reply rows with a prompt pass: needs the model
 mode SUPERROC_TEST_ALPHA32 no check starts it yet
 mode SUPERROC_TEST_ATTN48 no check starts it yet
 mode SUPERROC_TEST_COMPACT no check starts it yet

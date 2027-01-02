@@ -4,11 +4,61 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
 
 namespace superroc::server {
+
+inline void AppendU16(std::string* output, std::uint16_t value) {
+  output->push_back(static_cast<char>(value & 0xFFU));
+  output->push_back(static_cast<char>((value >> 8U) & 0xFFU));
+}
+
+inline void AppendU32(std::string* output, std::uint32_t value) {
+  for (unsigned shift = 0; shift < 32; shift += 8) {
+    output->push_back(static_cast<char>((value >> shift) & 0xFFU));
+  }
+}
+
+inline std::string EncodeWav(std::span<const float> samples,
+                             std::uint32_t sample_rate) {
+  constexpr std::uint16_t channels = 1;
+  constexpr std::uint16_t bits_per_sample = 16;
+  constexpr std::uint16_t block_align =
+      channels * (bits_per_sample / static_cast<std::uint16_t>(8));
+  const std::size_t maximum_samples =
+      std::numeric_limits<std::uint32_t>::max() / block_align;
+  if (sample_rate == 0 || samples.size() > maximum_samples) {
+    return {};
+  }
+  const auto data_bytes =
+      static_cast<std::uint32_t>(samples.size() * block_align);
+  std::string output;
+  output.reserve(44U + data_bytes);
+  output.append("RIFF", 4);
+  AppendU32(&output, 36U + data_bytes);
+  output.append("WAVEfmt ", 8);
+  AppendU32(&output, 16);
+  AppendU16(&output, 1);
+  AppendU16(&output, channels);
+  AppendU32(&output, sample_rate);
+  AppendU32(&output, sample_rate * block_align);
+  AppendU16(&output, block_align);
+  AppendU16(&output, bits_per_sample);
+  output.append("data", 4);
+  AppendU32(&output, data_bytes);
+  for (const float sample : samples) {
+    if (!std::isfinite(sample))
+      return {};
+    const float bounded = std::clamp(sample, -1.0F, 1.0F);
+    const auto pcm =
+        static_cast<std::int16_t>(bounded * static_cast<float>(32767));
+    AppendU16(&output, static_cast<std::uint16_t>(pcm));
+  }
+  return output;
+}
 
 // An empty result for nonempty input reports an invalid waveform.
 inline std::string EncodePcm16(std::span<const float> samples) {

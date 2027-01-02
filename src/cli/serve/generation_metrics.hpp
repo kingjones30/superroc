@@ -256,6 +256,9 @@ inline std::string GenerationLogDetails(
         << " nearest_checkpoint_tokens=" << result.cache_checkpoint_tokens;
   out << " loop_guard_fired=" << (result.loop_guard_fired ? 1 : 0)
       << " answer_watch_fired=" << (result.answer_watch_fired ? 1 : 0);
+  if (reasoning.answer_reserve && reasoning.budget_tokens)
+    out << " reasoning_budget=" << *reasoning.budget_tokens
+        << " reasoning_budget_for=answer";
   if (reasoning.shortened_from && reasoning.budget_tokens)
     out << " reasoning_budget=" << *reasoning.budget_tokens
         << " reasoning_budget_shortened_from=" << *reasoning.shortened_from;

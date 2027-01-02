@@ -996,7 +996,7 @@ void TestForwardedOffBudget() {
   };
   task("", 48, false);
   task(R"(,"thinking_budget":16)", 16, false);
-  task(R"(,"thinking_budget":-1)", 8000, true);
+  task(R"(,"thinking_budget":-1)", 32, true);
   defaults.maker = &superroc::MakerProfileOf(MakerModel::kQwen38);
   task(R"(,"thinking_budget":16)", 8000, true);
   defaults.think_when_stuck = ReasoningEffort::kHigh;
@@ -1100,34 +1100,53 @@ void TestAnswerReserve() {
   };
   for (const std::string stream : {"false", "true"}) {
     const auto end = R"(,"stream":)" + stream + "}";
-    ask("/v1/chat/completions", base + R"("max_tokens":160)" + end, true);
+    ask("/v1/chat/completions", base + R"("max_tokens":160)" + end, false, 80);
     ask("/v1/chat/completions",
-        base + R"("max_completion_tokens":160,"n":2)" + end, true);
+        base + R"("max_completion_tokens":160,"n":2)" + end, false, 80);
     ask("/v1/responses", R"({"input":"Hi","max_output_tokens":160)" + end,
-        true);
-    ask("/v1/messages", base + R"("max_tokens":160)" + end, true);
-    ask("/api/chat", base + R"("options":{"num_predict":160})" + end, true);
+        false, 80);
+    ask("/v1/messages", base + R"("max_tokens":160)" + end, false, 80);
+    ask("/api/chat", base + R"("options":{"num_predict":160})" + end, false,
+        80);
     ask("/api/generate",
         R"({"model":"test","prompt":"Hi","options":{"num_predict":160})" + end,
-        true);
+        false, 80);
   }
   const auto chat = [&](std::string extra, bool warn, std::size_t budget) {
     ask("/v1/chat/completions", base + extra + "}", warn, budget);
   };
-  chat(R"("max_tokens":511)", true, 8000);
+  // With tools a call keeps its room too: more of a long reply, because it can
+  // hold a whole file.
+  const std::string tools =
+      R"(,"tools":[{"type":"function","function":{"name":"f"}}])";
+  chat(R"("max_tokens":160)" + tools, false, 80);
+  chat(R"("max_tokens":160,"tool_choice":"none")" + tools, false, 80);
+  chat(R"("max_tokens":1)", true, 1);
+  chat(R"("max_tokens":511)", false, 255);
   chat(R"("max_tokens":512)", false, 256);
   chat(R"("max_tokens":160,"reasoning_budget_tokens":160)", true, 160);
+  chat(R"("max_tokens":160,"reasoning_budget_tokens":9000)", true, 9000);
   chat(R"("max_tokens":160,"reasoning_budget_tokens":32)", false, 32);
   chat(R"("max_tokens":160,"reasoning_effort":"none")", false, 8000);
   for (const auto model :
        {MakerModel::kAgentVenus, MakerModel::kNemoChonk, MakerModel::kFlint}) {
     server.backend->defaults.maker = &MakerProfileOf(model);
-    chat(R"("max_tokens":160)", true, 8000);
+    chat(R"("max_tokens":160)", false, 80);
     chat(R"("max_tokens":160,"reasoning_budget_tokens":32)", false, 32);
   }
   server.backend->defaults.maker = &MakerProfileOf(MakerModel::kQwen38);
   server.backend->defaults.budget_tokens.reset();
-  chat(R"("max_tokens":160)", true, 0);
+  chat(R"("max_tokens":160)", false, 80);
+  chat(R"("max_tokens":4096)", false, 3072);
+  chat(R"("max_tokens":160)" + tools, false, 80);
+  chat(R"("max_tokens":16384)", false, 14336);
+  chat(R"("max_tokens":16384)" + tools, false, 12288);
+  chat(R"("max_tokens":64000)" + tools, false, 55808);
+  chat(R"("max_tokens":16384,"tool_choice":"none")" + tools, false, 14336);
+  chat(R"("max_tokens":16384,"reasoning_budget_tokens":15000)" + tools, false,
+       15000);
+  chat(R"("max_tokens":16384,"reasoning_effort":"none")" + tools, false, 0);
+  chat(R"("max_tokens":160,"reasoning_effort":"none")", false, 0);
   server.backend->defaults.maker = &MakerProfileOf(MakerModel::kNeverThinks);
   chat(R"("max_tokens":160)", false, 0);
   server.backend->defaults = {};

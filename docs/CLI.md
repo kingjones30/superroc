@@ -211,7 +211,7 @@ seed. Speed depends on acceptance and verification cost.
   family; without `--recipe` they are on for a file whose storage layout
   they were checked with; `tuned` adds the family's quality-gated ones, which
   are also on by default for a model file that passed with them; `auto`
-  also loads the `superroc-recipe.json` beside `--model` (engine variables,
+  also loads the recipe beside `--model`, `NAME.recipe.json` or `superroc-recipe.json` (engine variables,
   sidecar files and tuning flags) and applies what [`superroc tune`](#tune)
   stored for the model; a path loads that recipe file; `off`
   applies nothing. The command line and the environment take precedence over
@@ -330,14 +330,16 @@ each model.
 - `LFN_MTP_SUBSET_PENALTIES=0` — Qwen3.8 Flash-Next: greedy requests with a
   presence, frequency or repeat penalty draft through the full draft head
   again (by default they use the small one, like other greedy requests).
-- `SUPERROC_REASONING_LOOP_GUARD=<min>:<max>:<repeats>` — opt-in stop for a
-  temperature-0 reasoning loop, for example `16:512:3`. While the reply is
+- `SUPERROC_REASONING_LOOP_GUARD=<min>:<max>:<repeats>|off` — stop for a
+  thought that repeats itself, for example `16:512:3`. While the reply is
   still reasoning, the guard fires when the last `repeats` copies of one
   `P`-token block repeat exactly for some `P` in [`min`, `max`], counting
   only tokens this request generated, then emits the same forced reasoning
-  end a token budget would so the model answers normally. Unset or empty
-  keeps every request on today's path: greedy requests stay on the raw argmax
-  path until the guard fires. A malformed value fails server startup. Each
+  end a token budget would so the model answers normally. Unset or empty, the
+  server's own guard is on: a block of up to 512 tokens four times in a row,
+  shorter blocks more often (at least 128 tokens together), and blocks without
+  a letter or digit never. `off` turns it off. Greedy requests stay on the raw
+  argmax path until a guard fires. A malformed value fails server startup. Each
   firing logs one server line, and the request's completed line carries
   `loop_guard_fired=0|1`.
 - `SUPERROC_REASONING_DECIDER=observe` records repeated reasoning and, for
@@ -656,7 +658,7 @@ superroc logits --model model.gguf --ids texts.jsonl --out logits-out
 With a vocabulary of 248,320, one row is 248,320 x 4 bytes = 1 MB, and a text
 of 1,000 tokens is about 1 GB.
 
-It reads Qwen4, Qwen3.8 Flash-Next and 27B, Muse Glimmer, Flint, Inkling 2,
-Gemma 4, NemoChonk and LFM2 files. Drafting is off, so every row comes from the
-model itself. A tensor overlay is taken from `SUPERROC_TENSOR_OVERLAY`, as for
-every other command.
+It reads Qwen4, Qwen3.8 Flash-Next and 27B, MiniCPM-V and MiniCPM-o, Muse
+Glimmer, Flint, Inkling 2, Gemma 4, NemoChonk and LFM2 files. Drafting is off,
+so every row comes from the model itself. A tensor overlay is taken from
+`SUPERROC_TENSOR_OVERLAY`, as for every other command.

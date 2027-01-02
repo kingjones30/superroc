@@ -149,6 +149,140 @@ std::string RegexLiteral(std::string_view text) {
   }
   return result;
 }
+
+// A Qwen text value on lines of its own may hold quoted calls: a line
+// `<function=NAME>` whose next line begins with `<parameter=` opens one, and
+// up to and including the next `</function>` line no end of the wrapped raw
+// string is looked for. The reader classifies the same lines. While a quoted
+// call is open the wrapped lexeme is frozen; at the boundaries its state is
+// reset, so ends behind a quoted call read as if it were not there. Outside
+// quoted calls every byte reaches the wrapped lexeme unchanged, with its
+// masks.
+class QuotedCallRawString final : public JsonSchemaLexeme {
+public:
+  explicit QuotedCallRawString(std::shared_ptr<const JsonSchemaLexeme> inner)
+      : inner_(std::move(inner)) {}
+  bool CacheTransitions() const override { return true; }
+  bool Raw() const override { return true; }
+  std::string_view LikelyStart(std::string_view state) const override {
+    if (state.size() < kPrefix)
+      return inner_->LikelyStart({});
+    return inner_->LikelyStart(state.substr(kPrefix));
+  }
+  std::string_view LikelyEnd(std::string_view state) const override {
+    if (state.size() < kPrefix)
+      return inner_->LikelyEnd({});
+    if ((static_cast<unsigned char>(state[0]) & kQuoted) != 0)
+      return {};
+    return inner_->LikelyEnd(state.substr(kPrefix));
+  }
+  bool AcceptValue(const json::Value& value) const override {
+    return inner_->AcceptValue(value);
+  }
+  void CanonicalMaskState(std::string& encoded,
+                          std::size_t token_bytes) const override {
+    if (encoded.size() < kPrefix)
+      return;
+    auto inner = encoded.substr(kPrefix);
+    inner_->CanonicalMaskState(inner, token_bytes);
+    encoded.replace(kPrefix, std::string::npos, inner);
+  }
+  Match Check(std::string_view bytes) const override {
+    std::string state;
+    Match result{true, inner_->Check("").complete};
+    for (const unsigned char byte : bytes) {
+      result = Advance(state, byte);
+      if (!result.prefix)
+        break;
+    }
+    return result;
+  }
+  Match Advance(std::string& encoded, unsigned char byte) const override {
+    unsigned flags = 0;
+    unsigned func = 0;
+    unsigned param = 0;
+    unsigned close = 0;
+    std::string inner;
+    if (!encoded.empty()) {
+      flags = static_cast<unsigned char>(encoded[0]);
+      func = static_cast<unsigned char>(encoded[1]);
+      param = static_cast<unsigned char>(encoded[2]);
+      close = static_cast<unsigned char>(encoded[3]);
+      inner = encoded.substr(kPrefix);
+    }
+    bool quoted = (flags & kQuoted) != 0;
+    bool pending = (flags & kPending) != 0;
+    if (byte == '\n') {
+      if (quoted) {
+        if (close == kCloseDone) {
+          quoted = false;
+          inner.clear();
+        }
+      } else {
+        pending = func == kFuncDone;
+      }
+      func = param = close = 0;
+    } else if (byte != '\r') {
+      if (!quoted) {
+        func = AdvanceFunc(func, byte);
+        param = AdvanceParam(param, byte);
+      }
+      close = AdvanceClose(close, byte);
+      if (!quoted && pending && param == kParamDone) {
+        quoted = true;
+        pending = false;
+        inner.clear();
+      }
+    }
+    Match result{true, false};
+    if (!quoted) {
+      result = inner_->Advance(inner, byte);
+      if (!result.prefix)
+        return {};
+    }
+    flags = (quoted ? kQuoted : 0) | (pending ? kPending : 0);
+    encoded.assign(1, static_cast<char>(flags));
+    encoded += static_cast<char>(func);
+    encoded += static_cast<char>(param);
+    encoded += static_cast<char>(close);
+    encoded += inner;
+    return result;
+  }
+
+private:
+  static constexpr std::size_t kPrefix = 4;
+  static constexpr unsigned kQuoted = 1;
+  static constexpr unsigned kPending = 2;
+  static constexpr unsigned kDead = 255;
+  // `<function=` is 10 bytes; then a name, then one `>`.
+  static constexpr unsigned kFuncDone = 12;
+  // `<parameter=` is 11 bytes; `</function>` is 11 bytes.
+  static constexpr unsigned kParamDone = 11;
+  static constexpr unsigned kCloseDone = 11;
+  static unsigned AdvanceFunc(unsigned state, unsigned char byte) {
+    constexpr std::string_view kOpen = "<function=";
+    if (state <= 9)
+      return byte == kOpen[state] ? state + 1 : kDead;
+    if (state == 10)
+      return byte == '>' ? kFuncDone : 11;
+    if (state == 11)
+      return byte == '>' ? kFuncDone : 11;
+    return kDead;
+  }
+  static unsigned AdvanceParam(unsigned state, unsigned char byte) {
+    constexpr std::string_view kOpen = "<parameter=";
+    if (state <= 10)
+      return byte == kOpen[state] ? state + 1 : kDead;
+    return state;
+  }
+  static unsigned AdvanceClose(unsigned state, unsigned char byte) {
+    constexpr std::string_view kClose = "</function>";
+    if (state <= 10)
+      return byte == kClose[state] ? state + 1 : kDead;
+    return kDead;
+  }
+  std::shared_ptr<const JsonSchemaLexeme> inner_;
+};
 }  // namespace
 
 const json::Value* JsonConstraint::ResolveReference(
@@ -599,8 +733,10 @@ private:
     for (const std::string line_break : {"", "\n", "\r\n"})
       for (const std::string next : {"</function>", "<parameter="})
         ends.push_back(close + line_break + next);
-    const auto lines =
-        Lexemes::RawString(schema, ends, Lexemes::RawPlace::kOwnLines);
+    // A value on lines of its own may hold quoted calls; while one is open no
+    // end is looked for.
+    const auto lines = std::make_shared<QuotedCallRawString>(
+        Lexemes::RawString(schema, ends, Lexemes::RawPlace::kOwnLines));
     const auto same_line =
         Lexemes::RawString(schema, {close}, Lexemes::RawPlace::kSameLine);
     return Seq({Alt({Seq({Byte('\n'), RawText(lines)}), RawText(same_line)}),
@@ -2417,6 +2553,18 @@ JsonConstraint::Thought JsonConstraint::ThoughtAt(const State& state) const {
   return place;
 }
 
+JsonConstraint::State JsonConstraint::WithoutThought(State state) const {
+  if (thought_rule_ == UINT32_MAX || ThoughtAt(state) != Thought::kOutside)
+    return state;
+  const auto thinks = [&](const Stack& stack) {
+    return std::ranges::find(stack.symbols, thought_rule_) !=
+           stack.symbols.end();
+  };
+  if (!std::ranges::all_of(state, thinks))
+    std::erase_if(state, thinks);
+  return state;
+}
+
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithOptionalReasoning(
     std::shared_ptr<const JsonConstraint> answer, std::string_view opener,
     std::string_view end) {
@@ -2527,15 +2675,24 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithChannels(
   };
   // One rule for each place in the header; the last one is the choice of the
   // recipient.
-  std::vector<std::uint32_t> headers;
-  for (std::size_t i = 0; i <= header.size(); ++i)
-    headers.push_back(rule({}));
+  const auto new_headers = [&] {
+    std::vector<std::uint32_t> places;
+    for (std::size_t i = 0; i <= header.size(); ++i)
+      places.push_back(rule({}));
+    return places;
+  };
+  const auto headers = new_headers();
   const auto next_message = headers.front();
+  // A reply that has to be a call thinks once. A model that would rather talk
+  // opened one empty thought after the other until the reply was full.
+  const bool thinks_once = answer_to.empty() && !thought.empty();
+  const auto later = thinks_once ? new_headers() : headers;
+  const auto behind_thought = later.front();
   // A spent thought budget closes the message it finds, and that can be a
   // header the reply has only begun.
   Sequence closed;
   if (!thought.empty())
-    closed = {literal(end + start), next_message};
+    closed = {literal(end + start), behind_thought};
   const auto close_early = [&](std::uint32_t id) {
     if (!closed.empty())
       rules[id].push_back(closed);
@@ -2544,11 +2701,13 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithChannels(
     if (i < header.size())
       rules[headers[i]].push_back({byte(header[i]), headers[i + 1]});
     close_early(headers[i]);
+    if (thinks_once && i < header.size())
+      rules[later[i]].push_back({byte(header[i]), later[i + 1]});
   }
   // Free text that knows how much of the next message's start its last bytes
   // are: one rule for each of those lengths.
   const std::string next = end + start;
-  const auto text = [&](bool may_end) {
+  const auto text = [&](bool may_end, std::uint32_t behind) {
     std::vector<std::uint32_t> places;
     for (std::size_t i = 0; i < next.size(); ++i)
       places.push_back(rule({}));
@@ -2560,7 +2719,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithChannels(
         while (!next.starts_with(std::string_view(seen).substr(skip)))
           ++skip;
         const auto length = seen.size() - skip;
-        to[length == next.size() ? next_message : places[length]].set(value);
+        to[length == next.size() ? behind : places[length]].set(value);
       }
       if (may_end)
         rules[places[i]].push_back({});
@@ -2598,7 +2757,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithChannels(
   const auto name_end = literal(header_end);
   Rule recipients;
   if (!thought.empty()) {
-    auto place = rule({{name_end, text(either)}});
+    auto place = rule({{name_end, text(either, behind_thought)}});
     close_early(place);
     for (std::size_t i = thought.size(); i-- > 0;) {
       place = rule({{byte(thought[i]), place}});
@@ -2612,17 +2771,25 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithChannels(
       rules[body].push_back({terminal(std::bitset<256>().set()), body});
     recipients.push_back({literal(answer_to), name_end, body});
   }
-  if (!updates.empty()) {
-    const auto body = text(either);
-    for (const auto& name : updates)
-      recipients.push_back({literal(name), name_end, body});
-  }
-  if (!calls.empty()) {
-    const auto body =
-        call_end.empty() ? text(/*may_end=*/true) : one_call_body();
-    const auto open = literal(call_start);
-    for (const auto& name : calls)
-      recipients.push_back({literal(name), name_end, open, body});
+  const auto add_rest = [&](Rule& to, std::uint32_t behind) {
+    if (!updates.empty()) {
+      const auto body = text(either, behind);
+      for (const auto& name : updates)
+        to.push_back({literal(name), name_end, body});
+    }
+    if (!calls.empty()) {
+      const auto body =
+          call_end.empty() ? text(/*may_end=*/true, behind) : one_call_body();
+      const auto open = literal(call_start);
+      for (const auto& name : calls)
+        to.push_back({literal(name), name_end, open, body});
+    }
+  };
+  add_rest(recipients, next_message);
+  if (thinks_once) {
+    Rule rest;
+    add_rest(rest, behind_thought);
+    rules[later.back()] = std::move(rest);
   }
   auto& choice = rules[headers.back()];
   choice.insert(choice.end(), recipients.begin(), recipients.end());
@@ -2802,6 +2969,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     const auto thought = text("<|end_message|>", message, false);
     grammar->thought_classes_end_ =
         static_cast<std::uint32_t>(grammar->classes_.size());
+    grammar->thought_rule_ = thought;
     grammar->rules_[message + 1].push_back({open, thought});
     if (answer && !required) {
       const auto opens_text = literal("<|content_text|>");
@@ -3347,8 +3515,14 @@ JsonConstraint::State ConstraintVocabulary::Accept(
     return state;
   if (piece.stop || piece.text.empty())
     throw std::runtime_error("invalid token accepted by JSON constraint");
+  return Read(grammar, state, piece.text, layout);
+}
+
+JsonConstraint::State ConstraintVocabulary::Read(
+    const JsonConstraint& grammar, const JsonConstraint::State& state,
+    std::string_view text, JsonLayout* layout) {
   auto next = state;
-  for (unsigned char byte : piece.text)
+  for (unsigned char byte : text)
     next = layout != nullptr ? layout->Follow(grammar, next, byte)
                              : grammar.Advance(next, byte);
   if (next.empty())

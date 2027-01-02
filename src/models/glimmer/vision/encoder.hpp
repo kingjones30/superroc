@@ -11,6 +11,10 @@
 
 namespace superroc::models::glimmer::vision {
 
+/// Whether the attention runs in one fused kernel over the windows
+/// (SUPERROC_VISION_FUSED=0: tiled BLAS products over the whole mask).
+[[nodiscard]] bool UseFusedVision();
+
 /// Host-side inputs of one Muse-Glimmer vision encode. The pixel tensor is the
 /// preprocessed graph input (planar RGB, normalised by image_mean/std), and the
 /// index arrays are the sparse-window permutation, the inverse permutation, the
@@ -27,6 +31,9 @@ struct EncodeInputs {
   std::span<const std::int32_t> pos_w;
   std::span<const std::int32_t> pos_h;
   std::span<const float> sp_mask;
+  /// Patches of each window, in the order of sp_perm, at most 1024 each.
+  /// Used by the fused path; the old path uses sp_mask instead.
+  std::span<const std::uint32_t> windows;
   /// Optional position table for this grid in token-major order
   /// ([tokens][hidden]), as produced by Encoder::PositionEmbeddings. Empty
   /// uses the projector's 32x32 table verbatim.

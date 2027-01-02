@@ -222,8 +222,9 @@ void AddServerOptions(superroc::cli::ArgParser& parser, std::string* host,
   parser.AddOption("-p", "--port", "N", "Port to listen on", "Server", port);
   if (session_count != nullptr)
     parser.AddOption("-j", "--sessions", "N",
-                     "Preallocated GPU request sessions", "Server",
-                     session_count);
+                     "Requests written at once (default: 2 where the memory "
+                     "allows, else 1)",
+                     "Server", session_count);
   parser.AddOption("", "--max-connections", "N",
                    "Maximum simultaneous HTTP connections", "Server",
                    max_connections);
@@ -268,12 +269,16 @@ void AddServerOptions(superroc::cli::ArgParser& parser, std::string* host,
   parser.AddFlag("-v", "--verbose", kVerboseHelp, "Logging", &log->verbose);
 }
 
+// Without --sessions the loader chooses.
+constexpr std::size_t kSessionsNotGiven =
+    std::numeric_limits<std::size_t>::max();
+
 // Help-only sinks for AddServerOptions, so subcommand help can list the
 // server options it shares with `superroc serve` without parsing into them.
 struct ServerOptionHelpTargets {
   std::string host = "127.0.0.1";
   int port = 8080;
-  std::size_t session_count = 1;
+  std::size_t session_count = kSessionsNotGiven;
   std::size_t max_connections = 16;
   std::size_t max_request_body_bytes =
       static_cast<std::size_t>(8) * 1024 * 1024;
@@ -706,7 +711,8 @@ void PrintServeHelp(std::string_view program_name,
                      "Engine switches for the model: family (the built-in "
                      "exact switches of its family), tuned (those plus the "
                      "family's quality-gated ones), auto (also load "
-                     "superroc-recipe.json beside -m), a recipe file path, "
+                     "NAME.recipe.json or superroc-recipe.json beside -m), a "
+                     "recipe file path, "
                      "or off (default: family, for a file whose storage "
                      "layout the switches were checked with; tuned, for a "
                      "model that passed with them, see docs/recipes.md)",
@@ -936,8 +942,9 @@ void PrintServeHelp(std::string_view program_name,
       << "Server:\n"
       << "  -i, --host <IP>        Bind address (default: 127.0.0.1)\n"
       << "  -p, --port <N>         Port to listen on (default: 8080)\n"
-      << "  -j, --sessions <N>     Preallocated GPU request sessions (default: "
-         "1)\n"
+      << "  -j, --sessions <N>     Requests written at once (default: 2 where "
+         "the\n"
+      << "                         memory allows, else 1)\n"
       << "      --max-connections <N>\n"
       << "                         Maximum simultaneous HTTP connections "
          "(default: 16)\n"
@@ -1008,7 +1015,7 @@ int RunServe(std::span<const char* const> args) {
     }
   }
 
-  std::size_t session_count = 1;
+  std::size_t session_count = kSessionsNotGiven;
   std::size_t max_connections = 16;
   std::size_t max_request_body_bytes =
       static_cast<std::size_t>(8) * 1024 * 1024;
@@ -1433,6 +1440,7 @@ int RunServe(std::span<const char* const> args) {
     std::string draft_policy;
     std::string dspark_model_path;
     std::string mtp_model_path;
+    std::string voice_dir;
     std::string vision_model_path;
     std::size_t draft_tokens = 7;
     std::size_t min_draft_tokens = 1;
@@ -1472,6 +1480,10 @@ int RunServe(std::span<const char* const> args) {
         "Start the OpenAI/Anthropic-compatible text LLM HTTP server.");
     llm_parser.AddOption("-m", "--model", "PATH",
                          "Path to GGUF model file (required)", "Model", &model);
+    llm_parser.AddOption(
+        "", "--voice-dir", "DIR",
+        "MiniCPM-o voice files (speech beside the model, or off)", "Model",
+        &voice_dir);
     llm_parser.AddOption("", "--mmproj", "PATH",
                          "BF16 vision sidecar; some models find it beside the "
                          "model, off: start without images",
@@ -1484,16 +1496,17 @@ int RunServe(std::span<const char* const> args) {
         "Context tokens per session (default: 0 = model native context)",
         "Model", &max_context);
     // NOTE (recipe): keep identical to the --recipe line in PrintServeHelp.
-    llm_parser.AddOption("", "--recipe", "family|tuned|auto|PATH|off",
-                         "Engine switches for the model: family (the built-in "
-                         "exact switches of its family), tuned (those plus "
-                         "the family's quality-gated ones), auto (also load "
-                         "superroc-recipe.json beside -m), a recipe file "
-                         "path, or off (default: family, for a file whose "
-                         "storage layout the switches were checked with; "
-                         "tuned, for a model that passed with them, see "
-                         "docs/recipes.md)",
-                         "Model", &recipe_setting);
+    llm_parser.AddOption(
+        "", "--recipe", "family|tuned|auto|PATH|off",
+        "Engine switches for the model: family (the built-in "
+        "exact switches of its family), tuned (those plus "
+        "the family's quality-gated ones), auto (also load "
+        "NAME.recipe.json or superroc-recipe.json beside -m), a recipe file "
+        "path, or off (default: family, for a file whose "
+        "storage layout the switches were checked with; "
+        "tuned, for a model that passed with them, see "
+        "docs/recipes.md)",
+        "Model", &recipe_setting);
     llm_parser.AddOption("", "--companions", "auto|off",
                          "Drafter and tower beside the model: auto (default "
                          "for loom-gguf:), off (default for a plain path)",
@@ -2105,6 +2118,16 @@ int RunServe(std::span<const char* const> args) {
     if (speculative_backend.empty() && !dspark_model_path.empty()) {
       speculative_backend = "dspark";
     }
+    // A drafter file the mode never reads is otherwise silent: one line says
+    // which --speculative would read it. After the recipe merge above, so
+    // recipe files count; "off" stays silent. This covers `serve` and
+    // `serve llm`: both spellings reach this branch.
+    if (const std::string unused =
+            UnusedDrafterNote(speculative_backend, dflash_model_path,
+                              dspark_model_path, mtp_model_path);
+        !unused.empty()) {
+      std::cerr << unused << "\n";
+    }
     // No speculative option and no draft file: the backend may use an MTP
     // block the model file carries.
     speculative_config.automatic = speculative_backend.empty() &&
@@ -2343,7 +2366,8 @@ int RunServe(std::span<const char* const> args) {
     // so supervisors see a loading server rather than a refused connection.
     server::LoadingResponder loading(host, port);
     const bool load_ok = backend->load(
-        model, &err, max_context, session_count,
+        model, &err, max_context,
+        session_count == kSessionsNotGiven ? 0 : session_count,
         server::TextPrefillPolicy{
             .decode_active_tokens = prefill_chunk_tokens,
         },
@@ -2379,7 +2403,8 @@ int RunServe(std::span<const char* const> args) {
         },
         vision_model_path,
         server::TextRunnerRamCacheOptions{.capacity_bytes = cache_ram_bytes,
-                                          .floor_bytes = cache_floor_bytes});
+                                          .floor_bytes = cache_floor_bytes},
+        voice_dir);
     loading.stop();
     if (!load_ok) {
       std::cerr << "Error loading model '" << model << "': " << err << "\n";
@@ -2581,7 +2606,7 @@ int RunServe(std::span<const char* const> args) {
                         : "off";
     load_log.Complete(
         "model=" + backend->model_id() +
-        " sessions=" + std::to_string(session_count) +
+        " sessions=" + std::to_string(backend->session_count()) +
         " context_tokens=" + std::to_string(backend->max_context()) +
         " speculative=" + speculation + " draft_limit=" +
         std::to_string(backend->speculative_draft_limit() != 0
@@ -2660,6 +2685,8 @@ int RunServe(std::span<const char* const> args) {
   if (!signals)
     signals.emplace();
   try {
+    if (backend)
+      backend->preload_voices();
     server.run(/*handle_signals=*/true);
   } catch (...) {
     exit_if_device_lost();

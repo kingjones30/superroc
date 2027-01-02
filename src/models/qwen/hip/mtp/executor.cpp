@@ -18,6 +18,7 @@
 #include "src/core/env.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/two_stage_head.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
@@ -100,6 +101,8 @@ constexpr float kDraftSlack = 3.0F;
       return (cols / 32) * 18 * rows;
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
       return (cols / 32) * 17 * rows;
+    case core::GgmlType::kQ5_0_ROCMFP5:
+      return (cols / 32) * 21 * rows;
     case core::GgmlType::kQ8_0:
       return (cols / 32) * 34 * rows;
     // Super Roc DVT: K-quant and IQ row sizes, the same block sizes
@@ -759,28 +762,31 @@ tokenization::TokenId QwenMtpGpuExecutor::Run(tokenization::TokenId input_token,
     }
     return 0;
   }
+  const auto project = [&](const void* data, float* logits, std::size_t rows) {
+    if (IsDenseFp5(weights.output.type)) {
+      DenseFp5Rows(data, d_feedback_hidden_, logits, 1, rows, hidden, stream_,
+                   "draft output");
+    } else {
+      LaunchGEMV(data, weights.output.type, d_feedback_hidden_, logits, rows,
+                 hidden, stream_, models::qwen::QwenGemmMode::kHipMtp);
+    }
+  };
   if (draft_rows_ == 0) {
-    LaunchGEMV(weights.output.data, weights.output.type, d_feedback_hidden_,
-               d_logits_, config.vocab_size, hidden, stream_,
-               models::qwen::QwenGemmMode::kHipMtp);
+    project(weights.output.data, d_logits_, config.vocab_size);
   } else {
-    if (two_stage_ != nullptr) {
+    if (two_stage_ != nullptr && !IsDenseFp5(weights.output.type)) {
       if (!two_stage_->Draft(d_feedback_hidden_, draft_head_rows_, kDraftSlack,
                              d_two_stage_, d_logits_, stream_)) {
         throw std::runtime_error("MTP two-stage head launch failed");
       }
     } else {
-      LaunchGEMV(weights.output.data, weights.output.type, d_feedback_hidden_,
-                 d_logits_, draft_head_rows_, hidden, stream_,
-                 models::qwen::QwenGemmMode::kHipMtp);
+      project(weights.output.data, d_logits_, draft_head_rows_);
     }
     if (draft_tail_start_ < config.vocab_size) {
-      LaunchGEMV(
+      project(
           static_cast<const std::uint8_t*>(weights.output.data) +
               static_cast<std::size_t>(draft_tail_start_) * draft_row_bytes_,
-          weights.output.type, d_feedback_hidden_, d_logits_ + draft_head_rows_,
-          config.vocab_size - draft_tail_start_, hidden, stream_,
-          models::qwen::QwenGemmMode::kHipMtp);
+          d_logits_ + draft_head_rows_, config.vocab_size - draft_tail_start_);
     }
   }
   prof.Mark(5, stream_);

@@ -4,6 +4,8 @@
 # attached to a GitHub release:
 #   superroc-<LABEL>-linux-x86_64-rocm7.2-gfx1151.tar.gz
 #   SHA256SUMS
+# Set SUPERROC_ROCM_BUNDLE_DIR to the output of bundle-rocm.sh to make
+#   superroc-<LABEL>-linux-x86_64-gfx1151-standalone.tar.gz
 # VERSION is what `superroc --version` must report: X.Y.Z for a release, or
 # `development` for a nightly build. LABEL names the archive (default VERSION).
 set -euo pipefail
@@ -18,7 +20,12 @@ case "$reported" in
 esac
 revision=$(printf '%s\n' "$reported" | sed -n 's/^Super Roc [^ ]* (\([0-9a-f]*\)).*/\1/p')
 
-name="superroc-$label-linux-x86_64-rocm7.2-gfx1151"
+usual="superroc-$label-linux-x86_64-rocm7.2-gfx1151"
+standalone="superroc-$label-linux-x86_64-gfx1151-standalone"
+name=$usual
+if [[ -n ${SUPERROC_ROCM_BUNDLE_DIR:-} ]]; then
+  name=$standalone
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/$name"
@@ -89,12 +96,43 @@ if [ -n "$shared" ]; then
 fi
 cp "$prefix/share/licenses/superroc/LICENSE" "$prefix/share/licenses/superroc/NOTICE" \
   "$prefix/share/licenses/superroc/THIRD_PARTY_NOTICES.md" "$tmp/$name/"
-sed -e "s/@VERSION@/$version/g" -e "s/@NAME@/$name/g" -e "s/@REVISION@/${revision:-unknown}/g" \
-  "$here/INSTALL.md.in" > "$tmp/$name/INSTALL.md"
 # The install check looks for bin/superroc beside itself.
 install -m 755 "$here/../../install.sh" "$tmp/$name/install.sh"
 mkdir -p "$out"
+if [[ -n ${SUPERROC_ROCM_BUNDLE_DIR:-} ]]; then
+  root="$tmp/$name"
+  # lib/rocm/lib, as in /opt/rocm/lib: some of these libraries look for each
+  # other in ../lib.
+  mkdir -p "$root/lib/rocm/lib" "$root/licenses"
+  cp -a "$SUPERROC_ROCM_BUNDLE_DIR/." "$root/lib/rocm/lib/"
+  mv "$root/lib/rocm/lib/licenses" "$root/licenses/rocm"
+  linked=$(env -u LD_LIBRARY_PATH ldd "$root/bin/superroc")
+  if grep -E 'not found|/opt/rocm' <<< "$linked" >&2; then
+    echo "standalone archive has unresolved libraries or uses system ROCm" >&2
+    exit 1
+  fi
+  for lib in libamdhip64.so.7 librocblas.so.5 libhipblaslt.so.1 librocroller.so.1 \
+      libroctx64.so.4 libamd_comgr.so.3 librocprofiler-register.so.0 libhsa-runtime64.so.1 libhipblas.so.3; do
+    path=$(awk -v lib="$lib" '$1 == lib {print $3}' <<< "$linked")
+    if [[ -z $path || $(realpath -e "$path") != "$root/lib/rocm/lib/$lib" ]]; then
+      echo "standalone archive expected $lib in lib/rocm/lib, got ${path:-no match}" >&2
+      exit 1
+    fi
+  done
+  env -u LD_LIBRARY_PATH "$root/bin/superroc" --version > /dev/null
+fi
+sed -e "s/@VERSION@/$version/g" -e "s/@NAME@/$name/g" -e "s/@REVISION@/${revision:-unknown}/g" \
+  "$here/INSTALL.md.in" > "$tmp/$name/INSTALL.md"
 tar -C "$tmp" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$name.tar.gz" "$name"
-(cd "$out" && sha256sum "$name.tar.gz" > SHA256SUMS)
+# Each invocation packages one variant from the same stage. Keep the checksum
+# for the matching variant when both are in the release directory.
+(
+  cd "$out"
+  archives=()
+  for file in "$usual.tar.gz" "$standalone.tar.gz"; do
+    if [[ -f $file ]]; then archives+=("$file"); fi
+  done
+  sha256sum "${archives[@]}" > SHA256SUMS
+)
 ls -l "$out/$name.tar.gz"
 cat "$out/SHA256SUMS"

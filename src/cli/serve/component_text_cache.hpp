@@ -83,7 +83,8 @@ public:
     [[nodiscard]] bool HasSnapshotFor(std::span<const ContinuationToken>) const;
     [[nodiscard]] bool TryReserveSnapshot(std::size_t, std::size_t, bool,
                                           SnapshotPurpose,
-                                          std::span<const ContinuationToken>);
+                                          std::span<const ContinuationToken>,
+                                          bool bound = false);
     /// Dual in-pass captures: a second reservation
     /// for the earlier P boundary. Refusing it never disturbs the stable
     /// slot-0 reservation.
@@ -179,7 +180,7 @@ public:
   [[nodiscard]] bool TryReserveSnapshot(
       std::size_t, std::size_t, bool = false,
       SnapshotPurpose = SnapshotPurpose::kContinuation,
-      std::span<const ContinuationToken> = {});
+      std::span<const ContinuationToken> = {}, bool bound = false);
   void SkipSnapshot(SnapshotEventReason, std::size_t, std::size_t) noexcept;
   std::size_t PublishSnapshot(std::vector<ContinuationToken>,
                               std::shared_ptr<const ContinuationSnapshot>,

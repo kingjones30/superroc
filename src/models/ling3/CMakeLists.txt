@@ -647,7 +647,10 @@ add_executable(superroc_ling3_tokenize EXCLUDE_FROM_ALL
   ${PROJECT_SOURCE_DIR}/tools/ling3_tokenize_dump.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/tokenizer.cpp
   ${PROJECT_SOURCE_DIR}/src/core/gguf_reader.cpp
-  ${PROJECT_SOURCE_DIR}/src/core/quant/ggml_dequant.cpp)
+  ${PROJECT_SOURCE_DIR}/src/core/host_memory.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp4_steps.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/quant/ggml_dequant.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/quant/packed16.cpp)
 target_include_directories(superroc_ling3_tokenize PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(superroc_ling3_tokenize PRIVATE ICU::uc ICU::i18n)
 
@@ -658,7 +661,10 @@ add_executable(superroc_ling3_tokenizer_nfc_test EXCLUDE_FROM_ALL
   ${PROJECT_SOURCE_DIR}/tools/ling3_tokenizer_nfc_test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/tokenizer.cpp
   ${PROJECT_SOURCE_DIR}/src/core/gguf_reader.cpp
-  ${PROJECT_SOURCE_DIR}/src/core/quant/ggml_dequant.cpp)
+  ${PROJECT_SOURCE_DIR}/src/core/host_memory.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/rocm_fp4/fp4_steps.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/quant/ggml_dequant.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/quant/packed16.cpp)
 target_include_directories(superroc_ling3_tokenizer_nfc_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(superroc_ling3_tokenizer_nfc_test PRIVATE ICU::uc ICU::i18n)
 

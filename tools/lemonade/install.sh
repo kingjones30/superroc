@@ -47,6 +47,10 @@ if [ ! "$SUPERROC" -ef "$PREFIX/bin/superroc" ]; then
 fi
 install -m 0755 "$HERE/llama-server" "$PREFIX/lemonade/llama-server"
 install -m 0644 "$HERE/superroc-models.json" "$PREFIX/lemonade/superroc-models.json"
+install -d -m 0755 "$PREFIX/lemonade/recipes"
+for recipe in "$HERE"/recipes/*.recipe.json; do
+    [ ! -f "$recipe" ] || install -m 0644 "$recipe" "$PREFIX/lemonade/recipes/"
+done
 
 echo "Installed:"
 echo "  $PREFIX/bin/superroc"

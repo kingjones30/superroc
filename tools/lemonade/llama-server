@@ -443,7 +443,11 @@ def per_model_args(model_path):
     args = table.get(os.path.basename(model_path), [])
     if not isinstance(args, list):
         return []
-    return sanitize_extra([str(a) for a in args], "superroc-models.json")
+    # "@recipes/NAME": the tuned recipe of a catalog file lies beside this
+    # script, because Lemonade downloads the model file without it.
+    args = [os.path.join(here, "recipes", os.path.basename(str(a)))
+            if str(a).startswith("@recipes/") else str(a) for a in args]
+    return sanitize_extra(args, "superroc-models.json")
 
 
 def drop_missing_recipe(args, model):
@@ -595,6 +599,10 @@ def build_superroc_argv(values, binary):
         if draft_arch == "dflash" or (draft_arch or "").endswith("dflash2"):
             argv += ["--speculative", "dflash2",
                      "--dflash-model", values["draft"]]
+        elif os.path.basename(values["draft"]).lower().startswith("mtp-"):
+            # A draft head: it carries the architecture of its model, the
+            # file name says what it is.
+            argv += ["--speculative", "mtp", "--mtp-model", values["draft"]]
         else:
             note("--model-draft %s is not used: no --spec-type names its kind"
                  % os.path.basename(values["draft"]))

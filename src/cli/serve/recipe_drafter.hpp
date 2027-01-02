@@ -4,7 +4,9 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/core/json.hpp"
@@ -43,6 +45,23 @@ struct RecipeDrafter {
 // refuses to start without one. The other modes draft with a block inside the
 // model file and need nothing beside it.
 [[nodiscard]] bool ModeNeedsDrafterFile(const std::string& mode);
+
+// Whether the raw args switch drafting off on purpose ("--speculative off"
+// or "--speculative=off"). The option parser clears "off" to empty, so the
+// callers of UnusedDrafterNote recover it from the raw args to keep it
+// silent.
+[[nodiscard]] bool DraftingSwitchedOff(std::span<const char* const> args);
+
+// A drafter file that the mode never reads: one line for stderr, empty when
+// every given file belongs to the mode. `mode` is the --speculative value
+// ("off" counts as switched off on purpose and gives nothing; an unset mode
+// is the case to catch). The pair modes take two files: "dflash2+mtp" reads
+// --dflash-model and --mtp-model, "dflash2+dspark" reads --dflash-model and
+// --dspark-model.
+[[nodiscard]] std::string UnusedDrafterNote(std::string_view mode,
+                                            std::string_view dflash_model,
+                                            std::string_view dspark_model,
+                                            std::string_view mtp_model);
 
 // The drafter `recipe` names, or nothing. A field that is there and wrong sets
 // `error` and gives nothing.

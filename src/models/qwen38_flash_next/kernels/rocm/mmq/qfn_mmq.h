@@ -5,6 +5,7 @@
 #include <stdint.h>
 extern "C" {
 int qfn_mmq_init(int device);
+int qfn_mmq_routed_vec_supported(int type, int k);
 // DFlash2 private-stream gate/up. Scratch belongs to the draft executor.
 int qfn_mmq_draft77_gate(const void* gate, const void* up, const void* q8,
                          float* out, int n, int32_t* groups, size_t group_bytes,

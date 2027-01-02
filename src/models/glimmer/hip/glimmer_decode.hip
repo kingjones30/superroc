@@ -116,7 +116,8 @@ __global__ void GlimmerWriteKvKernel(const float* __restrict__ k,
                                      std::uint32_t max_context,
                                      std::uint32_t num_kv_heads,
                                      std::uint32_t head_dim,
-                                     std::uint32_t ring_rows) {
+                                     std::uint32_t ring_rows,
+                                     std::uint32_t mirror_rows) {
   const std::uint32_t kv_h = blockIdx.x;
   if (kv_h >= num_kv_heads || threadIdx.x >= head_dim) {
     return;
@@ -132,6 +133,18 @@ __global__ void GlimmerWriteKvKernel(const float* __restrict__ k,
       static_cast<std::size_t>(kv_h) * head_dim + threadIdx.x;
   k_cache[dst] = k[src];
   v_cache[dst] = v[src];
+  if (mirror_rows != 0U) {
+    const std::uint32_t mirror =
+        slot < mirror_rows ? slot + mirror_rows : slot - mirror_rows;
+    const std::size_t mdst =
+        (((static_cast<std::size_t>(layer) * num_kv_heads + kv_h) *
+              max_context +
+          mirror) *
+         head_dim) +
+        threadIdx.x;
+    k_cache[mdst] = k[src];
+    v_cache[mdst] = v[src];
+  }
 }
 
 __device__ __forceinline__ float GlimmerReduce(float value, float* scratch) {
@@ -389,7 +402,8 @@ __global__ void GlimmerBatchedWriteKvKernel(const float* __restrict__ k,
                                             std::uint32_t max_context,
                                             std::uint32_t num_kv_heads,
                                             std::uint32_t head_dim,
-                                            std::uint32_t ring_rows) {
+                                            std::uint32_t ring_rows,
+                                            std::uint32_t mirror_rows) {
   const std::uint32_t kv_h = blockIdx.x;
   const std::uint32_t row = blockIdx.y;
   if (kv_h >= num_kv_heads || row >= batch || threadIdx.x >= head_dim) {
@@ -407,6 +421,18 @@ __global__ void GlimmerBatchedWriteKvKernel(const float* __restrict__ k,
       threadIdx.x;
   k_cache[dst] = k[src];
   v_cache[dst] = v[src];
+  if (mirror_rows != 0U) {
+    const std::uint32_t mirror =
+        slot < mirror_rows ? slot + mirror_rows : slot - mirror_rows;
+    const std::size_t mdst =
+        (((static_cast<std::size_t>(layer) * num_kv_heads + kv_h) *
+              max_context +
+          mirror) *
+         head_dim) +
+        threadIdx.x;
+    k_cache[mdst] = k[src];
+    v_cache[mdst] = v[src];
+  }
 }
 
 __global__ void GlimmerPrefillAttentionKernel(
@@ -521,7 +547,8 @@ GlimmerLaunchStatus LaunchGlimmerWriteKv(
     const float* k, const float* v, float* k_cache, float* v_cache,
     std::uint32_t layer, std::uint32_t pos, std::uint32_t max_context,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t kv_elems,
-    std::size_t cache_elems, hipStream_t stream, std::uint32_t ring_rows) {
+    std::size_t cache_elems, hipStream_t stream, std::uint32_t ring_rows,
+    std::uint32_t mirror_rows) {
   if (k == nullptr || v == nullptr || k_cache == nullptr || v_cache == nullptr ||
       num_kv_heads == 0 || head_dim == 0 || head_dim > kBlock ||
       max_context == 0 ||
@@ -539,7 +566,7 @@ GlimmerLaunchStatus LaunchGlimmerWriteKv(
   }
   GlimmerWriteKvKernel<<<num_kv_heads, kBlock, 0, stream>>>(
       k, v, k_cache, v_cache, layer, pos, max_context, num_kv_heads, head_dim,
-      ring_rows);
+      ring_rows, mirror_rows);
   return CheckLaunch("glimmer kv write launch failed");
 }
 
@@ -643,7 +670,7 @@ GlimmerLaunchStatus LaunchGlimmerBatchedWriteKv(
     std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::size_t kv_row_elems, std::size_t cache_elems,
-    hipStream_t stream, std::uint32_t ring_rows) {
+    hipStream_t stream, std::uint32_t ring_rows, std::uint32_t mirror_rows) {
   if (k == nullptr || v == nullptr || k_cache == nullptr || v_cache == nullptr ||
       num_kv_heads == 0 || head_dim == 0 || head_dim > kBlock ||
       max_context == 0 || batch == 0 ||
@@ -669,7 +696,7 @@ GlimmerLaunchStatus LaunchGlimmerBatchedWriteKv(
   const dim3 grid(num_kv_heads, batch);
   GlimmerBatchedWriteKvKernel<<<grid, kBlock, 0, stream>>>(
       k, v, k_cache, v_cache, layer, start_pos, batch, max_context,
-      num_kv_heads, head_dim, ring_rows);
+      num_kv_heads, head_dim, ring_rows, mirror_rows);
   return CheckLaunch("glimmer batched kv write launch failed");
 }
 
@@ -1146,9 +1173,15 @@ void ExecuteGlimmerDecodeStep(QwenGpuArena& arena,
   if (arena.defer_output_head) {
     return;
   }
-  LaunchGEMV(weights.output.data, weights.output.type,
-             scratch.decode.normed.data(), scratch.decode.logits.data(),
-             config.vocab_size, hidden, arena.stream);
+  if (IsGlimmerFp5(weights.output.type)) {
+    GlimmerFp5Rows(weights.output.data, scratch.decode.normed.data(),
+                   scratch.decode.logits.data(), 1, config.vocab_size, hidden,
+                   arena.stream, "output.weight");
+  } else {
+    LaunchGEMV(weights.output.data, weights.output.type,
+               scratch.decode.normed.data(), scratch.decode.logits.data(),
+               config.vocab_size, hidden, arena.stream);
+  }
   Require(LaunchGlimmerScaleSoftcap(scratch.decode.logits.data(),
                                     config.vocab_size, config.logit_scale,
                                     config.final_softcap, arena.stream));

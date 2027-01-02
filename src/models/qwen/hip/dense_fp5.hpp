@@ -26,7 +26,7 @@ namespace superroc::hip {
 [[nodiscard]] bool DenseLayerHasFp5(const models::QwenLayerWeights& layer);
 
 // The most rows one piece of DenseFp5Rows codes.
-inline constexpr std::size_t kDenseFp5Piece = 8;
+inline constexpr std::size_t kDenseFp5Piece = 32;
 
 // Replies. output[t * m + r] = row r of `weight` times input row t.
 // The input is coded to 8 bits in pieces of at most kDenseFp5Piece rows.

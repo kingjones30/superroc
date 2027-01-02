@@ -54,11 +54,12 @@ struct SpeculativeOptions {
 };
 
 [[nodiscard]] inline bool StrictLookupCanPropose(
-    const sampling::SamplingConfig& config, bool forced_token) noexcept {
+    const sampling::SamplingConfig& config, bool forced_token,
+    bool guard_can_force) noexcept {
   // The normal argmax test deliberately ignores a word ban and a loop
   // guard, either of which can start diverting tokens within a proposal.
   return !forced_token && config.can_use_unmodified_argmax() &&
-         !config.reasoning_loop_guard && !config.reasoning_word_ban;
+         !guard_can_force && !config.reasoning_word_ban;
 }
 
 inline void ValidateStrictLookup(const SpeculativeOptions& options,

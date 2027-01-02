@@ -107,6 +107,14 @@ void ApplyReasoningDefaults(const ReasoningOptions& defaults,
 /// tokens; 0 stands for a reply without a length.
 void LeaveRoomForAnswer(std::size_t reply_tokens, ReasoningOptions* request);
 
+/// For a request without a required format or call: a reply with a length has
+/// room for an answer even where nobody limits the thought, a part of it as
+/// above and half of one below 512 tokens. Where the reply may be a call, which
+/// can hold a whole file, up to 8192 tokens. A limit of the request itself
+/// stays, and so does a model that does not think.
+void ReserveAnswer(std::size_t reply_tokens, bool may_call,
+                   ReasoningOptions* request);
+
 /// Sets the thinking settings of a chat body to what `request` asks for, with
 /// `task` winning where both speak, and keeps every other template argument of
 /// either. One wish goes into one spelling, so a request and a task that use

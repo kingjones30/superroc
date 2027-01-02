@@ -150,6 +150,11 @@ void TestSplit() {
   const auto cut = SplitThoughts(spans, "<think>never done");
   Expect(cut.thought == "never done" && cut.after.empty(),
          "a thought that ran into the limit is all there is");
+  spans.reopens = true;
+  const auto two =
+      SplitThoughts(spans, "<think>one</think> and <think>two</think>Yes.");
+  Expect(two.thought == "one\ntwo" && two.after == "Yes.",
+         "behind two thoughts stands what follows the second");
 }
 
 void TestControls() {

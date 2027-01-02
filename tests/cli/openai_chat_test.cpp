@@ -24,6 +24,7 @@
 #include "src/cli/serve/stream_output.hpp"
 #include "src/core/json.hpp"
 #include "src/core/json_constraint.hpp"
+#include "src/core/thought_quotes.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
 #include "src/models/north/north_chat.hpp"
 #include "src/models/qwen/control_tokens.hpp"
@@ -6004,6 +6005,127 @@ void TestImageDetailAcceptsStandardValues() {
          "Responses refuses an unknown image detail with the accepted values");
 }
 
+// The scheduler marks an end of the thought that the thought only quotes. The
+// client reads the thought without the marks and the answer behind the real
+// end. Where a reply stopped without one, the last quoted end was meant.
+void TestQuotedThoughtEnd() {
+  const auto quoted = superroc::sampling::ThoughtQuotes::Marked("</think>");
+  struct Case {
+    std::vector<std::string> pieces;
+    std::string_view reasoning;
+    std::string_view content;
+    bool stopped;
+  };
+  const Case cases[] = {
+      {{"The `", quoted, "` tag", " ends it.", "\n</think>", "\n\n", "It ends",
+        " a thought."},
+       "The `</think>` tag ends it.",
+       "It ends a thought.",
+       true},
+      {{"The `", quoted, "\n\n", "It ends", " a thought."},
+       "The `",
+       "It ends a thought.",
+       true},
+      {{"The `", quoted, "` tag"}, "The `</think>` tag", "", false},
+  };
+  for (const auto& test : cases) {
+    for (const bool stream : {false, true}) {
+      FakeBackend backend;
+      backend.pieces = test.pieces;
+      if (!test.stopped)
+        backend.finish_reason = FakeBackend::FinishReason::kLength;
+      auto body = superroc::json::parse(R"({
+        "model":"test-model","messages":[{"role":"user","content":"hello"}]
+      })");
+      body["chat_template_kwargs"]["enable_thinking"] = true;
+      body["stream"] = stream;
+      const auto response =
+          superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+      Expect(response.status == 200, "the reply is accepted");
+      std::string reasoning;
+      std::string content;
+      const auto add = [&](const superroc::json::Value& message) {
+        reasoning += message.member_str("reasoning_content");
+        content += message.member_str("content");
+      };
+      if (stream) {
+        response.streaming_body([&](std::string_view chunk) {
+          if (!chunk.starts_with("data: {"))
+            return true;
+          const auto event = superroc::json::parse(chunk.substr(6));
+          for (const auto& choice : event.find("choices")->items())
+            if (const auto* delta = choice.find("delta"))
+              add(*delta);
+          return true;
+        });
+      } else {
+        const auto output = superroc::json::parse(response.body);
+        add(*output.find("choices")->items().front().find("message"));
+      }
+      Expect(content == test.content, "the answer stands behind the end");
+      // A stream has sent the text behind a quoted end as thought by then.
+      Expect(stream ? reasoning.starts_with(test.reasoning)
+                    : reasoning == test.reasoning,
+             "the thought comes without marks");
+      Expect(reasoning.find(quoted) == std::string::npos,
+             "no mark reaches the client");
+    }
+  }
+}
+
+// The same for a call that the thought only shows: none is made.
+void TestShownCallInThought() {
+  const auto shown = superroc::sampling::ThoughtQuotes::Marked("<tool_call>");
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.pieces = {"It looks like\n\n<tool",
+                      "_call" + shown.substr(10),
+                      "\n<function=look>\n</function>\n</tool_call>\n",
+                      "So.",
+                      "\n</think>",
+                      "\n\n",
+                      "It has tags."};
+    auto body = superroc::json::parse(R"({
+      "model":"test-model","messages":[{"role":"user","content":"hello"}],
+      "tools":[{"type":"function","function":{"name":"look",
+                "parameters":{"type":"object","properties":{}}}}]
+    })");
+    body["chat_template_kwargs"]["enable_thinking"] = true;
+    body["stream"] = stream;
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200, "the reply is accepted");
+    std::string reasoning;
+    std::string content;
+    bool called = false;
+    const auto add = [&](const superroc::json::Value& message) {
+      reasoning += message.member_str("reasoning_content");
+      content += message.member_str("content");
+      const auto* calls = message.find("tool_calls");
+      called |= calls != nullptr && !calls->items().empty();
+    };
+    if (stream) {
+      response.streaming_body([&](std::string_view chunk) {
+        if (!chunk.starts_with("data: {"))
+          return true;
+        const auto event = superroc::json::parse(chunk.substr(6));
+        for (const auto& choice : event.find("choices")->items())
+          if (const auto* delta = choice.find("delta"))
+            add(*delta);
+        return true;
+      });
+    } else {
+      const auto output = superroc::json::parse(response.body);
+      add(*output.find("choices")->items().front().find("message"));
+    }
+    Expect(!called, "a call that the thought shows is not made");
+    Expect(content == "It has tags.", "the answer stands behind the thought");
+    Expect(reasoning.starts_with("It looks like\n\n<tool_call>\n<function=look>"
+                                 "\n</function>\n</tool_call>\nSo."),
+           "the thought comes as the model wrote it: " + reasoning);
+  }
+}
+
 void TestTextOnlyBackendRefusesImagesBeforeReading() {
   FakeBackend backend;
   backend.image_support = false;
@@ -9617,6 +9739,165 @@ void TestFlintStreamsStringArguments() {
   }
 }
 
+void TestHy4StreamsStringArguments() {
+  // Hy4.1 Flash renders the Flint wire shape (<tool_call>NAME<arg_key>K
+  // </arg_key><arg_value>V</arg_value>...</tool_call>) and reports that
+  // dialect, so a long argument streams while it is written instead of
+  // arriving in one piece at the end.
+  using Format = superroc::sampling::JsonConstraint::ToolFormat;
+  const auto format = Format::kFlint;
+  const auto split = [](std::string_view text, std::size_t size) {
+    std::vector<std::string> pieces;
+    for (std::size_t i = 0; i < text.size(); i += size)
+      pieces.emplace_back(text.substr(i, size));
+    return pieces;
+  };
+  // About 300 tokens of argument text: words with spaces, no tag bytes.
+  std::string value;
+  for (int w = 0; w < 300; ++w) {
+    value += "token" + std::to_string(w % 97) + (w % 9 == 8 ? ". " : " ");
+  }
+  const std::string start =
+      "<tool_call>record<arg_key>text</arg_key><arg_value>";
+  const std::string full = start + value + "</arg_value></tool_call>";
+  auto expected = superroc::json::Value::object();
+  expected["text"] = value;
+  for (const int api : {0, 1, 2}) {
+    const auto whole = ToolBoundaryRequest({full}, format, api, false);
+    Expect(!whole.failed &&
+               whole.arguments == std::vector<std::string>{expected.dump()},
+           "buffered Hy4 arguments keep the whole text");
+    for (const int size : {1, 7, 19}) {
+      const auto streamed =
+          ToolBoundaryRequest(split(full, size), format, api, true);
+      Expect(!streamed.failed && streamed.content.empty() &&
+                 streamed.names == std::vector<std::string>{"record"} &&
+                 streamed.arguments == whole.arguments &&
+                 streamed.argument_deltas > 20,
+             "Hy4 split arguments stream while they are written");
+    }
+  }
+  // The model writes an outer tag first, with no line breaks between the
+  // framing tokens (the template strips them with {{- -}}):
+  // <tool_calls><tool_call>record<arg_key>text</arg_key><arg_value>V
+  // </arg_value></tool_call></tool_calls>
+  const std::string outer_open = "<tool_calls>";
+  const std::string outer_close = "</tool_calls>";
+  const std::string full_outer =
+      outer_open + start + value + "</arg_value></tool_call>" + outer_close;
+  const auto no_tag_text = [](const std::string& content) {
+    return content.find("<tool_calls>") == std::string::npos &&
+           content.find("</tool_calls>") == std::string::npos &&
+           content.find("<tool_call>") == std::string::npos &&
+           content.find("</tool_call>") == std::string::npos &&
+           content.find("<arg_key>") == std::string::npos &&
+           content.find("<arg_value>") == std::string::npos;
+  };
+  for (const int api : {0, 1, 2}) {
+    const auto whole = ToolBoundaryRequest({full_outer}, format, api, false);
+    Expect(!whole.failed &&
+               whole.arguments == std::vector<std::string>{expected.dump()} &&
+               whole.content.empty() && no_tag_text(whole.content),
+           "buffered Hy4 outer tag keeps the whole text");
+    for (const int size : {1, 7, 19}) {
+      const auto streamed =
+          ToolBoundaryRequest(split(full_outer, size), format, api, true);
+      Expect(!streamed.failed && streamed.content.empty() &&
+                 no_tag_text(streamed.content) &&
+                 streamed.names == std::vector<std::string>{"record"} &&
+                 streamed.arguments == whole.arguments &&
+                 streamed.argument_deltas > 20,
+             "Hy4 outer tag streams while it is written");
+    }
+  }
+  // By default the model thinks first: <think>...</think> stands before (a).
+  const std::string thought = "<think>Let me run that.</think>";
+  const std::string full_thought = thought + full_outer;
+  using Initial = FakeBackend::InitialOutputState;
+  for (const int api : {0, 1, 2}) {
+    const auto whole = ToolBoundaryRequest({full_thought}, format, api, false,
+                                           Initial::kReasoning);
+    Expect(!whole.failed &&
+               whole.arguments == std::vector<std::string>{expected.dump()} &&
+               whole.content.empty() && no_tag_text(whole.content) &&
+               whole.content.find("<think>") == std::string::npos,
+           "buffered Hy4 thought plus outer tag keeps the whole text");
+    for (const int size : {1, 7, 19}) {
+      const auto streamed = ToolBoundaryRequest(
+          split(full_thought, size), format, api, true, Initial::kReasoning);
+      Expect(!streamed.failed && streamed.content.empty() &&
+                 no_tag_text(streamed.content) &&
+                 streamed.content.find("<think>") == std::string::npos &&
+                 streamed.names == std::vector<std::string>{"record"} &&
+                 streamed.arguments == whole.arguments &&
+                 streamed.argument_deltas > 20,
+             "Hy4 thought plus outer tag streams while it is written");
+    }
+  }
+  // Outer tag with two calls: the long call plus a bare noop.
+  const std::string full_two = outer_open + start + value +
+                               "</arg_value></tool_call>" +
+                               "<tool_call>noop</tool_call>" + outer_close;
+  for (const int api : {0, 1, 2}) {
+    const auto whole = ToolBoundaryRequest({full_two}, format, api, false);
+    Expect(!whole.failed &&
+               whole.names == std::vector<std::string>{"record", "noop"} &&
+               whole.arguments ==
+                   std::vector<std::string>{expected.dump(), "{}"} &&
+               whole.content.empty() && no_tag_text(whole.content),
+           "buffered Hy4 outer tag keeps both calls");
+    for (const int size : {1, 7, 19}) {
+      const auto streamed =
+          ToolBoundaryRequest(split(full_two, size), format, api, true);
+      Expect(!streamed.failed && streamed.content.empty() &&
+                 no_tag_text(streamed.content) &&
+                 streamed.names == whole.names &&
+                 streamed.arguments == whole.arguments &&
+                 streamed.argument_deltas > 20,
+             "Hy4 outer tag streams both calls while they are written");
+    }
+  }
+  // A sentence in front of the outer tag stays, the tag goes with the call.
+  const std::string prose = "I will write that down now.";
+  // An outer tag without a call is text, also when it ends the reply.
+  const std::string lone = "The tag <tool_calls> opens a list.";
+  for (const int api : {0, 1, 2}) {
+    const auto whole =
+        ToolBoundaryRequest({prose + full_outer}, format, api, false);
+    Expect(!whole.failed && whole.content == prose &&
+               whole.arguments == std::vector<std::string>{expected.dump()},
+           "buffered Hy4 call behind a sentence keeps the sentence alone");
+    const auto inside =
+        ToolBoundaryRequest({"<think>I call it." + full_outer}, format, api,
+                            false, Initial::kReasoning);
+    Expect(!inside.failed && inside.content.empty() &&
+               inside.arguments == std::vector<std::string>{expected.dump()},
+           "buffered Hy4 call inside an open thought is a call");
+    const auto text = ToolBoundaryRequest({lone}, format, api, false);
+    Expect(!text.failed && text.names.empty() && text.content == lone,
+           "buffered Hy4 outer tag without a call is text");
+    for (const int size : {1, 7, 19}) {
+      const auto streamed = ToolBoundaryRequest(split(prose + full_outer, size),
+                                                format, api, true);
+      Expect(!streamed.failed && streamed.content == prose &&
+                 streamed.names == std::vector<std::string>{"record"} &&
+                 streamed.arguments == whole.arguments &&
+                 streamed.argument_deltas > 20,
+             "Hy4 call behind a sentence streams without tag text");
+      const auto thought_call =
+          ToolBoundaryRequest(split("<think>I call it." + full_outer, size),
+                              format, api, true, Initial::kReasoning);
+      Expect(!thought_call.failed && thought_call.content.empty() &&
+                 thought_call.arguments == whole.arguments,
+             "Hy4 call inside an open thought streams as a call");
+      const auto plain =
+          ToolBoundaryRequest(split(lone, size), format, api, true);
+      Expect(!plain.failed && plain.names.empty() && plain.content == lone,
+             "Hy4 outer tag without a call streams as text");
+    }
+  }
+}
+
 void TestFlintCallMarkersInsideStringArguments() {
   using Constraint = superroc::sampling::JsonConstraint;
   const auto format = Constraint::ToolFormat::kFlint;
@@ -10834,6 +11115,833 @@ void TestGemma4OrdinaryQuotes() {
   }
 }
 
+void TestGemma4StrayDelimiterAndBareValue() {
+  // A doubled string delimiter carries no content, and a string value the
+  // model leaves without delimiters still reads as a string. Whole reply and
+  // streamed in pieces of 1, 7 and all characters.
+  const std::string todo_tools =
+      R"([{"type":"function","function":{"name":"todo_write","parameters":{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string"}}}}},"required":["todos"]}}}])";
+  const std::string edit_tools =
+      R"([{"type":"function","function":{"name":"edit_file","parameters":{"type":"object","properties":{"new_string":{"type":"string"},"old_string":{"type":"string"},"path":{"type":"string"}},"required":["new_string","old_string","path"]}}}])";
+  struct Case {
+    std::string tools;
+    std::string raw;
+    std::string name;
+    std::string arguments;
+  };
+  const std::string doubled =
+      "<|tool_call>call:todo_write{todos:[{content:<|\"|>Implement "
+      "gen_data.py<|\"|>,status:<|\"|>in_progress<|\"|>},{content:<|\"|>"
+      "Generate final files and commit to git<|\"|>,status:<|\"|>pending"
+      "<|\"|><|\"|>}]}<tool_call|>";
+  const std::string doubled_arguments =
+      R"({"todos":[{"content":"Implement gen_data.py","status":"in_progress"},{"content":"Generate final files and commit to git","status":"pending"}]})";
+  std::vector<Case> cases = {
+      {todo_tools, doubled, "todo_write", doubled_arguments}};
+  for (const std::string value : {"let x = 1;", "for (let i = 0; i < n; i++) {",
+                                  "function f() {}", "try {", "new Map()"}) {
+    const std::string raw =
+        "<|tool_call>call:edit_file{new_string:" + value +
+        ",old_string:<|\"|>a<|\"|>,path:<|\"|>b.js<|\"|>}<tool_call|>";
+    const std::string arguments =
+        "{\"new_string\":" + superroc::json::Value(value).dump() +
+        ",\"old_string\":\"a\",\"path\":\"b.js\"}";
+    cases.push_back({edit_tools, raw, "edit_file", arguments});
+  }
+  const auto split = [](const std::string& raw, std::size_t width) {
+    std::vector<std::string> pieces;
+    for (std::size_t at = 0; at < raw.size(); at += width)
+      pieces.push_back(raw.substr(at, width));
+    return pieces;
+  };
+  for (const auto& item : cases) {
+    for (int mode = 0; mode < 4; ++mode) {
+      FakeBackend backend;
+      backend.native_tools = true;
+      backend.gemma4_channels = true;
+      backend.initial_output_state_override =
+          FakeBackend::InitialOutputState::kContent;
+      const bool stream = mode != 0;
+      if (mode == 0)
+        backend.pieces = {item.raw};
+      else if (mode == 1)
+        backend.pieces = split(item.raw, 1);
+      else if (mode == 2)
+        backend.pieces = split(item.raw, 7);
+      else
+        backend.pieces = {item.raw};
+      auto body = superroc::json::parse(
+          R"({"model":"test-model","messages":[{"role":"user","content":"go"}]})");
+      body["tools"] = superroc::json::parse(item.tools);
+      body["stream"] = stream;
+      const auto response =
+          superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+      Expect(response.status == 200, "the request is accepted");
+      std::string content;
+      std::vector<superroc::json::Value> calls;
+      std::string finish;
+      if (!stream) {
+        const auto output = superroc::json::parse(response.body);
+        const auto& choice = output.find("choices")->items()[0];
+        finish = choice.member_str("finish_reason");
+        const auto& message = *choice.find("message");
+        content = message.member_str("content");
+        if (const auto* found = message.find("tool_calls"))
+          calls.assign(found->items().begin(), found->items().end());
+      } else {
+        std::string output;
+        response.streaming_body([&](std::string_view part) {
+          output += part;
+          return true;
+        });
+        std::size_t cursor = 0;
+        while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+          const auto begin = cursor + 6;
+          cursor = output.find('\n', begin);
+          const auto payload = output.substr(begin, cursor - begin);
+          if (payload == "[DONE]")
+            break;
+          const auto event = superroc::json::parse(payload);
+          const auto* choices = event.find("choices");
+          if (!choices || choices->empty())
+            continue;
+          const auto& choice = choices->items()[0];
+          if (!choice.member_str("finish_reason").empty())
+            finish = choice.member_str("finish_reason");
+          const auto* delta = choice.find("delta");
+          if (!delta)
+            continue;
+          content += delta->member_str("content");
+          if (const auto* found = delta->find("tool_calls"))
+            AppendToolDeltas(calls, *found, true);
+        }
+      }
+      const std::string where =
+          " mode " + std::to_string(mode) + " raw [" + item.raw + "]";
+      Expect(finish == "tool_calls" && calls.size() == 1 && content.empty(),
+             "a repaired call is a call, no content:" + where + " finish [" +
+                 finish + "] calls " + std::to_string(calls.size()) +
+                 " content [" + content + "]");
+      if (calls.size() == 1) {
+        const auto& function = *calls[0].find("function");
+        Expect(function.member_str("name") == item.name,
+               "repaired call name:" + where + " gave [" +
+                   function.member_str("name") + "]");
+        Expect(function.member_str("arguments") == item.arguments,
+               "repaired call arguments:" + where + " gave [" +
+                   function.member_str("arguments") + "] expected [" +
+                   item.arguments + "]");
+        Expect(content.find(item.name) == std::string::npos,
+               "no call text in content:" + where);
+      }
+    }
+  }
+}
+
+void TestGemma4ChannelOpenerAndCloser() {
+  // A call that opens with the channel tag or closes with the channel end tag
+  // still reads when its name is offered. Whole reply and streamed in pieces
+  // of 1, 7 and all characters. An unknown name and an example in a code
+  // span stay text.
+  const std::string tools =
+      R"([{"type":"function","function":{"name":"ask_user_question","parameters":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question","options"]}}}])";
+  const std::string arguments = R"({"options":["a","b"],"question":"q?"})";
+  const std::string opener =
+      "Here is your quiz.<|channel>call:ask_user_question{options:["
+      "<|\"|>a<|\"|>,<|\"|>b<|\"|>],question:<|\"|>q?<|\"|>}<tool_call|>";
+  const std::string closer =
+      "<|tool_call>call:ask_user_question{options:[<|\"|>a<|\"|>,"
+      "<|\"|>b<|\"|>],question:<|\"|>q?<|\"|>}<channel|>";
+  const auto split = [](const std::string& raw, std::size_t width) {
+    std::vector<std::string> pieces;
+    for (std::size_t at = 0; at < raw.size(); at += width)
+      pieces.push_back(raw.substr(at, width));
+    return pieces;
+  };
+  struct Positive {
+    std::string raw;
+    std::string content;
+  };
+  for (const auto& item :
+       {Positive{opener, "Here is your quiz."}, Positive{closer, ""}}) {
+    for (int mode = 0; mode < 4; ++mode) {
+      FakeBackend backend;
+      backend.native_tools = true;
+      backend.gemma4_channels = true;
+      backend.initial_output_state_override =
+          FakeBackend::InitialOutputState::kContent;
+      const bool stream = mode != 0;
+      if (mode == 0)
+        backend.pieces = {item.raw};
+      else if (mode == 1)
+        backend.pieces = split(item.raw, 1);
+      else if (mode == 2)
+        backend.pieces = split(item.raw, 7);
+      else
+        backend.pieces = {item.raw};
+      auto body = superroc::json::parse(
+          R"({"model":"test-model","messages":[{"role":"user","content":"go"}]})");
+      body["tools"] = superroc::json::parse(tools);
+      body["stream"] = stream;
+      const auto response =
+          superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+      Expect(response.status == 200, "the request is accepted");
+      std::string content;
+      std::vector<superroc::json::Value> calls;
+      std::string finish;
+      if (!stream) {
+        const auto output = superroc::json::parse(response.body);
+        const auto& choice = output.find("choices")->items()[0];
+        finish = choice.member_str("finish_reason");
+        const auto& message = *choice.find("message");
+        content = message.member_str("content");
+        if (const auto* found = message.find("tool_calls"))
+          calls.assign(found->items().begin(), found->items().end());
+      } else {
+        std::string output;
+        response.streaming_body([&](std::string_view part) {
+          output += part;
+          return true;
+        });
+        std::size_t cursor = 0;
+        while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+          const auto begin = cursor + 6;
+          cursor = output.find('\n', begin);
+          const auto payload = output.substr(begin, cursor - begin);
+          if (payload == "[DONE]")
+            break;
+          const auto event = superroc::json::parse(payload);
+          const auto* choices = event.find("choices");
+          if (!choices || choices->empty())
+            continue;
+          const auto& choice = choices->items()[0];
+          if (!choice.member_str("finish_reason").empty())
+            finish = choice.member_str("finish_reason");
+          const auto* delta = choice.find("delta");
+          if (!delta)
+            continue;
+          content += delta->member_str("content");
+          if (const auto* found = delta->find("tool_calls"))
+            AppendToolDeltas(calls, *found, true);
+        }
+      }
+      const std::string where =
+          " mode " + std::to_string(mode) + " raw [" + item.raw + "]";
+      Expect(finish == "tool_calls" && calls.size() == 1 &&
+                 content == item.content,
+             "a channel call is a call:" + where + " finish [" + finish +
+                 "] calls " + std::to_string(calls.size()) + " content [" +
+                 content + "]");
+      if (calls.size() == 1) {
+        const auto& function = *calls[0].find("function");
+        Expect(function.member_str("name") == "ask_user_question",
+               "channel call name:" + where);
+        Expect(function.member_str("arguments") == arguments,
+               "channel call arguments:" + where + " gave [" +
+                   function.member_str("arguments") + "]");
+        Expect(content.find("ask_user_question") == std::string::npos,
+               "no call text in content:" + where);
+      }
+    }
+  }
+  for (const std::string& raw :
+       {"<|channel>call:unknown_tool{question:<|\"|>q?<|\"|>}<tool_call|>",
+        "`<|channel>call:ask_user_question{options:[<|\"|>a<|\"|>,"
+        "<|\"|>b<|\"|>],question:<|\"|>q?<|\"|>}<tool_call|>`"}) {
+    FakeBackend backend;
+    backend.native_tools = true;
+    backend.gemma4_channels = true;
+    backend.initial_output_state_override =
+        FakeBackend::InitialOutputState::kContent;
+    backend.pieces = {raw};
+    auto body = superroc::json::parse(
+        R"({"model":"test-model","messages":[{"role":"user","content":"go"}]})");
+    body["tools"] = superroc::json::parse(tools);
+    body["stream"] = false;
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200, "the request is accepted");
+    const auto output = superroc::json::parse(response.body);
+    const auto& message = *output.find("choices")->items()[0].find("message");
+    const bool has_calls = message.find("tool_calls") != nullptr;
+    Expect(!has_calls, "a channel block without an offered name stays text");
+  }
+}
+
+void TestGemma4ToolCallEnvelopeUnwrap() {
+  // `call:tool_call{args:{...},id:REAL}` reads as REAL with the inner args
+  // when tool_call is not offered and REAL is. Whole reply and streamed in
+  // pieces of 1, 7 and all characters. When tool_call is offered it stays,
+  // and an example in a code span stays text.
+  const std::string query = "press or legs";
+  const std::string inner =
+      "{\"query\":" + superroc::json::Value(query).dump() + "}";
+  const std::string raw = "<|tool_call>call:tool_call{args:{query:\"" + query +
+                          "\"},id:<|\"|>memory_search<|\"|>}<tool_call|>";
+  const std::string memory_tools =
+      R"([{"type":"function","function":{"name":"memory_search","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}])";
+  const std::string both_tools =
+      R"([{"type":"function","function":{"name":"memory_search","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},{"type":"function","function":{"name":"tool_call","parameters":{"type":"object","properties":{"args":{"type":"object"},"id":{"type":"string"}}}}}])";
+  const auto split = [](const std::string& text, std::size_t width) {
+    std::vector<std::string> pieces;
+    for (std::size_t at = 0; at < text.size(); at += width)
+      pieces.push_back(text.substr(at, width));
+    return pieces;
+  };
+  for (int mode = 0; mode < 4; ++mode) {
+    FakeBackend backend;
+    backend.native_tools = true;
+    backend.gemma4_channels = true;
+    backend.initial_output_state_override =
+        FakeBackend::InitialOutputState::kContent;
+    const bool stream = mode != 0;
+    if (mode == 0)
+      backend.pieces = {raw};
+    else if (mode == 1)
+      backend.pieces = split(raw, 1);
+    else if (mode == 2)
+      backend.pieces = split(raw, 7);
+    else
+      backend.pieces = {raw};
+    auto body = superroc::json::parse(
+        R"({"model":"test-model","messages":[{"role":"user","content":"go"}]})");
+    body["tools"] = superroc::json::parse(memory_tools);
+    body["stream"] = stream;
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200, "the request is accepted");
+    std::string content;
+    std::vector<superroc::json::Value> calls;
+    std::string finish;
+    if (!stream) {
+      const auto output = superroc::json::parse(response.body);
+      const auto& choice = output.find("choices")->items()[0];
+      finish = choice.member_str("finish_reason");
+      const auto& message = *choice.find("message");
+      content = message.member_str("content");
+      if (const auto* found = message.find("tool_calls"))
+        calls.assign(found->items().begin(), found->items().end());
+    } else {
+      std::string output;
+      response.streaming_body([&](std::string_view part) {
+        output += part;
+        return true;
+      });
+      std::size_t cursor = 0;
+      while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+        const auto begin = cursor + 6;
+        cursor = output.find('\n', begin);
+        const auto payload = output.substr(begin, cursor - begin);
+        if (payload == "[DONE]")
+          break;
+        const auto event = superroc::json::parse(payload);
+        const auto* choices = event.find("choices");
+        if (!choices || choices->empty())
+          continue;
+        const auto& choice = choices->items()[0];
+        if (!choice.member_str("finish_reason").empty())
+          finish = choice.member_str("finish_reason");
+        const auto* delta = choice.find("delta");
+        if (!delta)
+          continue;
+        content += delta->member_str("content");
+        if (const auto* found = delta->find("tool_calls"))
+          AppendToolDeltas(calls, *found, true);
+      }
+    }
+    const std::string where = " mode " + std::to_string(mode);
+    Expect(finish == "tool_calls" && calls.size() == 1 && content.empty(),
+           "an envelope unwraps:" + where + " finish [" + finish + "] calls " +
+               std::to_string(calls.size()) + " content [" + content + "]");
+    if (calls.size() == 1) {
+      const auto& function = *calls[0].find("function");
+      Expect(function.member_str("name") == "memory_search",
+             "envelope name:" + where);
+      Expect(function.member_str("arguments") == inner,
+             "envelope arguments:" + where + " gave [" +
+                 function.member_str("arguments") + "] expected [" + inner +
+                 "]");
+    }
+  }
+}
+
+void TestQwenQuotedCallsStayInsideValues() {
+  // A value on lines of its own may hold a whole quoted call. Whole reply
+  // and streamed in pieces of 1, 7 and all characters: the call arrives
+  // with the right name and arguments, nothing of the call in `content`.
+  const std::string nested_value =
+      "example transcript:\n<tool_call>\n<function=write_file>\n"
+      "<parameter=path>\nx.txt\n</parameter>\n</function>\n</tool_call>\n"
+      "after block";
+  const std::string json_value =
+      "riga plain iniziale\n</function>\n"
+      "<tool_call>{\"name\":\"x\",\"arguments\":{\"a\":1}}</tool_call>\n"
+      "<parameter=body>innestato</parameter>\nriga plain finale";
+  const std::string quoted_with_tags =
+      "<tool_call>\n<function=demo>\n<parameter=x>\n1\n</parameter>\n"
+      "</function>\n</tool_call>";
+  const std::string quoted_bare =
+      "<function=demo>\n<parameter=x>\n1\n</parameter>\n</function>";
+  struct Case {
+    std::string tools;
+    std::string raw;
+    std::string name;
+    std::string arguments;
+  };
+  const auto string_tools = [](std::string_view name,
+                               std::vector<std::string_view> properties) {
+    std::string tools = R"([{"type":"function","function":{"name":")" +
+                        std::string(name) +
+                        R"(","parameters":{"type":"object","properties":{)";
+    bool first = true;
+    std::string required;
+    for (const auto property : properties) {
+      if (!first) {
+        tools += ",";
+        required += ",";
+      }
+      first = false;
+      tools += "\"" + std::string(property) + R"(":{"type":"string"})";
+      required += "\"" + std::string(property) + "\"";
+    }
+    return tools + R"(},"required":[)" + required + "]}}}]";
+  };
+  const auto call_for = [](std::string_view name, std::string_view parameter,
+                           const std::string& value) {
+    return "<tool_call>\n<function=" + std::string(name) +
+           ">\n<parameter=" + std::string(parameter) + ">\n" + value +
+           "\n</parameter>\n</function>\n</tool_call>";
+  };
+  const auto arguments_for =
+      [](const std::vector<std::pair<std::string, std::string>>& values) {
+        std::string arguments = "{";
+        bool first = true;
+        for (const auto& [name, value] : values) {
+          if (!first)
+            arguments += ",";
+          first = false;
+          arguments +=
+              "\"" + name + "\":" + superroc::json::Value(value).dump();
+        }
+        return arguments + "}";
+      };
+  const std::vector<Case> cases = {
+      {string_tools("write_file", {"content"}),
+       call_for("write_file", "content", nested_value), "write_file",
+       arguments_for({{"content", nested_value}})},
+      {string_tools("write", {"path", "content"}),
+       "<tool_call>\n<function=write>\n<parameter=path>\n/p\n</parameter>\n"
+       "<parameter=content>\n</function></tool_call>\n</parameter>\n"
+       "</function>\n</tool_call>",
+       "write",
+       arguments_for({{"path", "/p"}, {"content", "</function></tool_call>"}})},
+      {string_tools("write_fixture", {"body"}),
+       call_for("write_fixture", "body", json_value), "write_fixture",
+       arguments_for({{"body", json_value}})},
+      {string_tools("save", {"text"}),
+       call_for(
+           "save", "text",
+           "# Notes\n\n```xml\n" + quoted_with_tags + "\n```\n\nEnd of notes."),
+       "save",
+       arguments_for({{"text", "# Notes\n\n```xml\n" + quoted_with_tags +
+                                   "\n```\n\nEnd of notes."}})},
+      {string_tools("save", {"text"}),
+       call_for("save", "text",
+                "# Notes\n\n```xml\n" + quoted_bare + "\n```\n\nEnd of notes."),
+       "save",
+       arguments_for({{"text", "# Notes\n\n```xml\n" + quoted_bare +
+                                   "\n```\n\nEnd of notes."}})},
+  };
+  const auto split = [](const std::string& raw, std::size_t width) {
+    std::vector<std::string> pieces;
+    for (std::size_t at = 0; at < raw.size(); at += width)
+      pieces.push_back(raw.substr(at, width));
+    return pieces;
+  };
+  for (const auto& item : cases) {
+    for (int mode = 0; mode < 4; ++mode) {
+      {
+        FakeBackend backend;
+        backend.initial_output_state_override =
+            FakeBackend::InitialOutputState::kContent;
+        const bool stream = mode != 0;
+        if (mode == 0)
+          backend.pieces = {item.raw};
+        else if (mode == 1)
+          backend.pieces = split(item.raw, 1);
+        else if (mode == 2)
+          backend.pieces = split(item.raw, 7);
+        else
+          backend.pieces = {item.raw};
+        auto body = superroc::json::parse(
+            R"({"model":"test-model","messages":[{"role":"user","content":"go"}]})");
+        body["tools"] = superroc::json::parse(item.tools);
+        body["stream"] = stream;
+        const auto response =
+            superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+        Expect(response.status == 200, "the request is accepted");
+        std::string content;
+        std::vector<superroc::json::Value> calls;
+        std::string finish;
+        if (!stream) {
+          const auto output = superroc::json::parse(response.body);
+          const auto& choice = output.find("choices")->items()[0];
+          finish = choice.member_str("finish_reason");
+          const auto& message = *choice.find("message");
+          content = message.member_str("content");
+          if (const auto* found = message.find("tool_calls"))
+            calls.assign(found->items().begin(), found->items().end());
+        } else {
+          std::string output;
+          response.streaming_body([&](std::string_view part) {
+            output += part;
+            return true;
+          });
+          std::size_t cursor = 0;
+          while ((cursor = output.find("data: ", cursor)) !=
+                 std::string::npos) {
+            const auto begin = cursor + 6;
+            cursor = output.find('\n', begin);
+            const auto payload = output.substr(begin, cursor - begin);
+            if (payload == "[DONE]")
+              break;
+            const auto event = superroc::json::parse(payload);
+            const auto* choices = event.find("choices");
+            if (!choices || choices->empty())
+              continue;
+            const auto& choice = choices->items()[0];
+            if (!choice.member_str("finish_reason").empty())
+              finish = choice.member_str("finish_reason");
+            const auto* delta = choice.find("delta");
+            if (!delta)
+              continue;
+            content += delta->member_str("content");
+            if (const auto* found = delta->find("tool_calls"))
+              AppendToolDeltas(calls, *found, true);
+          }
+        }
+        const std::string where =
+            " mode " + std::to_string(mode) + " raw [" + item.raw + "]";
+        Expect(finish == "tool_calls" && calls.size() == 1 && content.empty(),
+               "a quoted call is a call, no content:" + where + " finish [" +
+                   finish + "] calls " + std::to_string(calls.size()) +
+                   " content [" + content + "]");
+        if (calls.size() == 1) {
+          const auto* function = calls[0].find("function");
+          Expect(function, "the call has a function");
+          if (!function)
+            continue;
+          Expect(function->member_str("name") == item.name,
+                 "quoted call name:" + where + " gave [" +
+                     function->member_str("name") + "]");
+          Expect(function->member_str("arguments") == item.arguments,
+                 "quoted call arguments:" + where + " gave [" +
+                     function->member_str("arguments") + "] expected [" +
+                     item.arguments + "]");
+        }
+      }
+    }
+  }
+  // A quoted call that never closes stays open while streaming; on a
+  // finished reply the old reading still wins when it gives a complete call.
+  {
+    FakeBackend backend;
+    backend.initial_output_state_override =
+        FakeBackend::InitialOutputState::kContent;
+    backend.pieces = {
+        "<tool_call>\n<function=f>\n<parameter=a>\n<function=x>\n"
+        "<parameter=y>\nz\n</parameter>\n</function>\n</tool_call>"};
+    auto body = superroc::json::parse(
+        R"({"model":"test-model","messages":[{"role":"user","content":"go"}]})");
+    body["tools"] = superroc::json::parse(string_tools("f", {"a"}));
+    body["stream"] = false;
+    const auto response =
+        superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200, "the request is accepted");
+    const auto output = superroc::json::parse(response.body);
+    const auto& message = *output.find("choices")->items()[0].find("message");
+    const auto* found = message.find("tool_calls");
+    Expect(found && found->items().size() == 1,
+           "an unclosed quoted call reads with the old rule when finished");
+    if (found && found->items().size() == 1) {
+      const auto& function = *found->items()[0].find("function");
+      Expect(function.member_str("name") == "f", "old rule call name");
+      Expect(function.member_str("arguments") ==
+                 arguments_for({{"a", "<function=x>\n<parameter=y>\nz"}}),
+             "old rule call arguments");
+    }
+  }
+}
+
+void TestQwenStrayThinkEnd() {
+  // A stray `</think>` at the very start of the answer goes with the blank
+  // lines behind it; anywhere else it stays. Thinking off: the reply never
+  // opened a thought. Thinking on: the thought already ended at the first
+  // tag, so a second one right behind it goes too. Whole reply and streamed
+  // in pieces of 1, 7 and all characters.
+  struct Case {
+    std::string raw;
+    bool thinking;
+    std::string reasoning;
+    std::string content;
+  };
+  const std::vector<Case> cases = {
+      {"</think>\n\nThe tag is here.", false, "", "The tag is here."},
+      {"   </think>\n\nThe tag is here.", false, "", "The tag is here."},
+      {"\n\t </think>\nThe tag is here.", false, "", "The tag is here."},
+      {"0</think>3", false, "", "0</think>3"},
+      {"0</think>Wait, let me reconsider.", false, "",
+       "0</think>Wait, let me reconsider."},
+      {"Answer </think> tail.", false, "", "Answer </think> tail."},
+      {"</think>Rest.", false, "", "Rest."},
+      {"Some thought</think></think>\n\nThe answer.", true, "Some thought",
+       "The answer."},
+      {"Some thought</think>   </think>\n\nThe answer.", true, "Some thought",
+       "The answer."},
+      {"Some thought</think>\n  \n</think>\n\nThe answer.", true,
+       "Some thought", "The answer."},
+      {"Some thought</think>The answer.", true, "Some thought", "The answer."},
+      {"Some thought</think>The answer </think> tail.", true, "Some thought",
+       "The answer </think> tail."},
+  };
+  const auto split = [](const std::string& raw, std::size_t width) {
+    std::vector<std::string> pieces;
+    for (std::size_t at = 0; at < raw.size(); at += width)
+      pieces.push_back(raw.substr(at, width));
+    return pieces;
+  };
+  for (const auto& item : cases) {
+    for (int mode = 0; mode < 4; ++mode) {
+      FakeBackend backend;
+      const bool stream = mode != 0;
+      if (mode == 0)
+        backend.pieces = {item.raw};
+      else if (mode == 1)
+        backend.pieces = split(item.raw, 1);
+      else if (mode == 2)
+        backend.pieces = split(item.raw, 7);
+      else
+        backend.pieces = {item.raw};
+      auto body = superroc::json::parse(
+          R"({"model":"test-model","messages":[{"role":"user","content":"go"}]})");
+      if (item.thinking)
+        body["chat_template_kwargs"]["enable_thinking"] = true;
+      body["stream"] = stream;
+      const auto response =
+          superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+      Expect(response.status == 200, "the request is accepted");
+      std::string reasoning;
+      std::string content;
+      std::string finish;
+      std::vector<superroc::json::Value> calls;
+      if (!stream) {
+        const auto output = superroc::json::parse(response.body);
+        const auto* choices = output.find("choices");
+        Expect(choices && !choices->empty(), "the reply has choices");
+        if (!choices || choices->empty())
+          continue;
+        const auto& choice = choices->items()[0];
+        finish = choice.member_str("finish_reason");
+        const auto* message = choice.find("message");
+        Expect(message, "the reply has a message");
+        if (!message)
+          continue;
+        reasoning = message->member_str("reasoning_content");
+        content = message->member_str("content");
+        if (const auto* found = message->find("tool_calls"))
+          calls.assign(found->items().begin(), found->items().end());
+      } else {
+        std::string output;
+        response.streaming_body([&](std::string_view part) {
+          output += part;
+          return true;
+        });
+        std::size_t cursor = 0;
+        while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+          const auto begin = cursor + 6;
+          cursor = output.find('\n', begin);
+          const auto payload = output.substr(begin, cursor - begin);
+          if (payload == "[DONE]")
+            break;
+          const auto event = superroc::json::parse(payload);
+          const auto* choices = event.find("choices");
+          if (!choices || choices->empty())
+            continue;
+          const auto& choice = choices->items()[0];
+          if (!choice.member_str("finish_reason").empty())
+            finish = choice.member_str("finish_reason");
+          const auto* delta = choice.find("delta");
+          if (!delta)
+            continue;
+          reasoning += delta->member_str("reasoning_content");
+          content += delta->member_str("content");
+        }
+      }
+      const std::string where =
+          " mode " + std::to_string(mode) + " raw [" + item.raw + "]";
+      Expect(finish == "stop" && calls.empty(), "no call, reply stops" + where);
+      Expect(reasoning == item.reasoning, "thought stands as written:" + where +
+                                              " gave [" + reasoning + "]");
+      Expect(content == item.content, "stray tag handling:" + where +
+                                          " gave [" + content + "] expected [" +
+                                          item.content + "]");
+    }
+  }
+}
+
+void TestQwenBareFunctionCall() {
+  // A `<function=NAME>...</function>` block without the outer opener is a
+  // call when it stands at the start of the answer (or right behind the end
+  // of the thought), names an offered tool and closes with `</function>`
+  // (a `</tool_call>` right behind it is swallowed). Anywhere else, inside
+  // a code block or with another name, it stays text. Whole
+  // reply and streamed in pieces of 1, 7 and all characters.
+  const std::string tools =
+      R"([{"type":"function","function":{"name":"look","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}])";
+  struct Case {
+    std::string raw;
+    bool thinking;
+    std::string reasoning;
+    std::string content;
+    std::string name;
+    std::string arguments;
+  };
+  const std::string call =
+      "<function=look>\n<parameter=city>\nOslo\n</parameter>\n</function>";
+  const std::string args = R"({"city":"Oslo"})";
+  const std::vector<Case> cases = {
+      {call, false, "", "", "look", args},
+      {call + "\n</tool_call>", false, "", "", "look", args},
+      {"Thinking.</think>\n\n" + call, true, "Thinking.", "", "look", args},
+      {"Thinking.</think>\n\n" + call + "\n</tool_call>", true, "Thinking.", "",
+       "look", args},
+      {"Hello " + call, false, "", "Hello " + call, "", ""},
+      {"<function=other>\n<parameter=city>\nOslo\n</parameter>\n</function>",
+       false, "",
+       "<function=other>\n<parameter=city>\nOslo\n</parameter>\n"
+       "</function>",
+       "", ""},
+      {"```\n" + call + "\n```", false, "", "```\n" + call + "\n```", "", ""},
+      {"<function=look><parameter=city>Oslo</parameter></function>", false, "",
+       "<function=look><parameter=city>Oslo</parameter></function>", "", ""},
+      {"</think>\n\n" + call, false, "", "", "look", args},
+      {"Thinking.</think>\n\n</think>\n\n" + call, true, "Thinking.", "",
+       "look", args},
+      {"</think>\n\nOslo is calm.", false, "", "Oslo is calm.", "", ""},
+  };
+  const auto split = [](const std::string& raw, std::size_t width) {
+    std::vector<std::string> pieces;
+    for (std::size_t at = 0; at < raw.size(); at += width)
+      pieces.push_back(raw.substr(at, width));
+    return pieces;
+  };
+  for (const auto& item : cases) {
+    for (int mode = 0; mode < 4; ++mode) {
+      FakeBackend backend;
+      const bool stream = mode != 0;
+      if (mode == 0)
+        backend.pieces = {item.raw};
+      else if (mode == 1)
+        backend.pieces = split(item.raw, 1);
+      else if (mode == 2)
+        backend.pieces = split(item.raw, 7);
+      else
+        backend.pieces = {item.raw};
+      auto body = superroc::json::parse(
+          R"({"model":"test-model","messages":[{"role":"user","content":"go"}]})");
+      body["tools"] = superroc::json::parse(tools);
+      if (item.thinking)
+        body["chat_template_kwargs"]["enable_thinking"] = true;
+      body["stream"] = stream;
+      const auto response =
+          superroc::server::HandleOpenAiChat(Request(body.dump()), backend);
+      Expect(response.status == 200, "the request is accepted");
+      std::string reasoning;
+      std::string content;
+      std::string finish;
+      std::vector<superroc::json::Value> calls;
+      if (!stream) {
+        const auto output = superroc::json::parse(response.body);
+        const auto* choices = output.find("choices");
+        Expect(choices && !choices->empty(), "the reply has choices");
+        if (!choices || choices->empty())
+          continue;
+        const auto& choice = choices->items()[0];
+        finish = choice.member_str("finish_reason");
+        const auto* message = choice.find("message");
+        Expect(message, "the reply has a message");
+        if (!message)
+          continue;
+        reasoning = message->member_str("reasoning_content");
+        content = message->member_str("content");
+        if (const auto* found = message->find("tool_calls"))
+          calls.assign(found->items().begin(), found->items().end());
+      } else {
+        std::string output;
+        response.streaming_body([&](std::string_view part) {
+          output += part;
+          return true;
+        });
+        std::size_t cursor = 0;
+        while ((cursor = output.find("data: ", cursor)) != std::string::npos) {
+          const auto begin = cursor + 6;
+          cursor = output.find('\n', begin);
+          const auto payload = output.substr(begin, cursor - begin);
+          if (payload == "[DONE]")
+            break;
+          const auto event = superroc::json::parse(payload);
+          const auto* choices = event.find("choices");
+          if (!choices || choices->empty())
+            continue;
+          const auto& choice = choices->items()[0];
+          if (!choice.member_str("finish_reason").empty())
+            finish = choice.member_str("finish_reason");
+          const auto* delta = choice.find("delta");
+          if (!delta)
+            continue;
+          reasoning += delta->member_str("reasoning_content");
+          content += delta->member_str("content");
+          if (const auto* found = delta->find("tool_calls"))
+            AppendToolDeltas(calls, *found, true);
+        }
+      }
+      const std::string where =
+          " mode " + std::to_string(mode) + " raw [" + item.raw + "]";
+      if (item.name.empty()) {
+        Expect(finish == "stop" && calls.empty(),
+               "no call, reply stops" + where);
+        Expect(
+            reasoning == item.reasoning,
+            "thought stands as written:" + where + " gave [" + reasoning + "]");
+        Expect(content == item.content,
+               "plain text stays:" + where + " gave [" + content +
+                   "] expected [" + item.content + "]");
+      } else {
+        Expect(finish == "tool_calls" && calls.size() == 1 && content.empty(),
+               "a bare block at the start is a call:" + where + " finish [" +
+                   finish + "] calls " + std::to_string(calls.size()) +
+                   " content [" + content + "]");
+        if (calls.size() == 1) {
+          const auto* function = calls[0].find("function");
+          Expect(function, "the call has a function");
+          if (!function)
+            continue;
+          Expect(function->member_str("name") == item.name,
+                 "bare call name:" + where + " gave [" +
+                     function->member_str("name") + "]");
+          Expect(function->member_str("arguments") == item.arguments,
+                 "bare call arguments:" + where + " gave [" +
+                     function->member_str("arguments") + "] expected [" +
+                     item.arguments + "]");
+        }
+        Expect(
+            reasoning == item.reasoning,
+            "thought stands as written:" + where + " gave [" + reasoning + "]");
+      }
+    }
+  }
+}
+
 void TestUnknownToolNamesKeptWithAuto() {
   const std::string tools =
       R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}])";
@@ -11067,6 +12175,7 @@ void TestTimeOfLongToolLists() {
 }
 
 int main() {
+  TestQwenQuotedCallsStayInsideValues();
   TestTimeOfLongToolLists();
   TestGemma4StructuredReplyKeepsItsChannels();
   TestGemma4ContinuedReplyKeepsItsFirstSpace();
@@ -11077,6 +12186,7 @@ int main() {
   TestInklingBlockStreamServing();
   TestGlmCallRenamesTheOneUnknownKeyToTheMissingRequiredField();
   TestFlintStreamsStringArguments();
+  TestHy4StreamsStringArguments();
   TestFlintCallMarkersInsideStringArguments();
   TestToolTagBoundaries();
   TestStreamingQuotedAndMalformedTools();
@@ -11171,6 +12281,9 @@ int main() {
   TestMuseDoubledToolNameIsReadOnce();
   TestMuseCallWithAMissingPieceIsRead();
   TestGemma4OrdinaryQuotes();
+  TestGemma4StrayDelimiterAndBareValue();
+  TestGemma4ChannelOpenerAndCloser();
+  TestGemma4ToolCallEnvelopeUnwrap();
   TestMuseAtemNamesAreDecoded();
   TestMuseCallsAreSentWhileTheyAreWritten();
   TestMuseSpacedSelfRecipientIsNotATool();
@@ -11186,9 +12299,13 @@ int main() {
   TestStreamingOverloadIsRejectedBeforeHeaders();
   TestImagePartsRetainOrderAndIdentity();
   TestImageDetailAcceptsStandardValues();
+  TestQuotedThoughtEnd();
+  TestShownCallInThought();
   TestTextOnlyBackendRefusesImagesBeforeReading();
   TestImageCountAndByteBudget();
   TestToolImagesRetainOrderAndIdentity();
+  TestQwenStrayThinkEnd();
+  TestQwenBareFunctionCall();
   std::cout << "All OpenAI chat protocol tests passed\n";
   return 0;
 }

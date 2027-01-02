@@ -19,12 +19,79 @@ float Bilinear(const float* table, int grid, int hidden, int x, int y, int e) {
   return table[e + hidden * (x + grid * y)];
 }
 
+// One new sample per `from / to` old ones along an axis of `from` samples that
+// lie `step` apart; `lines` such rows, `next` apart, three channels each.
+void ShrinkAxis(const std::vector<float>& in, int from, int to,
+                std::size_t step, int lines, std::size_t next,
+                std::size_t out_step, std::size_t out_next,
+                std::vector<float>& out) {
+  struct Part {
+    std::size_t from;
+    std::size_t to;
+    float weight;
+  };
+  std::vector<Part> parts;
+  const double scale = static_cast<double>(from) / to;
+  for (int i = 0; i < to; ++i) {
+    const double begin = i * scale;
+    const double end = std::min<double>(from, begin + scale);
+    const int last = std::min(from - 1, static_cast<int>(std::ceil(end)) - 1);
+    for (int k = static_cast<int>(begin); k <= last; ++k) {
+      const double covered =
+          std::min<double>(end, k + 1) - std::max<double>(begin, k);
+      parts.push_back({static_cast<std::size_t>(k) * step,
+                       static_cast<std::size_t>(i) * out_step,
+                       static_cast<float>(covered / (end - begin))});
+    }
+  }
+  const auto add = [&](const Part& part, std::size_t line) {
+    const float* source = in.data() + (part.from + line * next) * 3;
+    float* target = out.data() + (part.to + line * out_next) * 3;
+    for (int c = 0; c < 3; ++c)
+      target[c] += part.weight * source[c];
+  };
+  // Through the memory in its own order, whichever way the axis runs.
+  if (next > step) {
+    for (int line = 0; line < lines; ++line)
+      for (const auto& part : parts)
+        add(part, static_cast<std::size_t>(line));
+  } else {
+    for (const auto& part : parts)
+      for (int line = 0; line < lines; ++line)
+        add(part, static_cast<std::size_t>(line));
+  }
+}
+
 }  // namespace
+
+std::vector<std::uint8_t> Shrink(const std::uint8_t* rgb, int height, int width,
+                                 const Extent& to) {
+  const auto pixels = [](int w, int h) {
+    return static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3;
+  };
+  const std::vector<float> in(rgb, rgb + pixels(width, height));
+  std::vector<float> rows(pixels(to.width, height), 0.F);
+  ShrinkAxis(in, width, to.width, 1, height, width, 1, to.width, rows);
+  std::vector<float> all(pixels(to.width, to.height), 0.F);
+  ShrinkAxis(rows, height, to.height, to.width, to.width, 1, to.width, 1, all);
+  std::vector<std::uint8_t> out(all.size());
+  for (std::size_t i = 0; i < all.size(); ++i)
+    out[i] = static_cast<std::uint8_t>(std::clamp(all[i] + 0.5F, 0.F, 255.F));
+  return out;
+}
 
 Prepared Prepare(const std::uint8_t* rgb, int height, int width,
                  const Config& cfg, const float* pos_table) {
   if (rgb == nullptr || height <= 0 || width <= 0)
     throw std::invalid_argument("vision image is empty");
+  std::vector<std::uint8_t> shrunk;
+  if (const auto size = ReadSize(height, width, cfg);
+      size.width != width || size.height != height) {
+    shrunk = Shrink(rgb, height, width, size);
+    rgb = shrunk.data();
+    width = size.width;
+    height = size.height;
+  }
   const int align = cfg.patch * cfg.merge;
   const int pad_w = AlignUp(width, align);
   const int pad_h = AlignUp(height, align);

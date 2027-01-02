@@ -34,7 +34,7 @@ if (ENGINE_ENABLE_HIP)
   # launchers, so it is added beside the HIP sources rather than as one.
   # The image tower is a library of its own, so the language model's kernels
   # keep exactly the compile flags they had.
-  set(NC_VISION_SOURCES vision/encoder.hip vision/device_input.hip)
+  set(NC_VISION_SOURCES vision/encoder.hip vision/fused_attention.hip vision/device_input.hip)
   add_library(superroc_nemochonk_vision STATIC ${NC_VISION_SOURCES})
   set_source_files_properties(${NC_VISION_SOURCES} PROPERTIES LANGUAGE HIP)
   set_target_properties(superroc_nemochonk_vision PROPERTIES
@@ -44,7 +44,7 @@ if (ENGINE_ENABLE_HIP)
   target_compile_options(superroc_nemochonk_vision PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>)
   target_link_libraries(superroc_nemochonk_vision PUBLIC
-    superroc_nemochonk hip::host roc::hipblas)
+    superroc_nemochonk superroc_qwen38_flash_next hip::host roc::hipblas)
 
   add_library(superroc_nemochonk_kernels STATIC
     ${NC_HIP_SOURCES}

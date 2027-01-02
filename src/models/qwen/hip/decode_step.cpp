@@ -702,9 +702,15 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
       return;
 
     // 4. LM Head Logits GEMV on final token
-    LaunchGEMV(weights.output.data, weights.output.type,
-               decode_scratch.normed.data(), decode_scratch.logits.data(),
-               vocab_size, hidden_size, arena.stream);
+    if (IsDenseFp5(weights.output.type)) {
+      DenseFp5Rows(weights.output.data, decode_scratch.normed.data(),
+                   decode_scratch.logits.data(), 1, vocab_size, hidden_size,
+                   arena.stream, "decode output");
+    } else {
+      LaunchGEMV(weights.output.data, weights.output.type,
+                 decode_scratch.normed.data(), decode_scratch.logits.data(),
+                 vocab_size, hidden_size, arena.stream);
+    }
     arena.SnapVerifyStage("logits", detail::kVerifyDebugNoLayer,
                           decode_scratch.logits.data(),
                           decode_scratch.logits.size(), 1);

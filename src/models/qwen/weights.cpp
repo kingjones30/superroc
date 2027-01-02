@@ -158,9 +158,7 @@ inline bool RequireOneExpertRoute(const QwenLayerWeights& layer,
   return false;
 }
 
-// A ROCmFP5 projection whose width and rows are multiples of 32. Glimmer
-// passes rocm_fp5 for its four matrices; the dense hybrid path below passes
-// it for its eight when the model has no routed experts.
+// A ROCmFP5 projection whose width and row count are multiples of 32.
 [[nodiscard]] constexpr bool TakesRocmFp5(core::GgmlType type, TensorRole role,
                                           std::size_t expected_elements,
                                           std::size_t row_elements) noexcept {
@@ -220,6 +218,31 @@ bool ValidateTensor(const QwenTensorRef& tensor, std::size_t expected_elements,
   return true;
 }
 
+bool ValidateOutput(const core::GgufReader& reader,
+                    const QwenModelWeights& weights, std::string* error_msg) {
+  const std::size_t width = weights.config.hidden_size;
+  const std::size_t rows = weights.config.vocab_size;
+  if (!ValidateTensor(
+          weights.output, rows * width, TensorRole::kProjection,
+          "output.weight", error_msg, width,
+          weights.config.attention_only || !weights.config.is_moe)) {
+    return false;
+  }
+  if (weights.output.type == core::GgmlType::kQ5_0_ROCMFP5) {
+    // The element count alone cannot distinguish a transposed matrix.
+    const auto* info = reader.FindTensor("output.weight");
+    if (info == nullptr || info->dimensions.size() != 2 ||
+        info->dimensions[0] != width || info->dimensions[1] != rows) {
+      if (error_msg != nullptr) {
+        *error_msg = "Tensor shape mismatch for output.weight: expected [" +
+                     std::to_string(width) + ", " + std::to_string(rows) + "]";
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 // GLIMMER: attention-only binder. Every layer has 1× attn_q, a separate
 // attn_gate, and real post_attention_norm / post_ffw_norm tensors. The qwen
 // path aliases post_attention_norm onto ffn_norm when ffn_norm is missing;
@@ -252,9 +275,7 @@ std::optional<QwenModelWeights> BindGlimmerWeights(
                       hidden_size) ||
       !ValidateTensor(weights.output_norm, hidden_size, TensorRole::kNorm,
                       "output_norm.weight", error_msg) ||
-      !ValidateTensor(weights.output, vocab_size * hidden_size,
-                      TensorRole::kProjection, "output.weight", error_msg,
-                      hidden_size)) {
+      !ValidateOutput(reader, weights, error_msg)) {
     return std::nullopt;
   }
 
@@ -1451,9 +1472,7 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
                       hidden_size) ||
       !ValidateTensor(weights.output_norm, hidden_size, TensorRole::kNorm,
                       "output_norm.weight", error_msg) ||
-      !ValidateTensor(weights.output, vocab_size * hidden_size,
-                      TensorRole::kProjection, "output.weight", error_msg,
-                      hidden_size)) {
+      !ValidateOutput(reader, weights, error_msg)) {
     return std::nullopt;
   }
 

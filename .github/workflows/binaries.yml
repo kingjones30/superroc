@@ -127,6 +127,18 @@ jobs:
             "${{ steps.select.outputs.expect }}" "${{ steps.select.outputs.label }}"
           rm -rf "$RUNNER_TEMP/build"
 
+      # The same program with AMD's libraries beside it: nothing of ROCm has to
+      # be installed on the machine that runs it.
+      - name: Package the standalone archive
+        if: steps.select.outputs.build == 'yes'
+        env:
+          SUPERROC_HRX_DIR: ${{ runner.temp }}/hrx
+          SUPERROC_ROCM_BUNDLE_DIR: ${{ runner.temp }}/rocm-bundle
+        run: |
+          tools/release/bundle-rocm.sh "$SUPERROC_ROCM_BUNDLE_DIR" /opt/rocm "$RUNNER_TEMP/stage/usr/local/bin/superroc"
+          tools/release/package-linux.sh "$RUNNER_TEMP/stage" "$RUNNER_TEMP/out" \
+            "${{ steps.select.outputs.expect }}" "${{ steps.select.outputs.label }}"
+
       - name: Keep the archive with the run
         if: steps.select.outputs.build == 'yes'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -286,8 +298,8 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/out"
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'superroc-*.tar.gz' --pattern 'SHA256SUMS' --dir "$RUNNER_TEMP/out"
-          (cd "$RUNNER_TEMP/out" && sha256sum -c SHA256SUMS)
+            --pattern 'superroc-*-rocm7.2-gfx1151.tar.gz' --pattern 'SHA256SUMS' --dir "$RUNNER_TEMP/out"
+          (cd "$RUNNER_TEMP/out" && sha256sum -c --ignore-missing SHA256SUMS)
 
       # The ROCm runtime makes a ~7 GB image; hosted runners start with ~14 GB
       # free, so remove preinstalled SDKs this job never uses first.

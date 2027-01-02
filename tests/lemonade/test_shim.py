@@ -559,6 +559,33 @@ class ShimTest(unittest.TestCase):
         self.assertNotIn("--recipe", out["argv"])
         self.assertIn("dropped --recipe missing.json", err)
 
+    def test_shipped_recipe_beside_the_script(self):
+        model = self.tmp / "recipe4.gguf"
+        write_gguf(model, "qwen35")
+        (self.tmp / "superroc-models.json").write_text(json.dumps({
+            "recipe4.gguf": ["--recipe", "@recipes/recipe4.recipe.json"]}))
+        out, err = self.run_shim_full(["-m", model])
+        self.assertNotIn("--recipe", out["argv"])      # not installed: said and left out
+        self.assertIn("dropped --recipe", err)
+        (self.tmp / "recipes").mkdir()
+        recipe = self.tmp / "recipes" / "recipe4.recipe.json"
+        recipe.write_text("{}")
+        out, err = self.run_shim_full(["-m", model])
+        at = out["argv"].index("--recipe")
+        self.assertEqual(Path(out["argv"][at + 1]).resolve(), recipe.resolve())
+        self.assertNotIn("dropped", err)
+
+    def test_draft_head_is_known_by_its_name(self):
+        model = self.tmp / "trunk.gguf"
+        write_gguf(model, "gemma4")
+        head = self.tmp / "mtp-trunk-Q8_0.gguf"
+        write_gguf(head, "gemma4")
+        out, err = self.run_shim_full(["-m", model, "--model-draft", head])
+        at = out["argv"].index("--mtp-model")
+        self.assertEqual(out["argv"][at + 1], str(head))
+        self.assertEqual(out["argv"][at - 1], "mtp")
+        self.assertNotIn("is not used", err)
+
     def test_present_recipe_auto_is_kept(self):
         model = self.tmp / "recipe3.gguf"
         write_gguf(model, "qwen35")

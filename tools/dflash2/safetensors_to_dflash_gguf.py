@@ -3,7 +3,7 @@
 
 Two-dimensional weights are stored as Q8_0 (fp16 scale, then 32 int8
 values). Norms and convolution bases stay F32. Tokenizer metadata is
-copied from an existing dflash GGUF. The source has no token-embedding
+copied from an existing dflash GGUF or from the target model's file. The source has no token-embedding
 norm, so the file does not either and the token table is used raw. A
 target-layer list is taken from aux_hidden_state_layer_ids and written
 unchanged. The draft vocabulary is the full codebook width. Context
@@ -467,6 +467,9 @@ def main():
     parser.add_argument("src_dir", type=Path)
     parser.add_argument("tokenizer_gguf", type=Path)
     parser.add_argument("out_gguf", type=Path)
+    parser.add_argument(
+        "--context", type=int, default=0,
+        help="context length to write when it is the largest of the three")
     args = parser.parse_args()
     weights_path = args.src_dir / "model.safetensors"
     config = json.loads((args.src_dir / "config.json").read_text())
@@ -485,7 +488,7 @@ def main():
     # The cache is the sliding window. The loader rejects a request past
     # context_length, so keep the larger of the trained length and the
     # length already recorded in the tokenizer GGUF.
-    meta["context"] = max(trained_context, copied_context)
+    meta["context"] = max(trained_context, copied_context, args.context)
     if meta["context"] <= 0:
         die("context length is missing")
     print(
@@ -521,16 +524,13 @@ def main():
         [kind == "sliding_attention" for kind in meta["layer_types"]],
     )
     header.add_bool("dflash.sample_from_anchor", meta["sample_from_anchor"])
-    copied_mask = False
     for key, value_type, raw in pairs:
         if not key.startswith("tokenizer."):
             continue
         if key == "tokenizer.ggml.mask_token_id":
-            copied_mask = True
             continue
         header.add_raw(key, value_type, raw)
-    if not copied_mask:
-        die("tokenizer GGUF has no mask token id to replace")
+    # A target model's own file serves as well and has no mask token.
     header.add_u32("tokenizer.ggml.mask_token_id", meta["mask"])
 
     blobs = []

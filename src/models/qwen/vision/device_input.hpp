@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/minicpmo/vision/encoder.hpp"
 #include "src/models/qwen/vision/encoder.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
 #include "src/models/qwen/vision/rope.hpp"
@@ -39,6 +40,13 @@ public:
         bytes +=
             std::size_t{embedding->rows()} * embedding->width() * sizeof(float);
     }
+    if (prompt_) {
+      for (std::size_t i = 0; i < media_rows_.size(); ++i) {
+        if (media_rows_[i])
+          bytes += std::size_t{prompt_->images[i].grid.width} *
+                   minicpmo::vision::Encoder::kWidth * sizeof(float);
+      }
+    }
     return bytes;
   }
 
@@ -47,6 +55,7 @@ private:
   std::shared_ptr<const Prompt> prompt_;
   std::shared_ptr<Encoder> encoder_;
   std::vector<std::shared_ptr<const Encoder::Embedding>> embeddings_;
+  std::vector<std::shared_ptr<const float>> media_rows_;
   DeviceRope* descriptor_{nullptr};
   std::int32_t* positions_{nullptr};
   std::size_t capacity_{0};

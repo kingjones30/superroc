@@ -28,6 +28,8 @@ cp -R licenses "$dest/"
 mkdir -p "$dest/lemonade"
 install -m755 tools/lemonade/setup.sh tools/lemonade/install.sh tools/lemonade/llama-server "$dest/lemonade/"
 install -m644 tools/lemonade/superroc-models.json "$dest/lemonade/"
+mkdir -p "$dest/lemonade/recipes"
+install -m644 tools/lemonade/recipes/*.recipe.json "$dest/lemonade/recipes/"
 for a in "$@"; do
   [[ $a =~ ^gfx[0-9]+$ ]] || exit 2
   b="$base/$a"

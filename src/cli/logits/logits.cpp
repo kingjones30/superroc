@@ -225,11 +225,11 @@ int RunLogits(std::span<const char* const> args) {
   }
 
   if (arch != "qwen4exp" && arch != "muse-glimmer" && arch != "flint" &&
-      arch != "inkling2_loop" && arch != "qwen35" && arch != "nemochonk" &&
-      arch != "lfm2" && arch != "gemma4") {
+      arch != "inkling2_loop" && arch != "qwen35" && arch != "qwen35moe" &&
+      arch != "nemochonk" && arch != "lfm2" && arch != "gemma4") {
     std::cerr << "logits does not support '" << arch
               << "'; supported: qwen4exp, muse-glimmer, flint, inkling2_loop, "
-                 "qwen35, nemochonk, lfm2, gemma4\n";
+                 "qwen35, qwen35moe, nemochonk, lfm2, gemma4\n";
     return 2;
   }
 

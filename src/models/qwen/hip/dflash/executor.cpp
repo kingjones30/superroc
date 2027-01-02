@@ -21,6 +21,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
+#include "src/models/qwen/hip/dense_fp5.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/dflash/draft_vocab_gate.hpp"
 #include "src/models/qwen/hip/dflash/dspark_sampling.hpp"
@@ -705,9 +706,10 @@ namespace {
 void AttachHeadRows(const core::ModelConfig& config,
                     const models::QwenTensorRef& head, std::size_t block_size,
                     hipStream_t stream) {
-  if (block_size <= kDFlashMaxSharedBatch ||
-      (head.type != core::GgmlType::kQ4_0_ROCMFP4 &&
-       head.type != core::GgmlType::kQ4_0_ROCMFP4_FAST)) {
+  if (!IsDenseFp5(head.type) &&
+      (block_size <= kDFlashMaxSharedBatch ||
+       (head.type != core::GgmlType::kQ4_0_ROCMFP4 &&
+        head.type != core::GgmlType::kQ4_0_ROCMFP4_FAST))) {
     return;
   }
   const std::size_t width =
@@ -944,6 +946,13 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
                                          std::size_t output_size,
                                          std::size_t input_size) {
   if (BenchSkipDflashGemm()) {
+    return;
+  }
+  if (IsDenseFp5(weight.type)) {
+    if (output_size != 0) {
+      DenseFp5Rows(weight.data, input, output, batch_size, output_size,
+                   input_size, stream_, "draft output");
+    }
     return;
   }
   // opt-q4kxl: the Q4_K_M DFlash-2 companion keeps its K-quant weights packed
@@ -2530,7 +2539,8 @@ std::uint32_t QwenDFlashGpuExecutor::EnqueueBlockLaunched(
   // `trimmed`, `use_shortlist` and `use_table` are the route flags
   // ForwardBlock computed for this block (see there for their meaning).
   if (trimmed) {
-    if (!project77(1, weights.output, nullptr, logit_hidden, d_logits_,
+    if (IsDenseFp5(weights.output.type) ||
+        !project77(1, weights.output, nullptr, logit_hidden, d_logits_,
                    draft_count, draft_head_rows_, hidden_size)) {
       RunBlockGemm(weights.output, logit_hidden, d_logits_, draft_count,
                    draft_head_rows_, hidden_size);

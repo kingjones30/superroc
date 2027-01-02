@@ -32,6 +32,10 @@
 // KatMoeGroupedScratchBytes is its size for passes of `n_tokens`,
 // KatMoeGroupedScratchHeldBytes what it takes now.
 
+/// Tokens one call takes at most. The last pass of a prompt is up to a quarter
+/// longer than the others; arena.cpp checks that its rows fit here.
+inline constexpr int kKatMoeMaxTokens = 5120;
+
 std::size_t KatMoeGroupedScratchBytes(int n_tokens, int n_used, int n_expert,
                                       int hidden, int n_ff, int shared_ff);
 std::size_t KatMoeGroupedScratchHeldBytes();

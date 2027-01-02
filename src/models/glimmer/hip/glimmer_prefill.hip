@@ -1597,8 +1597,13 @@ detail::PromptPass QwenGpuExecutor::GlimmerPromptPass(
   const float* final_hidden = arena_.d_hidden + last_hidden_offset_;
   LaunchRMSNorm(final_hidden, static_cast<const float*>(weights_.output_norm.data),
                 arena_.d_normed, hidden, config.norm_eps_pre, arena_.stream);
-  LaunchGEMV(weights_.output.data, weights_.output.type, arena_.d_normed,
-             arena_.d_logits, config.vocab_size, hidden, arena_.stream);
+  if (IsGlimmerFp5(weights_.output.type)) {
+    GlimmerFp5Rows(weights_.output.data, arena_.d_normed, arena_.d_logits, 1,
+                   config.vocab_size, hidden, arena_.stream, "output.weight");
+  } else {
+    LaunchGEMV(weights_.output.data, weights_.output.type, arena_.d_normed,
+               arena_.d_logits, config.vocab_size, hidden, arena_.stream);
+  }
   const auto cap = LaunchGlimmerScaleSoftcap(
       arena_.d_logits, config.vocab_size, config.logit_scale, config.final_softcap,
       arena_.stream);
@@ -1777,8 +1782,13 @@ void QwenGpuExecutor::MaterializeGlimmerRowLogits(std::size_t row) {
   const float* src = arena_.d_hidden + row * hidden;
   LaunchRMSNorm(src, static_cast<const float*>(weights_.output_norm.data),
                 arena_.d_normed, hidden, config.norm_eps_pre, arena_.stream);
-  LaunchGEMV(weights_.output.data, weights_.output.type, arena_.d_normed,
-             arena_.d_logits, config.vocab_size, hidden, arena_.stream);
+  if (IsGlimmerFp5(weights_.output.type)) {
+    GlimmerFp5Rows(weights_.output.data, arena_.d_normed, arena_.d_logits, 1,
+                   config.vocab_size, hidden, arena_.stream, "output.weight");
+  } else {
+    LaunchGEMV(weights_.output.data, weights_.output.type, arena_.d_normed,
+               arena_.d_logits, config.vocab_size, hidden, arena_.stream);
+  }
   const auto cap = LaunchGlimmerScaleSoftcap(
       arena_.d_logits, config.vocab_size, config.logit_scale, config.final_softcap,
       arena_.stream);

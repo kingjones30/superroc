@@ -35,6 +35,12 @@ add_qwen_cpu_test(qwen4_chat_test
 target_compile_definitions(qwen4_chat_test PRIVATE
   SUPERROC_QWEN4_CHAT_RENDER_FIXTURE="${PROJECT_SOURCE_DIR}/tests/fixtures/qwen4_chat_render.json")
 
+add_qwen_cpu_test(minicpm_chat_test
+  tests/models/qwen/tokenization/minicpm_chat_test.cpp
+  "cpu;tokenization;chat_template;qwen")
+target_compile_definitions(minicpm_chat_test PRIVATE
+  SUPERROC_MINICPM_CHAT_RENDER_FIXTURE="${PROJECT_SOURCE_DIR}/tests/fixtures/minicpm_chat_render.json")
+
 add_qwen_cpu_test(qwen_cpu_oracles_test
   tests/models/qwen/cpu/oracles_test.cpp
   "cpu;models;qwen;oracles")
@@ -357,6 +363,22 @@ if (ENGINE_ENABLE_HIP)
   set_source_files_properties(
     tests/models/qwen/hip/attention/kv_q8_decode_test.hip
     TARGET_DIRECTORY qwen_kv_q8_decode_test
+    PROPERTIES LANGUAGE HIP)
+
+  add_qwen_hip_test(qwen_vision_attention_test
+    tests/models/qwen/vision_attention_test.hip
+    "hip;gpu;kernels;qwen;vision;attention")
+  set_source_files_properties(
+    tests/models/qwen/vision_attention_test.hip
+    TARGET_DIRECTORY qwen_vision_attention_test
+    PROPERTIES LANGUAGE HIP)
+
+  add_qwen_hip_test(glimmer_vision_attention_test
+    tests/models/glimmer/hip/glimmer_vision_attention_test.hip
+    "hip;gpu;kernels;qwen;vision;attention")
+  set_source_files_properties(
+    tests/models/glimmer/hip/glimmer_vision_attention_test.hip
+    TARGET_DIRECTORY glimmer_vision_attention_test
     PROPERTIES LANGUAGE HIP)
 
   add_qwen_hip_test(qwen_ssm_ops_test

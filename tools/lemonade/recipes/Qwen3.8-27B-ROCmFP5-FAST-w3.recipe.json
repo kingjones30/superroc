@@ -1,0 +1,21 @@
+{
+ "schema": "superroc-recipe/1",
+ "model": "Qwen3.8-27B-ROCmFP5-FAST-w3.gguf",
+ "env": {
+  "SUPERROC_DFLASH_BLOCK4": "2",
+  "SUPERROC_QWEN_FP4_F16_PREFILL": "2"
+ },
+ "file_args": {},
+ "args": [
+  "--speculative",
+  "dflash2"
+ ],
+ "notes": {
+  "text": "Super Roc 0.27.3 or later",
+  "drafter": {
+   "page": "z-lab/Qwen3.8-27B-DFlash2-GGUF",
+   "file": "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+   "sha256": "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd"
+  }
+ }
+}

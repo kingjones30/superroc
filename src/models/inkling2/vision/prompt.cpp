@@ -1,6 +1,8 @@
 #include "src/models/inkling2/vision/prompt.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <exception>
 #include <utility>
 
@@ -241,16 +243,37 @@ std::optional<tokenization::TokenId> OneToken(
 
 }  // namespace
 
+Extent ReadSize(int height, int width, const Config& cfg) {
+  const int align = cfg.patch * cfg.merge;
+  if (height <= 0 || width <= 0 || align <= 0)
+    return {};
+  const auto pixels = [&](std::int64_t w, std::int64_t h) {
+    return (w + align - 1) / align * align * ((h + align - 1) / align * align);
+  };
+  if (cfg.max_pixels <= 0 || pixels(width, height) <= cfg.max_pixels)
+    return {width, height};
+  const double scale =
+      std::sqrt(cfg.max_pixels / (static_cast<double>(width) * height));
+  const auto fit = [&](int size) {
+    return std::max(align, static_cast<int>(size * scale) / align * align);
+  };
+  Extent size{fit(width), fit(height)};
+  // A strip is one patch high at least, and gives way in its length.
+  const auto beside = [&](int size, int other) {
+    return std::max(align,
+                    std::min(size, cfg.max_pixels / other / align * align));
+  };
+  size.width = beside(size.width, size.height);
+  size.height = beside(size.height, size.width);
+  return size;
+}
+
 int TokensFor(int height, int width, const Config& cfg) {
   if (height <= 0 || width <= 0 || cfg.patch <= 0 || cfg.merge <= 0)
     return 0;
   const int align = cfg.patch * cfg.merge;
-  const int pad_w = (width + align - 1) / align * align;
-  const int pad_h = (height + align - 1) / align * align;
-  if (cfg.max_pixels > 0 &&
-      static_cast<std::int64_t>(pad_w) * pad_h > cfg.max_pixels)
-    return 0;
-  return (pad_w / align) * (pad_h / align);
+  const auto size = ReadSize(height, width, cfg);
+  return (size.width + align - 1) / align * ((size.height + align - 1) / align);
 }
 
 std::optional<std::string> Format(

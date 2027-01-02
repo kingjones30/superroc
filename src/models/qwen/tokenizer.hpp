@@ -84,7 +84,8 @@ public:
     if (token == kInvalidTokenId) {
       return false;
     }
-    if (token == eos_token_id_ || token == endoftext_token_id_) {
+    if (token == eos_token_id_ || token == endoftext_token_id_ ||
+        token == speech_end_token_id_) {
       return true;
     }
     if (pre_tokenizer_ == PreTokenizer::kFlint) {
@@ -199,6 +200,7 @@ private:
     // runs, merging starts from UTF-8 code points, and an unmatched symbol
     // falls back to its `<0xXX>` tokens.
     kGemma4,
+    kHy4,  ///< Hy4.1 Flash: digits by three, CJK runs, then words and signs.
   };
 
   struct PairHash {
@@ -269,6 +271,8 @@ private:
   TokenId bos_token_id_{kInvalidTokenId};
   TokenId eos_token_id_{kInvalidTokenId};
   TokenId eot_token_id_{kInvalidTokenId};  // tokenizer.ggml.eot_token_id
+  /// <|tts_eos|> of MiniCPM-o: ends a reply meant to be spoken.
+  TokenId speech_end_token_id_{kInvalidTokenId};
   TokenId endoftext_token_id_{kInvalidTokenId};
   TokenId pad_token_id_{kInvalidTokenId};
   bool add_bos_token_{false};  // GLIMMER: metadata flag, not Encode's default

@@ -1,0 +1,19 @@
+{
+ "schema": "superroc-recipe/1",
+ "model": "Gemma-4-31B-it-ROCmFP4-FAST-w3.gguf",
+ "env": {
+  "SUPERROC_TEXT_CALLS": "1"
+ },
+ "file_args": {},
+ "args": [
+  "--speculative",
+  "mtp",
+  "-t",
+  "1.0",
+  "--top-p",
+  "0.95",
+  "--top-k",
+  "64"
+ ],
+ "notes": "Super Roc 0.27.3 or later"
+}

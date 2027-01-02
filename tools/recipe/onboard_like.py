@@ -507,7 +507,9 @@ def arm_command(a, name, recipe, with_drafter):
     cmd = [a.bin, "serve", "-i", "127.0.0.1", "-p", str(a.port), "-j", "1", "llm", "-m", a.model]
     if a.mmproj:
         cmd += ["--mmproj", a.mmproj]
-    cmd += ["--context", str(a.context), "--served-model-name", "m", "--recipe", recipe] + list(a.arg or [])
+    # Every arm reads its prompts itself: nothing saved by the arm before.
+    cmd += ["--context", str(a.context), "--served-model-name", "m", "--recipe", recipe, "--cache-disk", "off"]
+    cmd += list(a.arg or [])
     if with_drafter:
         cmd += a.drafter_spec["args"]
     return cmd

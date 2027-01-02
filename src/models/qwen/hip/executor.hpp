@@ -38,6 +38,7 @@
 
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/models/glimmer/vision/device_input.hpp"
+#include "src/models/minicpmo/media.hpp"
 #include "src/models/qwen/hip/detail/prompt_pass.hpp"
 #include "src/models/qwen/hip/detail/prompt_pass_row.hpp"
 #include "src/models/qwen/hip/detail/two_stage_head.hpp"
@@ -236,7 +237,8 @@ public:
       std::shared_ptr<models::qwen::vision::Encoder> vision = {},
       std::shared_ptr<const models::llama::SpmTokenizer> llama_tokenizer = {},
       std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {},
-      unsigned cpu_layers = 0);
+      unsigned cpu_layers = 0,
+      std::shared_ptr<models::minicpmo::Media> media = {});
   ~QwenGpuModel();
 
   QwenGpuModel(const QwenGpuModel&) = delete;
@@ -249,7 +251,8 @@ public:
       std::string* error_msg = nullptr,
       std::shared_ptr<models::qwen::vision::Encoder> vision = {},
       std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision = {},
-      unsigned cpu_layers = 0);
+      unsigned cpu_layers = 0,
+      std::shared_ptr<models::minicpmo::Media> media = {});
 
   [[nodiscard]] const std::shared_ptr<models::qwen::vision::Encoder>&
   VisionEncoder() const noexcept {
@@ -258,6 +261,10 @@ public:
   [[nodiscard]] const std::shared_ptr<models::glimmer::vision::Encoder>&
   GlimmerVisionEncoder() const noexcept {
     return glimmer_vision_;
+  }
+  [[nodiscard]] const std::shared_ptr<models::minicpmo::Media>& MediaEncoders()
+      const noexcept {
+    return media_;
   }
   [[nodiscard]] const models::QwenModelWeights& GetWeights() const noexcept {
     return weights_;
@@ -313,6 +320,7 @@ private:
   std::vector<QwenGpuWeightRegion> weight_regions_;
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
   std::shared_ptr<models::glimmer::vision::Encoder> glimmer_vision_;
+  std::shared_ptr<models::minicpmo::Media> media_;
   mutable std::once_flag two_stage_once_;
   mutable std::unique_ptr<detail::QwenTwoStageHead> two_stage_;
 };
@@ -330,16 +338,25 @@ struct QwenGpuKvSegment {
 
   std::uint32_t begin{0};
   std::uint32_t end{0};
-  /// Segments on the chain through `previous`, this one included.
+  /// Segments in the chain at capture, this one included.
   std::uint32_t depth{1};
+  bool resident{false};
   void* rows{nullptr};
   void* scales{nullptr};
   std::shared_ptr<const QwenGpuKvSegment> previous;
+  // A resident segment tracks the prefix without keeping its rows alive.
+  std::weak_ptr<const QwenGpuKvSegment> behind;
+
+  [[nodiscard]] std::shared_ptr<const QwenGpuKvSegment> Before()
+      const noexcept {
+    return resident ? behind.lock() : previous;
+  }
 };
 
 class QwenGpuSnapshot final {
 public:
   ~QwenGpuSnapshot();
+  [[nodiscard]] bool Resident() const noexcept { return resident_; }
 
   QwenGpuSnapshot(const QwenGpuSnapshot&) = delete;
   QwenGpuSnapshot& operator=(const QwenGpuSnapshot&) = delete;
@@ -394,6 +411,7 @@ private:
   // layer, layers in order) and kv_window_ holds every sliding-window
   // layer's kept rows, K planes then V planes, layers in order.
   std::shared_ptr<const QwenGpuKvSegment> kv_window_;
+  bool resident_{false};
   bool compact_chain_{false};
   // kv_'s plane geometry: rows per plane and bytes per position of a row.
   std::size_t kv_plane_rows_{0};
@@ -695,6 +713,11 @@ public:
   float* d_ssm_conv_state{nullptr};
   void* d_ssm_deltanet_state{nullptr};
   std::uint32_t* d_prompt_tokens{nullptr};
+  // Flint mirrored-ring slot words staged beside d_prompt_tokens (one per
+  // pass row): the slot a ringed window layer stores at, while d_pos keeps
+  // the true position for RoPE and the split counts. Null unless the config
+  // is Flint (allocated with the same capacity as d_prompt_tokens).
+  std::uint32_t* d_flint_ring_slot{nullptr};
   float* d_target_layer_features{nullptr};
 
   hipStream_t stream{nullptr};
@@ -798,7 +821,7 @@ public:
     return max_context_;
   }
   [[nodiscard]] std::size_t GetAttentionKvPlaneElements() const noexcept {
-    if (config_.UsesCompactKvLayout()) {
+    if (config_.UsesCompactKvLayout() || flint_ring_half_ != 0U) {
       return compact_kv_plane_elements_;
     }
     // Qwen27B reaches 2^32 elements per plane at context 262144.
@@ -810,19 +833,110 @@ public:
            config_.num_key_value_heads * max_context_ * config_.head_dim;
   }
   /// GLIMMER compact geometry: rows per layer, this layer's element offset
-  /// inside one K/V plane, and whether the layer is a ring.
+  /// inside one K/V plane, and whether the layer is a ring. The Flint
+  /// mirrored ring reuses the same per-layer arrays (a window layer holds
+  /// 2R rows, a full layer max_context) whenever flint_ring_half_ is set.
   [[nodiscard]] std::uint32_t LayerKvRows(std::uint32_t layer) const noexcept {
-    if (config_.UsesCompactKvLayout() && layer < 128U) {
+    if ((config_.UsesCompactKvLayout() || flint_ring_half_ != 0U) &&
+        layer < 128U) {
       return glimmer_layer_rows_[layer];
     }
     return max_context_;
   }
   [[nodiscard]] std::size_t LayerKvBase(std::uint32_t layer) const noexcept {
-    if (config_.UsesCompactKvLayout() && layer < 128U) {
+    if ((config_.UsesCompactKvLayout() || flint_ring_half_ != 0U) &&
+        layer < 128U) {
       return glimmer_layer_base_[layer];
     }
     return static_cast<std::size_t>(layer) * max_context_ *
            config_.num_key_value_heads * config_.head_dim;
+  }
+  /// FLINT mirrored ring half R (0 = every layer stays linear at max_context
+  /// rows, the layout of today).
+  [[nodiscard]] std::uint32_t FlintRingHalf() const noexcept {
+    return flint_ring_half_;
+  }
+  /// FLINT mirrored-ring slot for absolute position `pos` on a window layer:
+  /// the linear base of a pass starting at `pos`.
+  [[nodiscard]] std::uint32_t FlintRingSlot(std::uint32_t pos) const noexcept {
+    if (flint_ring_half_ == 0U) {
+      return pos;
+    }
+    return core::ModelConfig::MirroredRingBase(
+        pos, 2U * flint_ring_half_, config_.swa_window, flint_ring_half_);
+  }
+  /// FLINT mirrored-ring slot for `pos` on `layer` (the position itself for
+  /// linear layers), for host-side call sites.
+  [[nodiscard]] std::uint32_t FlintRingHostPos(
+      std::uint32_t layer, std::uint32_t pos) const noexcept {
+    if (flint_ring_half_ != 0U && config_.LayerSwaWindow(layer) != 0U) {
+      return FlintRingSlot(pos);
+    }
+    return pos;
+  }
+  /// FLINT mirrored ring: per-layer KV view for the attention kernels. A
+  /// ringed window layer passes its own base pointers with layer 0,
+  /// max_context 2R and the slot positions; every other layer keeps the
+  /// whole-plane pointers with its own layer and max_context. The F16 and
+  /// int8 planes mirror the fp32 geometry (one half per element, one float
+  /// per (row, kv head)); null planes stay null.
+  struct FlintRingCacheView {
+    float* k;
+    float* v;
+    void* f16;
+    void* i8;
+    float* scales;
+    std::uint32_t layer;
+    std::uint32_t max_context;
+    std::size_t plane;
+    std::size_t scale_plane;
+    const std::uint32_t* pos;
+    std::uint32_t ring_rows;
+  };
+  [[nodiscard]] FlintRingCacheView FlintRingCache(
+      std::uint32_t layer, const std::uint32_t* d_pos,
+      const std::uint32_t* d_slot) noexcept {
+    // Every plane keeps [all K][all V] halves: a layer's V starts one full
+    // half plane past its K, ringed or not.
+    const std::size_t plane = GetAttentionKvPlaneElements();
+    const std::uint32_t ring = flint_ring_half_;
+    if (ring != 0U) {
+      // With ringed layers the layers have different sizes, so EVERY layer,
+      // also one that keeps the whole context, is reached through its own
+      // base and never by a layer number times one size.
+      const bool ringed = config_.LayerSwaWindow(layer) != 0U;
+      const std::size_t base = LayerKvBase(layer);
+      const std::size_t rows = LayerKvRows(layer);
+      float* k = d_kv_cache + base;
+      return {k,
+              k + plane,
+              d_glimmer_kv_f16 != nullptr
+                  ? static_cast<char*>(d_glimmer_kv_f16) + base * 2U
+                  : nullptr,
+              d_flint_kv8_values != nullptr
+                  ? static_cast<char*>(d_flint_kv8_values) + base
+                  : nullptr,
+              d_flint_kv8_scales != nullptr
+                  ? d_flint_kv8_scales + base / config_.head_dim
+                  : nullptr,
+              0U,
+              static_cast<std::uint32_t>(rows),
+              plane,
+              plane / config_.head_dim,
+              ringed ? d_slot : d_pos,
+              ringed ? ring : 0U};
+    }
+    return {d_kv_cache,
+            d_kv_cache + plane,
+            d_glimmer_kv_f16,
+            d_flint_kv8_values,
+            d_flint_kv8_scales,
+            layer,
+            max_context_,
+            plane,
+            plane / config_.head_dim,
+            d_pos,
+            0U};
   }
   [[nodiscard]] bool LayerKvRing(std::uint32_t layer) const noexcept {
     return config_.LayerKvRing(layer, max_context_);
@@ -902,6 +1016,8 @@ public:
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
+  [[nodiscard]] std::optional<std::size_t> LightSnapshotPayloadBytes(
+      std::uint32_t valid_context) const;
 
   /// Null sources read the live recurrent state. For inkling2 the sources are
   /// the armed prompt-checkpoint buffers (ring, then conv); null reads the
@@ -909,7 +1025,7 @@ public:
   /// frontier, so a boundary capture must pass its checkpoint buffers.
   [[nodiscard]] std::unique_ptr<QwenGpuSnapshot> SaveSnapshot(
       std::uint32_t valid_context, const void* conv_source = nullptr,
-      const void* recurrent_source = nullptr);
+      const void* recurrent_source = nullptr, bool resident = false);
   void RestoreSnapshot(const QwenGpuSnapshot& snapshot);
   void RestoreCompactSnapshot(std::span<const std::uint8_t> payload,
                               std::uint32_t expected_valid_context);
@@ -931,6 +1047,7 @@ public:
   [[nodiscard]] bool RestoreSkip() const noexcept { return restore_skip_; }
   /// The live attention rows at and past `rows` may be rewritten.
   void ClipSnapshotLineage(std::uint32_t rows) noexcept {
+    const std::lock_guard lock(lineage_mutex_);
     kv_lineage_rows_ = std::min(kv_lineage_rows_, rows);
   }
   /// True when the live attention rows [0, snapshot.ValidContext()) are the
@@ -961,6 +1078,25 @@ public:
 private:
   /// SUPERROC_CACHE_CHECK=1: throws unless the live state equals `snapshot`.
   void CheckHeldRestore(const QwenGpuSnapshot& snapshot);
+  /// Flint mirrored ring: copy the just-restored live piece [dst_row,
+  /// dst_row + kept) of window `layer` (one K/V half `plane`, kv_heads rows
+  /// of kept positions each) to its mirror slots in the same launch-free
+  /// 2D copies. `destination` is d_kv_cache.
+  void MirrorFlintRingPiece(std::uint8_t* destination, std::size_t plane,
+                            std::uint32_t layer, std::size_t dst_row,
+                            std::uint32_t kept, std::size_t bpp,
+                            hipStream_t stream);
+  /// The rows of a compact copy, which holds every layer linearly, go to
+  /// their places in the ring and its mirror.
+  void RestoreFlintRingRows(const std::uint8_t* k_rows,
+                            const std::uint8_t* v_rows,
+                            std::uint32_t valid_context);
+  /// The FP16 and the 8-bit copies of the restored FP32 rows of a ring.
+  void CastFlintRingRows(std::uint32_t valid_context);
+  void QuantFlintRingRows(std::uint32_t valid_context);
+  /// A light copy may extend another light copy at an earlier boundary.
+  [[nodiscard]] std::shared_ptr<const QwenGpuKvSegment> LineagePrefix(
+      std::uint32_t valid_context, std::uint32_t* begin) const;
   /// The segment a new snapshot at `valid_context` extends, with the row it
   /// starts at; null for a full copy.
   [[nodiscard]] std::shared_ptr<const QwenGpuKvSegment> SnapshotBase(
@@ -978,6 +1114,9 @@ private:
   std::array<std::uint32_t, 128> glimmer_layer_rows_{};
   std::array<std::size_t, 128> glimmer_layer_base_{};
   std::size_t compact_kv_plane_elements_{0};
+  // Flint mirrored ring half R (0 = linear). When set, the per-layer arrays
+  // above hold the ring geometry (2R rows per window layer).
+  std::uint32_t flint_ring_half_{0};
   models::inkling2::KvGeometry inkling_kv_{};
   std::uint32_t inkling_window_{0};
   std::vector<std::uint32_t> target_layer_ids_;
@@ -985,6 +1124,14 @@ private:
   bool restore_skip_{false};
   // The last snapshot segment this arena captured or restored and how many
   // of its leading rows the live attention rows still equal.
+  // Cache lookups can check the rows while a request owns this arena.
+  mutable std::mutex lineage_mutex_;
+  void SetSnapshotLineage(std::weak_ptr<const QwenGpuKvSegment> segment,
+                          std::uint32_t rows) noexcept {
+    const std::lock_guard lock(lineage_mutex_);
+    kv_lineage_ = std::move(segment);
+    kv_lineage_rows_ = rows;
+  }
   std::weak_ptr<const QwenGpuKvSegment> kv_lineage_;
   std::uint32_t kv_lineage_rows_{0};
   // Where the last restore that copied the window layers' rows put them: it
@@ -1387,6 +1534,8 @@ public:
 
   /// Copies the final-layer hidden state from the most recent forward pass.
   [[nodiscard]] std::span<const float> CopyLastHidden();
+  /// One decoded input row after the final RMS norm, without layer taps.
+  [[nodiscard]] std::span<const float> CopyLastNormalizedHidden();
 
   // sq16: env-gated (SUPERROC_VERIFY_DEBUG=1) per-stage snapshots from the most
   // recent decode or verification forward on this session's arena.
@@ -1425,6 +1574,8 @@ public:
     glimmer_vision_input_.SetCancellationCheck(cancellation_check_);
   }
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      std::uint32_t valid_context) const;
+  [[nodiscard]] std::optional<std::size_t> LightSnapshotPayloadBytes(
       std::uint32_t valid_context) const;
   void ConfigureVision(
       std::shared_ptr<const models::qwen::vision::Prompt> prompt,
@@ -1472,7 +1623,7 @@ public:
     return vision_input_.layout();
   }
   [[nodiscard]] std::unique_ptr<QwenGpuSnapshot> SaveSnapshot(
-      std::uint32_t valid_context);
+      std::uint32_t valid_context, bool resident = false);
   /// A prompt checkpoint inside one pass, for LFM2 and Inkling 2: the next
   /// chunk holding `position`
   /// also leaves the recurrent state and the logits of that row, which

@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/models/minicpmo/media.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 
 namespace superroc::models::qwen::vision {
@@ -33,16 +34,26 @@ DeviceInput::~DeviceInput() {
 void DeviceInput::Configure(std::shared_ptr<const Prompt> prompt,
                             std::shared_ptr<Encoder> encoder,
                             hipStream_t stream) {
-  if (prompt && !prompt->images.empty() && !encoder) {
+  const bool media = prompt && !prompt->images.empty() &&
+                     prompt->images.front().media;
+  if (prompt && !prompt->images.empty() && !media && !encoder) {
     throw std::invalid_argument("image input has no vision encoder");
   }
   const bool reuse = prompt_ && prompt && !prompt->cache_identity.empty() &&
+                     (!media || (prompt->images.front().media->cache &&
+                                 !prompt_->images.empty() &&
+                                 prompt_->images.front().media &&
+                                 prompt_->images.front().media->cache)) &&
                      encoder_ == encoder &&
                      prompt_->cache_identity == prompt->cache_identity;
   prompt_ = std::move(prompt);
   encoder_ = std::move(encoder);
-  if (!reuse)
+  if (!reuse) {
     embeddings_.clear();
+    media_rows_.clear();
+  }
+  if (media)
+    media_rows_.resize(prompt_->images.size());
   if (prompt_)
     embeddings_.resize(prompt_->images.size());
   RestoreLayout(prompt_ ? prompt_->rope : RopeLayout{}, stream);
@@ -95,17 +106,33 @@ void DeviceInput::Inject(float* hidden, std::uint32_t position,
     const auto end = std::min(position + count, image_end);
     if (begin >= end)
       continue;
-    if (!embeddings_[index])
-      embeddings_[index] = encoder_->Encode(*image.pixels, {}, is_cancelled_);
-    const auto& embedding = *embeddings_[index];
-    if (embedding.width() != width ||
-        embedding.rows() != image.grid.height * image.grid.width) {
-      throw std::logic_error("vision embedding does not match language input");
+    const float* data = nullptr;
+    if (image.media) {
+      auto& rows = media_rows_.at(index);
+      if (width != minicpmo::vision::Encoder::kWidth ||
+          image.source + image.grid.width > image.media->rows)
+        throw std::logic_error("MiniCPM-o rows do not match language input");
+      if (!rows) {
+        rows = image.media->encoders->Encode(*image.media, is_cancelled_);
+        // All tiles of this picture share one encoder result.
+        for (auto j = index + 1; j < prompt_->images.size() &&
+             prompt_->images[j].media == image.media; ++j)
+          media_rows_[j] = rows;
+      }
+      data = rows.get() + std::size_t{image.source} * width;
+    } else {
+      if (!embeddings_[index])
+        embeddings_[index] = encoder_->Encode(*image.pixels, {}, is_cancelled_);
+      const auto& embedding = *embeddings_[index];
+      if (embedding.width() != width ||
+          embedding.rows() != image.grid.height * image.grid.width)
+        throw std::logic_error("vision embedding does not match language input");
+      data = embedding.data();
     }
     const auto rows = end - begin;
     InjectRows<<<(rows * width * hc + 255) / 256, 256, 0, stream>>>(
         hidden + std::size_t{begin - position} * width * hc,
-        embedding.data() + std::size_t{begin - image.grid.offset} * width, rows,
+        data + std::size_t{begin - image.grid.offset} * width, rows,
         width, hc);
     Check(hipGetLastError());
   }

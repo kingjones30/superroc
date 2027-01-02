@@ -17,6 +17,15 @@ Non-Nix builds must retain the notices of the versions they actually distribute.
 | hipBLAS | Linked | `MIT` | ROCm 7.2.3; flake.lock | [ROCm/hipBLAS](https://github.com/ROCm/hipBLAS) |
 | hipBLASLt | Linked | `MIT` | ROCm 7.2.3; flake.lock | [ROCm/hipBLASLt](https://github.com/ROCm/hipBLASLt) |
 | rocBLAS | Linked | `MIT` | ROCm 7.2.3; flake.lock | [ROCm/rocBLAS](https://github.com/ROCm/rocBLAS) |
+| HIP (`libamdhip64.so.7`) | Included in the standalone archive only | `MIT` | ROCm 7.2 | [ROCm/clr](https://github.com/ROCm/clr) |
+| rocBLAS (`librocblas.so.5`) | Included with kernel files in the standalone archive only | `MIT` and bundled notices | ROCm 7.2 | [ROCm/rocBLAS](https://github.com/ROCm/rocBLAS) |
+| hipBLASLt (`libhipblaslt.so.1`) | Included with kernel files in the standalone archive only | `MIT` | ROCm 7.2 | [ROCm/hipBLASLt](https://github.com/ROCm/hipBLASLt) |
+| rocRoller (`librocroller.so.1`) | Included in the standalone archive only | `MIT` | ROCm 7.2 | [ROCm/rocm-libraries](https://github.com/ROCm/rocm-libraries/tree/develop/shared/rocroller) |
+| ROCtx (`libroctx64.so.4`) | Included in the standalone archive only | `MIT` | ROCm 7.2 | [ROCm/roctracer](https://github.com/ROCm/roctracer) |
+| AMD Code Object Manager (`libamd_comgr.so.3`) | Included in the standalone archive only | `Apache-2.0 WITH LLVM-exception` | ROCm 7.2 | [ROCm/llvm-project](https://github.com/ROCm/llvm-project) |
+| ROCprofiler Register (`librocprofiler-register.so.0`) | Included in the standalone archive only | `MIT` | ROCm 7.2 | [ROCm/rocprofiler-register](https://github.com/ROCm/rocprofiler-register) |
+| ROCr HSA runtime (`libhsa-runtime64.so.1`) | Included in the standalone archive only | `NCSA` | ROCm 7.2 | [ROCm/ROCR-Runtime](https://github.com/ROCm/ROCR-Runtime) |
+| Super Roc hipBLAS adapter (`libhipblas.so.3`) | Forwards calls to rocBLAS in the standalone archive only | `MIT` | Built against ROCm 7.2 | [Adapter source](tools/release/hipblas_small.cpp) and [hipBLAS headers](https://github.com/ROCm/hipBLAS) |
 | hipCUB | Headers compiled into kernels | `BSD-3-Clause` | ROCm 7.2.3; flake.lock | [ROCm/hipCUB](https://github.com/ROCm/hipCUB) |
 | rocPRIM | Headers compiled into kernels | `MIT` | ROCm 7.2.3; flake.lock | [ROCm/rocm-libraries](https://github.com/ROCm/rocm-libraries) |
 | rocWMMA | Headers compiled into kernels | `MIT` | ROCm 7.2.3; flake.lock | [ROCm/rocWMMA](https://github.com/ROCm/rocWMMA) |
@@ -29,7 +38,7 @@ Non-Nix builds must retain the notices of the versions they actually distribute.
 | libwebp | Linked; WebP decoding | `BSD-3-Clause` | 1.6.0; flake.lock | [webmproject/libwebp](https://chromium.googlesource.com/webm/libwebp) |
 | FFmpeg | Separate ffmpeg/ffprobe executables for media | `GPL-3.0-or-later` (Nix build with GPL/version3 components) | 8.1.2; flake.lock | [FFmpeg](https://github.com/FFmpeg/FFmpeg) |
 | GNU C/C++/OpenMP runtimes | System runtime libraries; no source import | `LGPL-2.1-or-later AND (GPL-3.0-or-later WITH GCC-exception-3.1)` | glibc/GCC packages in flake.lock | [GNU](https://www.gnu.org/software/) |
-| llama.cpp / ggml | Adapted quantization, attention and model-private HIP kernels | `MIT` | `5c0e9468378eba6bf3cc1989ff5d62fbbe4d9e3a`; attention `e9fa0781f1c25fc4fe8c86be1edc6970661ad6f0` | [llama.cpp](https://github.com/ggml-org/llama.cpp) |
+| llama.cpp / ggml | Adapted quantization, attention and model-private HIP kernels; the IQ2_XXS, IQ2_XS, IQ2_S and IQ1 codebooks and the Q2_0 block layout in `src/core/quant/ggml_dequant.cpp` | `MIT` | `5c0e9468378eba6bf3cc1989ff5d62fbbe4d9e3a`; attention `e9fa0781f1c25fc4fe8c86be1edc6970661ad6f0`; ggml codebooks `35ee9cb2f6a42c94b52353c685e1a9cebede04fb` | [llama.cpp](https://github.com/ggml-org/llama.cpp), [ggml](https://github.com/ggml-org/ggml) |
 | ROCmFPX (llama.cpp fork with the ROCm-FP4 formats) | ROCm-FP4 formats (GGML types 100/101): Ling-3.0-flash FP4 kernels; `tools/superroc-quant` encoder, recipe ladder and k-quant reference routines ported verbatim | `MIT` | a local ROCmFPX tree (2026-10); ggml authors' notice in [licenses/llama.cpp.txt](licenses/llama.cpp.txt) | [ROCmFPX](https://github.com/charlie12345/ROCmFPX) |
 | mikealanni/gufo | Adapted Flash-Next GDN row reuse and SSM stride optimization | `MIT` | `f450218743bcaf77e3e1f8fab78f4cd4e4aafae3` | [gufo fork](https://github.com/mikealanni/gufo/tree/f450218743bcaf77e3e1f8fab78f4cd4e4aafae3) |
 | Qwen chat templates | Reference Jinja and adapted renderer behavior | `Apache-2.0` | `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` (27B), `de4b8e4d43b917e7706784d8bb445c9af86a3540` (Flash-Next) | [Qwen](https://huggingface.co/Qwen/Qwen3.8-27B) |

@@ -573,12 +573,17 @@ __global__ void FlintCombineKernelBRows(const float* __restrict__ partial,
       out + r * num_heads * head_dim, sinks, num_heads, head_dim, n_splits);
 }
 
+__device__ __forceinline__ std::uint32_t FlintMirrorSlot(std::uint32_t q,
+                                                             std::uint32_t r) {
+  return q < r ? q + r : q - r;
+}
+
 __global__ void FlintWriteKvDevPosKernel(
     const float* __restrict__ k, const float* __restrict__ v,
     float* __restrict__ k_cache, float* __restrict__ v_cache,
     std::uint32_t layer, const std::uint32_t* __restrict__ d_pos,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
-    std::uint32_t head_dim) {
+    std::uint32_t head_dim, std::uint32_t ring_rows) {
   const std::uint32_t kv_h = blockIdx.x;
   const std::uint32_t pos = *d_pos;
   if (kv_h >= num_kv_heads || threadIdx.x >= head_dim ||
@@ -594,6 +599,17 @@ __global__ void FlintWriteKvDevPosKernel(
       static_cast<std::size_t>(kv_h) * head_dim + threadIdx.x;
   k_cache[dst] = k[src];
   v_cache[dst] = v[src];
+  if (ring_rows != 0U) {
+    const std::uint32_t mirror = FlintMirrorSlot(pos, ring_rows);
+    const std::size_t mdst =
+        (((static_cast<std::size_t>(layer) * num_kv_heads + kv_h) *
+              max_context +
+          mirror) *
+         head_dim) +
+        threadIdx.x;
+    k_cache[mdst] = k[src];
+    v_cache[mdst] = v[src];
+  }
 }
 
 __device__ __forceinline__ std::size_t FlintKvRowF16(std::uint32_t layer,
@@ -1886,7 +1902,8 @@ __global__ void FlintWriteKvF16DevPosKernel(
     const float* __restrict__ k, const float* __restrict__ v,
     __half* __restrict__ kv_f16, std::uint32_t layer,
     const std::uint32_t* __restrict__ d_pos, std::uint32_t max_context,
-    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t plane) {
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t plane,
+    std::uint32_t ring_rows) {
   const std::uint32_t kv_h = blockIdx.x;
   const std::uint32_t pos = *d_pos;
   if (kv_h >= num_kv_heads || threadIdx.x >= head_dim ||
@@ -1901,13 +1918,25 @@ __global__ void FlintWriteKvF16DevPosKernel(
       static_cast<std::size_t>(kv_h) * head_dim + threadIdx.x;
   kv_f16[dst] = __float2half_rn(k[src]);
   kv_f16[plane + dst] = __float2half_rn(v[src]);
+  if (ring_rows != 0U) {
+    const std::size_t mdst =
+        static_cast<std::size_t>(layer) * max_context * num_kv_heads *
+            head_dim +
+        (static_cast<std::size_t>(FlintMirrorSlot(pos, ring_rows)) *
+             num_kv_heads +
+         kv_h) *
+            head_dim +
+        threadIdx.x;
+    kv_f16[mdst] = __float2half_rn(k[src]);
+    kv_f16[plane + mdst] = __float2half_rn(v[src]);
+  }
 }
 
 __global__ void FlintWriteKvF16Kernel(
     const float* __restrict__ k, const float* __restrict__ v,
     __half* __restrict__ kv_f16, std::uint32_t layer, std::uint32_t pos,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
-    std::uint32_t head_dim, std::size_t plane) {
+    std::uint32_t head_dim, std::size_t plane, std::uint32_t ring_rows) {
   const std::uint32_t kv_h = blockIdx.x;
   if (kv_h >= num_kv_heads || threadIdx.x >= head_dim ||
       pos >= max_context) {
@@ -1921,6 +1950,18 @@ __global__ void FlintWriteKvF16Kernel(
       static_cast<std::size_t>(kv_h) * head_dim + threadIdx.x;
   kv_f16[dst] = __float2half_rn(k[src]);
   kv_f16[plane + dst] = __float2half_rn(v[src]);
+  if (ring_rows != 0U) {
+    const std::size_t mdst =
+        static_cast<std::size_t>(layer) * max_context * num_kv_heads *
+            head_dim +
+        (static_cast<std::size_t>(FlintMirrorSlot(pos, ring_rows)) *
+             num_kv_heads +
+         kv_h) *
+            head_dim +
+        threadIdx.x;
+    kv_f16[mdst] = __float2half_rn(k[src]);
+    kv_f16[plane + mdst] = __float2half_rn(v[src]);
+  }
 }
 
 // K2 int8: quantize one 128-float row into the token-major int8 plane.
@@ -1974,18 +2015,12 @@ __device__ __forceinline__ std::size_t FlintKvScaleIdx(
          static_cast<std::size_t>(pos) * num_kv_heads + kvh;
 }
 
-__global__ void FlintWriteKvI8DevPosKernel(
+__device__ __forceinline__ void FlintWriteKvI8Row(
     const float* __restrict__ k, const float* __restrict__ v,
     std::int8_t* __restrict__ kv_i8, float* __restrict__ kv_scales,
-    std::uint32_t layer, const std::uint32_t* __restrict__ d_pos,
-    std::uint32_t max_context, std::uint32_t num_kv_heads,
-    std::uint32_t head_dim, std::size_t plane, std::size_t scale_plane) {
-  const std::uint32_t kv_h = blockIdx.x;
-  const std::uint32_t pos = *d_pos;
-  if (kv_h >= num_kv_heads || threadIdx.x >= head_dim ||
-      pos >= max_context) {
-    return;
-  }
+    std::uint32_t layer, std::uint32_t pos, std::uint32_t max_context,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t plane,
+    std::size_t scale_plane, std::uint32_t kv_h) {
   const std::size_t k_dst = FlintKvRowI8(0U, layer, pos, kv_h, max_context,
                                          num_kv_heads, head_dim, plane);
   const std::size_t v_dst = FlintKvRowI8(1U, layer, pos, kv_h, max_context,
@@ -2001,30 +2036,48 @@ __global__ void FlintWriteKvI8DevPosKernel(
                                                scale_plane));
 }
 
+__global__ void FlintWriteKvI8DevPosKernel(
+    const float* __restrict__ k, const float* __restrict__ v,
+    std::int8_t* __restrict__ kv_i8, float* __restrict__ kv_scales,
+    std::uint32_t layer, const std::uint32_t* __restrict__ d_pos,
+    std::uint32_t max_context, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, std::size_t plane, std::size_t scale_plane,
+    std::uint32_t ring_rows) {
+  const std::uint32_t kv_h = blockIdx.x;
+  const std::uint32_t pos = *d_pos;
+  if (kv_h >= num_kv_heads || threadIdx.x >= head_dim ||
+      pos >= max_context) {
+    return;
+  }
+  FlintWriteKvI8Row(k, v, kv_i8, kv_scales, layer, pos, max_context,
+                    num_kv_heads, head_dim, plane, scale_plane, kv_h);
+  if (ring_rows != 0U) {
+    __syncthreads();
+    FlintWriteKvI8Row(k, v, kv_i8, kv_scales, layer,
+                      FlintMirrorSlot(pos, ring_rows), max_context,
+                      num_kv_heads, head_dim, plane, scale_plane, kv_h);
+  }
+}
+
 __global__ void FlintWriteKvI8Kernel(
     const float* __restrict__ k, const float* __restrict__ v,
     std::int8_t* __restrict__ kv_i8, float* __restrict__ kv_scales,
     std::uint32_t layer, std::uint32_t pos, std::uint32_t max_context,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t plane,
-    std::size_t scale_plane) {
+    std::size_t scale_plane, std::uint32_t ring_rows) {
   const std::uint32_t kv_h = blockIdx.x;
   if (kv_h >= num_kv_heads || threadIdx.x >= head_dim ||
       pos >= max_context) {
     return;
   }
-  const std::size_t k_dst = FlintKvRowI8(0U, layer, pos, kv_h, max_context,
-                                         num_kv_heads, head_dim, plane);
-  const std::size_t v_dst = FlintKvRowI8(1U, layer, pos, kv_h, max_context,
-                                         num_kv_heads, head_dim, plane);
-  const std::size_t k_src = static_cast<std::size_t>(kv_h) * head_dim;
-  FlintKv8QuantRow(k + k_src, kv_i8 + k_dst,
-                   kv_scales + FlintKvScaleIdx(0U, layer, pos, kv_h,
-                                               max_context, num_kv_heads,
-                                               scale_plane));
-  FlintKv8QuantRow(v + k_src, kv_i8 + v_dst,
-                   kv_scales + FlintKvScaleIdx(1U, layer, pos, kv_h,
-                                               max_context, num_kv_heads,
-                                               scale_plane));
+  FlintWriteKvI8Row(k, v, kv_i8, kv_scales, layer, pos, max_context,
+                    num_kv_heads, head_dim, plane, scale_plane, kv_h);
+  if (ring_rows != 0U) {
+    __syncthreads();
+    FlintWriteKvI8Row(k, v, kv_i8, kv_scales, layer,
+                      FlintMirrorSlot(pos, ring_rows), max_context,
+                      num_kv_heads, head_dim, plane, scale_plane, kv_h);
+  }
 }
 
 // K2 int8 range requantize: one block per (half, layer, kv head) looping over
@@ -2036,7 +2089,8 @@ __global__ void FlintKv8QuantRangeKernel(
     float* __restrict__ dst_scales, std::uint32_t layers,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::uint32_t row_begin, std::uint32_t valid_rows,
-    std::uint32_t layer_base, std::size_t plane, std::size_t scale_plane) {
+    std::uint32_t layer_base, std::size_t plane, std::size_t scale_plane,
+    std::uint32_t ring_rows, std::uint32_t mirror_from) {
   // blockIdx.x enumerates half (2) x layers x kv_head, so the half stride is
   // the whole per-half grid (layers * num_kv_heads), exactly as
   // GlimmerCastKvKernel decomposes blockIdx.y. The former divisor was
@@ -2065,6 +2119,17 @@ __global__ void FlintKv8QuantRangeKernel(
                               head_dim, plane),
         dst_scales + FlintKvScaleIdx(half, layer, p, kv_h, max_context,
                                      num_kv_heads, scale_plane));
+    // Prompt passes mirror only rows at or past mirror_from (their last
+    // window + 64); 0 mirrors every row as before.
+    if (ring_rows != 0U && p >= mirror_from) {
+      const std::uint32_t mirror = FlintMirrorSlot(p, ring_rows);
+      FlintKv8QuantRow(
+          src + f32,
+          dst_i8 + FlintKvRowI8(half, layer, mirror, kv_h, max_context,
+                                num_kv_heads, head_dim, plane),
+          dst_scales + FlintKvScaleIdx(half, layer, mirror, kv_h, max_context,
+                                       num_kv_heads, scale_plane));
+    }
   }
 }
 
@@ -2159,8 +2224,8 @@ __device__ __forceinline__ void FlintFusedQkRopeBody(
     const std::uint32_t* __restrict__ d_pos, std::uint32_t use_rope,
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
-    std::uint32_t rotary_dim, float rope_theta, float eps,
-    std::size_t plane) {
+    std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
+    const std::uint32_t* __restrict__ d_slot, std::uint32_t ring_rows) {
   const std::uint32_t h = blockIdx.x;
   if (h >= num_heads) {
     return;
@@ -2168,6 +2233,8 @@ __device__ __forceinline__ void FlintFusedQkRopeBody(
   __shared__ float s_sum[256];
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t pos = *d_pos;
+  const std::uint32_t slot =
+      d_slot != nullptr ? *d_slot : pos;
   const bool has_k = h < num_kv_heads;
   float* qh = q + static_cast<std::size_t>(h) * head_dim;
   float* kh = k + static_cast<std::size_t>(h) * head_dim;
@@ -2188,12 +2255,12 @@ __device__ __forceinline__ void FlintFusedQkRopeBody(
     }
   }
   __syncthreads();
-  if (!has_k || tid >= head_dim || pos >= max_context) {
+  if (!has_k || tid >= head_dim || slot >= max_context) {
     return;
   }
   const std::size_t f32_dst =
       (((static_cast<std::size_t>(layer) * num_kv_heads + h) * max_context +
-        pos) *
+        slot) *
        head_dim) +
       tid;
   const std::size_t src = static_cast<std::size_t>(h) * head_dim + tid;
@@ -2203,9 +2270,28 @@ __device__ __forceinline__ void FlintFusedQkRopeBody(
     const std::size_t f16_dst =
         static_cast<std::size_t>(layer) * max_context * num_kv_heads *
             head_dim +
-        (static_cast<std::size_t>(pos) * num_kv_heads + h) * head_dim + tid;
+        (static_cast<std::size_t>(slot) * num_kv_heads + h) * head_dim + tid;
     kv_f16[f16_dst] = __float2half_rn(k[src]);
     kv_f16[plane + f16_dst] = __float2half_rn(v[src]);
+  }
+  if (ring_rows != 0U) {
+    const std::uint32_t mirror = FlintMirrorSlot(slot, ring_rows);
+    const std::size_t mf32_dst =
+        (((static_cast<std::size_t>(layer) * num_kv_heads + h) * max_context +
+          mirror) *
+         head_dim) +
+        tid;
+    k_cache[mf32_dst] = k[src];
+    v_cache[mf32_dst] = v[src];
+    if (kv_f16 != nullptr) {
+      const std::size_t mf16_dst =
+          static_cast<std::size_t>(layer) * max_context * num_kv_heads *
+              head_dim +
+          (static_cast<std::size_t>(mirror) * num_kv_heads + h) * head_dim +
+          tid;
+      kv_f16[mf16_dst] = __float2half_rn(k[src]);
+      kv_f16[plane + mf16_dst] = __float2half_rn(v[src]);
+    }
   }
 }
 
@@ -2217,12 +2303,12 @@ __global__ void FlintFusedQkRopeKernel(
     const std::uint32_t* __restrict__ d_pos, std::uint32_t use_rope,
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
-    std::uint32_t rotary_dim, float rope_theta, float eps,
-    std::size_t plane) {
+    std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
+    const std::uint32_t* __restrict__ d_slot, std::uint32_t ring_rows) {
   FlintFusedQkRopeBody(
       q, k, v, q_norm_w, k_norm_w, k_cache, v_cache, kv_f16, layer, d_pos,
       use_rope, max_context, num_heads, num_kv_heads, head_dim, rotary_dim,
-      rope_theta, eps, plane);
+      rope_theta, eps, plane, d_slot, ring_rows);
 }
 
 // Verification rows: blockIdx.y is the row (q, k, v and d_pos of row r);
@@ -2236,8 +2322,8 @@ __global__ void FlintFusedQkRopeRowsKernel(
     const std::uint32_t* __restrict__ d_pos, std::uint32_t use_rope,
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
-    std::uint32_t rotary_dim, float rope_theta, float eps,
-    std::size_t plane) {
+    std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
+    const std::uint32_t* __restrict__ d_slot, std::uint32_t ring_rows) {
   const std::size_t r = blockIdx.y;
   const std::size_t q_stride = static_cast<std::size_t>(num_heads) * head_dim;
   const std::size_t kv_stride =
@@ -2246,7 +2332,8 @@ __global__ void FlintFusedQkRopeRowsKernel(
                        v + r * kv_stride, q_norm_w, k_norm_w, k_cache,
                        v_cache, kv_f16, layer, d_pos + r, use_rope,
                        max_context, num_heads, num_kv_heads, head_dim,
-                       rotary_dim, rope_theta, eps, plane);
+                       rotary_dim, rope_theta, eps, plane,
+                       d_slot != nullptr ? d_slot + r : nullptr, ring_rows);
 }
 
 // ---- SUPERROC_FLINT_QKV_HEADS ----------------------------------------------
@@ -2267,6 +2354,8 @@ struct FlintQkvHeads {
   float* cache[2];
   __half* kv_f16;
   const std::uint32_t* d_pos;
+  const std::uint32_t* d_slot;
+  std::uint32_t ring_rows;
   std::size_t plane;
   std::uint32_t layer;
   std::uint32_t use_rope;
@@ -2320,10 +2409,12 @@ __device__ __forceinline__ void FlintFinishHead(const FlintQkvHeads& a,
       out[tid] = value;
     }
   }
-  if (!mine || seg == 0U || a.d_pos[r] >= a.max_context) {
+  const std::uint32_t slot =
+      a.d_slot != nullptr ? a.d_slot[r] : a.d_pos[r];
+  if (!mine || seg == 0U || slot >= a.max_context) {
     return;
   }
-  const std::size_t pos = a.d_pos[r];
+  const std::size_t pos = slot;
   a.cache[seg - 1U][((static_cast<std::size_t>(a.layer) * a.num_kv_heads + h) *
                          a.max_context +
                      pos) *
@@ -2334,6 +2425,22 @@ __device__ __forceinline__ void FlintFinishHead(const FlintQkvHeads& a,
              static_cast<std::size_t>(a.layer) * a.max_context *
                  a.num_kv_heads * kDim +
              (pos * a.num_kv_heads + h) * kDim + tid] = __float2half_rn(value);
+  }
+  if (a.ring_rows != 0U) {
+    const std::size_t mpos = FlintMirrorSlot(slot, a.ring_rows);
+    a.cache[seg - 1U][((static_cast<std::size_t>(a.layer) * a.num_kv_heads +
+                        h) *
+                           a.max_context +
+                       mpos) *
+                          kDim +
+                      tid] = value;
+    if (a.kv_f16 != nullptr) {
+      a.kv_f16[(seg - 1U) * a.plane +
+               static_cast<std::size_t>(a.layer) * a.max_context *
+                   a.num_kv_heads * kDim +
+               (mpos * a.num_kv_heads + h) * kDim + tid] =
+          __float2half_rn(value);
+    }
   }
 }
 
@@ -3221,7 +3328,8 @@ FlintLaunchStatus LaunchFlintQkvHeads(
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
-    hipStream_t stream) {
+    hipStream_t stream, const std::uint32_t* d_slot,
+    std::uint32_t ring_rows) {
   if (w[0] == nullptr || w[1] == nullptr || w[2] == nullptr || x == nullptr ||
       q == nullptr || k == nullptr || v == nullptr || k_cache == nullptr ||
       v_cache == nullptr || d_pos == nullptr || rows == 0U || rows > 4U ||
@@ -3238,6 +3346,8 @@ FlintLaunchStatus LaunchFlintQkvHeads(
                            {k_cache, v_cache},
                            static_cast<__half*>(kv_f16),
                            d_pos,
+                           d_slot,
+                           ring_rows,
                            plane,
                            layer,
                            use_rope ? 1U : 0U,
@@ -3277,7 +3387,8 @@ FlintLaunchStatus LaunchFlintFusedQkRope(
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
-    hipStream_t stream) {
+    hipStream_t stream, const std::uint32_t* d_slot,
+    std::uint32_t ring_rows) {
   if (q == nullptr || k == nullptr || v == nullptr || q_norm_w == nullptr ||
       k_norm_w == nullptr || k_cache == nullptr || v_cache == nullptr ||
       d_pos == nullptr || num_heads == 0 || num_kv_heads == 0 ||
@@ -3296,7 +3407,8 @@ FlintLaunchStatus LaunchFlintFusedQkRope(
   FlintFusedQkRopeKernel<<<num_heads, kFlintFuseThreads, 0, stream>>>(
       q, k, v, q_norm_w, k_norm_w, k_cache, v_cache,
       static_cast<__half*>(kv_f16), layer, d_pos, use_rope, max_context,
-      num_heads, num_kv_heads, head_dim, rotary_dim, rope_theta, eps, plane);
+      num_heads, num_kv_heads, head_dim, rotary_dim, rope_theta, eps, plane,
+      d_slot, ring_rows);
   return CheckLaunch("flint fused qkrope launch failed");
 }
 
@@ -3307,7 +3419,8 @@ FlintLaunchStatus LaunchFlintFusedQkRopeRows(
     std::uint32_t use_rope, std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float eps, std::size_t plane,
-    hipStream_t stream) {
+    hipStream_t stream, const std::uint32_t* d_slot,
+    std::uint32_t ring_rows) {
   if (q == nullptr || k == nullptr || v == nullptr || q_norm_w == nullptr ||
       k_norm_w == nullptr || k_cache == nullptr || v_cache == nullptr ||
       d_pos == nullptr || rows == 0 || rows > 8U || num_heads == 0 ||
@@ -3327,7 +3440,8 @@ FlintLaunchStatus LaunchFlintFusedQkRopeRows(
                                stream>>>(
       q, k, v, q_norm_w, k_norm_w, k_cache, v_cache,
       static_cast<__half*>(kv_f16), layer, d_pos, use_rope, max_context,
-      num_heads, num_kv_heads, head_dim, rotary_dim, rope_theta, eps, plane);
+      num_heads, num_kv_heads, head_dim, rotary_dim, rope_theta, eps, plane,
+      d_slot, ring_rows);
   return CheckLaunch("flint fused qkrope rows launch failed");
 }
 
@@ -3589,7 +3703,7 @@ FlintLaunchStatus LaunchFlintWriteKvDevPos(
     const float* k, const float* v, float* k_cache, float* v_cache,
     std::uint32_t layer, const std::uint32_t* d_pos,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
-    std::uint32_t head_dim, hipStream_t stream) {
+    std::uint32_t head_dim, hipStream_t stream, std::uint32_t ring_rows) {
   if (k == nullptr || v == nullptr || k_cache == nullptr ||
       v_cache == nullptr || d_pos == nullptr || num_kv_heads == 0 ||
       head_dim == 0 || head_dim > kCombineBlock || max_context == 0) {
@@ -3597,7 +3711,7 @@ FlintLaunchStatus LaunchFlintWriteKvDevPos(
   }
   FlintWriteKvDevPosKernel<<<num_kv_heads, kCombineBlock, 0, stream>>>(
       k, v, k_cache, v_cache, layer, d_pos, max_context, num_kv_heads,
-      head_dim);
+      head_dim, ring_rows);
   return CheckLaunch("flint kv write (device pos) launch failed");
 }
 
@@ -3714,7 +3828,7 @@ FlintLaunchStatus LaunchFlintWriteKvF16DevPos(
     const float* k, const float* v, void* kv_f16, std::uint32_t layer,
     const std::uint32_t* d_pos, std::uint32_t max_context,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t plane,
-    hipStream_t stream) {
+    hipStream_t stream, std::uint32_t ring_rows) {
   if (k == nullptr || v == nullptr || kv_f16 == nullptr || d_pos == nullptr ||
       num_kv_heads == 0 || head_dim == 0 || head_dim > kCombineBlock ||
       max_context == 0 || plane == 0) {
@@ -3722,14 +3836,15 @@ FlintLaunchStatus LaunchFlintWriteKvF16DevPos(
   }
   FlintWriteKvF16DevPosKernel<<<num_kv_heads, kCombineBlock, 0, stream>>>(
       k, v, static_cast<__half*>(kv_f16), layer, d_pos, max_context,
-      num_kv_heads, head_dim, plane);
+      num_kv_heads, head_dim, plane, ring_rows);
   return CheckLaunch("flint kv16 write (device pos) launch failed");
 }
 
 FlintLaunchStatus LaunchFlintWriteKvF16(
     const float* k, const float* v, void* kv_f16, std::uint32_t layer,
     std::uint32_t pos, std::uint32_t max_context, std::uint32_t num_kv_heads,
-    std::uint32_t head_dim, std::size_t plane, hipStream_t stream) {
+    std::uint32_t head_dim, std::size_t plane, hipStream_t stream,
+    std::uint32_t ring_rows) {
   if (k == nullptr || v == nullptr || kv_f16 == nullptr ||
       num_kv_heads == 0 || head_dim == 0 || head_dim > kCombineBlock ||
       max_context == 0 || plane == 0 || pos >= max_context) {
@@ -3737,7 +3852,7 @@ FlintLaunchStatus LaunchFlintWriteKvF16(
   }
   FlintWriteKvF16Kernel<<<num_kv_heads, kCombineBlock, 0, stream>>>(
       k, v, static_cast<__half*>(kv_f16), layer, pos, max_context,
-      num_kv_heads, head_dim, plane);
+      num_kv_heads, head_dim, plane, ring_rows);
   return CheckLaunch("flint kv16 write launch failed");
 }
 
@@ -3982,7 +4097,7 @@ FlintLaunchStatus LaunchFlintWriteKvI8DevPos(
     std::uint32_t layer, const std::uint32_t* d_pos,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::size_t plane, std::size_t scale_plane,
-    hipStream_t stream) {
+    hipStream_t stream, std::uint32_t ring_rows) {
   if (k == nullptr || v == nullptr || kv_i8 == nullptr ||
       kv_scales == nullptr || d_pos == nullptr || num_kv_heads == 0 ||
       head_dim != kCombineBlock || max_context == 0 || plane == 0 ||
@@ -3991,7 +4106,7 @@ FlintLaunchStatus LaunchFlintWriteKvI8DevPos(
   }
   FlintWriteKvI8DevPosKernel<<<num_kv_heads, kCombineBlock, 0, stream>>>(
       k, v, static_cast<std::int8_t*>(kv_i8), kv_scales, layer, d_pos,
-      max_context, num_kv_heads, head_dim, plane, scale_plane);
+      max_context, num_kv_heads, head_dim, plane, scale_plane, ring_rows);
   return CheckLaunch("flint kv8 write (device pos) launch failed");
 }
 
@@ -3999,7 +4114,7 @@ FlintLaunchStatus LaunchFlintWriteKvI8(
     const float* k, const float* v, void* kv_i8, float* kv_scales,
     std::uint32_t layer, std::uint32_t pos, std::uint32_t max_context,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::size_t plane,
-    std::size_t scale_plane, hipStream_t stream) {
+    std::size_t scale_plane, hipStream_t stream, std::uint32_t ring_rows) {
   if (k == nullptr || v == nullptr || kv_i8 == nullptr ||
       kv_scales == nullptr || num_kv_heads == 0 ||
       head_dim != kCombineBlock || max_context == 0 || plane == 0 ||
@@ -4008,7 +4123,7 @@ FlintLaunchStatus LaunchFlintWriteKvI8(
   }
   FlintWriteKvI8Kernel<<<num_kv_heads, kCombineBlock, 0, stream>>>(
       k, v, static_cast<std::int8_t*>(kv_i8), kv_scales, layer, pos,
-      max_context, num_kv_heads, head_dim, plane, scale_plane);
+      max_context, num_kv_heads, head_dim, plane, scale_plane, ring_rows);
   return CheckLaunch("flint kv8 write launch failed");
 }
 
@@ -4016,7 +4131,9 @@ FlintLaunchStatus LaunchFlintKv8QuantRange(
     const float* src, void* dst_i8, float* dst_scales, std::uint32_t layers,
     std::uint32_t max_context, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, std::uint32_t row_begin, std::uint32_t valid_rows,
-    hipStream_t stream, std::uint32_t layer_base, std::uint32_t plane_layers) {
+    hipStream_t stream, std::uint32_t layer_base, std::uint32_t plane_layers,
+    std::uint32_t ring_rows, std::size_t plane_stride,
+    std::size_t scale_stride, std::uint32_t mirror_from) {
   if (valid_rows == 0 || row_begin >= valid_rows) {
     return {true, nullptr};
   }
@@ -4031,11 +4148,17 @@ FlintLaunchStatus LaunchFlintKv8QuantRange(
     return Bad("flint kv8 quant range layer range outside the plane");
   }
   const std::size_t plane =
-      static_cast<std::size_t>(plane_layers != 0U ? plane_layers : layers) *
-      max_context * num_kv_heads * head_dim;
+      plane_stride != 0U
+          ? plane_stride
+          : static_cast<std::size_t>(plane_layers != 0U ? plane_layers
+                                                        : layers) *
+                max_context * num_kv_heads * head_dim;
   const std::size_t scale_plane =
-      static_cast<std::size_t>(plane_layers != 0U ? plane_layers : layers) *
-      max_context * num_kv_heads;
+      scale_stride != 0U
+          ? scale_stride
+          : static_cast<std::size_t>(plane_layers != 0U ? plane_layers
+                                                        : layers) *
+                max_context * num_kv_heads;
   if (plane == 0 || scale_plane == 0) {
     return Bad("flint kv8 quant range index out of range");
   }
@@ -4043,7 +4166,7 @@ FlintLaunchStatus LaunchFlintKv8QuantRange(
   FlintKv8QuantRangeKernel<<<blocks, kCombineBlock, 0, stream>>>(
       src, static_cast<std::int8_t*>(dst_i8), dst_scales, layers, max_context,
       num_kv_heads, head_dim, row_begin, valid_rows, layer_base, plane,
-      scale_plane);
+      scale_plane, ring_rows, mirror_from);
   return CheckLaunch("flint kv8 quant range launch failed");
 }
 
@@ -4533,12 +4656,15 @@ __global__ void FlintPromptQkKvKernel(
     __half* __restrict__ kv_f16, std::size_t plane, std::uint32_t layer,
     std::uint32_t start_pos, std::uint32_t max_context,
     std::uint32_t num_heads, std::uint32_t num_kv_heads, float rope_theta,
-    float eps) {
+    float eps, std::uint32_t start_slot, std::uint32_t ring_rows,
+    std::uint32_t mirror_from) {
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31U;
   const std::uint32_t warp = blockIdx.x * kQkWaves + (tid >> 5U);
   const std::size_t row = blockIdx.y;
   const std::uint32_t pos = start_pos + blockIdx.y;
+  const std::uint32_t slot =
+      ring_rows != 0U ? start_slot + blockIdx.y : pos;
   __shared__ __align__(16) float turn[2][kQkDim / 2U];
   if constexpr (kRope) {
     if (tid < kQkDim / 2U) {
@@ -4610,7 +4736,7 @@ __global__ void FlintPromptQkKvKernel(
   const std::size_t layer_rows =
       static_cast<std::size_t>(layer) * num_kv_heads * max_context;
   const std::size_t f32 =
-      (layer_rows + static_cast<std::size_t>(head) * max_context + pos) *
+      (layer_rows + static_cast<std::size_t>(head) * max_context + slot) *
           kQkDim +
       lane * 4U;
   *reinterpret_cast<float4*>(kv_f32 + f32) =
@@ -4618,7 +4744,7 @@ __global__ void FlintPromptQkKvKernel(
   *reinterpret_cast<float4*>(kv_f32 + plane + f32) = value;
   if (kv_f16 != nullptr) {
     const std::size_t f16 =
-        (layer_rows + static_cast<std::size_t>(pos) * num_kv_heads + head) *
+        (layer_rows + static_cast<std::size_t>(slot) * num_kv_heads + head) *
             kQkDim +
         lane * 4U;
     const __half key[4] = {QkHalf(r[0]), QkHalf(r[1]), QkHalf(r[2]),
@@ -4628,6 +4754,33 @@ __global__ void FlintPromptQkKvKernel(
     *reinterpret_cast<uint2*>(kv_f16 + f16) = __builtin_bit_cast(uint2, key);
     *reinterpret_cast<uint2*>(kv_f16 + plane + f16) =
         __builtin_bit_cast(uint2, val);
+  }
+  // Prompt passes mirror only rows at or past mirror_from (their last
+  // window + 64): older rows' mirrors no later pass reads. Everywhere else
+  // mirror_from is 0, so every row mirrors as before.
+  if (ring_rows != 0U && slot < 2U * ring_rows && slot >= mirror_from) {
+    const std::uint32_t mirror = FlintMirrorSlot(slot, ring_rows);
+    const std::size_t mf32 =
+        (layer_rows + static_cast<std::size_t>(head) * max_context + mirror) *
+            kQkDim +
+        lane * 4U;
+    *reinterpret_cast<float4*>(kv_f32 + mf32) =
+        make_float4(r[0], r[1], r[2], r[3]);
+    *reinterpret_cast<float4*>(kv_f32 + plane + mf32) = value;
+    if (kv_f16 != nullptr) {
+      const std::size_t mf16 =
+          (layer_rows + static_cast<std::size_t>(mirror) * num_kv_heads +
+           head) *
+              kQkDim +
+          lane * 4U;
+      const __half key[4] = {QkHalf(r[0]), QkHalf(r[1]), QkHalf(r[2]),
+                             QkHalf(r[3])};
+      const __half val[4] = {QkHalf(value.x), QkHalf(value.y),
+                             QkHalf(value.z), QkHalf(value.w)};
+      *reinterpret_cast<uint2*>(kv_f16 + mf16) = __builtin_bit_cast(uint2, key);
+      *reinterpret_cast<uint2*>(kv_f16 + plane + mf16) =
+          __builtin_bit_cast(uint2, val);
+    }
   }
 }
 
@@ -4639,14 +4792,17 @@ FlintLaunchStatus LaunchFlintPromptQkKv(
     std::uint32_t layer, std::uint32_t start_pos, std::uint32_t batch,
     std::uint32_t max_context, std::uint32_t num_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, bool rope,
-    float rope_theta, float eps, hipStream_t stream) {
+    float rope_theta, float eps, hipStream_t stream, std::uint32_t start_slot,
+    std::uint32_t ring_rows, std::uint32_t mirror_from) {
   if (q == nullptr || k == nullptr || v == nullptr || q_norm == nullptr ||
       k_norm == nullptr || kv_f32 == nullptr) {
     return Bad("flint prompt q/k pass refused: null pointer");
   }
+  const std::uint32_t store_start = ring_rows != 0U ? start_slot : start_pos;
   if (head_dim != kQkDim || num_heads == 0U || num_kv_heads == 0U ||
       batch == 0U || batch > 65535U || !(rope_theta > 0.0F) ||
-      static_cast<std::size_t>(start_pos) + batch > max_context ||
+      // With a ring only the slots must fit; the position only turns q and k.
+      static_cast<std::size_t>(store_start) + batch > max_context ||
       (static_cast<std::size_t>(layer) + 1U) * num_kv_heads * max_context *
               head_dim >
           plane) {
@@ -4657,7 +4813,7 @@ FlintLaunchStatus LaunchFlintPromptQkKv(
     FlintPromptQkKvKernel<kRope><<<grid, kQkThreads, 0, stream>>>(
         q, k, v, q_norm, k_norm, kv_f32, static_cast<__half*>(kv_f16), plane,
         layer, start_pos, max_context, num_heads, num_kv_heads, rope_theta,
-        eps);
+        eps, start_slot, ring_rows, mirror_from);
   };
   if (rope) {
     launch.template operator()<true>();

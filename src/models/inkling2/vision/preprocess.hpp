@@ -42,14 +42,29 @@ struct Prepared {
   std::vector<std::int32_t> pos_h;
 };
 
+struct Extent {
+  int width = 0;
+  int height = 0;
+};
+
+/// The size that an image is read in: its own, or, where that exceeds the token
+/// cap, the largest of about the same shape that does not, a whole number of
+/// merged patches each way.
+[[nodiscard]] Extent ReadSize(int height, int width, const Config& cfg);
+
+/// Every new pixel is the mean of the area that it covers in the image.
+[[nodiscard]] std::vector<std::uint8_t> Shrink(const std::uint8_t* rgb,
+                                               int height, int width,
+                                               const Extent& to);
+
 /// Pad and normalize like mtmd's inkling2v preprocessor, then build the conv
 /// columns and the resized position rows. `pos_table` is the learned grid,
-/// [hidden, pos_grid * pos_grid], hidden fastest. Throws if the aligned image
-/// exceeds the token cap (that path resizes; this step's images do not).
+/// [hidden, pos_grid * pos_grid], hidden fastest. An image over the token cap
+/// is shrunk to its ReadSize first.
 [[nodiscard]] Prepared Prepare(const std::uint8_t* rgb, int height, int width,
                                const Config& cfg, const float* pos_table);
 
-/// Merged token count, or 0 when the image would take the resize path.
+/// Merged token count of the image in its ReadSize, 0 for an empty one.
 [[nodiscard]] int TokensFor(int height, int width, const Config& cfg);
 
 }  // namespace superroc::models::inkling2::vision

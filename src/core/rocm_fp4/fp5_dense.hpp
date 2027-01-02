@@ -21,6 +21,10 @@ inline constexpr int kFp5DenseRows = 32;
 bool Fp5DenseRows(const void* w, const std::int8_t* xq, const float* xd,
                   float* y, int k, int n, int m, hipStream_t stream);
 
+/// The matrix-unit rows behind Fp5DenseRows, for any 1 to 32 rows.
+bool Fp5DenseRowsMatrix(const void* w, const std::int8_t* xq, const float* xd,
+                        float* y, int k, int n, int m, hipStream_t stream);
+
 /// Prompts: the product with `batch` input rows of halves, x_stride values
 /// apart (0 = k, else a multiple of 8, at least k). With `gate` null,
 /// out[t * m + r] holds row r. Otherwise m is a multiple of 512 and each

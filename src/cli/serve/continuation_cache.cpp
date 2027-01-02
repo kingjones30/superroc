@@ -136,6 +136,22 @@ struct ContinuationCache::Impl {
     return static_cast<bool>(snapshot_support.restore);
   }
 
+  [[nodiscard]] std::size_t RowOwner(const Entry& entry,
+                                     bool available_only) const noexcept {
+    for (std::size_t i = 0; i < state_count; ++i) {
+      const auto& slot = *entries[i];
+      if ((!available_only || slot.available) &&
+          entry.snapshot->PrefersState(*slot.state))
+        return i;
+    }
+    return entries.size();
+  }
+
+  [[nodiscard]] bool Restorable(const Entry& entry) const noexcept {
+    return !entry.snapshot || !entry.snapshot->BoundToState() ||
+           RowOwner(entry, true) != entries.size();
+  }
+
   /// Whether removing this copy gives its memory back at once.
   [[nodiscard]] bool RemovalFreesMemory(const Entry& entry) const noexcept {
     return !snapshot_support.charge_removed_copies ||
@@ -229,13 +245,14 @@ struct ContinuationCache::Impl {
   /// the same family supersedes it.
   [[nodiscard]] bool IsBranchPoint(std::size_t candidate) const {
     const auto& entry = *entries[candidate];
-    if (!IsContinuation(entry.purpose))
+    if (entry.snapshot->BoundToState() || !IsContinuation(entry.purpose))
       return false;
     bool learned = entry.purpose == SnapshotPurpose::kBranchPoint;
     std::optional<ContinuationToken> next;
     for (std::size_t other = state_count; other < entries.size(); ++other) {
       const auto& peer = *entries[other];
-      if (other == candidate || !peer.valid || !IsContinuation(peer.purpose) ||
+      if (other == candidate || !peer.valid || peer.snapshot->BoundToState() ||
+          !IsContinuation(peer.purpose) ||
           peer.input_identity != entry.input_identity ||
           peer.tokens.size() <= entry.tokens.size() ||
           !IsPrefix(entry.tokens, peer.tokens))
@@ -250,6 +267,23 @@ struct ContinuationCache::Impl {
     return learned;
   }
 
+  // A light copy may displace a portable prefix only when it saves
+  // at least a quarter of the prompt and the prefix is not shared.
+  [[nodiscard]] auto RemovableFor(bool bound,
+                                  std::span<const ContinuationToken> incoming,
+                                  std::span<const std::uint8_t> input_identity,
+                                  std::size_t token_count) const {
+    return [this, bound, incoming, input_identity,
+            token_count](std::size_t candidate) {
+      const auto& entry = *entries[candidate];
+      return !bound || entry.snapshot->BoundToState() ||
+             (entry.tokens.size() < incoming.size() &&
+              entry.tokens.size() * 4 <= token_count * 3 &&
+              std::ranges::equal(entry.input_identity, input_identity) &&
+              IsPrefix(entry.tokens, incoming) && !IsBranchPoint(candidate));
+    };
+  }
+
   /// A prompt that restores `source` and then differs from a deeper retained
   /// checkpoint or live frontier of the same family branches at `source`, as
   /// conversations sharing a system prompt do. Later conversations restore
@@ -259,6 +293,8 @@ struct ContinuationCache::Impl {
   [[nodiscard]] bool RestoreDiverges(
       std::size_t source, std::span<const ContinuationToken> prompt) const {
     const auto& entry = *entries[source];
+    if (entry.snapshot->BoundToState())
+      return false;
     if (entry.purpose != SnapshotPurpose::kHistory &&
         entry.purpose != SnapshotPurpose::kContinuation)
       return false;
@@ -273,6 +309,7 @@ struct ContinuationCache::Impl {
     };
     return std::ranges::any_of(entries, [&](const auto& peer) {
       return (peer->valid && peer->snapshot &&
+              !peer->snapshot->BoundToState() &&
               diverges(peer->tokens, peer->input_identity)) ||
              diverges(peer->live_tokens, peer->live_identity);
     });
@@ -282,6 +319,8 @@ struct ContinuationCache::Impl {
       std::size_t candidate, std::span<const ContinuationToken> incoming = {},
       std::span<const std::uint8_t> incoming_identity = {}) const {
     const auto& entry = *entries[candidate];
+    if (entry.snapshot->BoundToState())
+      return 0;
     if (IsBranchPoint(candidate))
       return 3;
     // A new continuation also makes its own earlier copies redundant. During
@@ -296,7 +335,8 @@ struct ContinuationCache::Impl {
     }
     for (std::size_t other = state_count; other < entries.size(); ++other) {
       const auto& peer = *entries[other];
-      if (other == candidate || !peer.valid || !IsContinuation(peer.purpose) ||
+      if (other == candidate || !peer.valid || peer.snapshot->BoundToState() ||
+          !IsContinuation(peer.purpose) ||
           peer.input_identity != entry.input_identity)
         continue;
       if (entry.purpose == SnapshotPurpose::kRetry &&
@@ -404,7 +444,7 @@ void ContinuationCache::Lease::AdoptRestoredPrefix(std::size_t cached_tokens,
 bool ContinuationCache::Lease::TryReserveSnapshot(
     std::size_t snapshot_bytes, std::size_t token_count, bool preserve_source,
     SnapshotPurpose purpose,
-    std::span<const ContinuationToken> replacement_prefix) {
+    std::span<const ContinuationToken> replacement_prefix, bool bound) {
   if (cache_ == nullptr) {
     throw std::logic_error("continuation cache lease is empty");
   }
@@ -414,7 +454,7 @@ bool ContinuationCache::Lease::TryReserveSnapshot(
   }
   if (!cache_->ReserveSnapshot(source_index_, snapshot_bytes, token_count,
                                preserve_source, purpose, replacement_prefix,
-                               InputIdentity(token_count))) {
+                               InputIdentity(token_count), bound)) {
     return false;
   }
   reserved_snapshot_bytes_ = snapshot_bytes;
@@ -534,6 +574,7 @@ bool ContinuationCache::Lease::HasSnapshotFor(
   const std::lock_guard lock(cache_->impl_->mutex);
   return std::ranges::any_of(cache_->impl_->entries, [&](const auto& source) {
     return source->valid && source->snapshot &&
+           !source->snapshot->BoundToState() &&
            std::ranges::equal(source->input_identity,
                               InputIdentity(tokens.size())) &&
            std::ranges::equal(source->tokens, tokens);
@@ -598,9 +639,34 @@ ContinuationCache::Lease ContinuationCache::Acquire(
     }
   };
   while (true) {
+    std::vector<std::shared_ptr<const ContinuationSnapshot>> expired;
+    std::vector<SnapshotEvent> removed;
     std::unique_lock<std::mutex> lock(impl_->mutex);
 
     const std::size_t no_entry = impl_->entries.size();
+    skipped.clear();
+    for (std::size_t i = impl_->state_count; i < no_entry; ++i) {
+      auto& entry = *impl_->entries[i];
+      if (!entry.valid || !entry.snapshot->BoundToState() ||
+          impl_->RowOwner(entry, false) != no_entry)
+        continue;
+      if (debug_cache)
+        skipped.push_back({i, entry.tokens.size(), "rows_gone"});
+      expired.push_back(impl_->TakeSnapshot(entry));
+      impl_->Discharge(entry);
+      entry.valid = false;
+      removed.push_back({SnapshotEventAction::kRemoved,
+                         SnapshotEventReason::kRowsGone, entry.snapshot_bytes,
+                         entry.tokens.size(), impl_->retained_snapshot_bytes,
+                         impl_->reserved_snapshot_bytes,
+                         impl_->snapshot_capacity_bytes});
+      entry.tokens.clear();
+      entry.snapshot_bytes = 0;
+    }
+    const auto release_expired = [&] {
+      expired.clear();
+      EmitSnapshotEvents(impl_->snapshot_support.on_event, removed);
+    };
     // Exact full-prompt hits are safe when a shorter checkpoint remains
     // available for clients that rewrite the assistant's opening tokens, or
     // when this full checkpoint was captured after establishing that boundary
@@ -608,7 +674,7 @@ ContinuationCache::Lease ContinuationCache::Acquire(
     const bool has_fallback =
         stable_prefix_tokens == 0 ||
         std::ranges::any_of(impl_->entries, [&](const auto& entry) {
-          return entry->valid && entry->snapshot &&
+          return entry->valid && entry->snapshot && impl_->Restorable(*entry) &&
                  (entry->tokens.size() <= stable_prefix_tokens ||
                   (entry->stable_prefix_tokens != 0 &&
                    entry->stable_prefix_tokens <= stable_prefix_tokens)) &&
@@ -620,7 +686,6 @@ ContinuationCache::Lease ContinuationCache::Acquire(
     };
     std::size_t source = no_entry;
     std::size_t cached_tokens = 0;
-    skipped.clear();
     for (std::size_t index = 0; reuse_prompt && index < impl_->entries.size();
          ++index) {
       const auto& entry = *impl_->entries[index];
@@ -629,6 +694,8 @@ ContinuationCache::Lease ContinuationCache::Acquire(
       std::string_view skip_reason;
       if ((!impl_->snapshot_mode() && !entry.available) || !entry.valid)
         skip_reason = "unavailable";
+      else if (!impl_->Restorable(entry))
+        skip_reason = "rows_gone";
       else if (!matches_input(entry.input_identity, entry.tokens.size()))
         skip_reason = "input_identity";
       else if (!can_reuse(entry.tokens.size()))
@@ -697,9 +764,13 @@ ContinuationCache::Lease ContinuationCache::Acquire(
     std::size_t evict_tokens = 0;
     std::size_t evict_stable_prefix_tokens = 0;
     if ((impl_->snapshot_mode() && !live_hit) || !cache_hit) {
-      selected = no_entry;
+      const bool bound =
+          cache_hit && impl_->entries[source]->snapshot->BoundToState();
+      selected =
+          bound ? impl_->RowOwner(*impl_->entries[source], true) : no_entry;
       std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
-      for (std::size_t index = 0; index < impl_->entries.size(); ++index) {
+      for (std::size_t index = 0; !bound && index < impl_->state_count;
+           ++index) {
         const auto& entry = *impl_->entries[index];
         // Borrowed rows save the restore a copy, never another
         // conversation's live frontier, whose loss costs its whole prefill.
@@ -751,6 +822,7 @@ ContinuationCache::Lease ContinuationCache::Acquire(
         entry.tokens.clear();
       }
       lock.unlock();
+      release_expired();
 
       std::size_t restored_snapshot_bytes = 0;
       double restore_ms = 0.0;
@@ -815,6 +887,7 @@ ContinuationCache::Lease ContinuationCache::Acquire(
     }
 
     lock.unlock();
+    release_expired();
     if (is_cancelled && is_cancelled()) {
       return {};
     }
@@ -847,7 +920,8 @@ std::size_t ContinuationCache::CachedPrefixTokens(
   const std::lock_guard<std::mutex> lock(impl_->mutex);
   std::size_t longest = 0;
   for (const auto& entry : impl_->entries) {
-    if (entry->valid && (impl_->snapshot_mode() || entry->available) &&
+    if (entry->valid && impl_->Restorable(*entry) &&
+        (impl_->snapshot_mode() || entry->available) &&
         entry->tokens.size() > longest &&
         matches(entry->tokens, entry->input_identity))
       longest = entry->tokens.size();
@@ -878,7 +952,7 @@ std::size_t ContinuationCache::CommonPrefixTokens(
   const std::lock_guard<std::mutex> lock(impl_->mutex);
   std::size_t longest = 0;
   for (const auto& entry : impl_->entries) {
-    if (entry->valid)
+    if (entry->valid && impl_->Restorable(*entry))
       longest = std::max(longest, common(entry->tokens, entry->input_identity));
     longest =
         std::max(longest, common(entry->live_tokens, entry->live_identity));
@@ -943,7 +1017,7 @@ void ContinuationCache::ShrinkSnapshotsToRoom(
     const bool has_fallback =
         !acquire_ranking || stable_prefix_tokens == 0 ||
         std::ranges::any_of(impl_->entries, [&](const auto& entry) {
-          return entry->valid && entry->snapshot &&
+          return entry->valid && entry->snapshot && impl_->Restorable(*entry) &&
                  (entry->tokens.size() <= stable_prefix_tokens ||
                   (entry->stable_prefix_tokens != 0 &&
                    entry->stable_prefix_tokens <= stable_prefix_tokens)) &&
@@ -980,7 +1054,8 @@ void ContinuationCache::ShrinkSnapshotsToRoom(
         // main's removal order without an incoming prompt.
         int prefix = 0;
         std::size_t key = 0;
-        if (acquire_ranking && entry.tokens.size() <= incoming.size() &&
+        if (acquire_ranking && impl_->Restorable(entry) &&
+            entry.tokens.size() <= incoming.size() &&
             matches_input(entry.input_identity, entry.tokens.size()) &&
             can_reuse(entry.tokens.size()) &&
             IsPrefix(entry.tokens, incoming)) {
@@ -1051,7 +1126,7 @@ bool ContinuationCache::ReserveSnapshot(
     std::size_t source_index, std::size_t snapshot_bytes,
     std::size_t token_count, bool preserve_source, SnapshotPurpose& purpose,
     std::span<const ContinuationToken> replacement_prefix,
-    std::span<const std::uint8_t> input_identity) {
+    std::span<const std::uint8_t> input_identity, bool bound) {
   std::vector<std::shared_ptr<const ContinuationSnapshot>> removed_snapshots;
   std::vector<SnapshotEvent> events;
   bool admitted = false;
@@ -1059,6 +1134,8 @@ bool ContinuationCache::ReserveSnapshot(
   const auto incoming = IsContinuation(purpose)
                             ? replacement_prefix
                             : std::span<const ContinuationToken>{};
+  const auto removable =
+      impl_->RemovableFor(bound, incoming, input_identity, token_count);
   const auto priority_for = [&](std::size_t candidate) {
     return impl_->RemovalPriority(candidate, incoming, input_identity);
   };
@@ -1068,8 +1145,11 @@ bool ContinuationCache::ReserveSnapshot(
   const std::size_t preshrink_retained = retained_snapshot_bytes();
   const std::optional<std::int64_t> room =
       ReadSnapshotRoom(impl_->snapshot_support, preshrink_retained);
-  ShrinkSnapshotsToRoom(room, incoming, input_identity, source_index,
-                        preserve_source, /*acquire_ranking=*/false);
+  // A light reservation must prove it can fit before any removal, even
+  // under host pressure. Its fit cap below already includes the floor.
+  if (!bound)
+    ShrinkSnapshotsToRoom(room, incoming, input_identity, source_index,
+                          preserve_source, /*acquire_ranking=*/false);
   {
     const std::lock_guard<std::mutex> lock(impl_->mutex);
     // Outstanding reservations consume room: a second session cannot be
@@ -1109,7 +1189,8 @@ bool ContinuationCache::ReserveSnapshot(
         [&] {
           for (std::size_t i = impl_->state_count; i < impl_->entries.size();
                ++i)
-            if (i != source_index && priority_for(i) <= max_priority)
+            if (i != source_index && removable(i) &&
+                priority_for(i) <= max_priority)
               return false;
           return true;
         }()) {
@@ -1139,7 +1220,7 @@ bool ContinuationCache::ReserveSnapshot(
              candidate < impl_->entries.size(); ++candidate) {
           const auto& entry = *impl_->entries[candidate];
           if (!entry.valid || entry.snapshot == nullptr ||
-              !impl_->RemovalFreesMemory(entry) ||
+              !removable(candidate) || !impl_->RemovalFreesMemory(entry) ||
               (!allow_source && candidate == source_index)) {
             continue;
           }
@@ -1174,7 +1255,7 @@ bool ContinuationCache::ReserveSnapshot(
             source_index >= impl_->entries.size() || replacement_prefix.empty())
           return false;
         const auto& source = *impl_->entries[source_index];
-        return source.valid && source.snapshot &&
+        return source.valid && source.snapshot && removable(source_index) &&
                impl_->RemovalFreesMemory(source) &&
                priority_for(source_index) < 3 &&
                source.tokens.size() < replacement_prefix.size() &&
@@ -1190,7 +1271,7 @@ bool ContinuationCache::ReserveSnapshot(
              candidate < impl_->entries.size(); ++candidate) {
           const auto& entry = *impl_->entries[candidate];
           if (candidate != source_index && entry.valid && entry.snapshot &&
-              impl_->RemovalFreesMemory(entry) &&
+              removable(candidate) && impl_->RemovalFreesMemory(entry) &&
               std::ranges::equal(entry.tokens, replacement_prefix) &&
               std::ranges::equal(entry.input_identity, input_identity)) {
             exact = candidate;
@@ -1199,8 +1280,21 @@ bool ContinuationCache::ReserveSnapshot(
         }
       }
 
-      const std::size_t fixed_bytes =
+      std::size_t fixed_bytes =
           impl_->reserved_snapshot_bytes + impl_->HeldBytes();
+      if (bound && !fits()) {
+        std::size_t reclaimable = 0;
+        for (std::size_t i = impl_->state_count; i < impl_->entries.size();
+             ++i) {
+          const auto& entry = *impl_->entries[i];
+          if (entry.valid && entry.snapshot &&
+              !(preserve_source && i == source_index) && removable(i) &&
+              impl_->RemovalFreesMemory(entry) &&
+              priority_for(i) <= max_priority)
+            reclaimable += impl_->Reclaimable(entry);
+        }
+        fixed_bytes += impl_->retained_snapshot_bytes - reclaimable;
+      }
       const bool can_fit_after_eviction =
           snapshot_bytes != 0 && fixed_bytes <= fit_cap &&
           snapshot_bytes <= fit_cap - fixed_bytes;
@@ -1379,6 +1473,21 @@ std::size_t ContinuationCache::Commit(
         state_entry.live_tokens = std::move(live_tokens);
         state_entry.live_identity = std::move(live_identity);
       }
+      const bool bound = retain_snapshot && retained_snapshot->BoundToState();
+      const auto removable =
+          impl_->RemovableFor(bound, incoming, input_identity, token_count);
+      if (bound) {
+        // A later capture may already have replaced this lineage. A bound
+        // copy also cannot replace an identical portable branch.
+        retain_snapshot =
+            retained_snapshot->PrefersState(*state_entry.state) &&
+            std::ranges::none_of(impl_->entries, [&](const auto& peer) {
+              return peer->valid && peer->snapshot &&
+                     !peer->snapshot->BoundToState() &&
+                     peer->tokens == tokens &&
+                     peer->input_identity == input_identity;
+            });
+      }
       if (retain_snapshot) {
         const std::size_t no_entry = impl_->entries.size();
         std::size_t target = no_entry;
@@ -1403,7 +1512,7 @@ std::size_t ContinuationCache::Commit(
             }
           }
         }
-        if (target == no_entry) {
+        if (target == no_entry && !bound) {
           // An edited branch can replace its old, incompatible tail before
           // evicting checkpoints of the shared prefix. This keeps a new stable
           // boundary and complete prompt within the same bounded entry pool.
@@ -1413,9 +1522,9 @@ std::size_t ContinuationCache::Commit(
             for (std::size_t candidate = impl_->state_count;
                  candidate < impl_->entries.size(); ++candidate) {
               const auto& entry = *impl_->entries[candidate];
-              if (!source.valid || source.tokens.empty() ||
-                  !IsPrefix(source.tokens, tokens) || !entry.valid ||
-                  candidate == source_index ||
+              if (!source.valid || source.snapshot->BoundToState() ||
+                  source.tokens.empty() || !IsPrefix(source.tokens, tokens) ||
+                  !entry.valid || candidate == source_index ||
                   entry.input_identity != input_identity ||
                   entry.tokens.size() <= source.tokens.size() ||
                   IsPrefix(entry.tokens, tokens) ||
@@ -1434,12 +1543,14 @@ std::size_t ContinuationCache::Commit(
           int priority = 4;
           for (std::size_t candidate = impl_->state_count;
                candidate < impl_->entries.size(); ++candidate) {
-            if (candidate == source_index &&
+            if (!bound && candidate == source_index &&
                 (impl_->entries.size() - impl_->state_count > 1 ||
                  !IsContinuation(purpose))) {
               continue;
             }
             const auto& entry = *impl_->entries[candidate];
+            if (!removable(candidate))
+              continue;
             const int rank = priority_for(candidate);
             if (rank > max_priority)
               continue;
@@ -1455,7 +1566,8 @@ std::size_t ContinuationCache::Commit(
         if (last_copy_eviction && IsContinuation(purpose) &&
             source_index < impl_->entries.size()) {
           const auto& source = *impl_->entries[source_index];
-          if (source.valid && priority_for(source_index) < 3 &&
+          if (source.valid && removable(source_index) &&
+              priority_for(source_index) < 3 &&
               source.input_identity == input_identity &&
               source.tokens.size() < tokens.size() &&
               IsPrefix(source.tokens, tokens))

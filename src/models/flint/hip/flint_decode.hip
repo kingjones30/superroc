@@ -167,10 +167,7 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                         scratch.decode.prompt_tokens.data(),
                         scratch.decode.hidden.data(), hidden, arena.stream);
 
-  const std::size_t plane = arena.GetAttentionKvPlaneElements();
-  float* v_cache = arena.d_kv_cache + plane;
   const float eps = config.norm_eps_pre;
-  const std::uint32_t max_ctx = arena.GetMaxContext();
   const std::uint32_t heads = config.num_attention_heads;
   const std::uint32_t kv_heads = config.num_key_value_heads;
   const std::uint32_t head_dim = config.head_dim;
@@ -218,10 +215,14 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                        scratch.attention.k.data(), heads, kv_heads, head_dim,
                        rotary_dim, d_pos_n, rope_theta, arena.stream);
       }
+      // Flint mirrored ring: a ringed window layer stores at its slot (the
+      // device word staged beside d_pos) with its own base pointers.
+      const auto cache =
+          arena.FlintRingCache(l, d_pos_n, arena.d_flint_ring_slot);
       Require(LaunchFlintWriteKvDevPos(
-          scratch.attention.k.data(), scratch.attention.v.data(),
-          arena.d_kv_cache, v_cache, l, d_pos_n, max_ctx, kv_heads,
-          head_dim, arena.stream));
+          scratch.attention.k.data(), scratch.attention.v.data(), cache.k,
+          cache.v, cache.layer, cache.pos, cache.max_context, kv_heads,
+          head_dim, arena.stream, cache.ring_rows));
       const bool kv16_n = (FlintKv16DecodeEnabled() ||
                            Cohere2MoeKvF16Enabled()) &&
                           arena.d_glimmer_kv_f16 != nullptr;
@@ -230,46 +231,47 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                          arena.d_flint_kv8_scales != nullptr;
       if (kv16_n || kv8_n) {
         Require(LaunchFlintWriteKvF16DevPos(
-            scratch.attention.k.data(), scratch.attention.v.data(),
-            arena.d_glimmer_kv_f16, l, d_pos_n, max_ctx, kv_heads, head_dim,
-            plane, arena.stream));
+            scratch.attention.k.data(), scratch.attention.v.data(), cache.f16,
+            cache.layer, cache.pos, cache.max_context, kv_heads, head_dim,
+            cache.plane, arena.stream, cache.ring_rows));
       }
       if (kv8_n) {
         Require(LaunchFlintWriteKvI8DevPos(
-            scratch.attention.k.data(), scratch.attention.v.data(),
-            arena.d_flint_kv8_values, arena.d_flint_kv8_scales, l, d_pos_n,
-            max_ctx, kv_heads, head_dim, plane, plane / head_dim,
-            arena.stream));
+            scratch.attention.k.data(), scratch.attention.v.data(), cache.i8,
+            cache.scales, cache.layer, cache.pos, cache.max_context, kv_heads,
+            head_dim, cache.plane, cache.scale_plane, arena.stream,
+            cache.ring_rows));
       }
       const std::uint32_t window_n = config.LayerSwaWindow(l);
       const std::uint32_t n_splits_n = window_n == 0U
                                            ? FlintSplitsFullForPos(pos)
                                            : FlintSplitsSwaForPos(pos);
       if (kv8_n) {
-        const void* k_i8 = arena.d_flint_kv8_values;
-        const void* v_i8 = static_cast<const std::int8_t*>(k_i8) + plane;
-        const float* k_sc = arena.d_flint_kv8_scales;
-        const float* v_sc = k_sc + plane / head_dim;
+        const void* k_i8 = cache.i8;
+        const void* v_i8 =
+            static_cast<const std::int8_t*>(k_i8) + cache.plane;
+        const float* k_sc = cache.scales;
+        const float* v_sc = k_sc + cache.scale_plane;
         Require(LaunchFlintDecodeAttentionI8(
             scratch.attention.q.data(), k_i8, k_sc, v_i8, v_sc,
-            scratch.ssm.out.data(), l, d_pos_n, window_n, max_ctx, heads,
-            kv_heads, head_dim, n_splits_n, arena.d_lfm2_attn_partial,
-            nullptr, arena.stream));
+            scratch.ssm.out.data(), cache.layer, cache.pos, window_n,
+            cache.max_context, heads, kv_heads, head_dim, n_splits_n,
+            arena.d_lfm2_attn_partial, nullptr, arena.stream));
       } else if (kv16_n) {
-        const void* k_f16 = arena.d_glimmer_kv_f16;
+        const void* k_f16 = cache.f16;
         const void* v_f16 =
-            static_cast<const std::uint16_t*>(k_f16) + plane;
+            static_cast<const std::uint16_t*>(k_f16) + cache.plane;
         Require(LaunchFlintDecodeAttentionF16(
             scratch.attention.q.data(), k_f16, v_f16,
-            scratch.ssm.out.data(), l, d_pos_n, window_n, max_ctx, heads,
-            kv_heads, head_dim, n_splits_n, arena.d_lfm2_attn_partial,
-            nullptr, arena.stream));
+            scratch.ssm.out.data(), cache.layer, cache.pos, window_n,
+            cache.max_context, heads, kv_heads, head_dim, n_splits_n,
+            arena.d_lfm2_attn_partial, nullptr, arena.stream));
       } else {
         Require(LaunchFlintDecodeAttention(
-            scratch.attention.q.data(), arena.d_kv_cache, v_cache,
-            scratch.ssm.out.data(), l, d_pos_n, window_n, max_ctx, heads,
-            kv_heads, head_dim, n_splits_n, arena.d_lfm2_attn_partial,
-            nullptr, arena.stream));
+            scratch.attention.q.data(), cache.k, cache.v,
+            scratch.ssm.out.data(), cache.layer, cache.pos, window_n,
+            cache.max_context, heads, kv_heads, head_dim, n_splits_n,
+            arena.d_lfm2_attn_partial, nullptr, arena.stream));
       }
       LaunchGEMV(layer.attn_output.data, layer.attn_output.type,
                  scratch.ssm.out.data(), scratch.attention.output.data(),
@@ -440,6 +442,18 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
     const std::size_t qkv_m[3] = {attn, kv, kv};
     // SUPERROC_FLINT_QKV_HEADS: q/k/v, the q/k norm, the rope and the cache
     // writes in one launch; a refused launch falls back to the two below.
+    // A ringed window layer stores at its slot with its own base pointers.
+    const std::uint32_t* d_pos_heads = scratch.decode.prompt_tokens.data() + 1;
+    const auto cache_heads =
+        arena.FlintRingCache(l, d_pos_heads, arena.d_flint_ring_slot);
+    const std::uint32_t* d_slot_heads =
+        cache_heads.ring_rows != 0U ? arena.d_flint_ring_slot : nullptr;
+    void* kv_f16_heads =
+        ((FlintKv16DecodeEnabled() && arena.d_glimmer_kv_f16 != nullptr) ||
+         (FlintKv8DecodeEnabled() && arena.d_flint_kv8_values != nullptr &&
+          arena.d_flint_kv8_scales != nullptr))
+            ? cache_heads.f16
+            : nullptr;
     const bool qkv_heads =
         FlintQkvHeadsEnabled() && FlintQkvOneEnabled() &&
         FlintFuseQkRopeEnabled() && !config.minicpm5 &&
@@ -449,16 +463,11 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
         LaunchFlintQkvHeads(
             qkv_a, scratch.decode.normed.data(), hidden, qkv_y[0], qkv_y[1],
             qkv_y[2], static_cast<const float*>(layer.attn_q_norm.data),
-            static_cast<const float*>(layer.attn_k_norm.data),
-            arena.d_kv_cache, v_cache,
-            ((FlintKv16DecodeEnabled() && arena.d_glimmer_kv_f16 != nullptr) ||
-             (FlintKv8DecodeEnabled() && arena.d_flint_kv8_values != nullptr &&
-              arena.d_flint_kv8_scales != nullptr))
-                ? arena.d_glimmer_kv_f16
-                : nullptr,
-            l, scratch.decode.prompt_tokens.data() + 1, 1U,
-            config.LayerUsesRope(l), max_ctx, heads, kv_heads, head_dim,
-            rotary_dim, rope_theta, eps, plane, arena.stream)
+            static_cast<const float*>(layer.attn_k_norm.data), cache_heads.k,
+            cache_heads.v, kv_f16_heads, cache_heads.layer, d_pos_heads, 1U,
+            config.LayerUsesRope(l), cache_heads.max_context, heads, kv_heads,
+            head_dim, rotary_dim, rope_theta, eps, cache_heads.plane,
+            arena.stream, d_slot_heads, cache_heads.ring_rows)
             .ok ||
         // The same launch with q, k and v in ROCmFP5 blocks.
         (IsFlintFp5(qkv_t[0]) && IsFlintFp5(qkv_t[1]) &&
@@ -468,18 +477,11 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
          LaunchFlintQkvHeadsFp5(
              qkv_a, scratch.decode.normed.data(), hidden, qkv_y[0], qkv_y[1],
              qkv_y[2], static_cast<const float*>(layer.attn_q_norm.data),
-             static_cast<const float*>(layer.attn_k_norm.data),
-             arena.d_kv_cache, v_cache,
-             ((FlintKv16DecodeEnabled() &&
-               arena.d_glimmer_kv_f16 != nullptr) ||
-              (FlintKv8DecodeEnabled() &&
-               arena.d_flint_kv8_values != nullptr &&
-               arena.d_flint_kv8_scales != nullptr))
-                 ? arena.d_glimmer_kv_f16
-                 : nullptr,
-             l, scratch.decode.prompt_tokens.data() + 1, 1U,
-             config.LayerUsesRope(l), max_ctx, heads, kv_heads, head_dim,
-             rotary_dim, rope_theta, eps, plane, arena.stream)
+             static_cast<const float*>(layer.attn_k_norm.data), cache_heads.k,
+             cache_heads.v, kv_f16_heads, cache_heads.layer, d_pos_heads, 1U,
+             config.LayerUsesRope(l), cache_heads.max_context, heads, kv_heads,
+             head_dim, rotary_dim, rope_theta, eps, cache_heads.plane,
+             arena.stream, d_slot_heads, cache_heads.ring_rows)
              .ok);
     const bool qkv_list =
         !qkv_heads &&
@@ -537,6 +539,9 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                  hidden, arena.stream);
     }
     const std::uint32_t* d_pos = scratch.decode.prompt_tokens.data() + 1;
+    const auto cache = arena.FlintRingCache(l, d_pos, arena.d_flint_ring_slot);
+    const std::uint32_t* d_slot =
+        cache.ring_rows != 0U ? arena.d_flint_ring_slot : nullptr;
     const bool kv16 = FlintKv16DecodeEnabled() &&
                       arena.d_glimmer_kv_f16 != nullptr;
     // K2 int8 takes precedence over KV16 for the reader; writes keep the F16
@@ -551,15 +556,15 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
       // One launch replaces q norm + k norm + rope + fp32 KV write + F16 KV
       // write. Same per-head reduction, rope math and writes; kv_f16 is null
       // exactly when the unfused path would skip the F16 write.
-      void* kv_f16 = (kv16 || kv8) ? arena.d_glimmer_kv_f16 : nullptr;
+      void* kv_f16 = (kv16 || kv8) ? cache.f16 : nullptr;
       Require(LaunchFlintFusedQkRope(
           scratch.attention.q.data(), scratch.attention.k.data(),
           scratch.attention.v.data(),
           static_cast<const float*>(layer.attn_q_norm.data),
-          static_cast<const float*>(layer.attn_k_norm.data), arena.d_kv_cache,
-          v_cache, kv_f16, l, d_pos, use_rope ? 1U : 0U, max_ctx, heads,
-          kv_heads, head_dim, rotary_dim, rope_theta, eps, plane,
-          arena.stream));
+          static_cast<const float*>(layer.attn_k_norm.data), cache.k,
+          cache.v, kv_f16, cache.layer, d_pos, use_rope ? 1U : 0U,
+          cache.max_context, heads, kv_heads, head_dim, rotary_dim, rope_theta,
+          eps, cache.plane, arena.stream, d_slot, cache.ring_rows));
     } else {
       if (!config.minicpm5) {
         LaunchPerHeadRMSNorm(scratch.attention.q.data(),
@@ -577,22 +582,22 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                    arena.stream, nullptr);
       }
       Require(LaunchFlintWriteKvDevPos(
-          scratch.attention.k.data(), scratch.attention.v.data(),
-          arena.d_kv_cache, v_cache, l, d_pos, max_ctx, kv_heads, head_dim,
-          arena.stream));
+          scratch.attention.k.data(), scratch.attention.v.data(), cache.k,
+          cache.v, cache.layer, cache.pos, cache.max_context, kv_heads,
+          head_dim, arena.stream, cache.ring_rows));
       if (kv16 || kv8) {
         Require(LaunchFlintWriteKvF16DevPos(
-            scratch.attention.k.data(), scratch.attention.v.data(),
-            arena.d_glimmer_kv_f16, l, d_pos, max_ctx, kv_heads, head_dim,
-            plane, arena.stream));
+            scratch.attention.k.data(), scratch.attention.v.data(), cache.f16,
+            cache.layer, cache.pos, cache.max_context, kv_heads, head_dim,
+            cache.plane, arena.stream, cache.ring_rows));
       }
     }
     if (kv8) {
       Require(LaunchFlintWriteKvI8DevPos(
-          scratch.attention.k.data(), scratch.attention.v.data(),
-          arena.d_flint_kv8_values, arena.d_flint_kv8_scales, l, d_pos,
-          max_ctx, kv_heads, head_dim, plane, plane / head_dim,
-          arena.stream));
+          scratch.attention.k.data(), scratch.attention.v.data(), cache.i8,
+          cache.scales, cache.layer, cache.pos, cache.max_context, kv_heads,
+          head_dim, cache.plane, cache.scale_plane, arena.stream,
+          cache.ring_rows));
     }
     if (FlintSplitKEnabled()) {
       // Split counts settable (unset = 32 / 16). AUTO picks the
@@ -602,37 +607,39 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
                                          ? FlintSplitsFullForPos(pos)
                                          : FlintSplitsSwaForPos(pos);
       if (kv8) {
-        const void* k_i8 = arena.d_flint_kv8_values;
+        const void* k_i8 = cache.i8;
         const void* v_i8 =
-            static_cast<const std::int8_t*>(k_i8) + plane;
-        const float* k_sc = arena.d_flint_kv8_scales;
-        const float* v_sc = k_sc + plane / head_dim;
+            static_cast<const std::int8_t*>(k_i8) + cache.plane;
+        const float* k_sc = cache.scales;
+        const float* v_sc = k_sc + cache.scale_plane;
         Require(LaunchFlintDecodeAttentionI8(
             scratch.attention.q.data(), k_i8, k_sc, v_i8, v_sc,
-            scratch.ssm.out.data(), l, d_pos, config.LayerSwaWindow(l), max_ctx,
-            heads, kv_heads, head_dim, n_splits, arena.d_lfm2_attn_partial,
+            scratch.ssm.out.data(), cache.layer, cache.pos,
+            config.LayerSwaWindow(l), cache.max_context, heads, kv_heads,
+            head_dim, n_splits, arena.d_lfm2_attn_partial,
             config.minicpm5
                 ? nullptr
                 : static_cast<const float*>(layer.attn_sinks.data),
             arena.stream));
       } else if (kv16) {
-        const void* k_f16 = arena.d_glimmer_kv_f16;
+        const void* k_f16 = cache.f16;
         const void* v_f16 =
-            static_cast<const std::uint16_t*>(k_f16) + plane;
+            static_cast<const std::uint16_t*>(k_f16) + cache.plane;
         Require(LaunchFlintDecodeAttentionF16(
             scratch.attention.q.data(), k_f16, v_f16,
-            scratch.ssm.out.data(), l, d_pos, config.LayerSwaWindow(l), max_ctx,
-            heads, kv_heads, head_dim, n_splits, arena.d_lfm2_attn_partial,
+            scratch.ssm.out.data(), cache.layer, cache.pos,
+            config.LayerSwaWindow(l), cache.max_context, heads, kv_heads,
+            head_dim, n_splits, arena.d_lfm2_attn_partial,
             config.minicpm5
                 ? nullptr
                 : static_cast<const float*>(layer.attn_sinks.data),
             arena.stream));
       } else {
         Require(LaunchFlintDecodeAttention(
-            scratch.attention.q.data(), arena.d_kv_cache, v_cache,
-            scratch.ssm.out.data(), l, d_pos, config.LayerSwaWindow(l),
-            max_ctx, heads, kv_heads, head_dim, n_splits,
-            arena.d_lfm2_attn_partial,
+            scratch.attention.q.data(), cache.k, cache.v,
+            scratch.ssm.out.data(), cache.layer, cache.pos,
+            config.LayerSwaWindow(l), cache.max_context, heads, kv_heads,
+            head_dim, n_splits, arena.d_lfm2_attn_partial,
             config.minicpm5
                 ? nullptr
                 : static_cast<const float*>(layer.attn_sinks.data),
@@ -640,10 +647,11 @@ void ExecuteFlintDecodeStep(QwenGpuArena& arena,
       }
     } else {
       Require(LaunchGlimmerWindowAttention(
-          scratch.attention.q.data(), nullptr, arena.d_kv_cache, v_cache,
-          scratch.ssm.out.data(), l, pos, config.LayerSwaWindow(l), max_ctx,
-          heads, kv_heads, head_dim, attn, 0, plane, scratch.ssm.out.size(),
-          arena.stream,
+          scratch.attention.q.data(), nullptr, cache.k, cache.v,
+          scratch.ssm.out.data(), cache.layer,
+          arena.FlintRingHostPos(l, pos), config.LayerSwaWindow(l),
+          cache.max_context, heads, kv_heads, head_dim, attn, 0, cache.plane,
+          scratch.ssm.out.size(), arena.stream,
           config.minicpm5
               ? nullptr
               : static_cast<const float*>(layer.attn_sinks.data)));
@@ -1068,12 +1076,18 @@ tokenization::TokenId QwenGpuExecutor::ForwardFlintPromptChunk(
   for (std::size_t i = 0; i < batch; ++i) {
     const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(i);
     // The decode step reads {token, pos} from device scratch (graph-safe);
-    // stage them here, as ForwardToken does before dispatch.
+    // stage them here, as ForwardToken does before dispatch. A ringed window
+    // layer reads its slot from the slot buffer staged beside the positions.
     auto step_scratch = arena_.GetScratchView();
     const std::uint32_t params[2] = {prompt_tokens[i], pos};
     HIP_CHECK(hipMemcpyAsync(step_scratch.decode.prompt_tokens.data(), params,
                              sizeof(params), hipMemcpyHostToDevice,
                              arena_.stream));
+    if (arena_.FlintRingHalf() != 0U) {
+      const std::uint32_t slot = arena_.FlintRingSlot(pos);
+      HIP_CHECK(hipMemcpyAsync(arena_.d_flint_ring_slot, &slot, sizeof(slot),
+                               hipMemcpyHostToDevice, arena_.stream));
+    }
     ExecuteFlintDecodeStep(arena_, weights_, prompt_tokens[i], pos,
                            compute_logits && i + 1 == batch, &vision_input_);
     if (capture_prompt_hidden_) {

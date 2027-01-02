@@ -29,6 +29,7 @@
 #include "src/core/env.hpp"
 #include "src/core/gguf_identity.hpp"
 #include "src/core/hip/state_memory.hpp"
+#include "src/core/hip_launch_check.hpp"
 #include "src/core/json.hpp"
 #include "src/models/gemma4/chat_template.hpp"
 #include "src/models/gemma4/constraint.hpp"
@@ -193,6 +194,7 @@ void Gemma4RunnerState::Invalidate() noexcept {
   kept_ = {};
   set_logits_current(true);
   cycle_start_ = std::nullopt;
+  hip_check::ForgetHandledError();
 }
 
 void Gemma4TextRunner::FeedDFlashTaps(TextRunnerState& state,

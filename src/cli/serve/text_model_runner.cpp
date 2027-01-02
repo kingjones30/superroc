@@ -28,6 +28,7 @@
 #include "src/core/env.hpp"
 #include "src/core/json.hpp"
 #include "src/core/json_schema_regex.hpp"
+#include "src/core/prompt_limit.hpp"
 #include "src/models/glimmer/glimmer_chat.hpp"
 #include "src/models/inkling2/inkling2_chat.hpp"
 #include "src/models/qwen/chat_template.hpp"
@@ -670,6 +671,19 @@ std::uint32_t FitAutomaticContext(
       claim);
 }
 
+std::size_t AutomaticSessions(
+    std::uint32_t context, std::size_t free_bytes, std::size_t limit_bytes,
+    bool shared_memory, std::size_t shared_working_bytes,
+    const std::function<std::size_t(std::uint32_t)>& claim) {
+  const std::size_t free =
+      free_bytes - std::min(free_bytes, kSecondSessionSpareBytes);
+  return FitAutomaticContext(context, 2, free, limit_bytes, shared_memory,
+                             shared_working_bytes, claim,
+                             /*automatic=*/true) >= context
+             ? 2
+             : 1;
+}
+
 SessionFit FitSession(
     std::uint32_t wanted, std::span<const std::uint32_t> passes,
     const std::function<std::uint32_t(std::uint32_t)>& context,
@@ -746,9 +760,12 @@ struct CheckedSnapshot {
 CheckedSnapshot TakeSnapshotChecked(const TextModelRunner& runner,
                                     const TextRunnerState& state,
                                     std::optional<SnapshotFloor> floor,
-                                    std::size_t bytes, bool for_persistence) {
+                                    std::size_t bytes, bool for_persistence,
+                                    bool light = false) {
   if (FloorRefusesSnapshotBytes(floor, bytes))
     return {.snapshot = nullptr, .floor_refused = true};
+  if (light)
+    return {.snapshot = runner.LightSnapshot(state)};
   if (for_persistence)
     return {.snapshot = runner.SnapshotForPersistence(state)};
   return {.snapshot = runner.Snapshot(state)};
@@ -909,6 +926,8 @@ std::string_view SnapshotEventReasonName(SnapshotEventReason reason) noexcept {
       return "capture_failure";
     case SnapshotEventReason::kReservationMismatch:
       return "reservation_mismatch";
+    case SnapshotEventReason::kRowsGone:
+      return "rows_gone";
     case SnapshotEventReason::kHostFloor:
       return "host_floor";
   }
@@ -1031,6 +1050,8 @@ void EmitDiskEvent(const ContinuationDiskEvent& event) noexcept {
          << " capacity_bytes=" << event.capacity_bytes
          << " staging_capacity_bytes=" << event.staging_capacity_bytes
          << " staging_used_bytes=" << event.staging_used_bytes;
+    if (!event.detail.empty())
+      line << " detail=" << event.detail;
     if (event.reason == ContinuationDiskEventReason::kSaved) {
       line << " write_ms=" << event.elapsed_ms
            << " written_bytes=" << event.written_bytes;
@@ -1510,6 +1531,20 @@ struct TextRunnerPool::Impl {
     }
     if (disk_cache_options.has_value()) {
       SizeDiskCache(disk_cache_options, *validated.runner, conversation_bytes);
+      // The queue to the disk takes a quarter of the memory budget for copies.
+      // A conversation that fills the context can be larger than that, and
+      // then none of its later copies would ever reach the disk. One such copy
+      // fits, as long as it stays within the budget.
+      if (disk_cache_options->staging_capacity_bytes == 0 &&
+          full_context_bytes) {
+        const std::size_t budget = HostSnapshotBudgetBytes();
+        const std::size_t whole = *full_context_bytes +
+                                  *full_context_bytes / 64 +
+                                  (std::size_t{1} << 20);
+        if (whole > budget / 4 && whole <= budget)
+          disk_cache_options->staging_capacity_bytes =
+              std::min(disk_cache_options->capacity_bytes, whole);
+      }
       disk_store = std::make_shared<ContinuationDiskStore>(
           ContinuationDiskStoreOptions{
               .directory = std::move(disk_cache_options->directory),
@@ -1603,6 +1638,7 @@ void TextModelRunner::BuildTokenTables() const {
   auto partial = std::make_shared<std::vector<bool>>(VocabularySize());
   auto blank = std::make_shared<std::vector<bool>>(VocabularySize());
   auto ends_blank = std::make_shared<std::vector<bool>>(VocabularySize());
+  auto marks = std::make_shared<std::vector<bool>>(VocabularySize());
   for (TextRunnerToken token = 0; token < partial->size(); ++token) {
     // As llama.cpp common_utf8_is_complete: the last lead byte within the
     // final four bytes must have all of its continuation bytes.
@@ -1622,10 +1658,18 @@ void TextModelRunner::BuildTokenTables() const {
     const auto last = text.find_last_not_of(" \t\r\n");
     (*blank)[token] = last == std::string::npos;
     (*ends_blank)[token] = !text.empty() && last + 1 != text.size();
+    // Letters outside ASCII begin at U+00C0. The three-byte characters behind
+    // the lead byte E2 are punctuation, arrows and drawn lines.
+    (*marks)[token] = std::ranges::none_of(text, [](char c) {
+      const auto byte = static_cast<unsigned char>(c);
+      return (byte >= 0xC3U && byte != 0xE2U) || (c >= '0' && c <= '9') ||
+             (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    });
   }
   partial_utf8_ = std::move(partial);
   blank_ = std::move(blank);
   ends_blank_ = std::move(ends_blank);
+  marks_ = std::move(marks);
 }
 
 std::shared_ptr<const sampling::TokenTexts> TextModelRunner::SharedTokenTexts()
@@ -1852,15 +1896,16 @@ std::vector<TextRunnerToken> TextModelRunner::OpeningWords(
 // BuildReasoningBudget's example 16:512:3: while still reasoning, the guard
 // fires when the last P*repeats generated reasoning tokens are `repeats`
 // identical copies of one P-token block, for some P in the range, and emits
-// the same forced end the budget would. Unset or empty keeps every request on
-// today's code path. Read once; a malformed value is a startup error.
+// the same forced end the budget would. Unset or empty is the server's own
+// guard (OwnLoopGuard), `off` none. Read once; a malformed value is a startup
+// error.
 std::optional<sampling::ReasoningLoopGuardPeriods>
 SharedReasoningLoopGuardPeriods() {
   static const std::optional<sampling::ReasoningLoopGuardPeriods> periods =
       []() -> std::optional<sampling::ReasoningLoopGuardPeriods> {
     const char* text =
         ::superroc::core::GetEnv("SUPERROC_REASONING_LOOP_GUARD");
-    if (text == nullptr || *text == '\0')
+    if (text == nullptr || *text == '\0' || std::string_view(text) == "off")
       return std::nullopt;
     sampling::ReasoningLoopGuardPeriods parsed;
     try {
@@ -1878,6 +1923,17 @@ SharedReasoningLoopGuardPeriods() {
     return parsed;
   }();
   return periods;
+}
+
+// Without a setting of the operator a thought that only repeats itself ends by
+// itself.
+bool OwnLoopGuard() {
+  static const bool own = [] {
+    const char* text =
+        ::superroc::core::GetEnv("SUPERROC_REASONING_LOOP_GUARD");
+    return text == nullptr || *text == '\0';
+  }();
+  return own;
 }
 
 std::optional<sampling::ReasoningAnswerRule> SharedReasoningAnswerRule() {
@@ -1940,6 +1996,39 @@ std::vector<std::string> SharedReasoningWordBanWords() {
   return words;
 }
 
+std::shared_ptr<const sampling::ThoughtTags>
+TextModelRunner::QuotableThoughtTags() const {
+  const auto tags = ReasoningBudgetTags();
+  if (tags.ends.empty() || VocabularySize() == 0 ||
+      !Descriptor().capabilities.incremental_text_is_exact ||
+      TokenizeControl(tags.ends.front()).size() != 1)
+    return nullptr;
+  // The end that a limit writes has to be told from a quoted one: it stands on
+  // a line of its own.
+  const bool quotes_end =
+      !tags.model_opens && tags.forced_end.starts_with('\n');
+  // The readers of these replies take the marks out again.
+  constexpr auto kCall = tokenization::QwenToolSyntax::kCallOpen;
+  const bool calls = std::ranges::find(tags.ends, kCall) != tags.ends.end() &&
+                     (!tags.model_opens || tags.leading_only) &&
+                     TokenizeControl(kCall).size() == 1;
+  if (!quotes_end && !calls)
+    return nullptr;
+  const std::lock_guard lock(constraint_mutex_);
+  if (!thought_tags_) {
+    auto quotable = std::make_shared<sampling::ThoughtTags>(
+        sampling::ThoughtTags{.start = std::string(tags.start),
+                              .end = std::string(tags.ends.front()),
+                              .texts = SharedTokenTexts(),
+                              .quotes_end = quotes_end,
+                              .model_opens = tags.model_opens});
+    if (calls)
+      quotable->calls.emplace_back(kCall);
+    thought_tags_ = std::move(quotable);
+  }
+  return thought_tags_;
+}
+
 std::shared_ptr<const sampling::ReasoningLoopGuard>
 TextModelRunner::BuildReasoningLoopGuard(
     sampling::ReasoningLoopGuardPeriods periods,
@@ -1952,6 +2041,7 @@ TextModelRunner::BuildReasoningLoopGuard(
   guard->min_period = periods.min_period;
   guard->max_period = periods.max_period;
   guard->repeats = periods.repeats;
+  guard->least_tokens = periods.least_tokens;
   guard->forced = std::move(thought->forced);
   guard->forced_spaced = std::move(thought->forced_spaced);
   guard->ends = std::move(thought->ends);
@@ -1962,6 +2052,8 @@ TextModelRunner::BuildReasoningLoopGuard(
     guard->texts = SharedTokenTexts();
   guard->partial_utf8 = partial_utf8_;
   guard->ends_blank = ends_blank_;
+  if (periods.least_tokens != 0)
+    guard->marks = marks_;
   return guard;
 }
 
@@ -2109,11 +2201,15 @@ void ArmReasoningControls(const TextModelRunner& runner,
   if (off || request.reasoning.budget_tokens) {
     sampling->reasoning_budget = runner.BuildReasoningBudget(
         off ? 0 : *request.reasoning.budget_tokens, prompt, close);
-    if (!sampling->reasoning_budget)
+    // Nobody asked for the room that a reply keeps for its answer.
+    if (!sampling->reasoning_budget &&
+        (off || !request.reasoning.answer_reserve))
       ReportReasoningControlMissing(off ? "off" : "budget", tags);
   }
   if (off)
     return;
+  if (!request.response_format)
+    sampling->thought_tags = runner.QuotableThoughtTags();
   // The opt-in loop guard, answer watch and word ban, beside the budget. Unlike
   // the budget they never change `can_use_unmodified_argmax()`: the request
   // keeps the fast argmax path until the sampler reports a forced or a banned
@@ -2151,11 +2247,17 @@ void ArmReasoningControls(const TextModelRunner& runner,
               .min_period = 16, .max_period = 256, .repeats = 4};
       }
     }
+    const bool own = !periods && !answer && OwnLoopGuard();
+    if (own)
+      periods = sampling::ReasoningLoopGuardPeriods{.min_period = 1,
+                                                    .max_period = 512,
+                                                    .repeats = 4,
+                                                    .least_tokens = 128};
     if (periods || answer) {
       sampling->reasoning_loop_guard = runner.BuildReasoningLoopGuard(
           periods.value_or(sampling::ReasoningLoopGuardPeriods{}), prompt,
           close, answer.value_or(sampling::ReasoningAnswerRule{}));
-      if (!sampling->reasoning_loop_guard) {
+      if (!sampling->reasoning_loop_guard && !own) {
         if (periods)
           ReportReasoningControlMissing("loop_guard", tags);
         if (answer)
@@ -2234,6 +2336,27 @@ std::string WriteOpeningWords(const TextModelRunner& runner,
       runner.OpeningWords(*words, *prompt, request.reasoning.budget_tokens);
   prompt->insert(prompt->end(), tokens.begin(), tokens.end());
   return tokens.empty() ? std::string() : runner.Decode(tokens);
+}
+
+std::string WriteForcedCall(const TextModelRunner& runner,
+                            const ChatRequest& request,
+                            TextGenerationBackend::InitialOutputState initial,
+                            std::vector<TextRunnerToken>* prompt) {
+  if (request.tool_choice != ChatRequest::ToolChoice::kRequired ||
+      request.tools.empty() || request.response_format ||
+      request.continue_final_message ||
+      initial != TextGenerationBackend::InitialOutputState::kContent)
+    return {};
+  const auto opening = runner.ForcedCallOpening(request);
+  if (opening.control.empty())
+    return {};
+  const auto control = runner.TokenizeControl(opening.control);
+  if (control.size() != 1)
+    return {};
+  prompt->push_back(control.front());
+  const auto text = runner.TokenizeText(opening.text);
+  prompt->insert(prompt->end(), text.begin(), text.end());
+  return opening.control + opening.text;
 }
 
 std::string WriteSettledOpening(const TextModelRunner& runner,
@@ -2354,6 +2477,19 @@ struct TextRunnerPool::Request::Impl {
           std::span<const TextRunnerToken>(prompt).first(prefill_offset));
     }
     ngram_baseline = runner->NgramRows(state);
+    if (context && context->reply_rows) {
+      // Use the normal stable snapshot only for the voice. No grid,
+      // conversation history, or retry copy of the complete spoken prompt.
+      boundaries.clear();
+      stable_prefix_position = 0;
+      skip_private_copies =
+          !cache_prefix_tokens || prefill_offset >= cache_prefix_tokens;
+      const auto target =
+          skip_private_copies ? prompt.size() : cache_prefix_tokens;
+      snapshot_tokens.assign(prompt.begin(), prompt.begin() + target);
+      prompt_snapshot_attempted = skip_private_copies;
+      return;
+    }
     const auto capabilities = runner->Descriptor().capabilities;
     // Component adapters supply their own pass boundaries below. Building the
     // generic plan first only repeats prefix lookups before discarding it.
@@ -2549,6 +2685,8 @@ struct TextRunnerPool::Request::Impl {
     prompt_snapshot.reset();
     retain_snapshot = false;
     fallback_position = snapshot_tokens.size();
+    if (context && context->reply_rows)
+      skip_private_copies = true;
     // Take this turn's stable boundary next, before the complete prompt.
     // The boundary is a prefix of whatever the client sends next, while the
     // complete prompt ends in assistant framing the client may rewrite.
@@ -2566,7 +2704,7 @@ struct TextRunnerPool::Request::Impl {
   /// Room for a copy of `snapshot_bytes` at the end of `snapshot_tokens`: in
   /// the cache (`retain_snapshot`), else for the disk alone (`disk_capture`).
   /// Null when there is, else why the copy is not made.
-  const char* ReservePromptSnapshot() noexcept {
+  const char* ReservePromptSnapshot(bool light = false) noexcept {
     retain_snapshot = false;
     try {
       retain_snapshot = lease.TryReserveSnapshot(
@@ -2576,13 +2714,13 @@ struct TextRunnerPool::Request::Impl {
           retain_fallback && snapshot_tokens.size() == prompt.size()
               ? SnapshotPurpose::kRetry
               : SnapshotPurpose::kContinuation,
-          snapshot_tokens);
+          snapshot_tokens, light);
     } catch (...) {
       return "reservation";
     }
     if (!retain_snapshot) {
       try {
-        if (!disk_store || !DiskOnlyCopies())
+        if (light || !disk_store || !DiskOnlyCopies())
           return "reservation";
         // Copying device state only for disk is costly on the request path.
         // Skip it when the disk store would discard the checkpoint anyway.
@@ -2681,8 +2819,23 @@ struct TextRunnerPool::Request::Impl {
       return;
     }
 
-    if (ReservePromptSnapshot() != nullptr)
-      return;
+    // Only a state at the exact frontier can lend its live rows.
+    const std::size_t full_bytes = snapshot_bytes;
+    const bool light = ReservePromptSnapshot() != nullptr;
+    if (light) {
+      if (lease.component())
+        return;
+      try {
+        const auto bytes = runner->LightSnapshotBytes(*state);
+        if (!bytes)
+          return;
+        snapshot_bytes = *bytes;
+      } catch (...) {
+        return;
+      }
+      if (ReservePromptSnapshot(true) != nullptr)
+        return;
+    }
     snapshot_start = std::chrono::steady_clock::now();
     try {
       // A warm prefill must await its fallback before mutating recurrent
@@ -2694,7 +2847,8 @@ struct TextRunnerPool::Request::Impl {
       snapshot_done.store(false, std::memory_order_relaxed);
       snapshot_future = std::async(
           wait ? std::launch::deferred : std::launch::async,
-          [this, owner = runner, state, persist = bool(disk_store),
+          [this, owner = runner, state, light, full_bytes,
+           persist = !light && bool(disk_store),
            floor = CopyFloor(retain_snapshot), bytes = snapshot_bytes, wait,
            tokens = snapshot_tokens.size()] {
             const SnapshotReport report{wait ? nullptr : this};
@@ -2704,8 +2858,14 @@ struct TextRunnerPool::Request::Impl {
             if (lease.component())
               return CheckedSnapshot{.snapshot = lease.Capture()};
             const auto started = std::chrono::steady_clock::now();
-            auto checked =
-                TakeSnapshotChecked(*owner, *state, floor, bytes, persist);
+            auto checked = TakeSnapshotChecked(*owner, *state, floor, bytes,
+                                               persist, light);
+            if (light && checked.snapshot && Logger::Enabled(LogLevel::kInfo)) {
+              std::ostringstream line;
+              line << "event=light_copy tokens=" << tokens << " bytes=" << bytes
+                   << " instead_of=" << full_bytes;
+              Logger::Info("cache", line.str());
+            }
             core::CacheTimeline(
                 "event=prompt_capture tokens=%zu bytes=%zu wait=%d ms=%.3f",
                 tokens, bytes, wait ? 1 : 0,
@@ -2782,7 +2942,7 @@ struct TextRunnerPool::Request::Impl {
     const bool already_persisted =
         lease.restored_from_disk() &&
         lease.cached_tokens() == snapshot_tokens.size();
-    if (disk_store && !already_persisted) {
+    if (disk_store && !already_persisted && !prompt_snapshot->BoundToState()) {
       const auto started = std::chrono::steady_clock::now();
       try {
         const auto identity = InputIdentity(snapshot_tokens.size());
@@ -2923,7 +3083,7 @@ struct TextRunnerPool::Request::Impl {
       }
       // A RAM checkpoint and a learned disk boundary can coincide. Share the
       // immutable copy instead of reading the same device state twice.
-      if (snapshot && persistence) {
+      if (snapshot && persistence && !snapshot->BoundToState()) {
         const auto saved = disk_store->SaveAsync(
             runner, {prefix.begin(), prefix.end()}, std::move(snapshot),
             {identity.begin(), identity.end()}, std::move(persistence),
@@ -3280,7 +3440,8 @@ std::span<const std::uint8_t> TextRunnerPool::Request::input_identity(
 
 std::size_t TextRunnerPool::Request::ShareCheckpoint(
     std::size_t common_tokens) {
-  if (!*this || impl_->decode_ready || impl_->stopped)
+  if (!*this || impl_->decode_ready || impl_->stopped ||
+      (impl_->context && impl_->context->reply_rows))
     return 0;
   const auto capabilities = impl_->runner->Descriptor().capabilities;
   if (!capabilities.incremental_prefill || !capabilities.prefix_reuse ||
@@ -3326,6 +3487,102 @@ std::size_t TextRunnerPool::Request::ShareCheckpoint(
   if (std::ranges::binary_search(checkpoints, position))
     impl_->shared_checkpoints.push_back(position);
   return position;
+}
+
+std::optional<TextRunnerPool::Request::StepAside>
+TextRunnerPool::Request::TakeAside(std::size_t position) {
+  if (!*this || impl_ == nullptr)
+    return std::nullopt;
+  if (impl_->decode_ready || impl_->stopped)
+    return std::nullopt;
+  if (impl_->prefill_offset != position)
+    return std::nullopt;
+  if (impl_->pending_selection.has_value())
+    return std::nullopt;
+  if (impl_->snapshot_future.valid() && !impl_->SnapshotReady())
+    return std::nullopt;
+  if (position == 0 || position > impl_->prompt.size())
+    return std::nullopt;
+  bool has = false;
+  try {
+    const bool with_peers =
+        std::ranges::find(impl_->shared_checkpoints, position) !=
+        impl_->shared_checkpoints.end();
+    const auto capture = [&](SnapshotPurpose purpose) {
+      impl_->CaptureBoundarySnapshot(position, true, false, purpose);
+      if (impl_->snapshot_future.valid())
+        impl_->FinishSnapshot();
+      return impl_->lease.HasSnapshotFor(
+          std::span<const TextRunnerToken>(impl_->prompt).first(position));
+    };
+    has = capture(with_peers ? SnapshotPurpose::kBranchPoint
+                             : SnapshotPurpose::kHistory);
+    // A cache full of other conversations keeps no mere stop on the way. This
+    // one will certainly be used: it may take the oldest one's place.
+    if (!has && !with_peers)
+      has = capture(SnapshotPurpose::kContinuation);
+  } catch (...) {
+    return std::nullopt;
+  }
+  if (!has)
+    return std::nullopt;
+  StepAside aside;
+  aside.prompt = std::move(impl_->prompt);
+  aside.context = std::move(impl_->context);
+  aside.position = position;
+  try {
+    auto& state = dynamic_cast<TextRunnerState&>(impl_->lease.state());
+    state.SetCancellationCheck({});
+    const auto capabilities = impl_->runner->Descriptor().capabilities;
+    if (!capabilities.prefix_reuse) {
+      impl_->lease.Invalidate();
+    } else {
+      const bool retain =
+          impl_->state_reusable &&
+          (impl_->prefill_offset == impl_->snapshot_tokens.size() ||
+           impl_->prefill_offset == impl_->fallback_position ||
+           (capabilities.partial_prefill_retention &&
+            impl_->prefill_offset > impl_->lease.cached_tokens()));
+      if (!retain) {
+        state.Invalidate();
+      } else {
+        std::vector<ContinuationToken> checkpoint(
+            aside.prompt.begin(), aside.prompt.begin() + impl_->prefill_offset);
+        const auto checkpoint_position =
+            impl_->runner->CheckpointPosition(state);
+        if (checkpoint_position < impl_->lease.cached_tokens() ||
+            checkpoint_position > checkpoint.size()) {
+          state.Invalidate();
+        } else {
+          checkpoint.resize(checkpoint_position);
+          try {
+            if (capabilities.snapshot && capabilities.fork) {
+              impl_->lease.Commit(std::move(impl_->snapshot_tokens),
+                                  std::move(impl_->prompt_snapshot),
+                                  std::move(checkpoint));
+            } else {
+              impl_->lease.Commit(std::move(checkpoint));
+            }
+          } catch (...) {
+            try {
+              impl_->lease.Invalidate();
+            } catch (...) {
+            }
+          }
+        }
+      }
+    }
+    impl_.reset();
+  } catch (...) {
+    try {
+      if (impl_ != nullptr) {
+        impl_->lease.Invalidate();
+        impl_.reset();
+      }
+    } catch (...) {
+    }
+  }
+  return aside;
 }
 
 void TextRunnerPool::Request::PrepareBatchExecution() {
@@ -3442,7 +3699,8 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   bool pair_erased = false;
   std::optional<std::size_t> pair_point;
   const bool pair_eligible =
-      !impl_->disk_store && !impl_->prompt_snapshot_attempted &&
+      !(impl_->context && impl_->context->reply_rows) && !impl_->disk_store &&
+      !impl_->prompt_snapshot_attempted &&
       impl_->prefill_offset < snapshot_position &&
       snapshot_position < impl_->prompt.size() && impl_->lease.component() &&
       impl_->runner->Descriptor().capabilities.in_pass_checkpoint;
@@ -4564,7 +4822,8 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     throw std::invalid_argument("text runner prompt must not be empty");
   }
   if (prompt.size() > impl_->validated.descriptor.max_context) {
-    throw std::length_error("text runner prompt exceeds model context");
+    throw std::length_error(
+        PromptTooLong(prompt.size(), impl_->validated.descriptor.max_context));
   }
   if (cache_prefix_tokens > prompt.size())
     throw std::invalid_argument("cache prefix exceeds prompt length");
@@ -4726,7 +4985,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
                            prefix.size());
       }
       if (snapshot) {
-        if (impl_->disk_store) {
+        if (impl_->disk_store && !snapshot->BoundToState()) {
           try {
             const auto prefix_identity =
                 PrefixInputIdentity(identity, input_prefixes, prefix.size());
@@ -4768,6 +5027,17 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
           return allowed = price.ReadSeconds(lease.cached_tokens(), tokens,
                                              file_bytes);
         }};
+    const auto wait_start = std::chrono::steady_clock::now();
+    if (impl_->disk_store->AwaitQueued(*impl_->validated.runner, prompt,
+                                       identity, input_prefixes, held,
+                                       is_cancelled)) {
+      std::ostringstream line;
+      line << "event=disk_wait ms="
+           << std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - wait_start)
+                  .count();
+      Logger::Info("cache", line.str());
+    }
     const auto prepare_cold_state = [&] {
       auto& state = dynamic_cast<TextRunnerState&>(lease.state());
       state.SetCancellationCheck(is_cancelled);

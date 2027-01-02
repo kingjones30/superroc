@@ -18,6 +18,7 @@
 #include "src/core/answer_watch.hpp"
 #include "src/core/grammar_draft.hpp"
 #include "src/core/json_constraint.hpp"
+#include "src/core/thought_quotes.hpp"
 
 namespace superroc::sampling {
 
@@ -95,8 +96,8 @@ struct ReasoningBudget {
   ReasoningOpening opening;
 };
 
-/// Opt-in exact-repetition detector for the reasoning phase, armed per
-/// request by `SUPERROC_REASONING_LOOP_GUARD=<min>:<max>:<repeats>` together
+/// Exact-repetition detector for the reasoning phase, armed per request with
+/// the periods of `SUPERROC_REASONING_LOOP_GUARD` or the server's own, together
 /// with the reasoning end sequence of `BuildReasoningBudget`. Unlike
 /// `ReasoningBudget` it never diverts the fast argmax path:
 /// `SamplingConfig::can_use_unmodified_argmax()` ignores it, and the sampler
@@ -111,6 +112,11 @@ struct ReasoningLoopGuard {
   std::uint32_t min_period{0};
   std::uint32_t max_period{0};
   std::uint32_t repeats{0};
+  /// See ReasoningLoopGuardPeriods.
+  std::uint32_t least_tokens{0};
+  /// Indexed by token: its text has no letter and no digit. A block of such
+  /// tokens alone is a drawn line, not a loop. Null counts every block.
+  std::shared_ptr<const std::vector<bool>> marks;
   /// Zero times where only repetition is.
   ReasoningAnswerRule answer;
   /// The text of the tokens, for `answer`.
@@ -133,6 +139,9 @@ struct ReasoningLoopGuardPeriods {
   std::uint32_t min_period{0};
   std::uint32_t max_period{0};
   std::uint32_t repeats{0};
+  /// The copies of a block hold at least this many tokens together, so a short
+  /// block has to repeat more often.
+  std::uint32_t least_tokens{0};
 };
 
 /// Only accepted reasoning tokens count. Zero means no signal. No text,
@@ -216,6 +225,10 @@ struct SamplingConfig {
   /// ignores it, and every sampling path keeps its raw selection until the
   /// sampler reports `ForcedToken()` after the guard fires.
   std::shared_ptr<const ReasoningLoopGuard> reasoning_loop_guard;
+  /// The tags of the open thought where the thought may quote its own end (see
+  /// `ThoughtQuotes`). A quoted end ends nothing: not the budget, not the
+  /// guards and not the thought of the grammar.
+  std::shared_ptr<const ThoughtTags> thought_tags;
   /// Set only for requests whose reply can hold a thought when the
   /// operator armed `SUPERROC_REASONING_BAN`. Like the loop guard this never
   /// diverts the fast argmax path by itself: `can_use_unmodified_argmax()`
@@ -413,12 +426,10 @@ public:
     return Reads() || ReasoningBudgetActive() || loop_guard_armed_ ||
            loop_guard_pending_ || loop_guard_forcing_ || ban_armed_;
   }
-  /// A loop or answer guard can start a forced end inside a greedy block,
-  /// including just after a partial UTF-8 character. Observation never forces.
-  [[nodiscard]] bool LoopGuardCanForce() const noexcept {
-    return (loop_guard_armed_ && decider_.mode != ReasoningDecider::kObserve) ||
-           loop_guard_pending_ || loop_guard_forcing_;
-  }
+  /// A loop or answer guard can start a forced end inside a greedy block of at
+  /// most 32 tokens, including just after a partial UTF-8 character. A guard
+  /// that sees no repetition near its end cannot. Observation never forces.
+  [[nodiscard]] bool LoopGuardCanForce() const noexcept;
   /// `SamplingConfig::can_use_unmodified_argmax()` for the next token: a
   /// budget keeps a request off the raw path only while it is active.
   [[nodiscard]] bool CanUseUnmodifiedArgmax() const noexcept;
@@ -670,7 +681,7 @@ private:
     /// The model has not opened its (next) reasoning block.
     kWaitingOpen,
     kCounting,
-    kWaitingUtf8,
+    kWaiting,
     kForcing,
   };
   ReasoningPhase reasoning_phase_{ReasoningPhase::kOff};
@@ -711,6 +722,9 @@ private:
   /// The answers of the running thought, and whether they were the reason.
   AnswerScanner answer_scanner_;
   DeciderReport decider_;
+  ThoughtQuotes quotes_;
+  // The token that is being accepted completes a quoted end of the thought.
+  bool quoted_end_{false};
   bool answer_met_{false};
   bool budget_fired_{false};
   /// Reasoning word ban: armed at request start when the config carries a

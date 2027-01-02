@@ -4,10 +4,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "src/core/env.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/packed16.hpp"
 #include "src/models/qwen38_flash_next/compact_head.hpp"
 
 namespace superroc::models::qwen38_flash_next {
@@ -67,6 +71,11 @@ struct Binder {
   const core::GgufReader& reader;
   std::string* error;
   bool ok{true};
+  /// Plan mode: when set, Get/GetAny note an unaccepted-but-readable tensor
+  /// with its ConversionTarget and count it as fine instead of failing, so
+  /// one pass over the same binder code yields the conversion plan. Null in
+  /// a real bind: nothing is planned and every refusal fails as before.
+  std::vector<core::GgufReader::TensorConversion>* plan{nullptr};
 
   void Fail(const std::string& message) {
     if (ok && error != nullptr) {
@@ -79,6 +88,17 @@ struct Binder {
   TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
                 std::uint64_t experts, std::initializer_list<GgmlType> types,
                 bool required = true) {
+    return GetImpl(name, cols, rows, experts,
+                   std::span<const GgmlType>(types.begin(), types.size()),
+                   required);
+  }
+
+  /// The shared bind: `accepted` is Get's list or GetAny's vector. Pair
+  /// reaches it through those two, so every refused tensor is planned once.
+  TensorRef GetImpl(const std::string& name, std::uint64_t cols,
+                    std::uint64_t rows, std::uint64_t experts,
+                    std::span<const GgmlType> accepted, bool required = true,
+                    bool routed = false) {
     TensorRef t;
     const auto* info = reader.FindTensor(name);
     if (info == nullptr) {
@@ -100,10 +120,38 @@ struct Binder {
       return t;
     }
     bool type_ok = false;
-    for (auto type : types) {
+    for (auto type : accepted) {
       type_ok = type_ok || info->type == type;
     }
-    const Format format = FormatOf(info->type);
+    Format format = FormatOf(info->type);
+    if (routed && quant::Packed16Takes(info->type)) {
+      const char* setting = core::GetEnv("SUPERROC_PACKED16");
+      if (info->packed16 ||
+          (plan != nullptr &&
+           (setting == nullptr || std::string_view(setting) != "0") &&
+           quant::EncodedSizeBytes(info->type, cols) != 0)) {
+        if (!info->packed16)
+          plan->push_back({name, info->type, true});
+        type_ok = true;
+        format = {info->type == GgmlType::kQ2_0 ? 64U : 256U, 0};
+      }
+    }
+    if (!type_ok && plan != nullptr) {
+      if (auto target =
+              core::GgufReader::ConversionTarget(info->type, accepted);
+          target.has_value()) {
+        // The bind after the conversion re-checks the geometry; the plan
+        // only needs the target to be expressible and the source readable
+        // in whole rows.
+        const Format want = FormatOf(*target);
+        if (want.block != 0 && cols % want.block == 0 &&
+            quant::EncodedSizeBytes(info->type, cols) != 0) {
+          plan->push_back({name, *target});
+          type_ok = true;
+          format = want;
+        }
+      }
+    }
     if (!type_ok || format.block == 0 || cols % format.block != 0) {
       Fail("tensor " + name + " has unsupported format " +
            std::string(core::ToString(info->type)));
@@ -111,6 +159,7 @@ struct Binder {
     }
     t.data = info->data;
     t.type = info->type;
+    t.packed16 = info->packed16;
     t.cols = cols;
     t.rows = rows;
     t.experts = experts;
@@ -206,16 +255,11 @@ struct Binder {
   TensorRef GetAny(const std::string& name, std::uint64_t cols,
                    std::uint64_t rows, std::uint64_t experts,
                    const std::vector<GgmlType>& types) {
-    // Get() takes an initializer_list; check the type here instead.
-    const auto* info = reader.FindTensor(name);
-    if (info != nullptr &&
-        std::find(types.begin(), types.end(), info->type) == types.end()) {
-      Fail("tensor " + name + " has unsupported format " +
-           std::string(core::ToString(info->type)));
-      return TensorRef{};
-    }
-    return Get(name, cols, rows, experts,
-               {info != nullptr ? info->type : GgmlType::kF32});
+    // The accepted set is a vector here, so it binds through the shared
+    // implementation: in plan mode a refused type is noted once, exactly
+    // like through Get.
+    return GetImpl(name, cols, rows, experts,
+                   std::span<const GgmlType>(types.data(), types.size()));
   }
 
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
@@ -331,12 +375,12 @@ struct Binder {
     l.router = Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1,
                    {GgmlType::kF32, GgmlType::kQ8_0});
     if (reader.FindTensor(p + "ffn_exps_place.weight") == nullptr) {
-      l.ffn_gate_exps = Get(p + "ffn_gate_exps.weight", hidden, c.expert_ff,
-                            c.num_experts, experts);
-      l.ffn_up_exps = Get(p + "ffn_up_exps.weight", hidden, c.expert_ff,
-                          c.num_experts, experts);
-      l.ffn_down_exps = Get(p + "ffn_down_exps.weight", c.expert_ff, hidden,
-                            c.num_experts, experts);
+      l.ffn_gate_exps = GetImpl(p + "ffn_gate_exps.weight", hidden, c.expert_ff,
+                                c.num_experts, experts, true, true);
+      l.ffn_up_exps = GetImpl(p + "ffn_up_exps.weight", hidden, c.expert_ff,
+                              c.num_experts, experts, true, true);
+      l.ffn_down_exps = GetImpl(p + "ffn_down_exps.weight", c.expert_ff, hidden,
+                                c.num_experts, experts, true, true);
     } else {
       // Two levels of experts: the per-block check below binds the high
       // stacks under the old names, the low stacks under _low, and the
@@ -486,6 +530,8 @@ std::optional<TwoLevelStacks> BindTwoLevelBlock(const core::GgufReader& reader,
 }
 
 std::size_t TensorRef::RowBytes() const noexcept {
+  if (packed16)
+    return quant::Packed16RowBytes(cols);
   const Format f = FormatOf(type);
   if (f.block == 0 || cols % f.block != 0) {
     return 0;
@@ -493,13 +539,26 @@ std::size_t TensorRef::RowBytes() const noexcept {
   return static_cast<std::size_t>(cols / f.block) * f.bytes;
 }
 
-std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
-                                               std::string* error_msg) {
+// The one bind behind ModelWeights::Bind and PlanConversions: a null plan is
+// the real bind and returns the weights; a set plan runs the same binder
+// calls, notes every refused-but-readable tensor and returns nullopt,
+// leaving the plan behind (cleared when the bind fails, so a failed plan
+// binds empty and the real bind reports the error). One list of names and
+// types only: Bind and the plan cannot drift apart.
+static std::optional<ModelWeights> BindModelWeightsImpl(
+    const core::GgufReader& reader, std::string* error_msg,
+    std::vector<core::GgufReader::TensorConversion>* plan) {
   auto config = Config::FromGguf(reader, true, error_msg);
   if (!config.has_value()) {
+    if (plan != nullptr) {
+      plan->clear();
+    }
     return std::nullopt;
   }
   Binder b{reader, error_msg};
+  if (plan != nullptr) {
+    b.plan = plan;
+  }
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
@@ -511,6 +570,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     const auto* info = reader.FindTensor("token_embd.weight");
     if (info == nullptr || info->dimensions.size() != 2) {
       b.Fail("missing token_embd.weight");
+      if (plan != nullptr) {
+        plan->clear();
+      }
       return std::nullopt;
     }
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
@@ -535,8 +597,18 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
                      GgmlType::kQ5_K,         GgmlType::kBF16,
                      GgmlType::kF16,          GgmlType::kF32,
                      GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
-  w.output =
-      b.Get("output.weight", c.hidden_size, c.vocab_size, 1, head, false);
+  // The two-stage output head reads Q8_0 and Q6_K. A Q5_K matrix would be read
+  // whole for every token, ten times the work, so the load plan asks for Q8_0.
+  // A bind without a plan still takes Q5_K as it is.
+  const auto planned_head = {GgmlType::kQ8_0,
+                             GgmlType::kQ6_K,
+                             GgmlType::kBF16,
+                             GgmlType::kF16,
+                             GgmlType::kF32,
+                             GgmlType::kQ4_0_ROCMFP4,
+                             GgmlType::kQ4_0_ROCMFP4_FAST};
+  w.output = b.Get("output.weight", c.hidden_size, c.vocab_size, 1,
+                   plan != nullptr ? planned_head : head, false);
   if (w.output.empty()) {
     w.output = w.token_embd;
   }
@@ -551,10 +623,11 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     if (rows < c.ple_rows) {
       b.Fail("per_layer_token_embd.weight is missing or too short");
     } else {
-      w.ple_table = b.Get(
-          "per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
-          {GgmlType::kIQ4_NL, GgmlType::kBF16, GgmlType::kQ5_1, GgmlType::kQ5_0,
-           GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
+      w.ple_table =
+          b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
+                {GgmlType::kIQ4_NL, GgmlType::kBF16, GgmlType::kQ5_1,
+                 GgmlType::kQ5_0, GgmlType::kQ8_0, GgmlType::kQ4_0_ROCMFP4,
+                 GgmlType::kQ4_0_ROCMFP4_FAST});
     }
   }
   w.layers.reserve(c.num_layers);
@@ -563,23 +636,43 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
         b.Layer(c, il, c.IsLinearLayer(il), c.IsPleLayer(il), false));
   }
   if (!b.ok) {
+    if (plan != nullptr) {
+      plan->clear();
+    }
     return std::nullopt;
   }
   return w;
 }
 
-std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
-                                           const Config& trunk,
-                                           std::string* error_msg) {
+std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
+                                               std::string* error_msg) {
+  return BindModelWeightsImpl(reader, error_msg, nullptr);
+}
+
+// The one bind behind MtpWeights::Bind and PlanMtpConversions, same contract
+// as BindModelWeightsImpl above: one list of names and types only.
+static std::optional<MtpWeights> BindMtpImpl(
+    const core::GgufReader& reader, const Config& trunk, std::string* error_msg,
+    std::vector<core::GgufReader::TensorConversion>* plan) {
   auto config = Config::FromGguf(reader, false, error_msg);
   if (!config.has_value()) {
+    if (plan != nullptr) {
+      plan->clear();
+    }
     return std::nullopt;
   }
   Binder b{reader, error_msg};
+  if (plan != nullptr) {
+    b.plan = plan;
+  }
   if (!config->MtpMatches(trunk)) {
-    b.Fail(
-        "MTP sidecar architecture or inference constants differ from the "
-        "trunk");
+    // A mismatched sidecar is not a plan: the real bind reports it, the
+    // plan stays empty.
+    if (plan == nullptr) {
+      b.Fail(
+          "MTP sidecar architecture or inference constants differ from the "
+          "trunk");
+    }
     return std::nullopt;
   }
   MtpWeights m;
@@ -588,6 +681,9 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
   // The draft block is a full-attention layer at index num_layers.
   m.block = b.Layer(m.config, m.config.num_layers, false, false, true);
   if (!b.ok) {
+    if (plan != nullptr) {
+      plan->clear();
+    }
     return std::nullopt;
   }
   if (m.block.nextn_head.norm.empty()) {
@@ -600,6 +696,9 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
         reader.FindTensor("output.weight") == nullptr ||
         reader.FindTensor("token_embd.weight") == nullptr) {
       b.Fail("missing tensor " + head);
+      if (plan != nullptr) {
+        plan->clear();
+      }
       return std::nullopt;
     }
     m.block.nextn_head = b.Mixer("output_hc", m.config, false);
@@ -613,6 +712,9 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
     m.output = b.Get("output.weight", m.config.hidden_size, trunk.vocab_size, 1,
                      head_types);
     if (!b.ok) {
+      if (plan != nullptr) {
+        plan->clear();
+      }
       return std::nullopt;
     }
     std::fprintf(stderr,
@@ -629,6 +731,9 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
     m.output = b.Get("output.weight", m.config.hidden_size, trunk.vocab_size, 1,
                      head_types);
     if (!b.ok) {
+      if (plan != nullptr) {
+        plan->clear();
+      }
       return std::nullopt;
     }
   }
@@ -642,6 +747,9 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
     const std::uint64_t rows = head->dimensions[1];
     if (r == 0 || r % 32 != 0 || r > 1024 || head->dimensions[0] != r) {
       b.Fail("compact draft head: width must be a multiple of 32 up to 1024");
+      if (plan != nullptr) {
+        plan->clear();
+      }
       return std::nullopt;
     }
     m.compact_proj = b.Get("nextn_compact_proj.weight", m.config.hidden_size, r,
@@ -649,10 +757,41 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
     m.compact_head = b.Get("nextn_compact_head.weight", r, rows, 1,
                            {GgmlType::kQ4_0_ROCMFP4_FAST});
     if (!b.ok) {
+      if (plan != nullptr) {
+        plan->clear();
+      }
       return std::nullopt;
     }
   }
   return m;
+}
+
+std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
+                                           const Config& trunk,
+                                           std::string* error_msg) {
+  return BindMtpImpl(reader, trunk, error_msg, nullptr);
+}
+
+// The plan is the shared bind above in plan mode: it holds no list of names
+// or types of its own, so it names exactly the tensors a real bind would
+// refuse for their type and nothing else.
+std::vector<core::GgufReader::TensorConversion> PlanConversions(
+    const core::GgufReader& reader) {
+  std::vector<core::GgufReader::TensorConversion> plan;
+  std::string local;
+  BindModelWeightsImpl(reader, &local, &plan);
+  return plan;
+}
+
+// The plan is the shared bind above in plan mode: it holds no list of names
+// or types of its own, so it names exactly the tensors a real bind would
+// refuse for their type and nothing else.
+std::vector<core::GgufReader::TensorConversion> PlanMtpConversions(
+    const core::GgufReader& reader, const Config& trunk) {
+  std::vector<core::GgufReader::TensorConversion> plan;
+  std::string local;
+  BindMtpImpl(reader, trunk, &local, &plan);
+  return plan;
 }
 
 }  // namespace superroc::models::qwen38_flash_next

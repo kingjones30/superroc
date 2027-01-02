@@ -9,12 +9,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <list>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -26,7 +28,9 @@
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/hip_launch_check.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/models/nemochonk/vision/fused_attention.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace superroc::models::nemochonk::vision {
 namespace {
@@ -70,6 +74,80 @@ void CheckLaunch() {
   if (::superroc::hip_check::LaunchFailed())
     throw std::runtime_error("image tower: a kernel launch failed");
 }
+
+bool UseFusedVision() {
+  static const bool enabled = [] {
+    const char* value = core::GetEnv("SUPERROC_VISION_FUSED");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
+enum class Stage { Patches, Norms, Qkv, Layout, Attention, Out, Ffn, Gate, Merger, End };
+
+class VisionTimer {
+ public:
+  explicit VisionTimer(hipStream_t stream) : stream_(stream) {
+    const char* value = core::GetEnv("SUPERROC_NEMOCHONK_VISION_TIMING");
+    enabled_ = value && std::strcmp(value, "1") == 0;
+  }
+  VisionTimer(const VisionTimer&) = delete;
+  VisionTimer& operator=(const VisionTimer&) = delete;
+  ~VisionTimer() {
+    for (const auto& mark : marks_)
+      if (mark.event)
+        (void)hipEventDestroy(mark.event);
+  }
+
+  void Begin(Stage stage) {
+    if (!enabled_)
+      return;
+    if (used_ == marks_.size()) {
+      marks_.emplace_back();
+      Check(hipEventCreate(&marks_.back().event));
+    }
+    auto& mark = marks_[used_++];
+    mark.stage = stage;
+    Check(hipEventRecord(mark.event, stream_));
+  }
+
+  // Reuse the events after the stream has finished each block.
+  void Collect() {
+    for (std::size_t i = 1; i < used_; ++i) {
+      const auto& start = marks_[i - 1];
+      float ms = 0;
+      Check(hipEventElapsedTime(&ms, start.event, marks_[i].event));
+      totals_[static_cast<std::size_t>(start.stage)] += ms;
+    }
+    used_ = 0;
+  }
+
+  void Print(std::uint32_t patches) const {
+    if (!enabled_)
+      return;
+    double sum = 0;
+    for (double ms : totals_)
+      sum += ms;
+    const auto& [patch, norms, qkv, layout, attention, out, ffn, gate, merger] = totals_;
+    std::fprintf(stderr,
+                 "nemochonk_vision patches=%u patches_ms=%.3f norms_ms=%.3f "
+                 "qkv_ms=%.3f layout_ms=%.3f attention_ms=%.3f out_ms=%.3f "
+                 "ffn_ms=%.3f gate_ms=%.3f merger_ms=%.3f sum_ms=%.3f\n",
+                 patches, patch, norms, qkv, layout, attention, out, ffn, gate,
+                 merger, sum);
+  }
+
+ private:
+  struct Mark {
+    hipEvent_t event{};
+    Stage stage{};
+  };
+  hipStream_t stream_;
+  bool enabled_;
+  std::vector<Mark> marks_;
+  std::size_t used_{};
+  std::array<double, static_cast<std::size_t>(Stage::End)> totals_{};
+};
 
 struct Allocation {
   void* data{nullptr};
@@ -198,8 +276,7 @@ __global__ void ImageProduct(const float* __restrict__ a,
         c[(row + y + i * 16) * m + col + x + j * 16] = acc[i][j];
 }
 
-// F16 weights become BF16 in place. The published weights are BF16, so this
-// restores them exactly wherever F16 could hold the value.
+// Convert a fallback matrix in place on the same stream as its products.
 __global__ void HalfToBf16(std::uint16_t* values, std::size_t count) {
   const std::size_t i = std::size_t{blockIdx.x} * kThreads + threadIdx.x;
   if (i >= count)
@@ -269,8 +346,9 @@ __global__ void RmsNorm(const float* input, const float* weight, Out* output) {
 // [rows][2048] projections to [heads][patches][128]. With a table, pairs of
 // neighbours rotate: the first 32 pairs of a head by the patch's row, the
 // other 32 by its column. table[position][2 * harmonic] = {cos, sin}.
+template<typename Out>
 __global__ void HeadLayout(const float* input, const float2* table,
-                           Bf16* output, std::uint32_t begin,
+                           Out* output, std::uint32_t begin,
                            std::uint32_t rows, std::uint32_t patches,
                            std::uint32_t grid_width) {
   const std::uint32_t i = blockIdx.x * kThreads + threadIdx.x;
@@ -294,8 +372,15 @@ __global__ void HeadLayout(const float* input, const float2* table,
   }
   const std::size_t target =
       (std::size_t{head} * patches + patch) * kHeadDim + harmonic * 2;
-  output[target] = Bf16(a);
-  output[target + 1] = Bf16(b);
+  if constexpr (std::is_same_v<Out, std::uint16_t>) {
+    const __half x = __float2half_rn(fminf(65504.0F, fmaxf(-65504.0F, a)));
+    const __half y = __float2half_rn(fminf(65504.0F, fmaxf(-65504.0F, b)));
+    __builtin_memcpy(output + target, &x, sizeof(x));
+    __builtin_memcpy(output + target + 1, &y, sizeof(y));
+  } else {
+    output[target] = a;
+    output[target + 1] = b;
+  }
 }
 
 // One block per score row. Rows of up to 256 * kValues patches stay in
@@ -438,6 +523,12 @@ constexpr std::string_view kBreakTensor = "v.token_embd.img_break";
 
 }  // namespace
 
+__global__ void PackVisionHalf(const float* input, __half* packed, unsigned count) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count)
+    packed[i] = __float2half_rn(fminf(65504.0F, fmaxf(-65504.0F, input[i])));
+}
+
 __global__ void Split219(const float*x,hip_bfloat16*h,hip_bfloat16*l,unsigned n){
  unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i<n){hip_bfloat16 a(x[i]);h[i]=a;l[i]=hip_bfloat16(x[i]-float(a));}
@@ -453,7 +544,11 @@ struct Encoder::Impl {
   std::once_flag identity_once;
   std::size_t resident_bytes{0};
   std::uint64_t encoded{0};
-  std::unordered_map<std::string, Allocation> weights;
+  struct Weight {
+    Allocation buffer;
+    bool fp16{false};
+  };
+  std::unordered_map<std::string_view, Weight> weights;
   Allocation patch;  ///< [2048][588] float
   Allocation rope;   ///< [110][64] {cos, sin}
   hipStream_t stream{nullptr};
@@ -596,6 +691,13 @@ struct Encoder::Impl {
            (tensor.type == core::GgmlType::kF32 ? 4 : 2);
   }
 
+  void UseBf16(Weight& weight, std::size_t count) {
+    HalfToBf16<<<Blocks(count), kThreads, 0, stream>>>(
+        weight.buffer.As<std::uint16_t>(), count);
+    CheckLaunch();
+    weight.fp16 = false;
+  }
+
   void Upload() {
     if (uploaded)
       return;
@@ -625,19 +727,18 @@ struct Encoder::Impl {
         Allocation buffer(count * 2);
         upload.Copy(buffer.data, narrow.data(), count * 2);
         bytes_uploaded += count * 2;
-        weights.emplace(tensor.name, std::move(buffer));
+        weights.emplace(tensor.name, Weight{std::move(buffer)});
         continue;
       }
       const std::size_t bytes = Bytes(tensor);
       Allocation buffer(bytes);
       upload.Copy(buffer.data, tensor.data, bytes);
       bytes_uploaded += bytes;
-      if (tensor.type == core::GgmlType::kF16) {
-        HalfToBf16<<<Blocks(count), kThreads, 0, stream>>>(
-            buffer.As<std::uint16_t>(), count);
-        CheckLaunch();
-      }
-      weights.emplace(tensor.name, std::move(buffer));
+      Weight weight{std::move(buffer), tensor.type == core::GgmlType::kF16};
+      if (weight.fp16 && (!UseFusedVision() || !IsMatrix(tensor) ||
+                          tensor.dimensions[0] % 32 != 0))
+        UseBf16(weight, count);
+      weights.emplace(tensor.name, std::move(weight));
     }
     // The patch projection reads raw pixels and is tiny: keep it in 32 bits.
     const auto& source = *reader->FindTensor(std::string(kPatchTensor));
@@ -683,29 +784,56 @@ struct Encoder::Impl {
   }
 
   [[nodiscard]] const float* Norm(const std::string& name) const {
-    return weights.at(name).As<float>();
+    return weights.at(name).buffer.As<float>();
   }
 
+  Allocation hi, lo, tail;
+
   /// output[rows][out] = input[rows][in] * weight[out][in]^T.
-  Allocation hi,lo,tail;
-  void Gemm(const std::string& weight,const float* input,float* output,
-            std::uint32_t rows,std::uint32_t out,std::uint32_t in) {
-    if(!hi.data){
-      hi=Allocation(size_t(kProjectionRows)*8192*2);
-      lo=Allocation(size_t(kProjectionRows)*8192*2);
-      tail=Allocation(size_t(kProjectionRows)*8192*4);
+  void Gemm(const std::string& name, const float* input, float* output,
+            std::uint32_t rows, std::uint32_t out, std::uint32_t in) {
+    if (rows > kProjectionRows || out > kMergeWidth || in > kMergeWidth)
+      throw std::runtime_error("tile");
+    constexpr auto capacity = std::size_t{kProjectionRows} * kMergeWidth;
+    if (!hi.data)
+      hi = Allocation(capacity * sizeof(__half));
+    auto& weight = weights.at(name);
+    const void* w = weight.buffer.data;
+    if (weight.fp16) {
+      PackVisionHalf<<<Blocks(rows * in), kThreads, 0, stream>>>(
+          input, hi.As<__half>(), rows * in);
+      CheckLaunch();
+      if (qwen38_flash_next::rocm::UnquantizedF16Gemm(
+              w, hi.As<__half>(), output, rows, out, in, stream)) {
+        CheckLaunch();
+        return;
+      }
+      UseBf16(weight, std::size_t{out} * in);
     }
-    if(rows>kProjectionRows||out>8192||in>8192)throw std::runtime_error("tile");
-    Split219<<<Blocks(rows*in),kThreads,0,stream>>>(input,hi.As<hip_bfloat16>(),lo.As<hip_bfloat16>(),rows*in);
-    const void* w=weights.at(weight).data;
-    auto run=[&](const void* x,float* y){
-      if(lt->RunBf16(w,x,y,rows,out,in,stream))return;
-      const float one=1,zero=0;
-      CheckBlas(hipblasGemmEx(blas,HIPBLAS_OP_T,HIPBLAS_OP_N,out,rows,in,&one,w,HIP_R_16BF,in,x,HIP_R_16BF,in,&zero,y,HIP_R_32F,out,HIPBLAS_COMPUTE_32F,HIPBLAS_GEMM_DEFAULT));
+
+    if (!lo.data)
+      lo = Allocation(capacity * sizeof(hip_bfloat16));
+    if (!tail.data)
+      tail = Allocation(capacity * sizeof(float));
+    Split219<<<Blocks(rows * in), kThreads, 0, stream>>>(
+        input, hi.As<hip_bfloat16>(), lo.As<hip_bfloat16>(), rows * in);
+    CheckLaunch();
+    auto run = [&](const void* x, float* y) {
+      if (lt->RunBf16(w, x, y, rows, out, in, stream))
+        return;
+      const float one = 1, zero = 0;
+      CheckBlas(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, out, rows, in,
+                              &one, w, HIP_R_16BF, in, x, HIP_R_16BF, in, &zero,
+                              y, HIP_R_32F, out, HIPBLAS_COMPUTE_32F,
+                              HIPBLAS_GEMM_DEFAULT));
     };
-    run(hi.data,output);run(lo.data,tail.As<float>());
-    Add219<<<Blocks(rows*out),kThreads,0,stream>>>(output,tail.As<float>(),rows*out);
+    run(hi.data, output);
+    run(lo.data, tail.As<float>());
+    Add219<<<Blocks(rows * out), kThreads, 0, stream>>>(
+        output, tail.As<float>(), rows * out);
+    CheckLaunch();
   }
+
   void LaunchSoftmax(const float* scores, Bf16* probabilities,
                      std::uint32_t rows, std::uint32_t length) {
     const std::uint32_t blocks = kHeads * rows;
@@ -802,7 +930,9 @@ struct Encoder::Run {
   const std::uint32_t cells;
   const std::uint32_t block;
   const std::uint32_t tile;
+  const bool fused = UseFusedVision();
   const hipStream_t stream;
+  VisionTimer timer{stream};
   const std::uint64_t number;  ///< counts the pictures of this tower
   /// The next block of the tower; kLayers stands for the merger behind them.
   std::uint32_t layer{0};
@@ -810,7 +940,7 @@ struct Encoder::Run {
   /// Set when a step failed, for the request that this picture belongs to.
   std::exception_ptr failure;
 
-  /// 0.74 GB for the largest picture, gone when the rows are there.
+  /// Released once the image rows are ready.
   struct Scratch {
     Allocation hidden, normalized, heads, gate, up, gated, scores,
         probabilities, tile_output;
@@ -832,20 +962,24 @@ struct Encoder::Run {
     const std::size_t hidden_size = std::size_t{count} * kHidden;
     scratch.hidden = Allocation(hidden_size * sizeof(float));
     scratch.normalized = Allocation(hidden_size * sizeof(Bf16));
-    scratch.heads = Allocation(3 * hidden_size * sizeof(Bf16));
+    scratch.heads = Allocation(
+        3 * hidden_size * (fused ? sizeof(std::uint16_t) : sizeof(Bf16)));
     scratch.gate = Allocation(std::size_t{block} * kFfn * sizeof(float));
     scratch.up = Allocation(std::size_t{block} * kFfn * sizeof(float));
     scratch.gated = Allocation(std::size_t{block} * kMergeWidth * sizeof(Bf16));
-    scratch.scores =
-        Allocation(std::size_t{kHeads} * tile * count * sizeof(float));
-    scratch.probabilities =
-        Allocation(std::size_t{kHeads} * tile * count * sizeof(Bf16));
-    scratch.tile_output =
-        Allocation(std::size_t{tile} * kHidden * sizeof(float));
+    if (!fused) {
+      scratch.scores =
+          Allocation(std::size_t{kHeads} * tile * count * sizeof(float));
+      scratch.probabilities =
+          Allocation(std::size_t{kHeads} * tile * count * sizeof(Bf16));
+      scratch.tile_output =
+          Allocation(std::size_t{tile} * kHidden * sizeof(float));
+    }
     const Allocation& hidden = scratch.hidden;
     Allocation pixels(image.pixels.size() * sizeof(float));
     Allocation patches(std::size_t{count} * kPatchDim * sizeof(float));
     PinnedUpload upload(stream, image.pixels.size() * sizeof(float));
+    timer.Begin(Stage::Patches);
     upload.Copy(pixels.data, image.pixels.data(),
                 image.pixels.size() * sizeof(float));
     Patchify<<<Blocks(std::size_t{count} * kPatchDim), kThreads, 0, stream>>>(
@@ -857,11 +991,14 @@ struct Encoder::Run {
         impl.patch.As<float>(), static_cast<int>(kPatchDim),
         patches.As<float>(), static_cast<int>(kPatchDim), &zero,
         hidden.As<float>(), static_cast<int>(kHidden)));
+    timer.Begin(Stage::Norms);
     RmsNorm<float><<<count, kThreads, 0, stream>>>(
         hidden.As<float>(), impl.Norm("v.pre_ln.weight"),
         hidden.As<float>());
     CheckLaunch();
+    timer.Begin(Stage::End);
     Check(hipStreamSynchronize(stream));
+    timer.Collect();
   }
 
   /// One block, or the merger once all blocks are done.
@@ -880,59 +1017,83 @@ struct Encoder::Run {
     const std::size_t hidden_size = std::size_t{count} * kHidden;
     const auto& [hidden, normalized, heads, gate, up, gated, scores,
                  probabilities, tile_output] = scratch;
-    Bf16* const q = heads.As<Bf16>();
-    Bf16* const k = q + hidden_size;
-    Bf16* const v = k + hidden_size;
     const std::string prefix = Impl::Prefix(layer);
+    timer.Begin(Stage::Norms);
     RmsNorm<Bf16><<<count, kThreads, 0, stream>>>(
         hidden.As<float>(), impl.Norm(prefix + "ln1.weight"),
         normalized.As<Bf16>());
     CheckLaunch();
-    for (const auto& [name, target] :
-         {std::pair{"attn_q.weight", q}, std::pair{"attn_k.weight", k},
-          std::pair{"attn_v.weight", v}}) {
-      for (std::uint32_t begin = 0; begin < count; begin += block) {
-        const std::uint32_t rows = std::min(block, count - begin);
-        impl.Gemm(prefix + name,
-                    normalized.As<Bf16>() + std::size_t{begin} * kHidden,
-                    gate.As<float>(), rows, kHidden, kHidden);
-        HeadLayout<<<Blocks(std::size_t{rows} * kHidden / 2), kThreads, 0,
-                     stream>>>(gate.As<float>(),
-                               target == v ? nullptr
-                                           : impl.rope.As<float2>(),
-                               target, begin, rows, count, grid_width);
-        CheckLaunch();
+    auto project = [&](auto* q, auto* k, auto* v) {
+      for (const auto& [name, target] :
+           {std::pair{"attn_q.weight", q}, std::pair{"attn_k.weight", k},
+            std::pair{"attn_v.weight", v}}) {
+        for (std::uint32_t begin = 0; begin < count; begin += block) {
+          const std::uint32_t rows = std::min(block, count - begin);
+          timer.Begin(Stage::Qkv);
+          impl.Gemm(prefix + name,
+                      normalized.As<Bf16>() + std::size_t{begin} * kHidden,
+                      gate.As<float>(), rows, kHidden, kHidden);
+          timer.Begin(Stage::Layout);
+          HeadLayout<<<Blocks(std::size_t{rows} * kHidden / 2), kThreads, 0,
+                       stream>>>(gate.As<float>(),
+                                 target == v ? nullptr
+                                             : impl.rope.As<float2>(),
+                                 target, begin, rows, count, grid_width);
+          CheckLaunch();
+        }
       }
-    }
+    };
     // Attention output takes the place of the normalized rows, which the
     // three projections have finished reading.
-    for (std::uint32_t begin = 0; begin < count; begin += tile) {
-      const std::uint32_t rows = std::min(tile, count - begin);
-      const dim3 grid((count + 63) / 64, (rows + 63) / 64, kHeads);
-      ImageProduct<true><<<grid, 256, 0, stream>>>(k, q + begin * kHeadDim,
-                                                   scores.As<float>(), count,
-                                                   rows, kHeadDim, count);
-      CheckLaunch();
-      impl.LaunchSoftmax(scores.As<float>(), probabilities.As<Bf16>(), rows,
-                           count);
-      ImageProduct<false>
-          <<<dim3(2, (rows + 63) / 64, kHeads), 256, 0, stream>>>(
-              v, probabilities.As<float>(), tile_output.As<float>(), kHeadDim,
-              rows, count, count);
-      CheckLaunch();
-      JoinHeads<<<Blocks(std::size_t{rows} * kHidden), kThreads, 0, stream>>>(
-          tile_output.As<float>(), normalized.As<Bf16>(), begin, rows);
-      CheckLaunch();
+    if (fused) {
+      auto* const q16 = heads.As<std::uint16_t>();
+      auto* const k16 = q16 + hidden_size;
+      auto* const v16 = k16 + hidden_size;
+      project(q16, k16, v16);
+      timer.Begin(Stage::Attention);
+      constexpr unsigned kQueryRows = 1024;
+      for (unsigned begin = 0; begin < count; begin += kQueryRows) {
+        const unsigned rows = std::min(kQueryRows, count - begin);
+        FusedImageAttention(q16, k16, v16, normalized.As<float>(), count,
+                            begin, rows, stream);
+        CheckLaunch();
+      }
+    } else {
+      Bf16* const q = heads.As<Bf16>();
+      Bf16* const k = q + hidden_size;
+      Bf16* const v = k + hidden_size;
+      project(q, k, v);
+      timer.Begin(Stage::Attention);
+      for (std::uint32_t begin = 0; begin < count; begin += tile) {
+        const std::uint32_t rows = std::min(tile, count - begin);
+        const dim3 grid((count + 63) / 64, (rows + 63) / 64, kHeads);
+        ImageProduct<true><<<grid, 256, 0, stream>>>(k, q + begin * kHeadDim,
+                                                     scores.As<float>(), count,
+                                                     rows, kHeadDim, count);
+        CheckLaunch();
+        impl.LaunchSoftmax(scores.As<float>(), probabilities.As<Bf16>(), rows,
+                             count);
+        ImageProduct<false>
+            <<<dim3(2, (rows + 63) / 64, kHeads), 256, 0, stream>>>(
+                v, probabilities.As<float>(), tile_output.As<float>(), kHeadDim,
+                rows, count, count);
+        CheckLaunch();
+        JoinHeads<<<Blocks(std::size_t{rows} * kHidden), kThreads, 0, stream>>>(
+            tile_output.As<float>(), normalized.As<Bf16>(), begin, rows);
+        CheckLaunch();
+      }
     }
     for (std::uint32_t begin = 0; begin < count; begin += block) {
       const std::uint32_t rows = std::min(block, count - begin);
       const std::size_t at = std::size_t{begin} * kHidden;
+      timer.Begin(Stage::Out);
       impl.Gemm(prefix + "attn_out.weight", normalized.As<Bf16>() + at,
                   gate.As<float>(), rows, kHidden, kHidden);
       AddRows<<<Blocks(std::size_t{rows} * kHidden), kThreads, 0, stream>>>(
           hidden.As<float>() + at, gate.As<float>(), rows * kHidden);
       CheckLaunch();
     }
+    timer.Begin(Stage::Norms);
     RmsNorm<Bf16><<<count, kThreads, 0, stream>>>(
         hidden.As<float>(), impl.Norm(prefix + "ln2.weight"),
         normalized.As<Bf16>());
@@ -941,13 +1102,16 @@ struct Encoder::Run {
       const std::uint32_t rows = std::min(block, count - begin);
       const std::size_t at = std::size_t{begin} * kHidden;
       const Bf16* input = normalized.As<Bf16>() + at;
+      timer.Begin(Stage::Ffn);
       impl.Gemm(prefix + "ffn_gate.weight", input, gate.As<float>(), rows,
                   kFfn, kHidden);
       impl.Gemm(prefix + "ffn_up.weight", input, up.As<float>(), rows, kFfn,
                   kHidden);
+      timer.Begin(Stage::Gate);
       SiluGate<<<Blocks(std::size_t{rows} * kFfn), kThreads, 0, stream>>>(
           gate.As<float>(), up.As<float>(), gated.As<Bf16>(), rows * kFfn);
       CheckLaunch();
+      timer.Begin(Stage::Ffn);
       impl.Gemm(prefix + "ffn_down.weight", gated.As<Bf16>(),
                   gate.As<float>(), rows, kHidden, kFfn);
       AddRows<<<Blocks(std::size_t{rows} * kHidden), kThreads, 0, stream>>>(
@@ -955,16 +1119,20 @@ struct Encoder::Run {
       CheckLaunch();
     }
     // Bounds the queued work, so a cancelled request stops within a block.
+    timer.Begin(Stage::End);
     Check(hipStreamSynchronize(stream));
+    timer.Collect();
   }
 
   void Merge() {
     const auto& [hidden, normalized, heads, gate, up, gated, scores,
                  probabilities, tile_output] = scratch;
+    timer.Begin(Stage::Norms);
     RmsNorm<float><<<count, kThreads, 0, stream>>>(
         hidden.As<float>(), impl.Norm("mm.input_norm.weight"),
         hidden.As<float>());
     CheckLaunch();
+    timer.Begin(Stage::Merger);
     auto embedding = std::shared_ptr<Embedding>(new Embedding);
     embedding->rows_ = cells;
     embedding->width_ = impl.output_width;
@@ -992,7 +1160,10 @@ struct Encoder::Run {
                   embedding->data_ + std::size_t{begin} * width, rows, width,
                   width);
     }
+    timer.Begin(Stage::End);
     Check(hipStreamSynchronize(stream));
+    timer.Collect();
+    timer.Print(count);
     rows = std::move(embedding);
     scratch = {};
   }

@@ -44,7 +44,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # The release archive, unpacked where $ORIGIN/../lib lands next to bin/.
-COPY superroc-*.tar.gz SHA256SUMS /tmp/
+COPY superroc-*-rocm7.2-gfx1151.tar.gz SHA256SUMS /tmp/
 RUN tar -xzf /tmp/superroc-*.tar.gz -C /tmp \
  && mv /tmp/superroc-*-linux-x86_64-rocm7.2-gfx1151 /opt/superroc \
  && rm -f /tmp/superroc-*.tar.gz /tmp/SHA256SUMS
